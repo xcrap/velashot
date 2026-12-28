@@ -1,0 +1,1027 @@
+// A unidirectional path tracer after upstream's CPU renderer (src/linux/trace/
+// integrate.c, light.c and filter.c). Every bounce samples one rectangle light
+// and one direction of the surface, and weighs both with the power heuristic.
+//
+// `render` replaces the canvas with exposed scene-linear light. As upstream's
+// area lights do, panels shine from both faces, stay invisible to the camera
+// and show in reflections and bounces. They cast no shadows themselves. The
+// environment is one constant radiance.
+//
+// Bulk state lives in flat u64[] arenas. The plan holds the shot:
+//   0 width   1 height   2 samples   3 bounces   4 seed   5 exposure
+//   6 denoise passes   7 environment rgb   10 words per pixel
+//   16 open camera   32 close camera   64 light table: pick chance, running sum
+// A pixel takes 3 words, or 18 when the denoiser runs:
+//   0 diffuse rgb and variance   4 glossy rgb and variance   8 normal
+//   11 tint   14 depth   15 roughness   16 second hit distance   17 surface id
+import bsdf
+import host
+import num
+import scan
+import vec
+import world
+
+struct Options {
+    spp: u64
+    bounces: u64
+    seed: u64
+    exposure: f64
+    denoise: u64
+    envR: f64
+    envG: f64
+    envB: f64
+}
+
+struct Pair {
+    a: f64
+    b: f64
+}
+
+struct Ray {
+    ox: f64
+    oy: f64
+    oz: f64
+    dx: f64
+    dy: f64
+    dz: f64
+}
+
+struct Lamp {
+    t: f64
+    index: u64
+    found: bool
+}
+
+// Surface ids of a pixel that saw nothing and of one that saw several things.
+fn missed() -> u64 {
+    return 0xFFFFFFFF
+}
+
+fn mixed() -> u64 {
+    return 0xFFFFFFFE
+}
+
+// Upstream's Trace3D defaults: firefly_limit, phi_n and phi_z. Celadon sets
+// coverage_filter to 0.62. It only touches defocused pixels and silhouettes.
+fn fireflyLimit() -> f64 {
+    return 18.0
+}
+
+fn normalSpread() -> f64 {
+    return 0.095
+}
+
+fn depthSpread() -> f64 {
+    return 0.004
+}
+
+fn coverage() -> f64 {
+    return 0.62
+}
+
+fn reverse(n: u64) -> u64 {
+    x = ((n >> 1) & 0x55555555) | ((n & 0x55555555) << 1)
+    x = ((x >> 2) & 0x33333333) | ((x & 0x33333333) << 2)
+    x = ((x >> 4) & 0x0F0F0F0F) | ((x & 0x0F0F0F0F) << 4)
+    x = ((x >> 8) & 0x00FF00FF) | ((x & 0x00FF00FF) << 8)
+    return ((x >> 16) & 0xFFFF) | ((x & 0xFFFF) << 16)
+}
+
+// Owen scrambling on bit-reversed digits: each output bit depends on the seed
+// and the input bits below it only (Laine and Karras, constants by Vegdahl).
+fn scramble(n: u64, seed: u64) -> u64 {
+    x = n ^ (n * 0x3D20ADEA)
+    x = x + seed
+    x = x * (((seed >> 16) & 0xFFFF) | 1)
+    x = x ^ (x * 0x05526C56)
+    x = x ^ (x * 0x53A22864)
+    return x & 0xFFFFFFFF
+}
+
+// Upstream's digital net (src/linux/trace/sampling.c) gives every sample of a
+// pixel one point in 96 dimensions: 0-1 film, 2-3 lens, 4 shutter, then 12 for
+// each of the first eight bounces. Pairs that matter together are stratified
+// together, so 16 or 48 samples already cover them evenly.
+fn axes() -> u64 {
+    return 96
+}
+
+// Columns of axes 8 and up: strict upper triangles in 48 bits each.
+fn columns() -> string {
+    s = "0298efa95279095758304eac1449758d29cc1f2c4ce5ce730861e108191a04dce6c87d620138359e14401818e71ddbdb"
+    s = s + "1d0137db651e16bed855f8830302aee8e13204c476cd349918a638e3dfe21546e42b4c01056ccf97f7c106cf5fb18690"
+    s = s + "17c37c90710e1914978cdbe81f59eb95d35d1e2249e8b8971d36c11ef00a05ecb8e7888f0b1004d0f35317f8fda43a8c"
+    s = s + "16210b114ed00e64624757930ae98dbfc37b1ea95d2f7bce1a64237e14c8128c97efeb8207acad7852f817082fccc024"
+    s = s + "04286b10bf530f9445242abb1a9fefcce1d30f8f8e05ce680888c64fd06612ab1d169d6916d6328278f31144aaff469f"
+    s = s + "1dbf7b8a785017bdc76fe1020586214d711c0faf5f7ec8541b729b48a1d913dbb6ea5791079a958c76bc1dddfb1981c4"
+    s = s + "01d3647fed6c1c7eb14aceea11a37ffc5c1410286487bc321fcdf81b50191515b20425c205d5e6ce89a40ca693fa1829"
+    s = s + "149f80e4e4cf0e59b9c290881dabd659f2870107bfb40e7b0d22d1aa53030225ece290de1c71d80989be1fd0efb2b7a7"
+    s = s + "16e05b25fa4c06dcd7fc1ce9037e77ca243504039b689fc719c6be29121107868dd410191cdea03c537f042a9be9b177"
+    s = s + "0be2028b335209b7c5d97e471ad70d1607fa0aa108eadf620419ba06016e0f30ec233514023c807fe2af09853c9c52b6"
+    s = s + "1bb607d5e9cc0821ca7b023402c250dba9120629c249c6eb1ed413a542aa136bdbfefa880c9ed606b5351511c5e70716"
+    return s
+}
+
+fn hex(s: string, from: u64) -> u64 {
+    n = 0
+    for i in from..from + 12 {
+        digit = s[i] - 48
+        if digit > 9 { digit = digit - 39 }
+        n = n * 16 + digit
+    }
+    return n
+}
+
+// Direction numbers of the Sobol axes 1 to 7, as characters above "0".
+fn firstNumbers(axis: u64) -> string {
+    if axis == 1 { return "1" }
+    if axis == 2 { return "13" }
+    if axis == 3 { return "131" }
+    if axis == 4 { return "111" }
+    if axis == 5 { return "1133" }
+    if axis == 6 { return "135=" }
+    return "1155A"
+}
+
+fn directions(packed: string, axis: u64, mut dirs: u64[]) {
+    if axis >= 8 {
+        n = hex(packed, (axis - 8) * 12)
+        for j in 0..10 {
+            bit = 1 << j
+            dirs[j] = bit | ((n >> (j * (j - 1) / 2)) & (bit - 1))
+            // Turn index columns into the change from one sample to the next.
+            if j > 0 { dirs[j] = dirs[j] ^ dirs[j - 1] }
+        }
+        return
+    }
+    if axis == 0 {
+        for j in 0..10 { dirs[j] = 1 << j }
+        return
+    }
+    first = firstNumbers(axis)
+    degree = first.len
+    polynomials = "037;=CIU"
+    polynomial = polynomials[axis] - 48
+    whole = array(10)
+    for j in 0..10 {
+        if j < degree { whole[j] = (first[j] - 48) << (31 - j) } else {
+            whole[j] = whole[j - degree] ^ (whole[j - degree] >> degree)
+            for k in 1..degree {
+                if (polynomial >> (degree - k)) & 1 == 1 { whole[j] = whole[j] ^ whole[j - k] }
+            }
+        }
+        dirs[j] = reverse(whole[j])
+    }
+}
+
+// Digits of sample n on axis d, lowest first, at n * axes() + d. Samples past
+// 1024 use the same digits with other scrambling keys.
+fn net(samples: u64) -> u64[] {
+    n = samples
+    if n > 1024 { n = 1024 }
+    table = array(n * axes())
+    packed = columns()
+    dirs = array(10)
+    for d in 0..axes() {
+        directions(packed, d, mut dirs)
+        for j in 1..n {
+            bit = 0
+            while (j >> bit) & 1 == 0 { bit = bit + 1 }
+            table[j * axes() + d] = table[(j - 1) * axes() + d] ^ dirs[bit]
+        }
+    }
+    return move table
+}
+
+// Two numbers in [0, 1) for dimensions dim and dim + 1 of one sample. `key`
+// belongs to the pixel, so the values depend on nothing else.
+fn draw(digits: u64[], key: u64, sample: u64, dim: u64) -> Pair {
+    if dim + 1 >= axes() {
+        h = num.hash2(key + sample, dim)
+        return Pair(num.unit(h), num.unit(num.hash(h)))
+    }
+    h = num.hash((key + (sample >> 10)) ^ dim)
+    at = (sample & 1023) * axes() + dim
+    a = reverse(scramble(digits[at], h & 0xFFFFFFFF))
+    b = reverse(scramble(digits[at + 1], h >> 32))
+    return Pair((f64(a) + 0.5) * 2.3283064365386963e-10, (f64(b) + 0.5) * 2.3283064365386963e-10)
+}
+
+fn balance(a: f64, b: f64) -> f64 {
+    r = b / num.max(1.0e-30, a)
+    return 1.0 / (1.0 + r * r)
+}
+
+// Bend a shading normal n until the mirror direction of v clears the surface
+// with geometric normal g.
+fn valid(g: vec.V3, v: vec.V3, n: vec.V3) -> vec.V3 {
+    k = 2.0 * vec.dot(v, n)
+    r = vec.V3(n.x * k - v.x, n.y * k - v.y, n.z * k - v.z)
+    up = vec.dot(r, g)
+    limit = num.min(0.08, num.max(0.0, vec.dot(v, g)))
+    if up >= limit { return n }
+    p = vec.V3(r.x - g.x * up, r.y - g.y * up, r.z - g.z * up)
+    size = vec.length(p)
+    if size > 1.0e-6 {
+        k = sqrt(1.0 - limit * limit) / size
+        r = vec.V3(p.x * k + g.x * limit, p.y * k + g.y * limit, p.z * k + g.z * limit)
+    } else { r = g }
+    h = vec.unit(vec.add(v, r))
+    if vec.dot(h, h) == 0.0 { return g }
+    return h
+}
+
+// The nearest light along the ray, from either side.
+fn lamp(w: u64[], o: vec.V3, d: vec.V3) -> Lamp {
+    best = Lamp(1.0e30, 0, false)
+    for i in 0..w[7] {
+        at = w[6] + i * 16
+        nx = fromBits(w[at + 9])
+        ny = fromBits(w[at + 10])
+        nz = fromBits(w[at + 11])
+        slope = d.x * nx + d.y * ny + d.z * nz
+        if slope != 0.0 {
+            cx = fromBits(w[at]) - o.x
+            cy = fromBits(w[at + 1]) - o.y
+            cz = fromBits(w[at + 2]) - o.z
+            t = (cx * nx + cy * ny + cz * nz) / slope
+            if t > 0.0 && t < best.t {
+                px = d.x * t - cx
+                py = d.y * t - cy
+                pz = d.z * t - cz
+                u = vec.load(w, at + 3)
+                v = vec.load(w, at + 6)
+                a = px * u.x + py * u.y + pz * u.z
+                b = px * v.x + py * v.y + pz * v.z
+                if num.abs(a) <= vec.dot(u, u) && num.abs(b) <= vec.dot(v, v) { best = Lamp(t, i, true) }
+            }
+        }
+    }
+    return best
+}
+
+// Density per unit solid angle with which light sampling picks a point on
+// light i at distance t along d.
+fn lampDensity(w: u64[], plan: u64[], i: u64, d: vec.V3, t: f64) -> f64 {
+    at = w[6] + i * 16
+    slope = num.abs(vec.dot(d, vec.load(w, at + 9)))
+    return fromBits(plan[64 + i * 2]) * t * t / num.max(1.0e-15, slope * fromBits(w[at + 15]))
+}
+
+// The camera ray through film position (x, y) in pixels at shutter time t.
+fn primary(plan: u64[], x: f64, y: f64, t: f64, a: f64, b: f64) -> Ray {
+    ex = num.mix(fromBits(plan[16]), fromBits(plan[32]), t)
+    ey = num.mix(fromBits(plan[17]), fromBits(plan[33]), t)
+    ez = num.mix(fromBits(plan[18]), fromBits(plan[34]), t)
+    // Interpolate the points in focus and look at the result, so a move that
+    // keeps its subject centered also does within the shutter.
+    p = fromBits(plan[28])
+    q = fromBits(plan[44])
+    fx = num.mix(fromBits(plan[16]) + fromBits(plan[25]) * p, fromBits(plan[32]) + fromBits(plan[41]) * q, t) - ex
+    fy = num.mix(fromBits(plan[17]) + fromBits(plan[26]) * p, fromBits(plan[33]) + fromBits(plan[42]) * q, t) - ey
+    fz = num.mix(fromBits(plan[18]) + fromBits(plan[27]) * p, fromBits(plan[34]) + fromBits(plan[43]) * q, t) - ez
+    f = vec.unit(vec.V3(fx, fy, fz))
+    r = vec.mix(vec.load(plan, 19), vec.load(plan, 35), t)
+    r = vec.unit(vec.sub(r, vec.mul(f, vec.dot(r, f))))
+    u = vec.cross(r, f)
+    w = f64(plan[0])
+    h = f64(plan[1])
+    slope = num.mix(fromBits(plan[29]), fromBits(plan[45]), t) / h
+    sx = (2.0 * x - w) * slope
+    sy = (h - 2.0 * y) * slope
+    dx = f.x + r.x * sx + u.x * sy
+    dy = f.y + r.y * sx + u.y * sy
+    dz = f.z + r.z * sx + u.z * sy
+    lens = num.mix(fromBits(plan[30]), fromBits(plan[46]), t)
+    if lens > 0.0 {
+        spot = bsdf.disk(a, b)
+        px = spot.a * lens
+        py = spot.b * lens
+        ax = r.x * px + u.x * py
+        ay = r.y * px + u.y * py
+        az = r.z * px + u.z * py
+        focus = num.mix(p, q, t)
+        ex = ex + ax
+        ey = ey + ay
+        ez = ez + az
+        dx = dx * focus - ax
+        dy = dy * focus - ay
+        dz = dz * focus - az
+    }
+    k = 1.0 / sqrt(dx * dx + dy * dy + dz * dz)
+    return Ray(ex, ey, ez, dx * k, dy * k, dz * k)
+}
+
+// Trace one path. `out` receives radiance rgb, its diffuse share rgb, then the
+// first hit: normal, tint, depth, roughness, second hit distance, surface id.
+// `s` is scratch space for the surface.
+fn path(w: u64[], lut: u64[], plan: u64[], digits: u64[], mut s: u64[], mut out: u64[], key: u64, sample: u64, x: u64, y: u64) {
+    film = draw(digits, key, sample, 0)
+    lens = draw(digits, key, sample, 2)
+    time = draw(digits, key, sample, 4)
+    ray = primary(plan, f64(x) + film.a, f64(y) + film.b, time.a, lens.a, lens.b)
+    o = vec.V3(ray.ox, ray.oy, ray.oz)
+    d = vec.V3(ray.dx, ray.dy, ray.dz)
+    ax = d.x
+    ay = d.y
+    az = d.z
+    bounces = plan[3]
+    lights = w[7]
+    wr = 1.0
+    wg = 1.0
+    wb = 1.0
+    // Light so far, its diffuse part, and the split of whatever follows the
+    // first bounce.
+    lr = 0.0
+    lg = 0.0
+    lb = 0.0
+    dr = 0.0
+    dg = 0.0
+    db = 0.0
+    pr = 0.0
+    pg = 0.0
+    pb = 0.0
+    fr = 0.0
+    fg = 0.0
+    fb = 0.0
+    pdf = 0.0
+    for i in 6..15 { out[i] = 0 }
+    out[14] = 0
+    out[15] = missed()
+    depth = 0
+    going = true
+    while going {
+        going = false
+        glow = Lamp(1.0e30, 0, false)
+        if depth > 0 { glow = lamp(w, o, d) }
+        hit = world.Hit(glow.t, 0.0, 0.0, 0, false)
+        if depth < bounces { hit = world.nearest(w, o, d, glow.t) } else {
+            // The last ray only completes the light sampling of the surface.
+            if glow.found { hit = world.Hit(glow.t, 0.0, 0.0, 0, world.blocked(w, o, d, glow.t)) }
+        }
+        if depth == 1 {
+            if hit.found || glow.found { out[14] = floatBits(hit.t) }
+        }
+        if !hit.found {
+            if glow.found {
+                k = balance(pdf, lampDensity(w, plan, glow.index, d, glow.t))
+                at = w[6] + glow.index * 16
+                lr = lr + wr * fromBits(w[at + 12]) * k
+                lg = lg + wg * fromBits(w[at + 13]) * k
+                lb = lb + wb * fromBits(w[at + 14]) * k
+            } else {
+                if depth < bounces {
+                    lr = lr + wr * fromBits(plan[7])
+                    lg = lg + wg * fromBits(plan[8])
+                    lb = lb + wb * fromBits(plan[9])
+                }
+            }
+        }
+        if hit.found && depth < bounces {
+            at = w[0] + hit.triangle * 20
+            m = w[4] + w[at + 18] * 16
+            a = vec.load(w, at)
+            g = vec.unit(vec.cross(vec.sub(vec.load(w, at + 3), a), vec.sub(vec.load(w, at + 6), a)))
+            v = vec.V3(0.0 - d.x, 0.0 - d.y, 0.0 - d.z)
+            c = 1.0 - hit.u - hit.v
+            n = vec.V3(fromBits(w[at + 9]) * c + fromBits(w[at + 12]) * hit.u + fromBits(w[at + 15]) * hit.v, fromBits(w[at + 10]) * c + fromBits(w[at + 13]) * hit.u + fromBits(w[at + 16]) * hit.v, fromBits(w[at + 11]) * c + fromBits(w[at + 14]) * hit.u + fromBits(w[at + 17]) * hit.v)
+            n = vec.unit(n)
+            // Interpolated normals can point through a winding that faces away.
+            if vec.dot(g, n) < 0.0 { g = vec.mul(g, -1.0) }
+            if vec.dot(g, v) < 0.0 {
+                g = vec.mul(g, -1.0)
+                n = vec.mul(n, -1.0)
+            }
+            n = valid(g, v, n)
+            if depth == 0 {
+                vec.store(mut out, 6, n)
+                for i in 0..3 { out[9 + i] = floatBits(num.max(0.002, fromBits(w[m + i]))) }
+                out[12] = floatBits(hit.t * (d.x * ax + d.y * ay + d.z * az))
+                out[13] = w[m + 4]
+                out[15] = w[at + 18]
+            }
+            er = fromBits(w[m + 9])
+            eg = fromBits(w[m + 10])
+            eb = fromBits(w[m + 11])
+            if er + eg + eb > 0.0 {
+                lr = lr + wr * er
+                lg = lg + wg * eg
+                lb = lb + wb * eb
+            } else {
+                bsdf.setup(mut s, lut, w, m, n, v)
+                // Leave the surface by a margin that grows with the scale.
+                e = 1.0e-6 * (1.0 + num.abs(o.x) + num.abs(o.y) + num.abs(o.z) + hit.t)
+                o = vec.V3(o.x + d.x * hit.t + g.x * e, o.y + d.y * hit.t + g.y * e, o.z + d.z * hit.t + g.z * e)
+                glossy = fromBits(s[35]) + fromBits(s[36])
+                final = depth > 0 && depth + 1 == bounces && lights > 0 && glossy > 0.0
+                last = depth + 1 == bounces && !final
+                axis = 5 + depth * 12
+                fate = draw(digits, key, sample, axis + 5)
+                if lights > 0 {
+                    place = draw(digits, key, sample, axis)
+                    pick = draw(digits, key, sample, axis + 2)
+                    i = 0
+                    while i + 1 < lights && pick.a >= fromBits(plan[65 + i * 2]) { i = i + 1 }
+                    j = w[6] + i * 16
+                    q = place.a * 2.0 - 1.0
+                    r = place.b * 2.0 - 1.0
+                    tx = fromBits(w[j]) + fromBits(w[j + 3]) * q + fromBits(w[j + 6]) * r - o.x
+                    ty = fromBits(w[j + 1]) + fromBits(w[j + 4]) * q + fromBits(w[j + 7]) * r - o.y
+                    tz = fromBits(w[j + 2]) + fromBits(w[j + 5]) * q + fromBits(w[j + 8]) * r - o.z
+                    far = sqrt(tx * tx + ty * ty + tz * tz)
+                    if far > 1.0e-8 {
+                        l = vec.V3(tx / far, ty / far, tz / far)
+                        f = bsdf.eval(s, l)
+                        p = lampDensity(w, plan, i, l, far)
+                        if p > 0.0 && f.dr + f.dg + f.db + f.sr + f.sg + f.sb > 0.0 {
+                            if !world.blocked(w, o, l, far * 0.999996185302734375) {
+                                k = 1.0 / p
+                                if !last { k = balance(p, f.pdf) / p }
+                                r0 = wr * fromBits(w[j + 12]) * k
+                                g0 = wg * fromBits(w[j + 13]) * k
+                                b0 = wb * fromBits(w[j + 14]) * k
+                                lr = lr + r0 * (f.dr + f.sr)
+                                lg = lg + g0 * (f.dg + f.sg)
+                                lb = lb + b0 * (f.db + f.sb)
+                                if depth == 0 {
+                                    dr = r0 * f.dr
+                                    dg = g0 * f.dg
+                                    db = b0 * f.db
+                                }
+                            }
+                        }
+                    }
+                }
+                if !last {
+                    turn = draw(digits, key, sample, axis + 3)
+                    d = bsdf.sample(s, turn.a, turn.b, fate.a)
+                    if vec.dot(d, g) > 0.0 {
+                        f = bsdf.eval(s, d)
+                        if f.pdf > 1.0e-9 {
+                            r0 = f.dr + f.sr
+                            g0 = f.dg + f.sg
+                            b0 = f.db + f.sb
+                            if depth == 0 {
+                                pr = f.dr / num.max(1.0e-10, r0)
+                                pg = f.dg / num.max(1.0e-10, g0)
+                                pb = f.db / num.max(1.0e-10, b0)
+                                fr = lr
+                                fg = lg
+                                fb = lb
+                            }
+                            pdf = f.pdf
+                            wr = wr * r0 / pdf
+                            wg = wg * g0 / pdf
+                            wb = wb * b0 / pdf
+                            most = num.max(wr, num.max(wg, wb))
+                            going = most > 0.0
+                            // Russian roulette once the path has bounced twice.
+                            if going && depth >= 2 {
+                                live = num.min(0.96, sqrt(most))
+                                if fate.b >= live { going = false }
+                                wr = wr / live
+                                wg = wg / live
+                                wb = wb / live
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        depth = depth + 1
+    }
+    out[0] = floatBits(lr)
+    out[1] = floatBits(lg)
+    out[2] = floatBits(lb)
+    out[3] = floatBits(num.min(lr, dr + (lr - fr) * pr))
+    out[4] = floatBits(num.min(lg, dg + (lg - fg) * pg))
+    out[5] = floatBits(num.min(lb, db + (lb - fb) * pb))
+}
+
+// Average the samples of one pixel into `film` at word `to`. The two brightest
+// samples of a pixel are pulled in when they tower over the third, so a single
+// lucky path cannot leave a firefly.
+fn pixel(w: u64[], lut: u64[], plan: u64[], digits: u64[], mut s: u64[], mut one: u64[], mut film: u64[], to: u64, x: u64, y: u64) {
+    count = plan[2]
+    key = num.hash(num.hash2(plan[4], y * plan[0] + x))
+    wide = plan[10] > 3
+    sum = array(8)
+    top = array(12)
+    third = 0.0
+    seen = 0
+    far = 0
+    guide = array(9)
+    id = missed()
+    for n in 0..count {
+        path(w, lut, plan, digits, mut s, mut one, key, n, x, y)
+        most = num.max(fromBits(one[0]), num.max(fromBits(one[1]), fromBits(one[2])))
+        if most > third {
+            low = 6
+            if peak(top, 0) <= peak(top, 6) { low = 0 }
+            // `low` holds the smaller of the two kept samples.
+            if most > peak(top, low) {
+                third = peak(top, low)
+                for i in 0..6 { top[low + i] = one[i] }
+            } else { third = most }
+        }
+        add(mut sum, one, 0, 1.0)
+        if wide {
+            if n == 0 { id = one[15] }
+            if one[15] != id { id = mixed() }
+            if one[15] != missed() {
+                seen = seen + 1
+                for i in 0..8 {
+                    old = fromBits(guide[i])
+                    guide[i] = floatBits(old + (fromBits(one[6 + i]) - old) / f64(seen))
+                }
+                if one[14] != 0 {
+                    far = far + 1
+                    old = fromBits(guide[8])
+                    guide[8] = floatBits(old + (fromBits(one[14]) - old) / f64(far))
+                }
+            }
+        }
+    }
+    if count >= 4 {
+        knee = num.max(fireflyLimit(), 4.0 * third)
+        for i in 0..2 {
+            most = peak(top, i * 6)
+            if most > knee {
+                k = knee / most
+                add(mut sum, top, i * 6, k * (2.0 - k))
+                add(mut sum, top, i * 6, -1.0)
+            }
+        }
+    }
+    exposure = fromBits(plan[5])
+    k = exposure / f64(count)
+    if !wide {
+        for i in 0..3 { film[to + i] = floatBits(num.clamp((fromBits(sum[i]) + fromBits(sum[4 + i])) * k, 0.0, 65000.0)) }
+        return
+    }
+    for lobe in 0..2 {
+        square = 0.0
+        for i in 0..3 {
+            mean = fromBits(sum[lobe * 4 + i]) / f64(count)
+            square = square + mean * mean / 3.0
+            film[to + lobe * 4 + i] = floatBits(mean * exposure)
+        }
+        spread = num.max(0.0, fromBits(sum[lobe * 4 + 3]) / f64(count) - square)
+        film[to + lobe * 4 + 3] = floatBits(spread / num.max(1.0, f64(count) - 1.0) * exposure * exposure)
+    }
+    for i in 0..3 {
+        film[to + 8 + i] = guide[i]
+        film[to + 11 + i] = guide[3 + i]
+        if id >= mixed() { film[to + 11 + i] = floatBits(1.0) }
+    }
+    film[to + 14] = guide[6]
+    film[to + 15] = guide[7]
+    if seen == 0 {
+        film[to + 14] = floatBits(60000.0)
+        film[to + 15] = floatBits(-1.0)
+    }
+    film[to + 16] = guide[8]
+    film[to + 17] = id
+}
+
+fn peak(v: u64[], at: u64) -> f64 {
+    return num.max(fromBits(v[at]), num.max(fromBits(v[at + 1]), fromBits(v[at + 2])))
+}
+
+// Add one sample to the running first and second moments of both lobes. A
+// negative scale takes an unscaled sample out again.
+fn add(mut sum: u64[], one: u64[], at: u64, scale: f64) {
+    k = num.abs(scale)
+    sign = 1.0
+    if scale < 0.0 { sign = -1.0 }
+    a = 0.0
+    b = 0.0
+    for i in 0..3 {
+        d = fromBits(one[at + 3 + i]) * k
+        g = fromBits(one[at + i]) * k - d
+        a = a + d * d
+        b = b + g * g
+        sum[i] = floatBits(fromBits(sum[i]) + d * sign)
+        sum[4 + i] = floatBits(fromBits(sum[4 + i]) + g * sign)
+    }
+    sum[3] = floatBits(fromBits(sum[3]) + a * sign / 3.0)
+    sum[7] = floatBits(fromBits(sum[7]) + b * sign / 3.0)
+}
+
+fn lum(r: f64, g: f64, b: f64) -> f64 {
+    return r * 0.2126 + g * 0.7152 + b * 0.0722
+}
+
+fn binomial(i: u64) -> f64 {
+    if i == 2 { return 6.0 }
+    if i == 1 || i == 3 { return 4.0 }
+    return 1.0
+}
+
+// How far to trust a pixel's own estimate over the filtered one.
+fn protect(power: f64, variance: f64, edge: bool, flat: bool, spp: u64) -> f64 {
+    cv2 = (variance + 0.0784) / (power + 1.0e-5)
+    keep = num.clamp01(1.0 - 2.0 * cv2)
+    keep = 0.375 * keep * keep
+    if flat { keep = num.max(0.56 * num.clamp01(4.0 * power), 0.8 * num.clamp01(1.0 - 2.0 * cv2)) }
+    if edge {
+        keep = num.clamp01(1.0 - 6.0 * cv2)
+        keep = keep * keep
+    }
+    return keep * num.clamp01((f64(spp) - 1.0) / 3.0)
+}
+
+// Mix a filtered lobe with the pixel's own value. Returns the share of the
+// filter, so the caller can also update the variance.
+fn settle(film: u64[], at: u64, mut out: u64[], to: u64, sum: u64[], base: u64, scale: vec.V3, mass: f64, own: f64, filter: f64) {
+    k = filter / mass
+    raw = 1.0 - filter
+    out[to] = floatBits(fromBits(film[at]) * raw + fromBits(sum[base]) * scale.x * k)
+    out[to + 1] = floatBits(fromBits(film[at + 1]) * raw + fromBits(sum[base + 1]) * scale.y * k)
+    out[to + 2] = floatBits(fromBits(film[at + 2]) * raw + fromBits(sum[base + 2]) * scale.z * k)
+    out[to + 3] = floatBits(k * k * fromBits(sum[base + 3]) + raw * (raw + 2.0 * k * own) * fromBits(film[at + 3]))
+}
+
+fn squares(film: u64[], at: u64) -> f64 {
+    r = fromBits(film[at])
+    g = fromBits(film[at + 1])
+    b = fromBits(film[at + 2])
+    return r * r + g * g + b * b
+}
+
+// One a-trous step for a pixel that lies on one surface. Diffuse light is
+// divided by its pigment first, glossy light is not. Taps lose weight with
+// their distance in normal, depth, pigment, roughness and, beyond the noise
+// both pixels are known to have, brightness.
+fn refine(film: u64[], plan: u64[], mut out: u64[], to: u64, x: u64, y: u64, pass: u64) {
+    w = plan[0]
+    h = plan[1]
+    p = (y * w + x) * 18
+    rough = fromBits(film[p + 15])
+    if rough < 0.0 && pass >= 2 && pass + 1 < plan[6] {
+        for i in 0..8 { out[to + i] = film[p + i] }
+        return
+    }
+    step = 1 << pass
+    nx = fromBits(film[p + 8])
+    ny = fromBits(film[p + 9])
+    nz = fromBits(film[p + 10])
+    tr = fromBits(film[p + 11])
+    tg = fromBits(film[p + 12])
+    tb = fromBits(film[p + 13])
+    z = fromBits(film[p + 14])
+    second = fromBits(film[p + 16])
+    dr = fromBits(film[p]) / tr
+    dg = fromBits(film[p + 1]) / tg
+    db = fromBits(film[p + 2]) / tb
+    dv = fromBits(film[p + 3])
+    gr = fromBits(film[p + 4])
+    gg = fromBits(film[p + 5])
+    gb = fromBits(film[p + 6])
+    gv = fromBits(film[p + 7])
+    dl = lum(dr * tr, dg * tg, db * tb)
+    gl = lum(gr, gg, gb)
+    pigment = num.max(0.01, lum(tr, tg, tb))
+    // A sharp reflection may only be averaged over the width of its lobe.
+    slope = (fromBits(plan[29]) + fromBits(plan[45])) * 0.5
+    foot = f64(step) * 2.0 * slope * z / f64(h)
+    foot = foot * foot
+    narrow = rough >= 0.0 && rough < 0.5
+    r4 = rough * rough * rough * rough
+    sum = array(8)
+    mass = 0.0
+    own = 0.0
+    glossMass = 0.0
+    glossOwn = 0.0
+    for j in 0..5 {
+        ty = y + j * step
+        if ty >= 2 * step && ty - 2 * step < h {
+            for i in 0..5 {
+                tx = x + i * step
+                if tx >= 2 * step && tx - 2 * step < w {
+                    q = ((ty - 2 * step) * w + tx - 2 * step) * 18
+                    if film[q + 17] == film[p + 17] {
+                        lobe = 1.0
+                        if narrow {
+                            other = fromBits(film[q + 16])
+                            reach = second
+                            if other > 0.0 && (second <= 0.0 || other < second) { reach = other }
+                            if reach > 0.0 {
+                                di = f64(i) - 2.0
+                                dj = f64(j) - 2.0
+                                d2 = (di * di + dj * dj) * foot
+                                c2 = reach * reach * r4
+                                if d2 > 19.0 * c2 { lobe = 0.0 } else {
+                                    lobe = 1.0 / (1.0 + d2 / num.max(1.0e-12, c2))
+                                    lobe = lobe * lobe
+                                }
+                            }
+                        }
+                        a = nx - fromBits(film[q + 8])
+                        b = ny - fromBits(film[q + 9])
+                        c = nz - fromBits(film[q + 10])
+                        ur = fromBits(film[q + 11])
+                        ug = fromBits(film[q + 12])
+                        ub = fromBits(film[q + 13])
+                        uz = fromBits(film[q + 14])
+                        cost = (a * a + b * b + c * c) / (normalSpread() * normalSpread())
+                        cost = cost + num.abs(z - uz) / num.max(0.0001, depthSpread() * f64(step) * num.min(z, uz))
+                        cost = cost + 5.0 * ((tr - ur) * (tr - ur) + (tg - ug) * (tg - ug) + (tb - ub) * (tb - ub))
+                        cost = cost + 3.0 * num.abs(rough - fromBits(film[q + 15]))
+                        if cost < 60.0 {
+                            k = binomial(i) * binomial(j) * num.exp(cost * -0.6931471805599453)
+                            vr = fromBits(film[q])
+                            vg = fromBits(film[q + 1])
+                            vb = fromBits(film[q + 2])
+                            v = fromBits(film[q + 3])
+                            reach = 0.012 + 0.04 * (dl + lum(vr, vg, vb)) + 2.35 * sqrt(v + dv)
+                            vr = vr / ur
+                            vg = vg / ug
+                            vb = vb / ub
+                            a = vr - dr
+                            b = vg - dg
+                            c = vb - db
+                            m = k / (1.0 + (a * a + b * b + c * c) / 3.0 * pigment * pigment / (reach * reach))
+                            if p == q { own = m }
+                            mass = mass + m
+                            sum[0] = floatBits(fromBits(sum[0]) + vr * m)
+                            sum[1] = floatBits(fromBits(sum[1]) + vg * m)
+                            sum[2] = floatBits(fromBits(sum[2]) + vb * m)
+                            sum[3] = floatBits(fromBits(sum[3]) + v * m * m)
+                            if lobe > 0.0 {
+                                vr = fromBits(film[q + 4])
+                                vg = fromBits(film[q + 5])
+                                vb = fromBits(film[q + 6])
+                                v = fromBits(film[q + 7])
+                                reach = 0.012 + 0.04 * (gl + lum(vr, vg, vb)) + 2.35 * sqrt(v + gv)
+                                if rough < 0.0 { reach = num.min(reach, 0.08 + 2.0 * gl + sqrt(gv)) }
+                                a = vr - gr
+                                b = vg - gg
+                                c = vb - gb
+                                m = k * lobe / (1.0 + (a * a + b * b + c * c) / 3.0 / (reach * reach))
+                                if p == q { glossOwn = m }
+                                glossMass = glossMass + m
+                                sum[4] = floatBits(fromBits(sum[4]) + vr * m)
+                                sum[5] = floatBits(fromBits(sum[5]) + vg * m)
+                                sum[6] = floatBits(fromBits(sum[6]) + vb * m)
+                                sum[7] = floatBits(fromBits(sum[7]) + v * m * m)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    trust = protect(squares(film, p) / 3.0, dv, false, rough < 0.0, plan[2])
+    // The pigment scales the variance too: it was measured on exposed light.
+    settle(film, p, mut out, to, sum, 0, vec.V3(tr, tg, tb), mass, own, 1.0 - trust)
+    trust = protect(squares(film, p + 4) / 3.0, gv, false, rough < 0.0, plan[2])
+    settle(film, p + 4, mut out, to + 4, sum, 4, vec.V3(1.0, 1.0, 1.0), glossMass, glossOwn, 1.0 - trust)
+}
+
+// The last step for silhouettes and defocused pixels, which have no single
+// depth or normal. Taps count by how well the rings around both pixels agree.
+fn soften(film: u64[], plan: u64[], mut out: u64[], to: u64, x: u64, y: u64, share: f64) {
+    w = plan[0]
+    h = plan[1]
+    // Both lobes together: rgb, variance and squared length of 7 x 7 pixels.
+    near = array(49 * 5)
+    ring = x >= 3 && x + 3 < w && y >= 3 && y + 3 < h
+    for j in 0..7 {
+        for i in 0..7 {
+            if x + i >= 3 && x + i - 3 < w && y + j >= 3 && y + j - 3 < h {
+                q = ((y + j - 3) * w + x + i - 3) * 18
+                at = (j * 7 + i) * 5
+                for c in 0..4 { near[at + c] = floatBits(fromBits(film[q + c]) + fromBits(film[q + 4 + c])) }
+                near[at + 4] = floatBits(squares(near, at))
+            } else { near[(j * 7 + i) * 5 + 3] = floatBits(-1.0) }
+        }
+    }
+    mid = 24 * 5
+    r = fromBits(near[mid])
+    g = fromBits(near[mid + 1])
+    b = fromBits(near[mid + 2])
+    v = fromBits(near[mid + 3])
+    light = lum(r, g, b)
+    sr = 0.0
+    sg = 0.0
+    sb = 0.0
+    mass = 0.0
+    for j in 0..5 {
+        for i in 0..5 {
+            at = ((j + 1) * 7 + i + 1) * 5
+            tv = fromBits(near[at + 3])
+            if tv >= 0.0 {
+                k = binomial(i) * binomial(j)
+                a = fromBits(near[at]) - r
+                c = fromBits(near[at + 1]) - g
+                d = fromBits(near[at + 2]) - b
+                d2 = a * a + c * c + d * d
+                if ring {
+                    if at != mid {
+                        room = 0.16 + 0.18 * light
+                        excess = num.max(0.0, d2 / (3.0 * (room * room + 9.0 * (v + tv))) - 1.0)
+                        k = k * agreement(near, i, j) / (1.0 + excess * excess)
+                    }
+                } else {
+                    both = lum(fromBits(near[at]), fromBits(near[at + 1]), fromBits(near[at + 2]))
+                    reach = 0.192 + 0.04 * (light + both) + 2.35 * sqrt(v + tv)
+                    k = k / (1.0 + d2 / 3.0 / (reach * reach))
+                }
+                mass = mass + k
+                sr = sr + fromBits(near[at]) * k
+                sg = sg + fromBits(near[at + 1]) * k
+                sb = sb + fromBits(near[at + 2]) * k
+            }
+        }
+    }
+    k = share * (1.0 - protect((r * r + g * g + b * b) / 3.0, v, true, false, plan[2]))
+    out[to] = floatBits(num.mix(r, sr / mass, k))
+    out[to + 1] = floatBits(num.mix(g, sg / mass, k))
+    out[to + 2] = floatBits(num.mix(b, sb / mass, k))
+}
+
+// Compare the eight neighbors of the center with those of tap (i, j).
+fn agreement(near: u64[], i: u64, j: u64) -> f64 {
+    delta = 0.0
+    light = 0.0
+    for n in 0..9 {
+        if n != 4 {
+            p = ((n / 3 + 2) * 7 + n % 3 + 2) * 5
+            q = ((n / 3 + j) * 7 + n % 3 + i) * 5
+            a = fromBits(near[p]) - fromBits(near[q])
+            b = fromBits(near[p + 1]) - fromBits(near[q + 1])
+            c = fromBits(near[p + 2]) - fromBits(near[q + 2])
+            delta = delta + num.max(0.0, a * a + b * b + c * c - 3.0 * (fromBits(near[p + 3]) + fromBits(near[q + 3])))
+            light = light + fromBits(near[p + 4]) + fromBits(near[q + 4])
+        }
+    }
+    r = delta / (0.4704 + 0.14 * light)
+    return 1.0 / (1.0 + r * r)
+}
+
+// Filter one pixel. The last pass writes finished rgb, the others both lobes.
+fn denoise(film: u64[], plan: u64[], mut out: u64[], to: u64, x: u64, y: u64, pass: u64) {
+    p = (y * plan[0] + x) * 18
+    last = pass + 1 == plan[6]
+    share = 0.0
+    if film[p + 17] == mixed() { share = 1.0 }
+    if last && film[p + 17] < mixed() {
+        slope = (fromBits(plan[29]) + fromBits(plan[45])) * 0.5
+        lens = (fromBits(plan[30]) + fromBits(plan[46])) * 0.5
+        focus = (1.0 / fromBits(plan[28]) + 1.0 / fromBits(plan[44])) * 0.5
+        blur = lens * f64(plan[1]) / (2.0 * slope) * num.abs(1.0 / num.max(0.0001, fromBits(film[p + 14])) - focus)
+        blur = num.clamp01((blur - 0.45) / 1.95)
+        share = blur * blur * (3.0 - 2.0 * blur)
+    }
+    if share > 0.0 {
+        if last { soften(film, plan, mut out, to, x, y, share * coverage()) } else {
+            for i in 0..8 { out[to + i] = film[p + i] }
+        }
+        return
+    }
+    if !last {
+        refine(film, plan, mut out, to, x, y, pass)
+        return
+    }
+    both = array(8)
+    refine(film, plan, mut both, 0, x, y, pass)
+    for i in 0..3 { out[to + i] = floatBits(fromBits(both[i]) + fromBits(both[4 + i])) }
+}
+
+// Compute row y of a stage into `out`: stage 0 traces, stage 1 + n runs pass n
+// of the denoiser on `film`.
+fn row(stage: u64, w: u64[], lut: u64[], plan: u64[], digits: u64[], film: u64[], mut out: u64[], base: u64, words: u64, y: u64) {
+    if stage == 0 {
+        s = array(bsdf.size())
+        one = array(16)
+        for x in 0..plan[0] { pixel(w, lut, plan, digits, mut s, mut one, mut out, base + x * words, x, y) }
+    } else {
+        for x in 0..plan[0] { denoise(film, plan, mut out, base + x * words, x, y, stage - 1) }
+    }
+}
+
+// Run a stage over all rows. Worker n of k computes rows n, n + k, n + 2k, ...
+// in its own process and hands them over in a temporary file, so the split
+// never changes a value. This process is worker 0.
+fn spread(stage: u64, w: u64[], lut: u64[], plan: u64[], digits: u64[], film: u64[], mut out: u64[], base: u64, words: u64, jobs: u64) {
+    height = plan[1]
+    span = plan[0] * words
+    count = num64(jobs, height)
+    name = "/tmp/velashot-trace-" + text(host.process()) + "-"
+    pids = array(count)
+    for job in 1..count {
+        pid = host.fork()
+        if pid == i64(0) {
+            rows = (height - job + count - 1) / count
+            part = array(rows * span)
+            for i in 0..rows { row(stage, w, lut, plan, digits, film, mut part, i * span, words, job + i * count) }
+            data = pack(part)
+            host.write(name + text(job), data)
+            host.exit(0)
+        }
+        pids[job] = u64(pid)
+    }
+    y = 0
+    while y < height {
+        row(stage, w, lut, plan, digits, film, mut out, base + y * span, words, y)
+        y = y + count
+    }
+    failed = false
+    for job in 1..count {
+        if !host.wait(i64(pids[job])) { failed = true }
+    }
+    for job in 1..count {
+        if !failed {
+            data = host.read(name + text(job))
+            rows = (height - job + count - 1) / count
+            if data.len != rows * span * 8 { fail("a trace worker wrote a short file") }
+            for i in 0..rows {
+                to = base + (job + i * count) * span
+                from = i * span * 8
+                for k in 0..span { out[to + k] = scan.little64(data, from + k * 8) }
+            }
+        }
+        host.remove(name + text(job))
+    }
+    if failed { fail("a trace worker failed") }
+}
+
+// At least one worker and no more than there are rows.
+fn num64(jobs: u64, height: u64) -> u64 {
+    if jobs > height { return height }
+    if jobs == 0 { return 1 }
+    return jobs
+}
+
+fn pack(words: u64[]) -> u8[] {
+    data = heap(words.len * 8)
+    for i in 0..words.len {
+        n = words[i]
+        for k in 0..8 { data[i * 8 + k] = (n >> (k * 8)) & 255 }
+    }
+    return move data
+}
+
+// Render the world into the canvas through a camera that moves from `open` to
+// `close` while the shutter is open. The result is exposed scene-linear light
+// that does not depend on the number of jobs.
+fn render(mut c: u64[], w: u64[], open: u64[], close: u64[], o: Options, jobs: u64) {
+    if o.spp == 0 { fail("trace.render needs at least one sample per pixel") }
+    if o.denoise > 8 { fail("trace.render denoises in at most 8 passes") }
+    lights = w[7]
+    plan = array(64 + lights * 2)
+    plan[0] = c[0]
+    plan[1] = c[1]
+    plan[2] = o.spp
+    plan[3] = o.bounces
+    plan[4] = o.seed
+    plan[5] = floatBits(o.exposure)
+    plan[6] = o.denoise
+    plan[7] = floatBits(o.envR)
+    plan[8] = floatBits(o.envG)
+    plan[9] = floatBits(o.envB)
+    plan[10] = 3
+    if o.denoise > 0 { plan[10] = 18 }
+    for i in 0..16 {
+        plan[16 + i] = open[i]
+        plan[32 + i] = close[i]
+    }
+    if !(fromBits(open[12]) > 0.0) || !(fromBits(close[12]) > 0.0) { fail("trace.render needs a camera focused in front of its lens") }
+    // Pick lights by the square root of their power, as upstream does.
+    total = 0.0
+    for i in 0..lights {
+        at = w[6] + i * 16
+        total = total + sqrt(fromBits(w[at + 15]) * num.max(0.0, peak(w, at + 12)))
+        plan[65 + i * 2] = floatBits(total)
+    }
+    before = 0.0
+    for i in 0..lights {
+        after = 0.0
+        if total > 0.0 { after = fromBits(plan[65 + i * 2]) / total }
+        plan[64 + i * 2] = floatBits(after - before)
+        plan[65 + i * 2] = floatBits(after)
+        before = after
+    }
+    lut = bsdf.table()
+    digits = net(o.spp)
+    n = c[0] * c[1]
+    if o.denoise == 0 {
+        none = array(0)
+        spread(0, w, lut, plan, digits, none, mut c, 8, 3, jobs)
+        return
+    }
+    none = array(0)
+    film = array(n * 18)
+    spread(0, w, lut, plan, digits, none, mut film, 0, 18, jobs)
+    for pass in 0..o.denoise {
+        if pass + 1 == o.denoise { spread(1 + pass, w, lut, plan, digits, film, mut c, 8, 3, jobs) } else {
+            next = array(n * 8)
+            spread(1 + pass, w, lut, plan, digits, film, mut next, 0, 8, jobs)
+            for i in 0..n {
+                for k in 0..8 { film[i * 18 + k] = next[i * 8 + k] }
+            }
+        }
+    }
+    for i in 8..c.len { c[i] = floatBits(num.clamp(fromBits(c[i]), 0.0, 65000.0)) }
+}

@@ -1,0 +1,316 @@
+// Upstream's film grades on a linear-light canvas.
+//
+// `cinema` develops a scene-linear 3D plate: highlight bloom, cosine-fourth
+// vignette, then the AgX tone curve with a log contrast around middle grey
+// (src/linux/negative.c and src/linux/trace/print.h). `appleDark` finishes a
+// display-referred 2D plate and has no tone curve (src/linux/optics.h).
+//
+// Both leave display-linear Rec.709 values from 0 to 1 in the canvas. Tone
+// mapping is done, so the output step must only apply the sRGB curve and round,
+// which is what canvas.toRgb8 does. Another view transform or a second gamma
+// would be wrong. Run either grade once, after the last scene-linear effect.
+import color
+import num
+
+fn finite(x: f64) -> f64 {
+    // Rejects negatives, NaN and infinities before they spread through a blur.
+    if x > 0.0 && x < 1.0e30 { return x }
+    return 0.0
+}
+
+// The strength of a bloom source of peak m over the threshold and its knee.
+fn excess(m: f64, threshold: f64, knee: f64) -> f64 {
+    soft = num.clamp(m - threshold + knee, 0.0, 2.0 * knee)
+    return num.max(soft * soft / (4.0 * knee + 1.0e-5), m - threshold)
+}
+
+// Blur a w x h plane of rgb triples with a separable Gaussian. The edge pixel
+// continues past the border.
+fn blur(mut plane: u64[], w: u64, h: u64, sigma: f64) {
+    reach = u64(num.ceil(3.0 * sigma))
+    kernel = array(reach + 1)
+    total = 0.0
+    for i in 0..reach + 1 {
+        x = f64(i) / sigma
+        k = num.exp(-0.5 * x * x)
+        kernel[i] = floatBits(k)
+        if i > 0 { k = k * 2.0 }
+        total = total + k
+    }
+    for i in 0..reach + 1 { kernel[i] = floatBits(fromBits(kernel[i]) / total) }
+    line = array((w + h + 2 * reach) * 3)
+    for y in 0..h { smooth(mut plane, mut line, kernel, y * w * 3, 3, w) }
+    for x in 0..w { smooth(mut plane, mut line, kernel, x * 3, w * 3, h) }
+}
+
+// Blur n triples that start at `from` and lie `step` words apart.
+fn smooth(mut plane: u64[], mut line: u64[], kernel: u64[], from: u64, step: u64, n: u64) {
+    reach = kernel.len - 1
+    for i in 0..n + 2 * reach {
+        at = 0
+        if i > reach { at = i - reach }
+        if at >= n { at = n - 1 }
+        for c in 0..3 { line[i * 3 + c] = plane[from + at * step + c] }
+    }
+    for i in 0..n {
+        mid = (i + reach) * 3
+        k = fromBits(kernel[0])
+        r = fromBits(line[mid]) * k
+        g = fromBits(line[mid + 1]) * k
+        b = fromBits(line[mid + 2]) * k
+        for j in 1..reach + 1 {
+            k = fromBits(kernel[j])
+            p = mid + j * 3
+            q = mid - j * 3
+            r = r + (fromBits(line[p]) + fromBits(line[q])) * k
+            g = g + (fromBits(line[p + 1]) + fromBits(line[q + 1])) * k
+            b = b + (fromBits(line[p + 2]) + fromBits(line[q + 2])) * k
+        }
+        at = from + i * step
+        plane[at] = floatBits(r)
+        plane[at + 1] = floatBits(g)
+        plane[at + 2] = floatBits(b)
+    }
+}
+
+// Turn quarter-size highlights into the light they scatter: a core, a wider
+// tail and a warm film stain that follows the tail.
+fn scatter(mut light: u64[], w: u64, h: u64, sigma: f64, bloom: f64, halation: f64) {
+    s = num.clamp(sigma * 0.25, 0.8, 64.0)
+    blur(mut light, w, h, s)
+    tail = array(light.len)
+    for i in 0..light.len { tail[i] = light[i] }
+    blur(mut tail, w, h, s * 1.7320508)
+    for i in 0..w * h {
+        r = fromBits(tail[i * 3])
+        g = fromBits(tail[i * 3 + 1])
+        b = fromBits(tail[i * 3 + 2])
+        stain = (r * 0.55 + g * 0.35 + b * 0.1) * halation
+        light[i * 3] = floatBits((fromBits(light[i * 3]) * 0.55 + r * 0.45) * bloom + stain)
+        light[i * 3 + 1] = floatBits((fromBits(light[i * 3 + 1]) * 0.55 + g * 0.45) * bloom + stain * 0.26)
+        light[i * 3 + 2] = floatBits((fromBits(light[i * 3 + 2]) * 0.55 + b * 0.45) * bloom + stain * 0.08)
+    }
+}
+
+// Read channel `ch` of a w x h plane at fractional pixel coordinates.
+fn tap(plane: u64[], base: u64, w: u64, h: u64, x: f64, y: f64, ch: u64) -> f64 {
+    px = num.clamp(x, 0.0, f64(w - 1))
+    py = num.clamp(y, 0.0, f64(h - 1))
+    i = u64(px)
+    j = u64(py)
+    fx = px - f64(i)
+    fy = py - f64(j)
+    right = i
+    if i + 1 < w { right = i + 1 }
+    below = j
+    if j + 1 < h { below = j + 1 }
+    a = fromBits(plane[base + (j * w + i) * 3 + ch])
+    b = fromBits(plane[base + (j * w + right) * 3 + ch])
+    c = fromBits(plane[base + (below * w + i) * 3 + ch])
+    d = fromBits(plane[base + (below * w + right) * 3 + ch])
+    return num.mix(num.mix(a, b, fx), num.mix(c, d, fx), fy)
+}
+
+// Blur sigma in device pixels for a radius stated at 1080 lines.
+fn deviceSigma(radius: f64, height: u64) -> f64 {
+    return num.clamp(radius, 0.0, 96.0) * 0.5 * f64(height) / 1080.0
+}
+
+fn falloff(vignette: f64) -> f64 {
+    return 1.0 / sqrt(1.0 - num.clamp(vignette, 0.0, 0.9)) - 1.0
+}
+
+fn curve(x: f64) -> f64 {
+    p = 15.5 * x - 40.14
+    p = p * x + 31.96
+    p = p * x - 6.868
+    p = p * x + 0.4298
+    p = p * x + 0.1191
+    return p * x - 0.00232
+}
+
+// One channel of the AgX log encoding. The pivot is ten stops above the floor,
+// which is where middle grey lands.
+fn encodeLog(x: f64, contrast: f64) -> f64 {
+    v = num.clamp01((num.log2(num.max(x, 1.0e-7)) + 12.47393) / 16.5)
+    return num.clamp01((v - 0.6060606060606061) * contrast + 0.6060606060606061)
+}
+
+// Scene-linear to display-linear through AgX.
+fn agx(r: f64, g: f64, b: f64, contrast: f64) -> color.Rgb {
+    x = curve(encodeLog(r * 0.84247906 + g * 0.0784336 + b * 0.07922375, contrast))
+    y = curve(encodeLog(r * 0.04232824 + g * 0.87846864 + b * 0.07916613, contrast))
+    z = curve(encodeLog(r * 0.04237565 + g * 0.0784336 + b * 0.87914297, contrast))
+    red = num.clamp01(x * 1.196879 - y * 0.09802088 - z * 0.09902974)
+    green = num.clamp01(y * 1.151903 - x * 0.05289685 - z * 0.09896118)
+    blue = num.clamp01(z * 1.151074 - x * 0.05297164 - y * 0.09804345)
+    return color.Rgb(num.pow(red, 2.2), num.pow(green, 2.2), num.pow(blue, 2.2))
+}
+
+// Develop a scene-linear plate. A threshold above 1 is in scene-linear light,
+// at or below 1 it is an sRGB code. The radius is in pixels at 1080 lines.
+// Upstream limits: contrast 0.25 to 4, intensity 0 to 4, radius to 96 and
+// vignette (the light lost in the corners) to 0.9.
+fn cinema(mut c: u64[], logContrast: f64, bloomThreshold: f64, bloomIntensity: f64, bloomRadiusPx: f64, vignette: f64) {
+    w = c[0]
+    h = c[1]
+    contrast = 1.0
+    if logContrast > 0.0 { contrast = num.clamp(logContrast, 0.25, 4.0) }
+    bloom = num.clamp(bloomIntensity, 0.0, 4.0)
+    qw = (w + 3) / 4
+    qh = (h + 3) / 4
+    light = array(qw * qh * 3)
+    if bloom > 0.0 {
+        threshold = num.clamp(bloomThreshold, 0.0, 65504.0)
+        knee = threshold * 0.08
+        if threshold <= 1.0 {
+            threshold = color.decode(threshold)
+            knee = threshold * 0.5
+        }
+        knee = num.max(0.0001, knee)
+        if bloomThreshold > 1.0 { threshold = threshold + knee }
+        for j in 0..qh {
+            for i in 0..qw {
+                r = 0.0
+                g = 0.0
+                b = 0.0
+                // Four taps between pixels, each the mean of a 2 x 2 block.
+                for t in 0..4 {
+                    x0 = least(i * 4 + (t & 1) * 2, w - 1)
+                    x1 = least(i * 4 + (t & 1) * 2 + 1, w - 1)
+                    y0 = least(j * 4 + (t & 2), h - 1) * w
+                    y1 = least(j * 4 + (t & 2) + 1, h - 1) * w
+                    m0 = finite(block(c, y0 + x0, y0 + x1, y1 + x0, y1 + x1, 8))
+                    m1 = finite(block(c, y0 + x0, y0 + x1, y1 + x0, y1 + x1, 9))
+                    m2 = finite(block(c, y0 + x0, y0 + x1, y1 + x0, y1 + x1, 10))
+                    m = num.max(m0, num.max(m1, m2))
+                    k = excess(m, threshold, knee) / num.max(1.0e-5, m) * 0.25
+                    r = r + m0 * k
+                    g = g + m1 * k
+                    b = b + m2 * k
+                }
+                at = (j * qw + i) * 3
+                light[at] = floatBits(r)
+                light[at + 1] = floatBits(g)
+                light[at + 2] = floatBits(b)
+            }
+        }
+        scatter(mut light, qw, qh, deviceSigma(bloomRadiusPx, h), bloom, 0.0)
+    }
+    aspect = f64(w) / f64(h)
+    edge = falloff(vignette)
+    for y in 0..h {
+        v = (f64(y) + 0.5) / f64(h) - 0.5
+        for x in 0..w {
+            at = 8 + (y * w + x) * 3
+            r = finite(fromBits(c[at]))
+            g = finite(fromBits(c[at + 1]))
+            b = finite(fromBits(c[at + 2]))
+            if bloom > 0.0 {
+                a = (f64(x) + 0.5) * 0.25 - 0.5
+                d = (f64(y) + 0.5) * 0.25 - 0.5
+                r = r + tap(light, 0, qw, qh, a, d, 0)
+                g = g + tap(light, 0, qw, qh, a, d, 1)
+                b = b + tap(light, 0, qw, qh, a, d, 2)
+            }
+            u = ((f64(x) + 0.5) / f64(w) - 0.5) * aspect
+            gain = 1.0 / (1.0 + edge * (u * u + v * v) * 4.0 / (1.0 + aspect * aspect))
+            gain = gain * gain
+            out = agx(r * gain, g * gain, b * gain, contrast)
+            c[at] = floatBits(out.r)
+            c[at + 1] = floatBits(out.g)
+            c[at + 2] = floatBits(out.b)
+        }
+    }
+}
+
+fn least(a: u64, b: u64) -> u64 {
+    if a < b { return a }
+    return b
+}
+
+fn block(c: u64[], p: u64, q: u64, r: u64, s: u64, ch: u64) -> f64 {
+    return (fromBits(c[p * 3 + ch]) + fromBits(c[q * 3 + ch]) + fromBits(c[r * 3 + ch]) + fromBits(c[s * 3 + ch])) * 0.25
+}
+
+// Upstream's 32-bit integer hash. Film grain reproduces its pattern.
+fn hash32(n: u64) -> u64 {
+    x = n & 0xFFFFFFFF
+    x = ((x ^ (x >> 16)) * 0x7FEB352D) & 0xFFFFFFFF
+    x = ((x ^ (x >> 15)) * 0x846CA68B) & 0xFFFFFFFF
+    return x ^ (x >> 16)
+}
+
+fn noise(x: u64, y: u64, seed: u64) -> f64 {
+    return f64(hash32(x + hash32(y + seed)) >> 8) / 16777216.0
+}
+
+// Upstream's apple_dark preset for an interface film: threshold 0.62, bloom
+// 0.12 with a 30 pixel radius, halation 0.04, 0.4 pixels of chromatic
+// aberration, a cool ambient pool behind the subject, vignette 0.22 and grain
+// 0.012. Values above 1 clip first, as the plate is display-referred.
+fn appleDark(mut c: u64[]) {
+    w = c[0]
+    h = c[1]
+    source = array(w * h * 3)
+    for i in 0..source.len { source[i] = floatBits(num.clamp01(finite(fromBits(c[i + 8])))) }
+    qw = (w + 3) / 4
+    qh = (h + 3) / 4
+    light = array(qw * qh * 3)
+    threshold = color.decode(0.62)
+    knee = threshold * 0.5
+    for y in 0..h {
+        for x in 0..w {
+            at = (y * w + x) * 3
+            r = fromBits(source[at])
+            g = fromBits(source[at + 1])
+            b = fromBits(source[at + 2])
+            m = num.max(r, num.max(g, b))
+            // Partial cells at the right and bottom edges still divide by 16.
+            k = excess(m, threshold, knee) / num.max(1.0e-5, m) * 0.0625
+            cell = (y / 4 * qw + x / 4) * 3
+            light[cell] = floatBits(fromBits(light[cell]) + r * k)
+            light[cell + 1] = floatBits(fromBits(light[cell + 1]) + g * k)
+            light[cell + 2] = floatBits(fromBits(light[cell + 2]) + b * k)
+        }
+    }
+    scatter(mut light, qw, qh, deviceSigma(30.0, h), 0.12, 0.04)
+    ambient = color.srgb(20, 24, 32)
+    aspect = f64(w) / f64(h)
+    edge = falloff(0.22)
+    shift = 0.4 * f64(h) / 1080.0
+    for y in 0..h {
+        v = (f64(y) + 0.5) / f64(h) - 0.5
+        for x in 0..w {
+            at = (y * w + x) * 3
+            u = ((f64(x) + 0.5) / f64(w) - 0.5) * aspect
+            d2 = u * u + v * v
+            r2 = d2 * 4.0 / (1.0 + aspect * aspect)
+            offset = shift * r2 / num.max(0.000001, sqrt(d2))
+            r = tap(source, 0, w, h, f64(x) - u * offset, f64(y) - v * offset, 0)
+            g = fromBits(source[at + 1])
+            b = tap(source, 0, w, h, f64(x) + u * offset, f64(y) + v * offset, 2)
+            dv = v + 0.12
+            pool = num.exp((0.0 - u * u - dv * dv) / (0.85 * 0.85))
+            r = r + ambient.r * pool * (1.0 - r)
+            g = g + ambient.g * pool * (1.0 - g)
+            b = b + ambient.b * pool * (1.0 - b)
+            a = (f64(x) + 0.5) * 0.25 - 0.5
+            d = (f64(y) + 0.5) * 0.25 - 0.5
+            gain = 1.0 / (1.0 + edge * r2)
+            gain = gain * gain
+            r = color.encode((r + tap(light, 0, qw, qh, a, d, 0)) * gain)
+            g = color.encode((g + tap(light, 0, qw, qh, a, d, 1)) * gain)
+            b = color.encode((b + tap(light, 0, qw, qh, a, d, 2)) * gain)
+            fine = noise(x, y, 0) + noise(x, y, 0x9E3779B9) - 1.0
+            clump = noise(x, y, 0x85EBCA6B) + noise(x + 1, y, 0x85EBCA6B) + noise(x, y + 1, 0x85EBCA6B) + noise(x + 1, y + 1, 0x85EBCA6B)
+            l = r * 0.2126 + g * 0.7152 + b * 0.0722
+            s = num.clamp01(l * 5.0)
+            s = s * s * (3.0 - 2.0 * s)
+            grain = (fine * 0.75 + (clump * 0.5 - 1.0) * 1.05) * 0.012 * (1.0 - l * l) * (0.4 + 0.6 * s)
+            c[at + 8] = floatBits(color.decode(num.clamp01(r + grain)))
+            c[at + 9] = floatBits(color.decode(num.clamp01(g + grain)))
+            c[at + 10] = floatBits(color.decode(num.clamp01(b + grain)))
+        }
+    }
+}

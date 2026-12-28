@@ -1,0 +1,417 @@
+// ITU-R BS.1770-4 loudness, 4x oversampled true peak and the mastering chain
+// built on both. Ported from Blood's pkg/audio/dsp/dynamics.blood.
+//
+// A track is a u64[]: frame count, sample rate, six zero words, then
+// interleaved stereo doubles. Levels are LUFS, dBTP and decibels.
+import num
+
+struct Biquad {
+    b0: f64
+    b1: f64
+    b2: f64
+    a1: f64
+    a2: f64
+}
+
+// Round to the nearest f32, ties to even. Upstream stores samples and levels as
+// f32, so rounding at the same points reproduces its values. Adding a number
+// 2^29 times larger pushes the low bits out of the significand.
+fn single(x: f64) -> f64 {
+    exponent = floatBits(x) & 0x7FF0000000000000
+    if exponent == 0x7FF0000000000000 { return x }
+    // The spacing of f32 stops shrinking below 2^-126.
+    if exponent < 0x3810000000000000 { exponent = 0x3810000000000000 }
+    large = fromBits((exponent + 0x01D0000000000000) | 0x0008000000000000)
+    return (x + large) - large
+}
+
+fn finite(x: f64) -> bool {
+    return (floatBits(x) & 0x7FF0000000000000) != 0x7FF0000000000000
+}
+
+// Amplitude to decibels with upstream's floor of -120.
+fn level(amplitude: f64) -> f64 {
+    if amplitude > 1.0e-6 { return 20.0 * num.log10(amplitude) }
+    return -120.0
+}
+
+fn amplitude(db: f64) -> f64 {
+    return num.pow(10.0, db / 20.0)
+}
+
+// K-weighting, stage one: the high shelf that models the head. The standard
+// tabulates 48 kHz. Other rates transform the same analog prototype.
+fn shelf(rate: u64) -> Biquad {
+    if rate == 48000 {
+        return Biquad(1.53512485958697, -2.69169618940638, 1.19839281085285, -1.69065929318241, 0.73248077421585)
+    }
+    k = num.tan(num.pi() * 1681.974450955533 / f64(rate))
+    q = 0.7071752369554196
+    high = amplitude(3.999843853973347)
+    band = num.pow(high, 0.4996667741545416)
+    a0 = 1.0 + k / q + k * k
+    b0 = (high + band * k / q + k * k) / a0
+    b1 = 2.0 * (k * k - high) / a0
+    b2 = (high - band * k / q + k * k) / a0
+    return Biquad(b0, b1, b2, 2.0 * (k * k - 1.0) / a0, (1.0 - k / q + k * k) / a0)
+}
+
+// K-weighting, stage two: the low-frequency roll-off.
+fn rolloff(rate: u64) -> Biquad {
+    if rate == 48000 { return Biquad(1.0, -2.0, 1.0, -1.99004745483398, 0.99007225036621) }
+    k = num.tan(num.pi() * 38.13547087602444 / f64(rate))
+    q = 0.5003270373238773
+    a0 = 1.0 + k / q + k * k
+    return Biquad(1.0 / a0, -2.0 / a0, 1.0 / a0, 2.0 * (k * k - 1.0) / a0, (1.0 - k / q + k * k) / a0)
+}
+
+// Add one channel's K-weighted power to the running sum for each frame.
+fn weigh(mut power: u64[], t: u64[], channel: u64) {
+    s = shelf(t[1])
+    r = rolloff(t[1])
+    s1 = 0.0
+    s2 = 0.0
+    r1 = 0.0
+    r2 = 0.0
+    for i in 0..t[0] {
+        x = fromBits(t[8 + 2 * i + channel])
+        y = s.b0 * x + s1
+        s1 = s.b1 * x - s.a1 * y + s2
+        s2 = s.b2 * x - s.a2 * y
+        z = r.b0 * y + r1
+        r1 = r.b1 * y - r.a1 * z + r2
+        r2 = r.b2 * y - r.a2 * z
+        power[i] = floatBits(fromBits(power[i]) + z * z)
+    }
+}
+
+// K-weighted power of both channels, one double for each frame.
+fn weighted(t: u64[]) -> u64[] {
+    power = array(t[0])
+    weigh(mut power, t, 0)
+    weigh(mut power, t, 1)
+    return move power
+}
+
+// 100 ms, the step between gating blocks.
+fn hop(rate: u64) -> u64 {
+    if rate < 10 { return 1 }
+    return rate / 10
+}
+
+// Mean power of gating block i: four hops, or everything in a shorter track.
+fn blockPower(hops: vector, i: u64) -> f64 {
+    if hops.len >= 4 {
+        return (fromBits(hops[i]) + fromBits(hops[i + 1]) + fromBits(hops[i + 2]) + fromBits(hops[i + 3])) * 0.25
+    }
+    sum = 0.0
+    for h in hops { sum = sum + fromBits(h) }
+    return sum / f64(hops.len)
+}
+
+fn meanAbove(hops: vector, blocks: u64, gate: f64) -> f64 {
+    sum = 0.0
+    count = 0
+    for i in 0..blocks {
+        z = blockPower(hops, i)
+        if z > gate {
+            sum = sum + z
+            count = count + 1
+        }
+    }
+    if count == 0 { return 0.0 }
+    return sum / f64(count)
+}
+
+// Integrated loudness from 100 ms hop powers: 400 ms blocks with 75% overlap,
+// an absolute gate at -70 LUFS and a relative gate 10 LU below what passes it.
+fn gated(hops: vector) -> f64 {
+    if hops.len == 0 { return -120.0 }
+    blocks = 1
+    if hops.len >= 4 { blocks = hops.len - 3 }
+    absolute = num.pow(10.0, (-70.0 + 0.691) / 10.0)
+    loud = meanAbove(hops, blocks, absolute)
+    if loud == 0.0 { return -120.0 }
+    kept = meanAbove(hops, blocks, num.max(absolute, loud * 0.1))
+    if kept == 0.0 { return -120.0 }
+    return -0.691 + 10.0 * num.log10(kept)
+}
+
+// Loudness of a per-frame power. A trailing part of a hop counts only when the
+// track holds no complete hop.
+fn loudnessOf(power: u64[], rate: u64) -> f64 {
+    size = hop(rate)
+    hops = vector(power.len / size + 1)
+    sum = 0.0
+    count = 0
+    for p in power {
+        sum = sum + fromBits(p)
+        count = count + 1
+        if count == size {
+            push(mut hops, floatBits(sum / f64(size)))
+            sum = 0.0
+            count = 0
+        }
+    }
+    if hops.len == 0 && count > 0 { push(mut hops, floatBits(sum / f64(count))) }
+    return gated(hops)
+}
+
+// Integrated loudness in LUFS. Silence reads -120. A track under 400 ms is one
+// block, as upstream has it, where the standard leaves it undefined.
+fn integrated(t: u64[]) -> f64 {
+    power = weighted(t)
+    return loudnessOf(power, t[1])
+}
+
+// The three filters that interpolate between two samples, a quarter, a half and
+// three quarters of the way. x[n + 11] is the newest of the twelve samples.
+fn quarter(x: u64[], n: u64) -> f64 {
+    a = fromBits(x[n + 11]) * -0.001222644522 + fromBits(x[n + 10]) * 0.006816039766 + fromBits(x[n + 9]) * -0.021591465532
+    b = fromBits(x[n + 8]) * 0.055688593945 + fromBits(x[n + 7]) * -0.144771881999 + fromBits(x[n + 6]) * 0.879320459384
+    c = fromBits(x[n + 5]) * 0.304509200873 + fromBits(x[n + 4]) * -0.116300742968 + fromBits(x[n + 3]) * 0.056051316162
+    d = fromBits(x[n + 2]) * -0.025776200864 + fromBits(x[n + 1]) * 0.009960170894 + fromBits(x[n]) * -0.002682845139
+    return num.abs(a + b + c + d)
+}
+
+fn half(x: u64[], n: u64) -> f64 {
+    a = fromBits(x[n + 11]) * -0.000877961502 + fromBits(x[n + 10]) * 0.006791864312 + fromBits(x[n + 9]) * -0.023533827844
+    b = fromBits(x[n + 8]) * 0.062718685021 + fromBits(x[n + 7]) * -0.158411792641 + fromBits(x[n + 6]) * 0.601494718666
+    c = fromBits(x[n + 5]) * 0.649321430256 + fromBits(x[n + 4]) * -0.200498239555 + fromBits(x[n + 3]) * 0.095047075585
+    d = fromBits(x[n + 2]) * -0.044799060729 + fromBits(x[n + 1]) * 0.018304088323 + fromBits(x[n]) * -0.005556979892
+    return num.abs(a + b + c + d)
+}
+
+fn threeQuarters(x: u64[], n: u64) -> f64 {
+    a = fromBits(x[n + 10]) * 0.003248952176 + fromBits(x[n + 9]) * -0.012621257018
+    b = fromBits(x[n + 8]) * 0.035163408029 + fromBits(x[n + 7]) * -0.088115830511 + fromBits(x[n + 6]) * 0.271476819982
+    c = fromBits(x[n + 5]) * 0.913892583989 + fromBits(x[n + 4]) * -0.175934354797 + fromBits(x[n + 3]) * 0.080460957033
+    d = fromBits(x[n + 2]) * -0.038569045286 + fromBits(x[n + 1]) * 0.016517717384 + fromBits(x[n]) * -0.005519950981
+    return num.abs(a + b + c + d)
+}
+
+// Raise each frame's peak to the largest of one channel's sample and its three
+// interpolated values. Frames past the end of the track read as silence.
+fn raise(mut peak: u64[], t: u64[], channel: u64) {
+    line = array(peak.len + 11)
+    for i in 0..t[0] { line[i + 11] = t[8 + 2 * i + channel] }
+    for i in 0..peak.len {
+        top = num.max(fromBits(peak[i]), num.abs(fromBits(line[i + 11])))
+        top = num.max(top, quarter(line, i))
+        top = num.max(top, half(line, i))
+        peak[i] = floatBits(num.max(top, threeQuarters(line, i)))
+    }
+}
+
+// Oversampled peak amplitude of each frame, followed by `extra` frames in which
+// the interpolation filter rings out.
+fn peaks(t: u64[], extra: u64) -> u64[] {
+    peak = array(t[0] + extra)
+    raise(mut peak, t, 0)
+    raise(mut peak, t, 1)
+    return move peak
+}
+
+// True peak in dBTP. Silence reads -120.
+fn truePeak(t: u64[]) -> f64 {
+    peak = peaks(t, 0)
+    top = 0.0
+    for p in peak { top = num.max(top, fromBits(p)) }
+    return level(top)
+}
+
+// Turn the gain each step needs into a smooth envelope that never exceeds it.
+// Output i covers inputs i to i + ahead - 1: their minimum, a slow release and
+// two moving averages of `width`, which together stay inside the lookahead.
+fn smooth(need: u64[], ahead: u64, width: u64, release: f64) -> u64[] {
+    out = array(need.len + 1 - ahead)
+    // Indices whose needs increase, so the front is the window's minimum.
+    queue = array(need.len)
+    head = 0
+    tail = 0
+    first = array(width)
+    second = array(width)
+    sum1 = 0.0
+    sum2 = 0.0
+    held = 1.0
+    scale = 1.0 / f64(width)
+    for step in 0..need.len {
+        if tail > head && queue[head] + ahead <= step { head = head + 1 }
+        while tail > head && fromBits(need[queue[tail - 1]]) >= fromBits(need[step]) { tail = tail - 1 }
+        queue[tail] = step
+        tail = tail + 1
+        if step + 1 >= ahead {
+            i = step + 1 - ahead
+            low = fromBits(need[queue[head]])
+            if i == 0 {
+                held = low
+                for k in 0..width {
+                    first[k] = floatBits(low)
+                    second[k] = floatBits(low)
+                }
+                sum1 = low * f64(width)
+                sum2 = low * f64(width)
+            } else if low < held {
+                held = low
+            } else {
+                held = low + release * (held - low)
+            }
+            slot = i % width
+            sum1 = sum1 - fromBits(first[slot]) + held
+            first[slot] = floatBits(held)
+            mean = sum1 * scale
+            sum2 = sum2 - fromBits(second[slot]) + mean
+            second[slot] = floatBits(mean)
+            if (i & 4095) == 4095 {
+                // Add the windows up again so rounding cannot accumulate.
+                sum1 = 0.0
+                sum2 = 0.0
+                for k in 0..width {
+                    sum1 = sum1 + fromBits(first[k])
+                    sum2 = sum2 + fromBits(second[k])
+                }
+            }
+            out[i] = floatBits(num.clamp01(sum2 * scale))
+        }
+    }
+    return move out
+}
+
+// Gain that brings each scaled peak down to the ceiling.
+fn needed(peak: u64[], extra: u64, gain: f64, ceiling: f64) -> u64[] {
+    need = array(peak.len + extra)
+    for i in 0..need.len {
+        need[i] = floatBits(1.0)
+        if i < peak.len {
+            top = fromBits(peak[i]) * gain
+            if top > ceiling { need[i] = floatBits(ceiling / top) }
+        }
+    }
+    return move need
+}
+
+// Lookahead of the limiter in frames, 4 ms at 48 kHz.
+fn lookahead() -> u64 {
+    return 192
+}
+
+// Apply `gain` to a track, then limit its true peak to an amplitude. `peak` must
+// come from peaks(t, lookahead() - 1). The result replaces the samples of `out`.
+fn limit(t: u64[], peak: u64[], gain: f64, ceiling: f64, mut out: u64[]) {
+    need = needed(peak, 0, gain, ceiling)
+    envelope = smooth(need, lookahead(), 90, num.exp(-1.0 / (0.09 * f64(t[1]))))
+    for i in 0..t[0] {
+        g = fromBits(envelope[i])
+        at = 8 + 2 * i
+        out[at] = floatBits(single(fromBits(t[at]) * gain * g))
+        out[at + 1] = floatBits(single(fromBits(t[at + 1]) * gain * g))
+    }
+}
+
+// Predicted loudness after `gain` and the limiter, from the largest peak and the
+// mean power of every 16 frames.
+fn predict(peak: u64[], power: u64[], frames: u64, rate: u64, gain: f64, ceiling: f64) -> f64 {
+    need = needed(peak, 11, gain, ceiling)
+    envelope = smooth(need, 12, 6, num.exp(-16.0 / (0.09 * f64(rate))))
+    size = hop(rate)
+    hops = vector(frames / size + 1)
+    sum = 0.0
+    count = 0
+    for b in 0..power.len {
+        g = fromBits(envelope[b])
+        each = fromBits(power[b]) * (gain * gain) * g * g
+        left = 16
+        if frames - 16 * b < 16 { left = frames - 16 * b }
+        while left > 0 {
+            take = left
+            if size - count < take { take = size - count }
+            sum = sum + each * f64(take)
+            count = count + take
+            left = left - take
+            if count == size {
+                push(mut hops, floatBits(sum / f64(size)))
+                sum = 0.0
+                count = 0
+            }
+        }
+    }
+    if hops.len == 0 && count > 0 { push(mut hops, floatBits(sum / f64(count))) }
+    return gated(hops)
+}
+
+// The gain search stays between a 60 dB cut and a 24 dB boost, so a track that
+// holds only a faint floor never becomes loud hiss.
+fn bounded(db: f64) -> f64 {
+    return num.clamp(db, -60.0, 24.0)
+}
+
+// The drive in decibels that reaches the target according to predict().
+fn search(t: u64[], peak: u64[], power: u64[], start: f64, target: f64, ceiling: f64) -> f64 {
+    frames = t[0]
+    blocks = (frames + 15) / 16
+    blockPeak = array(blocks)
+    blockMean = array(blocks)
+    for b in 0..blocks {
+        stop = 16 * b + 16
+        if stop > frames { stop = frames }
+        top = 0.0
+        sum = 0.0
+        for i in 16 * b..stop {
+            top = num.max(top, fromBits(peak[i]))
+            sum = sum + fromBits(power[i])
+        }
+        blockPeak[b] = floatBits(top)
+        blockMean[b] = floatBits(sum / f64(stop - 16 * b))
+    }
+    drive = start
+    previous = -120.0
+    for round in 0..6 {
+        got = single(predict(blockPeak, blockMean, frames, t[1], amplitude(drive), ceiling))
+        error = target - got
+        if num.abs(error) <= 0.02 { return drive }
+        // The limiter is absorbing the extra gain.
+        if round > 0 && error > 0.0 && got - previous < 0.01 { return drive }
+        previous = got
+        next = bounded(drive + error)
+        if next == drive { return drive }
+        drive = next
+    }
+    return drive
+}
+
+// Bring a track to `lufs` with its true peak at or under `ceilingDbtp`. A track
+// that reads as silent stays as it is.
+fn master(mut t: u64[], lufs: f64, ceilingDbtp: f64) {
+    target = single(lufs)
+    top = single(ceilingDbtp)
+    power = weighted(t)
+    measured = single(loudnessOf(power, t[1]))
+    if measured <= -100.0 { return }
+    peak = peaks(t, lookahead() - 1)
+    ceiling = num.clamp(amplitude(top - 0.1), 0.01, 0.995)
+    drive = search(t, peak, power, bounded(single(target - measured)), target, ceiling)
+
+    work = array(t.len)
+    work[0] = t[0]
+    work[1] = t[1]
+    previous = -120.0
+    reached = top
+    pass = 0
+    // Render, measure the result and correct the drive at most twice.
+    while pass < 3 {
+        limit(t, peak, amplitude(drive), ceiling, mut work)
+        got = single(integrated(work))
+        reached = single(truePeak(work))
+        error = target - got
+        next = bounded(drive + error)
+        close = num.abs(error) <= 0.05 && reached <= top
+        stuck = pass > 0 && error > 0.0 && got - previous < 0.02
+        if close || stuck || next == drive { pass = 3 }
+        previous = got
+        drive = next
+        pass = pass + 1
+    }
+    trim = 1.0
+    if reached > top { trim = single(amplitude(top - reached - 0.05)) }
+    for i in 8..t.len { t[i] = floatBits(single(fromBits(work[i]) * trim)) }
+}

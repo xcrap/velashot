@@ -1,0 +1,393 @@
+// The layered surface of upstream's CPU path tracer (src/linux/trace/bsdf.c):
+// a GGX base over a diffuse substrate, metals and a clearcoat. Sampling,
+// density and evaluation share one visible normal distribution.
+//
+// `setup` turns a material, a shading normal and a view direction into a
+// surface, a u64[] of size() words. `eval` and `sample` then take directions
+// in world space. Record fields cannot nest, so the surface is a flat arena:
+//
+//   0 tangent x   3 tangent y   6 normal   9 local view
+//  12 diffuse color   15 base f0   18 base energy boost   21 substrate
+//  24 light left under the coat   27 dielectric f0   28 grazing tail
+//  29 dielectric tail   30 base alpha   31 coat alpha   32 coat weight
+//  33 coat boost   34 1 / coat ior   35 base lobe share   36 coat lobe share
+//  37 base and 38 coat masking of the view over four times its cosine
+import num
+import vec
+
+// BSDF times cosine, split into the diffuse and glossy lobes, and the density
+// of `sample` per unit solid angle.
+struct Value {
+    dr: f64
+    dg: f64
+    db: f64
+    sr: f64
+    sg: f64
+    sb: f64
+    pdf: f64
+}
+
+struct Pair {
+    a: f64
+    b: f64
+}
+
+fn size() -> u64 {
+    return 48
+}
+
+fn rows() -> u64 {
+    return 28
+}
+
+fn sat(x: f64) -> f64 {
+    if x > 0.0 {
+        if x < 1.0 { return x }
+        return 1.0
+    }
+    return 0.0
+}
+
+fn peak(r: f64, g: f64, b: f64) -> f64 {
+    return num.max(r, num.max(g, b))
+}
+
+// Unpolarized Fresnel reflectance. eta is the ratio of the incident to the
+// transmitted index, so eta < 1 enters the denser side.
+fn fresnel(cosine: f64, eta: f64) -> f64 {
+    k = 1.0 - eta * eta * (1.0 - cosine * cosine)
+    if k <= 0.0 { return 1.0 }
+    t = sqrt(k)
+    s = (eta * cosine - t) / (eta * cosine + t)
+    p = (eta * t - cosine) / (eta * t + cosine)
+    return 0.5 * (s * s + p * p)
+}
+
+fn normalReflectance(ior: f64) -> f64 {
+    r = (1.0 - ior) / (1.0 + ior)
+    return r * r
+}
+
+// Smith masking for one direction of an isotropic GGX surface.
+fn smith(z: f64, alpha: f64) -> f64 {
+    return 2.0 * z / num.max(1.0e-7, z + sqrt((1.0 - z * z) * alpha * alpha + z * z))
+}
+
+// GGX normal distribution at the cosine of the half vector.
+fn ggx(hz: f64, alpha: f64) -> f64 {
+    a2 = alpha * alpha
+    k = (1.0 - hz * hz) + hz * hz * a2
+    return a2 / (3.141592653589793 * k * k)
+}
+
+// The point at a turns and radius sqrt(b) of the unit disk. One reduction to an
+// eighth of a turn serves both coordinates, which are good to 1e-11.
+fn disk(a: f64, b: f64) -> Pair {
+    q = u64(a * 4.0 + 0.5)
+    r = (a * 4.0 - f64(q)) * 1.5707963267948966
+    z = r * r
+    s = 1.6059043836821613e-10 * z - 2.505210838544172e-8
+    s = s * z + 2.7557319223985893e-6
+    s = s * z - 1.984126984126984e-4
+    s = s * z + 8.333333333333333e-3
+    s = s * z - 0.16666666666666666
+    s = r + r * z * s
+    c = 2.08767569878681e-9 * z - 2.755731922398589e-7
+    c = c * z + 2.48015873015873e-5
+    c = c * z - 1.388888888888889e-3
+    c = c * z + 4.1666666666666664e-2
+    c = c * z - 0.5
+    c = 1.0 + z * c
+    k = sqrt(b)
+    if q & 1 == 1 {
+        t = c
+        c = 0.0 - s
+        s = t
+    }
+    if q & 2 == 2 { k = 0.0 - k }
+    return Pair(c * k, s * k)
+}
+
+// Draw a visible normal for the local view v and mirror v about it.
+fn mirror(v: vec.V3, alpha: f64, a: f64, b: f64) -> vec.V3 {
+    spot = disk(a, b)
+    px = spot.a
+    py = spot.b
+    w = vec.unit(vec.V3(v.x * alpha, v.y * alpha, v.z))
+    t = vec.V3(1.0, 0.0, 0.0)
+    if w.z < 0.99999 { t = vec.unit(vec.V3(0.0 - w.y, w.x, 0.0)) }
+    s = vec.cross(w, t)
+    q = sqrt(sat(1.0 - px * px))
+    py = q + (py - q) * 0.5 * (1.0 + w.z)
+    pz = sqrt(sat(1.0 - px * px - py * py))
+    hx = t.x * px + s.x * py + w.x * pz
+    hy = t.y * px + s.y * py + w.y * pz
+    hz = t.z * px + s.z * py + w.z * pz
+    h = vec.unit(vec.V3(hx * alpha, hy * alpha, num.max(0.0, hz)))
+    k = 2.0 * vec.dot(v, h)
+    return vec.V3(h.x * k - v.x, h.y * k - v.y, h.z * k - v.z)
+}
+
+fn reverse9(n: u64) -> u64 {
+    x = n
+    r = 0
+    for i in 0..9 {
+        r = (r << 1) | (x & 1)
+        x = x >> 1
+    }
+    return r
+}
+
+// The share of light a white GGX lobe reflects, without and with the Schlick
+// (1 - v.h)^5 factor, over sqrt(view cosine) and roughness. Build it once per
+// render: 28 x 28 cells of 512 samples each.
+fn table() -> u64[] {
+    n = rows()
+    lut = array(n * n * 2)
+    for j in 0..n {
+        rough = f64(j) / 27.0
+        alpha = num.max(0.0004, rough * rough)
+        for i in 0..n {
+            u = f64(i) / 27.0
+            z = num.max(0.0001, u * u)
+            v = vec.V3(0.0, sqrt(1.0 - z * z), z)
+            plain = 0.0
+            tail = 0.0
+            for k in 0..512 {
+                d = mirror(v, alpha, (f64(k) + 0.5) / 512.0, (f64(reverse9(k)) + 0.5) / 512.0)
+                if d.z > 0.0 {
+                    h = vec.unit(vec.add(v, d))
+                    m = 1.0 - sat(vec.dot(v, h))
+                    g = smith(d.z, alpha)
+                    plain = plain + g
+                    tail = tail + g * m * m * m * m * m
+                }
+            }
+            lut[(j * n + i) * 2] = floatBits(plain / 512.0)
+            lut[(j * n + i) * 2 + 1] = floatBits(tail / 512.0)
+        }
+    }
+    return move lut
+}
+
+fn energy(lut: u64[], z: f64, rough: f64) -> Pair {
+    x = sqrt(sat(z)) * 27.0
+    y = sat(rough) * 27.0
+    i = u64(x)
+    j = u64(y)
+    if i > 26 { i = 26 }
+    if j > 26 { j = 26 }
+    fx = x - f64(i)
+    fy = y - f64(j)
+    p = (j * 28 + i) * 2
+    a = fromBits(lut[p]) * (1.0 - fx) + fromBits(lut[p + 2]) * fx
+    b = fromBits(lut[p + 56]) * (1.0 - fx) + fromBits(lut[p + 58]) * fx
+    c = fromBits(lut[p + 1]) * (1.0 - fx) + fromBits(lut[p + 3]) * fx
+    d = fromBits(lut[p + 57]) * (1.0 - fx) + fromBits(lut[p + 59]) * fx
+    return Pair(a + (b - a) * fy, c + (d - c) * fy)
+}
+
+// The share of diffuse light that the coat reflects back down from inside.
+fn trapped(ior: f64) -> f64 {
+    hemi = num.max(0.0, num.log((10893.0 * ior - 1438.2) / (10212.0 * ior + 1.0 - 774.4 * ior * ior)))
+    return 1.0 - (1.0 - hemi) / (ior * ior)
+}
+
+// Fill the surface s. `m` is a material's word offset in the world w, n the
+// shading normal on the side of the view and v the unit direction back along
+// the ray.
+fn setup(mut s: u64[], lut: u64[], w: u64[], m: u64, n: vec.V3, v: vec.V3) {
+    x = vec.V3(0.0, n.z, 0.0 - n.y)
+    if num.abs(n.y) < 0.99 { x = vec.V3(n.z, 0.0, 0.0 - n.x) }
+    x = vec.unit(x)
+    y = vec.cross(n, x)
+    vec.store(mut s, 0, x)
+    vec.store(mut s, 3, y)
+    vec.store(mut s, 6, n)
+    vz = num.max(0.00001, vec.dot(v, n))
+    vec.store(mut s, 9, vec.V3(vec.dot(v, x), vec.dot(v, y), vz))
+    metal = fromBits(w[m + 3])
+    rough = fromBits(w[m + 4])
+    ior = fromBits(w[m + 5])
+    coat = fromBits(w[m + 6])
+    coatRough = fromBits(w[m + 7])
+    coatIor = fromBits(w[m + 8])
+    alpha = rough * rough
+    if coat > 0.0 {
+        r2 = coatRough * coatRough
+        alpha = sqrt(num.min(1.0, alpha * alpha + 2.0 * coat * r2 * r2))
+    }
+    lobe = num.max(0.0004, alpha)
+    f0d = num.mix(normalReflectance(ior), normalReflectance(ior / coatIor), coat)
+    if coat <= 0.0 { f0d = normalReflectance(ior) }
+    f0d = num.min(1.0, f0d)
+    tailD = sat(25.0 * f0d)
+    tail = num.mix(tailD, 1.0, metal)
+    e = energy(lut, vz, sqrt(alpha))
+    gain = (1.0 - e.a) / num.max(0.0001, e.a)
+    boostD = 1.0 + f0d * gain
+    albedoD = boostD * (f0d * e.a + (1.0 - f0d) * tailD * e.b)
+    s[27] = floatBits(f0d)
+    s[28] = floatBits(tail)
+    s[29] = floatBits(tailD)
+    s[30] = floatBits(lobe)
+    s[37] = floatBits(smith(vz, lobe) / (4.0 * vz))
+    s[32] = floatBits(coat)
+    refl = 0.0
+    inner = 0.0
+    direct = 0.0
+    gloss = num.max(0.0004, coatRough * coatRough)
+    if coat > 0.0 {
+        ec = energy(lut, vz, coatRough)
+        fc = fresnel(1.0, 1.0 / coatIor)
+        coatBoost = 1.0 + fc * (1.0 - ec.a) / num.max(0.0001, ec.a)
+        refl = sat(coatBoost * (fc * ec.a + (1.0 - fc) * ec.b))
+        inner = trapped(coatIor)
+        direct = fresnel(vz, 1.0 / coatIor)
+        s[33] = floatBits(coatBoost)
+        s[38] = floatBits(smith(vz, gloss) / (4.0 * vz))
+        s[34] = floatBits(1.0 / coatIor)
+    }
+    s[31] = floatBits(gloss)
+    below = sat(1.0 - albedoD)
+    glossy = 0.0
+    matte = 0.0
+    for c in 0..3 {
+        base = fromBits(w[m + c])
+        kd = base * (1.0 - metal)
+        f0 = f0d + (base - f0d) * metal
+        boost = 1.0 + f0 * gain
+        albedo = boost * (f0 * e.a + (1.0 - f0) * tail * e.b)
+        under = below
+        if metal > 0.0 && metal < 1.0 { under = num.min(under, sat((1.0 - albedo) / (1.0 - metal))) }
+        through = 1.0
+        if coat > 0.0 {
+            whole = sat(albedo + under * kd)
+            fraction = sat(albedo / num.max(whole, 1.0e-6)) * (1.0 - alpha)
+            // Bounces between coat and base until the light escapes.
+            q = inner + (direct - inner) * fraction
+            through = 1.0 - coat + coat * (1.0 - refl) * (1.0 - q) / num.max(1.0e-6, 1.0 - q * whole)
+        }
+        s[12 + c] = floatBits(kd)
+        s[15 + c] = floatBits(f0)
+        s[18 + c] = floatBits(boost)
+        s[21 + c] = floatBits(under)
+        s[24 + c] = floatBits(through)
+        k = through * albedo
+        if k > glossy { glossy = k }
+        k = through * under * kd
+        if k > matte { matte = k }
+    }
+    top = coat * refl
+    all = top + glossy + matte
+    pc = 0.0
+    ps = 0.0
+    if all > 1.0e-6 {
+        if coat > 0.0 { pc = num.clamp(top / all, coat * num.mix(0.25, 0.05, coatRough), 0.95) }
+        if glossy > 1.0e-6 {
+            ps = 1.0 - pc
+            if matte > 1.0e-6 {
+                ps = ps * num.clamp(glossy / num.max(glossy + matte, 1.0e-6), num.mix(0.25, 0.05, sqrt(alpha)), 0.98)
+            }
+        }
+    }
+    s[35] = floatBits(ps)
+    s[36] = floatBits(pc)
+}
+
+// BSDF times cosine for light arriving from the unit direction d.
+fn eval(s: u64[], d: vec.V3) -> Value {
+    nl = d.x * fromBits(s[6]) + d.y * fromBits(s[7]) + d.z * fromBits(s[8])
+    if nl <= 0.0 { return Value(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0) }
+    if nl > 1.0 { nl = 1.0 }
+    ps = fromBits(s[35])
+    pc = fromBits(s[36])
+    tr = fromBits(s[24])
+    tg = fromBits(s[25])
+    tb = fromBits(s[26])
+    kr = fromBits(s[12])
+    kg = fromBits(s[13])
+    kb = fromBits(s[14])
+    ur = fromBits(s[21])
+    ug = fromBits(s[22])
+    ub = fromBits(s[23])
+    lambert = nl * 0.3183098861837907
+    pdf = 1.0 - ps - pc
+    if pdf < 0.0 { pdf = 0.0 }
+    pdf = pdf * lambert
+    sr = 0.0
+    sg = 0.0
+    sb = 0.0
+    if ps > 0.0 || pc > 0.0 {
+        // The angles only depend on the cosines, so work with the half vector
+        // of the world directions and skip the change of frame.
+        vz = fromBits(s[11])
+        vx = fromBits(s[0]) * fromBits(s[9]) + fromBits(s[3]) * fromBits(s[10]) + fromBits(s[6]) * vz
+        vy = fromBits(s[1]) * fromBits(s[9]) + fromBits(s[4]) * fromBits(s[10]) + fromBits(s[7]) * vz
+        vw = fromBits(s[2]) * fromBits(s[9]) + fromBits(s[5]) * fromBits(s[10]) + fromBits(s[8]) * vz
+        hx = vx + d.x
+        hy = vy + d.y
+        hz = vw + d.z
+        size2 = hx * hx + hy * hy + hz * hz
+        if size2 > 1.0e-30 {
+            k = 1.0 / sqrt(size2)
+            hn = (vz + nl) * k
+            if hn > 1.0 { hn = 1.0 }
+            vh = (vx * hx + vy * hy + vw * hz) * k
+            if vh < 0.0 { vh = 0.0 }
+            if vh > 1.0 { vh = 1.0 }
+            if ps > 0.0 {
+                alpha = fromBits(s[30])
+                m = 1.0 - vh
+                p5 = m * m * m * m * m
+                f0d = fromBits(s[27])
+                left = (1.0 - f0d) * (1.0 - fromBits(s[29]) * p5)
+                if left < ur { ur = left }
+                if left < ug { ug = left }
+                if left < ub { ub = left }
+                q = ggx(hn, alpha) * fromBits(s[37])
+                pdf = pdf + ps * q
+                q = q * smith(nl, alpha)
+                tail = fromBits(s[28]) * p5
+                fr = fromBits(s[15])
+                fg = fromBits(s[16])
+                fb = fromBits(s[17])
+                sr = q * (fr + (1.0 - fr) * tail) * fromBits(s[18]) * tr
+                sg = q * (fg + (1.0 - fg) * tail) * fromBits(s[19]) * tg
+                sb = q * (fb + (1.0 - fb) * tail) * fromBits(s[20]) * tb
+            }
+            coat = fromBits(s[32])
+            if coat > 0.0 {
+                gloss = fromBits(s[31])
+                q = ggx(hn, gloss) * fromBits(s[38])
+                pdf = pdf + pc * q
+                q = q * coat * fresnel(vh, fromBits(s[34])) * smith(nl, gloss) * fromBits(s[33])
+                sr = sr + q
+                sg = sg + q
+                sb = sb + q
+            }
+        }
+    }
+    return Value(kr * ur * tr * lambert, kg * ug * tg * lambert, kb * ub * tb * lambert, sr, sg, sb, pdf)
+}
+
+// A direction with density eval(s, d).pdf. `lobe` picks the layer; a and b
+// place the sample in it. Glossy directions can land below the surface, where
+// the density is zero: the path ends there.
+fn sample(s: u64[], a: f64, b: f64, lobe: f64) -> vec.V3 {
+    ps = fromBits(s[35])
+    pc = fromBits(s[36])
+    d = vec.V3(0.0, 0.0, 1.0)
+    if lobe >= ps + pc {
+        spot = disk(a, b)
+        d = vec.V3(spot.a, spot.b, sqrt(1.0 - b))
+    } else {
+        alpha = fromBits(s[30])
+        if lobe < pc { alpha = fromBits(s[31]) }
+        d = mirror(vec.load(s, 9), alpha, a, b)
+    }
+    x = fromBits(s[0]) * d.x + fromBits(s[3]) * d.y + fromBits(s[6]) * d.z
+    y = fromBits(s[1]) * d.x + fromBits(s[4]) * d.y + fromBits(s[7]) * d.z
+    z = fromBits(s[2]) * d.x + fromBits(s[5]) * d.y + fromBits(s[8]) * d.z
+    return vec.V3(x, y, z)
+}

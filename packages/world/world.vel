@@ -1,0 +1,529 @@
+// Scene geometry, materials and lights in one flat array, with a bounding
+// volume hierarchy for ray queries. ARCHITECTURE.md gives the public layout.
+//
+// Area lights are not triangles, so `nearest` and `blocked` ignore them.
+// Upstream hides its area lights from camera rays only: bounced rays see them
+// and shadow rays stop at them. A tracer has to test the light records for
+// that.
+import num
+import vec
+
+// Distance in lengths of the ray direction, weights of the second and third
+// corner and the index of the triangle. Without a hit t is the limit.
+struct Hit {
+    t: f64
+    u: f64
+    v: f64
+    triangle: u64
+    found: bool
+}
+
+fn place(mut tris: vector, mesh: u64[], offset: vec.V3, material: u64) {
+    n = mesh[0]
+    normals = 8 + n * 3
+    indices = 8 + n * 6
+    for i in 0..mesh[1] {
+        at = indices + i * 3
+        for j in 0..3 { vec.append(mut tris, vec.add(vec.load(mesh, 8 + mesh[at + j] * 3), offset)) }
+        for j in 0..3 { vec.append(mut tris, vec.load(mesh, normals + mesh[at + j] * 3)) }
+        push(mut tris, material)
+        push(mut tris, 0)
+    }
+}
+
+fn material(mut mats: vector, albedo: vec.V3, metallic: f64, roughness: f64, ior: f64, clearcoat: f64, coatRoughness: f64, coatIor: f64) {
+    vec.append(mut mats, albedo)
+    push(mut mats, floatBits(metallic))
+    push(mut mats, floatBits(roughness))
+    push(mut mats, floatBits(ior))
+    push(mut mats, floatBits(clearcoat))
+    push(mut mats, floatBits(coatRoughness))
+    push(mut mats, floatBits(coatIor))
+    // No emission, then padding.
+    for i in 0..7 { push(mut mats, 0) }
+}
+
+// A width by height rectangle aimed at the target. Like upstream's
+// Scene3D.area_light it emits the same radiance from both faces. The stored
+// normal points to the target and the stored area is that of one face. The up
+// vector sets the height axis. Radiance is flux / (pi * width * height), where
+// flux is the power of one face.
+fn areaLight(mut lights: vector, center: vec.V3, target: vec.V3, up: vec.V3, width: f64, height: f64, radiance: vec.V3) {
+    forward = vec.unit(vec.sub(target, center))
+    across = vec.unit(vec.cross(up, forward))
+    if vec.dot(across, across) == 0.0 { fail("world.areaLight needs a target away from the center and an up vector off the aim axis") }
+    vec.append(mut lights, center)
+    vec.append(mut lights, vec.mul(across, width * 0.5))
+    vec.append(mut lights, vec.mul(vec.cross(forward, across), height * 0.5))
+    vec.append(mut lights, forward)
+    vec.append(mut lights, radiance)
+    push(mut lights, floatBits(width * height))
+}
+
+// Smallest and largest corner of every triangle, six doubles each.
+fn boxesOf(tris: vector, count: u64) -> u64[] {
+    boxes = array(count * 6)
+    for i in 0..count {
+        for k in 0..3 {
+            at = i * 20 + k
+            a = fromBits(tris[at])
+            b = fromBits(tris[at + 3])
+            c = fromBits(tris[at + 6])
+            boxes[i * 6 + k] = floatBits(num.min(num.min(a, b), c))
+            boxes[i * 6 + k + 3] = floatBits(num.max(num.max(a, b), c))
+        }
+    }
+    return move boxes
+}
+
+// Write the box of a range of triangles to `fit`, then the box of their
+// centers. Centers are doubled, which saves a multiplication each time.
+fn measure(boxes: u64[], order: u64[], first: u64, n: u64, mut fit: u64[]) {
+    for k in 0..3 {
+        low = 1.0e300
+        high = -1.0e300
+        near = 1.0e300
+        far = -1.0e300
+        for i in first..first + n {
+            at = order[i] * 6 + k
+            a = fromBits(boxes[at])
+            b = fromBits(boxes[at + 3])
+            c = a + b
+            if a < low { low = a }
+            if b > high { high = b }
+            if c < near { near = c }
+            if c > far { far = c }
+        }
+        fit[k] = floatBits(low)
+        fit[k + 3] = floatBits(high)
+        fit[k + 6] = floatBits(near)
+        fit[k + 9] = floatBits(far)
+    }
+}
+
+// Half the surface area of the box at `at`.
+fn area(data: u64[], at: u64) -> f64 {
+    x = fromBits(data[at + 3]) - fromBits(data[at])
+    y = fromBits(data[at + 4]) - fromBits(data[at + 1])
+    z = fromBits(data[at + 5]) - fromBits(data[at + 2])
+    return x * y + y * z + z * x
+}
+
+fn binCount() -> u64 {
+    return 12
+}
+
+fn binOf(boxes: u64[], triangle: u64, axis: u64, low: f64, scale: f64) -> u64 {
+    at = triangle * 6 + axis
+    b = u64((fromBits(boxes[at]) + fromBits(boxes[at + 3]) - low) * scale)
+    if b >= binCount() { return binCount() - 1 }
+    return b
+}
+
+// Eight words describe a bin: its box, its triangle count and the cost of
+// everything up to it. One more box at the end gathers bins during a sweep.
+fn clearBin(mut bins: u64[], b: u64) {
+    for k in 0..3 {
+        bins[b * 8 + k] = floatBits(1.0e300)
+        bins[b * 8 + k + 3] = floatBits(-1.0e300)
+    }
+    bins[b * 8 + 6] = 0
+}
+
+fn grow(mut bins: u64[], b: u64, data: u64[], at: u64) {
+    to = b * 8
+    for k in 0..3 {
+        if fromBits(data[at + k]) < fromBits(bins[to + k]) { bins[to + k] = data[at + k] }
+        if fromBits(data[at + k + 3]) > fromBits(bins[to + k + 3]) { bins[to + k + 3] = data[at + k + 3] }
+    }
+}
+
+// Add bin b to the gathering box and return the cost of what it holds.
+fn gather(mut bins: u64[], b: u64) -> f64 {
+    to = binCount() * 8
+    count = bins[b * 8 + 6]
+    if count > 0 {
+        for k in 0..3 {
+            if fromBits(bins[b * 8 + k]) < fromBits(bins[to + k]) { bins[to + k] = bins[b * 8 + k] }
+            if fromBits(bins[b * 8 + k + 3]) > fromBits(bins[to + k + 3]) { bins[to + k + 3] = bins[b * 8 + k + 3] }
+        }
+        bins[to + 6] = bins[to + 6] + count
+    }
+    if bins[to + 6] == 0 { return 0.0 }
+    return area(bins, to) * f64(bins[to + 6])
+}
+
+// A plane in front of one bin. Bin zero means that no plane helps.
+struct Cut {
+    cost: f64
+    axis: u64
+    bin: u64
+    low: f64
+    scale: f64
+}
+
+// Find the plane with the smallest surface area cost on any axis.
+fn cheapest(boxes: u64[], order: u64[], first: u64, n: u64, fit: u64[], mut bins: u64[]) -> Cut {
+    best = Cut(1.0e300, 0, 0, 0.0, 0.0)
+    all = binCount()
+    for axis in 0..3 {
+        low = fromBits(fit[axis + 6])
+        width = fromBits(fit[axis + 9]) - low
+        if width > 1.0e-100 {
+            scale = f64(all) / width
+            for b in 0..all + 1 { clearBin(mut bins, b) }
+            for i in first..first + n {
+                b = binOf(boxes, order[i], axis, low, scale)
+                grow(mut bins, b, boxes, order[i] * 6)
+                bins[b * 8 + 6] = bins[b * 8 + 6] + 1
+            }
+            for b in 0..all { bins[b * 8 + 7] = floatBits(gather(mut bins, b)) }
+            clearBin(mut bins, all)
+            for j in 1..all {
+                b = all - j
+                cost = gather(mut bins, b) + fromBits(bins[b * 8 - 1])
+                count = bins[all * 8 + 6]
+                if count > 0 && count < n && cost < best.cost { best = Cut(cost, axis, b, low, scale) }
+            }
+        }
+    }
+    return best
+}
+
+// Fill a node with order[first..first + n] and split it while that pays off.
+// `used` is the next free node. Returns the free node after this subtree.
+fn split(mut nodes: u64[], mut parents: u64[], mut order: u64[], boxes: u64[], mut bins: u64[], node: u64, used: u64, first: u64, n: u64, depth: u64) -> u64 {
+    fit = array(12)
+    measure(boxes, order, first, n, mut fit)
+    at = node * 8
+    for k in 0..3 {
+        // The margin covers rounding in the ray test and flat boxes.
+        low = fromBits(fit[k])
+        high = fromBits(fit[k + 3])
+        nodes[at + k] = floatBits(low - 1.0e-9 * (1.0 + num.abs(low)))
+        nodes[at + k + 3] = floatBits(high + 1.0e-9 * (1.0 + num.abs(high)))
+    }
+    nodes[at + 6] = first
+    nodes[at + 7] = n
+    if n <= 4 { return used }
+    half = n / 2
+    // Deeper than this, halve the range. That bounds the tree to 63 levels,
+    // which is what the trail in `walk` can hold.
+    if depth < 32 {
+        cut = cheapest(boxes, order, first, n, fit, mut bins)
+        if n <= 12 && cut.cost >= area(fit, 0) * f64(n - 1) { return used }
+        if cut.bin > 0 {
+            half = 0
+            for i in first..first + n {
+                item = order[i]
+                if binOf(boxes, item, cut.axis, cut.low, cut.scale) < cut.bin {
+                    order[i] = order[first + half]
+                    order[first + half] = item
+                    half = half + 1
+                }
+            }
+        }
+    }
+    nodes[at + 6] = used
+    nodes[at + 7] = 0
+    parents[used / 2] = node
+    next = split(mut nodes, mut parents, mut order, boxes, mut bins, used, used + 2, first, half, depth + 1)
+    return split(mut nodes, mut parents, mut order, boxes, mut bins, used + 1, next, first + half, n - half, depth + 1)
+}
+
+// The walk reads its own copy of the tree. A block of 16 words holds the two
+// children of an inner node: min x, max x, min y, max y, min z, max z for
+// each, a link for each and the parent block. A block link is an absolute
+// offset. A leaf link has the triangle count above bit 48 and the offset of
+// the first triangle below it. Blocks start on an even offset, so flipping
+// the lowest bit of an offset turns a near plane into the far one.
+fn link(nodes: u64[], node: u64, blocks: u64) -> u64 {
+    first = nodes[node * 8 + 6]
+    count = nodes[node * 8 + 7]
+    if count > 0 { return (count << 48) | (64 + first * 20) }
+    return blocks + (first - 1) / 2 * 16
+}
+
+fn fillBlock(mut world: u64[], block: u64, side: u64, nodes: u64[], node: u64, blocks: u64) {
+    at = block + side * 6
+    for k in 0..3 {
+        world[at + k * 2] = nodes[node * 8 + k]
+        world[at + k * 2 + 1] = nodes[node * 8 + k + 3]
+    }
+    world[block + 12 + side] = link(nodes, node, blocks)
+}
+
+fn build(tris: vector, mats: vector, lights: vector) -> u64[] {
+    if tris.len % 20 != 0 || mats.len % 16 != 0 || lights.len % 16 != 0 { fail("world.build got a partial record") }
+    count = tris.len / 20
+    nodes = array(count * 16)
+    parents = array(count + 1)
+    order = array(count)
+    for i in 0..count { order[i] = i }
+    used = 0
+    if count > 0 {
+        boxes = boxesOf(tris, count)
+        bins = array((binCount() + 1) * 8)
+        used = split(mut nodes, mut parents, mut order, boxes, mut bins, 0, 1, 0, count, 0)
+    }
+    nodeBase = 64 + tris.len
+    matBase = nodeBase + used * 8
+    lightBase = matBase + mats.len
+    blocks = (lightBase + lights.len + 1) / 2 * 2
+    world = array(blocks + (used / 2 + 1) * 16)
+    world[0] = 64
+    world[1] = count
+    world[2] = nodeBase
+    world[3] = used
+    world[4] = matBase
+    world[5] = mats.len / 16
+    world[6] = lightBase
+    world[7] = lights.len / 16
+    if count > 0 { world[8] = blocks }
+    for i in 0..count {
+        from = order[i] * 20
+        to = 64 + i * 20
+        for k in 0..20 { world[to + k] = tris[from + k] }
+    }
+    for i in 0..used * 8 { world[nodeBase + i] = nodes[i] }
+    for i in 0..mats.len { world[matBase + i] = mats[i] }
+    for i in 0..lights.len { world[lightBase + i] = lights[i] }
+    if used == 1 {
+        // The root is a leaf. Give it an empty sibling that no ray meets.
+        fillBlock(mut world, blocks, 0, nodes, 0, blocks)
+        for k in 3..6 {
+            world[blocks + k * 2] = floatBits(1.0e300)
+            world[blocks + k * 2 + 1] = floatBits(-1.0e300)
+        }
+    }
+    for i in 0..used / 2 {
+        block = blocks + i * 16
+        fillBlock(mut world, block, 0, nodes, i * 2 + 1, blocks)
+        fillBlock(mut world, block, 1, nodes, i * 2 + 2, blocks)
+        if parents[i] > 0 { world[block + 14] = blocks + (parents[i] - 1) / 2 * 16 }
+    }
+    return move world
+}
+
+// Compiles to a conditional move, which beats a branch on random rays.
+fn pick(test: bool, yes: u64, no: u64) -> u64 {
+    if test { return yes }
+    return no
+}
+
+// One loop serves both queries: `any` is 1 to stop at the first hit. It calls
+// nothing and keeps few values alive, because the compiler moves every value
+// that spans a call out of the floating-point registers. Instead of a stack,
+// one bit of `trail` for each level says whether the sibling is still to do.
+fn walk(w: u64[], o: vec.V3, d: vec.V3, limit: f64, any: u64) -> Hit {
+    // Number the axes so that the ray runs mostly along the third. A shear
+    // along it then turns every triangle test into a flat one.
+    ax = fromBits(floatBits(d.x) & 0x7FFFFFFFFFFFFFFF)
+    ay = fromBits(floatBits(d.y) & 0x7FFFFFFFFFFFFFFF)
+    az = fromBits(floatBits(d.z) & 0x7FFFFFFFFFFFFFFF)
+    kx = 0
+    ky = 1
+    kz = 2
+    ex = o.x
+    ey = o.y
+    ez = o.z
+    dx = d.x
+    dy = d.y
+    dz = d.z
+    if ax >= ay && ax >= az {
+        kx = 1
+        ky = 2
+        kz = 0
+        ex = o.y
+        ey = o.z
+        ez = o.x
+        dx = d.y
+        dy = d.z
+        dz = d.x
+    } else if ay >= az {
+        kx = 2
+        ky = 0
+        kz = 1
+        ex = o.z
+        ey = o.x
+        ez = o.y
+        dx = d.z
+        dy = d.x
+        dz = d.y
+    }
+    if dz == 0.0 { return Hit(limit, 0.0, 0.0, 0, false) }
+    best = limit
+    winner = any
+    node = w[8]
+    jz = 1.0 / dz
+    sx = dx * jz
+    sy = dy * jz
+    // A zero component never leaves its slab, so any huge slope will do.
+    jx = 1.0e30
+    jy = 1.0e30
+    if dx > 1.0e-30 || dx < -1.0e-30 { jx = 1.0 / dx }
+    if dy > 1.0e-30 || dy < -1.0e-30 { jy = 1.0 / dy }
+    // Offsets of the planes that the ray meets first.
+    nx = kx * 2
+    ny = ky * 2
+    nz = kz * 2
+    if jx < 0.0 { nx = nx + 1 }
+    if jy < 0.0 { ny = ny + 1 }
+    if jz < 0.0 { nz = nz + 1 }
+    trail = 0
+    while node != 0 {
+        i = node + nx
+        na = (fromBits(w[i]) - ex) * jx
+        fa = (fromBits(w[i ^ 1]) - ex) * jx
+        i = node + ny
+        t = (fromBits(w[i]) - ey) * jy
+        na = fromBits(pick(t > na, floatBits(t), floatBits(na)))
+        t = (fromBits(w[i ^ 1]) - ey) * jy
+        fa = fromBits(pick(t < fa, floatBits(t), floatBits(fa)))
+        i = node + nz
+        t = (fromBits(w[i]) - ez) * jz
+        na = fromBits(pick(t > na, floatBits(t), floatBits(na)))
+        t = (fromBits(w[i ^ 1]) - ez) * jz
+        fa = fromBits(pick(t < fa, floatBits(t), floatBits(fa)))
+        cur = 0
+        if na <= fa {
+            if fa >= 0.0 {
+                if na < best { cur = w[node + 12] }
+            }
+        }
+        c = node + 6
+        i = c + nx
+        nb = (fromBits(w[i]) - ex) * jx
+        fa = (fromBits(w[i ^ 1]) - ex) * jx
+        i = c + ny
+        t = (fromBits(w[i]) - ey) * jy
+        nb = fromBits(pick(t > nb, floatBits(t), floatBits(nb)))
+        t = (fromBits(w[i ^ 1]) - ey) * jy
+        fa = fromBits(pick(t < fa, floatBits(t), floatBits(fa)))
+        i = c + nz
+        t = (fromBits(w[i]) - ez) * jz
+        nb = fromBits(pick(t > nb, floatBits(t), floatBits(nb)))
+        t = (fromBits(w[i ^ 1]) - ez) * jz
+        fa = fromBits(pick(t < fa, floatBits(t), floatBits(fa)))
+        far = 0
+        if nb <= fa {
+            if fa >= 0.0 {
+                if nb < best { far = w[node + 13] }
+            }
+        }
+        // Visit the nearer child first and keep the other in `far`.
+        if cur == 0 {
+            cur = far
+            far = 0
+        } else if far != 0 {
+            if nb < na {
+                c = cur
+                cur = far
+                far = c
+                nb = na
+            }
+        }
+        settle = true
+        while settle {
+            while cur >> 48 != 0 {
+                p = cur & 0xFFFFFFFFFFFF
+                stop = p + (cur >> 48) * 20
+                while p < stop {
+                    z = fromBits(w[p + kz]) - ez
+                    px = fromBits(w[p + kx]) - ex - sx * z
+                    py = fromBits(w[p + ky]) - ey - sy * z
+                    z = fromBits(w[p + kz + 3]) - ez
+                    qx = fromBits(w[p + kx + 3]) - ex - sx * z
+                    qy = fromBits(w[p + ky + 3]) - ey - sy * z
+                    z = fromBits(w[p + kz + 6]) - ez
+                    rx = fromBits(w[p + kx + 6]) - ex - sx * z
+                    ry = fromBits(w[p + ky + 6]) - ey - sy * z
+                    // Twice the signed area opposite each corner. Triangles
+                    // that share an edge get exactly opposite values for it,
+                    // so no ray can slip between them. A hit has no two
+                    // values of opposite sign.
+                    a = rx * qy - ry * qx
+                    b = px * ry - py * rx
+                    if a * b >= 0.0 {
+                        z = qx * py - qy * px
+                        if b * z >= 0.0 {
+                            if a * z >= 0.0 {
+                                t = a + b + z
+                                if t != 0.0 {
+                                    t = (a * (fromBits(w[p + kz]) - ez) + b * (fromBits(w[p + kz + 3]) - ez) + z * (fromBits(w[p + kz + 6]) - ez)) * jz / t
+                                    if t > 1.0e-6 {
+                                        if t < best {
+                                            if winner == 1 { return Hit(t, 0.0, 0.0, 0, true) }
+                                            best = t
+                                            winner = p
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    p = p + 20
+                }
+                cur = 0
+                if far != 0 {
+                    if nb < best { cur = far }
+                    far = 0
+                }
+            }
+            if cur != 0 {
+                trail = trail << 1
+                if far != 0 { trail = trail | 1 }
+                node = cur
+                settle = false
+            } else if trail == 0 {
+                node = 0
+                settle = false
+            } else {
+                // Climb to the deepest level with a sibling still to visit.
+                while (trail & 1) == 0 {
+                    node = w[node + 14]
+                    trail = trail >> 1
+                }
+                trail = trail >> 1
+                c = w[node + 14]
+                cur = w[c + 12]
+                if cur == node {
+                    node = c
+                    cur = w[c + 13]
+                    c = c + 6
+                } else { node = c }
+                if (fromBits(w[c + nx]) - ex) * jx > best { cur = 0 }
+                if (fromBits(w[c + ny]) - ey) * jy > best { cur = 0 }
+                if (fromBits(w[c + nz]) - ez) * jz > best { cur = 0 }
+            }
+        }
+    }
+    if winner < 64 { return Hit(limit, 0.0, 0.0, 0, false) }
+    // Solve the winner once more for its corner weights.
+    z = fromBits(w[winner + kz]) - ez
+    px = fromBits(w[winner + kx]) - ex - sx * z
+    py = fromBits(w[winner + ky]) - ey - sy * z
+    z = fromBits(w[winner + kz + 3]) - ez
+    qx = fromBits(w[winner + kx + 3]) - ex - sx * z
+    qy = fromBits(w[winner + ky + 3]) - ey - sy * z
+    z = fromBits(w[winner + kz + 6]) - ez
+    rx = fromBits(w[winner + kx + 6]) - ex - sx * z
+    ry = fromBits(w[winner + ky + 6]) - ey - sy * z
+    a = rx * qy - ry * qx
+    b = px * ry - py * rx
+    z = qx * py - qy * px
+    t = 1.0 / (a + b + z)
+    return Hit(best, b * t, z * t, (winner - 64) / 20, true)
+}
+
+// The closest triangle, front or back, between 1e-6 and the limit. The lower
+// bound lets a ray start on a surface. Distances count in lengths of d.
+fn nearest(w: u64[], o: vec.V3, d: vec.V3, limit: f64) -> Hit {
+    return walk(w, o, d, limit, 0)
+}
+
+// Whether any triangle lies between 1e-6 and the limit.
+fn blocked(w: u64[], o: vec.V3, d: vec.V3, limit: f64) -> bool {
+    hit = walk(w, o, d, limit, 1)
+    return hit.found
+}

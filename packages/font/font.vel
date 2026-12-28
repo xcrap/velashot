@@ -1,0 +1,1234 @@
+// TrueType text. Reads outlines straight from the font file, moves them along the
+// variation axes and fills them with exact area coverage and nonzero winding.
+import color
+import draw
+import host
+import num
+
+// ---------------------------------------------------------------- file format
+
+fn b16(d: u8[], at: u64) -> u64 {
+    return d[at] << 8 | d[at + 1]
+}
+
+fn b32(d: u8[], at: u64) -> u64 {
+    return d[at] << 24 | d[at + 1] << 16 | d[at + 2] << 8 | d[at + 3]
+}
+
+fn s16(d: u8[], at: u64) -> f64 {
+    return f64(i64(b16(d, at) ^ 0x8000) - i64(0x8000))
+}
+
+fn s32(d: u8[], at: u64) -> f64 {
+    return f64(i64(b32(d, at) ^ 0x80000000) - i64(0x80000000))
+}
+
+fn s8(d: u8[], at: u64) -> f64 {
+    return f64(i64(d[at] ^ 0x80) - i64(0x80))
+}
+
+fn tagged(d: u8[], at: u64, tag: string) -> bool {
+    return d[at] == tag[0] && d[at + 1] == tag[1] && d[at + 2] == tag[2] && d[at + 3] == tag[3]
+}
+
+// Offset of a table, or zero. A collection uses its first font.
+fn table(d: u8[], tag: string) -> u64 {
+    start = 0
+    if tagged(d, 0, "ttcf") { start = b32(d, 12) }
+    for i in 0..b16(d, start + 4) {
+        at = start + 12 + i * 16
+        if tagged(d, at, tag) { return b32(d, at + 8) }
+    }
+    return 0
+}
+
+fn need(d: u8[], tag: string) -> u64 {
+    at = table(d, tag)
+    if at == 0 { fail("the font has no " + tag + " table") }
+    return at
+}
+
+struct Face {
+    cmap: u64
+    glyf: u64
+    loca: u64
+    wide: bool
+    hmtx: u64
+    metrics: u64
+    glyphs: u64
+    em: f64
+}
+
+// A Unicode character map. Format 12 covers every plane, format 4 only the first.
+fn characters(d: u8[]) -> u64 {
+    cmap = need(d, "cmap")
+    best = 0
+    for i in 0..b16(d, cmap + 2) {
+        platform = b16(d, cmap + 4 + i * 8)
+        at = cmap + b32(d, cmap + 8 + i * 8)
+        if platform == 0 || platform == 3 {
+            format = b16(d, at)
+            if format == 12 { return at }
+            if format == 4 && best == 0 { best = at }
+        }
+    }
+    if best == 0 { fail("the font has no Unicode character map") }
+    return best
+}
+
+fn face(d: u8[]) -> Face {
+    if d.len < 12 { fail("this is not a font") }
+    head = need(d, "head")
+    glyphs = b16(d, need(d, "maxp") + 4)
+    metrics = b16(d, need(d, "hhea") + 34)
+    em = f64(b16(d, head + 18))
+    return Face(characters(d), need(d, "glyf"), need(d, "loca"), b16(d, head + 50) == 1, need(d, "hmtx"), metrics, glyphs, em)
+}
+
+// Zero is the glyph for a missing character.
+fn glyphOf(d: u8[], map: u64, code: u64) -> u64 {
+    if b16(d, map) == 12 {
+        low = 0
+        high = b32(d, map + 12)
+        while low < high {
+            mid = (low + high) / 2
+            at = map + 16 + mid * 12
+            if code < b32(d, at) {
+                high = mid
+            } else if code > b32(d, at + 4) {
+                low = mid + 1
+            } else {
+                return b32(d, at + 8) + code - b32(d, at)
+            }
+        }
+        return 0
+    }
+    if code > 0xFFFF { return 0 }
+    // Four parallel arrays: ends, starts, deltas and offsets into the glyph list.
+    double = b16(d, map + 6)
+    low = 0
+    high = double / 2
+    while low < high {
+        mid = (low + high) / 2
+        if b16(d, map + 14 + mid * 2) < code { low = mid + 1 } else { high = mid }
+    }
+    if low * 2 >= double { return 0 }
+    at = map + 16 + double + low * 2
+    first = b16(d, at)
+    if code < first { return 0 }
+    delta = b16(d, at + double)
+    offset = b16(d, at + double * 2)
+    if offset == 0 { return (code + delta) & 0xFFFF }
+    glyph = b16(d, at + double * 2 + offset + (code - first) * 2)
+    if glyph == 0 { return 0 }
+    return (glyph + delta) & 0xFFFF
+}
+
+// The code point at a byte offset, shifted left by three, plus its byte count.
+fn decode(s: string, at: u64) -> u64 {
+    a = s[at]
+    if a < 0x80 { return a << 3 | 1 }
+    if a < 0xE0 { return ((a & 0x1F) << 6 | s[at + 1] & 0x3F) << 3 | 2 }
+    if a < 0xF0 { return ((a & 0x0F) << 12 | (s[at + 1] & 0x3F) << 6 | s[at + 2] & 0x3F) << 3 | 3 }
+    code = (a & 0x07) << 18 | (s[at + 1] & 0x3F) << 12 | (s[at + 2] & 0x3F) << 6 | s[at + 3] & 0x3F
+    return code << 3 | 4
+}
+
+// Controls, zero-width characters and variation selectors draw nothing.
+fn invisible(code: u64) -> bool {
+    return code < 0x20 || (code >= 0x7F && code < 0xA0) || (code >= 0x200B && code <= 0x200F) || (code >= 0xFE00 && code <= 0xFE0F) || code == 0xFEFF
+}
+
+// ----------------------------------------------------------- variation axes
+
+// Fonts from `system` and `openWeight` carry eight more bytes at the end, a mark
+// and the weight in 16.16. No table refers to them.
+fn weightOf(d: u8[]) -> f64 {
+    if tagged(d, d.len - 8, "Vwgt") { return s32(d, d.len - 4) }
+    return -1.0
+}
+
+fn withWeight(d: u8[], weight: f64) -> u8[] {
+    out = heap(d.len + 8)
+    if !copyBytes(mut out, 0, d, 0, d.len) { fail("cannot copy the font") }
+    mark = "Vwgt"
+    for i in 0..4 { out[d.len + i] = mark[i] }
+    bits = u64(num.clamp(weight, 0.0, 32767.0) * 65536.0 + 0.5)
+    for i in 0..4 { out[d.len + 4 + i] = bits >> (24 - i * 8) & 0xFF }
+    return move out
+}
+
+// One normalized axis position, from -1 to 1, through its avar segment map.
+fn bent(d: u8[], map: u64, v: f64) -> f64 {
+    for k in 1..b16(d, map) {
+        at = map + 2 + k * 4
+        a = s16(d, at - 4) / 16384.0
+        b = s16(d, at) / 16384.0
+        if v >= a && v <= b && b > a {
+            from = s16(d, at - 2) / 16384.0
+            return from + (s16(d, at + 2) / 16384.0 - from) * (v - a) / (b - a)
+        }
+    }
+    return v
+}
+
+// The normalized position on every axis. Optical size follows the point size. Axes
+// the caller did not choose stay at their defaults. The last line rounds to 16.16
+// and then to 2.14 as the OpenType specification and Core Text do.
+fn design(d: u8[], pt: f64) -> u64[] {
+    fvar = table(d, "fvar")
+    if fvar == 0 { return array(0) }
+    n = b16(d, fvar + 8)
+    out = array(n)
+    weight = weightOf(d)
+    avar = table(d, "avar")
+    map = avar + 8
+    for i in 0..n {
+        axis = fvar + b16(d, fvar + 4) + i * b16(d, fvar + 10)
+        low = s32(d, axis + 4)
+        normal = s32(d, axis + 8)
+        high = s32(d, axis + 12)
+        v = normal
+        if tagged(d, axis, "opsz") { v = num.round(pt * 65536.0) }
+        if tagged(d, axis, "wght") && weight >= 0.0 { v = weight }
+        v = num.clamp(v, low, high)
+        if v < normal {
+            v = (v - normal) / (normal - low)
+        } else if v > normal {
+            v = (v - normal) / (high - normal)
+        } else {
+            v = 0.0
+        }
+        if avar > 0 {
+            v = bent(d, map, v)
+            map = map + 2 + b16(d, map) * 4
+        }
+        out[i] = floatBits(num.floor((num.round(v * 65536.0) + 2.0) * 0.25) / 16384.0)
+    }
+    return move out
+}
+
+// How strongly one axis engages a region that starts, peaks and ends as given. The
+// specification ignores an axis whose three numbers make no region.
+fn tent(x: f64, start: f64, peak: f64, end: f64) -> f64 {
+    if peak == 0.0 || x == peak || start > peak || peak > end || (start < 0.0 && end > 0.0) { return 1.0 }
+    if x <= start || x >= end { return 0.0 }
+    if x < peak { return (x - start) / (peak - start) }
+    return (end - x) / (end - peak)
+}
+
+// One value from an ItemVariationStore, which HVAR and GPOS share.
+fn stored(d: u8[], store: u64, outer: u64, inner: u64, at: u64[]) -> f64 {
+    if outer >= b16(d, store + 6) { return 0.0 }
+    data = store + b32(d, store + 8 + outer * 4)
+    if inner >= b16(d, data) { return 0.0 }
+    regions = store + b32(d, store + 2)
+    axes = b16(d, regions)
+    if axes != at.len { return 0.0 }
+    long = b16(d, data + 2) >= 0x8000
+    words = b16(d, data + 2) & 0x7FFF
+    count = b16(d, data + 4)
+    size = 1
+    if long { size = 2 }
+    p = data + 6 + count * 2 + inner * (words + count) * size
+    sum = 0.0
+    for i in 0..count {
+        v = 0.0
+        if i < words {
+            if long { v = s32(d, p) } else { v = s16(d, p) }
+            p = p + size * 2
+        } else {
+            if long { v = s16(d, p) } else { v = s8(d, p) }
+            p = p + size
+        }
+        if v != 0.0 {
+            region = regions + 4 + b16(d, data + 6 + i * 2) * axes * 6
+            k = 1.0
+            for a in 0..axes {
+                q = region + a * 6
+                k = k * tent(fromBits(at[a]) * 16384.0, s16(d, q), s16(d, q + 2), s16(d, q + 4))
+            }
+            sum = sum + v * k
+        }
+    }
+    return sum
+}
+
+// Packed point numbers. An empty list stands for every point.
+fn readPoints(d: u8[], from: u64, mut out: vector) -> u64 {
+    clear(mut out)
+    p = from + 1
+    n = d[from]
+    if n >= 0x80 {
+        n = (n & 0x7F) << 8 | d[p]
+        p = p + 1
+    }
+    point = 0
+    while out.len < n {
+        run = d[p]
+        p = p + 1
+        for i in 0..(run & 0x7F) + 1 {
+            if run >= 0x80 {
+                point = point + b16(d, p)
+                p = p + 2
+            } else {
+                point = point + d[p]
+                p = p + 1
+            }
+            push(mut out, point)
+        }
+    }
+    return p
+}
+
+fn readDeltas(d: u8[], from: u64, n: u64, mut out: u64[]) -> u64 {
+    p = from
+    i = 0
+    while i < n {
+        run = d[p]
+        p = p + 1
+        stop = i + (run & 0x3F) + 1
+        while i < stop {
+            v = 0.0
+            if run < 0x40 {
+                v = s8(d, p)
+                p = p + 1
+            } else if run < 0x80 {
+                v = s16(d, p)
+                p = p + 2
+            }
+            out[i] = floatBits(v)
+            i = i + 1
+        }
+    }
+    return p
+}
+
+// The movement of a point between two moved neighbors, along one axis.
+fn between(x: f64, a: f64, b: f64, da: f64, db: f64) -> f64 {
+    if a == b {
+        if da == db { return da }
+        return 0.0
+    }
+    if a > b { return between(x, b, a, db, da) }
+    if x <= a { return da }
+    if x >= b { return db }
+    return da + (db - da) * (x - a) / (b - a)
+}
+
+fn following(i: u64, first: u64, last: u64) -> u64 {
+    if i == last { return first }
+    return i + 1
+}
+
+// Give the points strictly between two moved ones their share of the movement.
+fn relax(first: u64, last: u64, a: u64, b: u64, base: u64[], mut shift: u64[]) {
+    da = fromBits(shift[a])
+    db = fromBits(shift[b])
+    i = following(a, first, last)
+    while i != b {
+        shift[i] = floatBits(between(fromBits(base[i]), fromBits(base[a]), fromBits(base[b]), da, db))
+        i = following(i, first, last)
+    }
+}
+
+// Spread one tuple's listed deltas over all points and add them to dx and dy.
+// Points after the last contour are phantom points or component offsets.
+fn spread(k: f64, list: vector, ends: u64[], xs: u64[], ys: u64[], rx: u64[], ry: u64[], mut dx: u64[], mut dy: u64[]) {
+    n = dx.len
+    if list.len == 0 {
+        for i in 0..n {
+            dx[i] = floatBits(fromBits(dx[i]) + fromBits(rx[i]) * k)
+            dy[i] = floatBits(fromBits(dy[i]) + fromBits(ry[i]) * k)
+        }
+        return
+    }
+    hit = array(n)
+    mx = array(n)
+    my = array(n)
+    for i in 0..list.len {
+        p = list[i]
+        if p < n {
+            hit[p] = 1
+            mx[p] = rx[i]
+            my[p] = ry[i]
+        }
+    }
+    first = 0
+    for c in 0..ends.len {
+        last = ends[c]
+        start = first
+        while start <= last && hit[start] == 0 { start = start + 1 }
+        a = start
+        more = start <= last
+        while more {
+            b = following(a, first, last)
+            while hit[b] == 0 { b = following(b, first, last) }
+            relax(first, last, a, b, xs, mut mx)
+            relax(first, last, a, b, ys, mut my)
+            a = b
+            more = a != start
+        }
+        first = last + 1
+    }
+    for i in 0..n {
+        dx[i] = floatBits(fromBits(dx[i]) + fromBits(mx[i]) * k)
+        dy[i] = floatBits(fromBits(dy[i]) + fromBits(my[i]) * k)
+    }
+}
+
+// Every gvar movement of one glyph at a design position.
+fn vary(d: u8[], at: u64[], glyph: u64, ends: u64[], xs: u64[], ys: u64[], mut dx: u64[], mut dy: u64[]) {
+    gvar = table(d, "gvar")
+    if gvar == 0 || at.len == 0 || glyph >= b16(d, gvar + 12) { return }
+    axes = b16(d, gvar + 4)
+    if axes != at.len { fail("the font's gvar and fvar tables disagree") }
+    data = gvar + b32(d, gvar + 16)
+    start = 0
+    stop = 0
+    if b16(d, gvar + 14) & 1 == 1 {
+        start = b32(d, gvar + 20 + glyph * 4)
+        stop = b32(d, gvar + 24 + glyph * 4)
+    } else {
+        start = b16(d, gvar + 20 + glyph * 2) * 2
+        stop = b16(d, gvar + 22 + glyph * 2) * 2
+    }
+    if stop <= start { return }
+    data = data + start
+    tuples = b16(d, data)
+    next = data + b16(d, data + 2)
+    head = data + 4
+    common = vector()
+    own = vector()
+    if tuples >= 0x8000 { next = readPoints(d, next, mut common) }
+    // A malformed run can pass the last point by at most 64.
+    rx = array(dx.len + 64)
+    ry = array(dx.len + 64)
+    for t in 0..tuples & 0xFFF {
+        index = b16(d, head + 2)
+        body = next
+        next = next + b16(d, head)
+        head = head + 4
+        peak = gvar + b32(d, gvar + 8) + (index & 0xFFF) * axes * 2
+        if index & 0x8000 != 0 {
+            peak = head
+            head = head + axes * 2
+        }
+        range = 0
+        if index & 0x4000 != 0 {
+            range = head
+            head = head + axes * 4
+        }
+        k = 1.0
+        for a in 0..axes {
+            top = s16(d, peak + a * 2)
+            low = num.min(top, 0.0)
+            high = num.max(top, 0.0)
+            if range > 0 {
+                low = s16(d, range + a * 2)
+                high = s16(d, range + axes * 2 + a * 2)
+            }
+            k = k * tent(fromBits(at[a]) * 16384.0, low, top, high)
+        }
+        if k != 0.0 {
+            if index & 0x2000 != 0 {
+                body = readPoints(d, body, mut own)
+                n = own.len
+                if n == 0 { n = dx.len }
+                body = readDeltas(d, body, n, mut rx)
+                body = readDeltas(d, body, n, mut ry)
+                spread(k, own, ends, xs, ys, rx, ry, mut dx, mut dy)
+            } else {
+                n = common.len
+                if n == 0 { n = dx.len }
+                body = readDeltas(d, body, n, mut rx)
+                body = readDeltas(d, body, n, mut ry)
+                spread(k, common, ends, xs, ys, rx, ry, mut dx, mut dy)
+            }
+        }
+    }
+}
+
+// ----------------------------------------------------------------- outlines
+
+// Append a glyph's points in font units, three words each: x, y and flags. Flag 1
+// is on the curve and flag 2 ends a contour. origin[0] is the x of the glyph's own
+// origin among those points and origin[1] is gvar's change to the advance.
+// Inside a compound glyph gvar's results round to whole font units, as in Core Text.
+fn load(d: u8[], f: Face, at: u64[], glyph: u64, depth: u64, mut out: vector, mut origin: u64[]) {
+    origin[0] = 0
+    origin[1] = 0
+    if glyph >= f.glyphs { return }
+    if depth > 8 { fail("the font nests its glyphs too deeply") }
+    start = 0
+    stop = 0
+    if f.wide {
+        start = b32(d, f.loca + glyph * 4)
+        stop = b32(d, f.loca + glyph * 4 + 4)
+    } else {
+        start = b16(d, f.loca + glyph * 2) * 2
+        stop = b16(d, f.loca + glyph * 2 + 2) * 2
+    }
+    g = f.glyf + start
+    contours = 0
+    if stop > start { contours = b16(d, g) }
+    if contours >= 0x8000 {
+        compound(d, f, at, glyph, g, depth, mut out, mut origin)
+        return
+    }
+    ends = array(contours)
+    n = 0
+    p = g + 10
+    for c in 0..contours {
+        ends[c] = b16(d, p + c * 2)
+        n = ends[c] + 1
+    }
+    marks = array(n)
+    xs = array(n + 4)
+    ys = array(n + 4)
+    if n > 0 {
+        p = p + contours * 2
+        p = p + 2 + b16(d, p)
+        i = 0
+        while i < n {
+            mark = d[p]
+            p = p + 1
+            again = 0
+            if mark & 8 != 0 {
+                again = d[p]
+                p = p + 1
+            }
+            for r in 0..again + 1 {
+                if i < n { marks[i] = mark }
+                i = i + 1
+            }
+        }
+        p = coordinates(d, p, marks, 2, 16, mut xs)
+        p = coordinates(d, p, marks, 4, 32, mut ys)
+    }
+    dx = array(n + 4)
+    dy = array(n + 4)
+    vary(d, at, glyph, ends, xs, ys, mut dx, mut dy)
+    if stop > start { origin[0] = floatBits(ownOrigin(d, f, glyph, g, fromBits(dx[n]))) }
+    origin[1] = floatBits(fromBits(dx[n + 1]) - fromBits(dx[n]))
+    c = 0
+    for i in 0..n {
+        x = fromBits(xs[i]) + fromBits(dx[i])
+        y = fromBits(ys[i]) + fromBits(dy[i])
+        if depth > 0 {
+            x = num.round(x)
+            y = num.round(y)
+        }
+        push(mut out, floatBits(x))
+        push(mut out, floatBits(y))
+        if i == ends[c] {
+            push(mut out, marks[i] & 1 | 2)
+            c = c + 1
+        } else {
+            push(mut out, marks[i] & 1)
+        }
+    }
+}
+
+fn coordinates(d: u8[], from: u64, marks: u64[], short: u64, same: u64, mut out: u64[]) -> u64 {
+    p = from
+    v = 0.0
+    for i in 0..marks.len {
+        if marks[i] & short != 0 {
+            if marks[i] & same != 0 { v = v + f64(d[p]) } else { v = v - f64(d[p]) }
+            p = p + 1
+        } else if marks[i] & same == 0 {
+            v = v + s16(d, p)
+            p = p + 2
+        }
+        out[i] = floatBits(v)
+    }
+    return p
+}
+
+// Where the glyph's origin lies in its outline. Bit 1 of the head flags promises
+// zero. Otherwise the left side bearing in hmtx decides, moved by gvar.
+fn ownOrigin(d: u8[], f: Face, glyph: u64, g: u64, moved: f64) -> f64 {
+    if b16(d, need(d, "head") + 16) & 2 != 0 { return 0.0 }
+    at = f.hmtx + glyph * 4 + 2
+    if glyph >= f.metrics { at = f.hmtx + f.metrics * 4 + (glyph - f.metrics) * 2 }
+    return s16(d, g + 2) - s16(d, at) + moved
+}
+
+fn compound(d: u8[], f: Face, at: u64[], glyph: u64, g: u64, depth: u64, mut out: vector, mut origin: u64[]) {
+    // gvar moves each component as if it were one point.
+    n = 0
+    p = g + 10
+    more = true
+    while more {
+        flags = b16(d, p)
+        p = p + 6 + (flags & 1) * 2
+        if flags & 0x08 != 0 { p = p + 2 }
+        if flags & 0x40 != 0 { p = p + 4 }
+        if flags & 0x80 != 0 { p = p + 8 }
+        n = n + 1
+        more = flags & 0x20 != 0
+    }
+    none = array(0)
+    dx = array(n + 4)
+    dy = array(n + 4)
+    vary(d, at, glyph, none, none, none, mut dx, mut dy)
+    origin[0] = floatBits(ownOrigin(d, f, glyph, g, fromBits(dx[n])))
+    origin[1] = floatBits(fromBits(dx[n + 1]) - fromBits(dx[n]))
+    first = out.len
+    child = array(2)
+    p = g + 10
+    for i in 0..n {
+        flags = b16(d, p)
+        from = out.len
+        load(d, f, at, b16(d, p + 2), depth + 1, mut out, mut child)
+        if flags & 0x200 != 0 {
+            origin[0] = child[0]
+            origin[1] = child[1]
+        }
+        p = p + 4
+        x = 0.0
+        y = 0.0
+        a1 = 0
+        a2 = 0
+        if flags & 1 != 0 {
+            a1 = b16(d, p)
+            a2 = b16(d, p + 2)
+            x = s16(d, p)
+            y = s16(d, p + 2)
+            p = p + 4
+        } else {
+            a1 = d[p]
+            a2 = d[p + 1]
+            x = s8(d, p)
+            y = s8(d, p + 1)
+            p = p + 2
+        }
+        xx = 1.0
+        yx = 0.0
+        xy = 0.0
+        yy = 1.0
+        if flags & 0x08 != 0 {
+            xx = s16(d, p) / 16384.0
+            yy = xx
+            p = p + 2
+        } else if flags & 0x40 != 0 {
+            xx = s16(d, p) / 16384.0
+            yy = s16(d, p + 2) / 16384.0
+            p = p + 4
+        } else if flags & 0x80 != 0 {
+            xx = s16(d, p) / 16384.0
+            yx = s16(d, p + 2) / 16384.0
+            xy = s16(d, p + 4) / 16384.0
+            yy = s16(d, p + 6) / 16384.0
+            p = p + 8
+        }
+        for k in 0..(out.len - from) / 3 {
+            q = from + k * 3
+            px = fromBits(out[q])
+            py = fromBits(out[q + 1])
+            out[q] = floatBits(px * xx + py * xy)
+            out[q + 1] = floatBits(px * yx + py * yy)
+        }
+        if flags & 2 != 0 {
+            x = num.round(x + fromBits(dx[i]))
+            y = num.round(y + fromBits(dy[i]))
+            if flags & 0x1800 == 0x800 {
+                x = x * sqrt(xx * xx + yx * yx)
+                y = y * sqrt(xy * xy + yy * yy)
+            }
+        } else {
+            // The component is placed by matching one of its points to an earlier one.
+            q = first + a1 * 3
+            r = from + a2 * 3
+            x = fromBits(out[q]) - fromBits(out[r])
+            y = fromBits(out[q + 1]) - fromBits(out[r + 1])
+        }
+        for k in 0..(out.len - from) / 3 {
+            q = from + k * 3
+            out[q] = floatBits(fromBits(out[q]) + x)
+            out[q + 1] = floatBits(fromBits(out[q + 1]) + y)
+        }
+    }
+}
+
+// ------------------------------------------------------------------- layout
+
+fn widthOf(d: u8[], f: Face, at: u64[], glyph: u64) -> f64 {
+    last = f.metrics - 1
+    if glyph < last { last = glyph }
+    wide = f64(b16(d, f.hmtx + last * 4))
+    if at.len == 0 { return wide }
+    hvar = table(d, "HVAR")
+    if hvar == 0 {
+        // Without HVAR the advance follows the phantom points.
+        points = vector()
+        origin = array(2)
+        load(d, f, at, glyph, 0, mut points, mut origin)
+        return wide + fromBits(origin[1])
+    }
+    outer = 0
+    inner = glyph
+    map = b32(d, hvar + 8)
+    if map > 0 {
+        map = hvar + map
+        entries = map + 4
+        count = b16(d, map + 2)
+        if d[map] == 1 {
+            entries = map + 6
+            count = b32(d, map + 2)
+        }
+        if inner >= count { inner = count - 1 }
+        size = (d[map + 1] >> 4 & 3) + 1
+        v = 0
+        for i in 0..size { v = v << 8 | d[entries + inner * size + i] }
+        bits = (d[map + 1] & 15) + 1
+        outer = v >> bits
+        inner = v & (1 << bits) - 1
+    }
+    return wide + stored(d, hvar + b32(d, hvar + 4), outer, inner, at)
+}
+
+// Apple's size-dependent letter spacing in font units, from the normal track.
+// Core Text drops the fraction after interpolating between sizes.
+fn tracking(d: u8[], pt: f64) -> f64 {
+    trak = table(d, "trak")
+    if trak == 0 || b16(d, trak + 6) == 0 { return 0.0 }
+    data = trak + b16(d, trak + 6)
+    n = b16(d, data + 2)
+    sizes = trak + b32(d, data + 4)
+    for i in 0..b16(d, data) {
+        entry = data + 8 + i * 8
+        if b32(d, entry) == 0 && n > 0 {
+            values = trak + b16(d, entry + 6)
+            size = pt * 65536.0
+            if size <= s32(d, sizes) { return s16(d, values) }
+            for k in 1..n {
+                high = s32(d, sizes + k * 4)
+                if size <= high {
+                    low = s32(d, sizes + k * 4 - 4)
+                    a = s16(d, values + k * 2 - 2)
+                    b = s16(d, values + k * 2)
+                    return f64(i64(a + (b - a) * (size - low) / (high - low)))
+                }
+            }
+            return s16(d, values + n * 2 - 2)
+        }
+    }
+    return 0.0
+}
+
+// The pair adjustment subtables of the default kern feature, in order. Two words
+// each: the lookup they belong to and their offset.
+fn pairTables(d: u8[]) -> u64[] {
+    found = vector()
+    gpos = table(d, "GPOS")
+    if gpos > 0 {
+        scripts = gpos + b16(d, gpos + 4)
+        features = gpos + b16(d, gpos + 6)
+        lookups = gpos + b16(d, gpos + 8)
+        script = 0
+        for i in 0..b16(d, scripts) {
+            at = scripts + 2 + i * 6
+            if tagged(d, at, "latn") || (script == 0 && tagged(d, at, "DFLT")) { script = scripts + b16(d, at + 4) }
+        }
+        used = vector()
+        if script > 0 && b16(d, script) > 0 {
+            language = script + b16(d, script)
+            for i in 0..b16(d, language + 4) {
+                at = features + 2 + b16(d, language + 6 + i * 2) * 6
+                if tagged(d, at, "kern") {
+                    feature = features + b16(d, at + 4)
+                    for k in 0..b16(d, feature + 2) { push(mut used, b16(d, feature + 4 + k * 2)) }
+                }
+            }
+        }
+        sort(mut used)
+        for i in 0..used.len {
+            lookup = lookups + b16(d, lookups + 2 + used[i] * 2)
+            for k in 0..b16(d, lookup + 4) {
+                at = lookup + b16(d, lookup + 6 + k * 2)
+                kind = b16(d, lookup)
+                if kind == 9 {
+                    kind = b16(d, at + 2)
+                    at = at + b32(d, at + 4)
+                }
+                if kind == 2 {
+                    push(mut found, lookup)
+                    push(mut found, at)
+                }
+            }
+        }
+    }
+    out = array(found.len)
+    for i in 0..found.len { out[i] = found[i] }
+    return move out
+}
+
+// Coverage and class tables share this shape. Format 1 lists glyphs one by one and
+// format 2 lists ranges. `missing` is the answer for a glyph in neither.
+fn covered(d: u8[], at: u64, glyph: u64) -> u64 {
+    ranges = b16(d, at) == 2
+    low = 0
+    high = b16(d, at + 2)
+    while low < high {
+        mid = (low + high) / 2
+        first = at + 4 + mid * 2
+        last = first
+        if ranges {
+            first = at + 4 + mid * 6
+            last = first + 2
+        }
+        if glyph < b16(d, first) {
+            high = mid
+        } else if glyph > b16(d, last) {
+            low = mid + 1
+        } else if ranges {
+            return b16(d, first + 4) + glyph - b16(d, first)
+        } else {
+            return mid
+        }
+    }
+    return 0xFFFFFFFF
+}
+
+fn classOf(d: u8[], at: u64, glyph: u64) -> u64 {
+    if b16(d, at) == 1 {
+        first = b16(d, at + 2)
+        if glyph < first || glyph >= first + b16(d, at + 4) { return 0 }
+        return b16(d, at + 6 + (glyph - first) * 2)
+    }
+    low = 0
+    high = b16(d, at + 2)
+    while low < high {
+        mid = (low + high) / 2
+        range = at + 4 + mid * 6
+        if glyph < b16(d, range) {
+            high = mid
+        } else if glyph > b16(d, range + 2) {
+            low = mid + 1
+        } else {
+            return b16(d, range + 4)
+        }
+    }
+    return 0
+}
+
+fn bitCount(x: u64) -> u64 {
+    n = 0
+    for i in 0..16 { n = n + (x >> i & 1) }
+    return n
+}
+
+// The advance change in a value record, including its variation. Device offsets
+// start at the table that holds the record.
+fn adjusted(d: u8[], parent: u64, record: u64, format: u64, at: u64[]) -> f64 {
+    sum = 0.0
+    if format & 4 != 0 { sum = s16(d, record + bitCount(format & 3) * 2) }
+    if format & 0x40 != 0 && at.len > 0 {
+        device = b16(d, record + bitCount(format & 0x3F) * 2)
+        gdef = table(d, "GDEF")
+        if device > 0 && gdef > 0 && b16(d, parent + device + 4) == 0x8000 {
+            store = b32(d, gdef + 14)
+            if b32(d, gdef) >= 0x10003 && store > 0 {
+                sum = sum + stored(d, gdef + store, b16(d, parent + device), b16(d, parent + device + 2), at)
+            }
+        }
+    }
+    return sum
+}
+
+// Kerning between two glyphs in font units.
+fn kerning(d: u8[], pairs: u64[], left: u64, right: u64, at: u64[]) -> f64 {
+    sum = 0.0
+    done = 0
+    for i in 0..pairs.len / 2 {
+        lookup = pairs[i * 2]
+        sub = pairs[i * 2 + 1]
+        // The first subtable that applies ends its lookup.
+        if lookup != done {
+            index = covered(d, sub + b16(d, sub + 2), left)
+            if index < 0xFFFFFFFF {
+                one = b16(d, sub + 4)
+                size = bitCount(one) * 2 + bitCount(b16(d, sub + 6)) * 2
+                if b16(d, sub) == 1 {
+                    set = sub + b16(d, sub + 10 + index * 2)
+                    low = 0
+                    high = b16(d, set)
+                    while low < high {
+                        mid = (low + high) / 2
+                        record = set + 2 + mid * (size + 2)
+                        second = b16(d, record)
+                        if second < right {
+                            low = mid + 1
+                        } else if second > right {
+                            high = mid
+                        } else {
+                            sum = sum + adjusted(d, set, record + 2, one, at)
+                            done = lookup
+                            low = high
+                        }
+                    }
+                } else {
+                    a = classOf(d, sub + b16(d, sub + 8), left)
+                    b = classOf(d, sub + b16(d, sub + 10), right)
+                    record = sub + 16 + (a * b16(d, sub + 14) + b) * size
+                    sum = sum + adjusted(d, sub, record, one, at)
+                    done = lookup
+                }
+            }
+        }
+    }
+    return sum
+}
+
+// Word 0 is the glyph count and word 1 the line's advance in font units. Then two
+// words per glyph: its number and its pen position.
+fn layout(d: u8[], f: Face, at: u64[], s: string, pt: f64) -> u64[] {
+    out = array(2 + s.len * 2)
+    pairs = pairTables(d)
+    space = tracking(d, pt)
+    pen = 0.0
+    n = 0
+    i = 0
+    while i < s.len {
+        step = decode(s, i)
+        i = i + (step & 7)
+        code = step >> 3
+        if !invisible(code) {
+            glyph = glyphOf(d, f.cmap, code)
+            if n > 0 { pen = pen + kerning(d, pairs, out[n * 2], glyph, at) }
+            out[2 + n * 2] = glyph
+            out[3 + n * 2] = floatBits(pen)
+            pen = pen + widthOf(d, f, at, glyph) + space
+            n = n + 1
+        }
+    }
+    out[0] = n
+    out[1] = floatBits(pen)
+    return move out
+}
+
+// -------------------------------------------------------------- rasterizing
+
+// Edges point down and hold five words: x and y at the top, y at the bottom, the
+// change in x per row and the winding, 1 for down and all ones for up.
+fn line(mut e: vector, x0: f64, y0: f64, x1: f64, y1: f64) {
+    if y0 == y1 { return }
+    if y0 > y1 {
+        push(mut e, floatBits(x1))
+        push(mut e, floatBits(y1))
+        push(mut e, floatBits(y0))
+        push(mut e, floatBits((x0 - x1) / (y0 - y1)))
+        push(mut e, 0xFFFFFFFFFFFFFFFF)
+        return
+    }
+    push(mut e, floatBits(x0))
+    push(mut e, floatBits(y0))
+    push(mut e, floatBits(y1))
+    push(mut e, floatBits((x1 - x0) / (y1 - y0)))
+    push(mut e, 1)
+}
+
+// A quadratic curve as chords that stay within 1/200 pixel of it.
+fn curve(mut e: vector, x0: f64, y0: f64, x1: f64, y1: f64, x2: f64, y2: f64) {
+    bx = x0 - 2.0 * x1 + x2
+    by = y0 - 2.0 * y1 + y2
+    n = u64(num.min(sqrt(sqrt(bx * bx + by * by) * 50.0), 500.0)) + 1
+    px = x0
+    py = y0
+    for i in 1..n + 1 {
+        t = f64(i) / f64(n)
+        x = x2
+        y = y2
+        if i < n {
+            x = x0 + t * (2.0 * (x1 - x0) + t * bx)
+            y = y0 + t * (2.0 * (y1 - y0) + t * by)
+        }
+        line(mut e, px, py, x, y)
+        px = x
+        py = y
+    }
+}
+
+// Turn points already in pixels into edges.
+fn trace(points: vector, mut e: vector) {
+    first = 0
+    n = points.len / 3
+    while first < n {
+        last = first
+        while points[last * 3 + 2] & 2 == 0 { last = last + 1 }
+        // Start on the curve, at an implied midpoint if no end point is on it.
+        sx = fromBits(points[first * 3])
+        sy = fromBits(points[first * 3 + 1])
+        from = first
+        if points[first * 3 + 2] & 1 == 1 {
+            from = first + 1
+        } else {
+            ex = fromBits(points[last * 3])
+            ey = fromBits(points[last * 3 + 1])
+            if points[last * 3 + 2] & 1 == 1 {
+                sx = ex
+                sy = ey
+            } else {
+                sx = (sx + ex) * 0.5
+                sy = (sy + ey) * 0.5
+            }
+        }
+        px = sx
+        py = sy
+        cx = 0.0
+        cy = 0.0
+        pending = false
+        for i in from..last + 1 {
+            x = fromBits(points[i * 3])
+            y = fromBits(points[i * 3 + 1])
+            if points[i * 3 + 2] & 1 == 1 {
+                if pending { curve(mut e, px, py, cx, cy, x, y) } else { line(mut e, px, py, x, y) }
+                px = x
+                py = y
+                pending = false
+            } else {
+                if pending {
+                    mx = (cx + x) * 0.5
+                    my = (cy + y) * 0.5
+                    curve(mut e, px, py, cx, cy, mx, my)
+                    px = mx
+                    py = my
+                }
+                cx = x
+                cy = y
+                pending = true
+            }
+        }
+        if pending { curve(mut e, px, py, cx, cy, sx, sy) } else { line(mut e, px, py, sx, sy) }
+        first = last + 1
+    }
+}
+
+// Record that a slab of height h, whose left side runs from x0 to x1, fills
+// everything to its right. A running sum along the row turns this into areas.
+fn deposit(mut row: u64[], from: f64, to: f64, h: f64) {
+    x0 = num.min(from, to)
+    x1 = num.max(from, to)
+    first = u64(x0)
+    last = u64(x1)
+    if first == last {
+        m = ((x0 + x1) * 0.5 - f64(first)) * h
+        row[first] = floatBits(fromBits(row[first]) + h - m)
+        row[first + 1] = floatBits(fromBits(row[first + 1]) + m)
+        return
+    }
+    rate = h / (x1 - x0)
+    for i in first..last + 1 {
+        a = num.max(x0, f64(i))
+        b = num.min(x1, f64(i + 1))
+        part = (b - a) * rate
+        m = ((a + b) * 0.5 - f64(i)) * part
+        row[i] = floatBits(fromBits(row[i]) + part - m)
+        row[i + 1] = floatBits(fromBits(row[i + 1]) + m)
+    }
+}
+
+// Fill a set of closed outlines with nonzero winding. `left` and `top` place the
+// outlines' pixel grid on the canvas. Each row splits where an edge starts, ends or
+// crosses another, so between splits the sides are straight and keep their order.
+fn fill(mut c: u64[], e: vector, left: f64, top: f64, cols: u64, rows: u64, ink: color.Rgb, alpha: f64) {
+    n = e.len / 5
+    order = vector(n)
+    for i in 0..n { push(mut order, u64(fromBits(e[i * 5 + 1])) << 32 | i) }
+    sort(mut order)
+    row = array(cols + 2)
+    live = array(n)
+    cuts = vector()
+    side = array(n)
+    x0 = array(n)
+    x1 = array(n)
+    count = 0
+    next = 0
+    for r in 0..rows {
+        up = f64(r)
+        down = up + 1.0
+        kept = 0
+        for i in 0..count {
+            if fromBits(e[live[i] * 5 + 2]) > up {
+                live[kept] = live[i]
+                kept = kept + 1
+            }
+        }
+        count = kept
+        while next < n && order[next] >> 32 == r {
+            live[count] = order[next] & 0xFFFFFFFF
+            count = count + 1
+            next = next + 1
+        }
+        line = top + up
+        if count > 0 && line >= 0.0 && line < f64(c[1]) {
+            clear(mut cuts)
+            push(mut cuts, floatBits(up))
+            push(mut cuts, floatBits(down))
+            for i in 0..count {
+                a = live[i] * 5
+                ay = num.max(fromBits(e[a + 1]), up)
+                by = num.min(fromBits(e[a + 2]), down)
+                if ay > up { push(mut cuts, floatBits(ay)) }
+                if by < down { push(mut cuts, floatBits(by)) }
+                for k in 0..i {
+                    b = live[k] * 5
+                    low = num.max(ay, fromBits(e[b + 1]))
+                    high = num.min(by, fromBits(e[b + 2]))
+                    if low < high {
+                        apart = fromBits(e[a]) + (low - fromBits(e[a + 1])) * fromBits(e[a + 3]) - fromBits(e[b]) - (low - fromBits(e[b + 1])) * fromBits(e[b + 3])
+                        after = apart + (high - low) * (fromBits(e[a + 3]) - fromBits(e[b + 3]))
+                        if apart * after < 0.0 { push(mut cuts, floatBits(low + (high - low) * apart / (apart - after))) }
+                    }
+                }
+            }
+            sort(mut cuts)
+            for i in 1..cuts.len {
+                y0 = fromBits(cuts[i - 1])
+                y1 = fromBits(cuts[i])
+                h = y1 - y0
+                if h > 1.0e-12 {
+                    mid = (y0 + y1) * 0.5
+                    m = 0
+                    for k in 0..count {
+                        a = live[k] * 5
+                        ay = fromBits(e[a + 1])
+                        if ay < mid && fromBits(e[a + 2]) > mid {
+                            xa = fromBits(e[a]) + (y0 - ay) * fromBits(e[a + 3])
+                            xb = fromBits(e[a]) + (y1 - ay) * fromBits(e[a + 3])
+                            // Insert in order of the middle of each side.
+                            at = m
+                            while at > 0 && fromBits(x0[at - 1]) + fromBits(x1[at - 1]) > xa + xb {
+                                x0[at] = x0[at - 1]
+                                x1[at] = x1[at - 1]
+                                side[at] = side[at - 1]
+                                at = at - 1
+                            }
+                            x0[at] = floatBits(xa)
+                            x1[at] = floatBits(xb)
+                            side[at] = e[a + 4]
+                            m = m + 1
+                        }
+                    }
+                    wind = 0
+                    for k in 0..m {
+                        before = wind
+                        wind = wind + side[k]
+                        if before == 0 { deposit(mut row, fromBits(x0[k]), fromBits(x1[k]), h) }
+                        if wind == 0 { deposit(mut row, fromBits(x0[k]), fromBits(x1[k]), 0.0 - h) }
+                    }
+                }
+            }
+            base = u64(line) * c[0]
+            sum = 0.0
+            for i in 0..cols {
+                sum = sum + fromBits(row[i])
+                x = left + f64(i)
+                if sum > 1.0e-9 && x >= 0.0 && x < f64(c[0]) {
+                    at = base + u64(x)
+                    draw.span(mut c, at, at + 1, ink, num.min(sum, 1.0) * alpha)
+                }
+            }
+            for i in 0..row.len { row[i] = 0 }
+        }
+    }
+}
+
+// --------------------------------------------------------------- public calls
+
+// macOS's interface face at the weight Core Text calls medium. Upstream's
+// FACE_MEDIUM resolves to the same design, 510 on the weight axis.
+fn system() -> u8[] {
+    return openWeight("/System/Library/Fonts/SFNS.ttf", 510.0)
+}
+
+// A TrueType font or the first one in a collection. A variable font keeps its
+// default weight and follows the drawn size on its optical size axis.
+fn open(path: string) -> u8[] {
+    d = host.read(path)
+    f = face(d)
+    return move d
+}
+
+// The same at a chosen weight. A font without a weight axis ignores it.
+fn openWeight(path: string, weight: f64) -> u8[] {
+    d = open(path)
+    return withWeight(d, weight)
+}
+
+// Width of a line in points, with kerning and Apple's tracking.
+fn advance(font: u8[], s: string, sizePt: f64) -> f64 {
+    if s.len == 0 || !(sizePt > 0.0) { return 0.0 }
+    f = face(font)
+    at = design(font, sizePt)
+    run = layout(font, f, at, s, sizePt)
+    return fromBits(run[1]) * sizePt / f.em
+}
+
+// From the top of the line box to the baseline. Upstream's box is 16/13 em tall
+// and centers the font's ascent and descent.
+fn baseline(font: u8[], sizePt: f64) -> f64 {
+    f = face(font)
+    hhea = need(font, "hhea")
+    return (sizePt * 1.2307693 + (s16(font, hhea + 4) + s16(font, hhea + 6)) * sizePt / f.em) * 0.5
+}
+
+// The nearest y that puts the baseline on a whole pixel. Upstream rounds text that
+// way while it stands still. `write` never rounds, so text can also move smoothly.
+fn seat(c: u64[], font: u8[], y: f64, sizePt: f64) -> f64 {
+    scale = f64(c[0]) / fromBits(c[2])
+    down = baseline(font, sizePt)
+    return num.round((y + down) * scale) / scale - down
+}
+
+// One line of text with the top left of its line box at x, y.
+fn write(mut c: u64[], font: u8[], s: string, x: f64, y: f64, sizePt: f64, ink: color.Rgb, alpha: f64) {
+    if s.len == 0 || !(sizePt > 0.0) || !(alpha > 0.0) { return }
+    f = face(font)
+    at = design(font, sizePt)
+    run = layout(font, f, at, s, sizePt)
+    scale = f64(c[0]) / fromBits(c[2])
+    unit = sizePt / f.em * scale
+    baseY = draw.snap((y + baseline(font, sizePt)) * scale)
+    row = num.floor(baseY)
+    points = vector()
+    edges = vector()
+    origin = array(2)
+    for i in 0..run[0] {
+        clear(mut points)
+        clear(mut edges)
+        load(font, f, at, run[2 + i * 2], 0, mut points, mut origin)
+        // Whole pixels stay out of the outline, so moving text by whole pixels
+        // gives the same bits.
+        baseX = draw.snap(x * scale + fromBits(run[3 + i * 2]) * unit)
+        col = num.floor(baseX)
+        shiftX = baseX - col - fromBits(origin[0]) * unit
+        shiftY = baseY - row
+        minX = 1.0e300
+        minY = 1.0e300
+        maxX = -1.0e300
+        maxY = -1.0e300
+        for k in 0..points.len / 3 {
+            px = fromBits(points[k * 3]) * unit + shiftX
+            py = shiftY - fromBits(points[k * 3 + 1]) * unit
+            points[k * 3] = floatBits(px)
+            points[k * 3 + 1] = floatBits(py)
+            minX = num.min(minX, px)
+            minY = num.min(minY, py)
+            maxX = num.max(maxX, px)
+            maxY = num.max(maxY, py)
+        }
+        left = num.floor(minX)
+        top = num.floor(minY)
+        if maxX > minX && maxY > minY && col + left < f64(c[0]) && row + top < f64(c[1]) && col + maxX > 0.0 && row + maxY > 0.0 {
+            for k in 0..points.len / 3 {
+                points[k * 3] = floatBits(fromBits(points[k * 3]) - left)
+                points[k * 3 + 1] = floatBits(fromBits(points[k * 3 + 1]) - top)
+            }
+            trace(points, mut edges)
+            fill(mut c, edges, col + left, row + top, u64(maxX - left) + 1, u64(maxY - top) + 1, ink, num.min(alpha, 1.0))
+        }
+    }
+}
