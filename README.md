@@ -16,6 +16,7 @@ It needs an Apple Silicon Mac, the Vela checkout in `../vela` (or set `VELA`) an
 | --- | --- |
 | [copper_relay.vel](copper_relay.vel) | 2.5 s of 2D motion. One contact drives a lamp and the soundtrack. |
 | [celadon.vel](celadon.vel) | 2 s of path-traced 3D. A camera rises over a glazed cup. |
+| [write_it_plain.vel](write_it_plain.vel) | 40 s about the Vela language, with its real code, diagnostics, assembly and benchmark results. An original film, not a port. |
 
 ```sh
 ./.build/celadon --params
@@ -25,7 +26,7 @@ It needs an Apple Silicon Mac, the Vela checkout in `../vela` (or set `VELA`) an
 ./.build/copper_relay --audio-out target/relay.wav
 ```
 
-`f57` is a frame. `1.5s`, `300ms` and a bare `300` are times. `--help` lists every option.
+`f57` is a frame. `1.5s`, `300ms` and a bare `300` are times. `--help` lists every option. Run `write_it_plain` from this directory, because it reads its typefaces from `fonts/`. Its full render keeps about 15 GB of temporary frames beside the output until the movie is encoded.
 
 ## What is ported
 
@@ -71,4 +72,4 @@ Copy [copper_relay.vel](copper_relay.vel) to a new name. A film passes six funct
 
 ## License
 
-MIT, like Bloodshot and Blood. Their notices are in [LICENSE.bloodshot](LICENSE.bloodshot) and [LICENSE.blood](LICENSE.blood).
+MIT, like Bloodshot and Blood. Their notices are in [LICENSE.bloodshot](LICENSE.bloodshot) and [LICENSE.blood](LICENSE.blood). Waka Sans and IBM Plex Mono in `fonts/` are under the SIL Open Font License, with their notices beside them.

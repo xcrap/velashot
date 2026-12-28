@@ -41,7 +41,7 @@ PNG, WAV, fonts and running `ffmpeg` all go through C.
 
 ### 4. Workers cannot share memory
 
-A `net.spawn` handler receives only a socket, and a job is limited to 65,536 bytes of text each way. The renderer calls `fork` from C so that children inherit the scene, then passes rows back through temporary files. A parallel loop over a borrowed buffer would replace all of it.
+A `net.spawn` handler receives only a socket, and a job is limited to 65,536 bytes of text each way. The renderer calls `fork` from C so that children inherit the scene, then passes rows back through temporary files, once for the picture and again for every denoiser pass. A parallel loop over a borrowed buffer would replace all of it.
 
 ### 5. No constants, number tables, enums or match
 
@@ -86,7 +86,7 @@ fn[pixels](i) { ... }                    // [capture_type] capture text, numbers
 
 Four causes were seen in the generated assembly or by changing one thing at a time. All timings come from a busy machine.
 
-- **Small `f64` functions are never inlined.** The same function on `u64` is. Each call also moves every live double out of the floating-point registers.
+- **Small `f64` functions are never inlined.** The same function on `u64` is. Each call also moves every live double out of the floating-point registers. A loop of 100 million calls that return a two-field record takes 1.36 s, and 0.70 s with the expressions written in place.
 - **Registers go to whichever value is defined first.** Loop-wide values take them and the innermost loop spills to the stack. Removing three such integers took a primary ray from 275 to 182 ns.
 - **No minimum, maximum or select for `f64`.** An `if` on doubles is a branch that random rays mispredict. Choosing through a `u64` helper took a bounce ray from 402 to 308 ns.
 - **Loops over doubles are not vectorized.**
@@ -108,15 +108,16 @@ if i == 3 { break }                      // [unused] expected an assignment or f
 ## Minor
 
 - **Packages.** Built-in names such as `clear` and `sort` are reserved inside packages: `[reserved] 'clear' is a built-in function`. Imports resolve only beside the entry file, so tests cannot live in `tests/` and a package cannot be checked alone. A symbolic link to a package is refused with a message that does not mention links. There are no private functions.
-- **Results.** `f().ok` is a syntax error. An imported module whose `main` uses `?` is rejected with `[propagation]`. `fail` cannot be observed by a test in the same process.
+- **Results.** `f().ok` is a syntax error. There is no built-in conversion from text to a number. An imported module whose `main` uses `?` is rejected with `[propagation]`. `fail` cannot be observed by a test in the same process.
 - **Syntax.** There is no `+=`, no `if` expression, no default or named arguments, no multiple results and no `%` for `f64`. `for c in arg(1)` needs a name first. Number parameters cannot be reassigned.
 - **Dictionaries.** Values are always `u64`, so text values need a second list.
 - **Division.** Dividing an `f64` by zero stops the program. This is documented, but the usual ray and box test relies on infinity.
+- **Bytes.** Nothing copies words to bytes in bulk, and strings have no numeric escapes such as `\x03`.
 - **Arguments.** An empty argument and a missing one both read as `""`.
-- **Bits.** `trailingZeros`, `leadingZeros`, a little-endian store, and big-endian or signed narrow loads are missing. `popcount` and `print` of an `f64` work but are undocumented. `text(2.9)` prints `2.8999999999999999`.
+- **Bits.** Bit reversal, `trailingZeros`, `leadingZeros`, a little-endian store, and big-endian or signed narrow loads are missing. Reversing 32 bits by shifts 200 million times takes 0.37 s, against 0.07 s for the one instruction in C. `popcount` and `print` of an `f64` work but are undocumented. `text(2.9)` prints `2.8999999999999999`.
 
 ## What worked well
 
-- No miscompile has been found so far. The Copper Relay soundtrack matches a C transliteration of upstream in every one of 240,000 samples.
+- No miscompile was found. The Copper Relay soundtrack matches a C transliteration of upstream in every one of 240,000 samples.
 - The type and buffer diagnostics quoted above were specific enough to fix each problem on the first try.
 - A build takes well under a second, which made small experiments cheap.
