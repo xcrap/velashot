@@ -319,6 +319,8 @@ A film declares its beats in `controls`. `film.beat` takes a time and `film.beat
 
 Load a movie in `setup` with `videoin.load` and draw it in the painter. A film that opened a movie gets workers that start again instead of forked ones, so its decoder works in each of them.
 
+The launcher builds a film only when something changed: a module that it uses, the native half, or the compiler. It compares checksums and not dates, because a file that is moved into place can be older than the film. The list is `.build/.FILM.parts`, and deleting it forces a build. An up-to-date film starts after about 0.4 s instead of 3.5 s on a busy Mac.
+
 `film.jobs()` tells the `finish` function of a film how many processes it may use on this frame, for passes such as `gradefilm.finishBy`. The painter has the same number in `shot.jobs`. It is 1 when every processor already has a frame of its own.
 
 `host.run`, `host.ask` and the workers take a command of any length that macOS allows. The limit of 127 arguments is gone.
@@ -354,7 +356,7 @@ A film that draws a live stream opens it without asking anybody. Drawing asks th
 
 ## Tests
 
-`./velashot test host film published`, then `capture capturescout capturegolden capturepick videoin videoincolor mediacopy`, then `capturelayout filmfinish medialive mediastream`, then `mediaexr mediafolder mediacache mediamaterial mediaplane mediasurface mediacylinder mediarecovery`, then `encode exr picture preview previewcamera viewer`. The launcher runs 6 tests at the same time. `VELASHOT_TEST_JOBS` changes that.
+`./velashot test host film published`, then `capture capturescout capturegolden capturepick videoin videoincolor mediacopy`, then `launcher capturelayout filmfinish medialive mediastream`, then `mediaexr mediafolder mediacache mediamaterial mediaplane mediasurface mediacylinder mediarecovery`, then `encode exr picture preview previewcamera viewer`. The launcher runs 6 tests at the same time. `VELASHOT_TEST_JOBS` changes that.
 
 ## Checked
 

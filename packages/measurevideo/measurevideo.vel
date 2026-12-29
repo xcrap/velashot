@@ -1,0 +1,326 @@
+// Frames of a movie as PNG files, through ffmpeg. From host/measure/sheet_video.blood and
+// the video half of host/measure/sheet_cli.blood.
+//
+// Frames are asked for as runs: pairs of a first and a last number, sorted and apart.
+import commands
+import host
+import measureio
+import num
+
+// Terms of one select filter, which keeps it under 8 KB even for numbers of 20 digits.
+const MOST_TERMS = 128
+// ffmpeg reads trim=end_frame and -frames:v as signed numbers, and the largest means none.
+const TRIM_LIMIT = 9223372036854775805
+const COUNT_LIMIT = 9223372036854775806
+
+enum How { All, Frames, Every, Count }
+
+// ---- Which frames ----
+
+// Which of `total` frames to take. `n` is the step or the count, `list` the numbers asked for.
+fn pick(total: u64, how: How, n: u64, list: vector, mut out: vector) -> Result<bool> {
+    if total == 0 { return success(true) }
+    match how {
+        All { for i in 0..total { push(mut out, i) } }
+        Frames {
+            for i in list {
+                if i >= total { return failure("frame index " + text(i) + " out of range (have " + text(total) + " frames, 0.." + text(total - 1) + ")") }
+                push(mut out, i)
+            }
+        }
+        Every {
+            i = 0
+            while i < total {
+                push(mut out, i)
+                if n > total - i { break }
+                i = i + n
+            }
+        }
+        Count {
+            if n >= total { for i in 0..total { push(mut out, i) } }
+            else if n == 1 { push(mut out, 0) }
+            else { for k in 0..n { push(mut out, (k * (total - 1) + (n - 1) / 2) / (n - 1)) } }
+        }
+    }
+    return success(true)
+}
+
+// The runs of numbers that are sorted and differ.
+fn runs(sorted: vector, mut out: vector) {
+    if sorted.len == 0 { return }
+    low = sorted[0]
+    high = low
+    for i in 1..sorted.len {
+        x = sorted[i]
+        if x <= high || x - high != 1 {
+            push(mut out, low)
+            push(mut out, high)
+            low = x
+        }
+        high = x
+    }
+    push(mut out, low)
+    push(mut out, high)
+}
+
+// ---- What ffmpeg is told ----
+
+// The terms of runs `from` up to `to` as a balanced sum: ffmpeg gives up at a depth of 100.
+fn sum(r: vector, from: u64, to: u64) -> string {
+    if to - from == 1 {
+        low = text(r[from * 2])
+        if r[from * 2] == r[from * 2 + 1] { return "eq(n\\," + low + ")" }
+        return "between(n\\," + low + "\\," + text(r[from * 2 + 1]) + ")"
+    }
+    middle = from + (to - from) / 2
+    return grouped(r, from, middle) + "+" + grouped(r, middle, to)
+}
+
+fn grouped(r: vector, from: u64, to: u64) -> string {
+    if to - from > 1 { return "(" + sum(r, from, to) + ")" }
+    return sum(r, from, to)
+}
+
+fn expression(r: vector, from: u64, to: u64) -> string {
+    if to <= from { return "select=''" }
+    return "select='" + sum(r, from, to) + "'"
+}
+
+// Fails for a run that ends before it starts and for more frames than ffmpeg can count.
+fn covered(r: vector, from: u64, to: u64) -> Result<u64> {
+    total = 0
+    for i in from..to {
+        if r[i * 2 + 1] < r[i * 2] { return failure("a run ends before it starts") }
+        span = r[i * 2 + 1] - r[i * 2]
+        if span >= COUNT_LIMIT || span + 1 > COUNT_LIMIT - total { return failure("too many frames") }
+        total = total + span + 1
+    }
+    return success(total)
+}
+
+// With the trim, ffmpeg stops after the last frame it needs instead of reading on.
+fn filter(r: vector, from: u64, to: u64) -> string {
+    s = expression(r, from, to)
+    if to > from && r[to * 2 - 1] <= TRIM_LIMIT { return "trim=end_frame=" + text(r[to * 2 - 1] + 1) + "," + s }
+    return s
+}
+
+fn opening(video: string) -> string { return "ffmpeg\n-nostdin\n-y\n-loglevel\nerror\n-i\n" + video }
+
+// The command for one batch of runs, with an argument on each line.
+fn batch(video: string, pattern: string, r: vector, from: u64, to: u64) -> string {
+    s = opening(video) + "\n-vf\n" + filter(r, from, to)
+    n = covered(r, from, to)
+    if n.ok && n.value > 0 { s = s + "\n-frames:v\n" + text(n.value) }
+    return s + "\n-fps_mode\npassthrough\n" + pattern
+}
+
+fn extract(command: string, label: string) -> Result<bool> {
+    r = host.ask(command)
+    if r.ok { return success(true) }
+    if commands.ends(r.error, " is not installed") || commands.starts(r.error, "cannot start ") {
+        return failure(measureio.broken("failed to launch ffmpeg for '" + label + "' (is ffmpeg on PATH?)"))
+    }
+    if r.error == "ffmpeg failed" { return failure(measureio.broken("ffmpeg exited non-zero extracting '" + label + "'")) }
+    return failure(measureio.broken("ffmpeg failed extracting '" + label + "': " + r.error))
+}
+
+// ---- What ffprobe says ----
+
+// "30000/1001" or "25" as a number, 0 when it is none.
+fn rate(raw: string) -> f64 {
+    p = stringVector()
+    measureio.parts(raw, "/", mut p)
+    if p.len == 0 { return 0.0 }
+    a = commands.number(p[0])
+    if !a.ok || a.value <= 0.0 { return 0.0 }
+    if p.len == 1 { return a.value }
+    b = commands.number(p[1])
+    if p.len > 2 || !b.ok || b.value <= 0.0 { return 0.0 }
+    return a.value / b.value
+}
+
+// The number after `name=` on a line of its own, 0 when there is none.
+fn told(raw: string, name: string) -> string {
+    all = stringVector()
+    commands.lines(raw, mut all)
+    for one in all {
+        line = commands.trim(one)
+        if commands.starts(line, name + "=") { return commands.after(line, name.len + 1) }
+    }
+    return ""
+}
+
+fn countOf(raw: string, name: string) -> u64 {
+    n = commands.whole(told(raw, name))
+    if n.ok { return n.value }
+    return 0
+}
+
+// The packets of "-show_entries packet=flags". 0 when there are none or when one is to be
+// thrown away (D), broken (C) or unknown, which only decoding can count.
+fn packets(raw: string) -> u64 {
+    all = stringVector()
+    commands.lines(raw, mut all)
+    n = 0
+    for one in all {
+        line = commands.trim(one)
+        for c in line { if c != 'K' && c != '_' { return 0 } }
+        if line != "" { n = n + 1 }
+    }
+    return n
+}
+
+struct About {
+    frames: u64
+    fps: f64
+}
+
+// What the file says about itself. Zeros when ffprobe is missing or does not know.
+fn about(path: string) -> About {
+    r = host.ask("ffprobe\n-v\nerror\n-select_streams\nv:0\n-show_entries\nstream=nb_frames,avg_frame_rate\n-of\ndefault=noprint_wrappers=1\n" + path)
+    if !r.ok { return About(0, 0.0) }
+    return About(countOf(r.value, "nb_frames"), rate(told(r.value, "avg_frame_rate")))
+}
+
+// Counts the frames of a file that does not say: by its packets, and when that is not safe
+// by decoding. The errors of the first go into its output, where `packets` refuses them.
+fn count(path: string) -> u64 {
+    r = host.ask("/bin/sh\n-c\nexec ffprobe \"$@\" 2>&1\nffprobe\n-v\nerror\n-select_streams\nv:0\n-show_packets\n-show_entries\npacket=flags\n-of\ncsv=p=0\n" + path)
+    if r.ok {
+        n = packets(r.value)
+        if n > 0 { return n }
+    }
+    d = host.ask("ffprobe\n-v\nerror\n-select_streams\nv:0\n-count_frames\n-show_entries\nstream=nb_read_frames\n-of\ndefault=noprint_wrappers=1\n" + path)
+    if !d.ok { return 0 }
+    return countOf(d.value, "nb_read_frames")
+}
+
+// ---- Folders of pictures ----
+
+fn isPicture(path: string) -> bool {
+    return commands.endsLike(path, ".png") || commands.endsLike(path, ".exr") || commands.endsLike(path, ".jpg") || commands.endsLike(path, ".jpeg")
+}
+
+fn isMovie(path: string) -> bool {
+    if commands.endsLike(path, ".mp4") || commands.endsLike(path, ".mov") || commands.endsLike(path, ".m4v") { return true }
+    return commands.endsLike(path, ".mkv") || commands.endsLike(path, ".webm")
+}
+
+fn digit(c: u64) -> bool { return c >= '0' && c <= '9' }
+
+// Words whose byte order is the natural order of names: a number becomes its length and
+// its digits without zeros in front. The name itself comes last and settles ties.
+fn natural(name: string) -> string {
+    s = ""
+    i = 0
+    while i < name.len {
+        stop = i
+        if digit(name[i]) {
+            while stop < name.len && digit(name[stop]) { stop = stop + 1 }
+            while i < stop && name[i] == '0' { i = i + 1 }
+            s = s + "0" + commands.padLeft(text(stop - i), 6) + commands.cut(name, i, stop)
+        } else {
+            while stop < name.len && !digit(name[stop]) { stop = stop + 1 }
+            s = s + commands.cut(name, i, stop)
+        }
+        i = stop
+    }
+    return s + "\n" + name
+}
+
+// The paths of the pictures in a folder, in natural order.
+fn pictures(folder: string, mut out: stringVector) -> Result<bool> {
+    all = stringVector()
+    measureio.list(folder, "cannot list input directory '" + folder + "'", mut all)?
+    keys = stringVector()
+    place = dict()
+    for i in 0..all.len {
+        if isPicture(all[i]) {
+            k = natural(all[i])
+            place[k] = i
+            push(mut keys, k)
+        }
+    }
+    if keys.len == 0 { return failure("no .png/.exr/.jpg/.jpeg images found in '" + folder + "'") }
+    if keys.len > 1 { sort(mut keys) }
+    for k in keys { push(mut out, measureio.joined(folder, all[place[k]])) }
+    return success(true)
+}
+
+// ---- Frames of a movie ----
+
+fn label(frame: u64, fps: f64) -> string {
+    if fps > 0.0 { return "f" + text(frame) + " " + commands.fixed(f64(frame) / fps, 2) + "s" }
+    return "f" + text(frame)
+}
+
+// Writes the frames of `want` into the folder, each one once, and lists them as asked.
+fn chosen(video: string, folder: string, want: vector, fps: f64, mut paths: stringVector, mut labels: stringVector) -> Result<bool> {
+    if want.len == 0 { return success(true) }
+    sorted = vector()
+    for x in want { push(mut sorted, x) }
+    if sorted.len > 1 { sort(mut sorted) }
+    apart = vector()
+    place = dict()
+    for i in 0..sorted.len {
+        if i == 0 || sorted[i] != sorted[i - 1] {
+            place[text(sorted[i])] = apart.len
+            push(mut apart, sorted[i])
+        }
+    }
+    r = vector()
+    runs(apart, mut r)
+    from = 0
+    k = 0
+    while from < r.len / 2 {
+        to = from + MOST_TERMS
+        if to > r.len / 2 { to = r.len / 2 }
+        extract(batch(video, folder + "/b" + text(k) + "_%06d.png", r, from, to), video)?
+        from = to
+        k = k + 1
+    }
+    made = stringVector()
+    if host.exists(folder + "/b0_000001.png") { pictures(folder, mut made)? }
+    if made.len < apart.len {
+        return failure("video '" + video + "' yielded " + text(made.len) + " of " + text(apart.len) + " requested frames (index out of range)")
+    }
+    for x in want {
+        push(mut paths, made[place[text(x)]])
+        push(mut labels, label(x, fps))
+    }
+    return success(true)
+}
+
+// Writes the frames that are asked for into an empty folder and adds their paths and labels.
+fn frames(video: string, folder: string, how: How, n: u64, list: vector, mut paths: stringVector, mut labels: stringVector) -> Result<bool> {
+    a = about(video)
+    if how == How.Frames { return chosen(video, folder, list, a.fps, mut paths, mut labels) }
+    want = vector()
+    if how == How.Count {
+        total = a.frames
+        if total == 0 { total = count(video) }
+        if total > 0 {
+            pick(total, how, n, list, mut want)?
+            return chosen(video, folder, want, a.fps, mut paths, mut labels)
+        }
+    }
+    only = ""
+    if how == How.Every { only = "\n-vf\nselect='not(mod(n\\," + text(n) + "))'" }
+    extract(opening(video) + only + "\n-fps_mode\npassthrough\n" + folder + "/f_%06d.png", video)?
+    made = stringVector()
+    pictures(folder, mut made)?
+    if how == How.Every {
+        for i in 0..made.len {
+            push(mut paths, made[i])
+            push(mut labels, label(i * n, a.fps))
+        }
+        return success(true)
+    }
+    pick(made.len, how, n, list, mut want)?
+    for i in want {
+        push(mut paths, made[i])
+        push(mut labels, label(i, a.fps))
+    }
+    return success(true)
+}
