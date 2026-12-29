@@ -143,9 +143,11 @@ def main():
         raise SystemExit("VELASHOT_NO_GPU disables the requested GPU checks")
     root = Path.cwd()
     temp = Path(tempfile.mkdtemp(prefix="frames-", dir=os.environ["RUNNER_TEMP"])).resolve()
-    base = temp / "main"
+    base = temp / "base"
     base.mkdir()
-    commit = run(root, "git", "rev-parse", "--verify", "main^{commit}")
+    commit = (root / "tools/frame-reference").read_text().strip()
+    if not re.fullmatch(r"[a-f0-9]{40}", commit) or run(root, "git", "rev-parse", "--verify", commit + "^{commit}") != commit:
+        raise SystemExit("Invalid frame reference")
     archive = sp.check_output(["git", "archive", "--format=tar", commit])
     sp.run(["tar", "-xf", "-", "-C", base], input=archive, check=True)
     reference, candidate = temp / "reference", temp / "candidate"
@@ -154,9 +156,9 @@ def main():
     failures = []
     for name, size in SIZES.items():
         if png(reference / name, size) != png(candidate / name, size):
-            failures.append(f"CPU frame changed since main: {name}")
+            failures.append(f"CPU frame changed since {commit[:12]}: {name}")
     if not failures:
-        print(f"All {len(SIZES)} CPU frames match main byte for byte.")
+        print(f"All {len(SIZES)} CPU frames match {commit[:12]} byte for byte.")
     if args.gpu:
         passed = 0
         for film, frame in STILLS:

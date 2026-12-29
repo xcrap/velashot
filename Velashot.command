@@ -32,21 +32,31 @@ url=https://github.com/xcrap/velashot.git
 base="$HOME/Velashot-Mac-check"
 project="$base/velashot"
 if [ ! -e "$base" ] && [ ! -L "$base" ] && [ "$retry" = no ]; then
-    git clone --branch main "$url" "$project"
+    git clone --single-branch --branch main "$url" "$project"
     git -C "$project" config --local user.email 828596+xcrap@users.noreply.github.com
-    git -C "$project" switch gpu2d-mac-ci
     git -C "$project" config --local velashot.macCheck true
 fi
-[ -d "$project/.git" ] && [ ! -L "$base" ] && [ ! -L "$project" ] ||
+[ -d "$project/.git" ] && [ ! -L "$project/.git" ] && [ ! -L "$base" ] && [ ! -L "$project" ] ||
     stop "Expected a dedicated checkout in $project. Left it alone."
 cd "$project"
 changes=$(git status --porcelain)
 [ "$(git config --local --get velashot.macCheck)" = true ] &&
     [ "$(git remote get-url origin)" = "$url" ] &&
-    [ "$(git symbolic-ref --short HEAD)" = gpu2d-mac-ci ] &&
     [ -z "$changes" ] || stop "The dedicated checkout changed. Left it alone."
+branch=$(git symbolic-ref --quiet --short HEAD) || stop "The dedicated checkout is detached."
+case "$branch" in
+    main|gpu2d-mac-ci|gpu2d) ;;
+    *) stop "Unexpected branch in the dedicated checkout. Left it alone." ;;
+esac
 if [ "$retry" = no ]; then
-    git pull --ff-only origin gpu2d-mac-ci
+    # Fetch only main. The old remote branch may no longer exist.
+    git fetch --no-tags origin refs/heads/main:refs/remotes/origin/main
+    git merge-base --is-ancestor HEAD origin/main || stop "Local commits are missing from origin/main."
+    if [ "$branch" != main ]; then
+        git merge-base --is-ancestor refs/heads/main origin/main || stop "Local main cannot fast-forward."
+        git switch main
+    fi
+    git merge --ff-only origin/main
     [ "$(git rev-parse HEAD)" = "$(git rev-parse FETCH_HEAD)" ] || stop "Local changes found. Stopping."
 fi
 # Bash 3.2 with nounset needs an explicit branch for an empty argument list.

@@ -26,8 +26,11 @@ done
 git diff --quiet -- || stop "Tracked files have unstaged changes. Use a fresh clone."
 git diff --cached --check
 tree=$(git write-tree)
-main=$(git rev-parse --verify 'main^{commit}') || stop "Clone on main before switching to the candidate."
+main=$(git rev-parse --verify 'main^{commit}') || stop "Clone on main before running the checks."
 [ "$main" = "$(git rev-parse --verify 'origin/main^{commit}')" ] || stop "Local main differs from origin/main."
+reference=$(git show :tools/frame-reference)
+[[ $reference =~ ^[0-9a-f]{40}$ ]] && git cat-file -e "$reference^{commit}" ||
+    stop "Missing frame reference. Use a full clone of Velashot."
 [ "$(df -Pk . | awk 'END {print int($4/1048576)}')" -ge 25 ] || stop "Need at least 25 GiB free."
 [ -d "$HOME/Desktop" ] || stop "The current account needs a Desktop."
 if [ -n "${VELASHOT_REPORT_DIR:-}" ]; then
@@ -40,6 +43,7 @@ else
 fi
 echo "Results in $report"
 echo "Main $main"
+echo "Frame reference $reference"
 echo "Candidate $(git rev-parse HEAD), staged tree $tree"
 rustc --version
 python3 --version
@@ -83,12 +87,12 @@ name="mac_$(date +%Y%m%d_%H%M%S)_$$"
 echo "Detailed logs in $root/.build/check/logs_base and $root/.build/check/logs_$name"
 check="$root/.build/check"
 if [ "${VELASHOT_RESUME:-0}" = 1 ] && [ -f "$check/logs_base/main.txt" ] &&
-    [ "$(cat "$check/logs_base/main.txt")" = "$main" ] &&
+    [ "$(cat "$check/logs_base/main.txt")" = "$reference" ] &&
     [ "$(awk 'END {print NR}' "$check/logs_base/frames.sha")" = 14 ] &&
     (cd "$check/base" && shasum -c "$check/logs_base/frames.sha" >/dev/null); then
     echo "Verified all 14 reference frames from the previous run."
 else
-    echo "Drawing 14 reference frames from main."
+    echo "Drawing 14 reference frames from $reference."
     sh tools/check.sh base
 fi
 sh tools/check.sh "$name"

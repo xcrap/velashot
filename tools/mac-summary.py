@@ -47,6 +47,8 @@ def summary(lines, code):
         line = raw.rstrip("\n")
         if m := re.fullmatch(r"Main ([0-9a-f]{40})", line):
             fields["main"] = "Main " + m[1][:12]
+        elif m := re.fullmatch(r"Frame reference ([0-9a-f]{40})", line):
+            fields["reference"] = "Frame reference " + m[1][:12]
         elif m := re.fullmatch(r"Candidate ([0-9a-f]{40}), staged tree ([0-9a-f]{40})", line):
             fields["candidate"] = f"Candidate {m[1][:12]}  tree {m[2][:12]}"
         elif line == f"Vela {PIN}, all 14 submodules ready.":
@@ -74,6 +76,8 @@ def summary(lines, code):
                 (missing if m[1].startswith("Missing") else skipped).add(m[2])
         elif line == "All 12 CPU frames match main byte for byte. Both GPU frames passed.":
             fields["cpu"] = "12 CPU frames identical to main, 2 ray-traced frames passed"
+        elif line == "All 12 CPU frames match the reference byte for byte. Both GPU frames passed.":
+            fields["cpu"] = "12 CPU frames identical to the reference, 2 ray-traced frames passed"
         elif line == "All four 1080p GPU comparisons passed.":
             fields["hd"] = "4 full HD GPU comparisons passed"
         elif m := re.fullmatch(r"All ([1-9][0-9]{0,2}) 1080p sequence frames passed\. Max channel difference ([01])\.", line):

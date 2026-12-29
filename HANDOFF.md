@@ -6,7 +6,9 @@ Velashot is a full port of [Bloodshot](https://github.com/anomalyco/bloodshot), 
 
 ## Which branch to use
 
-Test `gpu2d-mac-ci` for the shared stage and canvas optimizations. The previous build on `gpu2d` at `f2fe649` includes cloth, lens cards and codec effects. `main` at `42de227` supplies reference frames. Leave `wip/sand` separate.
+Ship to `main`. Temporary branches and worktrees are for development only. Remove them after their work is safely in `main`. The stage, canvas, cloth, lens cards and codec optimizations are included. The sand experiment is preserved in history at `551b948:wip-sand` and remains outside the build.
+
+`tools/frame-reference` pins the original renderer at `42de227`. Local and hosted checks use that commit so that a release on `main` never compares its CPU frames against itself.
 
 The [hosted Mac results](docs/port/gpu2d.md#mac-validation) cover Metal compute and the 2D comparisons. The hosted GPU cannot trace rays. Use a physical Mac for the full check and speed measurements.
 
@@ -14,21 +16,15 @@ The [hosted Mac results](docs/port/gpu2d.md#mac-validation) cover Metal compute 
 
 Use a native Apple Silicon terminal in a logged-in desktop session. Have Git, Python 3, Rust, Xcode with the Metal compiler, FFmpeg and ffprobe available. FFmpeg needs libx264, libx264rgb, libx265 with 10-bit support, libsvtav1, libvpx-vp9 and libopus. Allow at least 25 GiB free on the project volume at each check, plus room for the Desktop output.
 
-The launcher is in Git. From the `gpu2d-mac-ci` branch, with a Codex SSH profile named `velashot`, run:
+From a Velashot checkout run:
 
 ```sh
-git pull --ff-only && ./Velashot.command --ssh velashot
+git fetch origin main && git show FETCH_HEAD:Velashot.command | bash -s -- --copy
 ```
 
-From any other branch, read the launcher from Git without switching branches or touching local edits:
+The launcher uses a dedicated checkout in `~/Velashot-Mac-check/velashot`. It updates only `main` and can move a clean dedicated checkout from the old GPU branches once their commits are in `main`. It stops on local changes or divergence. Each run creates a new Desktop folder. Recover the summary with `pbcopy < summary.txt` in that folder.
 
-```sh
-git fetch origin gpu2d-mac-ci && git show FETCH_HEAD:Velashot.command | bash -s -- --ssh velashot
-```
-
-Use the profile for the intended workspace. To use the signed-in Codex CLI directly, replace `--ssh velashot` with `--cloud ENV_ID ED25519_BASE64`, using the environment ID and verified public host key from that workspace. Keep both out of Git. Omit the arguments to keep results local.
-
-The launcher manages its own checkout in `~/Velashot-Mac-check/velashot`. It clones on `main` for reference, switches to `gpu2d-mac-ci` and pulls fast-forward updates only. It stops if the dedicated checkout has edits. Each run creates a new Desktop folder. Only the short `summary.txt` goes over SSH, including on failure. Paths, full logs, source and movies stay on the Mac. Reports arrive under `/workspace/velashot-reports/`, outside Git. Tell the agent when the transfer finishes. To retry just the transfer, append `--send` and the report folder to the same command.
+For SSH delivery, use `--ssh velashot --copy` with the profile for the intended workspace. To use the signed-in Codex CLI directly, use `--cloud ENV_ID ED25519_BASE64 --copy` with the environment ID and verified public host key from that workspace. Keep both out of Git. Only the short summary goes over SSH, including on failure. Paths, full logs, source and movies stay on the Mac. Reports arrive under `/workspace/velashot-reports/`, outside Git. To retry just the transfer, append `--send` and the report folder to the same command.
 
 After a failed local suite, the dedicated checkout can resume with:
 
@@ -65,24 +61,22 @@ For Bloodshot's own shaders, clone it into `.upstream/bloodshot` and check out `
 
 ## What remains
 
-1. Run the new candidate on a physical Mac. On a Mac already set up by the launcher, `~/Velashot-Mac-check/velashot/Velashot.command --copy` pulls it, runs a fresh check and copies the summary.
-2. Compare the worker measurements against the previous run below. The default remains four workers.
-3. Keep the candidate separate until the exact changes for `gpu2d` pass the full staged check. Preserve `main` and the owner decisions below.
+Release Day reached 70.15 fps, up from 14.16. The target is 100. Four workers gave 115.44 fps across the three films and remain the default.
 
-The M4 Pro run of `f2fe649` passed 593 tests (587 verified earlier and six rerun), 12 exact CPU frames, two ray frames and four full HD comparisons. These are the previous rates in frames per second at 1920x1080 with eight shutter samples, one timed run per worker count, including encoding. The stop frame is excluded.
+On an M4 Pro, `5c066cf` passed all 593 tests, 12 exact CPU frames, two ray frames, four full HD stills and 14 sequence comparisons. The largest channel difference was 1 out of 255. The table shows frames per second at 1920x1080 with eight shutter samples, one timed run per worker count, including encoding. The stop frame is excluded.
 
 | Film | Frames | 1 | 2 | 4 | 6 | 10 | Goal |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Write It Plain | 60–180 | 63.70 | 99.76 | 123.84 | 123.24 | 78.43 | 100 |
-| Release Day | 60–180 | 3.91 | 6.77 | 10.85 | 12.49 | 14.16 | 100 |
-| Copper Relay | 0–150 | 83.24 | 106.87 | 115.43 | 110.57 | 85.43 | 60 |
+| Write It Plain | 60–180 | 61.26 | 104.79 | 148.61 | 155.56 | 100.72 | 100 |
+| Release Day | 60–180 | 52.44 | 67.66 | 70.15 | 70.11 | 56.07 | 100 |
+| Copper Relay | 0–150 | 97.55 | 150.34 | 174.38 | 164.42 | 145.98 | 60 |
 
 ## Rules
 
 - The CPU stays the default. Without `--gpu` every byte of a picture stays as it is. With it, no channel is off by more than 1 of 255. Write down each exception with its reason.
 - A GPU test can return success after printing `skipped` or `not checked`. Check the logs before counting passes.
 - Commit a part when it is finished and tested. Name the files, no `git add -A`: Vela's compiler sometimes leaves files in the folder for a moment.
-- Before a commit, stage the files and run `sh tools/check.sh NAME`. It tests exactly what is staged: all tests, the shaders against the packages, and 14 frames of the films. The 12 without `--gpu` must stay the same. `gpu_big.png` and `gpu_fur.png` previously differed from `main` by one in 96 of 6,220,800 and 6 of 921,600 values respectively. Measure both again on this candidate.
+- Before a commit, stage the files and run `sh tools/check.sh NAME`. It tests exactly what is staged: all tests, the shaders against the packages, and 14 frames of the films. The 12 without `--gpu` must stay the same. `gpu_big.png` and `gpu_fur.png` previously differed from the reference by one in 96 of 6,220,800 and 6 of 921,600 values respectively. Measure both again on this candidate.
 - If several agents work at once, no two change the same files.
 
 ## Decisions for the owner

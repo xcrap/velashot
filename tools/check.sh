@@ -1,7 +1,7 @@
 #!/bin/sh
 # Tests exactly the files that are staged in git, in a clean copy under .build/check.
 #
-#   sh tools/check.sh base             Draw 14 frames of the films as `main` draws them. Once, first
+#   sh tools/check.sh base             Draw 14 frames from tools/frame-reference. Once, first
 #   sh tools/check.sh NAME [TEST...]   Tests, shaders and the same frames of what is staged. All
 #                                      tests, or only those named. A new NAME for each run
 # Full runs also compare 2D stills and sequences at 1080p and qualify the build for timing.
@@ -89,24 +89,30 @@ except BlockingIOError:
 PY
 L=$H/logs_$N
 export L
+# The renderer now lives on main. Keep comparing with the original CPU
+# renderer even when testing a clean checkout of the latest main.
+reference=$(git show :tools/frame-reference)
+if ! printf '%s\n' "$reference" | grep -Eq '^[0-9a-f]{40}$' ||
+   [ "$(git rev-parse --verify "$reference^{commit}")" != "$reference" ]; then
+    echo "Missing frame reference. Use a full clone of Velashot." >&2
+    exit 1
+fi
 if [ "$N" = base ]; then
-    main=$(git rev-parse --verify 'main^{commit}')
     if [ -e "$H/base" ] || [ -e "$L" ]; then
         old=$(mktemp -d "$H/previous_base.XXXXXX")
         [ ! -e "$H/base" ] || mv "$H/base" "$old/"
         [ ! -e "$L" ] || mv "$L" "$old/"
     fi
     mkdir "$L"
-    checkout "$main" "$H/base"
+    checkout "$reference" "$H/base"
     frames "$H/base"
     (cd "$H/base" && shasum wip/*.png) > "$L/frames.sha"
-    printf '%s\n' "$main" > "$L/main.txt"
-    echo "14 of 14 frames of main drawn"
+    printf '%s\n' "$reference" > "$L/main.txt"
+    echo "14 of 14 reference frames drawn"
     exit 0
 fi
 
-main=$(git rev-parse --verify 'main^{commit}')
-if [ ! -s "$H/logs_base/main.txt" ] || [ "$(cat "$H/logs_base/main.txt")" != "$main" ] ||
+if [ ! -s "$H/logs_base/main.txt" ] || [ "$(cat "$H/logs_base/main.txt")" != "$reference" ] ||
    ! (cd "$H/base" && shasum -c "$H/logs_base/frames.sha" >/dev/null); then
     echo "missing or changed reference frames, run sh tools/check.sh base" >&2
     exit 1
@@ -230,7 +236,7 @@ for image in sorted(Path("wip").glob("*.png")):
         raise SystemExit(f"GPU frame outside tolerance: {image}")
 if same != 12:
     raise SystemExit(f"Expected 12 CPU frames, got {same}")
-print("All 12 CPU frames match main byte for byte. Both GPU frames passed.")
+print("All 12 CPU frames match the reference byte for byte. Both GPU frames passed.")
 PY
 if [ "$#" -eq 0 ]; then
     # Compare the same 2D frames as hosted CI, using the exact staged binaries.
@@ -247,7 +253,7 @@ PY
 fi
 cd "$R"
 [ "$(git write-tree)" = "$T" ] || { echo "THE STAGED FILES CHANGED DURING THE TEST" >&2; exit 1; }
-[ "$(git rev-parse --verify 'main^{commit}')" = "$main" ] || { echo "main changed during the test" >&2; exit 1; }
+[ "$(git show :tools/frame-reference)" = "$reference" ] || { echo "reference changed during the test" >&2; exit 1; }
 # A resumed check can time the local build, but cannot certify a fresh full run.
 if [ "$#" -eq 0 ]; then
     marker=checked-tree

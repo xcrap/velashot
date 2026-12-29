@@ -1,5 +1,5 @@
 #!/bin/sh
-# The previous steps must have checked the GPU test for skips and fetched main.
+# The previous steps checked GPU coverage and fetched the pinned frame reference.
 set -eu
 test "$(uname -sm)" = "Darwin arm64"
 test "$GITHUB_ACTIONS" = true
