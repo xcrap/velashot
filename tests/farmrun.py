@@ -170,6 +170,18 @@ write(os.path.join(where, 'frame_000002_depth.exr'), 'cut off')
 done, _ = f.go(*base, '--aov', 'depth,albedo', '--aov', 'group3', '--resume')
 assert (done['skipped_frames'], done['rendered_frames']) == (1, 2) and sorted(x for x in os.listdir(where) if x.endswith(('.png', '.exr'))) == names
 
+# ---- the settings of the farm's own environment: a film never puts its layers elsewhere ----
+fresh()
+f.refuse('--env may not set BLOODSHOT_AOV_DIR', *base, '--env', 'BLOODSHOT_AOV_DIR=/x')
+own = {'BLOODSHOT_AOV_DIR': f.path('elsewhere'), 'BLOODSHOT_SPP': '3'}
+done, err = f.go(*base, '--aov', 'depth', '--env', 'LOG=' + log, env=own)
+line, = f.log(log)
+assert line['settings'] == {'BLOODSHOT_AOV_DIR': '', 'BLOODSHOT_SPP': '3'} and 'the farm does not use BLOODSHOT_AOV_DIR' in err, (line, err)
+# Frames with other switches are not taken for finished ones.
+again = [*base, '--aov', 'depth', '--resume']
+assert f.go(*again, '--env', 'BLOODSHOT_SPP=3')[0]['skipped_frames'] == 3
+assert f.go(*again)[0]['skipped_frames'] == 0
+
 # ---- the check before the start: once, for all frames between the first and the last ----
 lints = f.path('lints')
 where = f.path('checked')

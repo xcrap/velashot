@@ -52,6 +52,7 @@ The first command that needs a film builds it, which takes a few seconds. `f92` 
 
 - `verify` finds broken pixels, one-frame pops and sound that clips. In films that draw with `packages/stage` it also finds text that is cut off, overlaps or is hard to read. Of the films here, only `release_day` does. It ends with status 1 when it finds something.
 - `scout` needs a film that marks its subject with `film.subject`. Of these films, only Celadon does.
+- A 3D picture at rest gets finer step by step in `--preview` and `view`. It stops when you go to another frame or change something.
 - `--preview-shot FILE.png` in place of `--preview` saves a picture of the window without opening it.
 - `viewer` can also play, jump, set parameters, take a picture and tell what is selected. It answers in JSON.
 - `render` runs the same checks first, without the pictures, and stops when they find something. `--no-verify` renders anyway.
@@ -188,9 +189,7 @@ Bloodshot has about 293,000 lines of Blood outside its tests. Most of that has a
 
 [COVERAGE.md](docs/COVERAGE.md) has the whole list. Being built now:
 
-- **Part of a picture.** The renderer can trace one object or rectangle again, but sessions and the viewer do not ask for it yet.
-- **Stopping a frame.** With a slow 3D scene, the preview finishes its frame before it shows a change. It also gets finer in three steps, and not sample by sample.
-- **More simulations on the GPU.** Water and honey run there with `--gpu`. The others run on the CPU, and `--gpu` only draws the result.
+- **More simulations on the GPU.** Water, honey, their surfaces and impacts run there with `--gpu`. The others run on the CPU, and `--gpu` only draws the result.
 
 Other gaps:
 

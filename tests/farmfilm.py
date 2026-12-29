@@ -116,6 +116,27 @@ def elsewhere():
     assert 'fonts/Anton.ttf' in done['errors'][0]['error'] and 'auto-assets' in err, err
 
 
+def layers():
+    f = Farm(sys.argv[1], 'layers')
+    # ---- the layers of the 3D scene: the same files as from a normal render ----
+    alone(empty, '--stills', f.path('normal'), '--at', 'f3,f7,f8', '--aov', 'albedo,depth')
+    two = f.fleet({'host': 'local'}, {'host': 'mac-01.example'})
+    done, err = f.go(*base, '--frames', '3,7,8', '--fleet', two, '--batch-size', '1', '--aov', 'depth', '--aov', 'albedo', '--out', f.path('out'), env={'BLOODSHOT_AOV_DIR': f.path('elsewhere')})
+    assert done['rendered_frames'] == 3 and not os.path.exists(f.path('elsewhere')), done
+    seen = set()
+    for n in (3, 7, 8):
+        assert read(frame(f.path('out'), n)) == want[n], n
+        for name in ('albedo', 'depth'):
+            data = read(f.path('out/frame_%06d_%s.exr' % (n, name)))
+            assert data == read(f.path('normal/f%d_%s.exr' % (n, name))) and data[:4] == b'\x76\x2f\x31\x01', (n, name)
+            seen.add(data)
+    assert len(seen) == 6
+
+    # ---- a layer that the scene cannot give ----
+    done, err = f.go(*base, '--frames', '3', '--worker', 'local', '--retries', '0', '--aov', 'albedo,sky', '--out', f.path('none'), code=1)
+    assert 'frame 3 has no sky layer' in done['errors'][0]['error'] and os.listdir(f.path('none')) == ['manifest.json'], done
+
+
 def singles():
     f = Farm(sys.argv[1], 'singles')
     # ---- one still, a crop and what a pixel shows ----
@@ -135,7 +156,7 @@ def picking():
     f = Farm(sys.argv[1], 'picking')
     # ---- the flags that the farm gives a film are flags of films ----
     said = alone(empty, '--help')
-    for flag in '--stills --still --crop --pick --at --out --no-audio --negative --set --params-json'.split():
+    for flag in '--stills --still --crop --pick --at --out --no-audio --negative --set --params-json --aov --lint --no-pixels --from --to'.split():
         assert re.search(r'(^|\s)%s\b' % flag, said), flag
 
     answers = []
@@ -147,5 +168,5 @@ def picking():
     assert json.loads(read(f.path('pick local/pick.json')))['hit'] is True
 
 
-together(whole, film_dies, worker_dies, elsewhere, singles, picking)
+together(whole, film_dies, worker_dies, elsewhere, layers, singles, picking)
 print('farmfilm ok')

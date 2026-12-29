@@ -19,7 +19,6 @@ The farm sends the built film, and the fonts and assets that `--asset`, `--manif
 - **macOS 13.0 or later.** The farm reads the lowest version from the film and refuses an older Mac before it sends anything. See [The oldest macOS](#the-oldest-macos).
 - **Apple silicon**, `sh`, `zsh` or `bash` as the login shell, and a login by SSH key. The user sets up Remote Login and the key. The farm never changes a setting.
 - **The same macOS is best.** `font.system()` reads a font of macOS. The farm warns when the Macs have different versions of it, or different major versions of macOS.
-
 - **With `BLOODSHOT_DENOISE=oidn`: the library of Intel's denoiser**, in the same version on all Macs. See [Intel's denoiser](#intels-denoiser).
 
 No real second Mac took part in the tests. A stand-in for `ssh` played it.
@@ -53,6 +52,14 @@ MACOSX_DEPLOYMENT_TARGET=15.0 ./velashot build copper_relay
 ## Layers
 
 `--aov albedo,depth` goes to the film with every batch. A frame then has one more file for each layer, `frame_000012_albedo.exr`, beside `frame_000012.png`. A frame without one of its layers is not done: the batch fails, and `--resume` renders it again. The flag works only with `--frames`.
+
+`packages/traceaov` says what each layer holds. A scene of `packages/trace` gives only `albedo`, `normal`, `roughness`, `depth`, `diffuse`, `specular` and `id`. A layer that the scene cannot give ends the batch with the message of the film, "frame 3 has no sky layer".
+
+`BLOODSHOT_AOV_DIR` would send the layers to a folder that the farm does not know. So `--env` and a fleet file may not set it, and the workers on this Mac do not get it from the environment of the farm.
+
+## Switches of the renderer
+
+`BLOODSHOT_SPP`, `BLOODSHOT_BOUNCES`, `BLOODSHOT_ADAPTIVE_ERROR`, `BLOODSHOT_FILTER_GLOSSY`, `BLOODSHOT_LIGHT_TREE`, `BLOODSHOT_DENOISE`, `BLOODSHOT_PARAMS`, `BLOODSHOT_TRACE_DETAIL`, `BLOODSHOT_TEMPORAL_MERGE` and `VELASHOT_NO_GPU` change pictures. They go from the environment of the farm to every worker, unless `--env` has another value. The farm refuses a fleet in which the workers have different ones, and `--resume` renders frames again that were made with others.
 
 ## Intel's denoiser
 
@@ -92,7 +99,7 @@ Two versions of the library give different pictures, so the farm checks before t
 | `farm_unit_tests.blood`, `farm_cas_tests.blood` | done | `tests/farm.vel`, `tests/farmssh.py` |
 | `farm_e2e_tests.blood`, `farm_resume_tests.blood` | done | `tests/farmrun.py`, `tests/farmssh.py` |
 
-`tests/farmssh.py` plays Macs with different versions of Intel's denoiser. Small libraries that only name a version stand in for it, so the test needs no Blender. By hand, four frames of Celadon with Blender's real library were the same from two workers and from a normal render.
+`tests/farmssh.py` plays Macs with different versions of Intel's denoiser. Small libraries that only name a version stand in for it, so the test needs no Blender. By hand, six frames of the film of `tests/filmswitch.vel` with 16 layers each were the same from three workers and from a normal render, 102 files with each of the two denoisers. Four frames of Celadon with Blender's real library were the same from two workers and from a normal render, too.
 
 One upstream test has no counterpart: the one for a shared SSH control folder that is used again. The folder here is new for each run.
 
@@ -101,6 +108,7 @@ One upstream test has no counterpart: the one for a shared SSH control folder th
 - Three local workers give the same files as a normal render, byte for byte. So do they when the film of one worker is killed halfway, and when a whole worker process is killed.
 - The joined movie has the right codec, size, rate and number of frames.
 - The plan names the oldest macOS that the launcher sets.
+- The layers of two workers, one of them behind the stand-in for `ssh`, are the same files as from a normal render.
 - `--still`, `--crop`, `--pick`, `--negative` and `--format exr` work with a real film.
 
 ## Functions
@@ -150,9 +158,7 @@ The exit status is 0 when all is done, 1 when frames or the movie failed, and 2 
 
 ## Requests
 
-To `packages/film`, agreed with its agent and not there yet:
-
-- **`--stills DIR --aov LIST`**, which writes `DIR/f12_albedo.exr`. Until then a film refuses the flag, and the farm reports that. Only the film of `tests/farmkit.py` writes layers so far.
+None.
 
 ## Language gaps
 

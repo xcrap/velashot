@@ -47,7 +47,7 @@ if '--lint' in given:
     print('FAILED (4 frames)\nfirst: ' + env['BAD'] if env.get('BAD') else 'CLEAN (4 frames, 0 findings, 1 ms)')
     sys.exit(1 if env.get('BAD') else 0)
 if env.get('LOG'):
-    with open(env['LOG'], 'a') as f: f.write(repr({'cwd': os.getcwd(), 'args': args, 'who': env.get('WHO', ''), 'value': env.get('VALUE', ''), 'group': os.getpgid(0)}) + '\n')
+    with open(env['LOG'], 'a') as f: f.write(repr({'cwd': os.getcwd(), 'args': args, 'who': env.get('WHO', ''), 'value': env.get('VALUE', ''), 'group': os.getpgid(0), 'settings': {k: v for k, v in env.items() if k.startswith('BLOODSHOT_')}}) + '\n')
 if env.get('ASSET') and not os.path.isfile(env['ASSET']):
     sys.exit('missing staged asset: ' + env['ASSET'])
 time.sleep(float(env.get('DELAY', '0')))
