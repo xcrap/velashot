@@ -1,0 +1,485 @@
+// `velashot proof_slice`: renders some frames at the settings of a delivery and keeps a
+// receipt with the hash of each, beside one small page of them. From Bloodshot's
+// tools/proof_slice.blood and proof_slice_io.blood.
+import commands
+import commandscontact
+import commandsmedia
+import commandssheet
+import commandsstate
+import host
+import mediafolder
+import net
+import picture
+import projectdoc
+
+const LABEL = 21
+const BACK = 0x101012
+const TOO_BIG = "Invalid sheet or crop dimensions"
+const CHANGED = "Delivery settings or seek order changed"
+const VALUES = "--at --size --samples --degrees --fps --scale --cols --width --crop --replay --against --set"
+
+fn help() -> string {
+    s = "usage: velashot proof_slice [-h] --at AT --size SIZE --samples {1..16}\n                   [--degrees DEGREES] [--fps FPS] [--scale {1,2}]\n"
+    s = s + "                   [--cols COLS] [--width WIDTH] [--crop CROP]\n                   [--replay REPLAY] [--against AGAINST] [--trace]\n                   [--set NAME=VALUE]\n                   film out\n\n"
+    s = s + "Measure a batch of actual delivery frames where they render.\n\nOne run shares the scene across all frames. Only the receipt and the\ninspection sheet have to travel home. Hash *decoded* full-size RGB, never\n"
+    s = s + "the compressed sheet. --replay starts a fresh process for one of the frames;\n--against requires every full frame to agree with the supplied receipt.\n\n"
+    s = s + "positional arguments:\n  film               name of a film, or a film that is already built\n  out                output stem for .json and .jpg\n\noptions:\n"
+    s = s + "  -h, --help         show this help message and exit\n  --at AT            frame numbers in seek order: 323,0,176\n  --size SIZE        output dimensions, e.g. 1920x1080\n"
+    s = s + "  --samples SAMPLES  shutter samples (1..16)\n  --degrees DEGREES  shutter angle in degrees (default: 180)\n  --fps FPS          frames per second (default: 60)\n"
+    s = s + "  --scale {1,2}      pixel scale factor (default: 2)\n  --cols COLS        columns in the contact sheet (default: 4)\n  --width WIDTH      inspect at this width per tile (default: 384)\n"
+    s = s + "  --crop CROP        inspect a specific area, x,y,width,height\n  --replay REPLAY    cold-seek one frame after the batch\n  --against AGAINST  require exact parity with a previous .json\n"
+    return s + "  --trace            include native --stills --json timings\n  --set NAME=VALUE   resolve an authored control\n"
+}
+
+// ---- Arguments ----
+
+// The whole number of an option, or `usual`.
+fn wholeOf(found: dict, texts: stringVector, flag: string, usual: i64) -> Result<i64> {
+    if !hasKey(found, flag) { return success(usual) }
+    raw = commands.option(found, texts, flag, "")
+    n = commands.signed(raw)
+    if !n.ok { return failure("argument " + flag + ": invalid int value: '" + raw + "'") }
+    return n
+}
+
+// Sorts the arguments. The texts of an option are behind its name in `texts`. Gives whether
+// help was asked for.
+fn parse(args: stringVector, mut found: dict, mut texts: stringVector, mut free: stringVector) -> Result<bool> {
+    i = 0
+    plain = false
+    while i < args.len {
+        a = args[i]
+        i = i + 1
+        n = commands.whole(commands.after(a, 1))
+        if plain || a.len < 2 || a[0] != '-' || n.ok {
+            push(mut free, a)
+            continue
+        }
+        if a == "--" {
+            plain = true
+            continue
+        }
+        eq = commands.find(a, "=", 0)
+        name = commands.cut(a, 0, eq)
+        value = commands.after(a, eq + 1)
+        if name == "-h" || name == "--help" || name == "--trace" {
+            if eq < a.len { return failure("argument " + name + ": ignored explicit argument '" + value + "'") }
+            if name != "--trace" { return success(true) }
+        } else if commands.listed(VALUES, name) {
+            if eq == a.len {
+                if i >= args.len { return failure("argument " + name + ": expected one argument") }
+                value = args[i]
+                i = i + 1
+            }
+        } else { return failure("unrecognized arguments: " + a) }
+        push(mut texts, name)
+        push(mut texts, value)
+        found[name] = texts.len
+        if name == "--samples" {
+            v = wholeOf(found, texts, name, 0)?
+            if v < 1 || v > 16 { return failure("argument --samples: invalid choice: '" + text(v) + "' (choose from 1..16)") }
+        }
+        if name == "--scale" {
+            v = wholeOf(found, texts, name, 0)?
+            if v != 1 && v != 2 { return failure("argument --scale: invalid choice: '" + text(v) + "' (choose from 1, 2)") }
+        }
+        if commands.listed("--degrees --fps --cols --width --replay", name) { wholeOf(found, texts, name, 0)? }
+    }
+    if free.len > 2 {
+        more = stringVector()
+        commands.rest(free, 2, mut more)
+        return failure("unrecognized arguments: " + joinText(more, " "))
+    }
+    missing = stringVector()
+    if free.len < 1 { push(mut missing, "film") }
+    if free.len < 2 { push(mut missing, "out") }
+    needed = stringVector()
+    commands.words("--at --size --samples", mut needed)
+    for name in needed { if !hasKey(found, name) { push(mut missing, name) } }
+    if missing.len > 0 { return failure("the following arguments are required: " + joinText(missing, ", ")) }
+    return success(false)
+}
+
+// Whole numbers with a mark between them. `want` 0 takes any count. A frame may start with f.
+fn numbers(raw: string, mark: string, want: u64, frames: bool, mut out: vector) -> Result<bool> {
+    parts = stringVector()
+    commands.split(raw, mark, mut parts)
+    if want > 0 && parts.len != want {
+        why = "too many"
+        if parts.len < want { why = "not enough" }
+        return failure(why + " values to unpack (expected " + text(want) + ", got " + text(parts.len) + ")")
+    }
+    for p in parts {
+        s = p
+        if frames && commands.starts(s, "f") { s = commands.after(s, 1) }
+        n = commands.signed(s)
+        if !n.ok { return failure("invalid literal for int() with base 10: '" + s + "'") }
+        if n.value < 0 {
+            if frames { return failure("Use distinct nonnegative frame numbers; use --replay to repeat one") }
+            return failure(TOO_BIG)
+        }
+        push(mut out, u64(n.value))
+    }
+    return success(true)
+}
+
+// ---- Receipts ----
+
+fn valueIn(d: vector, path: string, doc: u64, key: string) -> Result<u64> {
+    v = projectdoc.get(d, doc, key)
+    if v == projectdoc.NONE { return failure(path + ": missing '" + key + "'") }
+    return success(v)
+}
+
+// The hashes of an older receipt, which has to have the same flags and frames.
+fn reference(path: string, flags: stringVector, frames: vector, mut hashes: stringVector) -> Result<bool> {
+    raw = readFile(path)
+    if !raw.ok { return failure("cannot read " + path) }
+    d = vector()
+    projectdoc.begin(mut d)
+    read = projectdoc.parse(mut d, raw.value)
+    if !read.ok {
+        p = projectdoc.problem(read.error)
+        return failure(path + ": invalid JSON: " + p.message)
+    }
+    doc = read.value
+    if !projectdoc.isMap(d, doc) { return failure(path + ": expected a JSON object") }
+    list = valueIn(d, path, doc, "flags")?
+    if !projectdoc.isList(d, list) { return failure(path + ": 'flags' must be an array of strings") }
+    same = projectdoc.count(d, list) == flags.len
+    for i in 0..projectdoc.count(d, list) {
+        v = projectdoc.item(d, list, i)
+        if !projectdoc.isText(d, v) { return failure(path + ": 'flags' entries must be strings") }
+        if same && projectdoc.textOf(d, v) != flags[i] { same = false }
+    }
+    order = valueIn(d, path, doc, "order")?
+    if !projectdoc.isList(d, order) { return failure(path + ": 'order' must be an array of integers") }
+    if projectdoc.count(d, order) != frames.len { same = false }
+    for i in 0..projectdoc.count(d, order) {
+        v = projectdoc.item(d, order, i)
+        if !projectdoc.isInt(d, v) { return failure(path + ": 'order': expected integer") }
+        if same && projectdoc.whole(d, v, 0) != i64(frames[i]) { same = false }
+    }
+    table = valueIn(d, path, doc, "rgb_sha256")?
+    if !projectdoc.isMap(d, table) { return failure(path + ": 'rgb_sha256' must be an object") }
+    if !same { return failure(CHANGED) }
+    for f in frames {
+        entry = path + ": 'rgb_sha256[\"" + text(f) + "\"]'"
+        v = projectdoc.get(d, table, text(f))
+        if v == projectdoc.NONE { return failure(commands.replace(entry, ": '", ": missing '")) }
+        if !projectdoc.isText(d, v) { return failure(entry + " must be a string") }
+        push(mut hashes, projectdoc.textOf(d, v))
+    }
+    return success(true)
+}
+
+// The times that a film printed for `--stills --json`, with those outside its reader.
+fn timing(raw: string, frames: vector, ms: f64) -> Result {
+    d = vector()
+    projectdoc.begin(mut d)
+    read = projectdoc.parse(mut d, raw)
+    if !read.ok { return failure("--trace: this film prints no times for --stills --json") }
+    doc = read.value
+    if !projectdoc.isMap(d, doc) { return failure("reader JSON must be an object") }
+    list = projectdoc.get(d, doc, "pictures")
+    if list == projectdoc.NONE { return failure("reader JSON missing 'pictures'") }
+    if !projectdoc.isList(d, list) { return failure("reader JSON: 'pictures' must be an array") }
+    if projectdoc.count(d, list) != frames.len { return failure("Reader timing records do not match requested frames") }
+    for i in 0..frames.len {
+        row = projectdoc.item(d, list, i)
+        at = "'pictures[" + text(i) + "]'"
+        if !projectdoc.isMap(d, row) { return failure("reader JSON: " + at + " must be an object") }
+        v = projectdoc.get(d, row, "frame")
+        if v == projectdoc.NONE { return failure("reader JSON: " + at + " missing 'frame'") }
+        if !projectdoc.isInt(d, v) { return failure("reader JSON: 'pictures[" + text(i) + "].frame': expected integer") }
+        if projectdoc.whole(d, v, 0) != i64(frames[i]) { return failure("Reader timing records do not match requested frames") }
+    }
+    v = projectdoc.get(d, doc, "elapsed_ns")
+    if v == projectdoc.NONE { return failure("reader JSON missing 'elapsed_ns'") }
+    if !projectdoc.isNumber(d, v) { return failure("reader JSON: 'elapsed_ns' must be a number") }
+    left = tenths(ms - projectdoc.number(d, v, 0.0) / 1000000.0)
+    changed = projectdoc.with(mut d, doc, "outside_reader_ms", projectdoc.real(mut d, left))
+    return projectdoc.line(d, changed, false)
+}
+
+// ---- Pictures ----
+
+fn tenths(x: f64) -> f64 { return commands.even(x * 10.0) / 10.0 }
+
+fn ms(x: f64) -> string { return commands.fixed(tenths(x), 1) }
+
+// The r, g and b of a still, without its alpha.
+fn pixels(folder: string, frame: u64, w: u64, h: u64) -> Result<Blob> {
+    path = folder + "/f" + text(frame) + ".png"
+    if !host.exists(path) { return failure(path + ": NotFound") }
+    data = host.read(path)
+    size = commandscontact.sizeOf(path, data)?
+    if size != (w << 32 | h) { return failure("f" + text(frame) + ": expected (" + text(w) + ", " + text(h) + "), got (" + text(size >> 32) + ", " + text(size & 0xFFFFFFFF) + ")") }
+    info = picture.probe(data, picture.Use.Data)
+    if !info.ok { return failure(path + ": " + info.error) }
+    t = picture.read(data, picture.Use.Data, 4)
+    out = heap(w * h * 3)
+    for i in 0..w * h {
+        for c in 0..3 { out[3 * i + c] = commandssheet.code(fromBits(t[8 + 4 * i + c]) * 255.0) }
+    }
+    return success(freeze(out))
+}
+
+fn cropped(rgb: Blob, w: u64, box: vector) -> Blob {
+    out = heap(box[2] * box[3] * 3)
+    for y in 0..box[3] {
+        for k in 0..box[2] * 3 { out[y * box[2] * 3 + k] = rgb[((box[1] + y) * w + box[0]) * 3 + k] }
+    }
+    return freeze(out)
+}
+
+// Five by seven dots for the letters of "f12    0.200 s", a row in each number.
+fn glyph(c: u64) -> u64[] {
+    all = [14, 17, 19, 21, 25, 17, 14, 4, 12, 4, 4, 4, 4, 14, 14, 17, 1, 2, 4, 8, 31, 31, 2, 4, 2, 1, 17, 14, 2, 6, 10, 18, 31, 2, 2, 31, 16, 30, 1, 1, 17, 14, 6, 8, 16, 30, 17, 17, 14, 31, 1, 2, 4, 8, 8, 8, 14, 17, 17, 14, 17, 17, 14, 14, 17, 17, 15, 1, 2, 12, 6, 9, 8, 28, 8, 8, 8, 0, 0, 14, 16, 14, 1, 30, 0, 0, 0, 0, 0, 12, 12]
+    out = array(7)
+    k = 13
+    if c >= '0' && c <= '9' { k = c - '0' }
+    if c == 'f' { k = 10 }
+    if c == 's' { k = 11 }
+    if c == '.' { k = 12 }
+    if k < 13 { for i in 0..7 { out[i] = u64(all[7 * k + i]) } }
+    return move out
+}
+
+fn label(mut page: u8[], wide: u64, high: u64, x0: u64, y0: u64, s: string) {
+    x = x0
+    for i in 0..s.len {
+        if s[i] == ' ' {
+            x = x + 8
+            continue
+        }
+        rows = glyph(u64(s[i]))
+        for y in 0..14 {
+            for k in 0..10 {
+                if (rows[y / 2] >> (4 - k / 2)) & 1 == 1 && x + k < wide && y0 + y < high {
+                    at = ((y0 + y) * wide + x + k) * 3
+                    page[at] = 0xDA
+                    page[at + 1] = 0xDA
+                    page[at + 2] = 0xDE
+                }
+            }
+        }
+        x = x + 12
+    }
+}
+
+// ---- Running a film ----
+
+// The built film: a program as it is, or a film of this checkout that the launcher builds.
+fn program(root: string, film: string) -> Result {
+    if host.exists(film) && !commands.ends(film, ".vel") { return host.realPath(film) }
+    name = commandsstate.filmOf(film, root)
+    if !name.ok { return failure("no film at " + film) }
+    if !host.exists(root + "/" + name.value + ".vel") { return failure("no film at " + film) }
+    said = host.ask(root + "/velashot\nbuild\n" + name.value)
+    if !said.ok { return failure("cannot build " + name.value + ": " + commands.trim(said.error)) }
+    lines = stringVector()
+    commands.lines(commands.trim(said.value), mut lines)
+    return host.realPath(lines[lines.len - 1])
+}
+
+fn stills(film: string, folder: string, flags: stringVector, frames: vector, trace: bool) -> Result {
+    line = film
+    for f in flags { line = line + "\n" + f }
+    names = stringVector()
+    for f in frames { push(mut names, "f" + text(f)) }
+    line = line + "\n--stills\n" + folder + "\n--at\n" + joinText(names, ",")
+    if trace { line = line + "\n--json" }
+    r = host.ask(line)
+    if !r.ok { return failure(film + " failed: " + commands.trim(r.error)) }
+    return r
+}
+
+// The bytes of the PNG files in a folder.
+fn weight(folder: string) -> Result<u64> {
+    f = mediafolder.open(folder)?
+    names = stringVector()
+    mediafolder.names(f, mut names)?
+    total = 0
+    for name in names {
+        if commands.ends(name, ".png") {
+            info = mediafolder.info(f, name)?
+            total = total + info.size
+        }
+    }
+    mediafolder.close(f)
+    return success(total)
+}
+
+fn elapsed(start: u64) -> f64 { return f64(net.now() - start) }
+
+// Renders, compares and writes both files inside `work`. Gives the number of failures.
+fn proof(root: string, found: dict, texts: stringVector, free: stringVector, work: string, mut out: stringVector, mut err: stringVector) -> Result<u64> {
+    size = commands.option(found, texts, "--size", "")
+    dims = vector()
+    numbers(size, "x", 2, false, mut dims)?
+    w = dims[0]
+    h = dims[1]
+    box = vector()
+    if hasKey(found, "--crop") { numbers(commands.option(found, texts, "--crop", ""), ",", 4, false, mut box)? } else {
+        push(mut box, 0)
+        push(mut box, 0)
+        push(mut box, w)
+        push(mut box, h)
+    }
+    frames = vector()
+    numbers(commands.option(found, texts, "--at", ""), ",", 0, true, mut frames)?
+    for i in 0..frames.len {
+        for k in 0..i { if frames[k] == frames[i] { return failure("Use distinct nonnegative frame numbers; use --replay to repeat one") } }
+    }
+    again = wholeOf(found, texts, "--replay", 0)?
+    if hasKey(found, "--replay") {
+        named = false
+        for f in frames { if again >= 0 && f == u64(again) { named = true } }
+        if !named { return failure("--replay must name a frame in --at") }
+    }
+    cols = wholeOf(found, texts, "--cols", 4)?
+    wide = wholeOf(found, texts, "--width", 384)?
+    if box[2] == 0 || box[3] == 0 || cols <= 0 || wide <= 0 || w == 0 || h == 0 || w > 65535 || h > 65535 { return failure(TOO_BIG) }
+    if box[0] > w || box[2] > w - box[0] || box[1] > h || box[3] > h - box[1] { return failure(TOO_BIG) }
+    fps = wholeOf(found, texts, "--fps", 60)?
+    if fps <= 0 { return failure("--fps must be positive") }
+    trace = hasKey(found, "--trace")
+
+    flags = stringVector()
+    commands.words("--no-audio --size", mut flags)
+    push(mut flags, size)
+    commands.words("--fps " + text(fps) + " --scale " + text(wholeOf(found, texts, "--scale", 2)?), mut flags)
+    commands.words("--samples " + text(wholeOf(found, texts, "--samples", 1)?) + " --shutter-deg " + text(wholeOf(found, texts, "--degrees", 180)?) + " --shutter-kernel hann", mut flags)
+    for i in 0..texts.len / 2 {
+        if texts[2 * i] == "--set" {
+            push(mut flags, "--set")
+            push(mut flags, texts[2 * i + 1])
+        }
+    }
+    expected = stringVector()
+    if hasKey(found, "--against") { reference(commands.option(found, texts, "--against", ""), flags, frames, mut expected)? }
+    sheetPath = commandscontact.named(free[1], ".jpg")?
+    receipt = commandscontact.named(free[1], ".json")?
+    start = net.now()
+
+    columns = u64(cols)
+    if columns > frames.len { columns = frames.len }
+    tw = u64(wide)
+    shape = commands.even(f64(tw) * f64(box[3]) / f64(box[2]))
+    th = 1
+    if shape > 1.0 { th = u64(shape) }
+    rows = (frames.len + columns - 1) / columns
+    if tw > 16384 || th > 65535 || tw * columns > 65500 || (th + LABEL) * rows > 65500 { return failure(TOO_BIG) }
+    pageW = tw * columns
+    pageH = (th + LABEL) * rows
+    film = program(root, free[0])?
+    built = host.hashFile(film)?
+
+    page = commandssheet.page(pageW, pageH, BACK)
+    began = net.now()
+    said = stills(film, work + "/batch", flags, frames, trace)?
+    batchMs = elapsed(began)
+    batchTimes = ""
+    if trace { batchTimes = timing(said, frames, batchMs)? } else { push(mut out, said) }
+    heavy = weight(work + "/batch")?
+    developing = net.now()
+    hashes = stringVector()
+    failures = stringVector()
+    for i in 0..frames.len {
+        rgb = pixels(work + "/batch", frames[i], w, h)?
+        digest = host.sha256(rgb)
+        push(mut hashes, digest)
+        if expected.len > 0 { if expected[i] != digest { push(mut failures, "f" + text(frames[i]) + ": differs from reference") } }
+        part = cropped(rgb, w, box)
+        tile = commandssheet.sized(part, box[2], box[3], tw, th)
+        left = i % columns * tw
+        top = i / columns * (th + LABEL)
+        commandssheet.paste(mut page, pageW, left, top, tile, tw)
+        label(mut page, pageW, pageH, left + 6, top + th + 3, "f" + text(frames[i]) + "    " + commands.fixed(f64(frames[i]) / f64(fps), 3) + " s")
+    }
+    bgra = heap(pageW * pageH * 4)
+    for i in 0..pageW * pageH {
+        bgra[4 * i] = page[3 * i + 2]
+        bgra[4 * i + 1] = page[3 * i + 1]
+        bgra[4 * i + 2] = page[3 * i]
+        bgra[4 * i + 3] = 255
+    }
+    jpeg = host.hostPictureJpeg(bgra, pageW, pageH, floatBits(0.95))
+    if jpeg.len == 0 { return failure("the page did not become a JPEG") }
+    commands.publish(sheetPath, jpeg)?
+    developMs = elapsed(developing)
+
+    soloTimes = ""
+    soloMs = 0.0
+    soloHash = ""
+    if hasKey(found, "--replay") {
+        one = vector()
+        push(mut one, u64(again))
+        began = net.now()
+        said = stills(film, work + "/solo", flags, one, trace)?
+        soloMs = elapsed(began)
+        if trace { soloTimes = timing(said, one, soloMs)? } else { push(mut out, said) }
+        cold = pixels(work + "/solo", one[0], w, h)?
+        soloHash = host.sha256(cold)
+        for i in 0..frames.len {
+            if frames[i] == one[0] && hashes[i] != soloHash { push(mut failures, "f" + text(one[0]) + ": cold seek changed pixels") }
+        }
+    }
+    total = elapsed(start)
+
+    order = stringVector()
+    table = stringVector()
+    for i in 0..frames.len {
+        push(mut order, text(frames[i]))
+        push(mut table, "\"" + text(frames[i]) + "\":\"" + hashes[i] + "\"")
+    }
+    s = "{\"flags\":" + commands.quoted(flags) + ",\"order\":[" + joinText(order, ",") + "],\"rgb_sha256\":{" + joinText(table, ",") + "}"
+    s = s + ",\"cpu\":" + jsonQuote(commands.trim(commandsmedia.ask("uname\n-m")?)) + ",\"executable_sha256\":\"" + built + "\""
+    if trace {
+        s = s + ",\"reader\":{\"batch\":" + batchTimes
+        if soloTimes != "" { s = s + ",\"solo\":" + soloTimes }
+        s = s + "}"
+    }
+    s = s + ",\"batch_ms\":" + ms(batchMs) + ",\"png_bytes\":" + text(heavy) + ",\"develop_ms\":" + ms(developMs)
+    if soloHash != "" { s = s + ",\"replay_frame\":" + text(again) + ",\"replay_ms\":" + ms(soloMs) + ",\"replay_sha256\":\"" + soloHash + "\"" }
+    s = s + ",\"elapsed_ms\":" + ms(total) + ",\"errors\":" + commands.quoted(failures) + "}"
+    d = vector()
+    projectdoc.begin(mut d)
+    doc = projectdoc.parse(mut d, s)
+    if !doc.ok { return failure("the receipt is not JSON") }
+    lines = commands.letters(projectdoc.pretty(d, doc.value)? + "\n")
+    commands.publish(receipt, lines)?
+    push(mut out, text(frames.len) + " full RGB hashes; batch " + ms(batchMs) + " ms; proof " + ms(total) + " ms\n")
+    if failures.len > 0 { push(mut err, joinText(failures, "\n") + "\n") }
+    return success(failures.len)
+}
+
+// Gives 2 for a mistake in the arguments, and 1 when something fails or a frame differs.
+fn run(root: string, args: stringVector, mut out: stringVector, mut err: stringVector) -> u64 {
+    found = dict()
+    texts = stringVector()
+    free = stringVector()
+    asked = parse(args, mut found, mut texts, mut free)
+    if !asked.ok {
+        push(mut err, "proof_slice: error: " + asked.error + "\n")
+        return 2
+    }
+    if asked.value {
+        push(mut out, help())
+        return 0
+    }
+    work = commandsmedia.scratch(commandsmedia.temporary(), "proof")
+    if !work.ok {
+        push(mut err, "proof_slice: " + work.error + "\n")
+        return 1
+    }
+    r = proof(root, found, texts, free, work.value, mut out, mut err)
+    commandsmedia.sweep(work.value)
+    if !r.ok {
+        push(mut err, "proof_slice: " + r.error + "\n")
+        return 1
+    }
+    if r.value > 0 { return 1 }
+    return 0
+}

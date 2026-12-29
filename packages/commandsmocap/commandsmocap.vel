@@ -1,0 +1,448 @@
+// `performance mocap` and `performance occlusion-bench`: files around the reconstruction of a
+// filmed performance. From Bloodshot's src/host/character/performance_compiler.blood, the
+// camera and background files of performance_json.blood, and performance_interop.blood. The
+// maths is in packages solvedirect, solveretarget, locomotionphysics and solvehide.
+//
+// Lifting marks to depth with a neural network and reading FBX files are refused, as
+// upstream does.
+import commands
+import commandscarry
+import commandsmedia
+import commandstake
+import json
+import linalg
+import locomotionphysics
+import rig
+import skin
+import skinbvh
+import solvebench
+import solvecamera
+import solvedirect
+import solvefit
+import solvefloor
+import solvehide
+import solvejson
+import solveretarget
+
+// ---- Cameras and background tracks ----
+
+const SIZE = "camera size must match the upright, cropped capture"
+const VECTOR = "invalid camera vector"
+
+// Puts `count` finite numbers of a list into an emptied one.
+fn fill(doc: string, at: u64, count: u64, why: string, mut out: vector) -> Result<bool> {
+    list = vector()
+    clear(mut out)
+    if at == 0 { return failure(why) }
+    if !solvebench.items(doc, at, mut list) || list.len != count { return failure(why) }
+    for v in list {
+        x = solvebench.numberAt(doc, v)
+        if !x.ok { return failure(why) }
+        push(mut out, floatBits(x.value))
+    }
+    return success(true)
+}
+
+// Reads a calibration into an empty list, for solvedirect.reconstruct.
+fn camera(doc: string, mut out: vector) -> Result<bool> {
+    json.parse(doc)?
+    top = solvebench.body(doc)
+    if doc[top] != '{' { return failure(SIZE) }
+    sides = vector()
+    at = solvebench.member(doc, top, "size")
+    if at == 0 { return failure(SIZE) }
+    if !solvebench.items(doc, at, mut sides) || sides.len != 2 { return failure(SIZE) }
+    width = solvebench.wholeAt(doc, sides[0])
+    height = solvebench.wholeAt(doc, sides[1])
+    if !width.ok || !height.ok || width.value < 0 || height.value < 0 { return failure(SIZE) }
+    focal = vector()
+    fill(doc, solvebench.need(doc, top, "focal_px", "camera")?, 2, VECTOR, mut focal)?
+    centre = vector()
+    fill(doc, solvebench.need(doc, top, "principal_px", "camera")?, 2, VECTOR, mut centre)?
+    up = vector()
+    fill(doc, solvebench.need(doc, top, "up_cv", "camera")?, 3, VECTOR, mut up)?
+    bent = vector()
+    at = solvebench.member(doc, top, "distortion")
+    if at != 0 && doc[at] != 'n' { fill(doc, at, 5, VECTOR, mut bent)? }
+    at = solvebench.member(doc, top, "height_m")
+    wrong = "expected positive focal lengths, camera height and unit up_cv"
+    if at == 0 { return failure(wrong) }
+    metres = solvebench.numberAt(doc, at)
+    if !metres.ok { return failure(wrong) }
+    c = solvecamera.calibration(u64(width.value), u64(height.value), fromBits(focal[0]), fromBits(focal[1]), fromBits(centre[0]), fromBits(centre[1]), metres.value)
+    solvecamera.setUp(mut c, fromBits(up[0]), fromBits(up[1]), fromBits(up[2]))
+    if bent.len == 5 { solvecamera.setDistortion(mut c, fromBits(bent[0]), fromBits(bent[1]), fromBits(bent[2]), fromBits(bent[3]), fromBits(bent[4])) }
+    for w in c { push(mut out, w) }
+    return success(true)
+}
+
+const TRACK = "expected a matching, upright native translation or similarity track"
+
+// Reads a background track into the empty `rows`, for solvecamera.background.
+fn track(doc: string, mut rows: vector) -> Result<solvecamera.Track> {
+    json.parse(doc)?
+    top = solvebench.body(doc)
+    if doc[top] != '{' { return failure(TRACK) }
+    version = i64(0) - 1
+    at = solvebench.member(doc, top, "version")
+    if at != 0 {
+        v = solvebench.wholeAt(doc, at)
+        if v.ok { version = v.value }
+    }
+    model = commands.textOf(doc, top, "model", "")
+    width = commandscarry.whole(doc, top, "width", TRACK)?
+    height = commandscarry.whole(doc, top, "height", TRACK)?
+    from = commandscarry.whole(doc, top, "from", TRACK)?
+    to = commandscarry.whole(doc, top, "to", TRACK)?
+    if width < 0 || height < 0 { return failure(TRACK) }
+    measures = stringVector()
+    commands.words("confidence rms_px", mut measures)
+    list = vector()
+    at = solvebench.member(doc, top, "frames")
+    if at == 0 { return failure(TRACK) }
+    if !solvebench.items(doc, at, mut list) { return failure(TRACK) }
+    for i in 0..list.len {
+        picture = from + i64(i)
+        weak = "unreliable background track at picture " + text(picture)
+        bad = "invalid background similarity at picture " + text(picture)
+        row = list[i]
+        if doc[row] != '{' { return failure(weak) }
+        push(mut rows, u64(commandscarry.whole(doc, row, "frame", weak)?))
+        tracked = 0
+        if commands.textOf(doc, row, "status", "") == "tracked" { tracked = 1 }
+        push(mut rows, tracked)
+        inliers = commandscarry.whole(doc, row, "inliers", weak)?
+        if inliers < 0 { inliers = i64(0) }
+        push(mut rows, u64(inliers))
+        for key in measures {
+            k = solvebench.member(doc, row, key)
+            if k == 0 { return failure(weak) }
+            x = solvebench.numberAt(doc, k)
+            if !x.ok { return failure(weak) }
+            push(mut rows, floatBits(x.value))
+        }
+        lines = vector()
+        k = solvebench.member(doc, row, "motion")
+        if k == 0 { return failure(bad) }
+        if !solvebench.items(doc, k, mut lines) || lines.len != 3 { return failure(bad) }
+        for l in lines {
+            values = vector()
+            fill(doc, l, 3, bad, mut values)?
+            for v in values { push(mut rows, v) }
+        }
+    }
+    return success(solvecamera.Track(version, model, u64(width), u64(height), from, to))
+}
+
+// ---- mocap ----
+
+// What the command was asked for. Paths are empty when there is none.
+struct Asked {
+    options: u64
+    rapid: bool
+    physics: bool
+    proportions: string
+    camera: string
+    background: string
+    identity: string
+}
+
+fn flagsOf(report: vector, which: solvedirect.Part) -> u64[] {
+    if solvedirect.has(report, which) { return solvedirect.part(report, which) }
+    none = array(0)
+    return move none
+}
+
+// Marks the frames of the patches of a slot.
+fn patchMask(report: vector, slot: u64, n: u64) -> u8[] {
+    out = heap(n)
+    if !solvedirect.has(report, solvedirect.Part.Patches) { return move out }
+    patches = solvedirect.part(report, solvedirect.Part.Patches)
+    runs = solvedirect.part(report, solvedirect.Part.PatchRuns)
+    for i in 0..patches.len / solvefloor.PATCH_WORDS {
+        p = solvefloor.patchAt(patches, i)
+        if p.slot == slot {
+            for r in p.first..p.first + p.count {
+                for f in runs[2 * r]..runs[2 * r + 1] {
+                    if f < n { out[f] = 1 }
+                }
+            }
+        }
+    }
+    return move out
+}
+
+// Moves a take to other proportions and keeps in the report what that took.
+fn retarget(offsets: u64[], fps: f64, mut p: u64[], mut g: u64[], mut report: vector) -> Result<bool> {
+    n = p.len / (3 * rig.JOINTS)
+    left = patchMask(report, solvefloor.PALM, n)
+    right = patchMask(report, 4 + solvefloor.PALM, n)
+    out = array(p.len)
+    rot = array(g.len)
+    reach = array(2 * solveretarget.LIMBS)
+    t = solveretarget.transfer(p, g, offsets, left, right, fps, mut out, mut rot, mut reach)?
+    for i in 0..p.len { p[i] = out[i] }
+    for i in 0..g.len { g[i] = rot[i] }
+    head = array(3)
+    head[0] = floatBits(t.legScale)
+    head[1] = floatBits(t.trunkPitch)
+    head[2] = floatBits(t.pelvisDrop)
+    solvedirect.keep(mut report, solvedirect.Part.Target, head)
+    // The box has no proportions.
+    shown = array(3 * (rig.JOINTS - 1))
+    for i in 0..shown.len { shown[i] = offsets[i] }
+    solvedirect.keep(mut report, solvedirect.Part.TargetOffsets, shown)
+    solvedirect.keep(mut report, solvedirect.Part.Reach, reach)
+    return success(true)
+}
+
+fn floorPart(slot: u64) -> locomotionphysics.Part {
+    part = slot % 4
+    if part == solvefloor.PALM { return locomotionphysics.Part.Palm }
+    if part == solvefloor.KNEE { return locomotionphysics.Part.Knee }
+    if part == solvefloor.TOE { return locomotionphysics.Part.Toe }
+    return locomotionphysics.Part.Heel
+}
+
+// A word of contact bits of package locomotionphysics for each frame, or nothing for a take
+// that was never set on a floor.
+fn support(report: vector, n: u64) -> u64[] {
+    if !solvedirect.has(report, solvedirect.Part.Ground) {
+        none = array(0)
+        return move none
+    }
+    out = array(n)
+    soles = solvedirect.part(report, solvedirect.Part.Contacts)
+    toes = flagsOf(report, solvedirect.Part.Toes)
+    for f in 0..n {
+        for side in 0..2 {
+            if soles[2 * f + side] != 0 { out[f] = out[f] | locomotionphysics.contactBit(locomotionphysics.Part.Sole, side) }
+            if toes.len > 0 {
+                if toes[2 * f + side] != 0 { out[f] = out[f] | locomotionphysics.contactBit(locomotionphysics.Part.ToePad, side) }
+            }
+        }
+    }
+    for slot in 0..solvefloor.SLOTS {
+        mask = patchMask(report, slot, n)
+        for f in 0..n {
+            if mask[f] != 0 { out[f] = out[f] | locomotionphysics.contactBit(floorPart(slot), slot / 4) }
+        }
+    }
+    return move out
+}
+
+fn weigh(p: u64[], g: u64[], fps: f64, mut report: vector) -> Result<bool> {
+    n = p.len / (3 * rig.JOINTS)
+    scale = 1.0
+    if solvedirect.has(report, solvedirect.Part.Target) { scale = solvedirect.number(report, solvedirect.Part.Target, 0) }
+    held = support(report, n)
+    table = linalg.matrix(n, locomotionphysics.COLUMNS)
+    v = locomotionphysics.analyze(p, g, fps, scale, held, mut table)?
+    head = array(2)
+    head[0] = floatBits(v.p95)
+    head[1] = v.worstFrame
+    solvedirect.keep(mut report, solvedirect.Part.Verdict, head)
+    rows = array(table.len - 2)
+    for i in 0..rows.len { rows[i] = table[i + 2] }
+    solvedirect.keep(mut report, solvedirect.Part.Physics, rows)
+    return success(true)
+}
+
+// The four files of a capture. `rest` and `offsets` are empty for the rig's own proportions.
+fn write(folder: string, p: u64[], g: u64[], fps: u64, rest: u64[], offsets: u64[], report: vector, start: f64) -> Result<bool> {
+    n = p.len / (3 * rig.JOINTS)
+    words = heap(n)
+    feet = heap(n)
+    listed = 0
+    if solvedirect.has(report, solvedirect.Part.Ground) {
+        listed = rig.LEFT | rig.RIGHT
+        soles = solvedirect.part(report, solvedirect.Part.Contacts)
+        toes = flagsOf(report, solvedirect.Part.Toes)
+        for f in 0..n {
+            for side in 0..2 {
+                if soles[2 * f + side] != 0 { feet[f] = u64(feet[f]) | (rig.LEFT << side) }
+                if toes.len > 0 {
+                    if toes[2 * f + side] != 0 {
+                        words[f] = u64(words[f]) | (skin.LEFT_PAD << side)
+                        listed = listed | (skin.LEFT_PAD << side)
+                    }
+                }
+            }
+            words[f] = u64(words[f]) | u64(feet[f])
+        }
+    }
+    bones = rig.offsets()
+    if offsets.len > 0 {
+        for i in 0..bones.len { bones[i] = offsets[i] }
+    }
+    bvh = skinbvh.write(p, g, bones, f64(fps))?
+    body = skin.body(1.0)
+    none = array(0)
+    glb = skin.encodeCapture(body, false, p, g, fps, words, listed, none, rest, offsets)?
+    commandscarry.putBytes(folder + "/capture.glb", glb)?
+    commandstake.put(folder + "/capture.bvh", bvh)?
+    grown = vector()
+    commandstake.made(p, feet, fps, mut grown)?
+    take = rig.list(grown)
+    commandstake.put(folder + "/capture.motion", commandstake.write(take))?
+    commandstake.put(folder + "/fit.json", solvejson.write(report, start, "") + "\n")?
+    return success(true)
+}
+
+// Rebuilds a pose for each frame of a capture and publishes capture.glb, capture.bvh,
+// capture.motion and fit.json in a new folder. The answer is a JSON object.
+fn capture(doc: string, a: Asked, path: string) -> Result {
+    if commandstake.taken(path) { return failure("choose a new folder: " + path) }
+    marks = vector()
+    hands = vector()
+    seen = vector()
+    times = vector()
+    t = solvejson.take(doc, mut marks, mut hands, mut seen, mut times)?
+    edits = vector()
+    if a.identity != "" { solvejson.edits(commandstake.readObject(a.identity)?, mut edits)? }
+    config = vector()
+    if a.camera != "" { camera(commandstake.readObject(a.camera)?, mut config)? }
+    raw = rig.list(marks)
+    n = raw[0]
+    size = 0
+    if a.background != "" { size = 9 * n }
+    motions = array(size)
+    if size > 0 {
+        rows = vector()
+        about = track(commandstake.readObject(a.background)?, mut rows)?
+        if config.len > 0 { return failure("choose either a fixed camera or a background track") }
+        table = rig.list(rows)
+        clock = rig.list(times)
+        solvecamera.background(solvejson.shot(t, n), clock, about, table, mut motions)?
+    }
+    options = a.options
+    if a.proportions == "observed" { options = options | solvedirect.OBSERVED }
+    palms = rig.list(hands)
+    there = solvejson.flags(seen)
+    calibration = rig.list(config)
+    none = array(0)
+    p = array(3 * n * rig.JOINTS)
+    g = array(4 * n * rig.JOINTS)
+    report = vector()
+    solvedirect.reconstruct(solvejson.capture(t, a.identity != "", a.rapid), raw, palms, there, edits, motions, calibration, "", none, options, mut p, mut g, mut report)?
+
+    bones = 0
+    if a.proportions != "" { bones = 3 * rig.JOINTS }
+    offsets = array(bones)
+    rest = array(bones)
+    if a.proportions == "observed" {
+        ratios = solvedirect.part(report, solvedirect.Part.Ratios)
+        solvefit.restRig(ratios, mut rest, mut offsets)?
+    } else if a.proportions != "" {
+        profile = proportions(a.proportions)?
+        solveretarget.shape(profile, mut offsets)?
+        r = rig.restOf(offsets)
+        for i in 0..rest.len { rest[i] = r[i] }
+        retarget(offsets, f64(t.fps), mut p, mut g, mut report)?
+    }
+    if a.physics { weigh(p, g, f64(t.fps), mut report)? }
+
+    folder = commandsmedia.scratch(commands.folderOf(path), "mocap")?
+    made = write(folder, p, g, t.fps, rest, offsets, report, t.start)
+    why = ""
+    if !made.ok { why = made.error } else {
+        s = commandstake.settle(folder, path)
+        if !s.ok { why = s.error }
+    }
+    if why != "" {
+        commandsmedia.sweep(folder)
+        return failure(why)
+    }
+    shape = solvedirect.part(report, solvedirect.Part.Shape)
+    errors = solvedirect.part(report, solvedirect.Part.Error)
+    s = "{\"fps\":" + text(shape[1]) + ",\"frames\":" + text(shape[0]) + ",\"visible_count\":" + text(errors[2])
+    return success(s + ",\"detector_residual_px\":" + solvejson.errorText(errors) + "}")
+}
+
+// The name of a preset, or the path of a file with a profile.
+fn proportions(asked: string) -> Result<solveretarget.Profile> {
+    if asked == "from-fbx" { return failure("--proportions from-fbx needs --mannequin") }
+    if asked == "tall" || asked == "compact" || asked == "stylized" { return solveretarget.named(asked) }
+    return solveretarget.profile(commandstake.read(asked)?)
+}
+
+// ---- occlusion-bench ----
+
+const SCHEDULE_FPS = 25
+
+// Hides a limb in one take, at the window that is last in `list`.
+fn hideIn(doc: string, name: string, frozen: bool, length: u64, seconds: f64, mut names: stringVector, mut list: vector, mut samples: vector) -> Result<bool> {
+    marks = vector()
+    hands = vector()
+    seen = vector()
+    times = vector()
+    t = solvejson.take(doc, mut marks, mut hands, mut seen, mut times)?
+    raw = rig.list(marks)
+    palms = rig.list(hands)
+    there = solvejson.flags(seen)
+    first = list.len / solvehide.WINDOW
+    if frozen {
+        if t.fps != SCHEDULE_FPS { return failure("the frozen schedule expects 25 Hz takes") }
+        w = solvehide.scheduled(first, length)
+        push(mut list, u64(w.group))
+        push(mut list, w.side)
+        push(mut list, w.start)
+        push(mut list, w.length)
+    } else {
+        solvehide.windows(raw, t.width, t.height, t.fps, false, seconds, mut list)
+    }
+    for i in first..list.len / solvehide.WINDOW {
+        push(mut names, name)
+        solvehide.measure(solvejson.capture(t, false, false), raw, palms, there, solvehide.windowAt(list, i), i, mut samples)?
+    }
+    return success(true)
+}
+
+// Whether a capture has a frame without a body.
+fn hasLost(doc: string) -> bool {
+    list = vector()
+    at = solvebench.member(doc, solvebench.body(doc), "frames")
+    if at == 0 { return false }
+    if !solvebench.items(doc, at, mut list) { return false }
+    for f in list {
+        if doc[f] == 'n' { return true }
+    }
+    return false
+}
+
+fn frozenRun(folder: string, length: u64) -> Result {
+    names = stringVector()
+    list = vector()
+    samples = vector()
+    for i in 0..solvehide.SCHEDULE {
+        name = solvehide.scheduledClip(i)
+        doc = commandstake.readObject(folder + "/" + name + ".json")?
+        hideIn(doc, name, true, length, 0.0, mut names, mut list, mut samples)?
+    }
+    return success(solvehide.write(names, list, samples))
+}
+
+fn moreRun(paths: stringVector, seconds: f64) -> Result {
+    names = stringVector()
+    list = vector()
+    samples = vector()
+    for path in paths {
+        doc = commandstake.readObject(path)?
+        if hasLost(doc) { continue }
+        hideIn(doc, commands.stem(path), false, 0, seconds, mut names, mut list, mut samples)?
+    }
+    return success(solvehide.write(names, list, samples))
+}
+
+// Scores of the five frozen clips with 4, 8 and 20 hidden frames, and of other takes with
+// 0.24 and 0.64 seconds, as JSON.
+fn occlusion(folder: string, additional: stringVector) -> Result {
+    out = stringVector()
+    lengths = [4, 8, 20]
+    for length in lengths { push(mut out, "\"" + text(length) + "\":" + frozenRun(folder, length)?) }
+    if additional.len > 0 {
+        push(mut out, "\"0.24s\":" + moreRun(additional, 0.24)?)
+        push(mut out, "\"0.64s\":" + moreRun(additional, 0.64)?)
+    }
+    return success("{" + joinText(out, ",") + "}")
+}

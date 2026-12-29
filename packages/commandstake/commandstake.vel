@@ -1,0 +1,282 @@
+// The files of a filmed performance: takes in the `.motion` text format, new files that never
+// replace an old one, and the `sample` command, which says where every joint is at a moment.
+// From Bloodshot's src/host/character/performance.blood, the file helpers of
+// performance_compiler.blood, and src/cli/performance_sample.blood.
+//
+// A motion file starts with `motion1 SAMPLES FPS JOINTS`. Every other line is a sample: a word
+// of contact bits, then x, y and z in metres for each joint, with seven decimals.
+import color
+import commands
+import commandsmedia
+import host
+import json
+import mediafolder
+import meshio
+import rig
+import rigtake
+import skinbvh
+import solvebench
+import vec
+
+// ---- What is wrong with a motion file ----
+
+enum Issue { Header, Version, Frames, Fps, Joints, Flags, Count, Number, Trailing }
+
+fn issueName(i: Issue) -> string {
+    match i {
+        Header { return "missing or malformed header" }
+        Version { return "unsupported version, expected motion1" }
+        Frames { return "bad picture count" }
+        Fps { return "bad frame rate" }
+        Joints { return "bad joint count" }
+        Flags { return "bad contact flags" }
+        Count { return "wrong number of values in a row" }
+        Number { return "bad number" }
+        Trailing { return "unexpected extra data" }
+    }
+}
+
+// The failure of `parse`: the line, counted from one, and what is wrong with it.
+fn trouble(line: u64, i: Issue) -> string {
+    return text(line) + ": " + issueName(i)
+}
+
+const MOST_FPS = 240
+
+// ---- Reading ----
+
+fn count(s: string, w: color.Word) -> Result<u64> {
+    return commands.whole(commands.cut(s, w.start, w.stop))
+}
+
+// Reads the text of a motion file into an empty list, which becomes a take of package
+// rigtake.
+fn parse(s: string, mut take: vector) -> Result<bool> {
+    if s.len == 0 { return failure(trouble(1, Issue.Header)) }
+    stop = color.findByte(s, 0, s.len, '\n')
+    version = color.nextWord(s, 0, stop)
+    if version.start == version.stop { return failure(trouble(1, Issue.Header)) }
+    if !color.wordIs(s, version, "motion1") { return failure(trouble(1, Issue.Version)) }
+    samples = color.nextWord(s, version.stop, stop)
+    rate = color.nextWord(s, samples.stop, stop)
+    joints = color.nextWord(s, rate.stop, stop)
+    more = color.nextWord(s, joints.stop, stop)
+    if joints.start == joints.stop || more.start != more.stop { return failure(trouble(1, Issue.Header)) }
+    frames = count(s, samples)
+    if !frames.ok { return failure(trouble(1, Issue.Frames)) }
+    fps = count(s, rate)
+    if !fps.ok { return failure(trouble(1, Issue.Fps)) }
+    each = count(s, joints)
+    if !each.ok { return failure(trouble(1, Issue.Joints)) }
+    if frames.value == 0 || frames.value > rig.MAX_FRAMES { return failure(trouble(1, Issue.Frames)) }
+    if fps.value == 0 || fps.value > MOST_FPS { return failure(trouble(1, Issue.Fps)) }
+    if each.value == 0 || each.value > rig.MAX_JOINTS { return failure(trouble(1, Issue.Joints)) }
+    rigtake.start(mut take, each.value, fps.value, rigtake.Curve.Linear)?
+
+    points = array(3 * each.value)
+    line = 1
+    rows = 0
+    at = stop + 1
+    while at < s.len {
+        line = line + 1
+        stop = color.findByte(s, at, s.len, '\n')
+        if rows >= frames.value { return failure(trouble(line, Issue.Trailing)) }
+        w = color.nextWord(s, at, stop)
+        if w.start == w.stop { return failure(trouble(line, Issue.Count)) }
+        flags = count(s, w)
+        if !flags.ok { return failure(trouble(line, Issue.Flags)) }
+        if flags.value > rig.CONTACT_BITS { return failure(trouble(line, Issue.Flags)) }
+        for i in 0..points.len {
+            w = color.nextWord(s, w.stop, stop)
+            if w.start == w.stop { return failure(trouble(line, Issue.Count)) }
+            x = meshio.decimal(s, w.start, w.stop)
+            if !x.ok || !rig.finite(x.value) { return failure(trouble(line, Issue.Number)) }
+            points[i] = floatBits(x.value)
+        }
+        w = color.nextWord(s, w.stop, stop)
+        if w.start != w.stop { return failure(trouble(line, Issue.Count)) }
+        added = rigtake.add(mut take, flags.value, points)
+        if !added.ok { return failure(trouble(line, Issue.Number)) }
+        rows = rows + 1
+        at = stop + 1
+    }
+    // A header that promises more samples than there are names the first missing line.
+    if rows != frames.value { return failure(trouble(rows + 2, Issue.Count)) }
+    return success(true)
+}
+
+// ---- Writing ----
+
+// A take as the text of a motion file. Coordinates with seven decimals come back exactly.
+fn write(take: u64[]) -> string {
+    joints = rigtake.joints(take)
+    n = rigtake.samples(take)
+    out = stringVector()
+    push(mut out, "motion1 " + text(n) + " " + text(rigtake.fps(take)) + " " + text(joints))
+    for f in 0..n {
+        row = stringVector()
+        base = rigtake.HEAD + f * (1 + 3 * joints)
+        push(mut row, text(take[base]))
+        for i in 0..3 * joints { push(mut row, skinbvh.fixed(fromBits(take[base + 1 + i]), 7)) }
+        push(mut out, joinText(row, " "))
+    }
+    push(mut out, "")
+    return joinText(out, "\n")
+}
+
+// The 22 points of the rig for each frame, and a word of contact bits, as a take.
+fn made(p: u64[], flags: u8[], fps: u64, mut take: vector) -> Result<bool> {
+    if p.len != 3 * rig.JOINTS * flags.len { return failure("track pose count does not match flags") }
+    rigtake.start(mut take, rig.JOINTS, fps, rigtake.Curve.Linear)?
+    points = array(3 * rig.JOINTS)
+    for f in 0..flags.len {
+        for i in 0..points.len {
+            points[i] = p[f * points.len + i]
+            if !rig.finite(fromBits(points[i])) { return failure("non-finite joint position in track") }
+        }
+        rigtake.add(mut take, u64(flags[f]), points)?
+    }
+    return success(true)
+}
+
+// ---- Files ----
+
+// The words of a file. A missing one is not a mistake in the arguments.
+fn read(path: string) -> Result {
+    if !host.exists(path) { return failure("cannot read " + path) }
+    r = readFile(path)
+    if !r.ok { return failure("cannot read " + path) }
+    return success(r.value)
+}
+
+// The words of a file that has to hold a JSON object.
+fn readObject(path: string) -> Result {
+    s = read(path)?
+    whole = json.parse(s)
+    if !whole.ok { return failure("invalid JSON in " + path + ": " + whole.error) }
+    if s[solvebench.body(s)] != '{' { return failure("expected JSON object in " + path) }
+    return success(s)
+}
+
+fn load(path: string, mut take: vector) -> Result<bool> {
+    if !host.exists(path) { return failure("cannot read performance '" + path + "'") }
+    s = readFile(path)
+    if !s.ok { return failure("cannot read performance '" + path + "'") }
+    r = parse(s.value, mut take)
+    if !r.ok { return failure(path + ":" + r.error) }
+    return success(true)
+}
+
+fn octets(s: string) -> u8[] {
+    out = heap(s.len)
+    for i in 0..s.len { out[i] = s[i] }
+    return move out
+}
+
+// Writes a file under another name first, so nobody ever reads half a file.
+fn put(path: string, s: string) -> Result {
+    data = octets(s)
+    done = commands.publish(path, data)
+    if !done.ok { return failure("cannot write " + path) }
+    return success(path)
+}
+
+fn save(path: string, take: u64[]) -> Result {
+    r = put(path, write(take))
+    if !r.ok { return failure("cannot write performance '" + path + "'") }
+    return success(path)
+}
+
+// Whether anything has this name: a file, a folder, or a link that leads nowhere.
+fn taken(path: string) -> bool {
+    parent = commands.folderOf(path)
+    if parent == "" { parent = "." }
+    real = commandsmedia.resolved(parent)
+    if !real.ok { return false }
+    f = mediafolder.open(real.value)
+    if !f.ok { return false }
+    info = mediafolder.info(f.value, commands.baseName(path))
+    mediafolder.close(f.value)
+    return info.ok
+}
+
+// Writes a file that must not be there yet.
+fn putNew(path: string, s: string) -> Result {
+    if taken(path) { return failure("File exists: '" + path + "'") }
+    return put(path, s)
+}
+
+// Gives a finished folder from commandsmedia.scratch the name that was asked for.
+fn settle(folder: string, path: string) -> Result {
+    if taken(path) { return failure("choose a new folder: " + path) }
+    if !host.rename(folder, path) { return failure("cannot publish " + path) }
+    return success(path)
+}
+
+// ---- The sample command ----
+
+const USAGE = "usage: velashot performance sample TAKE.motion TIME_NS"
+
+// What holds at a moment, and every joint there, as JSON. `file` is where the take is from.
+fn sampleJson(take: u64[], file: string, ns: u64) -> string {
+    clock = rigtake.clockAt(take, ns)
+    held = rigtake.contactsAt(take, ns)
+    joints = rigtake.joints(take)
+    list = stringVector()
+    for j in 0..joints {
+        name = ""
+        if joints == rig.JOINTS { name = rig.jointName(j) }
+        p = rigtake.jointAt(take, j, ns)
+        push(mut list, "{\"name\":" + json.quote(name) + ",\"x\":" + solvebench.numberText(p.x) + ",\"y\":" + solvebench.numberText(p.y) + ",\"z\":" + solvebench.numberText(p.z) + "}")
+    }
+    s = "{\"version\":1,\"file\":" + json.quote(file) + ",\"time_ns\":" + text(ns) + ",\"fps\":" + text(rigtake.fps(take)) + ",\"duration_ns\":" + text(rigtake.durationNs(take))
+    s = s + ",\"frame\":" + text(clock.sample) + ",\"fraction\":" + solvebench.numberText(clock.u) + ",\"flags\":" + text(rigtake.flagsAt(take, ns))
+    s = s + ",\"left\":" + commands.yes(held.left) + ",\"right\":" + commands.yes(held.right) + ",\"grip\":" + commands.yes(held.grip)
+    return s + ",\"joint_count\":" + text(joints) + ",\"sampled\":[" + joinText(list, ",") + "]}"
+}
+
+fn digits(s: string) -> bool {
+    if s == "" { return false }
+    for i in 0..s.len {
+        if s[i] < '0' || s[i] > '9' { return false }
+    }
+    return true
+}
+
+// `performance sample TAKE.motion TIME_NS`. A time past the end is the end.
+fn sample(args: stringVector, mut out: stringVector, mut err: stringVector) -> u64 {
+    if args.len == 1 {
+        if args[0] == "-h" || args[0] == "--help" {
+            push(mut out, USAGE + "\n")
+            return 0
+        }
+    }
+    if args.len == 1 || args.len == 2 {
+        if commands.starts(args[0], "-") {
+            push(mut err, "performance sample: unknown option '" + args[0] + "'\n" + USAGE + "\n")
+            return 2
+        }
+    }
+    if args.len != 2 {
+        push(mut err, USAGE + "\n")
+        return 2
+    }
+    if !digits(args[1]) {
+        push(mut err, "performance sample: TIME_NS must be whole nanoseconds\n")
+        return 2
+    }
+    ns = commands.whole(args[1])
+    if !ns.ok {
+        push(mut err, "performance sample: TIME_NS is out of range\n")
+        return 2
+    }
+    grown = vector()
+    read = load(args[0], mut grown)
+    if !read.ok {
+        push(mut err, "performance sample: " + read.error + "\n")
+        return 1
+    }
+    take = rig.list(grown)
+    push(mut out, sampleJson(take, args[0], ns.value) + "\n")
+    return 0
+}

@@ -1,12 +1,12 @@
 # commands
 
-The command-line tools, the worker that keeps a film open, and tracking from a movie. The performance compiler and part of the tools are still being ported.
+The command-line tools, the worker that keeps a film open, tracking from a movie, and the performance compiler.
 
 ## Coverage
 
 | Upstream file | State | Notes |
 | --- | --- | --- |
-| host/commands/command, cli, cli_parse, cli_tests .blood | partial | `commandsfilm`. `--around` and `--dump-layout` as text are missing: a film has no typed times and no layout tree yet |
+| host/commands/command, cli, cli_parse, cli_tests .blood | done | `commandsfilm`, with `--around`, `--pad` and `--dump-layout` in `packages/film` |
 | host/commands/params, params_json .blood | done | `commandsparams` |
 | host/commands/session, session_proto, session_region .blood | partial | `commandssession`. A rectangle or an object renders the whole frame and says why |
 | host/commands/run_film.blood | done | By `packages/film` |
@@ -19,15 +19,26 @@ The command-line tools, the worker that keeps a film open, and tracking from a m
 | host/tracking/track_decode.blood | done | Replaced by `videoin`, see Differences |
 | host/tracking/track_surface.blood | done | `commandstrack` on `mediasurface` and `mediacylinder` |
 | host/tracking/track_plane, track_recovery .blood | done | `mediaplane`, `mediarecovery` |
-| host/character, the nine files | not started | |
+| host/viewer/preview_dump, preview_dump_tests .blood | done | `commandslayout`. `packages/film` and `capturelayout` have the flag and the times |
+| host/character/performance.blood, cli/performance_sample.blood | done | `commandstake` |
+| host/character/performance_compiler, performance_json .blood | partial | `commandscarry`, `commandsmocap`. `--viewer`, `--mannequin` and the two ONNX depth lifts are refused; upstream refuses the last two as well |
+| host/character/performance_cli, performance_cli_args, performance_interop, performance_mocap_tests .blood | done | `commandsperformance`, `velashot performance` |
+| host/character/performance_godot.blood | done | `commandsgodot`, `tools/godot`. Tested with programs in place of Godot, never with Godot itself |
+| host/character/performance_studio.blood | done | `commandsstudio`. The page it serves comes from `--viewer`, so a library made here has none, and the tests open no socket |
+| scripts/performance/verify.mjs | not started | Needs Node, Three.js and gltf-validator. `velashot performance verify` says so with status 1 |
 | cli/track_points.blood | done | `tools/track.vel` |
 | cli/qa.blood | done | `tools/qa.vel` on `packages/qa` |
 | cli/measure, probe, sheet .blood | not started | Waits for the `run` functions of the measure packages |
-| cli/bloodshot, bloodshot_tests .blood | not started | The launcher is `velashot` |
-| cli/bloodshot_install, bloodshot_release .blood | not started | Installs and publishes Bloodshot |
-| cli/performance, performance_sample .blood | not started | |
-| cli/project, project_render, picture_host, sky_meter, viewer .blood | not started | |
-| cli/liquid_benchmark, trace_benchmark .blood | not started | |
+| cli/bloodshot, bloodshot_tests .blood | done | Replaced by the launcher `velashot` and `tools/run.sh` |
+| scripts/lib/render.sh, the short film commands | done | `tools/film.sh`: `velashot list`, `params`, `inspect`, `frame`, `strip`, `beats`, `verify`, `scout`, `proof`. `render --timeout` is missing |
+| cli/bloodshot_install, bloodshot_release .blood | not started | They install and publish Bloodshot's own binaries, over the network |
+| cli/performance.blood | done | `tools/performance.vel` |
+| cli/sky_meter.blood | done | `commandssky`, `velashot daylight` |
+| cli/viewer.blood | done | `velashot view`, by `packages/viewer` |
+| cli/project, project_render .blood | not started | Wait for the commands of the project packages. `velashot project` says so with status 1 |
+| cli/picture_host.blood | not started | Its two path traced scenes for the picture check |
+| cli/liquid_benchmark.blood | not started | Times liquids on Metal, which the port does not have |
+| cli/trace_benchmark.blood | not started | Eight lines that start host/measure/trace_benchmark.blood, which belongs to the measure port |
 | tools/catalog, catalog_scan, catalog_recipes, catalog_tests .blood | done | `commandscatalog`, `velashot catalog` |
 | tools/flow, flow_strip, flow_png, flow_tests .blood | done | `commandsflow`, `velashot flow` |
 | tools/contact_print, contact_print_tests .blood | done | `commandscontact`, `velashot contact` |
@@ -35,8 +46,10 @@ The command-line tools, the worker that keeps a film open, and tracking from a m
 | tools/review_project.blood | not started | Needs a program that renders a project |
 | tools/rolls, rolls_media, rolls_tests .blood | done | `commandsrolls`, `velashot rolls` |
 | tools/score_sync.blood | done | `commandsscore`, `velashot score_sync` |
-| tools/state_diff, proof_slice, picture_check .blood | not started | |
-| tools/lexicon .blood | not started | Checks names of Blood code |
+| tools/state_diff, state_diff_cli, state_diff_tests .blood | done | `commandsstate`, `velashot state_diff` |
+| tools/proof_slice, proof_slice_io, proof_slice_tests .blood | partial | `commandsproof`, `velashot proof_slice`. `--trace` needs times that films do not print, and says so |
+| tools/picture_check.blood | partial | `commandspictures`, `velashot pictures`. It draws with `velashot project still`, which does not exist yet, so every picture fails with that message. Tested with a script in place of the launcher |
+| tools/lexicon, lexicon_tests .blood | not started | Rules about Blood's own syntax (`pub`, `priv`, semicolons, test blocks) and Bloodshot's folders. Vela has none of them |
 
 `tools/image.vel` runs `measureimage`, `tools/golden.vel` runs `capturegolden`, and `tools/pick.vel` is the second half of `velashot run FILM --pick`.
 
@@ -51,6 +64,10 @@ The command-line tools, the worker that keeps a film open, and tracking from a m
 - `commandstrack.answer(args) -> Answer`, `commandstrack.trackMovie`
 - `commandspin.load(path, least) -> u64[]`, `commandspin.at(pin, frame, policy, mut quad) -> Result<Pose>`
 - `commandsflow.run`, `commandscontact.run`, `commandsreview.run`, `commandsrolls.run` and `commandsscore.run`, all `(args, mut out, mut err) -> u64`
+- `commandslayout.json(list, about, names, times, lens) -> string` and `commandslayout.table(list, about, lens) -> string`
+- `commandsperformance.run(root, args, mut out, mut err) -> u64`, `commandsmocap.capture(doc, asked, path) -> Result`, `commandscarry.library(...)`, `commandsgodot.check(...)`
+- `commandsstate.compare(mut d, before, after, limit, oldKnobs, newKnobs) -> string`, `commandspictures.judge(approved, drawn, proof, approve) -> Result<Verdict>`, `commandssky.meter(path) -> Result`
+- `commandstake`: motion files, and new files that never replace an old one
 - `commandssheet`: pages of tiles with labels, and pictures at another size
 - `commandsmedia`: ffmpeg, ffprobe and folders for work in progress
 - `workerchild.open`, `workerchild.render`, `workerchild.stop`, and `worker` on the other side
@@ -67,12 +84,20 @@ A tool is a function `run(args, mut out, mut err) -> u64` that gives the exit st
 - Review: PNG files are compared without ffmpeg. Labels are always letters from the system's fixed-width font, and the small copies of `--max-edge` have their own Lanczos filter. `--around` reads movies through `videoin`, so pictures have the colors that macOS decodes, and any steady movie takes seconds.
 - Score sync: the correlation comes from a transform of its own and can differ in the sixth decimal.
 - Worker: `progressive` and `accum` are accepted and do nothing (`accum_spp` is 0). A draft has 4 samples. `part_count` is known after a pick has hit something, and `trans` is null.
+- Layout: `id` is the number that a film gives an item with `stage.name`, as text, and null without one. A frame records where its camera is and not its speed, so `moving` is null, and `cuts` and `tracks` are empty. `flags` and `face` are numbers of `stage`. Clips are not cut to the frame. A tag on an overlay does not follow the camera. Text set with `stage.perform` is outlines and not listed.
+- Performance: `godot-check` writes below `.build/godot`, and a linked folder is followed 32 deep. The studio gives a visitor ten seconds.
+- State diff: it reads what `--dump-layout TIME --json` prints. Runs and boxes match by the number from `stage.name`. Items without one form a group, and the answer only says whether the group is the same.
+- Proof slice: the film can be a name, which gets built. PNG files are read here instead of by ffmpeg, and the page is scaled by `commandssheet`. The compiler's own times (`--profiles`) are left out.
+- Pictures: projects come from `tests/projects`, and approved pictures are `render-NAME.png` beside them.
+- Daylight: numbers are doubles, so they have more digits.
 - Session: control characters in JSON are written as `\u000a`.
 
 ## Requests
 
 - `packages/host`: a wait for a worker with a limit in milliseconds.
-- Projects: a program that renders frames and sound of a project file, for `review`.
+- `packages/film`: `--stills DIR --json` with `elapsed_ns` and `pictures` (each with its `frame`), for `proof_slice --trace`. Upstream's `--fail-fast`, `--loop`, `--match-render`, `--no-dither`, `--trace-detail`, `--temporal-merge`, `--export-glb`, `--session` and `--view-worker` are not flags of a film yet. The last two have their other half in `commandssession` and `worker`.
+- `velashot`: lines in its help for `performance`, `state_diff`, `proof`, `pictures`, `daylight`, `list`, `params` and `inspect`.
+- Projects: a `run` function for `velashot project`. `review` needs it to render frames and sound, and `pictures` calls `project still FILE --at @look -o OUT`.
 - `packages/gpu`: the part count and the transmission of a material without a pick.
 
 ## Language gaps

@@ -12,11 +12,15 @@ name=${1-}
 case "$name" in
     lab|diff) name=review; set -- review "$@" ;;
     review) case "${2-}" in lab|diff|review|-h|--help|"") ;; *) set -- review "$@" ;; esac ;;
+    # Bloodshot's name.
+    state-diff) name=state_diff; shift; set -- state_diff "$@" ;;
+    # Short names for the flags of a film.
+    list|params|inspect|frame|strip|beats|verify|scout|proof) exec "$root/tools/film.sh" "$@" ;;
 esac
 if [ -z "$name" ] || [ ! -f "$root/tools/$name.vel" ]; then
     # Bloodshot has these, and they have no tools/NAME.vel yet.
     case "$name" in
-        measure|qa|probe|sheet|contact|review|rolls|score_sync|performance|state_diff|proof_slice|picture_check)
+        measure|qa|probe|sheet|contact|review|rolls|score_sync|performance|state_diff|proof_slice|pictures|project)
             echo "velashot: '$name' is not ported to Vela yet, see docs/port/commands.md" >&2; exit 1 ;;
     esac
     echo "velashot: no tool named '$name'" >&2; exit 2

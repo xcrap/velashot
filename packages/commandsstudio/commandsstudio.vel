@@ -1,0 +1,251 @@
+// `performance studio`: a page on this computer that shows a compiled library and bakes a new
+// take for every direction that it sends. From Bloodshot's
+// src/host/character/performance_studio.blood.
+//
+// It answers only on 127.0.0.1. A page may send a small JSON object of controls and never a
+// path, and only the page that this server sent may do so.
+import commands
+import commandscarry
+import commandsmedia
+import commandstake
+import json
+import net
+import scan
+
+const MOST_HEAD = 16384
+const MOST_BODY = 4096
+// How long a visitor may take, in milliseconds. There is one at a time.
+const PATIENCE = 10000
+
+struct Head {
+    method: string
+    path: string
+    origin: string
+    // As the page sent it.
+    length: string
+}
+
+// ---- Requests ----
+
+// The first byte after the empty line that ends the head, or zero.
+fn headEnd(raw: byteVector) -> u64 {
+    i = 0
+    while i + 4 <= raw.len {
+        if raw[i] == '\r' && raw[i + 1] == '\n' && raw[i + 2] == '\r' && raw[i + 3] == '\n' { return i + 4 }
+        i = i + 1
+    }
+    return 0
+}
+
+// Reads the head of a request without its empty line.
+fn parseHead(s: string) -> Result<Head> {
+    bad = "bad request"
+    lines = stringVector()
+    commands.split(s, "\r\n", mut lines)
+    if lines.len == 0 { return failure(bad) }
+    first = lines[0]
+    a = commands.find(first, " ", 0)
+    if a == 0 || a + 1 >= first.len { return failure(bad) }
+    b = commands.find(first, " ", a + 1)
+    if b == a + 1 { return failure(bad) }
+    origin = ""
+    length = "0"
+    for i in 1..lines.len {
+        line = lines[i]
+        if line == "" { break }
+        colon = commands.find(line, ":", 0)
+        if colon > 0 && colon < line.len {
+            key = commands.lower(commands.trim(commands.cut(line, 0, colon)))
+            if key == "origin" { origin = commands.trim(commands.after(line, colon + 1)) }
+            if key == "content-length" { length = commands.trim(commands.after(line, colon + 1)) }
+        }
+    }
+    return success(Head(commands.cut(first, 0, a), commands.cut(first, a + 1, b), origin, length))
+}
+
+// ---- Answers ----
+
+fn response(code: u64, reason: string, mime: string, body: string) -> string {
+    head = "HTTP/1.1 " + text(code) + " " + reason + "\r\nContent-Type: " + mime + "\r\nContent-Length: " + text(body.len)
+    return head + "\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n" + body
+}
+
+fn empty(code: u64, reason: string) -> string { return response(code, reason, "text/plain; charset=utf-8", "") }
+
+fn refuse(why: string) -> string { return response(422, "Unprocessable Entity", "application/json", "{\"error\":" + jsonQuote(why) + "}") }
+
+fn base64(data: Blob) -> string {
+    letters = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+    out = heap((data.len + 2) / 3 * 4)
+    i = 0
+    at = 0
+    while i < data.len {
+        bits = u64(data[i]) << 16
+        if i + 1 < data.len { bits = bits | (u64(data[i + 1]) << 8) }
+        if i + 2 < data.len { bits = bits | u64(data[i + 2]) }
+        for k in 0..4 { out[at + k] = letters[(bits >> (18 - 6 * k)) & 63] }
+        if i + 1 >= data.len { out[at + 2] = '=' }
+        if i + 2 >= data.len { out[at + 3] = '=' }
+        i = i + 3
+        at = at + 4
+    }
+    s = scan.asText(out)
+    return s.value
+}
+
+// The report of a take and the take itself, for the direction that a page asks for.
+fn clip(curves: vector, source: u64[], fps: u64, doc: string, parent: string) -> Result {
+    top = commands.skipSpace(doc, 0)
+    if top >= doc.len { return failure("expected a direction object") }
+    whole = json.parse(doc)
+    if doc[top] != '{' || !whole.ok { return failure("expected a direction object") }
+    specs = vector()
+    names = stringVector()
+    commandscarry.readDirection(doc, mut specs, mut names)?
+    folder = commandsmedia.scratch(parent, "studio")?
+    r = baked(curves, source, fps, specs, names, folder)
+    commandsmedia.sweep(folder)
+    return r
+}
+
+fn baked(curves: vector, source: u64[], fps: u64, specs: vector, names: stringVector, folder: string) -> Result {
+    beats = array(6)
+    b = commandscarry.bake(curves, source, fps, commandscarry.carryAt(specs, names, 0), commandscarry.directionAt(specs, 0), folder, mut beats)?
+    glb = readBlob(folder + "/" + names[0] + ".glb")
+    if !glb.ok { return failure("cannot read baked GLB") }
+    report = b.report
+    return success(commands.cut(report, 0, report.len - 1) + ",\"glb\":\"" + base64(glb.value) + "\"}")
+}
+
+// The answer to a whole request. `origin` is the address of this server, `page` what it shows
+// and `parent` a folder for work in progress.
+fn answer(h: Head, body: string, origin: string, page: string, curves: vector, source: u64[], fps: u64, parent: string) -> string {
+    if h.method == "GET" {
+        if h.path == "/" { return response(200, "OK", "text/html; charset=utf-8", page) }
+        return empty(404, "Not Found")
+    }
+    if h.method != "POST" { return empty(405, "Method Not Allowed") }
+    if h.path != "/direct" || h.origin != origin { return empty(403, "Forbidden") }
+    r = clip(curves, source, fps, body, parent)
+    if !r.ok { return refuse(r.error) }
+    return response(200, "OK", "application/json", r.value)
+}
+
+// How many bytes of a body to wait for, or a failure for one that is empty or too long.
+fn bodySize(h: Head) -> Result<u64> {
+    n = commands.whole(h.length)
+    if !n.ok { return failure("expected small direction object") }
+    if n.value == 0 || n.value > MOST_BODY { return failure("expected small direction object") }
+    return success(n.value)
+}
+
+// ---- The server ----
+
+fn send(mut peer: Socket, s: string) {
+    data = commandstake.octets(s)
+    deadline = net.now() + PATIENCE
+    at = 0
+    while at < data.len {
+        n = net.write(mut peer, data, at, data.len - at)
+        if n.ok { at = at + n.value } else {
+            if n.error != "would block" { return }
+            ready = net.wait(mut peer, true, deadline)
+            if !ready.ok { return }
+        }
+    }
+}
+
+// Appends what has arrived. The answer is how much, zero at the end of the stream.
+fn receive(mut peer: Socket, mut raw: byteVector, most: u64, deadline: u64) -> Result<u64> {
+    part = heap(4096)
+    room = part.len
+    if most < room { room = most }
+    while true {
+        n = net.read(mut peer, mut part, 0, room)
+        if n.ok {
+            for i in 0..n.value { push(mut raw, part[i]) }
+            return success(n.value)
+        }
+        if n.error != "would block" { return failure(n.error) }
+        net.wait(mut peer, false, deadline)?
+    }
+    return success(0)
+}
+
+fn textOf(raw: byteVector, from: u64, to: u64) -> Result {
+    part = heap(to - from)
+    for i in 0..part.len { part[i] = raw[from + i] }
+    return scan.asText(part)
+}
+
+// Reads one request and gives the answer, or "" when nobody waits for one.
+fn talk(mut peer: Socket, origin: string, page: string, curves: vector, source: u64[], fps: u64, parent: string) -> string {
+    deadline = net.now() + PATIENCE
+    raw = byteVector()
+    start = 0
+    while raw.len < MOST_HEAD && start == 0 {
+        n = receive(mut peer, mut raw, 4096, deadline)
+        if !n.ok { return "" }
+        if n.value == 0 { break }
+        start = headEnd(raw)
+    }
+    if start == 0 { return empty(400, "Bad Request") }
+    s = textOf(raw, 0, start - 4)
+    if !s.ok { return empty(400, "Bad Request") }
+    parsed = parseHead(s.value)
+    if !parsed.ok { return empty(400, "Bad Request") }
+    h = parsed.value
+    if h.method != "POST" { return answer(h, "", origin, page, curves, source, fps, parent) }
+    // A stranger is sent away before the body is read.
+    if h.path != "/direct" || h.origin != origin { return empty(403, "Forbidden") }
+    size = bodySize(h)
+    if !size.ok { return refuse(size.error) }
+    while raw.len < start + size.value {
+        n = receive(mut peer, mut raw, start + size.value - raw.len, deadline)
+        if !n.ok { return "" }
+        if n.value == 0 { return refuse("truncated direction body") }
+    }
+    body = textOf(raw, start, start + size.value)
+    if !body.ok { return refuse("expected UTF-8 direction object") }
+    return answer(h, body.value, origin, page, curves, source, fps, parent)
+}
+
+// Tells the page that somebody answers its directions.
+fn live(page: string) -> string {
+    mark = "data-live=\"0\""
+    at = commands.find(page, mark, 0)
+    if at == page.len { return page }
+    return commands.cut(page, 0, at) + "data-live=\"1\"" + commands.after(page, at + mark.len)
+}
+
+// Serves index.html of a compiled library until the program is ended. Port 0 takes a free one.
+fn serve(folder: string, port: i64) -> Result<bool> {
+    if port < 0 || port > 65535 { return failure("invalid port") }
+    doc = commandstake.readObject(folder + "/source.score.json")?
+    beats = array(6)
+    curves = vector()
+    fps = commandscarry.readScore(doc, mut beats, mut curves)?
+    page = live(commandstake.read(folder + "/index.html")?)
+    door = net.socket()
+    opened = net.listen(mut door, "127.0.0.1", u64(port))
+    if !opened.ok { return failure("cannot bind 127.0.0.1:" + text(port)) }
+    bound = net.port(door)
+    if !bound.ok { return failure("cannot read bound studio port") }
+    origin = "http://127.0.0.1:" + text(bound.value)
+    print(origin + "/")
+    parent = commandsmedia.temporary()
+    while true {
+        ready = net.wait(mut door, false, net.now() + 3600000)
+        if !ready.ok {
+            if ready.error == "timeout" { continue }
+            break
+        }
+        peer = net.socket()
+        got = net.accept(mut door, mut peer)
+        if !got.ok { continue }
+        s = talk(mut peer, origin, page, curves, beats, fps, parent)
+        if s != "" { send(mut peer, s) }
+        net.close(mut peer)
+    }
+    return success(true)
+}

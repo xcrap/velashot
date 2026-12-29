@@ -1,0 +1,569 @@
+// The `performance` command: from a filmed or recorded movement to animated characters. From
+// Bloodshot's src/host/character/performance_cli.blood, performance_cli_args.blood,
+// performance_interop.blood, and the dispatch of scripts/lib/render.sh.
+//
+// An answer is one line of JSON on standard output, and a failure one line on standard error.
+// Status 2 means a mistake in the arguments and 1 any other failure.
+import commands
+import commandscarry
+import commandsgodot
+import commandsmocap
+import commandsstudio
+import commandstake
+import json
+import locomotionbeats
+import mesh
+import rig
+import rigstyle
+import skin
+import skinbody
+import skinbvh
+import solvebench
+import solvedirect
+
+// ---- Help ----
+
+fn help() -> string {
+    lines = stringVector()
+    push(mut lines, "usage: velashot performance [-h] <command> ...")
+    push(mut lines, "")
+    push(mut lines, "Reconstruct a filmed performance or direct a box transfer.")
+    push(mut lines, "")
+    push(mut lines, "commands:")
+    push(mut lines, "  capture          CMU BVH -> observations")
+    push(mut lines, "  mocap            movie observations -> direct original-time GLB, projected joints and a motion file")
+    push(mut lines, "  benchmark        score frozen source-pixel labels, optionally with a new fit")
+    push(mut lines, "  segment          observations -> editable lift, travel and set-down score")
+    push(mut lines, "  compile          score -> animated GLB, motion file and diagnostics")
+    push(mut lines, "  studio           answer the live director of a compiled library that has a viewer")
+    push(mut lines, "  sample           sample FILE.motion at TIME_NS")
+    push(mut lines, "  verify           runtime checks on FILE.glb ... (not ported: use godot-check)")
+    push(mut lines, "  occlusion-bench  mask contiguous limb tracks and score hidden image joints")
+    push(mut lines, "  godot-check      Godot 4 runtime fidelity check on exported capture.glb cases")
+    push(mut lines, "  preview-mesh     the character's rest mesh as JSON")
+    push(mut lines, "")
+    push(mut lines, "options:")
+    push(mut lines, "  -h, --help       show this help message and exit")
+    return joinText(lines, "\n") + "\n"
+}
+
+fn helpOf(name: string) -> string {
+    u = "usage: velashot performance " + name + " "
+    if name == "benchmark" { return u + "INPUT [--motion PATH] [--fit PATH] [--observations PATH]\n" }
+    if name == "capture" { return u + "INPUT -o OUT [--start F] [--seconds F] [--fps HZ] [--hands PATH] [--model PATH]\n" }
+    if name == "segment" { return u + "INPUT -o OUT [--beats START GRASP STAND LOWER RELEASE FINISH]\n" }
+    if name == "compile" { return u + "INPUT -o OUT [--all | --preset light|heavy|oversized|mini|exhausted | --direction PATH] [--name S] [--mass-kg F] [--fatigue F] [--scale F] [--distance F] [--tempo F] [--exaggeration F] [--anticipation F] [--box-size W H D] [--viewer]\n" }
+    if name == "mocap" { return u + "INPUT -o OUT [--ground | --camera PATH] [--motionbert PATH | --motionagformer PATH] [--mannequin FBX] [--actor] [--patches] [--body] [--refine] [--rapid] [--ballistic] [--steady] [--physics] [--proportions STR] [--background PATH] [--identity PATH]\n" }
+    if name == "studio" { return u + "INPUT [--port PORT]\n" }
+    if name == "preview-mesh" { return u + "-o OUT [--mannequin FBX]\n" }
+    if name == "occlusion-bench" { return u + "FOLDER [--additional PATH...]\n" }
+    if name == "godot-check" { return u + "CASE... [--godot BIN] [--animation NAME] [--out DIR] [--raw DIR] [--timeout SEC]\n" }
+    return ""
+}
+
+// ---- Arguments ----
+
+const USAGE = "usage:"
+
+// A failure that ends with status 2.
+fn mistake(why: string) -> string { return USAGE + why }
+
+// Turns --flag=value into two arguments, up to a "--".
+fn expanded(args: stringVector, from: u64, mut out: stringVector) {
+    open = true
+    for i in from..args.len {
+        a = args[i]
+        if a == "--" { open = false }
+        eq = commands.find(a, "=", 0)
+        if open && commands.starts(a, "--") && eq < a.len {
+            push(mut out, commands.cut(a, 0, eq))
+            push(mut out, commands.after(a, eq + 1))
+        } else { push(mut out, a) }
+    }
+}
+
+fn wantsHelp(args: stringVector) -> bool {
+    for a in args {
+        if a == "-h" || a == "--help" { return true }
+        if a == "--" { return false }
+    }
+    return false
+}
+
+// What an option takes: nothing, words, a number, a whole number, one without a sign, three
+// numbers, six whole numbers, or all words up to the next option.
+enum Takes { Nothing, Words, Real, Whole, Natural, Three, Six, Many, Unknown }
+
+// `known` is a list such as "--out=words --all=nothing".
+fn takes(known: string, name: string) -> Takes {
+    names = stringVector()
+    commands.words(known, mut names)
+    for n in names {
+        eq = commands.find(n, "=", 0)
+        if commands.cut(n, 0, eq) == name {
+            kind = commands.after(n, eq + 1)
+            if kind == "nothing" { return Takes.Nothing }
+            if kind == "words" { return Takes.Words }
+            if kind == "real" { return Takes.Real }
+            if kind == "whole" { return Takes.Whole }
+            if kind == "natural" { return Takes.Natural }
+            if kind == "three" { return Takes.Three }
+            if kind == "six" { return Takes.Six }
+            return Takes.Many
+        }
+    }
+    return Takes.Unknown
+}
+
+fn realOf(raw: string, flag: string) -> Result<f64> {
+    x = commands.number(raw)
+    if !x.ok { return failure(mistake("argument " + flag + ": invalid float value: '" + raw + "'")) }
+    if !rig.finite(x.value) { return failure(mistake("argument " + flag + ": invalid float value: '" + raw + "'")) }
+    return success(x.value)
+}
+
+fn wholeOf(raw: string, flag: string) -> Result<i64> {
+    n = commands.signed(raw)
+    if !n.ok { return failure(mistake("argument " + flag + ": invalid int value: '" + raw + "'")) }
+    return success(n.value)
+}
+
+// Sorts the arguments of a command. `found` holds one more than the place in `texts` of the
+// first value of each option, and `free` the rest. No more than `most` of them may be free.
+fn sorted(args: stringVector, known: string, most: u64, mut found: dict, mut texts: stringVector, mut free: stringVector) -> Result<bool> {
+    i = 0
+    while i < args.len {
+        given = args[i]
+        flag = given
+        if flag == "-o" { flag = "--out" }
+        kind = takes(known, flag)
+        i = i + 1
+        need = 1
+        match kind {
+            Nothing { need = 0 }
+            Words {}
+            Real {}
+            Whole {}
+            Natural {}
+            Three { need = 3 }
+            Six { need = 6 }
+            Many {
+                need = 0
+                while i + need < args.len {
+                    if commands.starts(args[i + need], "-") { break }
+                    need = need + 1
+                }
+                if need == 0 { return failure(mistake("argument " + given + ": expected at least one argument")) }
+            }
+            Unknown {
+                if commands.starts(given, "-") || free.len >= most { return failure(mistake("unrecognized argument: " + given)) }
+                push(mut free, given)
+                continue
+            }
+        }
+        if i + need > args.len {
+            if need == 1 { return failure(mistake("argument " + given + ": expected one argument")) }
+            return failure(mistake("argument " + given + ": expected " + text(need) + " arguments"))
+        }
+        if kind != Takes.Many || found[flag] == 0 { found[flag] = texts.len + 1 }
+        for k in 0..need {
+            raw = args[i + k]
+            if kind == Takes.Real || kind == Takes.Three { realOf(raw, given)? }
+            if kind == Takes.Whole || kind == Takes.Six { wholeOf(raw, given)? }
+            if kind == Takes.Natural {
+                n = commands.whole(raw)
+                if !n.ok { return failure(mistake("argument " + given + ": invalid int value: '" + raw + "'")) }
+            }
+            push(mut texts, raw)
+        }
+        i = i + need
+    }
+    return success(true)
+}
+
+fn has(found: dict, name: string) -> bool { return found[name] > 0 }
+
+fn words(found: dict, texts: stringVector, name: string) -> string {
+    if found[name] == 0 { return "" }
+    return texts[found[name] - 1]
+}
+
+// A number that `sorted` has checked.
+fn real(found: dict, texts: stringVector, name: string, usual: f64) -> f64 {
+    if found[name] == 0 { return usual }
+    x = commands.number(texts[found[name] - 1])
+    return x.value
+}
+
+fn input(free: stringVector) -> Result {
+    if free.len == 0 { return failure(mistake("the following arguments are required: input")) }
+    return success(free[0])
+}
+
+fn output(found: dict, texts: stringVector) -> Result {
+    if !has(found, "--out") { return failure(mistake("the following arguments are required: -o/--out")) }
+    return success(words(found, texts, "--out"))
+}
+
+// ---- Answers ----
+
+// The answer of a command that went well. `payload` is a JSON object.
+fn okLine(path: string, payload: string) -> string {
+    s = "{\"ok\":true,\"out\":" + json.quote(path)
+    if payload.len > 2 { s = s + "," + commands.cut(payload, 1, payload.len - 1) }
+    return s + "}\n"
+}
+
+fn errorLine(why: string) -> string { return "{\"ok\":false,\"message\":" + json.quote(why) + "}\n" }
+
+// ---- Commands ----
+
+fn benchmark(args: stringVector) -> Result {
+    found = dict()
+    texts = stringVector()
+    free = stringVector()
+    sorted(args, "--motion=words --fit=words --observations=words", 1, mut found, mut texts, mut free)?
+    reference = commandstake.readObject(input(free)?)?
+    fit = ""
+    seen = ""
+    if has(found, "--fit") { fit = commandstake.readObject(words(found, texts, "--fit"))? }
+    if has(found, "--observations") { seen = commandstake.readObject(words(found, texts, "--observations"))? }
+    body = solvebench.run(reference, fit, seen)?
+    if has(found, "--motion") {
+        s = solvebench.support(reference, commandstake.read(words(found, texts, "--motion"))?)?
+        body = commands.cut(body, 0, body.len - 1) + ",\"support\":" + solvebench.supportJson(s) + "}"
+    }
+    return success(okLine("", body))
+}
+
+// Everything that was seen of a clip, as the capture file that `segment` and `mocap` read.
+fn captureText(c: skinbvh.Capture, v: skinbvh.View, fps: u64, source: string, marks: vector, root: vector) -> string {
+    out = stringVector()
+    size = "[" + text(v.width) + "," + text(v.height) + "]"
+    push(mut out, "{\"version\":1,\"fps\":" + text(fps) + ",\"size\":" + size + ",\"metadata\":{\"source\":" + json.quote(source))
+    push(mut out, ",\"tracker\":\"bvh-fk\",\"scale\":" + commandscarry.number(c.scale) + ",\"frame_time\":" + commandscarry.number(c.frameTime) + ",\"start\":" + commandscarry.number(c.start))
+    push(mut out, ",\"duration\":" + commandscarry.number(c.duration) + ",\"camera\":{\"projection\":\"orthographic\",\"size\":" + size + ",\"pixels_per_m\":" + commandscarry.number(c.pixelsPerMetre))
+    push(mut out, ",\"azimuth_deg\":" + commandscarry.number(v.azimuth) + ",\"elevation_deg\":" + commandscarry.number(v.elevation) + ",\"follow_seconds\":" + commandscarry.number(v.follow))
+    push(mut out, "},\"frame\":{\"up\":\"Y\",\"left\":\"+X\",\"forward\":\"+Z\",\"units\":\"m\"},\"mirrored\":" + commands.yes(c.mirrored))
+    push(mut out, ",\"landmarks\":\"MediaPipe pose 33; face and hands zeroed\"},\"frames\":[")
+    at = 2
+    for f in 0..marks[0] {
+        points = stringVector()
+        for j in 0..marks[1] {
+            values = stringVector()
+            for k in 0..6 { push(mut values, commandscarry.number(fromBits(marks[at + k]))) }
+            push(mut points, commandscarry.joined(values))
+            at = at + 6
+        }
+        if f > 0 { push(mut out, ",") }
+        push(mut out, commandscarry.joined(points))
+    }
+    push(mut out, "],\"root_m\":[")
+    for f in 0..root.len / 3 {
+        if f > 0 { push(mut out, ",") }
+        push(mut out, "[" + commandscarry.number(fromBits(root[3 * f])) + "," + commandscarry.number(fromBits(root[3 * f + 1])) + "," + commandscarry.number(fromBits(root[3 * f + 2])) + "]")
+    }
+    push(mut out, "]}")
+    return joinText(out, "")
+}
+
+fn capture(args: stringVector) -> Result {
+    found = dict()
+    texts = stringVector()
+    free = stringVector()
+    sorted(args, "--out=words --start=real --seconds=real --fps=whole --hands=words --model=words", 1, mut found, mut texts, mut free)?
+    fps = i64(30)
+    if has(found, "--fps") { fps = wholeOf(words(found, texts, "--fps"), "--fps")? }
+    if fps < 10 || fps > 120 { return failure(mistake("argument --fps: invalid choice: " + text(fps) + " (choose from 10..120)")) }
+    from = input(free)?
+    path = output(found, texts)?
+    seconds = real(found, texts, "--seconds", 0.0)
+    if has(found, "--seconds") && (seconds < 2.0 || seconds > 120.0) { return failure("--seconds must be 2-120") }
+    if !commands.ends(commands.lower(from), ".bvh") { return failure("capture requires a .bvh file") }
+    if has(found, "--hands") { return failure("--hands requires a movie") }
+    s = commandstake.read(from)?
+    names = stringVector()
+    clip = vector()
+    skinbvh.parse(s, mut names, mut clip)?
+    marks = vector()
+    root = vector()
+    v = skinbvh.view()
+    all = rig.list(clip)
+    c = skinbvh.capture(names, all, skinbvh.Window(real(found, texts, "--start", 0.0), seconds, !has(found, "--seconds"), f64(fps)), v, mut marks, mut root)?
+    commandstake.putNew(path, captureText(c, v, u64(fps), commands.baseName(from), marks, root) + "\n")?
+    return success(okLine(path, "{\"frames\":" + text(c.frames) + ",\"misses\":0}"))
+}
+
+const ORDER = "beats must be six ordered source picture numbers at least two frames apart"
+
+fn segment(args: stringVector) -> Result {
+    found = dict()
+    texts = stringVector()
+    free = stringVector()
+    sorted(args, "--out=words --beats=six", 1, mut found, mut texts, mut free)?
+    beats = array(6)
+    marked = has(found, "--beats")
+    if marked {
+        for i in 0..6 {
+            n = wholeOf(texts[found["--beats"] - 1 + i], "--beats")?
+            if n < 0 { return failure(ORDER) }
+            beats[i] = u64(n)
+        }
+    }
+    from = input(free)?
+    path = output(found, texts)?
+    doc = commandstake.readObject(from)?
+    marks = vector()
+    way = vector()
+    fps = commandscarry.readTake(doc, mut marks, mut way)?
+    // Six zeros would ask for the beats to be found.
+    if marked && beats[5] == 0 { return failure(ORDER) }
+    raw = rig.list(marks)
+    root = rig.list(way)
+    curves = vector()
+    coverage = locomotionbeats.reduce(raw, fps, root, mut beats, mut curves)?
+    commandstake.putNew(path, commandscarry.scoreText(fps, beats, curves, coverage) + "\n")?
+    return success(okLine(path, "{\"beats\":" + commandscarry.beatsText(beats) + "}"))
+}
+
+const VIEWER = "--viewer needs Node with esbuild and Three.js, which velashot does not have"
+
+fn compile(args: stringVector) -> Result {
+    found = dict()
+    texts = stringVector()
+    free = stringVector()
+    controls = "--mass-kg=real --fatigue=real --scale=real --distance=real --tempo=real --exaggeration=real --anticipation=real --box-size=three"
+    sorted(args, "--out=words --all=nothing --preset=words --direction=words --name=words --viewer=nothing " + controls, 1, mut found, mut texts, mut free)?
+    chosen = rigstyle.Preset.Light
+    if has(found, "--preset") {
+        p = rigstyle.named(words(found, texts, "--preset"))
+        if !p.ok { return failure(mistake("argument --preset: invalid choice: '" + words(found, texts, "--preset") + "'")) }
+        chosen = p.value
+    }
+    ways = 0
+    choices = stringVector()
+    commands.words("--all --preset --direction", mut choices)
+    for name in choices {
+        if has(found, name) { ways = ways + 1 }
+    }
+    if ways > 1 { return failure(mistake("arguments --all, --preset, and --direction are mutually exclusive")) }
+    from = input(free)?
+    path = output(found, texts)?
+    specs = vector()
+    names = stringVector()
+    if has(found, "--all") {
+        edits = stringVector()
+        commands.words("--name --mass-kg --box-size --scale --fatigue --distance --tempo --exaggeration --anticipation", mut edits)
+        for name in edits {
+            if has(found, name) { return failure("select a single take for control overrides") }
+        }
+        for i in 0..rigstyle.Preset.len { commandscarry.preset(mut specs, mut names, rigstyle.Preset(i)) }
+    } else {
+        if has(found, "--direction") {
+            commandscarry.readDirection(commandstake.readObject(words(found, texts, "--direction"))?, mut specs, mut names)?
+        } else { commandscarry.preset(mut specs, mut names, chosen) }
+        // In the order of commandscarry.Control. The sides of the box come from one option.
+        flags = stringVector()
+        commands.words("--mass-kg - - - --scale --fatigue --distance --tempo --exaggeration --anticipation", mut flags)
+        for c in 0..commandscarry.Control.len {
+            name = flags[c]
+            if name != "-" {
+                if has(found, name) { commandscarry.change(mut specs, 0, commandscarry.Control(c), real(found, texts, name, 0.0)) }
+            }
+        }
+        if has(found, "--box-size") {
+            for k in 0..3 {
+                x = realOf(texts[found["--box-size"] - 1 + k], "--box-size")?
+                commandscarry.change(mut specs, 0, commandscarry.Control(u64(commandscarry.Control.Width) + k), x)
+            }
+        }
+        if has(found, "--name") {
+            clear(mut names)
+            push(mut names, words(found, texts, "--name"))
+        }
+        rigstyle.check(commandscarry.carryAt(specs, names, 0), commandscarry.directionAt(specs, 0))?
+    }
+    if has(found, "--viewer") { return failure(VIEWER) }
+    doc = commandstake.readObject(from)?
+    beats = array(6)
+    curves = vector()
+    fps = commandscarry.readScore(doc, mut beats, mut curves)?
+    seconds = vector()
+    commandscarry.library(curves, beats, fps, commandscarry.compact(doc), specs, names, path, mut seconds)?
+    parts = stringVector()
+    for i in 0..names.len { push(mut parts, json.quote(names[i]) + ":" + commandscarry.number(fromBits(seconds[i]))) }
+    return success(okLine(path, "{\"durations\":{" + joinText(parts, ",") + "}}"))
+}
+
+// Why a file from Mixamo is not read. Upstream refuses it with the same words.
+fn mannequin(path: string) -> string {
+    if !commands.ends(commands.lower(path), ".fbx") { return "--mannequin expects a Mixamo T-pose FBX" }
+    if !commandstake.taken(path) { return "cannot find mannequin FBX: " + path }
+    return "FBX rest-pose extraction is not bundled; not yet implemented in velashot"
+}
+
+fn mocap(args: stringVector) -> Result {
+    found = dict()
+    texts = stringVector()
+    free = stringVector()
+    known = "--out=words --ground=nothing --camera=words --actor=nothing --patches=nothing --body=nothing --refine=nothing --rapid=nothing --ballistic=nothing --steady=nothing"
+    known = known + " --physics=nothing --proportions=words --background=words --identity=words --motionbert=words --motionagformer=words --mannequin=words"
+    sorted(args, known, 1, mut found, mut texts, mut free)?
+    if has(found, "--ground") && has(found, "--camera") { return failure(mistake("argument --camera: not allowed with argument --ground")) }
+    if has(found, "--motionbert") && has(found, "--motionagformer") { return failure(mistake("argument --motionagformer: not allowed with argument --motionbert")) }
+    from = input(free)?
+    path = output(found, texts)?
+    options = 0
+    if has(found, "--ground") { options = options | solvedirect.GROUNDED }
+    if has(found, "--actor") { options = options | solvedirect.ACTOR }
+    if has(found, "--patches") { options = options | solvedirect.PATCHES }
+    if has(found, "--body") { options = options | solvedirect.BODY }
+    if has(found, "--refine") { options = options | solvedirect.REFINE }
+    if has(found, "--ballistic") { options = options | solvedirect.BALLISTIC }
+    if has(found, "--steady") { options = options | solvedirect.STEADY }
+    doc = commandstake.readObject(from)?
+    lifts = stringVector()
+    commands.words("--motionbert --motionagformer", mut lifts)
+    for name in lifts {
+        if has(found, name) {
+            if has(found, "--camera") && has(found, "--background") { return failure("choose either a fixed camera or a background track") }
+            return failure("ONNX depth lift (" + name + ") is not bundled; not yet implemented in velashot")
+        }
+    }
+    if has(found, "--mannequin") { return failure(mannequin(words(found, texts, "--mannequin"))) }
+    a = commandsmocap.Asked(options, has(found, "--rapid"), has(found, "--physics"), words(found, texts, "--proportions"), words(found, texts, "--camera"), words(found, texts, "--background"), words(found, texts, "--identity"))
+    return success(okLine(path, commandsmocap.capture(doc, a, path)?))
+}
+
+// ---- preview-mesh ----
+
+fn points(s: u64[], at: u64, count: u64, width: u64) -> string {
+    out = stringVector()
+    for i in 0..count {
+        row = stringVector()
+        for k in 0..width { push(mut row, commandscarry.number(skinbody.round7(fromBits(s[at + width * i + k])))) }
+        push(mut out, commandscarry.joined(row))
+    }
+    return commandscarry.joined(out)
+}
+
+fn wholes(s: u64[], at: u64, count: u64, width: u64) -> string {
+    out = stringVector()
+    for i in 0..count {
+        row = stringVector()
+        for k in 0..width { push(mut row, text(s[at + width * i + k])) }
+        push(mut out, commandscarry.joined(row))
+    }
+    return commandscarry.joined(out)
+}
+
+// A skin of package skinbody as JSON, for a live view.
+fn meshText(s: u64[]) -> string {
+    n = s[0]
+    out = "{\"position\":" + points(s, 8, n, 3) + ",\"normal\":" + points(s, 8 + 3 * n, n, 3) + ",\"colour\":" + points(s, s[3], n, 3)
+    return out + ",\"joint\":" + wholes(s, s[5], n, 4) + ",\"weight\":" + points(s, s[6], n, 4) + ",\"triangle\":" + wholes(s, s[2], s[1], 3) + "}\n"
+}
+
+fn previewMesh(args: stringVector) -> Result {
+    found = dict()
+    texts = stringVector()
+    free = stringVector()
+    sorted(args, "--out=words --mannequin=words", 0, mut found, mut texts, mut free)?
+    path = output(found, texts)?
+    if has(found, "--mannequin") { return failure(mannequin(words(found, texts, "--mannequin"))) }
+    s = skin.body(1.0)
+    commandstake.put(path, meshText(s))?
+    return success(okLine(path, "{\"vertices\":" + text(s[0]) + ",\"triangles\":" + text(s[1]) + "}"))
+}
+
+fn occlusion(args: stringVector) -> Result {
+    found = dict()
+    texts = stringVector()
+    free = stringVector()
+    sorted(args, "--additional=many", 1, mut found, mut texts, mut free)?
+    if free.len == 0 { return failure(mistake("the following arguments are required: folder")) }
+    return success(commandsmocap.occlusion(free[0], texts)? + "\n")
+}
+
+fn studio(args: stringVector) -> Result {
+    found = dict()
+    texts = stringVector()
+    free = stringVector()
+    sorted(args, "--port=whole", 1, mut found, mut texts, mut free)?
+    folder = input(free)?
+    port = i64(0)
+    if has(found, "--port") { port = wholeOf(words(found, texts, "--port"), "--port")? }
+    commandsstudio.serve(folder, port)?
+    return success(okLine("", "{}"))
+}
+
+fn godot(root: string, args: stringVector, mut out: stringVector) -> Result<u64> {
+    found = dict()
+    texts = stringVector()
+    free = stringVector()
+    sorted(args, "--godot=words --animation=words --out=words --raw=words --timeout=natural", args.len, mut found, mut texts, mut free)?
+    if free.len == 0 { return failure(mistake("the following arguments are required: cases")) }
+    a = commandsgodot.usual(root)
+    if has(found, "--godot") { a.program = words(found, texts, "--godot") }
+    if has(found, "--animation") { a.animation = words(found, texts, "--animation") }
+    if has(found, "--out") { a.reports = words(found, texts, "--out") }
+    if has(found, "--raw") { a.raw = words(found, texts, "--raw") }
+    if has(found, "--timeout") { a.seconds = commands.whole(words(found, texts, "--timeout"))? }
+    return commandsgodot.check(root, free, a, mut out)
+}
+
+// ---- The command ----
+
+const COMMANDS = "benchmark capture segment compile mocap studio preview-mesh occlusion-bench godot-check"
+
+// Upstream runs a script of 578 lines on Node with Three.js and gltf-validator.
+const VERIFY = "performance verify needs Node with Three.js and gltf-validator, which velashot does not have: use godot-check"
+
+fn dispatch(root: string, name: string, args: stringVector, mut out: stringVector) -> Result<u64> {
+    if name == "godot-check" { return godot(root, args, mut out) }
+    line = ""
+    if name == "benchmark" { line = benchmark(args)? }
+    else if name == "capture" { line = capture(args)? }
+    else if name == "segment" { line = segment(args)? }
+    else if name == "compile" { line = compile(args)? }
+    else if name == "mocap" { line = mocap(args)? }
+    else if name == "studio" { line = studio(args)? }
+    else if name == "preview-mesh" { line = previewMesh(args)? }
+    else if name == "occlusion-bench" { line = occlusion(args)? }
+    else if name == "verify" { return failure(VERIFY) }
+    else { return failure(mistake("invalid command: '" + name + "' (run with --help)")) }
+    push(mut out, line)
+    return success(0)
+}
+
+// Runs `performance` for the checkout at `root` and gives the exit status.
+fn run(root: string, args: stringVector, mut out: stringVector, mut err: stringVector) -> u64 {
+    if args.len == 0 {
+        push(mut err, errorLine("the following arguments are required: command"))
+        return 2
+    }
+    name = args[0]
+    if name == "-h" || name == "--help" {
+        push(mut out, help())
+        return 0
+    }
+    if name == "sample" {
+        left = stringVector()
+        commands.rest(args, 1, mut left)
+        return commandstake.sample(left, mut out, mut err)
+    }
+    more = stringVector()
+    expanded(args, 1, mut more)
+    if commands.listed(COMMANDS, name) && wantsHelp(more) {
+        push(mut out, helpOf(name))
+        return 0
+    }
+    r = dispatch(root, name, more, mut out)
+    if r.ok { return r.value }
+    if commands.starts(r.error, USAGE) {
+        push(mut err, errorLine(commands.after(r.error, USAGE.len)))
+        return 2
+    }
+    push(mut err, errorLine(r.error))
+    return 1
+}

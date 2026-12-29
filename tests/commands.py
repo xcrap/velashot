@@ -1,7 +1,9 @@
 """Arguments and exit statuses that only another program can see, and those of every tool."""
 import os
+import shutil
 import subprocess
 import sys
+import tempfile
 
 stage = sys.argv[1]
 root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -21,16 +23,18 @@ assert code == 2 and out == '' and 'tool' in err and 'it broke' in err, (code, o
 tools = os.path.join(root, 'tools')
 names = sorted(x[:-4] for x in os.listdir(tools) if x.endswith('.vel'))
 assert 'catalog' in names and 'track' in names, names
-# `pick` is the second half of `velashot run FILM --pick`: it takes a scene file and no options.
-if 'pick' in names:
-    code, out, err = run(os.path.join(tools, 'run.sh'), 'pick', '/no/scene')
-    assert code == 1 and '/no/scene' in err, ('pick', code, out, err)
+# `pick` and `layout` are the second half of `velashot run FILM --pick` and `--dump-layout`:
+# they take a file that the film left and explain nothing.
+for name in ('pick', 'layout'):
+    if name in names:
+        code, out, err = run(os.path.join(tools, 'run.sh'), name, '/no/scene')
+        assert code == 1 and out == '' and '/no/scene' in err, (name, code, out, err)
 # `golden` compares folders that `velashot golden FILM` fills first. The launcher explains it.
 if 'golden' in names:
     code, out, err = run(os.path.join(tools, 'run.sh'), 'golden', '/no/folder')
     assert code == 1 and out == '' and 'golden: ' in err, ('golden', code, out, err)
 for name in names:
-    if name in ('pick', 'golden'):
+    if name in ('pick', 'layout', 'golden'):
         continue
     code, out, err = run(os.path.join(tools, 'run.sh'), name, '--help')
     assert code == 0 and 'usage: velashot ' + name in out + err, (name, code, out[:200], err[:300])
@@ -40,10 +44,54 @@ for name in names:
 for name in ('lab', 'diff', 'review'):
     code, out, err = run(os.path.join(tools, 'run.sh'), name, 'one.png', '--help')
     assert code == 0 and out.startswith('usage: velashot ' + name + ' '), (name, code, out, err)
+code, out, err = run(os.path.join(tools, 'run.sh'), 'state-diff', '--help')
+assert code == 0 and out.startswith('usage: velashot state_diff '), (code, out, err)
+# The short commands for a film, with a launcher that only says what it was asked for.
+with tempfile.TemporaryDirectory() as home:
+    os.mkdir(os.path.join(home, 'tools'))
+    for name in ('run.sh', 'film.sh'):
+        shutil.copy(os.path.join(tools, name), os.path.join(home, 'tools'))
+    launcher = os.path.join(home, 'velashot')
+    with open(launcher, 'w') as f:
+        f.write('#!/bin/sh\nprintf "<%s>" "$@"\nexit 7\n')
+    os.chmod(launcher, 0o755)
+    with open(os.path.join(home, 'demo.vel'), 'w') as f:
+        f.write('// Demo. A cup\n// turns. It is silent.\nimport canvas\n')
+
+    def short(*args):
+        return run(os.path.join(home, 'tools/run.sh'), *args)
+
+    base = os.path.realpath(home)
+    for line, want in [
+        ('params demo --set A=1', '--params --json --set A=1'),
+        ('inspect demo f3 --set A=1', '--dump-layout f3 --json --set A=1'),
+        ('frame demo 1.5s a.png --samples 1', '--still a.png --at 1.5s --samples 1'),
+        ('strip demo a.png --cols 3', '--strip a.png --cols 3'),
+        ('strip demo --cols 3', '--strip BASE/.build/demo_strip.png --cols 3'),
+        ('beats demo', '--beats BASE/.build/demo_beats'),
+        ('beats demo out --set A=1', '--beats out --set A=1'),
+        ('verify demo', '--lint'),
+        ('scout demo --beat One', '--scout --beat One'),
+    ]:
+        code, out, err = short(*line.split())
+        want = '<run><demo>' + ''.join('<%s>' % x for x in want.replace('BASE', base).split())
+        assert code == 7 and out.replace(home, base) == want, (line, code, out, err)
+    code, out, err = short('strip', 'demo', 'a b.png')
+    assert out == '<run><demo><--strip><a b.png>', out
+    for name in 'list params inspect frame strip beats verify scout proof'.split():
+        code, out, err = short(name, '--help')
+        assert code == 0 and out.startswith('usage: velashot ' + name + ' ') and err == '', (name, code, out, err)
+    for line in ('params', 'inspect demo', 'frame demo', 'frame demo f3', 'frame demo f3 --samples 1', 'strip', 'proof demo', 'list films'):
+        code, out, err = short(*line.split())
+        assert code == 2 and out == '' and err.startswith('usage: velashot '), (line, code, out, err)
+    code, out, err = short('list')
+    assert code == 0 and out == '  demo                    Demo. A cup turns.\n\n1 films. Name one: velashot render NAME out.mp4\n', out
+    code, out, err = short('list', '--all')
+    assert code == 2 and "unknown flag '--all'" in err, (code, err)
 code, out, err = run(os.path.join(tools, 'run.sh'), 'no-such-tool')
 assert code == 2 and 'no-such-tool' in err, (code, err)
 # A tool of Bloodshot that has no source here yet says so, and does not pass for a typing error.
-planned = 'measure qa probe sheet contact review rolls score_sync performance state_diff proof_slice picture_check'.split()
+planned = 'measure qa probe sheet contact review rolls score_sync performance state_diff proof_slice pictures project'.split()
 for name in planned:
     if name not in names:
         code, out, err = run(os.path.join(tools, 'run.sh'), name, '--help')
