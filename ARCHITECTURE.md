@@ -15,7 +15,7 @@ Velashot is a Vela port of the core of [Bloodshot](https://github.com/anomalyco/
 
 **Canvas** `u64[]`. Header of 8 words: 0 pixel width, 1 pixel height, 2 stage width in points (bits), 3 stage height in points (bits), 4–7 zero. Pixels start at word 8, three linear-light Rec.709 doubles (r, g, b) each, row by row from the top left. Values can exceed 1. Pixels per point is `width / stage width`.
 
-**Mesh** `u64[]`. Header of 8 words: 0 vertex count `n`, 1 triangle count `m`, 2 UV offset, 3 colour offset, 4 tangent offset, 5–7 zero. Then `3n` position doubles, `3n` unit normal doubles and `3m` vertex indices. Optional sections follow in any order: `2n` UV doubles, `3n` linear colour doubles and `4n` tangent doubles (xyz and a sign). An offset is an absolute word index, and zero means the mesh has no such section. Every reader must accept a mesh without them.
+**Mesh** `u64[]`. Header of 8 words: 0 vertex count `n`, 1 triangle count `m`, 2 UV offset, 3 colour offset, 4 tangent offset, 5 joint offset, 6 weight offset, 7 bone count. `skin` sets the last three; they are zero in a mesh without a skeleton. Then `3n` position doubles, `3n` unit normal doubles and `3m` vertex indices. Optional sections follow in any order: `2n` UV doubles, `3n` linear colour doubles and `4n` tangent doubles (xyz and a sign). An offset is an absolute word index, and zero means the mesh has no such section. Every reader must accept a mesh without them.
 
 **Plate** `u64[]`. A layer with transparency. The header is the same as a canvas, except that word 4 is 4. Pixels are premultiplied linear-light doubles (r, g, b, a) from word 8. A canvas has 0 in word 4. Words 5 and 6 of a plate give its place, in pixels, in the frame it is a window of.
 
@@ -79,6 +79,7 @@ Later packages document their functions in `docs/port/`:
 | [vector2d](docs/port/vector2d.md) | `draw`, `shape`, `svg`, `layer`, `effect`, `transition` |
 | [text](docs/port/text.md) | `font`, `lettering`, `typeset`, `reveal`, `caption` |
 | [bodies](docs/port/bodies.md) | `rigid*`, `deform*`, `fracture*` |
+| [character](docs/port/character.md) | `rig*`, `solve*`, `locomotion*`, `skin*` |
 | [cloth](docs/port/cloth.md) | `xpbd*`, `avbd*`. A simulated world is one `vector` |
 | [native](docs/port/native.md) | `film`, `host`, `gpu`, `encode`, `exr`, `picture`, `preview` |
 

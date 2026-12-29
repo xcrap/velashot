@@ -1,0 +1,677 @@
+// BVH motion capture files: reads a CMU or cgspeed clip as landmark observations for the
+// take compiler, and writes a solved carry-rig take. Text in and text out, no files.
+//
+// A clip is one u64[] or vector:
+//   words 0 to 3   joint count, frame count, channel count, frame time in seconds
+//   then for each joint 6 words: parent or NONE, rest offset x y z in file units, its
+//   first channel and its channel count
+//   then one word for each channel: its axis letter, plus POSITION for a translation
+//   then the channel values as doubles, one row for each frame
+// The names of the joints are a stringVector beside it.
+import color
+import num
+import rig
+import rigsignal
+import vec
+
+const NONE = 0xFFFFFFFFFFFFFFFF
+const POSITION = 256
+
+// ---- character/mesh/bvh.blood: parsing ----
+
+// The height of the bind skeleton's ankle over the ground, and how far the heel is behind
+// the ankle on the line from toe to ankle.
+const ANKLE = 0.093
+const HEEL = 0.060
+
+fn joints(clip: u64[]) -> u64 { return clip[0] }
+fn frames(clip: u64[]) -> u64 { return clip[1] }
+fn channels(clip: u64[]) -> u64 { return clip[2] }
+fn frameTime(clip: u64[]) -> f64 { return fromBits(clip[3]) }
+fn parentOf(clip: u64[], j: u64) -> u64 { return clip[4 + 6 * j] }
+fn restOffset(clip: u64[], j: u64) -> vec.V3 { return vec.load(clip, 5 + 6 * j) }
+fn firstChannel(clip: u64[], j: u64) -> u64 { return clip[8 + 6 * j] }
+fn channelCount(clip: u64[], j: u64) -> u64 { return clip[9 + 6 * j] }
+fn channelWord(clip: u64[], c: u64) -> u64 { return clip[4 + 6 * clip[0] + c] }
+fn sample(clip: u64[], f: u64, c: u64) -> f64 { return fromBits(clip[4 + 6 * clip[0] + clip[2] * (f + 1) + c]) }
+
+fn real(s: string, w: color.Word) -> Result<f64> {
+    n = color.number(s, w.start, w.stop)
+    if !n.ok { return failure("invalid BVH number") }
+    return success(n.value)
+}
+
+fn whole(s: string, w: color.Word) -> Result<u64> {
+    n = 0
+    if w.start == w.stop || w.stop - w.start > 18 { return failure("invalid BVH integer") }
+    for i in w.start..w.stop {
+        if !color.digit(s[i]) { return failure("invalid BVH integer") }
+        n = n * 10 + (s[i] - '0')
+    }
+    return success(n)
+}
+
+// Whether a word of the text holds `part`.
+fn holds(s: string, w: color.Word, part: string) -> bool {
+    at = w.start
+    while at + part.len <= w.stop {
+        same = true
+        for i in 0..part.len {
+            if s[at + i] != part[i] { same = false }
+        }
+        if same { return true }
+        at = at + 1
+    }
+    return false
+}
+
+fn wordCount(s: string, start: u64, stop: u64) -> u64 {
+    count = 0
+    w = color.nextWord(s, start, stop)
+    while w.start < w.stop {
+        count = count + 1
+        w = color.nextWord(s, w.stop, stop)
+    }
+    return count
+}
+
+// Reads a clip. Adds to `names` and `clip`, which must be empty.
+fn parse(s: string, mut names: stringVector, mut clip: vector) -> Result<bool> {
+    cut = 0
+    everything = color.Word(0, s.len)
+    if !holds(s, everything, "MOTION") { return failure("missing MOTION section") }
+    while !holds(s, color.Word(cut, cut + 6), "MOTION") { cut = cut + 1 }
+    push(mut clip, 0)
+    push(mut clip, 0)
+    push(mut clip, 0)
+    push(mut clip, 0)
+    axes = vector()
+    stack = vector()
+    offsetSet = false
+    at = 0
+    while at < cut {
+        end = color.findByte(s, at, cut, 10)
+        head = color.nextWord(s, at, end)
+        a = color.nextWord(s, head.stop, end)
+        if color.wordIs(s, head, "ROOT") || color.wordIs(s, head, "JOINT") {
+            if a.start == a.stop { return failure("joint without a name") }
+            up = NONE
+            if stack.len > 0 { up = stack[stack.len - 1] }
+            push(mut stack, names.len)
+            push(mut names, slice(s, a.start, a.stop)?)
+            push(mut clip, up)
+            push(mut clip, 0)
+            push(mut clip, 0)
+            push(mut clip, 0)
+            push(mut clip, axes.len)
+            push(mut clip, 0)
+            offsetSet = false
+        } else if color.wordIs(s, head, "End") {
+            push(mut stack, NONE)
+        } else if color.wordIs(s, head, "OFFSET") {
+            b = color.nextWord(s, a.stop, end)
+            c = color.nextWord(s, b.stop, end)
+            if stack.len > 0 && stack[stack.len - 1] != NONE && names.len > 0 && !offsetSet && c.start < c.stop {
+                clip[clip.len - 5] = floatBits(real(s, a)?)
+                clip[clip.len - 4] = floatBits(real(s, b)?)
+                clip[clip.len - 3] = floatBits(real(s, c)?)
+                offsetSet = true
+            }
+        } else if color.wordIs(s, head, "CHANNELS") && names.len > 0 {
+            w = color.nextWord(s, a.stop, end)
+            while w.start < w.stop {
+                kind = s[w.start]
+                if holds(s, w, "position") { kind = kind + POSITION }
+                push(mut axes, kind)
+                clip[clip.len - 1] = clip[clip.len - 1] + 1
+                w = color.nextWord(s, w.stop, end)
+            }
+        } else if color.wordIs(s, head, "}") && stack.len > 0 {
+            pop(mut stack)
+        }
+        at = end + 1
+    }
+    for x in axes { push(mut clip, x) }
+    clip[0] = names.len
+    clip[2] = axes.len
+    seen = 0
+    rows = 0
+    count = 0
+    at = cut + 6
+    while at < s.len {
+        end = color.findByte(s, at, s.len, 10)
+        n = wordCount(s, at, end)
+        if n > 0 {
+            w = color.nextWord(s, at, end)
+            if seen == 0 {
+                if n < 2 { return failure("bad Frames header") }
+                count = whole(s, color.nextWord(s, w.stop, end))?
+            } else if seen == 1 {
+                if n < 3 { return failure("bad Frame Time header") }
+                w = color.nextWord(s, w.stop, end)
+                clip[3] = floatBits(real(s, color.nextWord(s, w.stop, end))?)
+            } else {
+                if n != axes.len { return failure("channel count mismatch") }
+                for k in 0..n {
+                    push(mut clip, floatBits(real(s, w)?))
+                    w = color.nextWord(s, w.stop, end)
+                }
+                rows = rows + 1
+            }
+            seen = seen + 1
+        }
+        at = end + 1
+    }
+    if seen < 2 { return failure("incomplete MOTION header") }
+    if rows != count { return failure("frame count mismatch") }
+    clip[1] = count
+    return success(true)
+}
+
+// The joint with this name, or NONE.
+fn find(names: stringVector, name: string) -> u64 {
+    for i in 0..names.len {
+        if names[i] == name { return i }
+    }
+    return NONE
+}
+
+fn need(names: stringVector, name: string) -> Result<u64> {
+    j = find(names, name)
+    if j == NONE { return failure("missing " + name) }
+    return success(j)
+}
+
+// ---- character/mesh/bvh.blood: poses ----
+
+// Places every joint at some times in seconds, in file units. `p` holds one point for each
+// joint of each time.
+fn forward(clip: u64[], times: u64[], mut p: u64[]) -> Result<bool> {
+    nf = clip[1]
+    nj = clip[0]
+    nc = clip[2]
+    if nf == 0 || nj == 0 { return failure("empty BVH rig") }
+    if p.len != 3 * nj * times.len { return failure("the point list has the wrong size") }
+    if times.len == 0 { return success(true) }
+    last = f64(nf - 1) * fromBits(clip[3])
+    if rigsignal.highest(times) > last + 1.0e-6 { return failure("sample time past the last frame") }
+    tc = array(times.len)
+    for i in 0..tc.len { tc[i] = floatBits(num.min(fromBits(times[i]), last)) }
+    native = array(nf)
+    for f in 0..nf { native[f] = floatBits(f64(f) * fromBits(clip[3])) }
+    data = array(tc.len * nc)
+    col = array(nf)
+    for c in 0..nc {
+        for f in 0..nf { col[f] = floatBits(sample(clip, f, c)) }
+        if channelWord(clip, c) < POSITION {
+            open = rigsignal.unwrap(col, 360.0)
+            for f in 0..nf { col[f] = open[f] }
+        }
+        for t in 0..tc.len { data[t * nc + c] = floatBits(rigsignal.interpAt(fromBits(tc[t]), native, col)) }
+    }
+    g = rig.turns(nj)
+    for t in 0..tc.len {
+        for j in 0..nj {
+            x = 0.0
+            y = 0.0
+            z = 0.0
+            local = rig.still()
+            turned = 0
+            for k in 0..channelCount(clip, j) {
+                c = firstChannel(clip, j) + k
+                kind = channelWord(clip, c)
+                v = fromBits(data[t * nc + c])
+                if kind == POSITION + 'X' {
+                    x = v
+                } else if kind == POSITION + 'Y' {
+                    y = v
+                } else if kind == POSITION + 'Z' {
+                    z = v
+                } else if kind < POSITION {
+                    axis = 'Z'
+                    if kind == 'X' || kind == 'Y' { axis = kind }
+                    local = rig.times(local, rig.axisTurn(axis, v * rig.RADIANS))
+                    turned = turned + 1
+                }
+            }
+            if turned > 3 { return failure("euler sequence length must match angles (1..3)") }
+            up = parentOf(clip, j)
+            if up == NONE {
+                rig.put(mut p, t * nj + j, vec.add(restOffset(clip, j), vec.V3(x, y, z)))
+                rig.putTurn(mut g, j, local)
+            } else {
+                over = rig.turnAt(g, up)
+                rig.put(mut p, t * nj + j, vec.add(rig.at(p, t * nj + up), rig.turn(over, restOffset(clip, j))))
+                rig.putTurn(mut g, j, rig.times(over, local))
+            }
+        }
+    }
+    return success(true)
+}
+
+// The direction over the ground, or zero for one that points straight up.
+fn flat(v: vec.V3) -> vec.V3 {
+    n = vec.length(vec.V3(v.x, 0.0, v.z))
+    if n < 1.0e-9 { return vec.V3(0.0, 0.0, 0.0) }
+    k = 1.0 / n
+    return vec.V3(v.x * k, 0.0, v.z * k)
+}
+
+// The mean over all frames of joint a less joint b.
+fn meanDelta(p: u64[], nj: u64, a: u64, b: u64) -> vec.V3 {
+    acc = vec.V3(0.0, 0.0, 0.0)
+    count = p.len / 3 / nj
+    for t in 0..count { acc = vec.add(acc, vec.sub(rig.at(p, t * nj + a), rig.at(p, t * nj + b))) }
+    return vec.mul(acc, 1.0 / f64(count))
+}
+
+// Half the length of both legs in file units.
+fn legUnits(names: stringVector, clip: u64[]) -> Result<f64> {
+    il = need(names, "LeftLeg")?
+    ir = need(names, "RightLeg")?
+    fl = need(names, "LeftFoot")?
+    fr = need(names, "RightFoot")?
+    total = vec.length(restOffset(clip, il)) + vec.length(restOffset(clip, fl))
+    total = total + (vec.length(restOffset(clip, ir)) + vec.length(restOffset(clip, fr)))
+    return success(total * 0.5)
+}
+
+// The turn from rig space to the clip's, and whether left and right are swapped in it.
+struct Basis {
+    x: f64
+    y: f64
+    z: f64
+    w: f64
+    mirrored: bool
+}
+
+fn bodyBasis(names: stringVector, p: u64[]) -> Result<Basis> {
+    nj = names.len
+    lu = need(names, "LeftUpLeg")?
+    ru = need(names, "RightUpLeg")?
+    lt = need(names, "LeftToeBase")?
+    lf = need(names, "LeftFoot")?
+    rt = need(names, "RightToeBase")?
+    rf = need(names, "RightFoot")?
+    up = vec.V3(0.0, 1.0, 0.0)
+    left = flat(meanDelta(p, nj, lu, ru))
+    facing = vec.V3(0.0, 0.0, 1.0)
+    if left.x != 0.0 || left.z != 0.0 {
+        facing = flat(vec.cross(left, up))
+        if facing.x == 0.0 && facing.z == 0.0 { return failure("degenerate facing") }
+    }
+    toe = vec.add(flat(meanDelta(p, nj, lt, lf)), flat(meanDelta(p, nj, rt, rf)))
+    toeless = num.abs(toe.x) <= 1.0e-8 && num.abs(toe.y) <= 1.0e-8 && num.abs(toe.z) <= 1.0e-8
+    mirrored = !toeless && vec.dot(facing, toe) < 0.0
+    if mirrored { facing = vec.mul(facing, -1.0) }
+    side = vec.cross(up, facing)
+    n = vec.length(side)
+    if n < 1.0e-12 { return failure("degenerate body basis") }
+    q = rig.fromCols(vec.mul(side, 1.0 / n), up, facing)
+    return success(Basis(q.x, q.y, q.z, q.w, mirrored))
+}
+
+// Metres for each file unit, and whether the clip names left and right the wrong way round.
+struct Scale {
+    metres: f64
+    mirrored: bool
+}
+
+// Places every joint in rig space at some times: metres, facing +Z on average, with the
+// lowest ankle at the bind height. `hips` gets the point between the hip joints.
+fn world(names: stringVector, clip: u64[], times: u64[], mut p: u64[], mut hips: u64[]) -> Result<Scale> {
+    nj = clip[0]
+    nt = times.len
+    if hips.len != 3 * nt { return failure("the point list has the wrong size") }
+    forward(clip, times, mut p)?
+    if nt == 0 { return failure("no sample times") }
+    b = bodyBasis(names, p)?
+    q = rig.Quat(b.x, b.y, b.z, b.w)
+    units = legUnits(names, clip)?
+    if !(units > 0.0) { return failure("the legs have no length") }
+    metres = rig.LEG / units
+    for i in 0..nt * nj { rig.put(mut p, i, vec.mul(rig.unturn(q, rig.at(p, i)), metres)) }
+    lf = need(names, "LeftFoot")?
+    rf = need(names, "RightFoot")?
+    ankles = 1.0e300
+    for t in 0..nt {
+        a = rig.at(p, t * nj + lf)
+        c = rig.at(p, t * nj + rf)
+        ankles = num.min(ankles, num.min(a.y, c.y))
+    }
+    shift = ANKLE - ankles
+    for i in 0..nt * nj { p[3 * i + 1] = floatBits(fromBits(p[3 * i + 1]) + shift) }
+    lu = need(names, "LeftUpLeg")?
+    ru = need(names, "RightUpLeg")?
+    for t in 0..nt { rig.put(mut hips, t, vec.mul(vec.add(rig.at(p, t * nj + lu), rig.at(p, t * nj + ru)), 0.5)) }
+    return success(Scale(metres, b.mirrored))
+}
+
+// ---- character/mesh/bvh.blood: capture ----
+
+const MARKS = 33
+
+// The joint a landmark sits on, or an empty name.
+fn markJoint(m: u64) -> string {
+    if m == 11 { return "LeftArm" }
+    if m == 12 { return "RightArm" }
+    if m == 13 { return "LeftForeArm" }
+    if m == 14 { return "RightForeArm" }
+    if m == 15 { return "LeftHand" }
+    if m == 16 { return "RightHand" }
+    if m == 23 { return "LeftUpLeg" }
+    if m == 24 { return "RightUpLeg" }
+    if m == 25 { return "LeftLeg" }
+    if m == 26 { return "RightLeg" }
+    if m == 27 { return "LeftFoot" }
+    if m == 28 { return "RightFoot" }
+    if m == 31 { return "LeftToeBase" }
+    if m == 32 { return "RightToeBase" }
+    return ""
+}
+
+// How sure a detector would be of a landmark. Zero for one that a clip does not have.
+fn visibility(m: u64) -> f64 {
+    if m == 11 || m == 12 || (m >= 23 && m <= 28) { return 1.0 }
+    if m >= 13 && m <= 16 { return 0.97 }
+    if m == 29 || m == 30 { return 0.6 }
+    if m == 31 || m == 32 { return 0.85 }
+    return 0.0
+}
+
+// The part of a clip to sample, in seconds. `seconds` counts only when `whole` is false.
+struct Window {
+    start: f64
+    seconds: f64
+    whole: bool
+    fps: f64
+}
+
+// The camera that watches the clip. `frameHeight` is the height in metres that it sees,
+// the angles are degrees and `follow` is how many seconds its pan is averaged over.
+struct View {
+    width: u64
+    height: u64
+    frameHeight: f64
+    azimuth: f64
+    elevation: f64
+    follow: f64
+}
+
+fn view() -> View {
+    return View(1280, 720, 2.0, 24.0, 8.0, 1.0)
+}
+
+struct Capture {
+    frames: u64
+    scale: f64
+    frameTime: f64
+    start: f64
+    duration: f64
+    pixelsPerMetre: f64
+    mirrored: bool
+}
+
+fn roundTo(x: f64, decimals: u64) -> f64 {
+    k = rig.power10(decimals)
+    return rig.roundEven(x * k) / k
+}
+
+fn roundPoint(p: vec.V3) -> vec.V3 {
+    return vec.V3(roundTo(p.x, 5), roundTo(p.y, 5), roundTo(p.z, 5))
+}
+
+// Watches a clip through a camera that pans with the hips, as if a detector had found its
+// landmarks. Appends a mark buffer (see package rig) to `marks` and the hips to `root`.
+fn capture(names: stringVector, clip: u64[], w: Window, v: View, mut marks: vector, mut root: vector) -> Result<Capture> {
+    if clip[1] == 0 { return failure("empty BVH clip") }
+    nj = clip[0]
+    clipEnd = f64(clip[1] - 1) * frameTime(clip)
+    if w.start < 0.0 || !(w.fps > 0.0) || w.start > clipEnd || (!w.whole && !(w.seconds > 0.0)) {
+        return failure("invalid capture start, seconds or fps")
+    }
+    if !(v.frameHeight > 0.0) { return failure("the camera sees no height") }
+    stop = clipEnd
+    if !w.whole { stop = num.min(clipEnd, w.start + w.seconds) }
+    n = u64(num.floor((stop - w.start) * w.fps + 1.0e-4)) + 1
+    times = array(n)
+    for i in 0..n { times[i] = floatBits(num.min(w.start + f64(i) / w.fps, clipEnd)) }
+    p = array(3 * n * nj)
+    hips = array(3 * n)
+    scale = world(names, clip, times, mut p, mut hips)?
+    az = v.azimuth * rig.RADIANS
+    el = v.elevation * rig.RADIANS
+    viewer = rig.unit(vec.V3(num.sin(az) * num.cos(el), num.sin(el), num.cos(az) * num.cos(el)))
+    right = rig.unit(vec.cross(vec.V3(0.0, 1.0, 0.0), viewer))
+    up = vec.cross(viewer, right)
+    px = array(n)
+    pz = array(n)
+    for t in 0..n {
+        px[t] = hips[3 * t]
+        pz[t] = hips[3 * t + 2]
+    }
+    size = 1
+    if rig.roundEven(v.follow * w.fps) >= 1.0 { size = u64(rig.roundEven(v.follow * w.fps)) }
+    panX = rigsignal.uniform(px, size, rigsignal.Pad.Nearest)
+    panZ = rigsignal.uniform(pz, size, rigsignal.Pad.Nearest)
+    where = array(MARKS)
+    for m in 0..MARKS {
+        where[m] = NONE
+        if markJoint(m) != "" { where[m] = need(names, markJoint(m))? }
+    }
+    perMetre = f64(v.height) / v.frameHeight
+    centre = v.frameHeight * 0.5 - 0.10
+    seen = rig.marks(n, MARKS)
+    for t in 0..n {
+        origin = vec.V3(fromBits(panX[t]), 0.0, fromBits(panZ[t]))
+        hip = rig.at(hips, t)
+        for m in 0..MARKS {
+            if visibility(m) > 0.0 {
+                spot = vec.V3(0.0, 0.0, 0.0)
+                if m == 29 || m == 30 {
+                    ankle = rig.at(p, t * nj + where[m - 2])
+                    back = vec.sub(ankle, rig.at(p, t * nj + where[m + 2]))
+                    spot = vec.add(ankle, vec.mul(back, HEEL / (vec.length(back) + 1.0e-12)))
+                } else {
+                    spot = rig.at(p, t * nj + where[m])
+                }
+                d = vec.sub(spot, origin)
+                rel = vec.sub(spot, hip)
+                rig.setMark(mut seen, t, m, 0, roundTo(f64(v.width) * 0.5 + perMetre * vec.dot(right, d), 5))
+                rig.setMark(mut seen, t, m, 1, roundTo(f64(v.height) * 0.5 - perMetre * (vec.dot(up, d) - centre), 5))
+                rig.setMark(mut seen, t, m, 2, roundTo(vec.dot(right, rel), 5))
+                rig.setMark(mut seen, t, m, 3, roundTo(vec.dot(up, rel), 5))
+                rig.setMark(mut seen, t, m, 4, roundTo(vec.dot(viewer, rel), 5))
+                rig.setMark(mut seen, t, m, 5, visibility(m))
+            }
+        }
+        vec.append(mut root, roundPoint(hip))
+    }
+    for x in seen { push(mut marks, x) }
+    duration = roundTo(f64(n - 1) / w.fps, 6)
+    return success(Capture(n, roundTo(scale.metres, 6), frameTime(clip), roundTo(w.start, 6), duration, roundTo(perMetre, 4), scale.mirrored))
+}
+
+// ---- character/mesh/bvh.blood: description ----
+
+// Words of a description. All are doubles but MIRRORED, which is 0 or 1. The counts and
+// the names are in the clip.
+const FPS = 0
+const DURATION = 1
+const LEG_UNITS = 2
+const SCALE = 3
+const HIP_MIN = 4
+const HIP_MAX = 5
+const SHOULDER_MIN = 6
+const SHOULDER_MAX = 7
+const TRAVEL_X = 8
+const TRAVEL_Z = 9
+const MIRRORED = 10
+const DESCRIPTION = 11
+
+fn describe(names: stringVector, clip: u64[], mut out: u64[]) -> Result<bool> {
+    nf = clip[1]
+    nj = clip[0]
+    if nf == 0 || nj == 0 { return failure("empty BVH rig") }
+    if out.len != DESCRIPTION { return failure("a description has " + text(DESCRIPTION) + " words") }
+    if !(frameTime(clip) > 0.0) { return failure("the frame time must be positive") }
+    times = array(nf)
+    for f in 0..nf { times[f] = floatBits(f64(f) * frameTime(clip)) }
+    p = array(3 * nf * nj)
+    hips = array(3 * nf)
+    w = world(names, clip, times, mut p, mut hips)?
+    la = need(names, "LeftArm")?
+    ra = need(names, "RightArm")?
+    x = array(nf)
+    y = array(nf)
+    z = array(nf)
+    shoulder = array(nf)
+    for f in 0..nf {
+        x[f] = hips[3 * f]
+        y[f] = hips[3 * f + 1]
+        z[f] = hips[3 * f + 2]
+        l = rig.at(p, f * nj + la)
+        r = rig.at(p, f * nj + ra)
+        shoulder[f] = floatBits(0.5 * (l.y + r.y))
+    }
+    out[FPS] = floatBits(roundTo(1.0 / frameTime(clip), 4))
+    out[DURATION] = floatBits(roundTo(f64(nf - 1) * frameTime(clip), 4))
+    out[LEG_UNITS] = floatBits(roundTo(legUnits(names, clip)?, 4))
+    out[SCALE] = floatBits(roundTo(w.metres, 6))
+    out[HIP_MIN] = floatBits(roundTo(rigsignal.lowest(y), 3))
+    out[HIP_MAX] = floatBits(roundTo(rigsignal.highest(y), 3))
+    out[SHOULDER_MIN] = floatBits(roundTo(rigsignal.lowest(shoulder), 3))
+    out[SHOULDER_MAX] = floatBits(roundTo(rigsignal.highest(shoulder), 3))
+    out[TRAVEL_X] = floatBits(roundTo(rigsignal.highest(x) - rigsignal.lowest(x), 3))
+    out[TRAVEL_Z] = floatBits(roundTo(rigsignal.highest(z) - rigsignal.lowest(z), 3))
+    out[MIRRORED] = 0
+    if w.mirrored { out[MIRRORED] = 1 }
+    return success(true)
+}
+
+// ---- character/mesh/bvh_export.blood ----
+
+// A fixed number of decimals, with ties away from zero. A small negative number keeps its
+// sign, so it reads -0.000.
+fn fixed(x: f64, decimals: u64) -> string {
+    if !rig.finite(x) { return "0.0" }
+    scale = 1
+    for i in 0..decimals { scale = scale * 10 }
+    n = u64(num.floor(num.abs(x) * f64(scale) + 0.5))
+    s = text(n / scale)
+    if x < 0.0 { s = "-" + s }
+    if decimals == 0 { return s }
+    rest = text(n % scale)
+    s = s + "."
+    for i in rest.len..decimals { s = s + "0" }
+    return s + rest
+}
+
+fn pad(depth: u64) -> string {
+    s = ""
+    for i in 0..depth { s = s + "  " }
+    return s
+}
+
+fn offsetText(v: vec.V3) -> string {
+    return "OFFSET " + fixed(v.x * 100.0, 7) + " " + fixed(v.y * 100.0, 7) + " " + fixed(v.z * 100.0, 7)
+}
+
+// The tip of a joint without children, from that joint.
+fn endSite(j: u64) -> vec.V3 {
+    if j == 3 { return vec.V3(0.0, 0.14, 0.0) }
+    if j == 6 { return vec.V3(0.105, 0.0, 0.0) }
+    if j == 9 { return vec.V3(-0.105, 0.0, 0.0) }
+    return vec.V3(0.0, 0.0, 0.058)
+}
+
+// A take as BVH text in centimetres, with the joints from Hips down. Pass rig.offsets()
+// for the bind skeleton, or the offsets of another build.
+fn write(p: u64[], g: u64[], offsets: u64[], fps: f64) -> Result<string> {
+    nj = rig.JOINTS
+    if p.len == 0 || p.len % (3 * nj) != 0 || g.len * 3 != p.len * 4 {
+        return failure("positions and rotations must be frame-major 22-joint arrays")
+    }
+    if !(fps > 0.0) { return failure("fps must be positive") }
+    if offsets.len != 3 * nj { return failure("target needs 22 offsets") }
+    nf = p.len / (3 * nj)
+    order = vector()
+    depth = array(nj)
+    stack = vector()
+    push(mut stack, 0)
+    lines = stringVector()
+    push(mut lines, "HIERARCHY")
+    while stack.len > 0 {
+        j = pop(mut stack)
+        if j != 0 { depth[j] = depth[rig.parent(j)] + 1 }
+        if order.len > 0 {
+            before = depth[order[order.len - 1]]
+            for up in 0..before + 1 {
+                if before - up >= depth[j] { push(mut lines, pad(before - up) + "}") }
+            }
+        }
+        push(mut order, j)
+        tab = pad(depth[j])
+        inner = tab + "  "
+        if j == 0 {
+            push(mut lines, "ROOT Hips")
+            push(mut lines, "{")
+            push(mut lines, inner + offsetText(vec.V3(0.0, 0.0, 0.0)))
+            push(mut lines, inner + "CHANNELS 6 Xposition Yposition Zposition Zrotation Xrotation Yrotation")
+        } else {
+            push(mut lines, tab + "JOINT " + rig.jointName(j))
+            push(mut lines, tab + "{")
+            push(mut lines, inner + offsetText(rig.at(offsets, j)))
+            push(mut lines, inner + "CHANNELS 3 Zrotation Xrotation Yrotation")
+        }
+        children = 0
+        for back in 0..nj {
+            i = nj - 1 - back
+            if rig.parent(i) == j {
+                push(mut stack, i)
+                children = children + 1
+            }
+        }
+        if children == 0 {
+            push(mut lines, inner + "End Site")
+            push(mut lines, inner + "{")
+            push(mut lines, inner + "  " + offsetText(endSite(j)))
+            push(mut lines, inner + "}")
+        }
+    }
+    final = depth[order[order.len - 1]]
+    for up in 0..final + 1 { push(mut lines, pad(final - up) + "}") }
+    // One row of unwrapped angles for each column, so a joint never jumps a whole turn.
+    columns = array(3 * order.len * nf)
+    for k in 0..order.len {
+        j = order[k]
+        for f in 0..nf {
+            local = rig.turnAt(g, f * nj)
+            if j != 0 { local = rig.times(rig.inverse(rig.turnAt(g, f * nj + rig.parent(j))), rig.turnAt(g, f * nj + j)) }
+            e = rig.toZxy(local)
+            columns[3 * k * nf + f] = floatBits(e.x)
+            columns[(3 * k + 1) * nf + f] = floatBits(e.y)
+            columns[(3 * k + 2) * nf + f] = floatBits(e.z)
+        }
+    }
+    col = array(nf)
+    for c in 0..3 * order.len {
+        for f in 0..nf { col[f] = columns[c * nf + f] }
+        open = rigsignal.unwrap(col, num.tau())
+        for f in 0..nf { columns[c * nf + f] = open[f] }
+    }
+    push(mut lines, "MOTION")
+    push(mut lines, "Frames: " + text(nf))
+    push(mut lines, "Frame Time: " + fixed(1.0 / fps, 12))
+    for f in 0..nf {
+        root = rig.at(p, f * nj)
+        row = stringVector()
+        push(mut row, fixed(root.x * 100.0, 7))
+        push(mut row, fixed(root.y * 100.0, 7))
+        push(mut row, fixed(root.z * 100.0, 7))
+        for c in 0..3 * order.len { push(mut row, fixed(fromBits(columns[c * nf + f]) * rig.DEGREES, 7)) }
+        push(mut lines, joinText(row, " "))
+    }
+    push(mut lines, "")
+    return success(joinText(lines, "\n"))
+}

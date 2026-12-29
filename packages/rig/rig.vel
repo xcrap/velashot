@@ -1,0 +1,618 @@
+// The carry rig: rotations, the 22 joints and their bind pose, contact flags,
+// landmark buffers and number text. Metres, Y up, +X to the actor's left, +Z forward.
+//
+// Buffers shared by every rig, solve, locomotion and skin package:
+//   points  u64[]  3 doubles for each item, read with `at` and written with `put`
+//   turns   u64[]  4 doubles for each item, read with `turnAt` and written with `putTurn`
+//   mask    u8[]   0 or 1 for each item
+//   marks   u64[]  a frame count, a mark count, then u v wx wy wz visibility for each
+//                  mark of each frame
+// A take holds JOINTS points and turns for each frame, so joint j of frame f is item
+// f * JOINTS + j. A list of numbers is a u64[] of doubles, and a table is a linalg matrix
+// with one row for each frame.
+import linalg
+import num
+import vec
+
+const JOINTS = 22
+// The nominal height of an ankle over its sole, and the thigh plus the shin.
+const SOLE = 0.092
+const LEG = 0.887
+const DEGREES = 57.29577951308232
+const RADIANS = 0.017453292519943295
+
+// ---- Scalars and lists ----
+
+fn finite(x: f64) -> bool {
+    return (floatBits(x) & 0x7FF0000000000000) != 0x7FF0000000000000
+}
+
+fn hypot(a: f64, b: f64) -> f64 {
+    return sqrt(a * a + b * b)
+}
+
+// To the nearest whole number, and to the even one of two that are equally near.
+fn roundEven(x: f64) -> f64 {
+    if !(num.abs(x) < 4503599627370496.0) { return x }
+    low = num.floor(x)
+    rest = x - low
+    if rest < 0.5 { return low }
+    if rest > 0.5 { return low + 1.0 }
+    if u64(num.abs(low)) % 2 == 0 { return low }
+    return low + 1.0
+}
+
+fn tanh(x: f64) -> f64 {
+    if x > 20.0 { return 1.0 }
+    if x < -20.0 { return -1.0 }
+    if num.abs(x) < 0.0001 { return x - x * x * x / 3.0 }
+    e = num.exp(2.0 * x)
+    return (e - 1.0) / (e + 1.0)
+}
+
+// x modulo a positive period, from 0 up to the period.
+fn wrap(x: f64, period: f64) -> f64 {
+    r = x - period * num.floor(x / period)
+    if r < 0.0 { return r + period }
+    if r >= period { return r - period }
+    return r
+}
+
+// A fixed copy of a growable list.
+fn list(v: vector) -> u64[] {
+    out = array(v.len)
+    for i in 0..v.len { out[i] = v[i] }
+    return move out
+}
+
+fn copy(v: u64[]) -> u64[] {
+    out = array(v.len)
+    for i in 0..v.len { out[i] = v[i] }
+    return move out
+}
+
+// ---- Number text ----
+
+// With a fixed number of decimals, up to 15. A tie goes to the even digit of the
+// scaled double. Numbers of 9e15 or more after scaling keep their full text.
+fn fixed(x: f64, decimals: u64) -> string {
+    if !finite(x) { fail("a number that is not finite has no text") }
+    scale = 1
+    for i in 0..decimals { scale = scale * 10 }
+    n = roundEven(num.abs(x) * f64(scale))
+    if n >= 9.0e15 { return text(x) }
+    whole = u64(n)
+    s = text(whole / scale)
+    if decimals > 0 {
+        rest = text(whole % scale)
+        s = s + "."
+        for i in rest.len..decimals { s = s + "0" }
+        s = s + rest
+    }
+    if x < 0.0 && whole > 0 { return "-" + s }
+    return s
+}
+
+fn power10(n: u64) -> f64 {
+    p = 1.0
+    for i in 0..n { p = p * 10.0 }
+    return p
+}
+
+// The 15 significant digits that name x when they give the same double back, and all 17
+// otherwise. Trailing zeros go, so 0.1 stays "0.1".
+fn decimal(x: f64) -> string {
+    if !finite(x) { fail("a number that is not finite has no text") }
+    if x == 0.0 { return "0" }
+    size = num.abs(x)
+    if size >= 1.0e15 || size < 1.0e-7 { return text(x) }
+    // Decimals that leave 15 significant digits, at most 22 so the power is exact.
+    places = 14
+    top = 10.0
+    while size >= top && places > 0 {
+        places = places - 1
+        top = top * 10.0
+    }
+    low = 1.0
+    while size < low && places < 22 {
+        places = places + 1
+        low = low / 10.0
+    }
+    n = u64(roundEven(size * power10(places)))
+    if n > 9007199254740992 || f64(n) / power10(places) != size { return text(x) }
+    while places > 0 && n % 10 == 0 {
+        n = n / 10
+        places = places - 1
+    }
+    digits = text(n)
+    s = ""
+    if digits.len > places {
+        for i in 0..digits.len - places { s = s + character(digits, i) }
+    } else {
+        s = "0"
+    }
+    if places > 0 {
+        s = s + "."
+        for i in digits.len..places { s = s + "0" }
+        first = 0
+        if digits.len > places { first = digits.len - places }
+        for i in first..digits.len { s = s + character(digits, i) }
+    }
+    if x < 0.0 { return "-" + s }
+    return s
+}
+
+fn character(s: string, i: u64) -> string {
+    c = slice(s, i, i + 1)
+    if !c.ok { fail(c.error) }
+    return c.value
+}
+
+// ---- character/rig/math3.blood: vectors ----
+
+fn at(p: u64[], i: u64) -> vec.V3 {
+    return vec.V3(fromBits(p[3 * i]), fromBits(p[3 * i + 1]), fromBits(p[3 * i + 2]))
+}
+
+fn put(mut p: u64[], i: u64, v: vec.V3) {
+    p[3 * i] = floatBits(v.x)
+    p[3 * i + 1] = floatBits(v.y)
+    p[3 * i + 2] = floatBits(v.z)
+}
+
+// Divides by the length, or by 1e-10 for anything shorter.
+fn unit(a: vec.V3) -> vec.V3 {
+    n = sqrt(a.x * a.x + a.y * a.y + a.z * a.z)
+    if !(n > 1.0e-10) { n = 1.0e-10 }
+    return vec.V3(a.x / n, a.y / n, a.z / n)
+}
+
+fn finitePoint(a: vec.V3) -> bool {
+    return finite(a.x) && finite(a.y) && finite(a.z)
+}
+
+fn distance(a: vec.V3, b: vec.V3) -> f64 {
+    x = a.x - b.x
+    y = a.y - b.y
+    z = a.z - b.z
+    return sqrt(x * x + y * y + z * z)
+}
+
+// The angle between two vectors in degrees.
+fn angle(a: vec.V3, b: vec.V3) -> f64 {
+    return num.atan2(vec.length(vec.cross(a, b)), vec.dot(a, b)) * DEGREES
+}
+
+// ---- character/rig/math3.blood: rotations ----
+//
+// Upstream keeps rotations as 3 by 3 matrices. A record holds eight fields at most, so a
+// rotation here is a unit quaternion. `col(q, i)` and `row(q, i)` give the vectors of
+// upstream's matrix.
+
+struct Quat {
+    x: f64
+    y: f64
+    z: f64
+    w: f64
+}
+
+fn still() -> Quat {
+    return Quat(0.0, 0.0, 0.0, 1.0)
+}
+
+fn turnAt(g: u64[], i: u64) -> Quat {
+    return Quat(fromBits(g[4 * i]), fromBits(g[4 * i + 1]), fromBits(g[4 * i + 2]), fromBits(g[4 * i + 3]))
+}
+
+fn putTurn(mut g: u64[], i: u64, q: Quat) {
+    g[4 * i] = floatBits(q.x)
+    g[4 * i + 1] = floatBits(q.y)
+    g[4 * i + 2] = floatBits(q.z)
+    g[4 * i + 3] = floatBits(q.w)
+}
+
+// `count` turns at rest.
+fn turns(count: u64) -> u64[] {
+    g = array(4 * count)
+    for i in 0..count { g[4 * i + 3] = floatBits(1.0) }
+    return move g
+}
+
+// Upstream's matrix product a b: first b, then a.
+fn times(a: Quat, b: Quat) -> Quat {
+    return Quat(a.w * b.x + a.x * b.w + a.y * b.z - a.z * b.y, a.w * b.y - a.x * b.z + a.y * b.w + a.z * b.x, a.w * b.z + a.x * b.y - a.y * b.x + a.z * b.w, a.w * b.w - a.x * b.x - a.y * b.y - a.z * b.z)
+}
+
+// The transposed matrix.
+fn inverse(q: Quat) -> Quat {
+    return Quat(0.0 - q.x, 0.0 - q.y, 0.0 - q.z, q.w)
+}
+
+fn turn(q: Quat, v: vec.V3) -> vec.V3 {
+    tx = 2.0 * (q.y * v.z - q.z * v.y)
+    ty = 2.0 * (q.z * v.x - q.x * v.z)
+    tz = 2.0 * (q.x * v.y - q.y * v.x)
+    return vec.V3(v.x + q.w * tx + (q.y * tz - q.z * ty), v.y + q.w * ty + (q.z * tx - q.x * tz), v.z + q.w * tz + (q.x * ty - q.y * tx))
+}
+
+// The inverse turn.
+fn unturn(q: Quat, v: vec.V3) -> vec.V3 {
+    return turn(Quat(0.0 - q.x, 0.0 - q.y, 0.0 - q.z, q.w), v)
+}
+
+fn col(q: Quat, i: u64) -> vec.V3 {
+    if i == 0 { return vec.V3(1.0 - 2.0 * (q.y * q.y + q.z * q.z), 2.0 * (q.x * q.y + q.w * q.z), 2.0 * (q.x * q.z - q.w * q.y)) }
+    if i == 1 { return vec.V3(2.0 * (q.x * q.y - q.w * q.z), 1.0 - 2.0 * (q.x * q.x + q.z * q.z), 2.0 * (q.y * q.z + q.w * q.x)) }
+    return vec.V3(2.0 * (q.x * q.z + q.w * q.y), 2.0 * (q.y * q.z - q.w * q.x), 1.0 - 2.0 * (q.x * q.x + q.y * q.y))
+}
+
+fn row(q: Quat, i: u64) -> vec.V3 {
+    return col(Quat(0.0 - q.x, 0.0 - q.y, 0.0 - q.z, q.w), i)
+}
+
+fn normal(q: Quat) -> Quat {
+    n = sqrt(q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w)
+    if !(n > 0.0) { return still() }
+    return Quat(q.x / n, q.y / n, q.z / n, q.w / n)
+}
+
+fn atLeastZero(x: f64) -> f64 {
+    if x > 0.0 { return x }
+    return 0.0
+}
+
+// Shepperd's method on a proper rotation given by its columns.
+fn fromCols(a: vec.V3, b: vec.V3, c: vec.V3) -> Quat {
+    trace = a.x + b.y + c.z
+    if trace > 0.0 {
+        s = sqrt(trace + 1.0) * 2.0
+        return normal(Quat((b.z - c.y) / s, (c.x - a.z) / s, (a.y - b.x) / s, 0.25 * s))
+    }
+    if a.x > b.y && a.x > c.z {
+        s = sqrt(atLeastZero(1.0 + a.x - b.y - c.z)) * 2.0
+        if !(s > 0.0) { return still() }
+        return normal(Quat(0.25 * s, (b.x + a.y) / s, (c.x + a.z) / s, (b.z - c.y) / s))
+    }
+    if b.y > c.z {
+        s = sqrt(atLeastZero(1.0 + b.y - a.x - c.z)) * 2.0
+        if !(s > 0.0) { return still() }
+        return normal(Quat((b.x + a.y) / s, 0.25 * s, (c.y + b.z) / s, (c.x - a.z) / s))
+    }
+    s = sqrt(atLeastZero(1.0 + c.z - a.x - b.y)) * 2.0
+    if !(s > 0.0) { return still() }
+    return normal(Quat((c.x + a.z) / s, (c.y + b.z) / s, 0.25 * s, (a.y - b.x) / s))
+}
+
+fn fromRows(a: vec.V3, b: vec.V3, c: vec.V3) -> Quat {
+    return inverse(fromCols(a, b, c))
+}
+
+// The same turn with the sign that Shepperd's method gives its matrix. Exports use it.
+fn signed(q: Quat) -> Quat {
+    x = q.x * q.x
+    y = q.y * q.y
+    z = q.z * q.z
+    lead = q.w
+    if !(4.0 * q.w * q.w - 1.0 > 0.0) {
+        if x > y && x > z {
+            lead = q.x
+        } else if y > z {
+            lead = q.y
+        } else {
+            lead = q.z
+        }
+    }
+    if lead < 0.0 { return Quat(0.0 - q.x, 0.0 - q.y, 0.0 - q.z, 0.0 - q.w) }
+    return q
+}
+
+// A turn about the vector by its length in radians.
+fn fromVector(v: vec.V3) -> Quat {
+    a = sqrt(v.x * v.x + v.y * v.y + v.z * v.z)
+    if a < 1.0e-12 { return normal(Quat(0.5 * v.x, 0.5 * v.y, 0.5 * v.z, 1.0)) }
+    s = num.sin(0.5 * a) / a
+    return Quat(v.x * s, v.y * s, v.z * s, num.cos(0.5 * a))
+}
+
+// The shortest rotation vector, from 0 to pi long.
+fn toVector(q: Quat) -> vec.V3 {
+    x = q.x
+    y = q.y
+    z = q.z
+    w = q.w
+    if w < 0.0 {
+        x = 0.0 - x
+        y = 0.0 - y
+        z = 0.0 - z
+        w = 0.0 - w
+    }
+    n = sqrt(x * x + y * y + z * z)
+    a = 2.0 * num.atan2(n, w)
+    k = 2.0 + a * a / 12.0
+    if a >= 0.001 { k = a / n }
+    return vec.V3(x * k, y * k, z * k)
+}
+
+// A turn about one axis, given as a letter of either case.
+fn axisTurn(axis: u64, radians: f64) -> Quat {
+    s = num.sin(0.5 * radians)
+    c = num.cos(0.5 * radians)
+    if axis == 'x' || axis == 'X' { return Quat(s, 0.0, 0.0, c) }
+    if axis == 'y' || axis == 'Y' { return Quat(0.0, s, 0.0, c) }
+    if axis == 'z' || axis == 'Z' { return Quat(0.0, 0.0, s, c) }
+    fail("an euler axis must be x, y or z")
+    return still()
+}
+
+// Scipy's Rotation.from_euler for one to three axes. Capitals turn about the moving axes
+// and small letters about the fixed ones. Pass zero for the angles that `axes` lacks.
+fn euler(axes: string, a: f64, b: f64, c: f64) -> Quat {
+    if axes.len == 0 || axes.len > 3 { fail("an euler sequence has one to three axes") }
+    moving = axes[0] < 'a'
+    q = still()
+    for i in 0..axes.len {
+        radians = a
+        if i == 1 { radians = b }
+        if i == 2 { radians = c }
+        if (axes[i] < 'a') != moving { fail("an euler sequence cannot mix cases") }
+        if moving { q = times(q, axisTurn(axes[i], radians)) } else { q = times(axisTurn(axes[i], radians), q) }
+    }
+    return q
+}
+
+fn eulerDegrees(axes: string, a: f64, b: f64, c: f64) -> Quat {
+    return euler(axes, a * RADIANS, b * RADIANS, c * RADIANS)
+}
+
+// Moving Z, X, Y angles in radians, returned as (z, x, y).
+fn toZxy(q: Quat) -> vec.V3 {
+    s = num.clamp(2.0 * (q.y * q.z + q.w * q.x), -1.0, 1.0)
+    x = num.asin(s)
+    if num.abs(s) < 0.9999999 {
+        r0 = 2.0 * (q.x * q.y - q.w * q.z)
+        r1 = 1.0 - 2.0 * (q.x * q.x + q.z * q.z)
+        r2 = 2.0 * (q.x * q.z - q.w * q.y)
+        r3 = 1.0 - 2.0 * (q.x * q.x + q.y * q.y)
+        return vec.V3(num.atan2(0.0 - r0, r1), x, num.atan2(0.0 - r2, r3))
+    }
+    return vec.V3(num.atan2(2.0 * (q.x * q.y + q.w * q.z), 1.0 - 2.0 * (q.y * q.y + q.z * q.z)), x, 0.0)
+}
+
+// The proper rotation nearest to nine doubles in row order.
+fn nearestTurn(m: u64[], mut out: u64[]) -> linalg.Problem {
+    if m.len != 9 || out.len != 4 { return linalg.Problem.Shape }
+    a = linalg.matrix(3, 3)
+    for i in 0..9 { a[2 + i] = m[i] }
+    u = linalg.matrix(3, 3)
+    s = array(3)
+    v = linalg.matrix(3, 3)
+    p = linalg.svd(a, mut u, mut s, mut v)
+    if p != linalg.Problem.None { return p }
+    // u times the transpose of v.
+    turned = linalg.transposed(v)
+    r = linalg.product(u, turned)
+    d = linalg.determinant(r)
+    if d.value < 0.0 {
+        for i in 0..3 { linalg.put(mut u, i, 2, 0.0 - linalg.get(u, i, 2)) }
+    }
+    r2 = linalg.product(u, turned)
+    a0 = vec.V3(linalg.get(r2, 0, 0), linalg.get(r2, 1, 0), linalg.get(r2, 2, 0))
+    a1 = vec.V3(linalg.get(r2, 0, 1), linalg.get(r2, 1, 1), linalg.get(r2, 2, 1))
+    a2 = vec.V3(linalg.get(r2, 0, 2), linalg.get(r2, 1, 2), linalg.get(r2, 2, 2))
+    putTurn(mut out, 0, fromCols(a0, a1, a2))
+    return linalg.Problem.None
+}
+
+// ---- character/rig/performance_rig.blood ----
+
+enum Joint {
+    Hips, Spine, Chest, Head,
+    LeftArm, LeftForeArm, LeftHand,
+    RightArm, RightForeArm, RightHand,
+    LeftUpLeg, LeftLeg, LeftFoot, LeftToeBase,
+    RightUpLeg, RightLeg, RightFoot, RightToeBase,
+    // Root is the point on the ground that the body rides on, and Box the cargo.
+    Root, LeftClavicle, RightClavicle, Box
+}
+
+fn jointName(j: u64) -> string {
+    if j >= JOINTS { return "" }
+    match Joint(j) {
+        Hips { return "Hips" }
+        Spine { return "Spine" }
+        Chest { return "Chest" }
+        Head { return "Head" }
+        LeftArm { return "LeftArm" }
+        LeftForeArm { return "LeftForeArm" }
+        LeftHand { return "LeftHand" }
+        RightArm { return "RightArm" }
+        RightForeArm { return "RightForeArm" }
+        RightHand { return "RightHand" }
+        LeftUpLeg { return "LeftUpLeg" }
+        LeftLeg { return "LeftLeg" }
+        LeftFoot { return "LeftFoot" }
+        LeftToeBase { return "LeftToeBase" }
+        RightUpLeg { return "RightUpLeg" }
+        RightLeg { return "RightLeg" }
+        RightFoot { return "RightFoot" }
+        RightToeBase { return "RightToeBase" }
+        Root { return "Root" }
+        LeftClavicle { return "LeftClavicle" }
+        RightClavicle { return "RightClavicle" }
+        Box { return "Box" }
+    }
+}
+
+// The joint with this name, or JOINTS without one.
+fn jointIndex(name: string) -> u64 {
+    for j in 0..JOINTS {
+        if jointName(j) == name { return j }
+    }
+    return JOINTS
+}
+
+// Bits of a sample's contact word: a sole planted flat, and both hands on the box.
+const LEFT = 1
+const RIGHT = 2
+const GRIP = 4
+const CONTACT_BITS = 7
+
+// Limits of a take. A joint further than MAX_METRES from the origin is not a body.
+const MAX_FRAMES = 1_000_000
+const MAX_JOINTS = 256
+const MAX_METRES = 1.0e6
+
+enum Contact { Left, Right, Grip }
+
+fn contactBit(which: Contact) -> u64 {
+    match which {
+        Left { return LEFT }
+        Right { return RIGHT }
+        Grip { return GRIP }
+    }
+}
+
+struct Contacts {
+    left: bool
+    right: bool
+    grip: bool
+}
+
+fn contacts(flags: u64) -> Contacts {
+    return Contacts((flags & LEFT) != 0, (flags & RIGHT) != 0, (flags & GRIP) != 0)
+}
+
+fn contactFlags(c: Contacts) -> u64 {
+    flags = 0
+    if c.left { flags = flags + LEFT }
+    if c.right { flags = flags + RIGHT }
+    if c.grip { flags = flags + GRIP }
+    return flags
+}
+
+fn anyContact(c: Contacts) -> bool {
+    return c.left || c.right || c.grip
+}
+
+// ---- character/rig/body.blood ----
+
+// The joint that carries this one. Root has none and gives JOINTS.
+fn parent(j: u64) -> u64 {
+    if j == 18 { return JOINTS }
+    if j == 0 || j == 21 { return 18 }
+    if j == 4 { return 19 }
+    if j == 7 { return 20 }
+    if j == 19 || j == 20 { return 2 }
+    if j == 10 || j == 14 { return 0 }
+    return j - 1
+}
+
+// Joint i of an order in which a parent always comes before its children, for i below 21.
+// Root is left out.
+fn ordered(i: u64) -> u64 {
+    if i < 3 { return i }
+    if i < 5 { return i + 16 }
+    if i < 20 { return i - 2 }
+    return 21
+}
+
+// The rest offset from the parent.
+fn offset(j: u64) -> vec.V3 {
+    side = 1.0
+    if j == 7 || j == 8 || j == 9 || j == 20 || j == 14 { side = -1.0 }
+    if j == 0 { return vec.V3(0.0, 0.980, 0.0) }
+    if j == 1 { return vec.V3(0.0, 0.211, 0.0) }
+    if j == 2 { return vec.V3(0.0, 0.235, 0.0) }
+    if j == 3 { return vec.V3(0.0, 0.228, 0.0) }
+    if j == 4 || j == 7 { return vec.V3(side * 0.154, 0.0, 0.0) }
+    if j == 5 || j == 8 { return vec.V3(side * 0.307, 0.0, 0.0) }
+    if j == 6 || j == 9 { return vec.V3(side * 0.272, 0.0, 0.0) }
+    if j == 10 || j == 14 { return vec.V3(side * 0.103, 0.0, 0.0) }
+    if j == 11 || j == 15 { return vec.V3(0.0, -0.455, 0.0) }
+    if j == 12 || j == 16 { return vec.V3(0.0, -0.432, 0.0) }
+    if j == 13 || j == 17 { return vec.V3(0.0, -0.068, 0.132) }
+    if j == 19 || j == 20 { return vec.V3(side * 0.052, 0.0, 0.0) }
+    return vec.V3(0.0, 0.0, 0.0)
+}
+
+fn offsets() -> u64[] {
+    out = array(3 * JOINTS)
+    for j in 0..JOINTS { put(mut out, j, offset(j)) }
+    return move out
+}
+
+// Where offsets put every joint of a rig at rest.
+fn restOf(offs: u64[]) -> u64[] {
+    out = copy(offs)
+    for i in 0..21 {
+        j = ordered(i)
+        put(mut out, j, vec.add(at(out, j), at(out, parent(j))))
+    }
+    return move out
+}
+
+// The bind pose of all 22 joints in the world.
+fn bind() -> u64[] {
+    offs = offsets()
+    return restOf(offs)
+}
+
+// The shortest turn from one unit vector to another.
+fn swing(source: vec.V3, dest: vec.V3) -> Quat {
+    c = vec.cross(source, dest)
+    a = num.atan2(vec.length(c), vec.dot(source, dest))
+    return fromVector(vec.mul(unit(c), a))
+}
+
+// Appends the start and the end of every run of ones. The end is one past the last.
+fn runs(mask: u8[], mut out: vector) {
+    inside = false
+    for i in 0..mask.len {
+        if mask[i] != 0 && !inside {
+            inside = true
+            push(mut out, i)
+        } else if mask[i] == 0 && inside {
+            inside = false
+            push(mut out, i)
+        }
+    }
+    if inside { push(mut out, mask.len) }
+}
+
+// Landmarks of a take. Column c of a mark is 0 u, 1 v, 2 to 4 the point in the world and
+// 5 the visibility.
+fn marks(frames: u64, count: u64) -> u64[] {
+    a = array(2 + frames * count * 6)
+    a[0] = frames
+    a[1] = count
+    return move a
+}
+
+fn mark(a: u64[], f: u64, j: u64, c: u64) -> f64 {
+    return fromBits(a[2 + (f * a[1] + j) * 6 + c])
+}
+
+fn setMark(mut a: u64[], f: u64, j: u64, c: u64, v: f64) {
+    a[2 + (f * a[1] + j) * 6 + c] = floatBits(v)
+}
+
+fn markPoint(a: u64[], f: u64, j: u64) -> vec.V3 {
+    i = 2 + (f * a[1] + j) * 6
+    return vec.V3(fromBits(a[i + 2]), fromBits(a[i + 3]), fromBits(a[i + 4]))
+}
+
+// ---- Poses ----
+
+// Places joint j from its parent's point and turn and a rest offset.
+fn placed(p: u64[], g: u64[], base: u64, j: u64, off: vec.V3) -> vec.V3 {
+    up = base + parent(j)
+    return vec.add(at(p, up), turn(turnAt(g, up), off))
+}
+
+// Places every joint but Root from world turns, Root's point and the rest offsets.
+fn forward(g: u64[], offs: u64[], base: u64, mut p: u64[]) {
+    for i in 0..21 {
+        j = ordered(i)
+        put(mut p, base + j, placed(p, g, base, j, at(offs, j)))
+    }
+}

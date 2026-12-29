@@ -1,0 +1,630 @@
+// Load, balance, effort and fatigue of a solved take: a proxy for relative demand and
+// stability, not a biomechanical measurement or a medical assessment.
+// Ports character/motion/dynamics.blood and character/motion/dynamics_report.blood.
+//
+// `analyze` fills a table of curves with one row for each frame and appends a report.
+// Read the curves with `curve` and the report with `total`, `stats` and `suspect`.
+import linalg
+import num
+import rig
+import rigsignal
+import vec
+
+const GRAVITY = 9.81
+const BODY_MASS = 72.0
+const CAPACITY_LEVER = 0.12
+const PALM = 0.055
+// The sole around the ankle, in metres.
+const HALF_WIDTH = 0.045
+const HEEL_Z = -0.083
+const TOE_Z = 0.185
+// Seconds over which a grip takes up the load, and time constants of effort and fatigue.
+const TRANSFER_S = 0.15
+const RISE_S = 0.060
+const RELEASE_S = 0.160
+const REST = 0.05
+const TIRE_S = 90.0
+const RECOVER_S = 240.0
+const FATIGUE_LOSS = 0.35
+const SMOOTH_S = 0.15
+const BALANCE_TOLERANCE = 0.10
+const BALANCE_SCALE = 0.10
+const SUSPECT_EFFORT = 0.85
+const SUSPECT_DEMAND = 1.0
+const SUSPECT_RATE = 250.0
+const SUSPECT_ACCEL = 60.0
+const MERGE_FRAMES = 4
+
+const SEGMENTS = 14
+
+// ---- character/motion/dynamics.blood: the body's segments ----
+
+// The two joints of a segment.
+fn segmentStart(s: u64) -> u64 {
+    t = [0, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 14, 15, 16]
+    return t[s]
+}
+
+fn segmentEnd(s: u64) -> u64 {
+    t = [2, 2, 5, 6, 5, 8, 9, 8, 11, 12, 13, 15, 16, 17]
+    return t[s]
+}
+
+// How far along a segment its centre of mass is, in hundredths. The trunk is first, then
+// the head, three segments for each arm and three for each leg.
+fn along(s: u64) -> f64 {
+    if s == 1 { return -0.50 }
+    if s == 4 || s == 7 { return -0.19 }
+    t = [45, 0, 44, 43, 0, 44, 43, 0, 50, 43, 50, 50, 43, 50]
+    return f64(t[s]) / 100.0
+}
+
+// The part of the body's mass in each segment. They add up to one.
+fn shares() -> u64[] {
+    raw = [0, 162, 56, 32, 12, 56, 32, 12, 200, 93, 29, 200, 93, 29]
+    out = array(SEGMENTS)
+    total = 0.0
+    for s in 0..SEGMENTS {
+        m = f64(raw[s]) / 2000.0
+        if s == 0 { m = 0.497 }
+        out[s] = floatBits(m)
+        total = total + m
+    }
+    for mut x in out { x = floatBits(fromBits(x) / total) }
+    return move out
+}
+
+// The centre of mass of every segment, as item f * SEGMENTS + s.
+fn segmentPoints(p: u64[]) -> u64[] {
+    n = p.len / (3 * rig.JOINTS)
+    out = array(3 * n * SEGMENTS)
+    for s in 0..SEGMENTS {
+        first = segmentStart(s)
+        last = segmentEnd(s)
+        k = along(s)
+        for f in 0..n {
+            a = rig.at(p, f * rig.JOINTS + first)
+            b = rig.at(p, f * rig.JOINTS + last)
+            rig.put(mut out, f * SEGMENTS + s, vec.V3(a.x + k * (b.x - a.x), a.y + k * (b.y - a.y), a.z + k * (b.z - a.z)))
+        }
+    }
+    return move out
+}
+
+// ---- character/motion/dynamics.blood: rates ----
+
+// A short quadratic fit over 0.15 s.
+fn smooth(xs: u64[], fps: f64, mut out: u64[]) -> Result<bool> {
+    width = u64(rig.roundEven(SMOOTH_S * fps))
+    if width < 3 { width = 3 }
+    width = width + 1 - width % 2
+    if width > xs.len {
+        for i in 0..xs.len { out[i] = xs[i] }
+        return success(true)
+    }
+    return rigsignal.savgol(xs, width, 2, 0, 1.0, mut out)
+}
+
+fn smoothTake(p: u64[], fps: f64, mut out: u64[]) -> Result<bool> {
+    stride = 3 * rig.JOINTS
+    n = p.len / stride
+    xs = array(n)
+    ys = array(n)
+    for c in 0..stride {
+        for f in 0..n { xs[f] = p[f * stride + c] }
+        smooth(xs, fps, mut ys)?
+        for f in 0..n { out[f * stride + c] = ys[f] }
+    }
+    return success(true)
+}
+
+// The rate of change of points that come `stride` to a frame.
+fn rates(p: u64[], stride: u64, fps: f64) -> u64[] {
+    out = array(p.len)
+    n = p.len / (3 * stride)
+    if n < 2 { return move out }
+    last = (n - 1) * stride
+    for j in 0..stride {
+        rig.put(mut out, j, vec.mul(vec.sub(rig.at(p, stride + j), rig.at(p, j)), fps))
+        rig.put(mut out, last + j, vec.mul(vec.sub(rig.at(p, last + j), rig.at(p, last + j - stride)), fps))
+    }
+    for i in stride..last { rig.put(mut out, i, vec.mul(vec.sub(rig.at(p, i + stride), rig.at(p, i - stride)), 0.5 * fps)) }
+    return move out
+}
+
+// How fast the turn of a joint against its parent speeds up, for three or more frames.
+fn turnAcceleration(g: u64[], child: u64, parent: u64, fps: f64) -> u64[] {
+    n = g.len / (4 * rig.JOINTS)
+    rel = array(4 * n)
+    for f in 0..n { rig.putTurn(mut rel, f, rig.times(rig.inverse(rig.turnAt(g, f * rig.JOINTS + parent)), rig.turnAt(g, f * rig.JOINTS + child))) }
+    omega = array(3 * n)
+    for f in 1..n - 1 { rig.put(mut omega, f, vec.mul(rig.toVector(rig.times(rig.turnAt(rel, f + 1), rig.inverse(rig.turnAt(rel, f - 1)))), fps / 2.0)) }
+    rig.put(mut omega, 0, rig.at(omega, 1))
+    rig.put(mut omega, n - 1, rig.at(omega, n - 2))
+    rate = rates(omega, 1, fps)
+    out = array(n)
+    for f in 0..n { out[f] = floatBits(vec.length(rig.at(rate, f))) }
+    return move out
+}
+
+// ---- character/motion/dynamics.blood: balance, load and effort ----
+
+fn addSole(mut pairs: vector, p: vec.V3, q: rig.Quat, scale: f64) {
+    for k in 0..4 {
+        x = HALF_WIDTH * scale
+        if k == 0 || k == 3 { x = 0.0 - x }
+        z = TOE_Z * scale
+        if k < 2 { z = HEEL_Z * scale }
+        w = vec.add(p, rig.turn(q, vec.V3(x, 0.0, z)))
+        push(mut pairs, floatBits(w.x))
+        push(mut pairs, floatBits(w.z))
+    }
+}
+
+// How far inside a counterclockwise outline of x, z pairs a point is. Outside is negative.
+fn inside(outline: vector, x: f64, z: f64) -> f64 {
+    k = outline.len / 2
+    if k < 3 { return 0.0 }
+    worst = 0.0 - linalg.infinity()
+    for i in 0..k {
+        j = (i + 1) % k
+        ax = fromBits(outline[2 * i])
+        az = fromBits(outline[2 * i + 1])
+        dx = fromBits(outline[2 * j]) - ax
+        dz = fromBits(outline[2 * j + 1]) - az
+        size = rig.hypot(dx, dz)
+        if size != 0.0 {
+            out = dz / size * (x - ax) + (0.0 - dx) / size * (z - az)
+            if out > worst { worst = out }
+        }
+    }
+    if worst > 0.0 - linalg.infinity() { return 0.0 - worst }
+    return 0.0
+}
+
+// How far the centre of mass is inside the soles that carry it. In the air both count.
+fn margins(p: u64[], g: u64[], centre: u64[], left: u8[], right: u8[], scale: f64) -> u64[] {
+    n = centre.len / 3
+    out = array(n)
+    pairs = vector()
+    outline = vector()
+    for f in 0..n {
+        clear(mut pairs)
+        clear(mut outline)
+        l = f * rig.JOINTS + 12
+        r = f * rig.JOINTS + 16
+        if left[f] != 0 || right[f] == 0 { addSole(mut pairs, rig.at(p, l), rig.turnAt(g, l), scale) }
+        if right[f] != 0 || left[f] == 0 { addSole(mut pairs, rig.at(p, r), rig.turnAt(g, r), scale) }
+        points = rig.list(pairs)
+        rigsignal.hull(points, mut outline)
+        c = rig.at(centre, f)
+        out[f] = floatBits(inside(outline, c.x, c.z))
+    }
+    return move out
+}
+
+// The part of the box that the hands carry. It eases in and out within a grip.
+fn transfer(grip: u8[], fps: f64) -> u64[] {
+    n = grip.len
+    out = array(n)
+    ramp = u64(rig.roundEven(TRANSFER_S * fps))
+    if ramp < 1 { ramp = 1 }
+    runs = vector()
+    rig.runs(grip, mut runs)
+    for r in 0..runs.len / 2 {
+        start = runs[2 * r]
+        stop = runs[2 * r + 1]
+        span = stop - start
+        longest = span / 2
+        if longest > ramp { longest = ramp }
+        if longest < 1 { longest = 1 }
+        for k in 0..span {
+            m = longest
+            if start > 0 { m = k }
+            if stop < n && span - 1 - k < m { m = span - 1 - k }
+            if stop == n && longest < m { m = longest }
+            u = num.clamp01(f64(m) / f64(longest))
+            out[start + k] = floatBits(u * u * (3.0 - 2.0 * u))
+        }
+    }
+    return move out
+}
+
+// Activation follows demand, fatigue builds with it, and effort is the one against the
+// strength that the other leaves.
+fn effort(demand: u64[], fps: f64, initial: f64, mut activation: u64[], mut fatigue: u64[], mut out: u64[]) {
+    rise = 1.0 - num.exp(-1.0 / (fps * RISE_S))
+    release = 1.0 - num.exp(-1.0 / (fps * RELEASE_S))
+    state = num.clamp01(fromBits(demand[0]))
+    tired = initial
+    for i in 0..demand.len {
+        if i > 0 {
+            goal = num.min(fromBits(demand[i]), 1.0)
+            gain = release
+            if goal > state { gain = rise }
+            state = state + gain * (goal - state)
+        }
+        activation[i] = floatBits(state)
+        fatigue[i] = floatBits(tired)
+        out[i] = floatBits(num.clamp01(state / (1.0 - FATIGUE_LOSS * tired)))
+        tau = RECOVER_S
+        if state > REST { tau = TIRE_S }
+        tired = num.clamp01(tired + (state - REST) / (fps * tau))
+    }
+}
+
+// The moment about one shoulder and how fast it changes, from the arm's own segments and
+// its half of the box.
+fn arm(p: u64[], g: u64[], points: u64[], accel: u64[], box: u64[], share: u64[], fps: f64, body: f64, scale: f64, side: f64, mut moment: u64[], mut rate: u64[]) {
+    n = moment.len
+    joint = 7
+    first = 5
+    if side > 0.0 {
+        joint = 4
+        first = 2
+    }
+    part = shares()
+    total = array(3 * n)
+    for f in 0..n {
+        base = f * rig.JOINTS
+        shoulder = rig.at(p, base + joint)
+        sum = vec.V3(0.0, 0.0, 0.0)
+        for s in first..first + 3 {
+            a = rig.at(accel, f * SEGMENTS + s)
+            force = vec.mul(vec.V3(a.x, a.y + GRAVITY, a.z), body * fromBits(part[s]))
+            sum = vec.add(sum, vec.cross(vec.sub(rig.at(points, f * SEGMENTS + s), shoulder), force))
+        }
+        wrist = base + joint + 2
+        palm = vec.add(rig.at(p, wrist), rig.turn(rig.turnAt(g, wrist), vec.V3(side * PALM * scale, 0.0, 0.0)))
+        sum = vec.add(sum, vec.mul(vec.cross(vec.sub(palm, shoulder), rig.at(box, f)), fromBits(share[f])))
+        rig.put(mut total, f, sum)
+        moment[f] = floatBits(vec.length(sum))
+    }
+    change = rates(total, 1, fps)
+    for f in 0..n { rate[f] = floatBits(vec.length(rig.at(change, f))) }
+}
+
+// ---- character/motion/dynamics.blood: the analysis ----
+
+// A box mass below zero, a scale below 1e-6 and a value that is not finite are refused.
+struct Load {
+    kilograms: f64
+    scale: f64
+    // Fatigue at the start, from 0 to 1.
+    fatigue: f64
+}
+
+// Columns of the curves. The centre of mass takes three.
+const COM = 0
+const MARGIN = 3
+const SHOULDER_ACCEL = 4
+const MOMENT = 5
+const MOMENT_RATE = 6
+const LOAD = 7
+const SUPPORT = 8
+const DEMAND = 9
+const ACTIVATION = 10
+const FATIGUE = 11
+const EFFORT = 12
+const CURVES = 13
+
+fn curve(curves: u64[], f: u64, which: u64) -> f64 {
+    return linalg.get(curves, f, which)
+}
+
+fn centre(curves: u64[], f: u64) -> vec.V3 {
+    return vec.load(curves, 2 + f * CURVES)
+}
+
+// Numbers at the head of a report. Counts are doubles too.
+const FPS = 0
+const FRAMES = 1
+const SECONDS = 2
+const SCALE = 3
+const BODY_KG = 4
+const BOX_KG = 5
+const CAPACITY = 6
+const FATIGUE_START = 7
+const FATIGUE_END = 8
+const FATIGUE_PEAK = 9
+const FATIGUE_PEAK_FRAME = 10
+const OUTSIDE_FRAMES = 11
+const UNSUPPORTED_FRAMES = 12
+const SUSPECT_FRAMES = 13
+// One when the left shoulder has the largest moment, and zero for the right one.
+const LEFT_LEADS = 14
+const SUSPECTS = 15
+const HEAD = 16
+const STATS = 7
+const SUSPECT_WORDS = 8
+
+fn total(report: vector, which: u64) -> f64 {
+    return fromBits(report[which])
+}
+
+enum Measure { Margin, ComHeight, Effort, Demand, Moment, MomentRate, ShoulderAccel }
+
+struct Stats {
+    min: f64
+    max: f64
+    mean: f64
+    rms: f64
+    p95: f64
+    peakFrame: u64
+    peakSeconds: f64
+}
+
+fn stats(report: vector, which: Measure) -> Stats {
+    i = HEAD + STATS * u64(which)
+    return Stats(fromBits(report[i]), fromBits(report[i + 1]), fromBits(report[i + 2]), fromBits(report[i + 3]), fromBits(report[i + 4]), report[i + 5], fromBits(report[i + 6]))
+}
+
+// Bits of a suspect's reasons.
+const BALANCE = 1
+const TOO_HARD = 2
+const OVERLOAD = 4
+const JERK = 8
+const SHOULDER_SNAP = 16
+const AIRBORNE = 32
+
+struct Suspect {
+    startFrame: u64
+    endFrame: u64
+    peakFrame: u64
+    startSeconds: f64
+    endSeconds: f64
+    peakSeconds: f64
+    severity: f64
+    reasons: u64
+}
+
+fn suspectCount(report: vector) -> u64 {
+    return u64(fromBits(report[SUSPECTS]))
+}
+
+// Interval i, the most severe first.
+fn suspect(report: vector, i: u64) -> Suspect {
+    k = HEAD + STATS * Measure.len + SUSPECT_WORDS * i
+    return Suspect(report[k], report[k + 1], report[k + 2], fromBits(report[k + 3]), fromBits(report[k + 4]), fromBits(report[k + 5]), fromBits(report[k + 6]), report[k + 7])
+}
+
+// Upstream's names of the reasons, separated by commas.
+fn reasons(bits: u64) -> string {
+    out = stringVector()
+    if (bits & BALANCE) != 0 { push(mut out, "balance") }
+    if (bits & TOO_HARD) != 0 { push(mut out, "effort") }
+    if (bits & OVERLOAD) != 0 { push(mut out, "overload") }
+    if (bits & JERK) != 0 { push(mut out, "moment_rate") }
+    if (bits & SHOULDER_SNAP) != 0 { push(mut out, "shoulder_accel") }
+    if (bits & AIRBORNE) != 0 { push(mut out, "airborne_load") }
+    return joinText(out, ",")
+}
+
+// Fills `curves`, a linalg matrix of one row for each frame and CURVES columns, and
+// appends to the empty `report`. All numbers in them are rounded to six decimals.
+fn analyze(p: u64[], g: u64[], fps: f64, load: Load, left: u8[], right: u8[], grip: u8[], mut curves: u64[], mut report: vector) -> Result<bool> {
+    n = p.len / (3 * rig.JOINTS)
+    if p.len != 3 * rig.JOINTS * n || g.len != 4 * rig.JOINTS * n { return failure("p must be [N, 22, 3] and g [N, 22, 4]") }
+    if n < 3 { return failure("a take needs three finite samples") }
+    if !linalg.allFinite(p) || !linalg.allFinite(g) { return failure("a take needs finite poses") }
+    if !rig.finite(fps) || !(fps > 0.0) { return failure("fps must be positive and finite") }
+    if !rig.finite(load.kilograms) || !(load.kilograms >= 0.0) || !rig.finite(load.scale) || !(load.scale >= 1.0e-6) {
+        return failure("spec value must be finite above its floor")
+    }
+    if left.len != n || right.len != n || grip.len != n { return failure("contacts must match the frame count") }
+    if !linalg.sized(curves, n, CURVES) || report.len != 0 { return failure("curves must be [N, 13] and the report empty") }
+    scale = load.scale
+    body = BODY_MASS * scale * scale * scale
+    capacity = CAPACITY_LEVER * body * GRAVITY
+    share = transfer(grip, fps)
+    calm = array(p.len)
+    smoothTake(p, fps, mut calm)?
+    speed = rates(calm, rig.JOINTS, fps)
+    accel = rates(speed, rig.JOINTS, fps)
+    points = segmentPoints(p)
+    pushes = segmentPoints(accel)
+    part = shares()
+    box = array(3 * n)
+    com = array(3 * n)
+    for f in 0..n {
+        a = rig.at(accel, f * rig.JOINTS + 21)
+        rig.put(mut box, f, vec.mul(vec.V3(a.x, a.y + GRAVITY, a.z), 0.5 * load.kilograms))
+        sum = vec.V3(0.0, 0.0, 0.0)
+        for s in 0..SEGMENTS { sum = vec.add(sum, vec.mul(rig.at(points, f * SEGMENTS + s), body * fromBits(part[s]))) }
+        c = vec.mul(sum, 1.0 / body)
+        b = rig.at(p, f * rig.JOINTS + 21)
+        l = load.kilograms * fromBits(share[f])
+        whole = body + l
+        rig.put(mut com, f, vec.V3((c.x * body + b.x * l) / whole, (c.y * body + b.y * l) / whole, (c.z * body + b.z * l) / whole))
+    }
+    margin = margins(p, g, com, left, right, scale)
+    momentL = array(n)
+    momentR = array(n)
+    rateL = array(n)
+    rateR = array(n)
+    arm(p, g, points, pushes, box, share, fps, body, scale, 1.0, mut momentL, mut rateL)
+    arm(p, g, points, pushes, box, share, fps, body, scale, -1.0, mut momentR, mut rateR)
+    snapL = turnAcceleration(g, 4, 2, fps)
+    snapR = turnAcceleration(g, 7, 2, fps)
+    demand = array(n)
+    for f in 0..n { demand[f] = floatBits(num.max(fromBits(momentL[f]), fromBits(momentR[f])) / capacity) }
+    activation = array(n)
+    fatigue = array(n)
+    strain = array(n)
+    effort(demand, fps, num.clamp01(load.fatigue), mut activation, mut fatigue, mut strain)
+    // The exact values first, because the report comes from them.
+    for f in 0..n {
+        i = 2 + f * CURVES
+        vec.store(mut curves, i, rig.at(com, f))
+        curves[i + MARGIN] = margin[f]
+        curves[i + SHOULDER_ACCEL] = floatBits(num.max(fromBits(snapL[f]), fromBits(snapR[f])))
+        curves[i + MOMENT] = floatBits(num.max(fromBits(momentL[f]), fromBits(momentR[f])))
+        curves[i + MOMENT_RATE] = floatBits(num.max(fromBits(rateL[f]), fromBits(rateR[f])))
+        curves[i + LOAD] = floatBits(load.kilograms * fromBits(share[f]))
+        held = 0.0
+        if left[f] != 0 || right[f] != 0 { held = 1.0 }
+        curves[i + SUPPORT] = floatBits(held)
+        curves[i + DEMAND] = demand[f]
+        curves[i + ACTIVATION] = activation[f]
+        curves[i + FATIGUE] = fatigue[f]
+        curves[i + EFFORT] = strain[f]
+    }
+    if !linalg.matrixFinite(curves) { return failure("a diagnostic curve is not finite") }
+    for i in 0..HEAD { push(mut report, 0) }
+    report[FPS] = floatBits(rounded(fps))
+    report[FRAMES] = floatBits(f64(n))
+    report[SECONDS] = floatBits(rounded(f64(n - 1) / fps))
+    report[SCALE] = floatBits(rounded(scale))
+    report[BODY_KG] = floatBits(rounded(body))
+    report[BOX_KG] = floatBits(rounded(load.kilograms))
+    report[CAPACITY] = floatBits(rounded(capacity))
+    report[FATIGUE_START] = floatBits(rounded(fromBits(fatigue[0])))
+    report[FATIGUE_END] = floatBits(rounded(fromBits(fatigue[n - 1])))
+    outside = 0
+    loose = 0
+    top = 0
+    for f in 0..n {
+        if fromBits(margin[f]) < 0.0 { outside = outside + 1 }
+        if left[f] == 0 && right[f] == 0 { loose = loose + 1 }
+        if fromBits(fatigue[f]) > fromBits(fatigue[top]) { top = f }
+    }
+    report[FATIGUE_PEAK] = floatBits(rounded(fromBits(fatigue[top])))
+    report[FATIGUE_PEAK_FRAME] = floatBits(f64(top))
+    report[OUTSIDE_FRAMES] = floatBits(f64(outside))
+    report[UNSUPPORTED_FRAMES] = floatBits(f64(loose))
+    if rigsignal.highest(momentL) >= rigsignal.highest(momentR) { report[LEFT_LEADS] = floatBits(1.0) }
+    addStats(mut report, curves, MARGIN, fps)
+    addStats(mut report, curves, COM + 1, fps)
+    addStats(mut report, curves, EFFORT, fps)
+    addStats(mut report, curves, DEMAND, fps)
+    addStats(mut report, curves, MOMENT, fps)
+    addStats(mut report, curves, MOMENT_RATE, fps)
+    addStats(mut report, curves, SHOULDER_ACCEL, fps)
+    addSuspects(mut report, curves, fps)
+    for i in 2..curves.len { curves[i] = floatBits(rounded(fromBits(curves[i]))) }
+    return success(true)
+}
+
+// ---- character/motion/dynamics_report.blood ----
+
+// To six decimals, without a negative zero.
+fn rounded(x: f64) -> f64 {
+    return rig.roundEven(x * 1.0e6) / 1.0e6 + 0.0
+}
+
+fn addStats(mut report: vector, curves: u64[], which: u64, fps: f64) {
+    xs = rigsignal.column(curves, which)
+    peak = 0
+    sum = 0.0
+    squares = 0.0
+    for i in 0..xs.len {
+        v = fromBits(xs[i])
+        if v > fromBits(xs[peak]) { peak = i }
+        sum = sum + v
+        squares = squares + v * v
+    }
+    n = f64(xs.len)
+    push(mut report, floatBits(rounded(rigsignal.lowest(xs))))
+    push(mut report, floatBits(rounded(fromBits(xs[peak]))))
+    push(mut report, floatBits(rounded(sum / n)))
+    push(mut report, floatBits(rounded(sqrt(squares / n))))
+    push(mut report, floatBits(rounded(rigsignal.percentile(xs, 95.0))))
+    push(mut report, peak)
+    push(mut report, floatBits(rounded(f64(peak) / fps)))
+}
+
+// Appends the frames that look wrong as intervals. Gaps of up to MERGE_FRAMES are joined.
+fn addSuspects(mut report: vector, curves: u64[], fps: f64) {
+    n = curves[0]
+    severity = array(n)
+    why = array(n)
+    any = heap(n)
+    flagged = 0
+    for f in 0..n {
+        s = 0.0
+        m = 0
+        margin = curve(curves, f, MARGIN)
+        if margin < 0.0 - BALANCE_TOLERANCE {
+            m = m | BALANCE
+            s = s + num.clamp01((0.0 - margin - BALANCE_TOLERANCE) / BALANCE_SCALE)
+        }
+        strain = curve(curves, f, EFFORT)
+        if strain > SUSPECT_EFFORT {
+            m = m | TOO_HARD
+            s = s + num.clamp01((strain - SUSPECT_EFFORT) / (1.0 - SUSPECT_EFFORT))
+        }
+        demand = curve(curves, f, DEMAND)
+        if demand > SUSPECT_DEMAND {
+            m = m | OVERLOAD
+            s = s + num.clamp01(demand - SUSPECT_DEMAND)
+        }
+        rate = curve(curves, f, MOMENT_RATE)
+        if rate > SUSPECT_RATE {
+            m = m | JERK
+            s = s + num.clamp01(rate / SUSPECT_RATE - 1.0)
+        }
+        snap = curve(curves, f, SHOULDER_ACCEL)
+        if snap > SUSPECT_ACCEL {
+            m = m | SHOULDER_SNAP
+            s = s + num.clamp01(snap / SUSPECT_ACCEL - 1.0)
+        }
+        if curve(curves, f, SUPPORT) < 0.5 && curve(curves, f, LOAD) > 0.0 {
+            m = m | AIRBORNE
+            s = s + 1.0
+        }
+        severity[f] = floatBits(s)
+        why[f] = m
+        if m != 0 {
+            any[f] = 1
+            flagged = flagged + 1
+        }
+    }
+    report[SUSPECT_FRAMES] = floatBits(f64(flagged))
+    runs = vector()
+    rig.runs(any, mut runs)
+    joined = vector()
+    for r in 0..runs.len / 2 {
+        start = runs[2 * r]
+        if joined.len > 0 && start - (joined[joined.len - 1] - 1) <= MERGE_FRAMES + 1 {
+            joined[joined.len - 1] = runs[2 * r + 1]
+        } else {
+            push(mut joined, start)
+            push(mut joined, runs[2 * r + 1])
+        }
+    }
+    count = joined.len / 2
+    report[SUSPECTS] = floatBits(f64(count))
+    peaks = array(count)
+    masks = array(count)
+    for r in 0..count {
+        start = joined[2 * r]
+        peak = start
+        for f in start..joined[2 * r + 1] {
+            if fromBits(severity[f]) > fromBits(severity[peak]) { peak = f }
+            masks[r] = masks[r] | why[f]
+        }
+        peaks[r] = peak
+    }
+    // The most severe first. Equal ones keep their order.
+    order = array(count)
+    for a in 0..count {
+        b = a
+        worst = rounded(fromBits(severity[peaks[a]]))
+        while b > 0 && rounded(fromBits(severity[peaks[order[b - 1]]])) < worst {
+            order[b] = order[b - 1]
+            b = b - 1
+        }
+        order[b] = a
+    }
+    for r in order {
+        end = joined[2 * r + 1] - 1
+        push(mut report, joined[2 * r])
+        push(mut report, end)
+        push(mut report, peaks[r])
+        push(mut report, floatBits(rounded(f64(joined[2 * r]) / fps)))
+        push(mut report, floatBits(rounded(f64(end) / fps)))
+        push(mut report, floatBits(rounded(f64(peaks[r]) / fps)))
+        push(mut report, floatBits(rounded(fromBits(severity[peaks[r]]))))
+        push(mut report, masks[r])
+    }
+}

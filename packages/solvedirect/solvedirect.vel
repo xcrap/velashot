@@ -1,0 +1,620 @@
+// Rebuilds a performance from the marks of one camera: it repairs the marks, fits a body to
+// them, turns the 22 joints of the rig, plants the feet, and reports how well it all fits.
+//
+// Lifting 2D marks to depth with a neural network is not part of this. Its result can come
+// in as `prior`.
+//
+// An empty list always stands for something that is absent.
+import linalg
+import locomotion
+import locomotionflight
+import locomotionlimb
+import locomotionrapid
+import num
+import rig
+import rigfoot
+import rigforearm
+import righand
+import rigmarks
+import rigsignal
+import solvecamera
+import solvefit
+import solvefloor
+import solveground
+import solvepose
+import vec
+
+// ---- character/solve/direct.blood: options ----
+
+// Options are bits that add up. Recovery of fast movement is not among them: it is the
+// field `rapid` of solvefit.Capture.
+const GROUNDED = 1          // hold planted feet on the floor; a camera does this anyway
+const STEADY = 2            // keep the trunk, the head and the arms from flickering
+const ACTOR = 4             // measure the actor's bones first and take over their directions
+const BODY = 8              // count the inertia of the arms and move the clavicles; steady
+const PATCHES = 16          // also support knees, palms, heels and toes
+const OBSERVED = 32         // measure the bones with the camera and keep them; steady
+const REFINE = 64           // share the twist of the spine and the forearms; includes BODY
+const BALLISTIC = 128       // let jumps fall freely; grounded
+
+fn asks(options: u64, bit: u64) -> bool {
+    return options & bit != 0
+}
+
+// ---- character/solve/direct.blood: the report ----
+
+// A report is a growable list with a part for each kind of result. Only parts that apply are
+// there. Points are three doubles and pixels two.
+enum Part {
+    Shape,          // frames, fps, width, height, options and 1 for rapid
+    View,           // pixels for a metre, then x and y of the origin, without a camera
+    Error,          // median and 90th percentile of the pixel error, then the count of joints
+    Pixels,         // where the 18 joints land in the picture
+    Confidence,     // a double for each of the 18 joints
+    Review,         // the review of package rigmarks
+    Swaps,          // every edit that was applied, those of rapid recovery last
+    Recovered,      // the number of bridged samples, then the edits of rapid recovery
+    Rejected,       // frames that rapid recovery dropped
+    MergedLegs,     // frames where both legs fell on one spot
+    MergedArms,
+    Ground,         // supported frames, travel in depth, lowest sole and 1 with a camera
+    Contacts,       // a flag for each foot
+    Scores,         // a double for each foot
+    Soles,          // clearance and pitch of each foot, as in solveground
+    Toes,           // a flag for each foot that stands on its toes alone
+    Patches,        // the patches of solvefloor.report, then their intervals
+    PatchRuns,
+    Flight,         // supported, airborne and corrected frames, and the furthest move
+    Arcs,           // the lists of locomotionflight.correct
+    Grounded,
+    Rolls,          // the lists of rigforearm.apply
+    Twists,
+    HandSeen,       // a flag for each hand
+    Fingers,        // a rotation vector for each of the 30 finger joints
+    ActorPixels,    // the 18 joints of the actor's own proportions
+    ActorJoints,
+    ActorRatios,    // a ratio for each bone of solvefit.bones
+    ActorError,     // like Error
+    LeftEffort,     // the moment of each shoulder in Nm for each kg of the body
+    RightEffort,
+    Ratios,         // the bones as OBSERVED measured them
+    Offsets,        // and the rest offsets of the 21 joints without the box
+    Lean,           // degrees by which the prior leaned
+    Motions,        // nine doubles for each frame, the motion of the background
+    Camera,         // the calibration
+    // The caller may add the results of packages solveretarget and locomotionphysics.
+    Target,         // leg scale, trunk pitch and pelvis drop
+    TargetOffsets,
+    Reach,          // the list of solveretarget.transfer
+    Verdict,        // 95th percentile of the residual, then the worst frame
+    Physics,        // the rows of locomotionphysics.analyze
+}
+
+fn begin(mut report: vector) {
+    for i in 0..2 * Part.len { push(mut report, 0) }
+}
+
+// Whether the part was kept, even if it is empty.
+fn has(report: vector, part: Part) -> bool {
+    return report[2 * u64(part)] != 0
+}
+
+fn keep(mut report: vector, part: Part, words: u64[]) {
+    report[2 * u64(part)] = report.len
+    for w in words { push(mut report, w) }
+    report[2 * u64(part) + 1] = report.len
+}
+
+fn keepList(mut report: vector, part: Part, words: vector) {
+    copy = rig.list(words)
+    keep(mut report, part, copy)
+}
+
+fn keepFlags(mut report: vector, part: Part, flags: u8[]) {
+    words = array(flags.len)
+    for i in 0..flags.len { words[i] = u64(flags[i]) }
+    keep(mut report, part, words)
+}
+
+fn size(report: vector, part: Part) -> u64 {
+    return report[2 * u64(part) + 1] - report[2 * u64(part)]
+}
+
+fn word(report: vector, part: Part, i: u64) -> u64 {
+    return report[report[2 * u64(part)] + i]
+}
+
+fn number(report: vector, part: Part, i: u64) -> f64 {
+    return fromBits(word(report, part, i))
+}
+
+fn part(report: vector, which: Part) -> u64[] {
+    out = array(size(report, which))
+    for i in 0..out.len { out[i] = word(report, which, i) }
+    return move out
+}
+
+// ---- character/solve/direct_rig.blood: feet ----
+
+// Settles which holds the body, a flat foot or the heel or toe of the same foot.
+fn reconcile(mut masks: u8[], mut contact: u8[], mut air: u64[], hasCamera: bool) {
+    n = air.len
+    for slot in 0..solvefloor.SLOTS {
+        if solvefloor.present(masks, slot) {
+            side = slot / 4
+            part = slot % 4
+            if part == solvefloor.TOE || part == solvefloor.HEEL {
+                outside = false
+                for f in 0..n {
+                    if !solvefloor.on(masks, slot, f) && (contact[2 * f] != 0 || contact[2 * f + 1] != 0) { outside = true }
+                }
+                flatWins = hasCamera || solvefloor.present(masks, side * 4 + solvefloor.KNEE) || !outside
+                for f in 0..n {
+                    if flatWins {
+                        if contact[2 * f + side] != 0 { solvefloor.setOn(mut masks, slot, f, false) }
+                    } else if solvefloor.on(masks, slot, f) {
+                        contact[2 * f + side] = 0
+                    }
+                }
+            }
+            for f in 0..n {
+                if solvefloor.on(masks, slot, f) { air[f] = 0 }
+            }
+        }
+    }
+}
+
+// Lets jumps fall freely where both feet were seen. Changes the clearances in `soles`.
+fn fall(mut p: u64[], g: u64[], held: u8[], mut soles: u64[], marks: u64[], inside: u8[], scale: f64, fps: f64, mut report: vector) -> Result<locomotionflight.Flight> {
+    n = marks[0]
+    feet = [27, 28, 31, 32]
+    visible = heap(n)
+    heights = linalg.matrix(n, 4)
+    for f in 0..n {
+        visible[f] = 1
+        for k in 0..4 {
+            if inside[33 * f + feet[k]] == 0 || !(rig.mark(marks, f, feet[k], 5) > 0.35) { visible[f] = 0 }
+            linalg.put(mut heights, f, k, (0.0 - rig.mark(marks, f, feet[k], 1)) / scale)
+        }
+    }
+    arcs = vector()
+    rejected = vector()
+    flight = locomotionflight.correct(mut p, g, held, mut soles, fps, visible, heights, mut arcs, mut rejected)?
+    head = array(4)
+    head[0] = flight.supported
+    head[1] = flight.air
+    head[2] = flight.corrected
+    head[3] = floatBits(flight.most)
+    keep(mut report, Part.Flight, head)
+    keepList(mut report, Part.Arcs, arcs)
+    keepList(mut report, Part.Grounded, rejected)
+    return success(flight)
+}
+
+// ---- character/solve/direct_stages.blood ----
+
+fn round(x: f64, scale: f64) -> u64 {
+    return floatBits(solveground.rounded(x, scale))
+}
+
+fn roundAll(xs: u64[], scale: f64) -> u64[] {
+    out = array(xs.len)
+    for i in 0..xs.len { out[i] = round(fromBits(xs[i]), scale) }
+    return move out
+}
+
+// A copy of the list, or an empty one.
+fn when(on: bool, xs: u64[]) -> u64[] {
+    if on { return rig.copy(xs) }
+    out = array(0)
+    return move out
+}
+
+// Checks a prior and puts it in place of the model.
+fn applyPrior(provider: string, prior: u64[], mut model: u64[], mut target: u64[]) -> Result<bool> {
+    if provider == "" { return success(true) }
+    if prior.len == 0 && model.len > 0 { return failure("neural depth provider '" + provider + "' requires a precomputed depth_prior (onnxruntime lift is not bundled)") }
+    if prior.len != model.len { return failure("depth_prior length does not match [frames, joints]") }
+    if !linalg.allFinite(prior) { return failure("non-finite value in depth_prior") }
+    for i in 0..prior.len {
+        model[i] = prior[i]
+        if i % 3 == 2 { target[i] = prior[i] }
+    }
+    return success(true)
+}
+
+// Where target points lie in the picture without a camera.
+fn flatPixels(points: u64[], view: solvefit.View) -> u64[] {
+    n = points.len / 3
+    out = array(2 * n)
+    for i in 0..n {
+        out[2 * i] = floatBits(fromBits(points[3 * i]) * view.scale + view.originX)
+        out[2 * i + 1] = floatBits(0.0 - (fromBits(points[3 * i + 1]) * view.scale + view.originY))
+    }
+    return move out
+}
+
+// Levels the prior with the camera and measures the bones. `detector` is the model before
+// the prior.
+fn observeBones(camera: u64[], pixels: u64[], confidence: u64[], detector: u64[], contact: u8[], fps: f64, mut model: u64[], mut target: u64[], mut ratios: u64[], mut offsets: u64[]) -> Result<f64> {
+    level = array(model.len)
+    lean = solvefit.levelModel(model, solvefit.BODY, camera, contact, fps, mut level)?
+    middle = array(model.len)
+    for i in 0..model.len {
+        model[i] = level[i]
+        if i % 3 == 2 { target[i] = level[i] }
+        middle[i] = floatBits((fromBits(level[i]) + fromBits(detector[i])) * 0.5)
+    }
+    bones = solvefit.bones()
+    solvefit.measureBones(camera, pixels, confidence, middle, contact, fps, bones, mut ratios)?
+    rest = array(offsets.len)
+    solvefit.restRig(ratios, mut rest, mut offsets)?
+    return success(lean)
+}
+
+// Fits the actor's own proportions. `transfer` gets the direction of every bone, and
+// `pixels` where the joints land in the picture.
+fn fitActor(target: u64[], confidence: u64[], model: u64[], contact: u8[], inference: u64[], camera: u64[], motions: u64[], shape: u64[], style: solvefit.Style, view: solvefit.View, mut transfer: u64[], mut pixels: u64[], mut report: vector) -> Result<bool> {
+    n = confidence[0]
+    none = array(0)
+    source = array(target.len)
+    solvefit.fit(target, confidence, model, contact, inference, camera, shape, none, style, mut source)?
+    bones = solvefit.bones()
+    for f in 0..n {
+        b = f * solvefit.BODY
+        for k in 0..solvefit.BONES { rig.put(mut transfer, f * solvefit.BONES + k, rig.unit(vec.sub(rig.at(source, b + bones[2 * k + 1]), rig.at(source, b + bones[2 * k])))) }
+    }
+    flat = array(pixels.len)
+    if camera.len > 0 {
+        world = array(source.len)
+        for i in 0..source.len / 3 { rig.put(mut world, i, vec.add(solvecamera.toFloor(camera, rig.at(source, i)), vec.V3(0.0, solvecamera.lensHeight(camera), 0.0))) }
+        solvecamera.project(camera, world, mut flat)?
+    } else {
+        seen = flatPixels(source, view)
+        for i in 0..seen.len { flat[i] = seen[i] }
+    }
+    toPicture(motions, flat, mut pixels)?
+    shown = roundAll(pixels, 1.0e3)
+    keep(mut report, Part.ActorPixels, shown)
+    joints = roundAll(source, 1.0e6)
+    keep(mut report, Part.ActorJoints, joints)
+    ratios = roundAll(shape, 1.0e5)
+    keep(mut report, Part.ActorRatios, ratios)
+    return success(true)
+}
+
+// Moves pixels of the 18 joints back to the picture, when the background was steadied.
+fn toPicture(motions: u64[], pixels: u64[], mut out: u64[]) -> Result<bool> {
+    if motions.len > 0 { return solvecamera.restore(motions, pixels, solvefit.BODY, mut out) }
+    for i in 0..pixels.len { out[i] = pixels[i] }
+    return success(true)
+}
+
+// Projects the first 18 joints of a pose that has been moved down by `shift`.
+fn project(p: u64[], camera: u64[], view: solvefit.View, shift: f64, mut out: u64[]) -> Result<bool> {
+    n = p.len / (3 * rig.JOINTS)
+    body = array(3 * n * solvefit.BODY)
+    for i in 0..n * solvefit.BODY {
+        v = rig.at(p, i / solvefit.BODY * rig.JOINTS + i % solvefit.BODY)
+        if camera.len == 0 { v.y = v.y + shift }
+        rig.put(mut body, i, v)
+    }
+    if camera.len > 0 { return solvecamera.project(camera, body, mut out) }
+    flat = flatPixels(body, view)
+    for i in 0..flat.len { out[i] = flat[i] }
+    return success(true)
+}
+
+// Moves the picture by the median error of what was clearly seen, since planting the feet
+// has moved the body. Returns how far.
+fn recenter(mut pixels: u64[], seen: u64[], confidence: u64[]) -> solvecamera.Pair {
+    shown = solvefit.landmarks()
+    dx = vector()
+    dy = vector()
+    for f in 0..confidence[0] {
+        for k in 0..solvefit.BONES {
+            i = f * solvefit.BODY + shown[2 * k]
+            if linalg.get(confidence, f, shown[2 * k]) > 0.65 {
+                push(mut dx, floatBits(fromBits(seen[2 * i]) - fromBits(pixels[2 * i])))
+                push(mut dy, floatBits(fromBits(seen[2 * i + 1]) - fromBits(pixels[2 * i + 1])))
+            }
+        }
+    }
+    if dx.len == 0 { return solvecamera.Pair(0.0, 0.0) }
+    xs = rig.list(dx)
+    ys = rig.list(dy)
+    by = solvecamera.Pair(rigsignal.median(xs), rigsignal.median(ys))
+    for i in 0..pixels.len / 2 {
+        pixels[2 * i] = floatBits(fromBits(pixels[2 * i]) + by.x)
+        pixels[2 * i + 1] = floatBits(fromBits(pixels[2 * i + 1]) + by.y)
+    }
+    return by
+}
+
+// Keeps the median and the 90th percentile of how far joints are from where they were seen.
+fn keepError(mut report: vector, part: Part, pixels: u64[], seen: u64[], confidence: u64[]) -> Result<bool> {
+    shown = solvefit.landmarks()
+    errors = vector()
+    for f in 0..confidence[0] {
+        for k in 0..solvefit.BONES {
+            i = f * solvefit.BODY + shown[2 * k]
+            if linalg.get(confidence, f, shown[2 * k]) >= 0.65 {
+                push(mut errors, floatBits(rig.hypot(fromBits(pixels[2 * i]) - fromBits(seen[2 * i]), fromBits(pixels[2 * i + 1]) - fromBits(seen[2 * i + 1]))))
+            }
+        }
+    }
+    if errors.len == 0 { return failure(solvepose.DEGENERATE) }
+    all = rig.list(errors)
+    out = array(3)
+    out[0] = floatBits(rigsignal.median(all))
+    out[1] = floatBits(rigsignal.percentile(all, 90.0))
+    out[2] = all.len
+    keep(mut report, part, out)
+    return success(true)
+}
+
+// Solves the fingers of the hands that can be trusted. `hands` and `seen` are those of
+// package righand.
+fn solveHands(hands: u64[], seen: u8[], edits: vector, rejected: vector, merged: vector, camera: u64[], motions: u64[], fps: f64, mut g: u64[], mut bends: u64[], mut valid: u8[]) -> Result<bool> {
+    righand.check(hands, seen, valid.len / 2)?
+    own = rig.copy(hands)
+    there = heap(seen.len)
+    for i in 0..seen.len { there[i] = seen[i] }
+    for k in 0..2 * rejected.len { there[2 * rejected[k / 2] + k % 2] = 0 }
+    for k in 0..2 * merged.len { there[2 * merged[k / 2] + k % 2] = 0 }
+    righand.exchange(mut own, mut there, edits)
+    level = rig.still()
+    if camera.len > 0 { level = solvecamera.level(camera) }
+    return righand.solve(own, there, mut g, fps, level, motions, mut bends, mut valid)
+}
+
+// ---- character/solve/direct.blood ----
+
+// Rebuilds a take. `p` and `g` get 22 points and turns for each frame, and `report`, which
+// starts empty, the parts above.
+//   marks         33 marks for each frame, as package rigmarks has them
+//   hands, seen   the hands of package righand
+//   edits         exchanges of package rigmarks
+//   motions       from solvecamera.background, for a camera that moves
+//   calibration   from solvecamera.calibration, for a camera that does not
+//   provider      the name of what made `prior`, or ""
+//   prior         a point relative to the pelvis for each of the 18 joints of each frame
+fn reconstruct(c: solvefit.Capture, raw: u64[], hands: u64[], seen: u8[], edits: vector, motions: u64[], calibration: u64[], provider: string, prior: u64[], options: u64, mut p: u64[], mut g: u64[], mut report: vector) -> Result<bool> {
+    if report.len != 0 { return failure("a report starts in an empty list") }
+    n = raw[0]
+    if p.len != 3 * n * rig.JOINTS || g.len != 4 * n * rig.JOINTS { return failure("pose and rotation buffers must be frames x 22") }
+    hasCamera = calibration.len > 0
+    if hasCamera && motions.len > 0 { return failure("choose either a fixed camera or a background track") }
+    begin(mut report)
+    count = n * solvefit.BODY
+    marks = rig.marks(n, raw[1])
+    good = heap(n)
+    inside = heap(33 * n)
+    review = vector()
+    swaps = vector()
+    rejected = vector()
+    legs = vector()
+    arms = vector()
+    solvefit.observe(c, raw, edits, motions, mut marks, mut good, mut inside, mut review, mut swaps, mut rejected, mut legs, mut arms)?
+    target = array(3 * count)
+    model = array(3 * count)
+    confidence = linalg.matrix(n, solvefit.BODY)
+    trust = linalg.matrix(n, solvefit.BODY)
+    view = solvefit.targets(c, marks, good, mut target, mut confidence, mut model, mut trust)?
+    inference = when(c.rapid, trust)
+    if asks(options, OBSERVED) && (!hasCamera || asks(options, ACTOR)) { return failure("observed proportions require --camera and replace --actor") }
+    body = asks(options, BODY) || asks(options, REFINE)
+    grounded = asks(options, GROUNDED) || asks(options, BALLISTIC)
+    steady = asks(options, STEADY) || body || asks(options, OBSERVED) || c.rapid
+    fps = f64(c.fps)
+    detector = rig.copy(model)
+    applyPrior(provider, prior, mut model, mut target)?
+    lens = array(solvecamera.CAMERA)
+    if hasCamera { solvecamera.camera(calibration, c.width, c.height, mut lens)? }
+    camera = when(hasCamera, lens)
+    pixels = flatPixels(target, view)
+
+    // Contacts.
+    standing = grounded || hasCamera || asks(options, PATCHES)
+    contact = heap(2 * n)
+    score = array(2 * n)
+    air = array(n)
+    masks = solvefloor.masks(n)
+    pads = heap(2 * n)
+    padPitch = array(2 * n)
+    pushed = array(2 * n)
+    tucked = false
+    released = false
+    if standing {
+        solveground.detect(marks, view.scale, inside, fps, camera, body, c.rapid, mut contact, mut score, mut air)?
+        if c.rapid && !asks(options, PATCHES) && !hasCamera {
+            released = locomotionrapid.pushOff(marks, view.scale, inside, contact, fps, mut pushed)
+            for f in 0..n {
+                if released && (fromBits(pushed[2 * f]) != 0.0 || fromBits(pushed[2 * f + 1]) != 0.0) { air[f] = 0 }
+            }
+        }
+        if asks(options, PATCHES) {
+            found = solvefloor.detect(marks, inside, view.scale, fps)
+            for i in 0..masks.len { masks[i] = found[i] }
+            tucked = rigfoot.tucked(marks, inside, view.scale, fps, masks, mut pads, mut padPitch)
+            reconcile(mut masks, mut contact, mut air, hasCamera)
+        }
+    }
+
+    // Proportions.
+    offsets = rig.offsets()
+    ratios = array(solvefit.BONES)
+    if asks(options, OBSERVED) {
+        lean = observeBones(camera, pixels, confidence, detector, contact, fps, mut model, mut target, mut ratios, mut offsets)?
+        keep(mut report, Part.Ratios, ratios)
+        shown = array(63)
+        for i in 0..63 { shown[i] = offsets[i] }
+        keep(mut report, Part.Offsets, shown)
+        one = array(1)
+        one[0] = floatBits(lean)
+        keep(mut report, Part.Lean, one)
+    }
+    shape = array(solvefit.BONES)
+    if asks(options, ACTOR) {
+        measured = rig.copy(target)
+        if hasCamera { locomotion.measure(camera, pixels, target, contact, fps, rig.SOLE, mut measured)? }
+        bones = solvefit.bones()
+        locomotionlimb.proportions(bones, measured, model, confidence, mut shape)
+    }
+    if hasCamera {
+        for i in 0..count {
+            target[3 * i] = pixels[2 * i]
+            target[3 * i + 1] = pixels[2 * i + 1]
+        }
+    }
+
+    // The fit.
+    guide = array(3 * n * solvefit.BONES)
+    actorPixels = array(2 * count)
+    if asks(options, ACTOR) { fitActor(target, confidence, model, contact, inference, camera, motions, shape, solvefit.Style(fps, steady, false, false), view, mut guide, mut actorPixels, mut report)? }
+    transfer = when(asks(options, ACTOR), guide)
+    kept = when(asks(options, OBSERVED), ratios)
+    q = array(3 * count)
+    solvefit.fit(target, confidence, model, contact, inference, camera, kept, transfer, solvefit.Style(fps, steady, body, asks(options, OBSERVED)), mut q)?
+    if body { locomotionlimb.limitBends(mut q, n, fps)? }
+    solvepose.build(q, confidence, marks, offsets, solvepose.Style(fps, steady, body, asks(options, REFINE)), mut p, mut g)?
+
+    // The floor.
+    shift = 0.0
+    if standing {
+        bend = linalg.matrix(n, 2)
+        sure = linalg.matrix(n, 2)
+        if hasCamera && body { locomotion.legBends(marks, fps, mut bend, mut sure) }
+        flexion = when(hasCamera && body, bend)
+        flexionTrust = when(hasCamera && body, sure)
+        pitch = when(tucked, padPitch)
+        release = when(released, pushed)
+        padSize = 0
+        if tucked { padSize = pads.len }
+        toePads = heap(padSize)
+        for i in 0..padSize { toePads[i] = pads[i] }
+        directions = solveground.soleDirections(marks, view.scale, inside, camera)
+        soles = array(2 * solveground.SOLE_WORDS * n)
+        toes = heap(2 * n)
+        planted = solveground.plant(mut p, mut g, mut contact, mut masks, air, directions, solveground.Style(fps, steady, body && hasCamera), camera, toePads, pitch, release, flexion, flexionTrust, offsets, mut soles, mut toes)?
+        shift = planted.shift
+        if asks(options, PATCHES) {
+            patches = vector()
+            runs = vector()
+            solvefloor.report(p, g, masks, mut patches, mut runs)
+            keepList(mut report, Part.Patches, patches)
+            keepList(mut report, Part.PatchRuns, runs)
+        }
+        clearance = planted.clearance
+        if asks(options, BALLISTIC) {
+            held = locomotionflight.supported(contact, toes, masks)
+            flight = fall(mut p, g, held, mut soles, marks, inside, view.scale, fps, mut report)?
+            clearance = flight.clearance
+        }
+        ground = array(4)
+        ground[0] = planted.supported
+        ground[1] = floatBits(planted.travel)
+        ground[2] = floatBits(clearance)
+        if planted.calibrated { ground[3] = 1 }
+        keep(mut report, Part.Ground, ground)
+        keepFlags(mut report, Part.Contacts, contact)
+        scores = solveground.roundedScores(score)
+        keep(mut report, Part.Scores, scores)
+        keep(mut report, Part.Soles, soles)
+        if tucked || released { keepFlags(mut report, Part.Toes, toes) }
+    } else {
+        ankles = array(2 * n)
+        for i in 0..2 * n { ankles[i] = p[3 * (i / 2 * rig.JOINTS + solveground.footJoint(i % 2)) + 1] }
+        shift = rigsignal.percentile(ankles, 2.0) - rig.SOLE
+        for i in 0..n * rig.JOINTS { p[3 * i + 1] = floatBits(fromBits(p[3 * i + 1]) - shift) }
+    }
+    for f in 0..n {
+        hips = rig.at(p, f * rig.JOINTS)
+        rig.put(mut p, f * rig.JOINTS + 18, vec.V3(hips.x, 0.0, hips.z))
+        rig.put(mut p, f * rig.JOINTS + 21, vec.V3(hips.x, 0.0, hips.z))
+    }
+
+    // How well it fits.
+    landed = array(pixels.len)
+    project(p, camera, view, shift, mut landed)?
+    if c.rapid && !hasCamera && standing {
+        by = recenter(mut landed, pixels, confidence)
+        view.originX = view.originX + by.x
+        view.originY = view.originY - by.y
+    }
+    there = array(pixels.len)
+    toPicture(motions, pixels, mut there)?
+    final = array(pixels.len)
+    toPicture(motions, landed, mut final)?
+    keepError(mut report, Part.Error, final, there, confidence)?
+    if asks(options, ACTOR) { keepError(mut report, Part.ActorError, actorPixels, there, confidence)? }
+    for i in 0..n * rig.JOINTS {
+        t = rig.turnAt(g, i)
+        if !(num.abs(t.x * t.x + t.y * t.y + t.z * t.z + t.w * t.w - 1.0) <= 2.0e-5) { return failure(solvepose.DEGENERATE) }
+    }
+
+    // Hands.
+    applied = vector()
+    for w in edits { push(mut applied, w) }
+    for w in swaps { push(mut applied, w) }
+    hasHands = seen.len > 0
+    bends = array(3 * righand.JOINTS * n)
+    valid = heap(2 * n)
+    if hasHands { solveHands(hands, seen, applied, rejected, arms, camera, motions, fps, mut g, mut bends, mut valid)? }
+    if solvefloor.anyPresent(masks) { solvefloor.brace(p, mut g, masks, mut bends) }
+    if hasHands {
+        if asks(options, REFINE) {
+            rolls = array(2 * n)
+            twists = array(2 * rigforearm.SUMMARY_WORDS)
+            rigforearm.apply(p, mut g, valid, fps, mut rolls, mut twists)?
+            keep(mut report, Part.Rolls, rolls)
+            keep(mut report, Part.Twists, twists)
+        }
+        keepFlags(mut report, Part.HandSeen, valid)
+        fingers = roundAll(bends, 1.0e6)
+        keep(mut report, Part.Fingers, fingers)
+    }
+    if body {
+        left = array(n)
+        right = array(n)
+        locomotionlimb.effort(p, fps, mut left, mut right)
+        keep(mut report, Part.LeftEffort, left)
+        keep(mut report, Part.RightEffort, right)
+    }
+
+    head = array(6)
+    head[0] = n
+    head[1] = c.fps
+    head[2] = c.width
+    head[3] = c.height
+    head[4] = options
+    if steady { head[4] = options | STEADY }
+    if c.rapid { head[5] = 1 }
+    keep(mut report, Part.Shape, head)
+    if !hasCamera {
+        flat = array(3)
+        flat[0] = floatBits(view.scale)
+        flat[1] = floatBits(view.originX)
+        flat[2] = floatBits(0.0 - view.originY - shift * view.scale)
+        keep(mut report, Part.View, flat)
+    }
+    shownPixels = roundAll(final, 1.0e3)
+    keep(mut report, Part.Pixels, shownPixels)
+    sureness = array(count)
+    for i in 0..count { sureness[i] = round(fromBits(confidence[2 + i]), 1.0e4) }
+    keep(mut report, Part.Confidence, sureness)
+    keepList(mut report, Part.Review, review)
+    keepList(mut report, Part.Swaps, applied)
+    if c.rapid {
+        found = vector()
+        push(mut found, view.bridged)
+        for w in swaps { push(mut found, w) }
+        keepList(mut report, Part.Recovered, found)
+        keepList(mut report, Part.Rejected, rejected)
+        keepList(mut report, Part.MergedLegs, legs)
+        keepList(mut report, Part.MergedArms, arms)
+    }
+    if motions.len > 0 { keep(mut report, Part.Motions, motions) }
+    if hasCamera { keep(mut report, Part.Camera, calibration) }
+    return success(true)
+}

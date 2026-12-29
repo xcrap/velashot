@@ -1,0 +1,748 @@
+// Signal filters, interpolation, statistics and whole-take smoothing for poses.
+// Ports character/rig/signal.blood and character/rig/temporal.blood, which match numpy and
+// scipy. A list is a `u64[]` of doubles, and a table is a linalg matrix with one row for
+// each frame. See package rig for points, turns, masks and marks.
+import linalg
+import num
+import rig
+import vec
+
+// ---- character/rig/signal.blood ----
+
+// How a filter reads past an end. Nearest repeats the last value, and Reflect gives
+// d c b a | a b c d | d c b a.
+enum Pad { Nearest, Reflect }
+
+fn padded(i: i64, n: u64, pad: Pad) -> u64 {
+    m = i64(n)
+    if m <= 1 { return 0 }
+    if i >= 0 && i < m { return u64(i) }
+    if pad == Pad.Nearest {
+        if i < 0 { return 0 }
+        return n - 1
+    }
+    period = m * 2
+    r = i % period
+    if r < 0 { r = r + period }
+    if r < m { return u64(r) }
+    return u64(period - 1 - r)
+}
+
+fn value(xs: u64[], i: u64) -> f64 {
+    return fromBits(xs[i])
+}
+
+fn lowest(xs: u64[]) -> f64 {
+    low = fromBits(xs[0])
+    for x in xs {
+        if fromBits(x) < low { low = fromBits(x) }
+    }
+    return low
+}
+
+fn highest(xs: u64[]) -> f64 {
+    high = fromBits(xs[0])
+    for x in xs {
+        if fromBits(x) > high { high = fromBits(x) }
+    }
+    return high
+}
+
+fn sum(xs: u64[]) -> f64 {
+    total = 0.0
+    for x in xs { total = total + fromBits(x) }
+    return total
+}
+
+// Scipy's gaussian_filter1d, cut off at four sigma.
+fn gaussian(xs: u64[], sigma: f64, pad: Pad) -> u64[] {
+    n = xs.len
+    out = rig.copy(xs)
+    if n < 2 || !(sigma > 0.0) { return move out }
+    radius = u64(4.0 * sigma + 0.5)
+    if radius == 0 { return move out }
+    kernel = array(radius + 1)
+    k2 = -0.5 / (sigma * sigma)
+    total = 0.0
+    // Added from the far end inwards and out again, as upstream does.
+    for i in 0..2 * radius + 1 {
+        d = radius - i
+        if i > radius { d = i - radius }
+        w = num.exp(f64(d * d) * k2)
+        kernel[d] = floatBits(w)
+        total = total + w
+    }
+    for mut k in kernel { k = floatBits(fromBits(k) / total) }
+    for i in 0..n {
+        acc = fromBits(xs[i]) * fromBits(kernel[0])
+        at = i64(i)
+        for k in 1..radius + 1 {
+            left = fromBits(xs[padded(at - i64(k), n, pad)])
+            acc = acc + (left + fromBits(xs[padded(at + i64(k), n, pad)])) * fromBits(kernel[k])
+        }
+        out[i] = floatBits(acc)
+    }
+    return move out
+}
+
+// One column of a table as a list.
+fn column(m: u64[], c: u64) -> u64[] {
+    out = array(m[0])
+    linalg.columnInto(m, c, mut out)
+    return move out
+}
+
+// The gaussian of every column.
+fn gaussianColumns(m: u64[], sigma: f64, pad: Pad) -> u64[] {
+    out = linalg.matrix(m[0], m[1])
+    for c in 0..m[1] {
+        one = column(m, c)
+        f = gaussian(one, sigma, pad)
+        linalg.setColumn(mut out, c, f)
+    }
+    return move out
+}
+
+// Scipy's uniform_filter1d.
+fn uniform(xs: u64[], size: u64, pad: Pad) -> u64[] {
+    n = xs.len
+    out = rig.copy(xs)
+    if n == 0 || size <= 1 { return move out }
+    inv = 1.0 / f64(size)
+    half = i64(size / 2)
+    for i in 0..n {
+        acc = 0.0
+        for k in 0..size { acc = acc + fromBits(xs[padded(i64(i) + i64(k) - half, n, pad)]) }
+        out[i] = floatBits(acc * inv)
+    }
+    return move out
+}
+
+// Doubles in rising order.
+fn arrange(mut xs: u64[]) {
+    top = 1 << 63
+    for mut x in xs {
+        if x >= top { x = ~x } else { x = x | top }
+    }
+    sort(mut xs)
+    for mut x in xs {
+        if x >= top { x = x ^ top } else { x = ~x }
+    }
+}
+
+// Numpy's percentile, for q from 0 to 100.
+fn percentile(xs: u64[], q: f64) -> f64 {
+    if xs.len == 0 { return 0.0 }
+    s = rig.copy(xs)
+    arrange(mut s)
+    if s.len == 1 { return fromBits(s[0]) }
+    pos = num.clamp(q, 0.0, 100.0) / 100.0 * f64(s.len - 1)
+    low = u64(pos)
+    high = low
+    if low + 1 < s.len { high = low + 1 }
+    a = fromBits(s[low])
+    return a + (pos - f64(low)) * (fromBits(s[high]) - a)
+}
+
+fn median(xs: u64[]) -> f64 {
+    return percentile(xs, 50.0)
+}
+
+// Scipy's percentile_filter with the nearest edge.
+fn percentileFilter(xs: u64[], percent: f64, size: u64) -> u64[] {
+    n = xs.len
+    out = rig.copy(xs)
+    if n == 0 || size <= 1 { return move out }
+    p = percent
+    if p < 0.0 { p = p + 100.0 }
+    pick = u64(num.clamp(num.floor(p * f64(size - 1) / 100.0 + 0.5), 0.0, f64(size - 1)))
+    window = array(size)
+    half = i64(size / 2)
+    for i in 0..n {
+        for k in 0..size { window[k] = xs[padded(i64(i) + i64(k) - half, n, Pad.Nearest)] }
+        arrange(mut window)
+        out[i] = window[pick]
+    }
+    return move out
+}
+
+// How far each entry is from the nearest zero of the mask.
+fn distances(mask: u8[]) -> u64[] {
+    n = mask.len
+    out = array(n)
+    d = f64(n + 1)
+    for i in 0..n {
+        if mask[i] == 0 { d = 0.0 } else { d = d + 1.0 }
+        out[i] = floatBits(d)
+    }
+    d = f64(n + 1)
+    for back in 0..n {
+        i = n - 1 - back
+        if mask[i] == 0 { d = 0.0 } else { d = d + 1.0 }
+        if d < fromBits(out[i]) { out[i] = floatBits(d) }
+    }
+    return move out
+}
+
+// Numpy's unwrap.
+fn unwrap(xs: u64[], period: f64) -> u64[] {
+    out = rig.copy(xs)
+    half = 0.5 * period
+    shift = 0.0
+    for i in 1..xs.len {
+        d = fromBits(xs[i]) - fromBits(xs[i - 1])
+        m = rig.wrap(d + half, period) - half
+        if m == 0.0 - half && d > 0.0 { m = half }
+        if num.abs(d) >= half { shift = shift + (m - d) }
+        out[i] = floatBits(fromBits(xs[i]) + shift)
+    }
+    return move out
+}
+
+// The knot at or before x, for x inside the knots.
+fn interval(xp: u64[], x: f64) -> u64 {
+    low = 0
+    high = xp.len - 1
+    while high - low > 1 {
+        mid = (low + high) / 2
+        if fromBits(xp[mid]) <= x { low = mid } else { high = mid }
+    }
+    return low
+}
+
+// Numpy's interp at one x.
+fn interpAt(x: f64, xp: u64[], fp: u64[]) -> f64 {
+    m = xp.len
+    if m == 0 || fp.len == 0 { return 0.0 }
+    if x <= fromBits(xp[0]) || m == 1 { return fromBits(fp[0]) }
+    if x >= fromBits(xp[m - 1]) { return fromBits(fp[m - 1]) }
+    k = interval(xp, x)
+    span = fromBits(xp[k + 1]) - fromBits(xp[k])
+    t = 0.0
+    if span != 0.0 { t = (x - fromBits(xp[k])) / span }
+    return fromBits(fp[k]) + t * (fromBits(fp[k + 1]) - fromBits(fp[k]))
+}
+
+fn interp(x: u64[], xp: u64[], fp: u64[]) -> u64[] {
+    out = array(x.len)
+    for i in 0..x.len { out[i] = floatBits(interpAt(fromBits(x[i]), xp, fp)) }
+    return move out
+}
+
+// Numpy's gradient: central differences inside and one-sided ones at the ends.
+fn gradient(xs: u64[], dt: f64) -> u64[] {
+    n = xs.len
+    out = array(n)
+    if n < 2 { return move out }
+    out[0] = floatBits((fromBits(xs[1]) - fromBits(xs[0])) / dt)
+    out[n - 1] = floatBits((fromBits(xs[n - 1]) - fromBits(xs[n - 2])) / dt)
+    k = 0.5 / dt
+    for i in 1..n - 1 { out[i] = floatBits((fromBits(xs[i + 1]) - fromBits(xs[i - 1])) * k) }
+    return move out
+}
+
+// A derivative of the polynomial with these coefficients, lowest power first.
+fn polynomial(c: u64[], t: f64, derivative: u64, delta: f64) -> f64 {
+    acc = 0.0
+    power = 1.0
+    for k in derivative..c.len {
+        factor = 1.0
+        for j in 0..derivative { factor = factor * f64(k - j) }
+        acc = acc + fromBits(c[k]) * factor * power
+        power = power * t
+    }
+    scale = 1.0
+    for i in 0..derivative { scale = scale * delta }
+    return acc / scale
+}
+
+fn solved(p: linalg.Problem) -> Result<bool> {
+    if p == linalg.Problem.None { return success(true) }
+    return failure(linalg.reason(p))
+}
+
+// Scipy's savgol_filter with mode "interp". `out` has the length of xs. A window longer
+// than the list shrinks to the largest odd one.
+fn savgol(xs: u64[], window: u64, order: u64, derivative: u64, delta: f64, mut out: u64[]) -> Result<bool> {
+    n = xs.len
+    if out.len != n { return failure(linalg.reason(linalg.Problem.Shape)) }
+    if n == 0 { return success(true) }
+    w = window
+    if window > n {
+        w = n
+        if n % 2 == 0 { w = n - 1 }
+    }
+    if w <= order || w % 2 == 0 { return failure(linalg.reason(linalg.Problem.Shape)) }
+    p = order + 1
+    half = w / 2
+    v = linalg.matrix(w, p)
+    for i in 0..w {
+        t = f64(i) - f64(half)
+        power = 1.0
+        for k in 0..p {
+            linalg.put(mut v, i, k, power)
+            power = power * t
+        }
+    }
+    fit = linalg.matrix(p, w)
+    solved(linalg.pseudoinverse(v, -1.0, mut fit))?
+    factor = 1.0
+    scale = 1.0
+    for j in 1..derivative + 1 {
+        factor = factor * f64(j)
+        scale = scale * delta
+    }
+    for i in half..n - half {
+        acc = 0.0
+        if derivative < p {
+            for k in 0..w { acc = acc + linalg.get(fit, derivative, k) * fromBits(xs[i + k - half]) }
+        }
+        out[i] = floatBits(acc * (factor / scale))
+    }
+    left = array(w)
+    right = array(w)
+    for k in 0..w {
+        left[k] = xs[k]
+        right[k] = xs[n - w + k]
+    }
+    cl = linalg.apply(fit, left)
+    cr = linalg.apply(fit, right)
+    for i in 0..half {
+        out[i] = floatBits(polynomial(cl, f64(i) - f64(half), derivative, delta))
+        out[n - half + i] = floatBits(polynomial(cr, f64(i + 1), derivative, delta))
+    }
+    return success(true)
+}
+
+fn edgeSlope(h0: f64, h1: f64, m0: f64, m1: f64) -> f64 {
+    d = ((2.0 * h0 + h1) * m0 - h0 * m1) / (h0 + h1)
+    if d * m0 <= 0.0 { return 0.0 }
+    if m0 * m1 <= 0.0 && num.abs(d) > 3.0 * num.abs(m0) { return 3.0 * m0 }
+    return d
+}
+
+// Scipy's PchipInterpolator: a cubic through the knots that never overshoots them.
+fn pchip(xp: u64[], yp: u64[], x: u64[]) -> u64[] {
+    m = xp.len
+    if m < 2 { return interp(x, xp, yp) }
+    h = array(m - 1)
+    s = array(m - 1)
+    for k in 0..m - 1 {
+        h[k] = floatBits(fromBits(xp[k + 1]) - fromBits(xp[k]))
+        s[k] = floatBits((fromBits(yp[k + 1]) - fromBits(yp[k])) / fromBits(h[k]))
+    }
+    d = array(m)
+    if m == 2 {
+        d[0] = s[0]
+        d[1] = s[0]
+    } else {
+        for k in 1..m - 1 {
+            before = fromBits(s[k - 1])
+            after = fromBits(s[k])
+            if before * after > 0.0 {
+                w1 = 2.0 * fromBits(h[k]) + fromBits(h[k - 1])
+                w2 = fromBits(h[k]) + 2.0 * fromBits(h[k - 1])
+                d[k] = floatBits((w1 + w2) / (w1 / before + w2 / after))
+            }
+        }
+        d[0] = floatBits(edgeSlope(fromBits(h[0]), fromBits(h[1]), fromBits(s[0]), fromBits(s[1])))
+        d[m - 1] = floatBits(edgeSlope(fromBits(h[m - 2]), fromBits(h[m - 3]), fromBits(s[m - 2]), fromBits(s[m - 3])))
+    }
+    out = array(x.len)
+    for i in 0..x.len {
+        xi = fromBits(x[i])
+        k = 0
+        if xi >= fromBits(xp[m - 1]) {
+            k = m - 2
+        } else if xi > fromBits(xp[0]) {
+            k = interval(xp, xi)
+        }
+        g = fromBits(h[k])
+        t = (xi - fromBits(xp[k])) / g
+        t2 = t * t
+        t3 = t2 * t
+        a = (2.0 * t3 - 3.0 * t2 + 1.0) * fromBits(yp[k]) + (t3 - 2.0 * t2 + t) * g * fromBits(d[k])
+        out[i] = floatBits(a + (3.0 * t2 - 2.0 * t3) * fromBits(yp[k + 1]) + (t3 - t2) * g * fromBits(d[k + 1]))
+    }
+    return move out
+}
+
+// The lowest value between a peak and the first higher value on one side of it.
+fn basin(xs: u64[], peak: u64, forward: bool) -> f64 {
+    top = fromBits(xs[peak])
+    low = top
+    if forward {
+        for i in peak + 1..xs.len {
+            x = fromBits(xs[i])
+            if x > top { return low }
+            if x < low { low = x }
+        }
+        return low
+    }
+    for back in 0..peak {
+        x = fromBits(xs[peak - 1 - back])
+        if x > top { return low }
+        if x < low { low = x }
+    }
+    return low
+}
+
+// Scipy's find_peaks: appends the index of every local maximum that stands out by
+// `prominence` and is not within `apart` samples of a higher one.
+fn peaks(xs: u64[], prominence: f64, apart: f64, mut out: vector) {
+    n = xs.len
+    found = vector()
+    i = 1
+    while i + 1 < n {
+        next = i + 1
+        if fromBits(xs[i - 1]) < fromBits(xs[i]) {
+            ahead = i + 1
+            while ahead < n && fromBits(xs[ahead]) == fromBits(xs[i]) { ahead = ahead + 1 }
+            if ahead < n && fromBits(xs[ahead]) < fromBits(xs[i]) {
+                peak = (i + ahead - 1) / 2
+                base = num.max(basin(xs, peak, false), basin(xs, peak, true))
+                if fromBits(xs[peak]) - base >= prominence { push(mut found, peak) }
+                next = ahead
+            }
+        }
+        i = next
+    }
+    m = found.len
+    gap = u64(num.ceil(apart))
+    if gap <= 1 || m <= 1 {
+        for p in found { push(mut out, p) }
+        return
+    }
+    // The highest first. Equal ones keep their order.
+    order = array(m)
+    for a in 0..m {
+        b = a
+        while b > 0 && fromBits(xs[found[order[b - 1]]]) < fromBits(xs[found[a]]) {
+            order[b] = order[b - 1]
+            b = b - 1
+        }
+        order[b] = a
+    }
+    gone = heap(m)
+    for a in order {
+        if gone[a] == 0 {
+            for b in 0..m {
+                if b != a && gone[b] == 0 {
+                    d = found[a] - found[b]
+                    if found[b] > found[a] { d = found[b] - found[a] }
+                    if d < gap { gone[b] = 1 }
+                }
+            }
+        }
+    }
+    for a in 0..m {
+        if gone[a] == 0 { push(mut out, found[a]) }
+    }
+}
+
+// Twice the signed area of a corner, from three points of a list of x, y pairs.
+fn corner(p: u64[], o: u64, a: u64, b: u64) -> f64 {
+    ox = fromBits(p[2 * o])
+    oy = fromBits(p[2 * o + 1])
+    return (fromBits(p[2 * a]) - ox) * (fromBits(p[2 * b + 1]) - oy) - (fromBits(p[2 * a + 1]) - oy) * (fromBits(p[2 * b]) - ox)
+}
+
+// Appends the convex hull of x, y pairs counterclockwise, as pairs. Points on one line
+// give fewer than three.
+fn hull(points: u64[], mut out: vector) {
+    n = points.len / 2
+    s = rig.copy(points)
+    for i in 1..n {
+        x = fromBits(s[2 * i])
+        y = fromBits(s[2 * i + 1])
+        j = i
+        while j > 0 && (fromBits(s[2 * j - 2]) > x || (fromBits(s[2 * j - 2]) == x && fromBits(s[2 * j - 1]) > y)) {
+            s[2 * j] = s[2 * j - 2]
+            s[2 * j + 1] = s[2 * j - 1]
+            j = j - 1
+        }
+        s[2 * j] = floatBits(x)
+        s[2 * j + 1] = floatBits(y)
+    }
+    if n <= 1 {
+        for v in s { push(mut out, v) }
+        return
+    }
+    lower = vector()
+    upper = vector()
+    for i in 0..n {
+        while lower.len >= 2 && corner(s, lower[lower.len - 2], lower[lower.len - 1], i) <= 0.0 { pop(mut lower) }
+        push(mut lower, i)
+    }
+    for back in 0..n {
+        i = n - 1 - back
+        while upper.len >= 2 && corner(s, upper[upper.len - 2], upper[upper.len - 1], i) <= 0.0 { pop(mut upper) }
+        push(mut upper, i)
+    }
+    for k in 0..lower.len - 1 {
+        push(mut out, s[2 * lower[k]])
+        push(mut out, s[2 * lower[k] + 1])
+    }
+    for k in 0..upper.len - 1 {
+        push(mut out, s[2 * upper[k]])
+        push(mut out, s[2 * upper[k] + 1])
+    }
+}
+
+// ---- character/rig/temporal.blood ----
+//
+// Filters over a whole take that do not lag. They solve band systems.
+
+fn stencil1() -> u64[] {
+    s = array(2)
+    s[0] = floatBits(-1.0)
+    s[1] = floatBits(1.0)
+    return move s
+}
+
+fn stencil2() -> u64[] {
+    s = array(3)
+    s[0] = floatBits(1.0)
+    s[1] = floatBits(-2.0)
+    s[2] = floatBits(1.0)
+    return move s
+}
+
+fn stencil3() -> u64[] {
+    s = array(4)
+    s[0] = floatBits(-1.0)
+    s[1] = floatBits(3.0)
+    s[2] = floatBits(-3.0)
+    s[3] = floatBits(1.0)
+    return move s
+}
+
+// Adds `weight` times the square of a difference stencil to a band system.
+fn addDifferences(mut h: u64[], stencil: u64[], weight: f64) -> Result<bool> {
+    n = h[0]
+    k = stencil.len
+    if n < k || weight == 0.0 { return success(true) }
+    for r in 0..n - k + 1 {
+        for p in 0..k {
+            for q in 0..p + 1 {
+                if !linalg.addBand(mut h, r + p, r + q, weight * fromBits(stencil[p]) * fromBits(stencil[q])) {
+                    return failure(linalg.reason(linalg.Problem.Shape))
+                }
+            }
+        }
+    }
+    return success(true)
+}
+
+// A symmetric band matrix times a table.
+fn bandProduct(h: u64[], x: u64[]) -> u64[] {
+    n = h[0]
+    k = h[1]
+    cols = x[1]
+    out = linalg.matrix(n, cols)
+    for i in 0..n {
+        first = 0
+        if i > k { first = i - k }
+        stop = n
+        if i + k + 1 < n { stop = i + k + 1 }
+        for j in first..stop {
+            v = linalg.bandAt(h, i, j)
+            if v != 0.0 {
+                for c in 0..cols {
+                    to = 2 + i * cols + c
+                    out[to] = floatBits(fromBits(out[to]) + v * fromBits(x[2 + j * cols + c]))
+                }
+            }
+        }
+    }
+    return move out
+}
+
+// Spreads the correction from `raw` to the rows of `fixed` where `mask` is one over the
+// rows between them. Those rows come out exact. All three tables have the same shape.
+fn constrain(raw: u64[], fixed: u64[], mask: u8[], fps: f64, mut out: u64[]) -> Result<bool> {
+    n = raw[0]
+    cols = raw[1]
+    if fixed[0] != n || fixed[1] != cols || mask.len != n || out.len != raw.len { return failure(linalg.reason(linalg.Problem.Shape)) }
+    for i in 0..raw.len { out[i] = raw[i] }
+    free = vector()
+    for i in 0..n {
+        if mask[i] != 0 {
+            for c in 0..cols { out[2 + i * cols + c] = fixed[2 + i * cols + c] }
+        } else {
+            push(mut free, i)
+        }
+    }
+    nf = free.len
+    if nf == n || nf == 0 { return success(true) }
+    w1 = 0.095 * fps
+    w2 = 0.078 * fps
+    h = linalg.band(n, 2)
+    for i in 0..n { linalg.addBand(mut h, i, i, 1.0) }
+    one = stencil1()
+    two = stencil2()
+    addDifferences(mut h, one, w1 * w1)?
+    addDifferences(mut h, two, w2 * w2 * w2 * w2)?
+    miss = linalg.minus(out, raw)
+    hr = bandProduct(h, miss)
+    hf = linalg.band(nf, 2)
+    rhs = linalg.matrix(nf, cols)
+    for a in 0..nf {
+        first = 0
+        if a > 2 { first = a - 2 }
+        for b in first..a + 1 {
+            if free[a] - free[b] <= 2 { linalg.addBand(mut hf, a, b, linalg.bandAt(h, free[a], free[b])) }
+        }
+        for c in 0..cols { linalg.put(mut rhs, a, c, 0.0 - linalg.get(hr, free[a], c)) }
+    }
+    delta = linalg.matrix(nf, cols)
+    solved(linalg.solveBandMatrix(hf, rhs, mut delta))?
+    for a in 0..nf {
+        for c in 0..cols { linalg.put(mut out, free[a], c, linalg.get(out, free[a], c) + linalg.get(delta, a, c)) }
+    }
+    return success(true)
+}
+
+// Smooths every column over about `seconds`. A steady speed passes unchanged, because
+// only changes of speed and of acceleration cost.
+fn smooth(values: u64[], fps: f64, seconds: f64, mut out: u64[]) -> Result<bool> {
+    n = values[0]
+    if out.len != values.len { return failure(linalg.reason(linalg.Problem.Shape)) }
+    if n == 0 || values[1] == 0 { return success(true) }
+    t = fps * seconds
+    t2 = 0.65 * t
+    t3 = t * t * t
+    h = linalg.band(n, 3)
+    for i in 0..n { linalg.addBand(mut h, i, i, 1.0) }
+    two = stencil2()
+    three = stencil3()
+    addDifferences(mut h, two, t2 * t2 * t2 * t2)?
+    addDifferences(mut h, three, t3 * t3)?
+    return solved(linalg.solveBandMatrix(h, values, mut out))
+}
+
+// Smooths `dirs` unit directions for each frame and the root's path. The first four are the
+// trunk and get the most. `u` and `root` hold points and are changed in place.
+fn settle(mut u: u64[], dirs: u64, mut root: u64[], fps: f64) -> Result<bool> {
+    n = root.len / 3
+    if u.len != 3 * n * dirs { return failure(linalg.reason(linalg.Problem.Shape)) }
+    trunk = dirs
+    if trunk > 4 { trunk = 4 }
+    limbs = dirs - trunk
+    tm = linalg.matrix(n, trunk * 3)
+    lm = linalg.matrix(n, limbs * 3)
+    rm = linalg.matrix(n, 3)
+    for f in 0..n {
+        for k in 0..3 * trunk { tm[2 + f * trunk * 3 + k] = u[3 * f * dirs + k] }
+        for k in 0..3 * limbs { lm[2 + f * limbs * 3 + k] = u[3 * (f * dirs + trunk) + k] }
+        for k in 0..3 { rm[2 + 3 * f + k] = root[3 * f + k] }
+    }
+    ts = linalg.matrix(n, trunk * 3)
+    ls = linalg.matrix(n, limbs * 3)
+    rs = linalg.matrix(n, 3)
+    smooth(tm, fps, 0.135, mut ts)?
+    smooth(lm, fps, 0.090, mut ls)?
+    smooth(rm, fps, 0.09, mut rs)?
+    for f in 0..n {
+        for d in 0..trunk { rig.put(mut u, f * dirs + d, rig.unit(vec.load(ts, 2 + 3 * (f * trunk + d)))) }
+        for d in 0..limbs { rig.put(mut u, f * dirs + trunk + d, rig.unit(vec.load(ls, 2 + 3 * (f * limbs + d)))) }
+        for k in 0..3 { root[3 * f + k] = rs[2 + 3 * f + k] }
+    }
+    return success(true)
+}
+
+// The roll of an arm from x, y pairs on a circle. A short pair counts for little. It
+// compares a start from the unwrapped angles with a constant one, each solved six times
+// with whole turns reassigned. `out` holds one angle for each pair.
+fn twist(uv: u64[], fps: f64, mut out: u64[]) -> Result<bool> {
+    n = uv.len / 2
+    if out.len != n { return failure(linalg.reason(linalg.Problem.Shape)) }
+    if n == 0 { return success(true) }
+    weight = array(n)
+    phase = array(n)
+    best = 0
+    for i in 0..n {
+        x = fromBits(uv[2 * i])
+        y = fromBits(uv[2 * i + 1])
+        weight[i] = floatBits(x * x + y * y)
+        phase[i] = floatBits(num.atan2(y, x))
+        if x * x + y * y > fromBits(weight[best]) { best = i }
+    }
+    w1 = 0.23 * fps
+    w2 = 0.16 * fps
+    penalty = linalg.band(n, 2)
+    one = stencil1()
+    two = stencil2()
+    addDifferences(mut penalty, one, w1 * w1)?
+    addDifferences(mut penalty, two, w2 * w2 * w2 * w2)?
+    system = rig.copy(penalty)
+    for i in 0..n { linalg.addBand(mut system, i, i, fromBits(weight[i]) + 1.0e-9) }
+    factor = array(system.len)
+    solved(linalg.factorBand(system, mut factor))?
+    open = unwrap(phase, num.tau())
+    theta = linalg.matrix(n, 2)
+    target = linalg.matrix(n, 2)
+    rhs = array(n)
+    found = array(n)
+    for i in 0..n {
+        linalg.put(mut theta, i, 0, fromBits(open[i]))
+        linalg.put(mut theta, i, 1, fromBits(phase[best]))
+    }
+    for pass in 0..6 {
+        for c in 0..2 {
+            for i in 0..n {
+                base = fromBits(phase[i])
+                goal = base + num.tau() * rig.roundEven((linalg.get(theta, i, c) - base) / num.tau())
+                linalg.put(mut target, i, c, goal)
+                rhs[i] = floatBits(fromBits(weight[i]) * goal)
+            }
+            solved(linalg.solveBandFactored(factor, rhs, mut found))?
+            linalg.setColumn(mut theta, c, found)
+        }
+    }
+    bend = bandProduct(penalty, theta)
+    cost0 = 0.0
+    cost1 = 0.0
+    for i in 0..n {
+        t0 = linalg.get(theta, i, 0)
+        t1 = linalg.get(theta, i, 1)
+        d0 = t0 - linalg.get(target, i, 0)
+        d1 = t1 - linalg.get(target, i, 1)
+        cost0 = cost0 + (fromBits(weight[i]) * d0 * d0 + t0 * linalg.get(bend, i, 0))
+        cost1 = cost1 + (fromBits(weight[i]) * d1 * d1 + t1 * linalg.get(bend, i, 1))
+    }
+    pick = 1
+    if cost0 <= cost1 { pick = 0 }
+    linalg.columnInto(theta, pick, mut out)
+    return success(true)
+}
+
+// Turns the head by the line of the ears and the nose where they are visible, and by the
+// turns in `fallback` where they are not. Marks 0, 7 and 8 are the nose and the ears.
+fn aimHead(marks: u64[], fallback: u64[], fps: f64, mut out: u64[]) -> Result<bool> {
+    n = marks[0]
+    if fallback.len != 4 * n || out.len != 4 * n || marks[1] < 9 { return failure(linalg.reason(linalg.Problem.Shape)) }
+    pair = linalg.matrix(n, 6)
+    for f in 0..n {
+        e0 = rig.markPoint(marks, f, 7)
+        e1 = rig.markPoint(marks, f, 8)
+        right = vec.sub(e0, e1)
+        front = vec.sub(rig.markPoint(marks, f, 0), vec.mul(vec.add(e0, e1), 0.5))
+        up = vec.cross(front, right)
+        trust = num.min(rig.mark(marks, f, 0, 5), num.min(rig.mark(marks, f, 7, 5), rig.mark(marks, f, 8, 5)))
+        if !(vec.length(up) > 0.002) { trust = 0.0 }
+        base = rig.turnAt(fallback, f)
+        fx = rig.col(base, 0)
+        fy = rig.col(base, 1)
+        vec.store(mut pair, 2 + 6 * f, vec.add(fx, vec.mul(vec.sub(rig.unit(right), fx), trust)))
+        vec.store(mut pair, 5 + 6 * f, vec.add(fy, vec.mul(vec.sub(rig.unit(up), fy), trust)))
+    }
+    s = linalg.matrix(n, 6)
+    smooth(pair, fps, 0.130, mut s)?
+    for f in 0..n {
+        x = rig.unit(vec.load(s, 2 + 6 * f))
+        z = rig.unit(vec.cross(x, vec.load(s, 5 + 6 * f)))
+        rig.putTurn(mut out, f, rig.fromCols(x, vec.cross(z, x), z))
+    }
+    return success(true)
+}

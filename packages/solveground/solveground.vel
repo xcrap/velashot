@@ -1,0 +1,956 @@
+// Feet on the ground: finds which soles rest on the floor in a take of marks, holds them
+// there, and fits the pelvis and the knees of a pose to them without stretching a leg.
+//
+// Lists for feet hold a left and a right entry for each frame. `contact` is a u8[] of that
+// kind, `score` and `lift` are doubles, and `feet` are points. A list of foot directions has
+// DIRECTION doubles for each foot: a heel to toe axis, whose length is how far to trust it,
+// and the height of the ankle over the other one. A camera is one of package solvecamera,
+// and an empty list stands for none.
+import linalg
+import locomotion
+import locomotionrapid
+import num
+import rig
+import rigfoot
+import rigsignal
+import solvecamera
+import solvefloor
+import vec
+
+const DIRECTION = 4
+
+fn footJoint(side: u64) -> u64 {
+    return 12 + 4 * side
+}
+
+// ---- character/solve/ground_solve.blood ----
+
+// To the nearest 1/scale, without a negative zero.
+fn rounded(x: f64, scale: f64) -> f64 {
+    return rig.roundEven(x * scale) / scale + 0.0
+}
+
+// The scores of `detect` as reports write them.
+fn roundedScores(score: u64[]) -> u64[] {
+    out = array(score.len)
+    for i in 0..score.len { out[i] = floatBits(rounded(fromBits(score[i]), 1.0e4)) }
+    return move out
+}
+
+fn table(points: u64[]) -> u64[] {
+    out = linalg.matrix(points.len / 3, 3)
+    for i in 0..points.len { out[2 + i] = points[i] }
+    return move out
+}
+
+// The lowest of the four corners of a box face in a turned frame. `row` is the height of
+// each axis of that frame.
+fn lowestCorner(row: vec.V3, halfWidth: f64, down: f64, back: f64, front: f64) -> f64 {
+    side = num.min(0.0 - row.x * halfWidth, row.x * halfWidth)
+    return side - row.y * down + num.min(row.z * back, row.z * front)
+}
+
+// The lowest edge of a generous footprint around each sole, in metres.
+fn floorHeight(p: u64[], g: u64[]) -> u64[] {
+    n = p.len / (3 * rig.JOINTS)
+    out = array(2 * n)
+    for i in 0..2 * n {
+        at = i / 2 * rig.JOINTS + footJoint(i % 2)
+        low = lowestCorner(rig.row(rig.turnAt(g, at), 1), 0.082, rig.SOLE, -0.083, 0.185)
+        out[i] = floatBits(fromBits(p[3 * at + 1]) + low)
+    }
+    return move out
+}
+
+// The same for a sole that ends at the ball, with toes that have their own pitch.
+fn jointedFloor(p: u64[], g: u64[]) -> u64[] {
+    n = p.len / (3 * rig.JOINTS)
+    out = array(2 * n)
+    for i in 0..2 * n {
+        at = i / 2 * rig.JOINTS + footJoint(i % 2)
+        foot = rig.row(rig.turnAt(g, at), 1)
+        toe = rig.row(rig.turnAt(g, at + 1), 1)
+        rear = lowestCorner(foot, 0.082, rig.SOLE, -0.083, 0.075)
+        front = vec.dot(foot, rig.offset(13)) + lowestCorner(toe, 0.065, rigfoot.PAD, 0.0, 0.053)
+        out[i] = floatBits(fromBits(p[3 * at + 1]) + num.min(rear, front))
+    }
+    return move out
+}
+
+// How far to move each frame in depth so that planted feet stand still. Without a plant the
+// distance is not measured, so the speed carries over short gaps and settles to zero.
+fn depth(p: u64[], contact: u8[], fps: f64, mut out: u64[]) -> Result<bool> {
+    frames = p.len / (3 * rig.JOINTS)
+    if p.len != 3 * rig.JOINTS * frames || contact.len != 2 * frames || out.len != frames { return failure(linalg.reason(linalg.Problem.Shape)) }
+    for mut x in out { x = 0 }
+    if frames < 2 { return success(true) }
+    n = frames - 1
+    h = linalg.band(n, 1)
+    rhs = array(n)
+    for f in 0..n {
+        count = 0.0
+        moved = 0.0
+        for s in 0..2 {
+            if contact[2 * f + 2 + s] != 0 && contact[2 * f + s] != 0 {
+                count = count + 1.0
+                at = 3 * (f * rig.JOINTS + footJoint(s)) + 2
+                moved = moved + (fromBits(p[at + 3 * rig.JOINTS]) - fromBits(p[at]))
+            }
+        }
+        linalg.addBand(mut h, f, f, count + 0.035)
+        rhs[f] = floatBits(0.0 - moved)
+    }
+    scale = fps * 0.12
+    one = rigsignal.stencil1()
+    rigsignal.addDifferences(mut h, one, scale * scale)?
+    speed = array(n)
+    rigsignal.solved(linalg.solveBand(h, rhs, mut speed))?
+    total = 0.0
+    for f in 0..n {
+        total = total + fromBits(speed[f])
+        out[f + 1] = floatBits(total)
+    }
+    return success(true)
+}
+
+// The solve for heights has three unknowns for each frame: how far the pelvis and the left
+// and the right ankle move up. Its data has FRAME doubles for each frame: the three heights,
+// the three moves it would like, then for each leg the squared level distance from hip to
+// ankle, the height between them, the knee's bend to keep and the weight of that bend.
+const FRAME = 14
+
+// The lengths of thigh and shin, and what it costs to accelerate a height or a knee and to
+// jerk the pelvis.
+struct Cost {
+    thigh: f64
+    shin: f64
+    linear: f64
+    angular: f64
+    jerk: f64
+}
+
+// The cost of the moves in x, and its slope.
+fn heightCost(data: u64[], x: u64[], w: Cost, mut slope: u64[]) -> f64 {
+    n = x.len / 3
+    ab = w.thigh * w.shin
+    inverse = 0.5 / ab
+    squares = w.thigh * w.thigh + w.shin * w.shin
+    // Three heights for each frame, then for each knee its bend, the pull on it and the
+    // change of the bend with the height between hip and ankle.
+    y = array(9 * n)
+    knee = 3 * n
+    cost = 0.0
+    for f in 0..n {
+        at = FRAME * f
+        d0 = fromBits(x[3 * f])
+        for k in 0..3 {
+            dk = fromBits(x[3 * f + k])
+            y[3 * f + k] = floatBits(fromBits(data[at + k]) + dk)
+            r = dk - fromBits(data[at + 3 + k])
+            cost = cost + r * r
+            slope[3 * f + k] = 0
+        }
+        for s in 0..2 {
+            leg = at + 6 + 4 * s
+            gap = fromBits(data[leg + 1]) + d0 - fromBits(x[3 * f + 1 + s])
+            cosine = (fromBits(data[leg]) + gap * gap - squares) * inverse
+            // Past these limits the angle goes on along its tangent, because a trial can
+            // reach further than the leg does.
+            c = num.clamp(cosine, -0.999, 0.99)
+            sine = sqrt(1.0 - c * c)
+            angle = num.acos(c) - (cosine - c) / sine
+            bend = angle - fromBits(data[leg + 2])
+            cost = cost + fromBits(data[leg + 3]) * bend * bend
+            i = knee + 3 * (2 * f + s)
+            y[i] = floatBits(angle)
+            y[i + 2] = floatBits((0.0 - gap) / (ab * sine))
+        }
+    }
+    if n >= 3 {
+        for r in 0..n - 2 {
+            for k in 0..3 {
+                i = 3 * r + k
+                d2 = fromBits(y[i]) - 2.0 * fromBits(y[i + 3]) + fromBits(y[i + 6])
+                pull = w.linear * d2
+                cost = cost + pull * d2
+                slope[i] = floatBits(fromBits(slope[i]) + pull)
+                slope[i + 3] = floatBits(fromBits(slope[i + 3]) - 2.0 * pull)
+                slope[i + 6] = floatBits(fromBits(slope[i + 6]) + pull)
+            }
+            for s in 0..2 {
+                i = knee + 3 * (2 * r + s)
+                d2 = fromBits(y[i]) - 2.0 * fromBits(y[i + 6]) + fromBits(y[i + 12])
+                pull = w.angular * d2
+                cost = cost + pull * d2
+                y[i + 1] = floatBits(fromBits(y[i + 1]) + pull)
+                y[i + 7] = floatBits(fromBits(y[i + 7]) - 2.0 * pull)
+                y[i + 13] = floatBits(fromBits(y[i + 13]) + pull)
+            }
+        }
+    }
+    if w.jerk != 0.0 && n >= 4 {
+        for r in 0..n - 3 {
+            i = 3 * r
+            d3 = 3.0 * fromBits(y[i + 3]) - fromBits(y[i]) - 3.0 * fromBits(y[i + 6]) + fromBits(y[i + 9])
+            pull = w.jerk * d3
+            cost = cost + pull * d3
+            slope[i] = floatBits(fromBits(slope[i]) - pull)
+            slope[i + 3] = floatBits(fromBits(slope[i + 3]) + 3.0 * pull)
+            slope[i + 6] = floatBits(fromBits(slope[i + 6]) - 3.0 * pull)
+            slope[i + 9] = floatBits(fromBits(slope[i + 9]) + pull)
+        }
+    }
+    for f in 0..n {
+        at = FRAME * f
+        pelvis = fromBits(x[3 * f]) - fromBits(data[at + 3]) + fromBits(slope[3 * f])
+        for s in 0..2 {
+            leg = at + 6 + 4 * s
+            i = knee + 3 * (2 * f + s)
+            bend = fromBits(y[i]) - fromBits(data[leg + 2])
+            force = fromBits(y[i + 2]) * (fromBits(y[i + 1]) + fromBits(data[leg + 3]) * bend)
+            pelvis = pelvis + force
+            k = 3 * f + 1 + s
+            slope[k] = floatBits(2.0 * (fromBits(x[k]) - fromBits(data[at + 4 + s]) + fromBits(slope[k]) - force))
+        }
+        slope[3 * f] = floatBits(2.0 * pelvis)
+    }
+    return cost
+}
+
+// Fits the heights of pelvis and ankles together before the knees. Ankles that are not held
+// move in `p`, and `rise` gets how far each pelvis must move. `floor` is the least height of
+// each ankle, and `original` the pose whose knees to keep. `flexion` and `trust` are the
+// tables of locomotion.legBends, or empty.
+fn heights(mut p: u64[], original: u64[], held: u8[], floor: u64[], w: Cost, flexion: u64[], trust: u64[], mut rise: u64[]) -> Result<bool> {
+    n = p.len / (3 * rig.JOINTS)
+    if n == 0 { return success(true) }
+    if flexion.len > 0 && (!linalg.sized(flexion, n, 2) || !linalg.sized(trust, n, 2)) { return failure("flexion matrices must be frames x 2") }
+    most = w.thigh + w.shin - 0.001
+    squares = w.thigh * w.thigh + w.shin * w.shin
+    inverse = 0.5 / (w.thigh * w.shin)
+    far = linalg.infinity()
+    data = array(FRAME * n)
+    reach = array(2 * n)
+    x = array(3 * n)
+    lower = array(3 * n)
+    upper = array(3 * n)
+    for f in 0..n {
+        at = FRAME * f
+        base = f * rig.JOINTS
+        data[at] = p[3 * base + 1]
+        top = far
+        goal = 0.0
+        for s in 0..2 {
+            ankle = rig.at(p, base + footJoint(s))
+            leg = vec.sub(rig.at(p, base + footJoint(s) - 2), ankle)
+            level = leg.x * leg.x + leg.z * leg.z
+            room = most * most - level
+            if room <= 0.0 { return failure("foot anchor outside leg reach") }
+            i = 2 * f + s
+            tall = sqrt(room)
+            reach[i] = floatBits(tall)
+            lift = fromBits(floor[i]) - ankle.y
+            wish = num.max(0.0, lift)
+            goal = num.min(goal, tall - leg.y + wish)
+            k = 3 * f + 1 + s
+            if held[i] != 0 {
+                top = num.min(top, tall - leg.y)
+            } else {
+                lower[k] = floatBits(lift)
+                upper[k] = floatBits(far)
+            }
+            x[k] = floatBits(wish)
+            raw = vec.sub(rig.at(original, base + footJoint(s) - 2), rig.at(original, base + footJoint(s)))
+            bend = num.acos(num.clamp((vec.dot(raw, raw) - squares) * inverse, -1.0, 1.0))
+            weight = 0.035 * 0.035
+            if flexion.len > 0 {
+                t = linalg.get(trust, f, s)
+                bend = bend + t * (linalg.get(flexion, f, s) - bend)
+                weight = weight + 0.17 * 0.17 * t
+            }
+            data[at + 1 + s] = floatBits(ankle.y)
+            data[at + 6 + 4 * s] = floatBits(level)
+            data[at + 7 + 4 * s] = floatBits(leg.y)
+            data[at + 8 + 4 * s] = floatBits(bend)
+            data[at + 9 + 4 * s] = floatBits(weight)
+        }
+        x[3 * f] = floatBits(goal)
+        lower[3 * f] = floatBits(0.0 - far)
+        upper[3 * f] = floatBits(top)
+        for k in 0..3 { data[at + 3 + k] = x[3 * f + k] }
+    }
+    o = linalg.options()
+    o.ftol = 1.0e-7
+    o.gtol = 1.0e-5
+    o.maxIterations = 8000
+    slope = array(3 * n)
+    // A closure can capture numbers but not a record.
+    a = w.thigh
+    b = w.shin
+    c1 = w.linear
+    c2 = w.angular
+    c3 = w.jerk
+    r = linalg.minimize(fn[a, b, c1, c2, c3](d, at, mut out) { return heightCost(d, at, Cost(a, b, c1, c2, c3), mut out) }, data, lower, upper, o, mut x, mut slope)
+    if r.problem != linalg.Problem.None { return failure(linalg.reason(r.problem)) }
+    if !r.success { return failure("ground height solve failed: " + linalg.endingText(r.ending)) }
+    for f in 0..n {
+        d0 = fromBits(x[3 * f])
+        rise[f] = x[3 * f]
+        for s in 0..2 {
+            i = 2 * f + s
+            if held[i] == 0 {
+                // A free ankle rises when the leg cannot reach. For a held one the pelvis is
+                // already bounded.
+                up = num.max(fromBits(x[3 * f + 1 + s]), fromBits(data[FRAME * f + 7 + 4 * s]) + d0 - fromBits(reach[i]))
+                at = 3 * (f * rig.JOINTS + footJoint(s)) + 1
+                p[at] = floatBits(fromBits(p[at]) + up)
+            }
+        }
+    }
+    return success(true)
+}
+
+// What smooth heights cost at a frame rate. Without `steady` the pelvis may jerk.
+fn costAt(thigh: f64, shin: f64, fps: f64, steady: bool) -> Cost {
+    a = 0.065 * fps
+    b = 0.105 * fps
+    jerk = 0.0
+    if steady {
+        // The bound keeps the solve well behaved at high frame rates.
+        c = 0.087 * fps
+        most = num.min(c, 2.2)
+        jerk = c * c * c * c * most * most
+    }
+    return Cost(thigh, shin, a * a * a * a, b * b * b * b * (0.10 * 0.10), jerk)
+}
+
+struct Level {
+    x: f64
+    z: f64
+}
+
+fn level(x: f64, z: f64) -> Level {
+    n = num.max(sqrt(x * x + z * z), 1.0e-10)
+    return Level(x / n, z / n)
+}
+
+// The yaw, pitch and roll of one foot in radians, for turns about Y, X and Z: the seen sole
+// while the foot is up, and level when it stands. `lift` and `contact` hold one entry for
+// each frame, for this side alone.
+fn footAngles(g: u64[], side: u64, directions: u64[], lift: u64[], contact: u8[], fps: f64) -> u64[] {
+    n = lift.len
+    seen = linalg.matrix(n, 3)
+    for f in 0..n { vec.store(mut seen, 2 + 3 * f, vec.load(directions, DIRECTION * (2 * f + side))) }
+    axes = rigsignal.gaussianColumns(seen, 0.09 * fps, rigsignal.Pad.Reflect)
+    trust = array(n)
+    slope = array(n)
+    heading = array(n)
+    leaning = linalg.matrix(n, 2)
+    for f in 0..n {
+        at = f * rig.JOINTS + footJoint(side)
+        a = vec.load(axes, 2 + 3 * f)
+        sure = num.clamp(vec.length(a) / 0.40, 0.0, 1.0)
+        trust[f] = floatBits(sure)
+        a = rig.unit(a)
+        slope[f] = floatBits(a.y)
+        // An upright foot has no heading of its own, so it takes the shin's.
+        across = rig.col(rig.turnAt(g, at - 1), 0)
+        shin = level(0.0 - across.z, across.x)
+        steep = a.y * a.y * (a.y * a.y)
+        front = rig.col(rig.turnAt(g, at), 2)
+        lateral = rig.col(rig.turnAt(g, at), 0)
+        foot = level(front.x, front.z)
+        hx = (a.x + shin.x * steep) * sure + foot.x * (1.0 - sure)
+        hz = (a.z + shin.z * steep) * sure + foot.z * (1.0 - sure)
+        heading[f] = floatBits(num.atan2(hx, hz))
+        // Near the floor a sudden tilt would push the ankle through the sole.
+        linalg.put(mut leaning, f, 0, num.clamp(0.0 - num.asin(num.clamp(front.y, -1.0, 1.0)), -0.45, 0.45))
+        linalg.put(mut leaning, f, 1, num.clamp(num.asin(num.clamp(lateral.y, -1.0, 1.0)), -0.45, 0.45))
+    }
+    open = rigsignal.unwrap(heading, num.tau())
+    yaw = rigsignal.gaussian(open, 0.14 * fps, rigsignal.Pad.Reflect)
+    tilt = rigsignal.gaussianColumns(leaning, 0.045 * fps, rigsignal.Pad.Reflect)
+    if solvefloor.any(contact) {
+        free = solvefloor.opposite(contact)
+        away = rigsignal.distances(free)
+        for f in 0..n {
+            u = num.min(1.0, fromBits(away[f]) / (0.40 * fps))
+            u = u * u * (3.0 - 2.0 * u)
+            for c in 0..2 { linalg.put(mut tilt, f, c, linalg.get(tilt, f, c) * u) }
+        }
+    }
+    // The height of the foot decides how much of the seen pitch to use.
+    raised = array(n)
+    for f in 0..n {
+        u = num.clamp((fromBits(lift[f]) - 0.05) / 0.075, 0.0, 1.0)
+        raised[f] = floatBits(u * u * (3.0 - 2.0 * u) * fromBits(trust[f]))
+    }
+    amount = rigsignal.gaussian(raised, 0.085 * fps, rigsignal.Pad.Reflect)
+    out = linalg.matrix(n, 3)
+    for f in 0..n {
+        pitch = num.asin(num.clamp(0.0 - fromBits(slope[f]), -1.0, 1.0))
+        base = linalg.get(tilt, f, 0)
+        linalg.put(mut out, f, 0, fromBits(yaw[f]))
+        linalg.put(mut out, f, 1, base + fromBits(amount[f]) * (pitch - base))
+        linalg.put(mut out, f, 2, linalg.get(tilt, f, 1))
+    }
+    return move out
+}
+
+// ---- character/solve/ground_detect.blood ----
+
+// The marks of the left ankle, heel and toe. The right ones follow each.
+const ANKLE_MARK = 27
+const HEEL_MARK = 29
+const TOE_MARK = 31
+
+// Finds the frames where each sole rests on the floor, from the ankle, heel and toe alone.
+// `inside` has a byte for each mark of each frame, and `scale` is pixels for a metre.
+// `score` gets how still and low each foot is, from 0 to 1, and `air` how far both feet are
+// over the floor in metres. `rapid` also accepts short steps, without a camera only.
+fn detect(marks: u64[], scale: f64, inside: u8[], fps: f64, camera: u64[], anatomical: bool, rapid: bool, mut contact: u8[], mut score: u64[], mut air: u64[]) -> Result<bool> {
+    n = marks[0]
+    count = marks[1]
+    if count < 33 || inside.len != n * count { return failure("expected at least 33 landmarks and matching valid_pixels mask") }
+    if contact.len != 2 * n || score.len != 2 * n || air.len != n { return failure("ground inputs must match frame count") }
+    valid = heap(2 * n)
+    either = heap(n)
+    bottom = array(2 * n)
+    midX = array(2 * n)
+    midY = array(2 * n)
+    shared = array(n)
+    for i in 0..2 * n {
+        f = i / 2
+        contact[i] = 0
+        score[i] = 0
+        whole = true
+        trust = 0.0
+        x = 0.0
+        y = 0.0
+        low = rig.mark(marks, f, ANKLE_MARK + i % 2, 1)
+        for k in 0..3 {
+            j = ANKLE_MARK + 2 * k + i % 2
+            if inside[f * count + j] == 0 { whole = false }
+            trust = trust + rig.mark(marks, f, j, 5)
+            x = x + rig.mark(marks, f, j, 0)
+            y = y + rig.mark(marks, f, j, 1)
+            low = num.max(low, rig.mark(marks, f, j, 1))
+        }
+        bottom[i] = floatBits(low)
+        midX[i] = floatBits(x / 3.0)
+        midY[i] = floatBits(y / 3.0)
+        if whole && trust / 3.0 > 0.52 {
+            valid[i] = 1
+            if either[f] == 0 || low > fromBits(shared[f]) { shared[f] = floatBits(low) }
+            either[f] = 1
+        }
+    }
+    if !solvefloor.any(either) { return failure("no visible feet; use an ungrounded capture") }
+    window = 2 * u64(num.max(0.0, 0.92 * fps)) + 1
+    lift = array(2 * n)
+    for i in 0..2 {
+        keep = locomotion.sideOf(valid, i)
+        if solvefloor.any(keep) {
+            low = array(n)
+            x = array(n)
+            y = array(n)
+            for f in 0..n {
+                low[f] = bottom[2 * f + i]
+                x[f] = midX[2 * f + i]
+                y[f] = midY[2 * f + i]
+            }
+            own = solvefloor.bridge(low, keep)
+            // A tilted view needs a floor for each foot. In a level one a shared floor keeps
+            // a still raised leg from being taken for the ground.
+            ground = array(n)
+            if camera.len > 0 {
+                for f in 0..n { ground[f] = own[f] }
+            } else {
+                both = solvefloor.bridge(shared, either)
+                for f in 0..n { ground[f] = both[f] }
+            }
+            floor = rigsignal.percentileFilter(ground, 86.0, window)
+            fullX = solvefloor.bridge(x, keep)
+            fullY = solvefloor.bridge(y, keep)
+            softX = rigsignal.gaussian(fullX, 0.055 * fps, rigsignal.Pad.Reflect)
+            softY = rigsignal.gaussian(fullY, 0.055 * fps, rigsignal.Pad.Reflect)
+            gx = rigsignal.gradient(softX, 1.0)
+            gy = rigsignal.gradient(softY, 1.0)
+            soft = rigsignal.gaussian(own, 0.036 * fps, rigsignal.Pad.Reflect)
+            for f in 0..n {
+                if keep[f] != 0 {
+                    speed = rig.hypot(fromBits(gx[f]), fromBits(gy[f])) * fps / scale / 0.31
+                    clear = num.max(0.0, fromBits(floor[f]) - fromBits(soft[f])) / scale
+                    lift[2 * f + i] = floatBits(num.max(0.0, clear - 0.018))
+                    high = clear / 0.034
+                    score[2 * f + i] = floatBits(num.exp(0.0 - speed * speed - high * high))
+                }
+            }
+        }
+    }
+    if camera.len > 0 {
+        // Both feet of a long balance on one leg can look still and low, so the higher one
+        // must not hold the floor.
+        up = solvecamera.up(camera)
+        for f in 0..n {
+            if valid[2 * f] != 0 && valid[2 * f + 1] != 0 {
+                apart = vec.dot(rig.markPoint(marks, f, ANKLE_MARK), up) - vec.dot(rig.markPoint(marks, f, ANKLE_MARK + 1), up)
+                if apart > 0.16 { score[2 * f] = 0 }
+                if apart < -0.16 { score[2 * f + 1] = 0 }
+            }
+        }
+    }
+    least = num.exp(-1.0)
+    for i in 0..2 * n {
+        if fromBits(score[i]) > least { contact[i] = 1 }
+    }
+    shortest = u64(num.max(3.0, rig.roundEven(0.12 * fps)))
+    for i in 0..2 {
+        side = locomotion.sideOf(contact, i)
+        solvefloor.dropShort(mut side, shortest)
+        for f in 0..n { contact[2 * f + i] = side[f] }
+    }
+    if rapid && camera.len == 0 {
+        extra = heap(2 * n)
+        locomotionrapid.shortPlants(marks, scale, valid, inside, fps, mut extra)
+        for i in 0..2 * n {
+            if extra[i] != 0 { contact[i] = 1 }
+        }
+    }
+    if !solvefloor.any(contact) { return failure("no reliable planted interval; use an ungrounded capture") }
+    // A jump needs both feet to rise. One toe that passes or one lost shoe is no jump.
+    lower = array(n)
+    for f in 0..n { lower[f] = floatBits(num.min(fromBits(lift[2 * f]), fromBits(lift[2 * f + 1]))) }
+    if anatomical && camera.len > 0 {
+        feet = linalg.matrix(n, locomotion.FEET)
+        for i in 0..6 * n {
+            for c in 0..2 { feet[2 + 2 * i + c] = floatBits(rig.mark(marks, i / 6, ANKLE_MARK + i % 6, c)) }
+        }
+        moving = array(n)
+        if locomotion.travel(feet, valid, mut contact, camera, fps, rig.SOLE, mut moving)? {
+            for f in 0..n { lower[f] = moving[f] }
+        }
+    }
+    flight = rigsignal.gaussian(lower, 0.045 * fps, rigsignal.Pad.Reflect)
+    for f in 0..n {
+        air[f] = floatBits(num.min(fromBits(flight[f]), 0.30))
+        if contact[2 * f] != 0 || contact[2 * f + 1] != 0 { air[f] = 0 }
+    }
+    return success(true)
+}
+
+fn clearlySeen(marks: u64[], inside: u8[], f: u64, j: u64, least: f64) -> bool {
+    return inside[f * marks[1] + j] != 0 && rig.mark(marks, f, j, 5) > least
+}
+
+// The direction of each sole from heel to toe.
+fn soleDirections(marks: u64[], scale: f64, inside: u8[], camera: u64[]) -> u64[] {
+    n = marks[0]
+    out = array(2 * DIRECTION * n)
+    up = vec.V3(0.0, 1.0, 0.0)
+    if camera.len > 0 { up = solvecamera.up(camera) }
+    for f in 0..n {
+        for s in 0..2 {
+            heel = HEEL_MARK + s
+            toe = TOE_MARK + s
+            axis = vec.sub(rig.markPoint(marks, f, toe), rig.markPoint(marks, f, heel))
+            dir = axis
+            if camera.len > 0 {
+                dir = solvecamera.toFloor(camera, axis)
+            } else {
+                // The direction in the picture, with the depth that the detector guesses.
+                dx = (rig.mark(marks, f, toe, 0) - rig.mark(marks, f, heel, 0)) / scale
+                dy = (rig.mark(marks, f, heel, 1) - rig.mark(marks, f, toe, 1)) / scale
+                dir = vec.add(vec.mul(rig.unit(vec.V3(dx, dy, axis.z)), 0.7), vec.mul(rig.unit(axis), 0.3))
+            }
+            w = 0.0
+            if inside[f * marks[1] + heel] != 0 && inside[f * marks[1] + toe] != 0 {
+                w = num.clamp((num.min(rig.mark(marks, f, heel, 5), rig.mark(marks, f, toe, 5)) - 0.12) / 0.25, 0.0, 1.0)
+            }
+            vec.store(mut out, DIRECTION * (2 * f + s), vec.mul(rig.unit(dir), w))
+        }
+        if clearlySeen(marks, inside, f, ANKLE_MARK, 0.35) && clearlySeen(marks, inside, f, ANKLE_MARK + 1, 0.35) {
+            rise = vec.dot(rig.markPoint(marks, f, ANKLE_MARK), up) - vec.dot(rig.markPoint(marks, f, ANKLE_MARK + 1), up)
+            out[8 * f + 3] = floatBits(rise)
+            out[8 * f + 7] = floatBits(0.0 - rise)
+        }
+    }
+    return move out
+}
+
+// ---- character/solve/ground_leg.blood ----
+
+struct Leg {
+    side: u64
+    thigh: f64
+    shin: f64
+    fps: f64
+    anatomical: bool
+    // The take walks through the depth of the view.
+    travel: bool
+    // The feet follow a tucked toe.
+    tucked: bool
+    // Knees on the floor: 1 for the left one and 2 for the right one.
+    knees: u64
+}
+
+// Bends one knee between a fixed hip and ankle in the plane it had in `original`, or
+// towards its place in `poles`, and turns the thigh, the shin and the toes to fit.
+fn bendLeg(mut p: u64[], mut g: u64[], original: u64[], follow: u64[], poles: u64[], l: Leg) -> Result<bool> {
+    n = p.len / (3 * rig.JOINTS)
+    foot = footJoint(l.side)
+    hip = foot - 2
+    ray = array(3 * n)
+    length = array(n)
+    normals = linalg.matrix(n, 3)
+    for f in 0..n {
+        base = f * rig.JOINTS
+        start = rig.at(p, base + hip)
+        line = vec.sub(rig.at(p, base + foot), start)
+        d = vec.length(line)
+        if d <= num.abs(l.thigh - l.shin) || d > l.thigh + l.shin { return failure("leg reach infeasible; review camera or foot visibility") }
+        length[f] = floatBits(d)
+        r = vec.mul(line, 1.0 / d)
+        rig.put(mut ray, f, r)
+        pole = vec.sub(rig.at(original, base + hip + 1), rig.at(original, base + hip))
+        if (l.knees & (1 + l.side)) != 0 { pole = vec.sub(rig.at(poles, 2 * f + l.side), start) }
+        normal = vec.sub(pole, vec.mul(r, vec.dot(pole, r)))
+        // A straight leg has no plane of its own, so the thigh's front picks the side.
+        weak = num.max(0.0, 0.045 - vec.length(normal))
+        vec.store(mut normals, 2 + 3 * f, vec.add(normal, vec.mul(rig.col(rig.turnAt(g, base + hip), 2), weak)))
+    }
+    soft = rigsignal.gaussianColumns(normals, 0.075 * l.fps, rigsignal.Pad.Reflect)
+    bend = array(3 * n)
+    for f in 0..n {
+        r = rig.at(ray, f)
+        v = vec.load(soft, 2 + 3 * f)
+        rig.put(mut bend, f, rig.unit(vec.sub(v, vec.mul(r, vec.dot(v, r)))))
+    }
+    if l.anatomical {
+        // Seen from the front a knee fits as well behind the thigh as before it. An upright
+        // body bends it forward from the hips.
+        turned = array(n)
+        for f in 0..n {
+            r = rig.at(ray, f)
+            across = rig.unit(vec.cross(r, rig.col(rig.turnAt(g, f * rig.JOINTS), 2)))
+            ahead = vec.dot(rig.at(bend, f), vec.cross(across, r))
+            turned[f] = floatBits(num.atan2(vec.dot(rig.at(bend, f), across), ahead) * num.max(0.0, ahead))
+        }
+        yaw = rigsignal.gaussian(turned, 0.10 * l.fps, rigsignal.Pad.Reflect)
+        for f in 0..n {
+            r = rig.at(ray, f)
+            across = rig.unit(vec.cross(r, rig.col(rig.turnAt(g, f * rig.JOINTS), 2)))
+            a = fromBits(yaw[f])
+            guide = vec.add(vec.mul(vec.cross(across, r), num.cos(a)), vec.mul(across, num.sin(a)))
+            if l.travel {
+                if vec.length(guide) > 0.99 { rig.put(mut bend, f, guide) }
+            } else {
+                u = num.clamp((0.0 - r.y - 0.50) / 0.30, 0.0, 1.0)
+                rig.put(mut bend, f, rig.unit(vec.add(vec.mul(rig.at(bend, f), 1.0 - u), vec.mul(guide, u))))
+            }
+        }
+    }
+    center = array(3 * n)
+    radius = array(n)
+    for f in 0..n {
+        if vec.length(rig.at(bend, f)) < 0.999 { return failure("indeterminate knee plane") }
+        d = fromBits(length[f])
+        along = (d * d + l.thigh * l.thigh - l.shin * l.shin) / (2.0 * d)
+        rig.put(mut center, f, vec.add(rig.at(p, f * rig.JOINTS + hip), vec.mul(rig.at(ray, f), along)))
+        radius[f] = floatBits(sqrt(num.max(l.thigh * l.thigh - along * along, 0.0)))
+    }
+    if l.knees != 0 {
+        c = table(center)
+        r = table(ray)
+        b = table(bend)
+        cleared = linalg.matrix(n, 3)
+        solvefloor.clearKnee(c, radius, r, b, l.fps, mut cleared)?
+        for i in 0..3 * n { bend[i] = cleared[2 + i] }
+    }
+    for f in 0..n { rig.put(mut p, f * rig.JOINTS + hip + 1, vec.add(rig.at(center, f), vec.mul(rig.at(bend, f), fromBits(radius[f])))) }
+    if !l.travel && !l.tucked {
+        for f in 0..n {
+            for j in f * rig.JOINTS + hip..f * rig.JOINTS + foot {
+                was = rig.unit(vec.sub(rig.at(original, j + 1), rig.at(original, j)))
+                now = rig.unit(vec.sub(rig.at(p, j + 1), rig.at(p, j)))
+                rig.putTurn(mut g, j, rig.times(rig.swing(was, now), rig.turnAt(g, j)))
+            }
+        }
+    } else {
+        locomotion.hinge(p, mut g, hip, ray, bend)
+    }
+    if l.tucked {
+        weight = array(n)
+        for f in 0..n { weight[f] = follow[2 * f + l.side] }
+        rigfoot.alignShin(p, mut g, foot, weight)
+    }
+    for f in 0..n {
+        at = f * rig.JOINTS + foot
+        rig.put(mut p, at + 1, vec.add(rig.at(p, at), rig.turn(rig.turnAt(g, at), rig.offset(foot + 1))))
+    }
+    return success(true)
+}
+
+// ---- character/solve/ground.blood ----
+
+struct Style {
+    fps: f64
+    // Smooths the pelvis more.
+    steady: bool
+    // Keeps knees in front, and with a camera lets a walk travel through the view.
+    anatomical: bool
+}
+
+// Report of `plant`. `shift` is how far the body moved down without a camera, `supported`
+// the frames with a sole on the floor, and `travel` how far the pelvis moves in depth.
+struct Planted {
+    shift: f64
+    supported: u64
+    travel: f64
+    clearance: f64
+    calibrated: bool
+}
+
+// Words for each foot in the list of soles: its clearance in metres and its pitch in
+// degrees.
+const SOLE_WORDS = 2
+
+// Bounds the tilt that coarse marks give a foot as it pushes off in a walk.
+fn boundTilt(mut angles: u64[], lift: u64[]) {
+    for f in 0..lift.len {
+        low = num.clamp((0.30 - fromBits(lift[f])) / 0.10, 0.0, 1.0)
+        pitch = linalg.get(angles, f, 1)
+        linalg.put(mut angles, f, 1, pitch + low * (num.clamp(pitch, -0.28, 0.64) - pitch))
+        linalg.put(mut angles, f, 2, linalg.get(angles, f, 2) * (1.0 - 0.75 * low))
+    }
+}
+
+// Puts a take on the floor and holds every planted sole still. `p` and `g` change in place.
+// Contacts and masks change where a tucked toe replaces them.
+//
+// `contact` and `air` come from `detect`, `directions` from `soleDirections` and `masks` from
+// solvefloor. An empty list leaves out each of these: `camera`, `pads` with `pitch` from
+// rigfoot.tucked, `release` from locomotionrapid.pushOff, `flexion` with `trust` from
+// locomotion.legBends, and `offsets`, which is then the rig's own.
+//
+// `soles` gets SOLE_WORDS for each foot, and `toes` a one for each foot that rests on its
+// toes alone.
+fn plant(mut p: u64[], mut g: u64[], mut contact: u8[], mut masks: u8[], air: u64[], directions: u64[], style: Style, camera: u64[], pads: u8[], pitch: u64[], release: u64[], flexion: u64[], trust: u64[], offsets: u64[], mut soles: u64[], mut toes: u8[]) -> Result<Planted> {
+    fps = style.fps
+    n = p.len / (3 * rig.JOINTS)
+    if p.len != 3 * rig.JOINTS * n || g.len != 4 * rig.JOINTS * n { return failure("pose and rotation buffers must be frames x 22") }
+    if contact.len != 2 * n || air.len != n || directions.len != 2 * DIRECTION * n { return failure("ground inputs must match frame count") }
+    if soles.len != 2 * SOLE_WORDS * n || toes.len != 2 * n { return failure("ground reports must match frame count") }
+    if offsets.len != 0 && offsets.len < 3 * rig.JOINTS { return failure("offsets must hold 22 rig joints") }
+    patched = solvefloor.anyPresent(masks)
+    if patched && solvefloor.maskFrames(masks) != n { return failure("patch masks must match frame count") }
+    if pads.len != 0 && (pads.len != 2 * n || pitch.len != 2 * n) { return failure("tucked toes must be frames x 2") }
+    if release.len != 0 && release.len != 2 * n { return failure("release pitch must be frames x 2") }
+    offs = rig.offsets()
+    for i in 0..offs.len {
+        if offsets.len > 0 { offs[i] = offsets[i] }
+    }
+    calibrated = camera.len > 0
+    shift = 0.0
+    if calibrated {
+        turned = solvecamera.level(camera)
+        tall = vec.V3(0.0, solvecamera.lensHeight(camera), 0.0)
+        for i in 0..n * rig.JOINTS {
+            rig.put(mut p, i, vec.add(solvecamera.toFloor(camera, rig.at(p, i)), tall))
+            rig.putTurn(mut g, i, rig.times(turned, rig.turnAt(g, i)))
+        }
+    } else {
+        found = vector()
+        for i in 0..2 * n {
+            if contact[i] != 0 { push(mut found, p[3 * (i / 2 * rig.JOINTS + footJoint(i % 2)) + 1]) }
+        }
+        if found.len == 0 { return failure("no reliable planted interval; use an ungrounded capture") }
+        planted = rig.list(found)
+        shift = rigsignal.percentile(planted, 15.0) - rig.SOLE
+        for i in 0..n * rig.JOINTS { p[3 * i + 1] = floatBits(fromBits(p[3 * i + 1]) - shift) }
+        away = array(n)
+        depth(p, contact, fps, mut away)?
+        for i in 0..n * rig.JOINTS { p[3 * i + 2] = floatBits(fromBits(p[3 * i + 2]) + fromBits(away[i / rig.JOINTS])) }
+    }
+    anchors = array(6 * n)
+    travel = false
+    if calibrated && style.anatomical { travel = locomotion.stabilize(mut p, contact, fps, mut anchors)? }
+    original = rig.copy(p)
+    feet = array(6 * n)
+    held = heap(2 * n)
+    // Either foot can be up beside the other. The shared part covers a jump, where neither
+    // is higher.
+    lift = array(2 * n)
+    for f in 0..n {
+        for s in 0..2 {
+            i = 2 * f + s
+            rig.put(mut feet, i, rig.at(p, f * rig.JOINTS + footJoint(s)))
+            held[i] = contact[i]
+            toes[i] = 0
+        }
+        rise = fromBits(feet[6 * f + 1]) - fromBits(feet[6 * f + 4])
+        lift[2 * f] = floatBits(num.max(num.max(rise, fromBits(directions[8 * f + 3])), fromBits(air[f])))
+        lift[2 * f + 1] = floatBits(num.max(num.max(0.0 - rise, fromBits(directions[8 * f + 7])), fromBits(air[f])))
+    }
+    for side in 0..2 {
+        j = footJoint(side)
+        toe = heap(n)
+        heel = heap(n)
+        if patched {
+            if solvefloor.present(masks, 4 * side + solvefloor.TOE) {
+                for f in 0..n {
+                    if solvefloor.on(masks, 4 * side + solvefloor.TOE, f) { toe[f] = 1 }
+                }
+            }
+            if solvefloor.present(masks, 4 * side + solvefloor.HEEL) {
+                for f in 0..n {
+                    if solvefloor.on(masks, 4 * side + solvefloor.HEEL, f) { heel[f] = 1 }
+                }
+            }
+        }
+        up = array(n)
+        for f in 0..n {
+            up[f] = lift[2 * f + side]
+            if toe[f] != 0 || heel[f] != 0 { up[f] = floatBits(num.max(fromBits(up[f]), 0.16)) }
+        }
+        flat = locomotion.sideOf(contact, side)
+        angles = footAngles(g, side, directions, up, flat, fps)
+        if travel { boundTilt(mut angles, up) }
+        raw = solvefloor.sideTrack(feet, side)
+        goal = rig.copy(raw)
+        fixed = linalg.matrix(n, 3)
+        runs = vector()
+        rig.runs(flat, mut runs)
+        for k in 0..runs.len / 2 {
+            lo = runs[2 * k]
+            hi = runs[2 * k + 1]
+            spot = vec.V3(solvefloor.medianOf(raw, lo, hi, 0), rig.SOLE, solvefloor.medianOf(raw, lo, hi, 2))
+            yaw = solvefloor.medianOf(angles, lo, hi, 0)
+            for f in lo..hi {
+                if travel { spot.z = fromBits(anchors[3 * (2 * f + side) + 2]) }
+                solvefloor.putRow(mut goal, f, spot)
+                linalg.put(mut fixed, f, 0, yaw)
+            }
+        }
+        path = linalg.matrix(n, 3)
+        // Angles rather than matrices, so that a turn stays a turn.
+        fitted = linalg.matrix(n, 3)
+        if travel {
+            locomotion.swingPath(raw, goal, flat, fps, locomotion.SWING, mut path)?
+            locomotion.swingPath(angles, fixed, flat, fps, 0.085, mut fitted)?
+        } else {
+            rigsignal.constrain(raw, goal, flat, fps, mut path)?
+            rigsignal.constrain(angles, fixed, flat, fps, mut fitted)?
+        }
+        rot = array(4 * n)
+        for f in 0..n {
+            q = rig.euler("YXZ", linalg.get(fitted, f, 0), linalg.get(fitted, f, 1), linalg.get(fitted, f, 2))
+            rig.putTurn(mut rot, f, q)
+            rig.putTurn(mut g, f * rig.JOINTS + j, q)
+            rig.putTurn(mut g, f * rig.JOINTS + j + 1, q)
+        }
+        if patched {
+            rolled = linalg.matrix(n, 3)
+            solvefloor.roll(path, rot, heel, toe, flat, fps, mut rolled)?
+            for f in 0..n {
+                solvefloor.putRow(mut path, f, solvefloor.rowAt(rolled, f))
+                if heel[f] != 0 || toe[f] != 0 { held[2 * f + side] = 1 }
+            }
+        }
+        for f in 0..n { rig.put(mut feet, 2 * f + side, solvefloor.rowAt(path, f)) }
+    }
+    follow = array(2 * n)
+    if pads.len > 0 {
+        rigfoot.rock(p, mut g, mut feet, mut contact, mut masks, pads, pitch, fps, mut follow)?
+        for i in 0..2 * n {
+            toes[i] = pads[i]
+            if contact[i] != 0 || pads[i] != 0 {
+                held[i] = 1
+            } else if fromBits(follow[i]) > 0.2 {
+                held[i] = 0
+            }
+        }
+    }
+    if release.len > 0 {
+        locomotionrapid.roll(mut feet, mut g, contact, release, fps)?
+        for i in 0..2 * n {
+            toes[i] = 0
+            if fromBits(release[i]) > 0.0 {
+                toes[i] = 1
+                held[i] = 1
+            }
+        }
+    }
+    knees = 0
+    poles = array(6 * n)
+    if patched { knees = solvefloor.kneel(mut p, feet, masks, fps, offs, mut poles)? }
+    for i in 0..2 * n { rig.put(mut p, i / 2 * rig.JOINTS + footJoint(i % 2), rig.at(feet, i)) }
+    floor = clearances(p, g, release.len > 0)
+    // With push-offs the flight fades in after take-off and out before landing.
+    grounded = heap(n)
+    for f in 0..n {
+        if held[2 * f] == 0 && held[2 * f + 1] == 0 { grounded[f] = 1 }
+    }
+    gone = rigsignal.distances(grounded)
+    for i in 0..2 * n {
+        f = i / 2
+        at = f * rig.JOINTS + footJoint(i % 2)
+        flight = fromBits(air[f])
+        if release.len > 0 { flight = flight * num.min(1.0, fromBits(gone[f]) / (0.12 * fps)) }
+        least = fromBits(p[3 * at + 1]) - fromBits(floor[i]) + flight
+        if pads.len > 0 {
+            ball = rig.turn(rig.turnAt(g, at), rig.offset(12 + 4 * (i % 2) + 1))
+            least = least + fromBits(follow[i]) * (rigfoot.PAD - ball.y - least)
+            if toes[i] != 0 { least = fromBits(feet[3 * i + 1]) }
+        }
+        floor[i] = floatBits(least)
+        // A pivot keeps the lowest corner of its sole on the floor.
+        if patched && held[i] != 0 && contact[i] == 0 { p[3 * at + 1] = floor[i] }
+    }
+    thigh = vec.length(rig.at(offs, 11))
+    shin = vec.length(rig.at(offs, 12))
+    cost = costAt(thigh, shin, fps, style.steady)
+    rise = array(n)
+    if travel {
+        heights(mut p, original, held, floor, cost, flexion, trust, mut rise)?
+    } else {
+        none = array(0)
+        heights(mut p, original, held, floor, cost, none, none, mut rise)?
+    }
+    for f in 0..n {
+        for k in 0..solvefloor.UPPERS {
+            at = 3 * (f * rig.JOINTS + solvefloor.upper(k)) + 1
+            p[at] = floatBits(fromBits(p[at]) + fromBits(rise[f]))
+        }
+    }
+    for side in 0..2 { bendLeg(mut p, mut g, original, follow, poles, Leg(side, thigh, shin, fps, style.anatomical, travel, pads.len > 0, knees))? }
+    if patched { solvefloor.palms(mut p, mut g, masks, fps, offs)? }
+    clear = clearances(p, g, release.len > 0)
+    out = Planted(shift, 0, 0.0, 0.0, calibrated)
+    near = 0.0
+    far = 0.0
+    for i in 0..2 * n {
+        f = i / 2
+        at = f * rig.JOINTS + footJoint(i % 2)
+        c = fromBits(clear[i])
+        // A bent toe is not part of the stiff sole.
+        if pads.len > 0 { c = c + fromBits(follow[i]) * (fromBits(p[3 * at + 4]) - rigfoot.PAD - c) }
+        if i == 0 || c < out.clearance { out.clearance = c }
+        front = rig.col(rig.turnAt(g, at), 2)
+        soles[SOLE_WORDS * i] = floatBits(rounded(c, 1.0e6))
+        soles[SOLE_WORDS * i + 1] = floatBits(rounded(num.asin(num.clamp(0.0 - front.y, -1.0, 1.0)) * rig.DEGREES, 1.0e3))
+        if i % 2 == 0 {
+            if contact[i] != 0 || contact[i + 1] != 0 { out.supported = out.supported + 1 }
+            z = fromBits(p[3 * f * rig.JOINTS + 2])
+            if i == 0 || z < near { near = z }
+            if i == 0 || z > far { far = z }
+        }
+    }
+    out.travel = far - near
+    return success(out)
+}
+
+fn clearances(p: u64[], g: u64[], jointed: bool) -> u64[] {
+    if jointed { return jointedFloor(p, g) }
+    return floorHeight(p, g)
+}

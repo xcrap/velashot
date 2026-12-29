@@ -1,0 +1,422 @@
+// Support fitting for a body that travels through the depth of a fixed camera's view:
+// swings between plants, the depth of each plant, local scale and knee flexion.
+//
+// Contacts are a mask with a left and a right flag for each frame. Points, turns, takes,
+// masks and marks are those of package rig, and tables are linalg matrices with one row for
+// each frame.
+import linalg
+import num
+import rig
+import rigsignal
+import solvecamera
+import vec
+
+// Seconds that a swing takes to leave one plant and to reach the next, for `swingPath`.
+const SWING = 0.20
+
+fn shape() -> Result<bool> {
+    return failure(linalg.reason(linalg.Problem.Shape))
+}
+
+fn ankle(side: u64) -> u64 {
+    return 12 + 4 * side
+}
+
+// One side of a mask with two flags for each frame.
+fn sideOf(contact: u8[], side: u64) -> u8[] {
+    out = heap(contact.len / 2)
+    for f in 0..out.len { out[f] = contact[2 * f + side] }
+    return move out
+}
+
+// ---- character/motion/locomotion.blood ----
+
+// Spans are four words each: a start, a stop, a side and the median of `values`, which hold
+// one double for the left and one for the right of each frame.
+const SPAN = 4
+
+fn spans(contact: u8[], values: u64[], mut out: vector) {
+    for s in 0..2 {
+        mask = sideOf(contact, s)
+        r = vector()
+        rig.runs(mask, mut r)
+        for k in 0..r.len / 2 {
+            start = r[2 * k]
+            stop = r[2 * k + 1]
+            v = array(stop - start)
+            for f in start..stop { v[f - start] = values[2 * f + s] }
+            push(mut out, start)
+            push(mut out, stop)
+            push(mut out, s)
+            push(mut out, floatBits(rigsignal.median(v)))
+        }
+    }
+}
+
+// How far the medians of the spans lie apart.
+fn spread(list: vector) -> f64 {
+    low = fromBits(list[3])
+    high = low
+    for k in 1..list.len / SPAN {
+        x = fromBits(list[SPAN * k + 3])
+        if x < low { low = x }
+        if x > high { high = x }
+    }
+    return high - low
+}
+
+// Follows `raw` between plants and `goal` where the mask is one, and leaves a plant with
+// its speed. Those rows come out exact. The three tables have the same shape.
+fn swingPath(raw: u64[], goal: u64[], mask: u8[], fps: f64, duration: f64, mut out: u64[]) -> Result<bool> {
+    n = mask.len
+    cols = raw[1]
+    if raw[0] != n || goal[0] != n || cols != goal[1] || out.len != goal.len { return shape() }
+    for i in 0..goal.len { out[i] = goal[i] }
+    free = vector()
+    for i in 0..n {
+        if mask[i] == 0 { push(mut free, i) }
+    }
+    nf = free.len
+    if nf == 0 { return success(true) }
+    h = linalg.band(n, 3)
+    for i in 0..n { linalg.addBand(mut h, i, i, 1.0) }
+    t = duration * fps
+    tj = 0.72 * t
+    two = rigsignal.stencil2()
+    three = rigsignal.stencil3()
+    rigsignal.addDifferences(mut h, two, t * t * t * t)?
+    rigsignal.addDifferences(mut h, three, tj * tj * tj * tj * tj * tj)?
+    hf = linalg.band(nf, 3)
+    rhs = linalg.matrix(nf, cols)
+    for a in 0..nf {
+        i = free[a]
+        first = 0
+        if a > 3 { first = a - 3 }
+        for b in first..a + 1 {
+            if i - free[b] <= 3 { linalg.addBand(mut hf, a, b, linalg.bandAt(h, i, free[b])) }
+        }
+        low = 0
+        if i > 3 { low = i - 3 }
+        high = n
+        if i + 4 < n { high = i + 4 }
+        for c in 0..cols {
+            acc = 0.0
+            for j in low..high {
+                if mask[j] != 0 { acc = acc + linalg.bandAt(h, i, j) * linalg.get(out, j, c) }
+            }
+            linalg.put(mut rhs, a, c, linalg.get(raw, i, c) - acc)
+        }
+    }
+    x = linalg.matrix(nf, cols)
+    rigsignal.solved(linalg.solveBandMatrix(hf, rhs, mut x))?
+    for a in 0..nf {
+        for c in 0..cols { linalg.put(mut out, free[a], c, linalg.get(x, a, c)) }
+    }
+    return success(true)
+}
+
+// Adds `weight` times the square of the difference between unknowns i and j.
+fn tie(mut h: u64[], i: u64, j: u64, weight: f64) {
+    linalg.put(mut h, i, i, linalg.get(h, i, i) + weight)
+    linalg.put(mut h, i, j, linalg.get(h, i, j) - weight)
+    linalg.put(mut h, j, i, linalg.get(h, j, i) - weight)
+    linalg.put(mut h, j, j, linalg.get(h, j, j) + weight)
+}
+
+// Moves whole bodies in depth so that they travel smoothly over plants that stand still.
+// `p` is a take and changes in place. `anchors` gets the left and the right ankle of each
+// frame, with one depth for each plant. Returns false and changes nothing unless there
+// are three plants that reach over 1.2 m of depth.
+//
+// One dense system holds a row for each frame and each plant, as upstream's does, so the
+// time grows with the cube of the frames.
+fn stabilize(mut p: u64[], contact: u8[], fps: f64, mut anchors: u64[]) -> Result<bool> {
+    n = p.len / (3 * rig.JOINTS)
+    if p.len != 3 * n * rig.JOINTS || contact.len != 2 * n || anchors.len != 6 * n { return shape() }
+    z = array(2 * n)
+    for f in 0..n {
+        for s in 0..2 { z[2 * f + s] = p[3 * (f * rig.JOINTS + ankle(s)) + 2] }
+    }
+    list = vector()
+    spans(contact, z, mut list)
+    m = list.len / SPAN
+    if m < 3 { return success(false) }
+    if spread(list) < 1.2 { return success(false) }
+    d = n + m
+    h = linalg.matrix(d, d)
+    b = array(d)
+    for f in 0..n {
+        b[f] = p[3 * f * rig.JOINTS + 2]
+        linalg.put(mut h, f, f, 1.0)
+    }
+    frames = vector()
+    plants = vector()
+    for k in 0..m {
+        start = list[SPAN * k]
+        stop = list[SPAN * k + 1]
+        w = 0.40 * f64(stop - start)
+        b[n + k] = floatBits(w * fromBits(list[SPAN * k + 3]))
+        linalg.put(mut h, n + k, n + k, w)
+        for f in start..stop {
+            push(mut frames, f)
+            push(mut plants, n + k)
+        }
+    }
+    s2 = 0.46 * fps
+    w2 = s2 * s2 * s2 * s2
+    two = rigsignal.stencil2()
+    if n >= 3 {
+        for r in 0..n - 2 {
+            for i in 0..3 {
+                for j in 0..3 { linalg.put(mut h, r + i, r + j, linalg.get(h, r + i, r + j) + w2 * fromBits(two[i]) * fromBits(two[j])) }
+            }
+        }
+    }
+    for r in 0..frames.len { tie(mut h, frames[r], plants[r], 0.18) }
+    x = array(d)
+    rigsignal.solved(linalg.solve(h, b, mut x))?
+    // A plant that slides by more than 0.34 m gets a stiff tie at that distance.
+    pass = 0
+    while pass < 6 {
+        pass = pass + 1
+        h2 = rig.copy(h)
+        b2 = rig.copy(b)
+        active = false
+        for r in 0..frames.len {
+            i = frames[r]
+            j = plants[r]
+            slide = fromBits(x[i]) - fromBits(x[j])
+            if num.abs(slide) > 0.34 {
+                active = true
+                limit = 0.34
+                if slide < 0.0 { limit = -0.34 }
+                tie(mut h2, i, j, 70.0)
+                b2[i] = floatBits(fromBits(b2[i]) + 70.0 * limit)
+                b2[j] = floatBits(fromBits(b2[j]) - 70.0 * limit)
+            }
+        }
+        if active { rigsignal.solved(linalg.solve(h2, b2, mut x))? } else { pass = 6 }
+    }
+    for f in 0..n {
+        shift = fromBits(x[f]) - fromBits(p[3 * f * rig.JOINTS + 2])
+        for j in 0..rig.JOINTS {
+            at = 3 * (f * rig.JOINTS + j) + 2
+            p[at] = floatBits(fromBits(p[at]) + shift)
+        }
+        for s in 0..2 { rig.put(mut anchors, 2 * f + s, rig.at(p, f * rig.JOINTS + ankle(s))) }
+    }
+    for r in 0..frames.len {
+        side = list[SPAN * (plants[r] - n) + 2]
+        anchors[3 * (2 * frames[r] + side) + 2] = x[plants[r]]
+    }
+    return success(true)
+}
+
+// Turns the thigh and the shin of a take about one knee axis. `hip` is the joint of the
+// thigh. `ray` holds the unit direction from hip to ankle of each frame and `bend` the unit
+// direction of the knee, square to it, so that both links lie in their plane.
+fn hinge(p: u64[], mut g: u64[], hip: u64, ray: u64[], bend: u64[]) {
+    for f in 0..p.len / (3 * rig.JOINTS) {
+        lateral = rig.unit(vec.cross(rig.at(bend, f), rig.at(ray, f)))
+        for j in 0..2 {
+            i = f * rig.JOINTS + hip + j
+            up = rig.unit(vec.sub(rig.at(p, i), rig.at(p, i + 1)))
+            rig.putTurn(mut g, i, rig.fromCols(lateral, up, vec.cross(lateral, up)))
+        }
+    }
+}
+
+// Rescales the joints that a body is fitted to by the distance of its plants. `goal` holds
+// the same number of points for each frame, `pixels` where each was seen, and `contacts`
+// two flags for each frame. Without a plant `out` is a copy of `goal`.
+fn measure(camera: u64[], pixels: u64[], goal: u64[], contacts: u8[], fps: f64, sole: f64, mut out: u64[]) -> Result<bool> {
+    if contacts.len % 2 != 0 { return failure("measure expects two contact columns and uv pairs") }
+    if out.len != goal.len { return failure("measure target and ray rows must match frames x joints") }
+    for i in 0..goal.len { out[i] = goal[i] }
+    n = contacts.len / 2
+    if n == 0 { return success(true) }
+    joints = goal.len / 3 / n
+    if goal.len != 3 * n * joints || 3 * pixels.len != 2 * goal.len { return failure("measure target and ray rows must match frames x joints") }
+    rays = array(pixels.len)
+    inside = heap(n * joints)
+    solvecamera.raysMasked(camera, pixels, mut rays, mut inside)
+    at = vector()
+    seen = vector()
+    for f in 0..n {
+        total = 0.0
+        count = 0.0
+        for s in 0..2 {
+            i = 2 * (f * joints + ankle(s))
+            slope = solvecamera.slope(camera, fromBits(rays[i]), fromBits(rays[i + 1]))
+            if contacts[2 * f + s] != 0 && slope < -0.02 {
+                total = total + (solvecamera.lensHeight(camera) - sole) / num.max(0.02, 0.0 - slope)
+                count = count + 1.0
+            }
+        }
+        if count > 0.0 {
+            push(mut at, floatBits(f64(f)))
+            push(mut seen, floatBits(total / count))
+        }
+    }
+    if at.len == 0 { return success(true) }
+    xs = rig.list(at)
+    ys = rig.list(seen)
+    range = linalg.matrix(n, 1)
+    for f in 0..n { range[2 + f] = floatBits(rigsignal.interpAt(f64(f), xs, ys)) }
+    smooth = linalg.matrix(n, 1)
+    rigsignal.smooth(range, fps, 0.36, mut smooth)?
+    for f in 0..n {
+        for j in 0..joints {
+            i = f * joints + j
+            if inside[i] != 0 {
+                z = fromBits(goal[3 * i + 2])
+                depth = fromBits(smooth[2 + f]) - z
+                rig.put(mut out, i, vec.V3(fromBits(rays[2 * i]) * depth, fromBits(rays[2 * i + 1]) * depth, z))
+            }
+        }
+    }
+    return success(true)
+}
+
+// The flexion of each knee in radians and how far to trust it, from the world points of the
+// marks. Both tables have two columns, left and right. Unlike a length, an angle does not
+// change with the scale of the body.
+fn legBends(marks: u64[], fps: f64, mut angle: u64[], mut confidence: u64[]) {
+    n = marks[0]
+    if !linalg.sized(angle, n, 2) || !linalg.sized(confidence, n, 2) { fail("knee tables need a row for each frame and two columns") }
+    weight = linalg.matrix(n, 2)
+    weighted = linalg.matrix(n, 2)
+    for f in 0..n {
+        for s in 0..2 {
+            hip = rig.markPoint(marks, f, 23 + s)
+            knee = rig.markPoint(marks, f, 25 + s)
+            foot = rig.markPoint(marks, f, 27 + s)
+            c = vec.dot(rig.unit(vec.sub(knee, hip)), rig.unit(vec.sub(foot, knee)))
+            seen = num.min(rig.mark(marks, f, 23 + s, 5), num.min(rig.mark(marks, f, 25 + s, 5), rig.mark(marks, f, 27 + s, 5)))
+            w = num.clamp01((seen - 0.35) / 0.5)
+            linalg.put(mut weight, f, s, w)
+            linalg.put(mut weighted, f, s, num.acos(num.clamp(c, -1.0, 1.0)) * w)
+        }
+    }
+    sigma = 0.085 * fps
+    c = rigsignal.gaussianColumns(weight, sigma, rigsignal.Pad.Reflect)
+    top = rigsignal.gaussianColumns(weighted, sigma, rigsignal.Pad.Reflect)
+    for i in 2..c.len {
+        confidence[i] = c[i]
+        angle[i] = floatBits(fromBits(top[i]) / num.max(fromBits(c[i]), 0.01))
+    }
+}
+
+// ---- character/motion/locomotion_travel.blood ----
+
+// The columns of a table of feet: x and y of the left and the right ankle, then of the
+// heels, then of the toes, in pixels.
+const FEET = 12
+
+fn foot(feet: u64[], f: u64, point: u64, side: u64, c: u64) -> f64 {
+    return fromBits(feet[2 + FEET * f + 4 * point + 2 * side + c])
+}
+
+// Finds flight when the distance to the camera changes too much for one floor in pixels.
+// Each plant gets its own depth, and `contact` grows where the foot stays still beside a
+// plant. `valid` and `contact` have two flags for each frame. `air` gets how far both feet
+// are over the floor in metres. Returns false and leaves `contact` alone unless there are
+// three plants whose depths differ by 1.2 m.
+fn travel(feet: u64[], valid: u8[], mut contact: u8[], camera: u64[], fps: f64, sole: f64, mut air: u64[]) -> Result<bool> {
+    n = feet[0]
+    if feet[1] != FEET || contact.len != 2 * n || valid.len != 2 * n || air.len != n { return failure("foot observations must be frames x 3 x 2 x 2") }
+    if n == 0 { return success(true) }
+    pixels = array(4 * n)
+    ankles = linalg.matrix(n, 4)
+    pitches = linalg.matrix(n, 2)
+    for f in 0..n {
+        for c in 0..4 {
+            pixels[4 * f + c] = feet[2 + FEET * f + c]
+            ankles[2 + 4 * f + c] = feet[2 + FEET * f + c]
+        }
+        for s in 0..2 { linalg.put(mut pitches, f, s, foot(feet, f, 2, s, 1) - foot(feet, f, 1, s, 1)) }
+    }
+    rays = array(4 * n)
+    solvecamera.rays(camera, pixels, mut rays)?
+    distance = array(2 * n)
+    for i in 0..2 * n {
+        slope = solvecamera.slope(camera, fromBits(rays[2 * i]), fromBits(rays[2 * i + 1]))
+        distance[i] = floatBits((solvecamera.lensHeight(camera) - sole) / num.max(0.02, 0.0 - slope))
+    }
+    hits = vector()
+    spans(contact, distance, mut hits)
+    if hits.len < 3 * SPAN { return success(false) }
+    if spread(hits) < 1.2 { return success(false) }
+
+    smooth = rigsignal.gaussianColumns(ankles, fps * 0.055, rigsignal.Pad.Reflect)
+    pitch = rigsignal.gaussianColumns(pitches, fps * 0.06, rigsignal.Pad.Reflect)
+    speeds = linalg.matrix(n, 4)
+    for c in 0..4 {
+        one = rigsignal.column(smooth, c)
+        slopes = rigsignal.gradient(one, 1.0)
+        linalg.setColumn(mut speeds, c, slopes)
+    }
+    focal = (solvecamera.focalX(camera) + solvecamera.focalY(camera)) * 0.5
+    focalY = solvecamera.focalY(camera)
+    level = heap(2 * n)
+    for f in 0..n {
+        for s in 0..2 {
+            i = 2 * f + s
+            d = fromBits(distance[i])
+            speed = rig.hypot(linalg.get(speeds, f, 2 * s), linalg.get(speeds, f, 2 * s + 1)) * fps * d / focal
+            tilt = linalg.get(pitch, f, s) * d / focalY
+            if speed < 0.38 && tilt < 0.115 && tilt > -0.025 && valid[i] != 0 { level[i] = 1 }
+        }
+    }
+    for k in 0..hits.len / SPAN {
+        start = hits[SPAN * k]
+        stop = hits[SPAN * k + 1]
+        side = hits[SPAN * k + 2]
+        depth = fromBits(hits[SPAN * k + 3])
+        // Backwards from the plant's first frame, then onwards from its last.
+        going = true
+        back = 1
+        while going && back <= start {
+            i = 2 * (start - back) + side
+            going = level[i] != 0 && num.abs(fromBits(distance[i]) - depth) < 0.05 * depth && f64(back) < fps * 0.20
+            if going { contact[i] = 1 }
+            back = back + 1
+        }
+        going = true
+        f = stop
+        while going && f < n {
+            i = 2 * f + side
+            going = level[i] != 0 && num.abs(fromBits(distance[i]) - depth) < 0.05 * depth && f64(f - stop) < fps * 0.20
+            if going { contact[i] = 1 }
+            f = f + 1
+        }
+    }
+
+    // The lowest point of each foot, and the floor under the feet in contact.
+    lowest = array(2 * n)
+    at = vector()
+    floors = vector()
+    for f in 0..n {
+        for s in 0..2 { lowest[2 * f + s] = floatBits(num.max(foot(feet, f, 0, s, 1), num.max(foot(feet, f, 1, s, 1), foot(feet, f, 2, s, 1)))) }
+        left = fromBits(lowest[2 * f])
+        right = fromBits(lowest[2 * f + 1])
+        if contact[2 * f] != 0 || contact[2 * f + 1] != 0 {
+            floor = right
+            if contact[2 * f] != 0 { floor = left }
+            if contact[2 * f] != 0 && contact[2 * f + 1] != 0 { floor = num.max(left, right) }
+            push(mut at, floatBits(f64(f)))
+            push(mut floors, floatBits(floor))
+        }
+    }
+    xs = rig.list(at)
+    ys = rig.list(floors)
+    for f in 0..n {
+        air[f] = 0
+        if valid[2 * f] != 0 && valid[2 * f + 1] != 0 {
+            d = (fromBits(distance[2 * f]) + fromBits(distance[2 * f + 1])) * 0.5
+            low = num.max(fromBits(lowest[2 * f]), fromBits(lowest[2 * f + 1]))
+            air[f] = floatBits(num.max(0.0, (rigsignal.interpAt(f64(f), xs, ys) - low) * d / focalY - 0.025))
+        }
+    }
+    return success(true)
+}

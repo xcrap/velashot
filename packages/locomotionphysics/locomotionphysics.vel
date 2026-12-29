@@ -1,0 +1,242 @@
+// Whether a floor could have carried the observed motion. For each frame it looks for
+// pushes from the contact patches that explain the force and the moment on the body.
+// A diagnostic, not a measured force and not a correction.
+import linalg
+import locomotionforce
+import num
+import rig
+import rigsignal
+import vec
+
+// ---- character/motion/physics.blood ----
+
+const GRAVITY = 9.81
+const FRICTION = 0.7
+const MODEL = "14 point masses; floor contact only; no segment spin or external loads"
+
+// The floor contacts of a frame are one word. Bit 2 * part + side is set while that part
+// of that side, 0 for left and 1 for right, rests on the floor.
+enum Part { Sole, ToePad, Toe, Heel, Palm, Knee }
+
+fn contactBit(part: Part, side: u64) -> u64 {
+    return 1 << (2 * u64(part) + side)
+}
+
+// The joint of a patch, and its half width, front, back and depth under the joint.
+struct Patch {
+    joint: u64
+    turned: bool
+    width: f64
+    front: f64
+    back: f64
+    depth: f64
+}
+
+fn patchOf(part: Part, side: u64) -> Patch {
+    ankle = 12 + 4 * side
+    match part {
+        Sole { return Patch(ankle, true, 0.045, 0.185, -0.083, rig.SOLE) }
+        ToePad { return Patch(ankle + 1, true, 0.04, 0.045, -0.01, 0.024) }
+        Toe { return Patch(ankle, true, 0.04, 0.185, 0.155, rig.SOLE) }
+        Heel { return Patch(ankle, true, 0.04, -0.053, -0.083, rig.SOLE) }
+        Palm { return Patch(6 + 3 * side, false, 0.04, 0.05, -0.05, 0.055) }
+        Knee { return Patch(ankle - 1, false, 0.035, 0.035, -0.035, 0.07) }
+    }
+}
+
+// Appends the corners of every patch that a frame's word claims and that is within 35 mm
+// of the floor.
+fn addPoints(p: u64[], g: u64[], f: u64, word: u64, scale: f64, mut points: vector) {
+    corner = array(12)
+    for side in 0..2 {
+        for part in 0..Part.len {
+            if (word & contactBit(Part(part), side)) != 0 {
+                s = patchOf(Part(part), side)
+                i = f * rig.JOINTS + s.joint
+                q = rig.still()
+                if s.turned { q = rig.turnAt(g, i) }
+                lowest = linalg.infinity()
+                for k in 0..4 {
+                    x = s.width * scale
+                    if k < 2 { x = 0.0 - x }
+                    z = s.front * scale
+                    if k % 2 == 0 { z = s.back * scale }
+                    w = vec.add(rig.at(p, i), rig.turn(q, vec.V3(x, 0.0 - s.depth * scale, z)))
+                    if w.y < lowest { lowest = w.y }
+                    rig.put(mut corner, k, vec.V3(w.x, 0.0, w.z))
+                }
+                if num.abs(lowest) <= 0.035 * scale {
+                    for v in corner { push(mut points, v) }
+                }
+            }
+        }
+    }
+}
+
+// Smooths or differentiates `count` points for each frame with a quadratic fit.
+fn fitted(points: u64[], count: u64, window: u64, derivative: u64, delta: f64, mut out: u64[]) -> Result<bool> {
+    stride = 3 * count
+    n = points.len / stride
+    xs = array(n)
+    ys = array(n)
+    for c in 0..stride {
+        for f in 0..n { xs[f] = points[f * stride + c] }
+        rigsignal.savgol(xs, window, 2, derivative, delta, mut ys)?
+        for f in 0..n { out[f * stride + c] = ys[f] }
+    }
+    return success(true)
+}
+
+fn round5(x: f64) -> f64 {
+    return rig.roundEven(x * 1.0e5) / 1.0e5 + 0.0
+}
+
+struct Margin {
+    known: bool
+    metres: f64
+}
+
+// How far a point on the floor is inside the hull of the contact points. Points on one
+// line carry no balance.
+fn marginOf(points: vector, x: f64, z: f64) -> Result<Margin> {
+    count = points.len / 3
+    pairs = array(2 * count)
+    sumX = 0.0
+    sumZ = 0.0
+    for k in 0..count {
+        pairs[2 * k] = points[3 * k]
+        pairs[2 * k + 1] = points[3 * k + 2]
+        sumX = sumX + fromBits(points[3 * k])
+        sumZ = sumZ + fromBits(points[3 * k + 2])
+    }
+    spread = linalg.matrix(count, 2)
+    for k in 0..count {
+        linalg.put(mut spread, k, 0, fromBits(pairs[2 * k]) - sumX / f64(count))
+        linalg.put(mut spread, k, 1, fromBits(pairs[2 * k + 1]) - sumZ / f64(count))
+    }
+    u = linalg.matrix(count, 2)
+    s = array(2)
+    v = linalg.matrix(2, 2)
+    rigsignal.solved(linalg.svd(spread, mut u, mut s, mut v))?
+    if !(fromBits(s[0]) > 1.0e-7) || !(fromBits(s[1]) > 1.0e-7) { return success(Margin(false, 0.0)) }
+    outline = vector()
+    rigsignal.hull(pairs, mut outline)
+    if outline.len < 6 { return success(Margin(false, 0.0)) }
+    return success(Margin(true, round5(locomotionforce.inside(outline, x, z))))
+}
+
+// Columns of the table that `analyze` fills, one row for each frame.
+const COM = 0
+// How far the extrapolated centre of mass is inside the contacts, or NaN without an area.
+const MARGIN = 3
+// The force on the body in body weights.
+const FORCE = 4
+const POINTS = 7
+// What no push from the contacts explains, where one is a body weight.
+const RESIDUAL = 8
+const COLUMNS = 9
+
+struct Verdict {
+    p95: f64
+    worstFrame: u64
+}
+
+fn missing() -> f64 {
+    return fromBits(0x7FF8000000000000)
+}
+
+fn size6(t: u64[]) -> f64 {
+    sum = 0.0
+    for x in t { sum = sum + fromBits(x) * fromBits(x) }
+    return sqrt(sum)
+}
+
+// `support` holds one word of contact bits for each frame. An empty list means that the
+// take was never set on a floor, which is refused.
+fn analyze(p: u64[], g: u64[], fps: f64, scale: f64, support: u64[], mut out: u64[]) -> Result<Verdict> {
+    n = p.len / (3 * rig.JOINTS)
+    if n == 0 || p.len != 3 * n * rig.JOINTS || g.len != 4 * n * rig.JOINTS { return failure("p must be [N, 22, 3] and g [N, 22, 4]") }
+    if support.len == 0 { return failure("--physics requires --ground, --camera or --patches") }
+    if support.len != n || !linalg.sized(out, n, COLUMNS) { return failure("support and out need a row for each frame") }
+    segments = locomotionforce.SEGMENTS
+    calm = array(p.len)
+    locomotionforce.smoothTake(p, fps, mut calm)?
+    centers = locomotionforce.segmentPoints(calm)
+    share = locomotionforce.shares()
+    com = array(3 * n)
+    for f in 0..n {
+        c = vec.V3(0.0, 0.0, 0.0)
+        for s in 0..segments { c = vec.add(c, vec.mul(rig.at(centers, f * segments + s), fromBits(share[s]))) }
+        rig.put(mut com, f, c)
+    }
+    window = 2 * u64(rig.roundEven(0.075 * fps)) + 1
+    if window < 5 { window = 5 }
+    accel = array(centers.len)
+    fitted(centers, segments, window, 2, 1.0 / fps, mut accel)?
+    speed = array(3 * n)
+    fitted(com, 1, window, 1, 1.0 / fps, mut speed)?
+    residual = array(n)
+    points = vector()
+    target = array(6)
+    miss = array(6)
+    for f in 0..n {
+        center = rig.at(com, f)
+        force = vec.V3(0.0, 0.0, 0.0)
+        torque = vec.V3(0.0, 0.0, 0.0)
+        for s in 0..segments {
+            a = rig.at(accel, f * segments + s)
+            k = fromBits(share[s]) / GRAVITY
+            load = vec.V3(a.x * k, (a.y + GRAVITY) * k, a.z * k)
+            force = vec.add(force, load)
+            torque = vec.add(torque, vec.cross(vec.sub(rig.at(centers, f * segments + s), center), load))
+        }
+        rig.put(mut target, 0, force)
+        rig.put(mut target, 1, vec.V3(torque.x / scale, torque.y / scale, torque.z / scale))
+        clear(mut points)
+        addPoints(p, g, f, support[f], scale, mut points)
+        count = points.len / 3
+        margin = missing()
+        if count == 0 {
+            residual[f] = floatBits(size6(target))
+        } else {
+            pushes = linalg.matrix(6, 4 * count)
+            for k in 0..count {
+                at = vec.V3(fromBits(points[3 * k]), fromBits(points[3 * k + 1]), fromBits(points[3 * k + 2]))
+                lever = vec.mul(vec.sub(at, center), 1.0 / scale)
+                for r in 0..4 {
+                    slip = FRICTION
+                    if r % 2 == 1 { slip = 0.0 - FRICTION }
+                    ray = vec.V3(slip, 1.0, 0.0)
+                    if r > 1 { ray = vec.V3(0.0, 1.0, slip) }
+                    twist = vec.cross(lever, ray)
+                    linalg.put(mut pushes, 0, 4 * k + r, ray.x)
+                    linalg.put(mut pushes, 1, 4 * k + r, ray.y)
+                    linalg.put(mut pushes, 2, 4 * k + r, ray.z)
+                    linalg.put(mut pushes, 3, 4 * k + r, twist.x)
+                    linalg.put(mut pushes, 4, 4 * k + r, twist.y)
+                    linalg.put(mut pushes, 5, 4 * k + r, twist.z)
+                }
+            }
+            amount = array(4 * count)
+            rigsignal.solved(linalg.nonNegative(pushes, target, 1000, mut amount))?
+            made = linalg.apply(pushes, amount)
+            for i in 0..6 { miss[i] = floatBits(fromBits(made[i]) - fromBits(target[i])) }
+            residual[f] = floatBits(size6(miss))
+            // The point that the body falls towards at its present speed.
+            ahead = vec.add(center, vec.mul(rig.at(speed, f), sqrt(num.max(center.y, 0.0) / GRAVITY)))
+            m = marginOf(points, ahead.x, ahead.z)?
+            if m.known { margin = m.metres }
+        }
+        row = 2 + f * COLUMNS
+        vec.store(mut out, row + COM, vec.V3(round5(center.x), round5(center.y), round5(center.z)))
+        out[row + MARGIN] = floatBits(margin)
+        vec.store(mut out, row + FORCE, vec.V3(round5(force.x), round5(force.y), round5(force.z)))
+        out[row + POINTS] = floatBits(f64(count))
+        out[row + RESIDUAL] = floatBits(rig.roundEven(fromBits(residual[f]) * 1.0e6) / 1.0e6)
+    }
+    worst = 0
+    for f in 1..n {
+        if fromBits(residual[f]) > fromBits(residual[worst]) { worst = f }
+    }
+    return success(Verdict(round5(rigsignal.percentile(residual, 95.0)), worst))
+}

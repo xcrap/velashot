@@ -1,0 +1,347 @@
+// Moves the airborne parts of a take towards a ballistic arc. The first and the last free
+// frame keep their height, so both contacts and the clock stay as they were filmed. A lift
+// first loses the noise in its curve, then spends what is left of the allowed distance on
+// gravity. Slow footage is never retimed.
+import linalg
+import locomotionforce
+import num
+import rig
+import rigsignal
+import solvefloor
+import solveground
+
+// ---- character/motion/flight.blood ----
+
+// The furthest that a frame may move in metres, and gravity in metres per second squared.
+const LIMIT = 0.025
+const GRAVITY = 9.81
+
+// Why an airborne run was left alone, as bits.
+const CLIP_EDGE = 1
+const SHORT = 2
+const LONG = 4
+const LOW_CLEARANCE = 8
+const NOT_DOWNWARD = 16
+const UNOBSERVED = 32
+const NO_BILATERAL_RISE = 64
+const UNSTABLE_SUPPORT = 128
+
+// The words of one rejected run: its start, its stop and its reasons.
+const REJECTION = 3
+// The words of one corrected arc.
+const ARC = 8
+
+// One corrected run of frames. Accelerations are in metres per second squared, a spread is
+// the deviation of the acceleration within the run, and `most` is the furthest move.
+struct Arc {
+    start: u64
+    stop: u64
+    before: f64
+    after: f64
+    spreadBefore: f64
+    spreadAfter: f64
+    most: f64
+    // The limit or the floor stopped it short of gravity.
+    saturated: bool
+}
+
+struct Flight {
+    supported: u64
+    air: u64
+    corrected: u64
+    most: f64
+    // The lowest sole after the move.
+    clearance: f64
+}
+
+fn arcAt(arcs: vector, i: u64) -> Arc {
+    k = ARC * i
+    return Arc(arcs[k], arcs[k + 1], fromBits(arcs[k + 2]), fromBits(arcs[k + 3]), fromBits(arcs[k + 4]), fromBits(arcs[k + 5]), fromBits(arcs[k + 6]), arcs[k + 7] != 0)
+}
+
+// How far an acceleration is from free fall.
+fn gravityError(acceleration: f64) -> f64 {
+    return num.abs(acceleration + GRAVITY)
+}
+
+fn reasonName(reason: u64) -> string {
+    if reason == CLIP_EDGE { return "clip_edge" }
+    if reason == SHORT { return "short" }
+    if reason == LONG { return "long" }
+    if reason == LOW_CLEARANCE { return "low_clearance" }
+    if reason == NOT_DOWNWARD { return "not_downward" }
+    if reason == UNOBSERVED { return "unobserved" }
+    if reason == NO_BILATERAL_RISE { return "no_bilateral_rise" }
+    return "unstable_support"
+}
+
+// The names of all reasons in a set, with a space between them.
+fn reasonNames(reasons: u64) -> string {
+    out = ""
+    for i in 0..8 {
+        bit = 1 << i
+        if (reasons & bit) != 0 {
+            if out != "" { out = out + " " }
+            out = out + reasonName(bit)
+        }
+    }
+    return out
+}
+
+// Marks runs of support, given as pairs of a start and a stop, in one byte for each frame.
+fn hold(mut held: u8[], runs: u64[]) -> Result<bool> {
+    if runs.len % 2 != 0 { return failure("invalid support span") }
+    for i in 0..runs.len / 2 {
+        if runs[2 * i] >= runs[2 * i + 1] || runs[2 * i + 1] > held.len { return failure("invalid support span") }
+        for f in runs[2 * i]..runs[2 * i + 1] { held[f] = 1 }
+    }
+    return success(true)
+}
+
+// The frames that anything holds up, from the contacts, toes and masks of solveground.plant.
+// Knees and palms count too, so that getting up from a knee is no flight.
+fn supported(contact: u8[], toes: u8[], masks: u8[]) -> u8[] {
+    n = contact.len / 2
+    held = heap(n)
+    for f in 0..n {
+        if contact[2 * f] != 0 || contact[2 * f + 1] != 0 || toes[2 * f] != 0 || toes[2 * f + 1] != 0 { held[f] = 1 }
+        for slot in 0..solvefloor.SLOTS {
+            if solvefloor.present(masks, slot) && solvefloor.on(masks, slot, f) { held[f] = 1 }
+        }
+    }
+    return move held
+}
+
+// The height of the centre of mass in each frame.
+fn centerHeights(p: u64[]) -> u64[] {
+    n = p.len / (3 * rig.JOINTS)
+    points = locomotionforce.segmentPoints(p)
+    shares = locomotionforce.shares()
+    out = array(n)
+    for f in 0..n {
+        y = 0.0
+        for s in 0..locomotionforce.SEGMENTS { y = y + fromBits(points[3 * (f * locomotionforce.SEGMENTS + s) + 1]) * fromBits(shares[s]) }
+        out[f] = floatBits(y)
+    }
+    return move out
+}
+
+struct Curve {
+    acceleration: f64
+    spread: f64
+}
+
+// The acceleration of heights as one parabola, and how much it varies between frames.
+fn curveOf(y: u64[], fps: f64) -> Result<Curve> {
+    n = y.len
+    if n < 3 { return success(Curve(0.0, 0.0)) }
+    half = 0.5 * f64(n - 1)
+    a = linalg.matrix(n, 3)
+    for i in 0..n {
+        t = (f64(i) - half) / fps
+        linalg.put(mut a, i, 0, t * t)
+        linalg.put(mut a, i, 1, t)
+        linalg.put(mut a, i, 2, 1.0)
+    }
+    c = array(3)
+    p = linalg.leastSquares(a, y, -1.0, mut c)
+    if p != linalg.Problem.None { return failure(linalg.reason(p)) }
+    m = n - 2
+    mean = 0.0
+    for i in 0..m { mean = mean + bendAt(y, i, fps) }
+    mean = mean / f64(m)
+    spread = 0.0
+    for i in 0..m {
+        d = bendAt(y, i, fps) - mean
+        spread = spread + d * d
+    }
+    return success(Curve(2.0 * fromBits(c[0]), sqrt(spread / f64(m))))
+}
+
+fn bendAt(y: u64[], i: u64, fps: f64) -> f64 {
+    return (fromBits(y[i + 2]) - 2.0 * fromBits(y[i + 1]) + fromBits(y[i])) * fps * fps
+}
+
+// How much of a move fits between the lower bounds and LIMIT, from 0 to 1.
+fn portion(start: u64[], way: u64[], lower: u64[]) -> f64 {
+    best = 1.0
+    for i in 0..way.len {
+        d = fromBits(way[i])
+        room = LIMIT - fromBits(start[i])
+        if d < 0.0 { room = fromBits(start[i]) - fromBits(lower[i]) }
+        best = num.min(best, num.clamp(room / num.max(num.abs(d), 1.0e-12), 0.0, 1.0))
+    }
+    return best
+}
+
+// The move of each frame of one lift. True when it stops short of gravity.
+fn fit(y: u64[], fps: f64, clearance: u64[], acceleration: f64, mut shift: u64[]) -> bool {
+    n = y.len
+    lower = array(n)
+    smooth = array(n)
+    gravity = array(n)
+    first = fromBits(y[0])
+    last = f64(n - 1) / fps
+    for i in 0..n {
+        t = f64(i) / fps
+        curve = 0.5 * t * (t - last)
+        line = first + (fromBits(y[n - 1]) - first) * (f64(i) / f64(n - 1))
+        lower[i] = floatBits(num.max(0.0 - LIMIT, 1.0e-6 - fromBits(clearance[i])))
+        smooth[i] = floatBits(line + acceleration * curve - fromBits(y[i]))
+        gravity[i] = floatBits((0.0 - GRAVITY - acceleration) * curve)
+        shift[i] = 0
+    }
+    part = portion(shift, smooth, lower)
+    for i in 0..n { shift[i] = floatBits(part * fromBits(smooth[i])) }
+    amount = 0.0
+    if part == 1.0 { amount = portion(shift, gravity, lower) }
+    most = 0.0
+    for i in 0..n {
+        shift[i] = floatBits(fromBits(shift[i]) + amount * fromBits(gravity[i]))
+        most = num.max(most, num.abs(fromBits(shift[i])))
+    }
+    if most < 1.0e-6 {
+        for mut x in shift { x = 0 }
+    }
+    return amount < 1.0 - 1.0e-8
+}
+
+// The frames of a run where every mark in `heights` is over the line from the frame before
+// the run to the frame after it.
+fn rising(heights: u64[], lo: u64, hi: u64) -> u64 {
+    cols = heights[1]
+    if cols == 0 { return 0 }
+    count = 0
+    for r in 0..hi - lo {
+        way = f64(r + 1) / f64(hi - lo + 1)
+        least = 1.0e300
+        for c in 0..cols {
+            a = linalg.get(heights, lo - 1, c)
+            b = linalg.get(heights, hi, c)
+            least = num.min(least, linalg.get(heights, lo + r, c) - (a + (b - a) * way))
+        }
+        if least > 0.02 { count = count + 1 }
+    }
+    return count
+}
+
+fn allHeld(held: u8[], lo: u64, hi: u64) -> bool {
+    for f in lo..hi {
+        if held[f] == 0 { return false }
+    }
+    return true
+}
+
+// Moves the body in `p` where nothing holds it, all but the roots 18 and 21, which stay on
+// the floor. `held` has a byte for each frame and `soles` is the list of solveground.plant,
+// whose clearances follow the move.
+//
+// `visible` has a byte for each frame where the feet are seen, and `heights` is a table with
+// the height in the picture of some marks of both feet, in metres. Empty lists leave them
+// out. `arcs` gets ARC words for each run that was corrected and `rejected` gets REJECTION
+// words for each one that was not.
+fn correct(mut p: u64[], g: u64[], held: u8[], mut soles: u64[], fps: f64, visible: u8[], heights: u64[], mut arcs: vector, mut rejected: vector) -> Result<Flight> {
+    n = p.len / (3 * rig.JOINTS)
+    if n == 0 || p.len != 3 * rig.JOINTS * n || g.len != 4 * rig.JOINTS * n { return failure("expected [N, 22, 3] positions and corresponding rotations") }
+    if !linalg.allFinite(p) || !linalg.allFinite(g) { return failure("expected finite poses") }
+    if !linalg.finite(fps) || fps <= 0.0 { return failure("expected positive fps") }
+    if held.len != n { return failure("support must match the frame count") }
+    if soles.len != 2 * solveground.SOLE_WORDS * n { return failure("expected two finite values per frame in sole_clearance_m") }
+    for i in 0..2 * n {
+        if !linalg.finite(fromBits(soles[solveground.SOLE_WORDS * i])) { return failure("expected two finite values per frame in sole_clearance_m") }
+    }
+    if visible.len != 0 && visible.len != n { return failure("visible must match the frame count") }
+    if heights.len != 0 && heights[0] != n { return failure("image_height must match the frame count") }
+    floor = solveground.floorHeight(p, g)
+    y = centerHeights(p)
+    shift = array(n)
+    free = solvefloor.opposite(held)
+    runs = vector()
+    rig.runs(free, mut runs)
+    shortest = num.max(5.0, rig.roundEven(0.1 * fps))
+    rise = num.max(2.0, rig.roundEven(0.06 * fps))
+    for k in 0..runs.len / 2 {
+        lo = runs[2 * k]
+        hi = runs[2 * k + 1]
+        count = hi - lo
+        path = array(count)
+        clear = array(count)
+        low = 0.0
+        high = 0.0
+        for i in 0..count {
+            f = lo + i
+            path[i] = y[f]
+            reported = num.min(fromBits(soles[2 * solveground.SOLE_WORDS * f]), fromBits(soles[2 * solveground.SOLE_WORDS * f + solveground.SOLE_WORDS]))
+            c = num.min(reported, num.min(fromBits(floor[2 * f]), fromBits(floor[2 * f + 1])))
+            clear[i] = floatBits(c)
+            if i == 0 || c < low { low = c }
+            if i == 0 || c > high { high = c }
+        }
+        was = curveOf(path, fps)?
+        why = 0
+        if lo == 0 || hi == n { why = why | CLIP_EDGE }
+        if f64(count) < shortest { why = why | SHORT }
+        if f64(count) > fps { why = why | LONG }
+        if low <= 0.0 || high < 0.03 { why = why | LOW_CLEARANCE }
+        if was.acceleration > -0.5 { why = why | NOT_DOWNWARD }
+        if visible.len > 0 {
+            from = lo
+            if lo > 0 { from = lo - 1 }
+            if !allHeld(visible, from, linalg.lesser(hi + 1, n)) { why = why | UNOBSERVED }
+        }
+        if heights.len > 0 && lo > 0 && hi < n {
+            if f64(rising(heights, lo, hi)) < rise { why = why | NO_BILATERAL_RISE }
+        }
+        if lo < 2 || hi + 2 > n {
+            why = why | UNSTABLE_SUPPORT
+        } else if !allHeld(held, lo - 2, lo) || !allHeld(held, hi, hi + 2) {
+            why = why | UNSTABLE_SUPPORT
+        }
+        if why != 0 {
+            push(mut rejected, lo)
+            push(mut rejected, hi)
+            push(mut rejected, why)
+        } else {
+            move1 = array(count)
+            saturated = fit(path, fps, clear, was.acceleration, mut move1)
+            most = 0.0
+            for i in 0..count {
+                path[i] = floatBits(fromBits(path[i]) + fromBits(move1[i]))
+                shift[lo + i] = move1[i]
+                most = num.max(most, num.abs(fromBits(move1[i])))
+            }
+            now = curveOf(path, fps)?
+            push(mut arcs, lo)
+            push(mut arcs, hi)
+            push(mut arcs, floatBits(was.acceleration))
+            push(mut arcs, floatBits(now.acceleration))
+            push(mut arcs, floatBits(was.spread))
+            push(mut arcs, floatBits(now.spread))
+            push(mut arcs, floatBits(most))
+            short = 0
+            if saturated { short = 1 }
+            push(mut arcs, short)
+        }
+    }
+    out = Flight(0, 0, 0, 0.0, 0.0)
+    for f in 0..n {
+        s = fromBits(shift[f])
+        if s != 0.0 {
+            for j in 0..rig.JOINTS {
+                at = 3 * (f * rig.JOINTS + j) + 1
+                if j != 18 && j != 21 { p[at] = floatBits(fromBits(p[at]) + s) }
+            }
+            out.corrected = out.corrected + 1
+            out.most = num.max(out.most, num.abs(s))
+        }
+        if held[f] != 0 { out.supported = out.supported + 1 }
+        for side in 0..2 {
+            at = solveground.SOLE_WORDS * (2 * f + side)
+            c = solveground.rounded(fromBits(soles[at]) + s, 1.0e6)
+            soles[at] = floatBits(c)
+            if f + side == 0 || c < out.clearance { out.clearance = c }
+        }
+    }
+    out.air = n - out.supported
+    return success(out)
+}

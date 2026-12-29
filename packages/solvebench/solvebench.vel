@@ -1,0 +1,852 @@
+// Scores 2D joints against sparse hand labels on fixed source pictures. A reference holds the
+// labels with two older predictions, a detector and a baseline. A new fit and its raw
+// observations can join them, and are never scored with left and right swapped.
+// Ports character/eval/benchmark.blood and character/eval/benchmark_report.blood.
+import color
+import json
+import meshio
+import num
+import projectdocnum
+import rig
+import rigsignal
+
+// ---- JSON by offset ----
+//
+// A value is the offset of its first byte in a document that json.parse accepted. Zero means
+// absent, which only the whole document could be.
+
+const NONE = 0xFFFFFFFFFFFFFFFF
+
+// Where the value of a whole document starts.
+fn body(doc: string) -> u64 {
+    return json.skip(doc, 0)
+}
+
+// The first field of an object with this name.
+fn member(doc: string, at: u64, key: string) -> u64 {
+    if doc[at] != '{' { return 0 }
+    i = json.skip(doc, at + 1)
+    while doc[i] == '"' {
+        end = json.next(doc, i)
+        value = json.skip(doc, json.skip(doc, end) + 1)
+        if json.keyMatches(doc, i, end, key) { return value }
+        i = following(doc, value)
+        if i == 0 { return 0 }
+    }
+    return 0
+}
+
+// What comes after a value and its comma, or 0 at the end.
+fn following(doc: string, value: u64) -> u64 {
+    i = json.skip(doc, json.next(doc, value))
+    if doc[i] != ',' { return 0 }
+    return json.skip(doc, i + 1)
+}
+
+// Appends the offsets of the items of a list. False for another kind of value.
+fn items(doc: string, at: u64, mut out: vector) -> bool {
+    if doc[at] != '[' { return false }
+    i = json.skip(doc, at + 1)
+    if doc[i] == ']' { return true }
+    while i != 0 {
+        push(mut out, i)
+        i = following(doc, i)
+    }
+    return true
+}
+
+// Appends the offsets of the name and the value of each field in turn.
+fn fields(doc: string, at: u64, mut out: vector) -> bool {
+    if doc[at] != '{' { return false }
+    i = json.skip(doc, at + 1)
+    if doc[i] == '}' { return true }
+    while i != 0 {
+        value = json.skip(doc, json.skip(doc, json.next(doc, i)) + 1)
+        push(mut out, i)
+        push(mut out, value)
+        i = following(doc, value)
+    }
+    return true
+}
+
+fn isNumber(doc: string, at: u64) -> bool {
+    return doc[at] == '-' || (doc[at] >= '0' && doc[at] <= '9')
+}
+
+// A number that is finite as a double.
+fn numberAt(doc: string, at: u64) -> meshio.Number {
+    bad = meshio.Number(0.0, false)
+    if !isNumber(doc, at) { return bad }
+    x = projectdocnum.read(rawText(doc, at))
+    if !rig.finite(x) { return bad }
+    return meshio.Number(x, true)
+}
+
+fn equals(doc: string, at: u64, want: f64) -> bool {
+    n = numberAt(doc, at)
+    return n.ok && n.value == want
+}
+
+struct Whole {
+    value: i64
+    ok: bool
+}
+
+// A number without a point or an exponent that fits an i64.
+fn wholeAt(doc: string, at: u64) -> Whole {
+    if !isNumber(doc, at) { return Whole(i64(0), false) }
+    return wholeIn(doc, at, json.next(doc, at))
+}
+
+// The same for the text in [start, stop).
+fn wholeIn(s: string, start: u64, stop: u64) -> Whole {
+    bad = Whole(i64(0), false)
+    at = start
+    if at < stop && (s[at] == '-' || s[at] == '+') { at = at + 1 }
+    if at >= stop { return bad }
+    n = 0
+    for i in at..stop {
+        d = s[i] - '0'
+        if d > 9 || n > (9223372036854775807 - d) / 10 { return bad }
+        n = n * 10 + d
+    }
+    if s[start] == '-' { return Whole(i64(0) - i64(n), true) }
+    return Whole(i64(n), true)
+}
+
+// A field that has to be there.
+fn need(doc: string, at: u64, key: string, what: string) -> Result<u64> {
+    v = member(doc, at, key)
+    if v == 0 { return failure(what + " missing field " + key) }
+    return success(v)
+}
+
+fn rawText(doc: string, at: u64) -> string {
+    s = slice(doc, at, json.next(doc, at))
+    return s.value
+}
+
+struct Pair {
+    x: f64
+    y: f64
+}
+
+// Two finite numbers, or with `loose` the first two of more.
+fn pairAt(doc: string, at: u64, loose: bool) -> Result<Pair> {
+    list = vector()
+    if !items(doc, at, mut list) || list.len < 2 || (list.len > 2 && !loose) { return failure("expected a finite [x, y] pair") }
+    x = numberAt(doc, list[0])
+    y = numberAt(doc, list[1])
+    if !x.ok || !y.ok { return failure("expected a finite [x, y] pair") }
+    return success(Pair(x.value, y.value))
+}
+
+// ---- Joints ----
+
+const MARKS = 14
+
+// MediaPipe's landmark for a joint of the rig, LeftArm to RightToeBase, or NONE.
+fn landmark(joint: u64) -> u64 {
+    index = [11, 13, 15, 12, 14, 16, 23, 25, 27, 31, 24, 26, 28, 32]
+    if joint < 4 || joint >= 4 + MARKS { return NONE }
+    return index[joint - 4]
+}
+
+// The joint on the right that matches one on the left, or NONE.
+fn opposite(joint: u64) -> u64 {
+    if joint >= 4 && joint < 7 { return joint + 3 }
+    if joint >= 10 && joint < 14 { return joint + 4 }
+    return NONE
+}
+
+// ---- The report ----
+//
+// A report is a growable list: HEAD words, then rows of each kind from the offsets in the
+// head. A joint is its index in the rig. The first strings that belong to it are the name of
+// the take and the text of the torso scale, and each excluded mark adds its reason.
+
+const PICTURES = 0
+const HAS_RAW = 1
+const HAS_FIT = 2
+const TORSO = 3
+const WORST = 4             // up to three points by index
+const SUMMARY = 7           // four rows of statistics, one for each stream
+const SECTIONS = 27         // where excluded marks, swaps, joints and points start, and the end
+const HEAD = 32
+
+const STATS = 5
+const EXCLUDED = 2          // frame, joint
+const SWAP = 3              // frame, left joint, stream
+const JOINT = 25            // joint, its four streams in order or NONE, four rows of statistics
+const POINT = 6             // frame, joint, an error in pixels for each stream
+
+enum Stream { Detector, Baseline, Raw, Candidate }
+
+fn streamName(stream: u64) -> string {
+    if stream == 0 { return "detector" }
+    if stream == 1 { return "baseline" }
+    if stream == 2 { return "raw" }
+    return "candidate"
+}
+
+// Without a count there are no values.
+struct Stats {
+    count: u64
+    median: f64
+    p90: f64
+    medianTorso: f64
+    p90Torso: f64
+}
+
+struct Point {
+    frame: u64
+    joint: u64
+    detector: f64
+    baseline: f64
+    raw: f64
+    hasRaw: bool
+    candidate: f64
+    hasCandidate: bool
+}
+
+fn statsAt(report: vector, at: u64) -> Stats {
+    return Stats(report[at], fromBits(report[at + 1]), fromBits(report[at + 2]), fromBits(report[at + 3]), fromBits(report[at + 4]))
+}
+
+fn summary(report: vector, stream: Stream) -> Stats {
+    return statsAt(report, SUMMARY + STATS * u64(stream))
+}
+
+fn excludedCount(report: vector) -> u64 { return (report[SECTIONS + 1] - report[SECTIONS]) / EXCLUDED }
+fn swapCount(report: vector) -> u64 { return (report[SECTIONS + 2] - report[SECTIONS + 1]) / SWAP }
+fn jointCount(report: vector) -> u64 { return (report[SECTIONS + 3] - report[SECTIONS + 2]) / JOINT }
+fn pointCount(report: vector) -> u64 { return (report[SECTIONS + 4] - report[SECTIONS + 3]) / POINT }
+
+// NaN stands for an error that a point lacks.
+fn pointAt(report: vector, i: u64) -> Point {
+    k = report[SECTIONS + 3] + POINT * i
+    raw = fromBits(report[k + 4])
+    fit = fromBits(report[k + 5])
+    return Point(report[k], report[k + 1], fromBits(report[k + 2]), fromBits(report[k + 3]), raw, raw == raw, fit, fit == fit)
+}
+
+fn away(a: Pair, b: Pair) -> f64 {
+    return rig.hypot(a.x - b.x, a.y - b.y)
+}
+
+fn rounded(x: f64, digits: u64) -> f64 {
+    scale = 1.0
+    for i in 0..digits { scale = scale * 10.0 }
+    r = rig.roundEven(x * scale) / scale
+    if r == 0.0 { return 0.0 }
+    return r
+}
+
+fn appendStats(mut out: vector, values: vector, torso: f64) {
+    push(mut out, values.len)
+    if values.len == 0 {
+        for k in 1..STATS { push(mut out, 0) }
+        return
+    }
+    xs = rig.list(values)
+    median = rigsignal.median(xs)
+    p90 = rigsignal.percentile(xs, 90.0)
+    push(mut out, floatBits(rounded(median, 2)))
+    push(mut out, floatBits(rounded(p90, 2)))
+    push(mut out, floatBits(rounded(median / torso, 4)))
+    push(mut out, floatBits(rounded(p90 / torso, 4)))
+}
+
+// ---- Checks ----
+
+const BAD_OBSERVATIONS = "observation timestamps, size or length do not match reference"
+const BAD_FIT = "fit clock, size or length do not match reference"
+const BAD_JOINTS = "incomplete or ambiguous fit joint map"
+
+struct Clock {
+    start: u64
+    frames: u64
+    fps: f64
+}
+
+fn sameSize(a: string, atA: u64, b: string, atB: u64) -> bool {
+    left = vector()
+    right = vector()
+    if !items(a, atA, mut left) || !items(b, atB, mut right) || left.len != right.len { return false }
+    for i in 0..left.len {
+        x = numberAt(a, left[i])
+        if !x.ok || !equals(b, right[i], x.value) { return false }
+    }
+    return true
+}
+
+// Appends where each frame of the observations starts.
+fn checkObservations(reference: string, obs: string, c: Clock, mut rows: vector) -> Result<bool> {
+    root = body(obs)
+    metadata = need(obs, root, "metadata", "observations")?
+    pts = need(obs, metadata, "pts", "observations metadata")?
+    times = vector()
+    if !items(obs, pts, mut times) { return failure(BAD_OBSERVATIONS) }
+    if !items(obs, need(obs, root, "frames", "observations")?, mut rows) { return failure(BAD_OBSERVATIONS) }
+    size = need(obs, root, "size", "observations")?
+    sized = sameSize(obs, size, reference, need(reference, body(reference), "size", "reference")?)
+    timed = equals(obs, need(obs, root, "fps", "observations")?, c.fps)
+    if !sized || !timed || rows.len != c.frames || times.len != c.frames { return failure(BAD_OBSERVATIONS) }
+    for i in 0..c.frames {
+        if obs[times[i]] != 'n' {
+            t = numberAt(obs, times[i])
+            if !t.ok || num.abs(t.value * c.fps - f64(c.start) - f64(i)) > 0.01 { return failure(BAD_OBSERVATIONS) }
+        }
+    }
+    return success(true)
+}
+
+// Appends where each frame of the projected joints starts, and fills `columns` with the
+// column of each joint of the rig.
+fn checkFit(reference: string, fit: string, c: Clock, mut rows: vector, mut columns: u64[]) -> Result<bool> {
+    root = body(fit)
+    if !equals(fit, need(fit, root, "fps", "fit")?, c.fps) { return failure(mismatched(fit)) }
+    size = need(fit, root, "size", "fit")?
+    if !sameSize(fit, size, reference, need(reference, body(reference), "size", "reference")?) { return failure(mismatched(fit)) }
+    timed = equals(fit, need(fit, root, "frames", "fit")?, f64(c.frames))
+    listed = items(fit, need(fit, root, "projected_px", "fit")?, mut rows)
+    if !timed || !listed || rows.len != c.frames { return failure(BAD_FIT) }
+    start = member(fit, root, "source_start_s")
+    if start != 0 {
+        if fit[start] != 'n' {
+            t = numberAt(fit, start)
+            if !t.ok { return failure("fit source_start_s must be a number") }
+            if num.abs(t.value * c.fps - f64(c.start)) > 0.01 { return failure("fit starts on a different source picture") }
+        }
+    }
+    names = vector()
+    if !items(fit, need(fit, root, "joints", "fit")?, mut names) { return failure(BAD_JOINTS) }
+    for j in 0..rig.JOINTS { columns[j] = NONE }
+    seen = dict()
+    for i in 0..names.len {
+        if fit[names[i]] != '"' { return failure(BAD_JOINTS) }
+        name = json.stringAt(fit, names[i])?
+        if seen[name] != 0 { return failure(BAD_JOINTS) }
+        seen[name] = i + 1
+        j = rig.jointIndex(name)
+        if j < rig.JOINTS { columns[j] = i }
+    }
+    for j in 4..4 + MARKS {
+        if columns[j] == NONE { return failure(BAD_JOINTS) }
+    }
+    return success(true)
+}
+
+// Upstream looks for the projection before it reports a clock that differs.
+fn mismatched(fit: string) -> string {
+    if member(fit, body(fit), "projected_px") == 0 { return "fit missing field projected_px" }
+    return BAD_FIT
+}
+
+// ---- The score ----
+
+// Words of a mark: its joint, then x and y of the truth and of each stream. NaN means that a
+// stream has no estimate.
+const ENTRY = 11
+
+fn putPair(mut entries: vector, p: Pair) {
+    push(mut entries, floatBits(p.x))
+    push(mut entries, floatBits(p.y))
+}
+
+// Pair 0 is the truth, and pair s + 1 is stream s.
+fn entryPair(entries: vector, i: u64, k: u64) -> Pair {
+    at = i * ENTRY + 1 + 2 * k
+    return Pair(fromBits(entries[at]), fromBits(entries[at + 1]))
+}
+
+// Appends each pair of joints that one stream seems to have swapped.
+fn review(entries: vector, stream: u64, torso: f64, frame: u64, mut swaps: vector) {
+    count = entries.len / ENTRY
+    for i in 0..count {
+        right = NONE
+        for k in 0..count {
+            if right == NONE && entries[k * ENTRY] == opposite(entries[i * ENTRY]) { right = k }
+        }
+        if right != NONE {
+            lp = entryPair(entries, i, stream + 1)
+            rp = entryPair(entries, right, stream + 1)
+            lt = entryPair(entries, i, 0)
+            rt = entryPair(entries, right, 0)
+            own = away(lp, lt) + away(rp, rt)
+            other = away(lp, rt) + away(rp, lt)
+            // Comparisons with NaN are false.
+            if own - other > 0.35 * torso && other < 0.6 * own {
+                push(mut swaps, frame)
+                push(mut swaps, entries[i * ENTRY])
+                push(mut swaps, stream)
+            }
+        }
+    }
+}
+
+fn reasonOf(doc: string, row: u64) -> string {
+    v = member(doc, row, "exclude")
+    if v == 0 { return "" }
+    if doc[v] == 't' { return "true" }
+    if doc[v] != '"' { return "" }
+    s = json.stringAt(doc, v)
+    return s.value
+}
+
+// Scores a reference by itself, or with a fit and observations. Each is JSON, and "" when
+// there is none. Appends to `report` and `words`, which start empty.
+fn score(reference: string, fit: string, observations: string, mut report: vector, mut words: stringVector) -> Result<bool> {
+    json.parse(reference)?
+    if fit != "" { json.parse(fit)? }
+    if observations != "" { json.parse(observations)? }
+    root = body(reference)
+    if !equals(reference, need(reference, root, "version", "reference")?, 1.0) { return failure("unknown benchmark version") }
+    start = wholeAt(reference, need(reference, root, "start_picture", "reference")?)
+    frames = wholeAt(reference, need(reference, root, "frames", "reference")?)
+    fps = wholeAt(reference, need(reference, root, "fps", "reference")?)
+    if !start.ok || !frames.ok || !fps.ok || start.value < 0 || frames.value <= 0 || fps.value <= 0 { return failure("invalid benchmark clock") }
+    clock = Clock(u64(start.value), u64(frames.value), f64(fps.value))
+    torsoAt = need(reference, root, "torso_px", "reference")?
+    scale = numberAt(reference, torsoAt)
+    if !scale.ok || scale.value <= 0.0 { return failure("invalid reference torso scale") }
+    torso = scale.value
+    torsoText = rawText(reference, torsoAt)
+    if contains(torsoText, ".") || contains(torsoText, "e") || contains(torsoText, "E") { torsoText = numberText(torso) }
+    origin = pairAt(reference, need(reference, root, "crop_origin", "reference")?, false)?
+    obsRows = vector()
+    fitRows = vector()
+    columns = array(rig.JOINTS)
+    if observations != "" { checkObservations(reference, observations, clock, mut obsRows)? }
+    if fit != "" { checkFit(reference, fit, clock, mut fitRows, mut columns)? }
+    pictures = vector()
+    if !items(reference, need(reference, root, "pictures", "reference")?, mut pictures) { return failure("expected benchmark pictures") }
+
+    lost = fromBits(0x7FF8000000000000)
+    reasons = stringVector()
+    excluded = vector()
+    swaps = vector()
+    points = vector()
+    errors = vector()
+    seen = wordMap()
+    for picture in pictures {
+        number = wholeAt(reference, need(reference, picture, "frame", "picture")?)
+        if !number.ok { return failure("invalid or duplicate source frame") }
+        if number.value < start.value || number.value - start.value >= frames.value { return failure("invalid or duplicate source frame " + text(number.value)) }
+        frame = u64(number.value)
+        if seen[frame] != 0 { return failure("invalid or duplicate source frame " + text(frame)) }
+        seen[frame] = 1
+        local = frame - clock.start
+        marks = vector()
+        if !fields(reference, need(reference, picture, "marks", "picture")?, mut marks) { return failure("expected benchmark marks") }
+        entries = vector()
+        for m in 0..marks.len / 2 {
+            name = json.stringAt(reference, marks[2 * m])?
+            row = marks[2 * m + 1]
+            joint = rig.jointIndex(name)
+            if landmark(joint) == NONE { return failure("unknown joint " + name) }
+            labels = vector()
+            if !items(reference, need(reference, row, "labels", "mark")?, mut labels) { return failure("expected a labelled point") }
+            sum = Pair(0.0, 0.0)
+            first = sum
+            apart = 0.0
+            for i in 0..labels.len {
+                p = pairAt(reference, labels[i], false)?
+                if i == 0 { first = p }
+                if i == 1 { apart = away(first, p) }
+                sum = Pair(sum.x + p.x, sum.y + p.y)
+            }
+            if labels.len == 0 { return failure("expected a labelled point") }
+            reason = reasonOf(reference, row)
+            if labels.len == 2 && apart > 0.15 * torso { reason = "reviewer_disagreement" }
+            if reason != "" {
+                push(mut excluded, frame)
+                push(mut excluded, joint)
+                push(mut reasons, reason)
+            } else {
+                count = f64(labels.len)
+                push(mut entries, joint)
+                putPair(mut entries, Pair(sum.x / count, sum.y / count))
+                putPair(mut entries, pairAt(reference, need(reference, row, "detector", "mark")?, false)?)
+                putPair(mut entries, pairAt(reference, need(reference, row, "baseline", "mark")?, false)?)
+                raw = Pair(lost, lost)
+                if observations != "" {
+                    at = obsRows[local]
+                    if observations[at] != 'n' {
+                        list = vector()
+                        if !items(observations, at, mut list) { return failure(BAD_OBSERVATIONS) }
+                        if landmark(joint) >= list.len { return failure("expected a finite [x, y] pair") }
+                        p = pairAt(observations, list[landmark(joint)], true)?
+                        raw = Pair(p.x + origin.x, p.y + origin.y)
+                    }
+                }
+                putPair(mut entries, raw)
+                candidate = Pair(lost, lost)
+                if fit != "" {
+                    list = vector()
+                    if !items(fit, fitRows[local], mut list) || columns[joint] >= list.len { return failure("expected a finite [x, y] pair") }
+                    p = pairAt(fit, list[columns[joint]], false)?
+                    candidate = Pair(p.x + origin.x, p.y + origin.y)
+                }
+                putPair(mut entries, candidate)
+            }
+        }
+        for stream in 0..Stream.len { review(entries, stream, torso, frame, mut swaps) }
+        for i in 0..entries.len / ENTRY {
+            push(mut points, frame)
+            push(mut points, entries[i * ENTRY])
+            for stream in 0..Stream.len {
+                e = away(entryPair(entries, i, stream + 1), entryPair(entries, i, 0))
+                push(mut errors, floatBits(e))
+                if e == e { push(mut points, floatBits(rounded(e, 3))) } else { push(mut points, floatBits(lost)) }
+            }
+        }
+    }
+    count = points.len / POINT
+    if count == 0 { return failure("no scoreable marks") }
+
+    push(mut report, pictures.len)
+    push(mut report, flag(observations != ""))
+    push(mut report, flag(fit != ""))
+    push(mut report, floatBits(torso))
+    worst(points, count, fit != "", mut report)
+    for stream in 0..Stream.len {
+        values = vector()
+        for i in 0..count { keep(mut values, errors[4 * i + stream]) }
+        appendStats(mut report, values, torso)
+    }
+    end = HEAD
+    push(mut report, end)
+    end = end + excluded.len
+    push(mut report, end)
+    end = end + swaps.len
+    push(mut report, end)
+    rows = vector()
+    jointRows(points, errors, torso, mut rows)
+    end = end + rows.len
+    push(mut report, end)
+    push(mut report, end + points.len)
+    for x in excluded { push(mut report, x) }
+    for x in swaps { push(mut report, x) }
+    for x in rows { push(mut report, x) }
+    for x in points { push(mut report, x) }
+
+    nameAt = need(reference, root, "name", "reference")?
+    if reference[nameAt] != '"' { return failure("expected benchmark name") }
+    push(mut words, json.stringAt(reference, nameAt)?)
+    push(mut words, torsoText)
+    for s in reasons { push(mut words, s) }
+    return success(true)
+}
+
+fn flag(on: bool) -> u64 {
+    if on { return 1 }
+    return 0
+}
+
+fn keep(mut values: vector, bits: u64) {
+    x = fromBits(bits)
+    if x == x { push(mut values, bits) }
+}
+
+// Appends the three points with the largest error of the fit, or of the baseline without
+// one, by the same selection sort as upstream so that ties fall the same way.
+fn worst(points: vector, count: u64, hasFit: bool, mut out: vector) {
+    order = array(count)
+    for i in 0..count { order[i] = i }
+    column = 3
+    if hasFit { column = 5 }
+    for i in 0..3 {
+        if i < count {
+            best = i
+            for j in i + 1..count {
+                if fromBits(points[order[j] * POINT + column]) > fromBits(points[order[best] * POINT + column]) { best = j }
+            }
+            other = order[i]
+            order[i] = order[best]
+            order[best] = other
+            push(mut out, order[i])
+        } else {
+            push(mut out, NONE)
+        }
+    }
+}
+
+// A row for each joint in the order of its first point, with its streams in the order in
+// which each first had an estimate.
+fn jointRows(points: vector, errors: vector, torso: f64, mut out: vector) {
+    done = array(rig.JOINTS)
+    count = points.len / POINT
+    for first in 0..count {
+        joint = points[first * POINT + 1]
+        if done[joint] == 0 {
+            done[joint] = 1
+            push(mut out, joint)
+            listed = 0
+            seen = array(Stream.len)
+            for i in first..count {
+                for stream in 0..Stream.len {
+                    e = fromBits(errors[4 * i + stream])
+                    if points[i * POINT + 1] == joint && e == e && seen[stream] == 0 {
+                        seen[stream] = 1
+                        listed = listed + 1
+                        push(mut out, stream)
+                    }
+                }
+            }
+            for k in listed..Stream.len { push(mut out, NONE) }
+            for stream in 0..Stream.len {
+                values = vector()
+                for i in first..count {
+                    if points[i * POINT + 1] == joint { keep(mut values, errors[4 * i + stream]) }
+                }
+                appendStats(mut out, values, torso)
+            }
+        }
+    }
+}
+
+// ---- character/eval/benchmark_report.blood: JSON ----
+
+// The way Python writes a float: 10.0, 0.25, 1e-05. Null stands for one that is not finite.
+fn numberText(x: f64) -> string {
+    if !rig.finite(x) { return "null" }
+    return projectdocnum.write(x)
+}
+
+fn statsText(s: Stats) -> string {
+    out = "{\"count\":" + text(s.count)
+    if s.count > 0 {
+        out = out + ",\"median_px\":" + numberText(s.median) + ",\"p90_px\":" + numberText(s.p90)
+        out = out + ",\"median_torso\":" + numberText(s.medianTorso) + ",\"p90_torso\":" + numberText(s.p90Torso)
+    }
+    return out + "}"
+}
+
+fn pointText(p: Point) -> string {
+    out = "{\"frame\":" + text(p.frame) + ",\"joint\":" + json.quote(rig.jointName(p.joint)) + ",\"error_px\":{\"detector\":" + numberText(p.detector) + ",\"baseline\":" + numberText(p.baseline)
+    if p.hasRaw { out = out + ",\"raw\":" + numberText(p.raw) }
+    if p.hasCandidate { out = out + ",\"candidate\":" + numberText(p.candidate) }
+    return out + "}}"
+}
+
+// What a pair of joints is called, as Hand for LeftHand and RightHand.
+fn pairName(left: u64) -> string {
+    name = rig.jointName(left)
+    s = slice(name, 4, name.len)
+    return s.value
+}
+
+// The whole report as compact JSON.
+fn jsonOf(report: vector, words: stringVector) -> string {
+    out = stringVector()
+    push(mut out, "{\"take\":" + json.quote(words[0]) + ",\"torso_px\":" + words[1] + ",\"pictures\":" + text(report[PICTURES]) + ",\"scored\":" + text(pointCount(report)) + ",\"excluded\":[")
+    rows = stringVector()
+    for i in 0..excludedCount(report) {
+        k = report[SECTIONS] + EXCLUDED * i
+        push(mut rows, "{\"frame\":" + text(report[k]) + ",\"joint\":" + json.quote(rig.jointName(report[k + 1])) + ",\"reason\":" + json.quote(words[2 + i]) + "}")
+    }
+    push(mut out, joinText(rows, ",") + "],\"possible_swaps\":[")
+    clear(mut rows)
+    for i in 0..swapCount(report) {
+        k = report[SECTIONS + 1] + SWAP * i
+        push(mut rows, "{\"frame\":" + text(report[k]) + ",\"pair\":" + json.quote(pairName(report[k + 1])) + ",\"stream\":" + json.quote(streamName(report[k + 2])) + "}")
+    }
+    push(mut out, joinText(rows, ",") + "],\"summary\":{")
+    clear(mut rows)
+    for stream in 0..Stream.len {
+        if stream < 2 || (stream == 2 && report[HAS_RAW] != 0) || (stream == 3 && report[HAS_FIT] != 0) {
+            push(mut rows, json.quote(streamName(stream)) + ":" + statsText(statsAt(report, SUMMARY + STATS * stream)))
+        }
+    }
+    push(mut out, joinText(rows, ",") + "},\"joints\":{")
+    clear(mut rows)
+    for i in 0..jointCount(report) {
+        k = report[SECTIONS + 2] + JOINT * i
+        streams = stringVector()
+        for s in 0..Stream.len {
+            stream = report[k + 1 + s]
+            if stream != NONE { push(mut streams, json.quote(streamName(stream)) + ":" + statsText(statsAt(report, k + 5 + STATS * stream))) }
+        }
+        push(mut rows, json.quote(rig.jointName(report[k])) + ":{" + joinText(streams, ",") + "}")
+    }
+    push(mut out, joinText(rows, ",") + "},\"worst\":[")
+    clear(mut rows)
+    for i in 0..3 {
+        if report[WORST + i] != NONE { push(mut rows, pointText(pointAt(report, report[WORST + i]))) }
+    }
+    push(mut out, joinText(rows, ",") + "],\"points\":[")
+    clear(mut rows)
+    for i in 0..pointCount(report) { push(mut rows, pointText(pointAt(report, i))) }
+    push(mut out, joinText(rows, ",") + "]}")
+    return joinText(out, "")
+}
+
+// Scores and gives the report as JSON.
+fn run(reference: string, fit: string, observations: string) -> Result<string> {
+    report = vector()
+    words = stringVector()
+    score(reference, fit, observations, mut report, mut words)?
+    return success(jsonOf(report, words))
+}
+
+// ---- character/eval/benchmark_report.blood: support ----
+
+const COLUMNS = 67          // the contact word and 22 points of a motion file
+const BAD_CLOCK = "motion clock or rig does not match the reference"
+const BAD_SAMPLES = "invalid motion samples"
+const BAD_ORDER = "support intervals must be ordered within the capture"
+
+// How well the locks of a take match the labelled support. Speeds are in metres per second,
+// and there are none without a step.
+struct Support {
+    labelled: u64
+    onLabel: u64
+    air: u64
+    lockedInAir: u64
+    steps: u64
+    meanSpeed: f64
+    p90Speed: f64
+}
+
+// Appends start, stop pairs.
+fn intervals(doc: string, at: u64, frames: u64, mut out: vector) -> Result<bool> {
+    list = vector()
+    if !items(doc, at, mut list) { return failure(BAD_ORDER) }
+    previous = 0
+    for item in list {
+        ends = vector()
+        if !items(doc, item, mut ends) || ends.len != 2 { return failure(BAD_ORDER) }
+        a = wholeAt(doc, ends[0])
+        b = wholeAt(doc, ends[1])
+        if !a.ok || !b.ok || a.value < 0 || b.value < 0 { return failure(BAD_ORDER) }
+        start = u64(a.value)
+        stop = u64(b.value)
+        if start < previous || start >= stop || stop > frames { return failure(BAD_ORDER) }
+        previous = stop
+        push(mut out, start)
+        push(mut out, stop)
+    }
+    return success(true)
+}
+
+// The text of `line` words that a motion file starts with.
+fn header(s: string, stop: u64, frames: u64, fps: i64) -> bool {
+    at = 0
+    for i in 0..4 {
+        want = "motion1"
+        if i == 1 { want = text(frames) }
+        if i == 2 { want = text(fps) }
+        if i == 3 { want = "22" }
+        w = color.nextWord(s, at, stop)
+        if !color.wordIs(s, w, want) { return false }
+        at = w.stop
+    }
+    w = color.nextWord(s, at, stop)
+    return w.start == w.stop
+}
+
+// Scores each foot over its labelled plants, detected or not, and over the labelled flight.
+fn support(reference: string, motion: string) -> Result<Support> {
+    json.parse(reference)?
+    root = body(reference)
+    fps = wholeAt(reference, need(reference, root, "fps", "support")?)
+    count = wholeAt(reference, need(reference, root, "frames", "support")?)
+    if !fps.ok || fps.value <= 0 || (count.ok && count.value < 0) { return failure(BAD_CLOCK) }
+    n = u64(count.value)
+    stop = color.findByte(motion, 0, motion.len, '\n')
+    if !header(motion, stop, n, fps.value) { return failure(BAD_CLOCK) }
+    if n < 2 { return failure(BAD_SAMPLES) }
+    data = vector()
+    at = stop + 1
+    while at < motion.len {
+        stop = color.findByte(motion, at, motion.len, '\n')
+        w = color.nextWord(motion, at, stop)
+        if w.start < w.stop && motion[w.start] != '#' {
+            words = 0
+            while w.start < w.stop {
+                x = meshio.decimal(motion, w.start, w.stop)
+                if !x.ok || !rig.finite(x.value) { return failure(BAD_SAMPLES) }
+                push(mut data, floatBits(x.value))
+                words = words + 1
+                w = color.nextWord(motion, w.stop, stop)
+            }
+            if words != COLUMNS { return failure(BAD_SAMPLES) }
+        }
+        at = stop + 1
+    }
+    if data.len != n * COLUMNS { return failure(BAD_SAMPLES) }
+    for f in 0..n {
+        x = fromBits(data[f * COLUMNS])
+        if x != 0.0 && x != 1.0 && x != 2.0 && x != 3.0 { return failure("expected a direct take with only foot contact bits") }
+    }
+    labels = member(reference, root, "support")
+    named = vector()
+    if labels != 0 { fields(reference, labels, mut named) }
+    if named.len == 0 { return failure("no independent support intervals for this take") }
+    left = vector()
+    right = vector()
+    air = vector()
+    atLeft = need(reference, labels, "left", "support")?
+    atRight = need(reference, labels, "right", "support")?
+    atAir = need(reference, labels, "air", "support")?
+    intervals(reference, atLeft, n, mut left)?
+    intervals(reference, atRight, n, mut right)?
+    intervals(reference, atAir, n, mut air)?
+
+    out = Support(0, 0, 0, 0, 0, 0.0, 0.0)
+    speed = vector()
+    out.labelled = plants(data, left, 12, 1, f64(fps.value), mut speed)
+    out.labelled = out.labelled + plants(data, right, 16, 2, f64(fps.value), mut speed)
+    out.onLabel = locked(data, left, 1) + locked(data, right, 2)
+    out.lockedInAir = locked(data, air, 3)
+    for i in 0..air.len / 2 { out.air = out.air + air[2 * i + 1] - air[2 * i] }
+    out.steps = speed.len
+    if speed.len > 0 {
+        sum = 0.0
+        for x in speed { sum = sum + fromBits(x) }
+        xs = rig.list(speed)
+        out.meanSpeed = rounded(sum / f64(speed.len), 6)
+        out.p90Speed = rounded(rigsignal.percentile(xs, 90.0), 6)
+    }
+    return success(out)
+}
+
+// Counts the frames of the intervals, and appends how fast the ankle slides through each step.
+fn plants(data: vector, spans: vector, joint: u64, bit: u64, fps: f64, mut speed: vector) -> u64 {
+    total = 0
+    for i in 0..spans.len / 2 {
+        total = total + spans[2 * i + 1] - spans[2 * i]
+        for f in spans[2 * i] + 1..spans[2 * i + 1] {
+            b = f * COLUMNS + 1 + joint * 3
+            a = b - COLUMNS
+            dx = fromBits(data[b]) - fromBits(data[a])
+            dz = fromBits(data[b + 2]) - fromBits(data[a + 2])
+            push(mut speed, floatBits(rig.hypot(dx, dz) * fps))
+        }
+    }
+    return total
+}
+
+// How many frames of the intervals have one of these contact bits.
+fn locked(data: vector, spans: vector, bits: u64) -> u64 {
+    count = 0
+    for i in 0..spans.len / 2 {
+        for f in spans[2 * i]..spans[2 * i + 1] {
+            if (u64(fromBits(data[f * COLUMNS])) & bits) != 0 { count = count + 1 }
+        }
+    }
+    return count
+}
+
+fn supportJson(s: Support) -> string {
+    mean = "null"
+    p90 = "null"
+    if s.steps > 0 {
+        mean = numberText(s.meanSpeed)
+        p90 = numberText(s.p90Speed)
+    }
+    out = "{\"labelled_foot_frames\":" + text(s.labelled) + ",\"predicted_on_label\":" + text(s.onLabel) + ",\"air_frames\":" + text(s.air)
+    out = out + ",\"false_locks_in_air\":" + text(s.lockedInAir) + ",\"steps_scored\":" + text(s.steps)
+    return out + ",\"mean_horizontal_speed_m_s\":" + mean + ",\"p90_horizontal_speed_m_s\":" + p90 + "}"
+}
