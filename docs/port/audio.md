@@ -413,7 +413,7 @@ These follow upstream and may surprise:
 ## Requests
 
 - **ARCHITECTURE.md:** add the packages above to the table.
-- **Recordings:** the six sounds for `mix.sound` are only in `.upstream/bloodshot/assets/sfx`. A film that uses them needs a copy inside the project. `tests/mix.vel` skips that check when they are missing.
+- **Recordings:** done. The six sounds for `mix.sound` are in `assets/sfx`, and `tests/mix.vel` checks them there.
 - **Timeline:** a function in `seq` that turns the rows of `audioscope.pictureLevels` into three linear tracks would complete `convert_audio_to_keyframes`.
 
 ## Language gaps

@@ -28,7 +28,7 @@ All 19 pass. The slowest are `fracturespall` with 3.4 s and `deformsplash` with 
 | sim/rigid/glue_graph.blood | done | Bonds in `rigidjoint` and `rigidsolver`, spawning in `fractureglue` |
 | sim/rigid/vehicle.blood | done | `rigidvehicle` |
 | sim/rigid/world.blood | done | `rigid` |
-| sim/collider.blood | partial | `rigidshape`. The adapters to the MPM and liquid solvers are missing. There is no `mpm` package, and `liquid` was still being written |
+| sim/collider.blood | done | `rigidshape`, with the adapters to the liquid and MPM solvers in `liquidshape` and `mpmshape` |
 | sim/drape3d.blood | done | `deformdrape` |
 | sim/surface_marks.blood | done | `rigidmarks` |
 | sim/film_window.blood | done | In `fluidplate` by the fluids port. The part for a landing is in `deformlanding` |
@@ -51,7 +51,7 @@ All 19 pass. The slowest are `fracturespall` with 3.4 s and `deformsplash` with 
 Upstream's tests for these files are ported with their own numbers and tolerances, with these exceptions:
 
 - **Allocations.** Upstream asserts that a warm world allocates nothing. Vela cannot measure that. The scene of that test runs and must repeat bit for bit.
-- **Liquid and MPM colliders.** Their half of the adapter test needs the missing adapters.
+- **Liquid and MPM colliders.** Their halves of the adapter test are in `tests/liquidshape.vel` and `tests/mpmshape.vel`.
 - **Thin wedge in `spall`.** It checks 20,000 places on each half instead of 40,000, to save time.
 
 Upstream has no test for `stone3d`, `ceramic` and `cleave`. Theirs are my own: closed pieces, volumes and repeats.
@@ -206,8 +206,6 @@ Read the bundle with `fluidsurface.surface` and `fluidsurface.velocities`.
 
 ## Requests
 
-- **fluids.** When `liquid` is finished, add the adapter from a `rigidshape` shape to a liquid solid, or tell this port that the solid's layout is final. A capsule and a field have no counterpart there upstream.
-- **mpm.** The same for its colliders.
 - **river.** `terrain_light.blood` and `talus.blood` are shaders for its terrain. They belong with that port.
 - **velashot.** `test` could run two tests at a time, as PORT.md asks. It now starts all of them at once.
 

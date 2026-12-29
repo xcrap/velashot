@@ -12,7 +12,7 @@ Paths, shapes, SVG, layers, effects and transitions, all on the CPU in linear li
 | stage/shape: path, geometry | done | |
 | stage/shape: round, trim, offset, parallel, parametric, sketch | done | |
 | stage/shape: merge, merge_edges | done | |
-| stage/layer/transform | partial | Poses, looks, blends, mattes and adjustment layers. Layer passes and node ranges are missing, as a film draws straight into its plate |
+| stage/layer/transform | partial | Poses, looks, blends, mattes and adjustment layers. Layer passes and node ranges are `stage.showPart`, `holds`, `layerOf` and `itemsOf`, over the list of a stage. Missing: a group of layers that shares one outer pose and blend. Only project files have those, and `projecthostgroup` reads them |
 | stage/layer/lens_cards | done | The caller loads the pictures, see Differences |
 | stage/effects: contract | done | The records, their limits and the stack |
 | stage/effects: gaussian_blur, invert, chroma_key, luma_key, grade, hsl_secondary | done | |
@@ -20,7 +20,7 @@ Paths, shapes, SVG, layers, effects and transitions, all on the CPU in linear li
 | stage/effects: directional_blur, frame, drop_shadow, lut, film_grain, light_wrap | done | |
 | stage/effects: surface_grid, surface_grid_tests | done | With cloth, folded sheets and prints, which upstream only has in Metal |
 | stage/transitions: impulse, timing, transitions_shapes, transitions_tests | done | `spring01` is `reveal.spring`, `ease_quint_out` is `clock.quintOut` |
-| stage/transitions: transitions_type | partial | The ghost masks and lint fades of the rising word are missing. They have no width and only serve upstream's checker |
+| stage/transitions: transitions_type | done | `stagerise.word` is the rising word as items of a stage, with the ghost masks and fades for the checks. `risingWord` paints it straight onto a canvas, where they would show nothing |
 | host/tests: gpu_layer_tests, gpu_layer_matte_tests, gpu_surface_grid_tests, gpu_lens_cards_tests, filtered_geometry_tests | partial | Not the checks of lost encoders, rollbacks and canvas sessions, which Vela does not have |
 | linux: layer.c, layer_blur.h, fx_banks.c, fx_*.h; mac: fx_surface, lens_cards | done | Written again in Vela |
 
@@ -172,7 +172,6 @@ picture(mut c, plate, box, alpha)
 
 ## Requests
 
-- **reveal:** `board` can become `draw.panel`, and its `glow`, `displace` and `soften` can become those of `effect`.
 - **font:** `cast` can go, as `draw.span` writes plates.
 - **ARCHITECTURE.md:** say that words 5 and 6 of a plate are its place, in pixels, in the frame it is a window of. `reveal`, `effect.noiseFx`, `displaceFx`, `grainFx` and `soften` use them. Add `shape`, `svg`, `layer`, `effect` and `transition` to the package tables.
 - **project files:** the port of `project/text/svg_xml.blood` needs the strict SVG profile. It can go in front of `svg.parse`.

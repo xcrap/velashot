@@ -20,7 +20,7 @@ A world is one `vector` that you own. A copy of the vector is a copy of the simu
 | sim/xpbd/fray.blood | done | `xpbdtear`, with the tearing half of `world.blood` |
 | sim/xpbd/tailoring.blood | done | `xpbdtailor` |
 | sim/xpbd/wrinkles.blood | done | `xpbdwrinkle` |
-| sim/xpbd/groom_rod.blood | partial | `xpbdgroom` makes the knots of a guide. Appending them to a groom, and refusing a bad guide handle, are missing because the groom belongs to the tracer |
+| sim/xpbd/groom_rod.blood | done | `xpbdgroom` makes the knots of a guide. `worldrod.guide` appends them to a groom, and `worldrod.problem` refuses a bad handle |
 | sim/xpbd/codec.blood | done | `xpbdcodec`, with its own byte format |
 | sim/avbd/types.blood | done | `avbd` |
 | sim/avbd/builders.blood | done | `avbd` |
@@ -33,7 +33,7 @@ A world is one `vector` that you own. A copy of the vector is a copy of the simu
 Upstream's numeric tests are ported with upstream's scenes and tolerances. These are left out:
 
 - **Allocation tests.** Vela cannot count allocations.
-- **Groom tests.** The one that refuses a bad guide handle needs a groom.
+- **Groom tests.** They are in `tests/worldrod.vel`, because they need a groom. A tuft of 19 rods with 260 hairs each was also rendered in the wind and after it: it bends, swings back past its rest and settles.
 - **External namespace test.** It checks that Blood callers can write struct literals.
 
 One test is not from upstream. A sheet on a moving floor goes as far as Coulomb friction says, to 0.1 mm in 184 mm.
@@ -125,7 +125,6 @@ Upstream states no times for cloth. These are the two largest grids of its tests
 
 ## Requests
 
-- **tracer or groom owner:** a function that appends the knots of `xpbdgroom.guide` to a groom and checks the handle.
 - **world:** a placement with a second set of points, so that `xpbdsolver.stepShutter` can blur moving cloth.
 - **ARCHITECTURE.md:** list the packages above and the rule that a world is one vector.
 

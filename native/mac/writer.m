@@ -14,7 +14,7 @@
 
 // Matches encode.Codec in packages/encode.
 enum { H264, HEVC, PRORES422, PRORES4444, CODECS };
-enum { SLOTS = 8, AUDIO_CHUNK = 4096 };
+enum { SLOTS = 8, AUDIO_CHUNK = 4096, MOST_TICKS = 10000000 };
 static const double PATIENCE = 60;
 
 // A piece: a short run of frames as fragmented MP4, which a web page appends to
@@ -65,7 +65,7 @@ static const double PATIENCE = 60;
     NSData *samples;
     uint64_t width, height, frames;
     int64_t played, total;
-    int32_t fps, rate;
+    int32_t num, den, rate;   // num / den pictures and `rate` samples a second
     int codec;
     bool soundDone;
 }
@@ -145,13 +145,13 @@ static bool ready(VelashotMovie *m, AVAssetWriterInput *input, NSString **why) {
 }
 
 // `track` is a Track of doubles, empty for a silent movie. Zero kilobits per
-// second keep the quality mode. `how` has bit 0 for a draft and bit 1 for a piece.
-vx_count vx_ext_hostMovieOpen(const char *path, uint64_t width, uint64_t height, uint64_t fps, uint64_t codec,
+// second keep the quality mode. Picture k starts at k * den / num seconds. `how` has bit 0 for a draft and bit 1 for a piece.
+vx_count vx_ext_hostMovieOpenRated(const char *path, uint64_t width, uint64_t height, uint64_t num, uint64_t den, uint64_t codec,
                               uint64_t crf, uint64_t kbps, uint64_t keyframes, uint64_t how,
                               const uint64_t *track, uint64_t trackLen) {
     @autoreleasepool {
         if (codec >= CODECS) return refuse(@"unknown codec");
-        if (width < 16 || height < 16 || width > 16384 || height > 16384 || !fps || fps > 1000) return refuse(@"a movie needs 16 to 16384 pixels a side and 1 to 1000 frames per second");
+        if (width < 16 || height < 16 || width > 16384 || height > 16384 || !den || num < den || num > MOST_TICKS || num / den + (num % den != 0) > 1000) return refuse(@"a movie needs 16 to 16384 pixels a side and 1 to 1000 frames per second");
         bool intra = codec == PRORES422 || codec == PRORES4444;
         if (!intra && ((width | height) & 1)) return refuse(@"4:2:0 video needs an even width and height");
         bool draft = how & 1, piece = how & 2;
@@ -162,7 +162,8 @@ vx_count vx_ext_hostMovieOpen(const char *path, uint64_t width, uint64_t height,
         VelashotMovie *m = [VelashotMovie new];
         m->width = width;
         m->height = height;
-        m->fps = (int32_t)fps;
+        m->num = (int32_t)num;
+        m->den = (int32_t)den;
         m->codec = (int)codec;
 
         NSError *error = nil;
@@ -196,8 +197,8 @@ vx_count vx_ext_hostMovieOpen(const char *path, uint64_t width, uint64_t height,
         } mutableCopy];
         if (!intra) {
             NSMutableDictionary *tuning = [@{
-                AVVideoExpectedSourceFrameRateKey: @(fps),
-                AVVideoMaxKeyFrameIntervalKey: @(keyframes ? keyframes : fps),
+                AVVideoExpectedSourceFrameRateKey: den == 1 ? @(num) : @((double)num / (double)den),
+                AVVideoMaxKeyFrameIntervalKey: @(keyframes ? keyframes : (num * 2 + den) / (den * 2)),
                 AVVideoAllowFrameReorderingKey: piece ? @NO : @YES,
                 AVVideoProfileLevelKey: codec == HEVC ? (__bridge NSString *)kVTProfileLevel_HEVC_Main10_AutoLevel : AVVideoProfileLevelH264HighAutoLevel,
             } mutableCopy];
@@ -209,10 +210,11 @@ vx_count vx_ext_hostMovieOpen(const char *path, uint64_t width, uint64_t height,
         @try {
             m->video = [AVAssetWriterInput assetWriterInputWithMediaType:AVMediaTypeVideo outputSettings:settings];
             m->video.expectsMediaDataInRealTime = NO;
-            // The default clock of 600 ticks a second rounds 48, 144 and 240 fps.
-            if (600 % fps) {
-                m->writer.movieTimeScale = (CMTimeScale)(600 * fps);
-                m->video.mediaTimeScale = (CMTimeScale)(600 * fps);
+            // The default clock of 600 ticks a second rounds 48, 144 and 240 fps, and 24000/1001.
+            if (den != 1 || 600 % num) {
+                const CMTimeScale ticks = (CMTimeScale)(num > 1000 ? num : 600 * num);
+                m->writer.movieTimeScale = ticks;
+                m->video.mediaTimeScale = ticks;
             }
             if (![m->writer canAddInput:m->video]) return refuse(@"the encoder refused the picture settings");
             [m->writer addInput:m->video];
@@ -260,6 +262,13 @@ vx_count vx_ext_hostMovieOpen(const char *path, uint64_t width, uint64_t height,
     }
 }
 
+// The same with a whole number of frames per second.
+vx_count vx_ext_hostMovieOpen(const char *path, uint64_t width, uint64_t height, uint64_t fps, uint64_t codec,
+                              uint64_t crf, uint64_t kbps, uint64_t keyframes, uint64_t how,
+                              const uint64_t *track, uint64_t trackLen) {
+    return vx_ext_hostMovieOpenRated(path, width, height, fps, 1, codec, crf, kbps, keyframes, how, track, trackLen);
+}
+
 static VelashotMovie *movie(uint64_t handle) { return handle && handle <= SLOTS ? movies[handle - 1] : nil; }
 
 static bool copy_planes(CVPixelBufferRef to, const uint8_t *from, uint64_t size) {
@@ -287,7 +296,7 @@ vx_result vx_ext_hostMovieFrame(uint64_t handle, const uint8_t *data, uint64_t s
         if (size != vx_ext_hostFrameSize(m->width, m->height, layout)) return mac_fail(@"the frame has the wrong size");
         NSString *why = nil;
         // Keep half a second of sound ahead of the picture.
-        if (!pump(m, (int64_t)((m->frames + 1) * (uint64_t)m->rate / (uint64_t)m->fps) + m->rate / 2, &why)) return mac_fail(@"%@", why);
+        if (!pump(m, (int64_t)((m->frames + 1) * (uint64_t)m->den * (uint64_t)m->rate / (uint64_t)m->num) + m->rate / 2, &why)) return mac_fail(@"%@", why);
         if (!ready(m, m->video, &why)) return mac_fail(@"%@", why);
         CVPixelBufferRef picture = NULL;
         CMVideoFormatDescriptionRef form = NULL;
@@ -300,7 +309,7 @@ vx_result vx_ext_hostMovieFrame(uint64_t handle, const uint8_t *data, uint64_t s
             CVBufferSetAttachment(picture, kCVImageBufferYCbCrMatrixKey, kCVImageBufferYCbCrMatrix_ITU_R_709_2, kCVAttachmentMode_ShouldPropagate);
             if (m->codec == H264 || m->codec == HEVC) CVBufferSetAttachment(picture, kCVImageBufferChromaLocationTopFieldKey, kCVImageBufferChromaLocation_Left, kCVAttachmentMode_ShouldPropagate);
             else CVBufferSetAttachment(picture, kCVImageBufferAlphaChannelModeKey, kCVImageBufferAlphaChannelMode_StraightAlpha, kCVAttachmentMode_ShouldPropagate);
-            const CMSampleTimingInfo when = {CMTimeMake(1, m->fps), CMTimeMake((int64_t)m->frames, m->fps), kCMTimeInvalid};
+            const CMSampleTimingInfo when = {CMTimeMake(m->den, m->num), CMTimeMake((int64_t)m->frames * m->den, m->num), kCMTimeInvalid};
             ok = !CMVideoFormatDescriptionCreateForImageBuffer(NULL, picture, &form)
                 && !CMSampleBufferCreateReadyWithImageBuffer(NULL, picture, form, &when, &sample)
                 && [m->video appendSampleBuffer:sample];
@@ -321,11 +330,11 @@ vx_result vx_ext_hostMovieClose(uint64_t handle) {
         if (!m) return mac_fail(@"the movie is not open");
         movies[handle - 1] = nil;
         NSString *why = nil;
-        CMTime end = CMTimeMake((int64_t)m->frames, m->fps);
+        CMTime end = CMTimeMake((int64_t)m->frames * m->den, m->num);
         bool ok = m->frames > 0;
         if (!ok) why = @"the movie has no frames";
         if (ok && m->audio) {
-            m->total = MIN(m->total, (int64_t)((m->frames * (uint64_t)m->rate + (uint64_t)m->fps / 2) / (uint64_t)m->fps));
+            m->total = MIN(m->total, (int64_t)((m->frames * (uint64_t)m->den * (uint64_t)m->rate + (uint64_t)m->num / 2) / (uint64_t)m->num));
         }
         [m->video markAsFinished];
         while (ok && m->audio && !m->soundDone && m->played < m->total) ok = ready(m, m->audio, &why) && pump(m, m->total, &why);

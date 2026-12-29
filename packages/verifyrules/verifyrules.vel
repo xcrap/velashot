@@ -1,0 +1,585 @@
+// The rules for 2D frames by name, their limits, and the report they fill. Ported from
+// Bloodshot's src/verify: rules.blood, and the report part of check.blood.
+//
+//   cfg = verifyrules.settings()
+//   verifyrules.set(mut cfg, verifyrules.Setting.FailFast, 1.0)
+//   notes = stringVector()
+//   t = verifyrules.start(cfg, plan, cuts, whips)
+//   ... packages/verify fills `t` and `notes` ...
+//   print(verifyrules.summary(t, notes))
+//
+// `t` is a u64[]: the settings, the counts, the found defects and the cuts. `notes` holds
+// the texts that defects and word pairs point to.
+import audioqa
+import clock
+import decimal
+import json
+import motiontime
+import num
+import verifyaudio
+
+enum Lint { PopIn, PopOut, Jump, Teleport, Snap, Jiggle, FadeCut, NonFinite, Duplicate }
+
+enum Pad { Crowded, Overlap, Outside, Cut }
+
+enum Extra {
+    ClipViolation, TextOverflow, SiblingOverlap, ZeroSizeDraw, ContrastLow, TextPixelSnap, TextSizeStep,
+    TextLoosePop, TextSubpixelJiggle, DroppedShapes, ClipCloseRace, BlurStrobeRisk, BlurSnapGhost,
+    Oscillation, AudioGate, GpuCapExceeded, MissingSceneFont
+}
+
+fn lintName(r: Lint) -> string {
+    match r {
+        PopIn { return "pop-in" }
+        PopOut { return "pop-out" }
+        Jump { return "jump" }
+        Teleport { return "teleport" }
+        Snap { return "snap" }
+        Jiggle { return "jiggle" }
+        FadeCut { return "fade-cut" }
+        NonFinite { return "non-finite" }
+        Duplicate { return "duplicate" }
+    }
+}
+
+fn padName(r: Pad) -> string {
+    match r {
+        Crowded { return "crowded" }
+        Overlap { return "overlap" }
+        Outside { return "outside" }
+        Cut { return "cut" }
+    }
+}
+
+fn extraName(r: Extra) -> string {
+    match r {
+        ClipViolation { return "clip_violation" }
+        TextOverflow { return "text_overflow" }
+        SiblingOverlap { return "sibling_overlap" }
+        ZeroSizeDraw { return "zero_size_draw" }
+        ContrastLow { return "contrast_low" }
+        TextPixelSnap { return "text_pixel_snap" }
+        TextSizeStep { return "text_size_step" }
+        TextLoosePop { return "text_loose_pop" }
+        TextSubpixelJiggle { return "text_subpixel_jiggle" }
+        DroppedShapes { return "dropped_shapes" }
+        ClipCloseRace { return "clip_close_race" }
+        BlurStrobeRisk { return "blur_strobe_risk" }
+        BlurSnapGhost { return "blur_snap_ghost" }
+        Oscillation { return "oscillation" }
+        AudioGate { return "audio_gate" }
+        GpuCapExceeded { return "gpu_cap_exceeded" }
+        MissingSceneFont { return "missing_scene_font" }
+    }
+}
+
+// ---- Settings ----
+// Distances in stage points unless they say px. A switch is on when it is not 0.
+
+enum Setting {
+    // Least room to a neighbour or to the edge of the frame, and the least step that counts.
+    Pad, Eps,
+    // A step above Step + Speed × seconds is a jump, one above Teleport a teleport.
+    Step, Speed, Teleport,
+    // Most change of speed from one frame to the next, in points a second.
+    Snap,
+    Crowded, Contrast, Body, Large,
+    TextJitter, CloseRace, Shutter,
+    // Most travel between two samples of the shutter, and in a frame without blur, in px.
+    SampleStep, FrameStep,
+    Cuts, Oscillation, FailFast,
+    // The frames to check. To is one past the last.
+    From, To,
+    // How many defects are kept in detail, and how many pairs of words the JSON lists (0 for all).
+    Defects, Collisions,
+    // What lies under the stage: a linear color. Upstream's dark theme.
+    GroundRed, GroundGreen, GroundBlue
+}
+
+fn settings() -> u64[] {
+    c = array(Setting.len)
+    set(mut c, Setting.Pad, 4.0)
+    set(mut c, Setting.Eps, 0.5)
+    set(mut c, Setting.Step, 14.0)
+    set(mut c, Setting.Speed, 2400.0)
+    set(mut c, Setting.Teleport, 300.0)
+    set(mut c, Setting.Snap, 2800.0)
+    set(mut c, Setting.Contrast, 1.0)
+    set(mut c, Setting.Body, 4.5)
+    set(mut c, Setting.Large, 3.0)
+    set(mut c, Setting.TextJitter, 1.0)
+    set(mut c, Setting.CloseRace, 1.0)
+    set(mut c, Setting.Shutter, 1.0)
+    set(mut c, Setting.SampleStep, 6.0)
+    set(mut c, Setting.FrameStep, 48.0)
+    set(mut c, Setting.Cuts, 1.0)
+    set(mut c, Setting.Oscillation, 1.0)
+    set(mut c, Setting.To, 1.0e15)
+    set(mut c, Setting.Defects, 64.0)
+    set(mut c, Setting.Collisions, 64.0)
+    // #0F1216
+    set(mut c, Setting.GroundRed, 0.004776953480693)
+    set(mut c, Setting.GroundGreen, 0.006048833022857)
+    set(mut c, Setting.GroundBlue, 0.008023192985384)
+    return move c
+}
+
+fn set(mut c: u64[], at: Setting, x: f64) { c[u64(at)] = floatBits(x) }
+
+// Read a setting from settings or from a report.
+fn limit(c: u64[], at: Setting) -> f64 { return fromBits(c[u64(at)]) }
+
+fn on(c: u64[], at: Setting) -> bool { return limit(c, at) != 0.0 }
+
+// ---- The report ----
+
+struct Plan {
+    // The size of the stage in points.
+    width: f64
+    height: f64
+    durationNs: u64
+    fps: u64
+    // Pixels to a stage point.
+    scale: f64
+    // Samples of the shutter and how long it is open. One sample or 0 degrees do not blur.
+    samples: u64
+    degrees: f64
+}
+
+enum Count {
+    Checked, Evaluated, Total, First, Stop, Fps, Samples,
+    Clip, Overflow, Overlap, Zero, Contrast,
+    PixelSnap, SizeStep, LoosePop, Jiggle,
+    Dropped, GpuCap, MissingFont, CloseRace, Strobe, Ghost, Oscillation,
+    Collisions, PillCrowding, PillText, Audio,
+    Triangles, Quads, Strokes, Stamps,
+    // 1 when there is a first defect, how many are listed, how many warnings, cuts and whips.
+    Hit, Listed, Warnings, Cuts, Whips, ElapsedMs, Stopped
+}
+
+enum Measure { Width, Height, Scale, Degrees, MinFont, PadAsymmetry, ShutterStep, FrameStep }
+
+const COUNTS = 32
+const MEASURES = 80
+const LINTS = 96
+const PADS = 128
+const WARNED = 148
+const HEAD = 160
+const mostWarnings = 8
+
+// Fields of a defect.
+enum Defect { Frame, Key, Rule, Detail, Boxed, X, Y, W, H }
+
+fn start(cfg: u64[], plan: Plan, cuts: vector, whips: vector) -> u64[] {
+    if cfg.len != Setting.len { fail("verify: the settings do not come from verifyrules.settings") }
+    if plan.fps == 0 { fail("verify: a film needs a frame rate") }
+    if !(plan.width > 0.0) || !(plan.height > 0.0) || !(plan.scale > 0.0) { fail("verify: a stage needs a size and a scale") }
+    if whips.len % 2 != 0 { fail("verify: a whip needs a start and an end") }
+    room = num.max(limit(cfg, Setting.Defects), 1.0)
+    if !(room <= 65536.0) { fail("verify: at most 65536 defects can be kept") }
+    t = array(HEAD + u64(room) * Defect.len + cuts.len + whips.len)
+    for i in 0..Setting.len { t[i] = cfg[i] }
+    total = clock.frameCount(plan.durationNs, plan.fps)
+    stop = total
+    if limit(cfg, Setting.To) < f64(total) { stop = u64(limit(cfg, Setting.To)) }
+    first = u64(limit(cfg, Setting.From))
+    if first > stop { first = stop }
+    put(mut t, Count.Total, total)
+    put(mut t, Count.First, first)
+    put(mut t, Count.Stop, stop)
+    put(mut t, Count.Fps, plan.fps)
+    put(mut t, Count.Samples, plan.samples)
+    keep(mut t, Measure.Width, plan.width)
+    keep(mut t, Measure.Height, plan.height)
+    keep(mut t, Measure.Scale, plan.scale)
+    keep(mut t, Measure.Degrees, plan.degrees)
+    put(mut t, Count.Cuts, cuts.len)
+    put(mut t, Count.Whips, whips.len / 2)
+    at = HEAD + u64(room) * Defect.len
+    for ns in cuts {
+        t[at] = cutFrame(ns, plan.fps)
+        at = at + 1
+    }
+    for ns in whips {
+        t[at] = cutFrame(ns, plan.fps)
+        at = at + 1
+    }
+    return move t
+}
+
+fn count(t: u64[], c: Count) -> u64 { return t[COUNTS + u64(c)] }
+
+fn put(mut t: u64[], c: Count, n: u64) { t[COUNTS + u64(c)] = n }
+
+fn add(mut t: u64[], c: Count, n: u64) { t[COUNTS + u64(c)] = t[COUNTS + u64(c)] + n }
+
+fn measured(t: u64[], m: Measure) -> f64 { return fromBits(t[MEASURES + u64(m)]) }
+
+fn keep(mut t: u64[], m: Measure, x: f64) { t[MEASURES + u64(m)] = floatBits(x) }
+
+fn raise(mut t: u64[], m: Measure, x: f64) {
+    if x > measured(t, m) { keep(mut t, m, x) }
+}
+
+// A motion rule: how often, the first frame and the first item.
+fn hit(mut t: u64[], rule: Lint, frame: u64, key: u64) { hitAt(mut t, LINTS + u64(rule) * 3, frame, key) }
+
+fn padHit(mut t: u64[], rule: Pad, frame: u64, key: u64) { hitAt(mut t, PADS + u64(rule) * 3, frame, key) }
+
+fn hitAt(mut t: u64[], at: u64, frame: u64, key: u64) {
+    if t[at] == 0 {
+        t[at + 1] = frame
+        t[at + 2] = key
+    }
+    t[at] = t[at] + 1
+}
+
+fn lints(t: u64[], rule: Lint) -> u64 { return t[LINTS + u64(rule) * 3] }
+
+fn lintFrame(t: u64[], rule: Lint) -> u64 { return t[LINTS + u64(rule) * 3 + 1] }
+
+fn pads(t: u64[], rule: Pad) -> u64 { return t[PADS + u64(rule) * 3] }
+
+fn padFrame(t: u64[], rule: Pad) -> u64 { return t[PADS + u64(rule) * 3 + 1] }
+
+fn motion(t: u64[]) -> u64 {
+    n = 0
+    for i in 0..Lint.len { n = n + t[LINTS + i * 3] }
+    return n
+}
+
+fn padding(t: u64[]) -> u64 {
+    n = 0
+    for i in 0..Pad.len { n = n + t[PADS + i * 3] }
+    return n
+}
+
+fn jitter(t: u64[]) -> u64 { return count(t, Count.PixelSnap) + count(t, Count.SizeStep) + count(t, Count.LoosePop) + count(t, Count.Jiggle) }
+
+// Everything that makes a film fail. Collisions of words, pills and the smallest type are
+// told but do not count.
+fn findings(t: u64[]) -> u64 {
+    n = motion(t) + padding(t) + count(t, Count.Dropped) + count(t, Count.GpuCap) + count(t, Count.MissingFont)
+    n = n + count(t, Count.Clip) + count(t, Count.CloseRace) + count(t, Count.Overflow) + count(t, Count.Overlap)
+    n = n + count(t, Count.Zero) + count(t, Count.Contrast) + jitter(t) + count(t, Count.Strobe) + count(t, Count.Ghost)
+    return n + count(t, Count.Oscillation) + count(t, Count.Audio)
+}
+
+fn clean(t: u64[]) -> bool { return findings(t) == 0 }
+
+// ---- Defects ----
+
+struct Box {
+    x: f64
+    y: f64
+    w: f64
+    h: f64
+}
+
+fn capacity(t: u64[]) -> u64 { return u64(num.max(limit(t, Setting.Defects), 1.0)) }
+
+fn hasRoom(t: u64[]) -> bool { return count(t, Count.Listed) < capacity(t) }
+
+// Ask hasRoom before building the text of a defect, which costs more than the check.
+fn note(mut t: u64[], mut notes: stringVector, frame: u64, key: u64, rule: string, detail: string) {
+    at = slot(mut t, mut notes, frame, key, rule, detail)
+    if at > 0 { t[at + u64(Defect.Boxed)] = 0 }
+}
+
+fn noteAt(mut t: u64[], mut notes: stringVector, frame: u64, key: u64, rule: string, r: Box, detail: string) {
+    at = slot(mut t, mut notes, frame, key, rule, detail)
+    if at == 0 { return }
+    t[at + u64(Defect.Boxed)] = 1
+    t[at + u64(Defect.X)] = floatBits(r.x)
+    t[at + u64(Defect.Y)] = floatBits(r.y)
+    t[at + u64(Defect.W)] = floatBits(r.w)
+    t[at + u64(Defect.H)] = floatBits(r.h)
+}
+
+fn slot(mut t: u64[], mut notes: stringVector, frame: u64, key: u64, rule: string, detail: string) -> u64 {
+    n = count(t, Count.Listed)
+    if n >= capacity(t) { return 0 }
+    at = HEAD + n * Defect.len
+    t[at + u64(Defect.Frame)] = frame
+    t[at + u64(Defect.Key)] = key
+    t[at + u64(Defect.Rule)] = notes.len
+    push(mut notes, rule)
+    t[at + u64(Defect.Detail)] = notes.len
+    push(mut notes, detail)
+    put(mut t, Count.Listed, n + 1)
+    put(mut t, Count.Hit, 1)
+    return at
+}
+
+fn defects(t: u64[]) -> u64 { return count(t, Count.Listed) }
+
+// Defect `i`. With 0 allowed defects, defect 0 is still the first one found.
+fn defect(t: u64[], i: u64, field: Defect) -> u64 { return t[HEAD + i * Defect.len + u64(field)] }
+
+fn ruleOf(t: u64[], notes: stringVector, i: u64) -> string { return notes[defect(t, i, Defect.Rule)] }
+
+fn detailOf(t: u64[], notes: stringVector, i: u64) -> string { return notes[defect(t, i, Defect.Detail)] }
+
+fn warn(mut t: u64[], mut notes: stringVector, line: string) {
+    n = count(t, Count.Warnings)
+    if n >= mostWarnings { return }
+    t[WARNED + n] = notes.len
+    push(mut notes, line)
+    put(mut t, Count.Warnings, n + 1)
+}
+
+// After the last frame: list the broken motion and pad rules, and drop the list if none is wanted.
+fn finish(mut t: u64[], mut notes: stringVector, elapsedMs: u64) {
+    put(mut t, Count.ElapsedMs, elapsedMs)
+    for i in 0..Lint.len {
+        at = LINTS + i * 3
+        if t[at] > 0 && hasRoom(t) { note(mut t, mut notes, t[at + 1], t[at + 2], lintName(Lint(i)), "motion rule broken (" + text(t[at]) + "x)") }
+    }
+    for i in 0..Pad.len {
+        at = PADS + i * 3
+        if t[at] > 0 && hasRoom(t) { note(mut t, mut notes, t[at + 1], t[at + 2], padName(Pad(i)), "pad rule broken (" + text(t[at]) + "x)") }
+    }
+    if limit(t, Setting.Defects) == 0.0 { put(mut t, Count.Listed, 0) }
+}
+
+// ---- Sound ----
+
+// Take in a report of verifyaudio. The loudness gate always counts, and everything else only
+// when `strict`.
+fn includeSound(mut t: u64[], mut notes: stringVector, sound: u64[], strict: bool) {
+    loud = verifyaudio.yes(sound, verifyaudio.Field.LoudOk) && verifyaudio.yes(sound, verifyaudio.Field.PeakOk)
+    if !loud || !verifyaudio.yes(sound, verifyaudio.Field.ClippedOk) {
+        d = "BS.1770-4 gate failed (LUFS=" + number(audioqa.get(sound, audioqa.Field.Lufs))
+        d = d + ", dBTP=" + number(audioqa.get(sound, audioqa.Field.TruePeak))
+        soundDefect(mut t, mut notes, d + ", clips=" + number(audioqa.get(sound, audioqa.Field.Clipped)) + ")")
+    }
+    if strict && !verifyaudio.passed(sound) { soundDefect(mut t, mut notes, verifyaudio.summary(sound)) }
+}
+
+fn soundDefect(mut t: u64[], mut notes: stringVector, detail: string) {
+    put(mut t, Count.Audio, 1)
+    n = count(t, Count.Listed)
+    // Without a list, only the first defect is kept.
+    if limit(t, Setting.Defects) == 0.0 && count(t, Count.Hit) == 1 { return }
+    note(mut t, mut notes, 0, 0, extraName(Extra.AudioGate), detail)
+    if limit(t, Setting.Defects) == 0.0 { put(mut t, Count.Listed, n) }
+}
+
+// ---- Cuts ----
+
+// The first frame that starts at or after a cut.
+fn cutFrame(ns: u64, fps: u64) -> u64 {
+    f = motiontime.frameAt(motiontime.whole(fps), ns)
+    if clock.frameNs(f, fps) == ns { return f }
+    return f + 1
+}
+
+// Whether a cut lies before the last frame, between the last and this one, or before the next.
+struct Window {
+    back: bool
+    here: bool
+    ahead: bool
+}
+
+fn anyCut(w: Window) -> bool { return w.back || w.here || w.ahead }
+
+fn cutAt(t: u64[], f: u64) -> Window {
+    back = false
+    here = false
+    ahead = false
+    from = HEAD + capacity(t) * Defect.len
+    if on(t, Setting.Cuts) {
+        for i in 0..count(t, Count.Cuts) {
+            c = t[from + i]
+            // A cut at the start of the film is none.
+            if c > 0 {
+                if c + 1 == f { back = true }
+                if c == f { here = true }
+                if c == f + 1 { ahead = true }
+            }
+        }
+    }
+    // The ends of the checked range act like cuts, since nothing beyond them is known.
+    first = count(t, Count.First)
+    if f == first + 1 { back = true }
+    if f == first { here = true }
+    if f + 1 >= count(t, Count.Stop) { ahead = true }
+    return Window(back, here, ahead)
+}
+
+// The same, and in the middle of a whip between two shots as well.
+fn whipAt(t: u64[], f: u64) -> Window {
+    w = cutAt(t, f)
+    if !on(t, Setting.Cuts) { return w }
+    back = w.back
+    here = w.here
+    ahead = w.ahead
+    from = HEAD + capacity(t) * Defect.len + count(t, Count.Cuts)
+    for i in 0..count(t, Count.Whips) {
+        low = t[from + i * 2]
+        high = t[from + i * 2 + 1]
+        if f > 1 && f - 1 >= low && f - 1 < high { back = true }
+        if f > 0 && f >= low && f < high { here = true }
+        if f + 1 >= low && f + 1 < high { ahead = true }
+    }
+    return Window(back, here, ahead)
+}
+
+// ---- Telling it ----
+
+// A number to at most four decimals, without the zeros at the end.
+fn number(x: f64) -> string {
+    if !(num.abs(x) < 1.0e15) {
+        if x != x { return "nan" }
+        if x > 0.0 { return "inf" }
+        if x < 0.0 { return "-inf" }
+    }
+    y = num.round(num.abs(x) * 10000.0) / 10000.0
+    if x < 0.0 && y > 0.0 { return "-" + plain(y) }
+    return plain(y)
+}
+
+fn plain(y: f64) -> string {
+    if y == num.floor(y) && y < 1.0e15 { return text(u64(y)) }
+    return decimal.write(y)
+}
+
+fn summary(t: u64[], notes: stringVector) -> string {
+    n = findings(t)
+    checked = text(count(t, Count.Checked))
+    ms = text(count(t, Count.ElapsedMs))
+    warnings = count(t, Count.Warnings)
+    a = ""
+    if n == 0 {
+        a = "CLEAN (" + checked + " frames, 0 findings, "
+        if warnings > 0 { a = a + text(warnings) + " warnings, " }
+        a = a + ms + " ms)"
+    } else {
+        a = "FAILED (" + text(n) + " findings across " + checked + " frames in " + ms + " ms [motion=" + text(motion(t)) + " pad=" + text(padding(t))
+        a = a + " dropped=" + told(t, Count.Dropped) + " gpu_cap=" + told(t, Count.GpuCap) + " missing_font=" + told(t, Count.MissingFont)
+        a = a + " clip=" + told(t, Count.Clip) + " clip_close=" + told(t, Count.CloseRace)
+        a = a + " overflow=" + told(t, Count.Overflow) + " overlap=" + told(t, Count.Overlap)
+        a = a + " zero=" + told(t, Count.Zero) + " contrast=" + told(t, Count.Contrast)
+        a = a + " text_jitter=" + text(jitter(t)) + " osc=" + told(t, Count.Oscillation)
+        a = a + " blur_strobe=" + told(t, Count.Strobe) + " blur_snap=" + told(t, Count.Ghost) + " audio=" + told(t, Count.Audio) + "]"
+        if count(t, Count.Hit) == 1 {
+            a = a + "; first: frame " + text(defect(t, 0, Defect.Frame)) + " [" + ruleOf(t, notes, 0) + "] " + detailOf(t, notes, 0)
+        }
+        a = a + ")"
+        d = details(t)
+        if d != "" { a = a + "\n" + d }
+    }
+    for i in 0..warnings { a = a + "\n  warning: " + notes[t[WARNED + i]] }
+    return a
+}
+
+fn told(t: u64[], c: Count) -> string { return text(count(t, c)) }
+
+fn line(name: string, n: u64) -> string {
+    if n == 0 { return "" }
+    return "  " + name + ": count=" + text(n) + "\n"
+}
+
+// One line for each broken rule, with the first frame of the motion rules.
+fn details(t: u64[]) -> string {
+    a = ""
+    for i in 0..Lint.len {
+        at = LINTS + i * 3
+        if t[at] > 0 { a = a + "  motion[" + lintName(Lint(i)) + "]: count=" + text(t[at]) + " first_frame=" + text(t[at + 1]) + " key=" + text(t[at + 2]) + "\n" }
+    }
+    for i in 0..Pad.len {
+        at = PADS + i * 3
+        if t[at] > 0 { a = a + "  pad[" + padName(Pad(i)) + "]: count=" + text(t[at]) + " first_frame=" + text(t[at + 1]) + " key=" + text(t[at + 2]) + "\n" }
+    }
+    a = a + line(extraName(Extra.DroppedShapes), count(t, Count.Dropped)) + line(extraName(Extra.MissingSceneFont), count(t, Count.MissingFont))
+    a = a + line(extraName(Extra.ClipCloseRace), count(t, Count.CloseRace))
+    if count(t, Count.Strobe) > 0 {
+        a = a + "  " + extraName(Extra.BlurStrobeRisk) + ": count=" + told(t, Count.Strobe) + " max_shutter_step_px=" + number(measured(t, Measure.ShutterStep))
+        a = a + " max_frame_step_px=" + number(measured(t, Measure.FrameStep)) + "\n"
+    }
+    a = a + line(extraName(Extra.BlurSnapGhost), count(t, Count.Ghost)) + line(extraName(Extra.Oscillation), count(t, Count.Oscillation))
+    a = a + line("text_jitter[" + extraName(Extra.TextPixelSnap) + "]", count(t, Count.PixelSnap))
+    a = a + line("text_jitter[" + extraName(Extra.TextSizeStep) + "]", count(t, Count.SizeStep))
+    a = a + line("text_jitter[" + extraName(Extra.TextLoosePop) + "]", count(t, Count.LoosePop))
+    return a + line("text_jitter[" + extraName(Extra.TextSubpixelJiggle) + "]", count(t, Count.Jiggle))
+}
+
+// ---- JSON ----
+
+fn finite(x: f64) -> bool { return num.abs(x) < fromBits(0x7FF0000000000000) }
+
+fn sound(x: f64) -> string {
+    if !finite(x) { return "0" }
+    return number(x)
+}
+
+fn boxJson(x: f64, y: f64, w: f64, h: f64) -> string {
+    if !finite(x) || !finite(y) || !finite(w) || !finite(h) { return "null" }
+    return "{\"x\":" + number(x) + ",\"y\":" + number(y) + ",\"w\":" + number(w) + ",\"h\":" + number(h) + "}"
+}
+
+fn defectJson(t: u64[], notes: stringVector, i: u64) -> string {
+    b = "null"
+    if defect(t, i, Defect.Boxed) == 1 {
+        b = boxJson(fromBits(defect(t, i, Defect.X)), fromBits(defect(t, i, Defect.Y)), fromBits(defect(t, i, Defect.W)), fromBits(defect(t, i, Defect.H)))
+    }
+    a = "{\"frame\":" + text(defect(t, i, Defect.Frame)) + ",\"rule\":" + jsonQuote(ruleOf(t, notes, i))
+    return a + ",\"detail\":" + jsonQuote(detailOf(t, notes, i)) + ",\"bbox\":" + b + "}"
+}
+
+// Two words that touch. `pairs` of `json` holds these records in a row.
+enum Pair { First, Last, KeyA, KeyB, TextA, TextB, Gap, AX, AY, AW, AH, BX, BY, BW, BH }
+
+fn pairJson(pairs: vector, at: u64, notes: stringVector) -> string {
+    a = "{\"first_frame\":" + text(pairs[at]) + ",\"span_frames\":" + text(pairs[at + u64(Pair.Last)] + 1 - pairs[at])
+    a = a + ",\"key_a\":" + text(pairs[at + u64(Pair.KeyA)]) + ",\"key_b\":" + text(pairs[at + u64(Pair.KeyB)])
+    a = a + ",\"text_a\":" + jsonQuote(notes[pairs[at + u64(Pair.TextA)]]) + ",\"text_b\":" + jsonQuote(notes[pairs[at + u64(Pair.TextB)]])
+    a = a + ",\"gap_pt\":" + sound(fromBits(pairs[at + u64(Pair.Gap)]))
+    x = at + u64(Pair.AX)
+    a = a + ",\"bbox_a\":" + boxJson(fromBits(pairs[x]), fromBits(pairs[x + 1]), fromBits(pairs[x + 2]), fromBits(pairs[x + 3]))
+    return a + ",\"bbox_b\":" + boxJson(fromBits(pairs[x + 4]), fromBits(pairs[x + 5]), fromBits(pairs[x + 6]), fromBits(pairs[x + 7])) + "}"
+}
+
+fn part(name: string, value: string) -> string { return ",\"" + name + "\":" + value }
+
+// The report on one line with upstream's names. `audio` is a report of verifyaudio or empty.
+fn asJson(t: u64[], notes: stringVector, pairs: vector, audio: u64[]) -> string {
+    truth = "false"
+    if clean(t) { truth = "true" }
+    a = "{\"clean\":" + truth + part("frames", told(t, Count.Checked)) + part("elapsed_ms", told(t, Count.ElapsedMs))
+    a = a + part("max_shutter_step_px", sound(measured(t, Measure.ShutterStep))) + part("max_frame_step_px", sound(measured(t, Measure.FrameStep)))
+    a = a + ",\"audit\":{\"word_collisions\":" + told(t, Count.Collisions) + ",\"word_collision_details\":["
+    n = pairs.len / Pair.len
+    most = u64(limit(t, Setting.Collisions))
+    if most > 0 && n > most { n = most }
+    for i in 0..n {
+        if i > 0 { a = a + "," }
+        a = a + pairJson(pairs, i * Pair.len, notes)
+    }
+    a = a + "]" + part("pill_crowding", told(t, Count.PillCrowding)) + part("pill_text_collisions", told(t, Count.PillText))
+    a = a + part("min_font_pt", sound(measured(t, Measure.MinFont))) + part("max_pad_asymmetry_pt", sound(measured(t, Measure.PadAsymmetry)))
+    a = a + part("peak_tris", told(t, Count.Triangles)) + part("peak_quads", told(t, Count.Quads))
+    a = a + part("peak_strokes", told(t, Count.Strokes)) + part("peak_shader_rects", told(t, Count.Stamps)) + "}"
+    a = a + ",\"findings\":{\"total\":" + text(findings(t)) + part("motion", text(motion(t))) + part("pad", text(padding(t)))
+    a = a + part("dropped", told(t, Count.Dropped)) + part("gpu_cap", told(t, Count.GpuCap)) + part("missing_scene_font", told(t, Count.MissingFont))
+    a = a + part("clip", told(t, Count.Clip)) + part("clip_close_race", told(t, Count.CloseRace))
+    a = a + part("overflow", told(t, Count.Overflow)) + part("overlap", told(t, Count.Overlap))
+    a = a + part("zero", told(t, Count.Zero)) + part("contrast", told(t, Count.Contrast))
+    a = a + part("text_jitter", text(jitter(t))) + part("blur_strobe_risk", told(t, Count.Strobe))
+    a = a + part("blur_snap_ghost", told(t, Count.Ghost)) + part("oscillations", told(t, Count.Oscillation)) + part("audio", told(t, Count.Audio)) + "}"
+    a = a + ",\"warnings\":["
+    for i in 0..count(t, Count.Warnings) {
+        if i > 0 { a = a + "," }
+        a = a + jsonQuote(notes[t[WARNED + i]])
+    }
+    first = "null"
+    if count(t, Count.Hit) == 1 { first = defectJson(t, notes, 0) }
+    a = a + "]" + part("first_defect", first) + ",\"defects\":["
+    for i in 0..defects(t) {
+        if i > 0 { a = a + "," }
+        a = a + defectJson(t, notes, i)
+    }
+    heard = "null"
+    if audio.len > 0 { heard = verifyaudio.asJson(audio) }
+    return a + "]" + part("audio_qa", heard) + "}"
+}

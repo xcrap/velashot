@@ -72,6 +72,22 @@ for name, (codec, pixels, fps, sound) in want.items():
         power = sum(v * v for v in left) / len(left)
         assert abs(power - 0.03125) < 0.002, (name, power)
 
+# Exact rates: picture k starts at k * 1001 / num seconds, without any rounding, and the
+# sound is as long as the picture.
+from fractions import Fraction
+for name, num, codec in (('h264.23976.mp4', 24000, 'h264'), ('hevc.5994.mp4', 60000, 'hevc'), ('prores.2997.mov', 30000, 'prores'), ('print.23976.mp4', 24000, 'h264')):
+    path = os.path.join(stage, name)
+    info = json.loads(subprocess.check_output(['ffprobe', '-v', 'error', '-show_streams', '-show_packets', '-of', 'json', path]))
+    video = [s for s in info['streams'] if s['codec_type'] == 'video'][0]
+    audio = [s for s in info['streams'] if s['codec_type'] == 'audio'][0]
+    assert video['codec_name'] == codec and video['r_frame_rate'] == '%d/1001' % num, (name, video['r_frame_rate'])
+    tick = Fraction(video['time_base'])
+    times = sorted(int(p['pts']) * tick for p in info['packets'] if p['stream_index'] == video['index'])
+    assert times == [Fraction(k * 1001, num) for k in range(24)], (name, times)
+    assert int(video['duration_ts']) * tick == Fraction(24 * 1001, num), (name, video['duration_ts'])
+    assert abs(float(audio['duration']) - 24 * 1001 / num) < 0.03, (name, audio['duration'])
+    print(name, 'times are exact')
+
 # Pieces: a header, one segment, no frame that refers to a later one, and the
 # right pictures although each was made on its own.
 import struct
@@ -99,4 +115,6 @@ for name, first in (('piece0.mp4', 0), ('piece1.mp4', 12), ('piece2.mp4', 0)):
     for f in (0, 11):
         spot = f * W * H * 3 + (48 * W + (first + f) * 4 + 8) * 3
         assert min(raw[spot:spot + 3]) > 235, (name, f, list(raw[spot:spot + 3]))
+    rate = [s['r_frame_rate'] for s in json.loads(subprocess.check_output(['ffprobe', '-v', 'error', '-show_streams', '-of', 'json', path]))['streams']]
+    assert rate == ['30000/1001' if name == 'piece2.mp4' else '24/1'], (name, rate)
     print(name, 'ok', boxes)

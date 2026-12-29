@@ -18,7 +18,7 @@ Files are in `src/stage/text` unless a folder is given.
 | display_line.blood | done | |
 | glyph_effects.blood | done | `typeset.compose` replaces the `GlyphEffect` list |
 | odometer.blood | done | The caller mixes the flash color, see Functions |
-| type_passes.blood | done | With its own glow and ripple, see Requests |
+| type_passes.blood | done | With its own glow and ripple, see Differences |
 | reveal.blood, reveal_painters.blood | done | |
 | captions.blood | done | Upstream writes SRT and WebVTT and does not read them. A plate is a color, not a `Surface` |
 | stage/draw.blood | partial | Only `draw_masked_rise` and `draw_slot_roll` |
@@ -142,6 +142,7 @@ caption.show(mut c, d, track, texts, t, look)         styled(..., now, spoken, n
 - **Positions.** Upstream snaps glyphs to 1/32 point and clamps coordinates at zero outside a bleed. The port does neither.
 - **Exact widths.** Reveals and captions always measure with the font. Upstream can fall back to its estimate.
 - **Panels.** Corners are round arcs, not squircles.
+- **Passes that `effect` and `draw` have too.** `reveal.soften` calls `effect.soften`, which gives the same bits. `reveal` keeps three of its own, because the others do not. `effect.glow` differs by up to 3e-8 and takes two thirds of the time. `effect.displace` differs by up to 3e-14. Neither changed a byte of four 1080p pictures, but both would change an EXR file. `draw.panel` on a plate differs from `reveal.board` by up to 0.006 at round corners and at edges between pixels.
 - **Passes.** Upstream calls a closure once for each layer. Here you draw on a plate once and the pass uses it as often as it needs.
 - **Rounded and Serif.** The slots open the fonts that upstream means to open.
 - **Fonts.** `builtin` and `cover` read the fonts of macOS. Pictures with them can change with the system.
@@ -152,8 +153,6 @@ caption.show(mut c, d, track, texts, t, look)         styled(..., now, spoken, n
 
 ## Requests
 
-- **reveal and effect:** `effect` now has its own `glow`, `displace` and `soften`. `reveal` keeps the ones it was tested with. They could become one.
-- **draw:** none. `panel` now writes plates, so `reveal.board` could call it.
 - **native:** none. `build.sh` finds `native/mac/text.m` by itself.
 
 ## Language gaps

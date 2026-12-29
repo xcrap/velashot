@@ -1,6 +1,6 @@
 # stage
 
-The 2D stage, its camera and lens, the screen kit, compositions and the CPU tracker. Run `VELASHOT_TEST_JOBS=2 ./velashot test stage stagepaint stagetrunk stagesketch stageperformer stageparticle stagepuppet stagerich stagecamera stagelens kit kitaudio kitchart kitnote kittoken kitcode comp track2d`, which takes about 50 seconds. The test of `kit` also covers `kitcursor`, `kitmac`, `kitmenu` and `kitterm`.
+The 2D stage, its camera and lens, the screen kit, compositions and the CPU tracker. Run `VELASHOT_TEST_JOBS=2 ./velashot test stage stagepaint stagetrunk stagesketch stageperformer stageparticle stagepuppet stagerich stagerise stagegrade stagespecs stagecamera stagelens kit kitaudio kitchart kitnote kittoken kitcode comp track2d`, which takes about a minute. `stagespecs` holds tests of upstream that belong to no package of their own. The test of `kit` also covers `kitcursor`, `kitmac`, `kitmenu` and `kitterm`.
 
 A titled card with a shadow, a picture, a line that rises into place and a camera move:
 
@@ -61,14 +61,14 @@ All paths are under `src/stage`.
 | Upstream file | State | Notes |
 | --- | --- | --- |
 | stage_specs.blood | done | Specs are function arguments and small structs. `Prop`, `RectProp` and `ColorProp` are in `seq`, `SharedSheet` in `seqreel`. `RectProp.loose` is the largest `seq.trackLoose` of the four tracks |
-| stage_specs_tests.blood | partial | Limits, order, text and shapes are ported. Tests of packed GPU buffers and of fitting nodes to a layout have no counterpart |
-| frame.blood | partial | Layers, mattes, effects, adjustments, tags and limits are in `stage`. Missing: `set_cinema_grade`, for which a film calls `gradefilm.develop` in `finish`, and `subject`, which only collects bounds for upstream's scout |
+| stage_specs_tests.blood | done | `tests/stagespecs.vel`: what a frame leaves in the list, the boxes and clips of its lines at the edges of the frame, and letters that hang below the line. Without counterpart: packed GPU buffers, defaults of struct fields, and boxes that grow to the advance or height that a host font reports, because here the width comes from one table and no box cuts a line |
+| frame.blood | done | Layers, mattes, effects, adjustments, tags, subjects and limits are in `stage`. `set_cinema_grade` is `stagegrade` |
 | draw.blood | done | In `stage` |
-| eval.blood, eval_tests.blood | done | `stage.show`, `base` and `top`. Encoding one GPU pass at a time and the count of allocations have no counterpart. The numbers are checked on pixels |
+| eval.blood, eval_tests.blood | done | `stage.show`, `base` and `top`. One pass at a time is `stage.showPart`. The count of allocations has no counterpart. The numbers are checked on pixels |
 | overlay.blood | done | Callouts and the vignette |
 | bleed.blood | done | |
 | glide.blood | done | Text stands at its exact place, so the cache of 24 probes is not needed. See Differences |
-| glide_rate_tests.blood | partial | The ramp of a camera move is checked. Exposure across a change of speed belongs to `motiontime` |
+| glide_rate_tests.blood | done | Both tests are in `tests/stagespecs.vel`, over `seq.trackLoose` and `motiontime` |
 | camera_tests.blood | done | |
 | sketch.blood, sketch_path.blood | done | Single strokes in `stage`, paths with fillets, hexagons, ripples and arrow heads in `stagesketch` |
 | svg.blood, svg_tests.blood, svg_ext_tests.blood | done | `stagetrunk.addSvg` and `stage.drawing` |
@@ -141,11 +141,23 @@ surface, causticBar, causticDrop, beam, hatch, inkWater
 
 callTo(mut s, item, edge, label, detail, accent, callout())   callAt(mut s, x, y, ...)
 camera(mut s, x, y, zoom)   filmed(s, x, y)   seen(s, item) -> Rect   last(s) -> item   tag(mut s, name, r)   ground(mut s, r, ink)
+name(mut s, key)   keyOf(s, item)   subject(s, name, cam, points)
+layerOf(s, item) -> item   itemsOf(s, layer) -> Range   holds(s, part, n, item)   showPart(mut c, s, trunk, part, n)
 ```
 
 `border`, `shadow` and `tint` change the shape before them. A layer uses `layer.Pose` and `layer.Look`. Every other stamp of `stamp*` can be drawn on the canvas between `base` and `top`.
 
 A frame that asks for too much stops the film with a message such as `stage: at 1.5 s the frame has 65 pictures, but a frame holds 64`. The limits are upstream's: 4,096 quads, triangles and strokes each, 96 backdrop shapes, 1,024 lights, 64 pictures, movies, clipped lines and layers each, 256 bled items, 64 emitters with 1,048,576 particles, 65,536 vertices, 131,072 faces and 256 rectangles of stamps.
+
+`name` gives the thing drawn last a number that stays the same from frame to frame, so that checks can follow it. `subject` marks points of a 3D scene for `--scout`, as `film.subject` does. `showPart` paints `Part.Base`, or `Part.Layer` number n as it was declared, without its pose and look. With `--dump-layout`, `show` and `stagelens.show` hand their list to the runner and paint nothing.
+
+A look for the whole film, set in the painter and applied after the lens, the layers and the shutter:
+
+```vela
+look = gradelook.appleDark()
+stagegrade.set(mut s, look)                                      // in the painter, before stage.show
+fn finish(rig: u64[], mut c: u64[]) { stagegrade.display(film.jobs(), mut c) }     // develop for linear light
+```
 
 ### Around the stage
 
@@ -154,6 +166,7 @@ stagesketch.path(mut s, points, closed, fillet, pen, ink)   cubic, hexagon, roun
 stageparticle.show(mut s, system, ns, additive, streak)
 stagepuppet.bind(points, faces, pins, poses, mut out) -> Result<bool>   bend(mut s, puppet, targets, poses) -> Result<bool>
 stageperformer.aim(eye, target, focal, x, y)   fit(height, points, x, y)   joint(p, take, which, ns) -> space.Spot
+stagerise.word(mut s, trunk, key, words, x, y, st, ground, start, ns)   keyOf(key, letter)
 stagerich.prose(mut s, trunk, words, x, y, st) -> x   badge(mut s, trunk, words, x, y, st, ink, fill) -> x
 
 stagecamera.make(mut script, wide, high) -> Rig   pan, pushIn, reset, dim, knock   keep(mut b, rig, script) -> slot
@@ -162,7 +175,7 @@ stagecamera.sample(rig, timeline, ns, shot, fps) -> Pose   film(mut s, pose)
 
 stagelens.closeUp(u, v, pitch, yaw, roll, zoom, bokeh, aspect)   focusPull(from, to, zoom, roll, progress, aspect)
 stagelens.blend(a, b, u, aspect)   carryZoom   depthOfField   cover   flat()   set   get   project   unproject   blurAt
-stagelens.show(mut c, s, trunk, pose)   film(mut c, pose)
+stagelens.show(mut c, s, trunk, pose)   film(mut c, pose)   showBy(jobs, mut c, s, trunk, pose)   filmBy(jobs, mut c, pose)
 ```
 
 For parallax, draw a layer with `stagecamera.plane(cam, pose, 0.35)` behind the stage, or with a depth above 1 before it. `stagecamera.rigOf(trunk, slot)` returns `cam`.
@@ -234,6 +247,7 @@ pyramid   point   points   detector   detect   estimate   mask, polygon, key, co
 - **stage.adjust** takes no color to clear with.
 - **Puppets.** Folds are judged by relative area, with 1e-7 as the limit.
 - **Lens.** `stagelens` matches the Mac shader to 3e-15. From a blur of 6 pixels on it samples every second pixel, up to 0.0083 off. `gradelens` ports the Linux lens, takes the same poses and suits drafts.
+- **Rising word.** The cuts between its letters come from the font in the trunk instead of upstream's estimate, which is up to 12 points off in twelve letters of 64 points. Its letters fade for 120 ms as upstream, so at 30 frames a second the last step falls from up to 0.28, and at 24 a letter can appear at full ink in one frame. The checks of `verifyrules` then report it. At 60 they find nothing.
 - **Kit.** Themes are light or dark instead of a struct of colors. The dark looks are new. The palette of `kitcode` is new, since upstream reads it from a package that is not in its source.
 - **kittoken** computes every pose from the time instead of a compiled timeline, and does not round to 1/256.
 - **comp** uses `f64` but refuses the numbers that overflow upstream's `f32`. Errors are messages. A child of a parent without area stays flat also at rest. Upstream does that only for animated parents.
@@ -248,9 +262,12 @@ Milliseconds for one 1920 by 1080 frame on one thread of an M4 Pro that was also
 | The card above, with its camera move | 18 |
 | Desktop with a window, menu, terminal, dialog and pointer | 41 |
 | Card between two blurred parallax layers, 4 and 14 points | 218 |
-| Lens without blur | 175 |
-| Lens with a blur of 9 pixels over most of the frame | 1,400 |
+| Lens without blur, on 1, 4 and 10 processes | 160, 64, 47 |
+| Lens with a blur of 9 pixels over most of the frame, the same | 1,370, 400, 230 |
+| Lens with a blur of 40 pixels, the same | 1,230, 370, 190 |
 | Tracker: gray, pyramid, corners, 200 points both ways, homography | 9, 0.9, 18, 1.4, 0.1 |
+
+The number of processes never changes a bit of the lens. Pass `shot.jobs`.
 
 A blurred layer costs as much as the box around all it holds. Two dots in opposite corners are cheaper in a layer each.
 

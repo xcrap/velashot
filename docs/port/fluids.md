@@ -54,7 +54,7 @@ wave wavecoast wavefoam wavelean waveoptics waveripple waverivulet wavespray wav
 | sim/liquid/viscosity.blood | done | `liquidviscosity`, its linear system in `liquidsystem` |
 | sim/liquid/sheets.blood | done | `liquidsheet` |
 | sim/liquid/*_tests.blood (3 files) | done | Tests of the same packages, without the tests that count allocations |
-| sim/collider.blood, liquid half | done | `liquidshape`. The MPM half still waits for an `mpm` package |
+| sim/collider.blood, liquid half | done | `liquidshape`. The MPM half is in `mpmshape` |
 | sim/river/flow_field.blood | done | `river` |
 | sim/river/hydraulics.blood | done | `riverflood` |
 | sim/river/river_transport.blood | done | Foam in `riverflood`, parcels in `riveroptics` |
