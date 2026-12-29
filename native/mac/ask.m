@@ -85,7 +85,12 @@ vx_result vx_ext_hostAskWithin(const char *command, uint64_t limit, uint64_t kee
         }
         if (!status) return words(said[0]);
         if (keep > said[1].length) keep = said[1].length;
-        NSString *why = [[NSString alloc] initWithData:[said[1] subdataWithRange:NSMakeRange(said[1].length - keep, keep)] encoding:NSISOLatin1StringEncoding];
+        // The cut can fall inside of a character, whose other bytes then go too.
+        NSUInteger whole = keep;
+        const uint8_t *last = (const uint8_t *)said[1].bytes + said[1].length;
+        if (keep < said[1].length) while (whole && (*(last - whole) & 0xC0) == 0x80) whole--;
+        NSString *why = [[NSString alloc] initWithBytes:last - whole length:whole encoding:NSUTF8StringEncoding];
+        if (!why) why = [[NSString alloc] initWithBytes:last - keep length:keep encoding:NSISOLatin1StringEncoding];
         why = [why stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
         return vx_error((why.length ? why : [name stringByAppendingString:@" failed"]).UTF8String);
     }

@@ -127,7 +127,8 @@ Not ported anywhere, so far as the code shows:
 | `--preview-for MS` | For checks: open behind other windows, take no focus and close by itself |
 | `--compare FILE` | A picture or movie beside the film in that window |
 | `--describe` | Size, length, beats and parameters as JSON |
-| `--params-json FILE` or `{...}` | Parameters as a JSON object. The order is `BLOODSHOT_PARAMS`, this, `--set` |
+| `--params-json FILE` or `{...}` | Parameters as a JSON object, of every kind. The order is `BLOODSHOT_PARAMS`, this, `--set` |
+| `--set NAME=VALUE` | A number, `1500ms` or `+20ms`, `true`, `#ff8000` or `#ff800080`, a text, one of the choices, or `[1,2,3]` for a point |
 | `--pick X,Y`, `--pick-dist LIST` | What a pixel of the 3D scene shows and which light reaches it. With `--at`, `--size`, `--json`. Needs `./velashot run` |
 | `--dump-layout TIME[,TIME...]` | Where the text and boxes of a stage are at these times. With `--size`, `--set` and `--json`. Needs `./velashot run`, because `capturelayout` prints the report in a program of its own |
 | `--export-glb FILE.glb` | The 3D scene at `--at` for other programs, with `--set` and `--json`. Needs `./velashot run`, because `captureglb` writes the file in a program of its own |
@@ -137,7 +138,7 @@ Not ported anywhere, so far as the code shows:
 | `--around NAME`, `--pad TIME` | With `--render` or `--strip`: the action of `film.action`, and a margin |
 | `--trace-detail 1` or `2` | 2 paints the picture at twice the size and averages four pixels to one in linear light, before `finish`. It takes about four times as long. Not in the preview or a viewer |
 | `--no-dither` | Movies without the noise that hides steps in smooth colors. Stills never have it |
-| `--match-render` | Stills with the shutter of the movie, at the exact time of the frame. They always are, so this changes nothing |
+| `--match-render` | `--still` at the time of the frame. Without it, `--still` and `--crop` draw the exact time of `--at`, as in 106ms, also between two frames. `--stills` always takes the frame |
 | `--temporal-merge 0`, `1` or `2` | Adds the samples of one or two frames on each side, moved to where their surfaces are now, before the denoiser. It keeps to the cuts and whips of the film, and `--loop` goes on from the last frame to the first. One process paints all frames with all `--jobs`. A film without a 3D scene gets slower and a note that nothing changed. Not in the preview or a viewer |
 | `--samples auto`, `--shutter-range A..B:N`, `--shutter-deg`, `--shutter-kernel` | The shutter |
 | `--preset`, `--draft`, `--previs`, `--format`, `--backend`, `--crf`, `--kbps`, `--keyframes`, `--film-grain` | Movies |
@@ -162,6 +163,39 @@ Not ported anywhere, so far as the code shows:
 ## Functions
 
 ```vela
+// film: parameters with a type, in `controls`. The names are those of commandsparams, and
+// `film.control` stays the plain number that it was
+fn time(mut knobs: dict, mut notes: stringVector, name: string, initial: u64, low: u64, high: u64, note: string)
+fn float(mut knobs: dict, mut notes: stringVector, name: string, initial: f64, low: f64, high: f64, unit: string, note: string)
+fn integer(mut knobs: dict, mut notes: stringVector, name: string, initial: i64, low: i64, high: i64, unit: string, note: string)
+fn boolean(mut knobs: dict, mut notes: stringVector, name: string, initial: bool, note: string)
+fn tint(mut knobs: dict, mut notes: stringVector, name: string, initial: string, note: string)
+fn label(mut knobs: dict, mut notes: stringVector, name: string, initial: string, low: u64, high: u64, note: string)
+fn choice(mut knobs: dict, mut notes: stringVector, name: string, initial: string, options: string, note: string)
+fn point(mut knobs: dict, mut notes: stringVector, name: string, initial: vec.V3, low: f64, high: f64, unit: string, note: string)
+fn domain(mut knobs: dict, name: string, d: commandsparams.Domain)
+
+// film: their values, in `setup` and `sound`. `knob` reads every number, also a time in ms
+fn whole(knobs: dict, name: string) -> i64
+fn on(knobs: dict, name: string) -> bool
+fn ink(knobs: dict, name: string) -> color.Rgb
+fn inkAlpha(knobs: dict, name: string) -> f64
+fn words(knobs: dict, name: string) -> string
+fn place(knobs: dict, name: string) -> vec.V3
+
+// filmparams: the same dictionary for a program that steers a film
+fn set(mut knobs: dict, edit: string) -> Result<bool>
+fn literal(knobs: dict, name: string) -> string
+fn names(knobs: dict, mut out: stringVector)
+fn learn(doc: string, mut knobs: dict) -> Result<bool>
+
+// preview: between that dictionary and an open window
+fn values(s: u64[], mut knobs: dict)
+fn assign(knobs: dict, mut s: u64[], mut p: u64[])
+
+// videoin: the time of the first picture on the clock of the movie, in nanoseconds
+fn begins(movie: u64) -> u64
+
 // film
 fn beat(mut notes: stringVector, name: string, ms: f64)
 fn beatAt(mut notes: stringVector, name: string, knob: string)
@@ -340,7 +374,7 @@ The launcher builds a film only when something changed: a module that it uses, t
 
 `--lint` of a film that uses `packages/stage` runs the 2D rules of `verify` on what the stage draws, at the real size, frame rate and shutter of the film. Then it looks at the pixels at 480x270 for broken values and one-frame pops, and checks the sound with upstream's limits: -24 to -12 LUFS, a true peak of at most -1 dBTP and no clipped sample. Each finding is one line with its time, its frames, the rule, the item and the reason. `--json` prints upstream's report on one line. `groups` in it holds the same lines, and `pixels` the second check. Any other film gets the pixel check and a warning when the mix clips, and a line says that the 2D rules did not run.
 
-A film says where it means a hard cut with `film.hardCut(mut notes, ms)` or `film.hardCutAt(mut notes, "parameter")`, and a move too fast to follow with `film.whip(mut notes, from, to)`. Call them in `controls`. Without them, everything that changes at a cut counts as a pop. Only `--lint` reads them: the shutter still blends the two shots of a frame that spans a cut.
+A film says where it means a hard cut with `film.hardCut(mut notes, ms)` or `film.hardCutAt(mut notes, "parameter")`, and a move too fast to follow with `film.whip(mut notes, from, to)`. Call them in `controls`. Without them, everything that changes at a cut counts as a pop. `--lint` reads them, and so does the shutter: the taps of a frame stay inside its shot, as in upstream's `shot_window.blood`, and the automatic number of taps does not look at frames of another shot. A painter that blurs by itself, with one tap, has to look after its cuts itself.
 
 What a stage leaves for the rules is described in `capturerecord`. `stage.base` and `stagelens.showBy` call it, so films that call `stage.base` and `stage.top` themselves are recorded too. Every worker writes a file of its own below `.build/pick`, and the launcher removes them. When a frame shows several stages, each one is checked as a film of its own, in the order in which they are drawn.
 
@@ -373,12 +407,14 @@ A film that draws a live stream opens it without asking anybody. Drawing asks th
 - **Adaptive shutter.** Upstream measures the rectangles of its layout. We have none, so `--samples auto` measures how far edges move in five pictures 480 pixels wide. The fixed taps of a film stay the default.
 - **Takes.** The runner compares the parameters of two requests to decide whether the scene is built again. Upstream leaves that to each film.
 - **Velvet score.** The quality check is `mediavelvet.report` and not an environment variable. The tail of the track itself is silent too.
-- **Resume.** It keeps converted frames beside the movie, with a stamp of the program, the parameters and the settings.
+- **Resume.** It keeps converted frames beside the movie, with a stamp of the program, the parameters and the settings. Each frame ends with its SHA-256, so one that is cut short or damaged is painted again.
+- **GIF colors.** Upstream makes the palette from what changes between two frames (`stats_mode=diff`), so the color of something that appears late and then stays can be missing. Here it comes from whole frames (`stats_mode=full`). This differs on purpose. GIFs and `.rgb.mov` movies get 8-bit pixels as in upstream, so an `.rgb.mov` made with `--no-dither` equals the stills.
 - **Dither** is white PCG noise, one value for each pixel and channel.
 - **Merged frames.** `--temporal-merge` of upstream works on Metal only. Here it works with and without `--gpu`, in stills, strips, movies, `--lint` and sessions. The light of the neighbor frames stays in memory between two frames, in `host.hostRawKeep` and the functions beside it.
 - **Finer pictures.** `--trace-detail 2` of upstream traces only the 3D scene at twice the size, on Metal, and ignores the flag elsewhere. Here text and shapes are painted at twice the size too, and it works with and without `--gpu`.
 - **Sessions.** Every picture is the one that `--still` gives, with the shutter of the film. Upstream takes one tap. `--samples 1` does the same here. A request for a part of the picture gets the whole one, and the answer says so.
 - **Times of stills.** Several processes paint at once, so the times of the pictures add up to more than `elapsed_ns`. `--jobs 1` gives one after another. `meshes`, `vertices` and `triangles` are those of the largest scene in the pictures. They are zero for a film without one, and a vertex counts once for every triangle that has it, because scenes store corners and not vertices.
+- **Parameters.** Upstream's film reads its values while it draws. Here `setup` and `sound` get all of them in one dictionary and put what the painter needs into the rig. A text has at most 4096 bytes. The window shows a time or a number as a slider, a color as four, a switch, choices, and a field for a text: Return or Tab ends it, Option-Return is a new line, Escape drops it. Upstream's windows have no controls for parameters.
 - **Export of a scene.** An object that was placed is one node, and instances of one mesh share it. A plain scene has no objects, so its nodes are the materials. Lamps, light cards, balls, panes and smoke stay out, and hair is refused, as upstream.
 - **Pick.** The report names no `draw_index` and no mesh. A lamp has a `light_index` of its own, because lamps are not objects here.
 - **Scout.** It paints small pictures without tracing them, and `setup` runs in full. Upstream's scout skips the simulations.
@@ -395,7 +431,7 @@ A film that draws a live stream opens it without asking anybody. Drawing asks th
 
 ## Tests
 
-`./velashot test host film published`, then `capture capturescout capturegolden capturepick videoin videoincolor mediacopy`, then `launcher capturelayout capturelint captureflags captureglb filmfinish filmmerge medialive mediastream`, then `mediaexr mediafolder mediacache mediamaterial mediaplane mediasurface mediacylinder mediarecovery`, then `encode exr picture preview previewcamera viewer`. The launcher runs 6 tests at the same time. `VELASHOT_TEST_JOBS` changes that.
+`./velashot test host film filmtyped filmcuts published`, then `casesresume casesencode casesshutter`, then `capture capturescout capturegolden capturepick videoin videoincolor mediacopy`, then `launcher capturelayout capturelint captureflags captureglb filmfinish filmmerge medialive mediastream`, then `mediaexr mediafolder mediacache mediamaterial mediaplane mediasurface mediacylinder mediarecovery`, then `encode exr picture preview previewcamera viewer`. The launcher runs 6 tests at the same time. `VELASHOT_TEST_JOBS` changes that.
 
 ## Checked
 

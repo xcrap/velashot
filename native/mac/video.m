@@ -236,10 +236,12 @@ static uint64_t gcd(uint64_t a, uint64_t b) {
 // must not be subtracted, and nominalFrameRate is only a float.
 static bool make_index(VelashotVideo *v, AVAssetTrack *track, AVSampleCursor *first, uint64_t bytes, uint64_t *info, NSString **why) {
     CMTimeRange range = kCMTimeRangeInvalid;
+    CMTime placed = kCMTimeZero;
     for (AVAssetTrackSegment *s in track.segments) {
         if (s.isEmpty) continue;
         if (CMTIMERANGE_IS_VALID(range) || CMTimeCompare(s.timeMapping.source.duration, s.timeMapping.target.duration)) return no(why, @"a movie with several edits or a changed speed is not supported");
         range = s.timeMapping.source;
+        placed = s.timeMapping.target.start;
     }
     const CMTime end = CMTimeRangeGetEnd(range), length = CMTimeConvertScale(range.duration, NSEC_PER_SEC, kCMTimeRoundingMethod_RoundTowardZero);
     if (!CMTIME_IS_NUMERIC(range.start) || !CMTIME_IS_NUMERIC(end) || !CMTIME_IS_NUMERIC(length) || length.value <= 0) return no(why, @"the movie has no valid length");
@@ -298,6 +300,8 @@ static bool make_index(VelashotVideo *v, AVAssetTrack *track, AVSampleCursor *fi
     info[4] = (uint64_t)length.value;
     info[5] = v->count;
     info[8] = varies;
+    const CMTime begins = CMTimeConvertScale(CMTimeAdd(placed, CMTimeSubtract(origin, range.start)), NSEC_PER_SEC, kCMTimeRoundingMethod_RoundTowardNegativeInfinity);
+    info[18] = CMTIME_IS_NUMERIC(begins) && begins.value > 0 ? (uint64_t)begins.value : 0;
     return true;
 }
 
@@ -874,7 +878,9 @@ static VelashotVideo *video(uint64_t handle, NSString **why) {
 // Open a movie and fill INFO words: 0 width, 1 height, 2 and 3 pictures per
 // second as a fraction, 4 length in nanoseconds, 5 pictures, 6 alpha, 7 codec, 8
 // changing rate, 9 and 10 size after turning or zeros, 11 orientation, 12
-// primaries, 13 transfer, 14 matrix, 15 full range, 16 premultiplied, 17 layout.
+// primaries, 13 transfer, 14 matrix, 15 full range, 16 premultiplied, 17 layout,
+// 18 when the first picture shows, in nanoseconds of the movie, where hostSoundOpen starts
+// at 0. Everything else counts from that picture.
 vx_count vx_ext_hostVideoOpen(const char *path, uint64_t *info, uint64_t n) {
     @autoreleasepool {
         touched |= 1;
