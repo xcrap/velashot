@@ -41,6 +41,12 @@ assert lens["lens"]["active"] is True and lens["lens"]["pitch_deg"] == -13
 both = json.loads(dump("--dump-layout", "f0", "--json", "--set", "kind=2"))["frames"]
 assert [[t["name"] for t in f["tags"]] for f in both] == [["inside"], ["card"]]
 
+# stage.base and stage.top, as films with stamps of their own call them, are one stage.
+parts = json.loads(dump("--dump-layout", "f30", "--json", "--set", "kind=4"))
+assert {k: v for k, v in parts.items() if k != "parameters"} == {k: v for k, v in one.items() if k != "parameters"}, parts
+# A layout with items missing would look like a right one.
+assert "s the frame has " in dump("--dump-layout", "f0", "--set", "kind=5")
+
 table = dump("--dump-layout", "f0,f1")
 assert table.count("layout @ ") == 2 and "\n\n" in table and "Hello" in table, table
 

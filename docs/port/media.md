@@ -18,10 +18,14 @@ Paths are below `src/project/`.
 | media/live_take.blood | partial | `projectmediatake`. Upstream's list of producers is empty, so it refuses every `motion.take/1`. The refusals are ported, the code behind them is not |
 | media/take_player.blood | not started | It plays the producers of that empty list, so nothing in upstream can reach it. The other end, `--take-source` in a film, exists |
 | plate/exr_input.blood | done | `plateexr`. The frame patterns are in `projectdocsave` |
-| plate/exr_sequence.blood | done | `platesequence`. The renderer has to supply the function that draws |
+| plate/exr_sequence.blood | done | `platesequence`. `projectlinearwrite.sequence` draws its pictures |
 | plate/plate_ipc.blood | done | `platelive`. No socket between player and provider, see Differences |
 | plate/plate_freeze.blood | done | `platefreeze`, and the provider in `platelive` |
 | plate/plate_wire.blood, plate_wire_codec, plate_wire_decode | done | `medialive`, by the native agent. `platewire.ask` connects it to `platelive` and `platefreeze` |
+| render/metal_exec.blood, the half for `--engine linear` | done | `projectlinearwrite.render` |
+| ../mac/linear_writer_mac.m, shaders/linear_writer_pack | done | `projectlinearwrite`. The movie itself is `encode` |
+| ../mac/linear_plate_mac.m | done | Writing and the frame hash in `projectlinearwrite` and `platesequence`, reading in `projecthostlinear` by the renderer |
+| ../mac/linear_seq_cache_mac.m, the pictures that come from Blender | done | `projectlinearlive`. The cache for the preview belongs to the renderer |
 | media/conform_tests.blood, loudness_tests, pictures_tests, probe_media_tests | done | In `tests/` under the names of the packages |
 
 New here, without a file in upstream:
@@ -48,8 +52,11 @@ Each package documents its calls at the top. The ones that others use most:
 | `projectmediacache.find`, `stage`, `publish`, `trim`, `sourceHash` | The cache |
 | `projectmediaproxy.prepare(mut d, summary, side, cache)` | All small copies, before workers start |
 | `platetake.check`, `compose`, `start` | Takes. `start` is `projectdocsave.start` that also opens a `take.json` |
-| `platelive.layers`, `begin`, `update`, `prefetch`, `fetch`, `stats` | Live plates |
-| `platesequence.render(mut d, path, doc, summary, out, revision, how, draw)` | EXR sequence export |
+| `platelive.layers`, `begin`, `update`, `prefetch`, `ready`, `fetch`, `settled`, `stats` | Live plates |
+| `projectlinearlive.begin`, `rendered`, `settled`, `stats` | The same for a scene that is about to be drawn, with either engine: its live rows become lists of files |
+| `projectlinearwrite.render(mut d, project, staged, codec, how, jobs)` | One EXR file or a ProRes 4444 movie from the linear engine, with frame hashes |
+| `projectlinearwrite.helps()` | The first line of a program that renders. `projectrender.helps` calls it |
+| `platesequence.render(mut d, path, doc, summary, out, revision, how, draw)` | EXR sequence export. `draw` is `projectlinearwrite.sequence` |
 | `platesequence.write(folder, frame, picture)` | One frame of it |
 
 Commands of the `project` program, each without its verb:
@@ -80,10 +87,21 @@ Apple M4 Pro with other work running (load 21 to 28), best of 12 runs:
 
 `ffprobe` alone took 35 ms in one run beside these. It is almost all of the time of a probe. A file that was not touched since is not probed again in the same process.
 
+The linear engine at 1920x1080 with an EXR sequence as its source (load 55, one run):
+
+| | Time |
+| --- | --- |
+| Convert a frame for ProRes | 76 ms |
+| Convert a frame to HALF and hash it | 34 ms |
+| Encode a frame as EXR | 82 ms |
+| 32 frames of ProRes, 1 process | 4.9 s |
+| 32 frames of ProRes, 10 processes | 1.5 s |
+| 32 EXR files, 10 processes | 1.1 s |
+
 ## Differences
 
 - `conform_required` is not the end for an FFV1 recording: with a cache folder a reel converts it and reads the copy.
-- `ffmpeg` and `ffprobe` have no time limits. Their errors show the last 600 bytes; upstream shows up to 1200.
+- `ffmpeg` and `ffprobe` have no time limits, except in `projectmediapcm`. Their errors show the last 600 bytes; upstream shows up to 1200.
 - The texts for a broken EXR file are those of `exr`.
 - Paths with a line break are refused where another program has to read them.
 - A take whose folder has `%` or `#` in its name is imported with `files` instead of a pattern, which could not name it.
@@ -91,21 +109,25 @@ Apple M4 Pro with other work running (load 21 to 28), best of 12 runs:
 - The message about `lights` in a live source says "edit lights in a scene script", because `ba run` does not exist here.
 - `freeze` builds each take in a hidden folder, checks it and then moves it. Upstream writes in place, so a failure leaves half a take. It also refuses a source whose `percentage` is not 100: its frames would not have the size in their own manifest.
 - `exr_sequence` reads every frame back whole to check it. The elapsed time is measured in whole milliseconds, at least one.
+- The linear engine draws with several processes, so its live plates are all rendered before the first frame. Upstream asks for each while it draws, and its export commands refuse live plates. At the end of an export every Blender session is asked once more, and a session that changed spoils the film.
+- The codes for ProRes are computed with twice the precision of upstream's graphics card, so the last of 16 bits can differ.
+- Upstream gives the ProRes encoder 10 seconds for a frame and 30 for the end. `encode` waits up to 60.
 - Files are compared by device, number, size and times, like upstream, but a source is read by its path and not through an open handle.
 
 ## Requests
 
 - **Native agent:** a time limit for `host.ask`, longer error texts from it, and a call that reads a part of a file.
-- **Renderer:** the `draw` function for `platesequence.render`, the answer to `projectdocscene.Need.Plates` with `platelive.layers`, and `platelive` in the player.
+- **Renderer:** `projectrender` uses the live plates already. The commands `render` and `still` with `--engine linear` have to call `projectlinearwrite.render` and `platesequence.render`, and the preview `projectlinearlive.rendered` for the frame it shows.
 
 ## Not tried
 
-- A real Blender. `tests/platewire` plays the add-on on a real socket; the tests of `platelive` and `platefreeze` use a stand-in inside the program.
-- Frames of the real renderer in an exported EXR sequence. The test uses flat pictures and the real mixer.
+- A real Blender. `tests/platewire` plays the add-on on a real socket; the other tests with live plates use a stand-in inside the program.
+- A camera recording from a real camera in the linear engine. The tests make small 10-bit HEVC movies.
 
 ## Language gaps
 
-None beyond LANGUAGE_GAPS.md, but two that cost time:
+None beyond LANGUAGE_GAPS.md, but three that cost time:
 
+- A byte buffer cannot get a new value under its old name (`[buffer_rebind] use a fresh name for a new buffer`), so a function that may fail fills a buffer of its caller and answers with a bool.
 - `[a, b, c]` with computed values makes bytes. `whole = [0, 0, u64(w), u64(h)]` compiles and stops at run time with `byte exceeds 255` once a value is larger. Nothing warns before that.
 - A field of a record in a `Result` cannot be read in one step: `info.value.size` gives `[nested_field] assign 'info.value' to a local before using its 'size'`.

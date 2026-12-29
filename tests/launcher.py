@@ -112,6 +112,21 @@ write(at('packages/greeting/greeting.vel'), greeting % 'five')
 before = built()
 both = [subprocess.Popen([at('velashot'), 'run', 'demo'], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=env, text=True) for _ in range(2)]
 assert [p.communicate(timeout=60)[0] for p in both] == ['five! \n'] * 2 and built() - before == 1, built() - before
+
+# --lint: a film without the stage checks itself, and for another one the tool `lint` gets
+# the film, the arguments and a place for what the stage draws. Its status is the answer.
+run('five! --lint\n', 0, 'no stage', 'run', 'demo', '--lint', '--json')
+os.makedirs(at('packages/stage'))
+os.makedirs(at('tools'))
+write(at('packages/stage/stage.vel'), greeting % 'stage')
+write(at('demo.vel'), film.replace('import greeting', 'import greeting\nimport stage').replace('greeting.word() +', 'stage.word() +'))
+write(at('tools/run.sh'), '#!/bin/sh\necho "$@"\nprintf %s "$VELASHOT_SCENE" > "' + stage + '/scene"\ntouch "$VELASHOT_SCENE"\nexit 7\n')
+os.chmod(at('tools/run.sh'), 0o755)
+p = subprocess.run([at('velashot'), 'run', 'demo', '--size', '64x36', '--lint', '--set', 'a=b c'], capture_output=True, text=True, timeout=60, env=env)
+assert (p.returncode, p.stdout) == (7, 'lint ' + at('.build/demo') + ' --size 64x36 --lint --set a=b c\n'), p
+scene = open(os.path.join(stage, 'scene')).read()
+assert scene.startswith(at('.build/pick/scene.')) and os.listdir(at('.build/pick')) == [], scene
+run('stage a b\n', 0, 'the same film without --lint')
 left = [f for f in os.listdir(at('.build')) if f.startswith('build.')]
 assert not left, left
 print('the launcher builds when it has to')

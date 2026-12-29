@@ -6,7 +6,7 @@ Project titles, captions and SVG artwork, tracks and the cameras that follow the
 
 | Upstream file | State | Notes |
 | --- | --- | --- |
-| text/font_list.blood | partial | `projecttextfont`. The search for installed fonts reads the font folders, so its list differs from upstream's in part. See Differences |
+| text/font_list.blood | done | `projecttextfont`. `native/mac/fontlist.m` asks Core Text for the list and for the file of a name, from the font half of upstream's src/mac/project_os_mac.m |
 | text/typography, typography_layout, typography_probes .blood | done | `projecttext` |
 | text/fit_text, fit_text_fit, fit_text_measure .blood | done | `projecttextfit` |
 | text/captions, captions_layout, captions_ops, captions_ops_cli, captions_ops_plan .blood | done | `projecttextcue`, `projecttextcaption` |
@@ -19,7 +19,7 @@ Project titles, captions and SVG artwork, tracks and the cameras that follow the
 | tracking/stabilize, stabilize_math, stabilize_verify .blood | done | `projecttrackstabilize`, `projecttracksteady` |
 | tracking/match, match_cli .blood | done | `projecttrackmatch` |
 | tracking/surface_tests.blood | done | |
-| tracking/landmarks_tests.blood | not started | It tests how the decoder's error text is cut, which belongs to `projectmediapcm` |
+| tracking/landmarks_tests.blood | done | in `tests/projectmediapcm.vel`, because `projectmediapcm` runs the decoder |
 | cleanup/clone, clone_cli, clone_plan .blood | done | `cleanupclone` |
 | cleanup/clone_search, clone_search_score .blood | done | `cleanupsearch` |
 | cleanup/occlude, occlude_cli .blood | done | `cleanupocclude` |
@@ -95,6 +95,8 @@ projecttextfit.fit(mut d, options, look) -> Result<u64>
 projecttextcaption.plan(mut d, doc, options) -> Result<u64>
 projecttextcue.read(mut d, path, rate, limit, clip, mut keys, mut texts, mut times, mut spans, mut first) -> Result<Found>
 projecttextfont.resolve(mut d, words, base, field) -> Result<u64>   the exact face of a title, or a refusal
+projecttextfont.catalog(mut rows)                                   four texts a face: PostScript name, family, style, path
+projecttextfont.installed(name) -> Result                           the file of an installed face
 projecttextsvg.check(source) -> Result                              call it before svg.parse
 projecttextglyph.line(face, s, size)   envelope(l, low, high, align)   rail(…)   railAt(r, frame)   arc(…)
 projecttextargs.parse(args, plan, mut names, mut values, mut rest)  the arguments of any project command
@@ -112,6 +114,25 @@ projecttracksurface.validate(d, track)   bound(mut d, v, field)   bind(mut d, pi
 projecttracksteady.correction(path, sure, sigma) -> f64[]       jitter(path, radius)   keyframes(path, mut keep)
 projecttrackround.near(x, digits) -> f64                        rounds like Python's round()
 ```
+
+### Sound for analysis
+
+```text
+projectmediapcm.ran(program, args, seconds, log) -> Result   runs a decoder with a time limit; `log` keeps its error output
+projectmediapcm.detail(said) -> string                       the end of an error output, at most 1000 bytes
+```
+
+### Installed fonts
+
+Core Text does not survive a fork, and a project looks its fonts up before its workers start. So the program starts itself again for a moment, that copy asks Core Text, and the answer comes back over a pipe. A font that was found is kept for the life of the program.
+
+| Call | Time |
+| --- | --- |
+| The whole list, 696 faces | 0.1 s |
+| The file of a name, the first time | 20 ms |
+| A name that is not installed | 20 ms, 100 ms from the folders |
+
+`tests/projecttextfont.py` asks Core Text itself and sorts by upstream's rules. All 696 rows are the same and in the same order, and so are the answers of the command `fonts` to six searches. In a separate check, the reason why a face can or cannot be used agreed for each of the 696.
 
 ### Cleanup
 
@@ -158,7 +179,7 @@ Tracking a homography on a region of 1200 x 720 takes 10 ms a frame. A title alo
 
 ## Differences
 
-- **Installed fonts.** Upstream asks Core Text. The list here comes from the font folders: 778 faces, against 696 from Core Text on the same Mac. The 568 in both have the same family and style. Some fonts are missing: hidden ones, named instances of variable fonts, and fonts that Adobe syncs. A title that names an installed font by its exact name works if the file is in a font folder.
+- **Installed fonts.** When Core Text gives no answer, the list comes from the font folders. Upstream refuses with "system font catalog unavailable". The folders do not have the named styles of a variable font and the fonts that Adobe syncs.
 - A missing glyph is reported without its place in the font list. The letters of `occlude` give the title's own message for it.
 - A path of `arc` has no `triangles`, and there is no limit on them. Titles are drawn on the CPU.
 - Widths of text come from the shaping in `typeset`, not from Core Text.
@@ -169,7 +190,8 @@ Tracking a homography on a region of 1200 x 720 takes 10 ms a frame. A title alo
 - The arguments of a command are read more simply. A flag cannot be shortened.
 - The position in an error about broken UTF-8 counts the byte order mark.
 - Track frame numbers have to fit `i64`.
-- `ffprobe` has no time limit.
+- `ffprobe` has no time limit. The decoder of `landmarks` and `audio-keys` stops after 60 seconds, as upstream's does.
+- A zero byte in what `ffmpeg` says becomes U+FFFD, because a Vela string cannot hold it.
 
 Two things to know, which are the same upstream:
 
@@ -178,8 +200,7 @@ Two things to know, which are the same upstream:
 
 ## Requests
 
-- **`host`:** a list of the installed fonts from Core Text (`CTFontManagerCopyAvailablePostScriptNames` and the URL of each). It would give upstream's font list and make a name that is not installed fail at once. That takes about 0.6 s now.
-- **`projectmediapcm`:** port the test of `landmarks_error_detail` from tracking/landmarks_tests.blood.
+None.
 
 ## Language gaps
 

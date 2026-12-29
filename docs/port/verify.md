@@ -7,7 +7,7 @@ Run `./velashot test $(ls tests | grep -E '^(verify|measure|qa).*\.vel$' | sed '
 - **Same limits.** Rule names, limits and messages are upstream's. Where a message differs, "Differences" says so.
 - **Checked twice.** The 29 tests with a `.py` file compute their numbers again with plain Python: error, structural similarity, color distance, percentiles, seams, flicker, flashes, loudness windows, chords, distances between meshes, fluid gates, transforms, camera fits and the noise of references.
 - **Checked once.** The other tests use upstream's own numbers, or cases with a known answer: `verifycard`, `verifylimit`, `verifymotion`, `verifyspectrum`, `verifysync`, `verifytext`, `verifytrack`, `measureaov`, `measurecontour`, `measurefit`, `measureimage` and `measureexr`. `measurecli.py` repeats a camera fit and the area of an outline.
-- **Not connected yet.** `--lint` in `packages/film` does not call the 2D checks. See "Requests".
+- **Connected.** `--lint` runs the 2D checks on every frame of a film that draws with `packages/stage`. `packages/capturelint` and `tools/lint.vel` do that, see [native](native.md). A film without a stage gets the pixel and sound checks only, and is told so.
 
 ## Times
 
@@ -204,7 +204,6 @@ if verify.status(t) != 0 { print(joinText(notes, "\n")) }
 
 ## Requests
 
-- **film:** split the paint function of a film into its layout and its drawing. Then `--lint` can call `verify.film` with the layout and fail on clipped text, pops and low contrast. Today nothing in `packages/film` calls these checks.
 - **tracer:** `tracewide.shades` builds its table again for every picture. That takes about 55 ms, more than the light of a 16x12 picture. A film could build it once.
 - **exr (optional):** `exr.decode` accepts a file whose rows overlap in the file, as long as each row comes once. Upstream refuses it as damaged. No memory is at risk.
 

@@ -48,6 +48,49 @@ uint64_t vx_ext_hostWrite(const char *path, const uint8_t *data, uint64_t len, u
     return (fclose(f) == 0) & (n == count);
 }
 
+// The size of a file in bytes, or ~0 when there is no such file or it is not a plain one.
+uint64_t vx_ext_hostFileSize(const char *path) {
+    struct stat s;
+    return stat(path, &s) || !S_ISREG(s.st_mode) ? ~0ull : (uint64_t)s.st_size;
+}
+
+// Read `room` bytes from offset `from` into memory. Gives how many there were, or ~0 for a
+// file that cannot be read.
+static uint64_t read_part(const char *path, uint64_t from, void *out, uint64_t room) {
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return ~0ull;
+    uint64_t n = 0;
+    while (n < room && from + n <= INT64_MAX) {
+        size_t step = room - n > (1u << 30) ? 1u << 30 : (size_t)(room - n);
+        ssize_t got = pread(fd, (char *)out + n, step, (off_t)(from + n));
+        if (got < 0 && errno == EINTR) continue;
+        if (got < 0) { n = ~0ull; break; }
+        if (!got) break;
+        n += (uint64_t)got;
+    }
+    close(fd);
+    return n;
+}
+
+// Up to `count` bytes from the middle of a file, fewer at its end. Empty when it cannot be
+// read, which hostFileSize tells apart.
+vx_buffer vx_ext_hostReadPart(const char *path, uint64_t from, uint64_t count) {
+    uint64_t size = vx_ext_hostFileSize(path);
+    if (size == ~0ull || from >= size) count = 0;
+    else if (count > size - from) count = size - from;
+    uint8_t *data = malloc(count ? count : 1);
+    if (!data) return (vx_buffer){0};
+    uint64_t n = count ? read_part(path, from, data, count) : 0;
+    return (vx_buffer){data, n == ~0ull ? 0 : n};
+}
+
+// The words of hostAppend back into a buffer, from word `from` on. Gives how many.
+uint64_t vx_ext_hostReadWords(const char *path, uint64_t from, uint64_t *out, uint64_t room) {
+    if (from > INT64_MAX / 8) return 0;
+    uint64_t n = read_part(path, from * 8, out, room * 8);
+    return n == ~0ull ? 0 : n / 8;
+}
+
 // The same at the end of a file, for words as they lie in memory.
 uint64_t vx_ext_hostAppend(const char *path, const uint64_t *words, uint64_t count) {
     FILE *f = fopen(path, "ab");

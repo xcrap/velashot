@@ -9,7 +9,7 @@ Velashot is a Vela port of the core of [Bloodshot](https://github.com/anomalyco/
 - Parameters are read-only, including numbers. Copy one to a local to change it.
 - A growable `vector` cannot be returned or put in a field. Build in a `vector`, copy to `array(n)`, then `return move data`.
 - A package is `packages/NAME/NAME.vel`. Import it by name and call `NAME.fn`. Import every package you use directly.
-- Only `packages/host` declares `extern` functions.
+- `packages/host` declares the `extern` functions. The two exceptions ask Core Text: `packages/font` for letters the project has no font for, and `packages/projecttextfont` for the installed fonts.
 
 ## Shared layouts
 

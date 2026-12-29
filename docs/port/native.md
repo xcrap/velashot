@@ -32,7 +32,7 @@ Paths are below `src/`.
 | seq_render.blood | replaced: `seq` holds the sounds, and the `sound` function of a film plays them with `sfx` and `mix.addVoice` |
 | cinema_packet.blood | done by the `look` agent in `gradelook.params` |
 | shot_install.blood | belongs to `scene/assembly`, which the `tracer` agent ports |
-| verify_scene.blood | partial: `--lint` checks every frame and then the sound. The wide checks are the `verify` packages |
+| verify_scene.blood | done: `--lint` with `capturerecord` and `capturelint`, on the rules of `verify` and `verifyaudio` |
 
 ### host/io
 
@@ -130,6 +130,7 @@ Not ported anywhere, so far as the code shows:
 | `--params-json FILE` or `{...}` | Parameters as a JSON object. The order is `BLOODSHOT_PARAMS`, this, `--set` |
 | `--pick X,Y`, `--pick-dist LIST` | What a pixel of the 3D scene shows and which light reaches it. With `--at`, `--size`, `--json`. Needs `./velashot run` |
 | `--dump-layout TIME[,TIME...]` | Where the text and boxes of a stage are at these times. With `--size`, `--set` and `--json`. Needs `./velashot run`, because `capturelayout` prints the report in a program of its own |
+| `--lint` | Check every frame and the mix. Status 0 when clean, 1 with findings. With `--json`, `--fail-fast`, `--no-audio`, `--loop`, `--from`, `--to`, `--beat`, `--chunk`. The same as `./velashot verify FILM` |
 | `--scout` | Where the marks of `film.subject` are, with `--from` and `--to`, as JSON |
 | `--around NAME`, `--pad TIME` | With `--render` or `--strip`: the action of `film.action`, and a margin |
 | `--samples auto`, `--shutter-range A..B:N`, `--shutter-deg`, `--shutter-kernel` | The shutter |
@@ -321,6 +322,14 @@ Load a movie in `setup` with `videoin.load` and draw it in the painter. A film t
 
 The launcher builds a film only when something changed: a module that it uses, the native half, or the compiler. It compares checksums and not dates, because a file that is moved into place can be older than the film. The list is `.build/.FILM.parts`, and deleting it forces a build. An up-to-date film starts after about 0.4 s instead of 3.5 s on a busy Mac.
 
+`--lint` of a film that uses `packages/stage` runs the 2D rules of `verify` on what the stage draws, at the real size, frame rate and shutter of the film. Then it looks at the pixels at 480x270 for broken values and one-frame pops, and checks the sound with upstream's limits: -24 to -12 LUFS, a true peak of at most -1 dBTP and no clipped sample. Each finding is one line with its time, its frames, the rule, the item and the reason. `--json` prints upstream's report on one line. `groups` in it holds the same lines, and `pixels` the second check. Any other film gets the pixel check and a warning when the mix clips, and a line says that the 2D rules did not run.
+
+A film says where it means a hard cut with `film.hardCut(mut notes, ms)` or `film.hardCutAt(mut notes, "parameter")`, and a move too fast to follow with `film.whip(mut notes, from, to)`. Call them in `controls`. Without them, everything that changes at a cut counts as a pop. Only `--lint` reads them: the shutter still blends the two shots of a frame that spans a cut.
+
+What a stage leaves for the rules is described in `capturerecord`. `stage.base` and `stagelens.showBy` call it, so films that call `stage.base` and `stage.top` themselves are recorded too. Every worker writes a file of its own below `.build/pick`, and the launcher removes them. When a frame shows several stages, each one is checked as a film of its own, in the order in which they are drawn.
+
+`host.size`, `host.readPart` and `host.hostReadWords` read a part of a file.
+
 `film.jobs()` tells the `finish` function of a film how many processes it may use on this frame, for passes such as `gradefilm.finishBy`. The painter has the same number in `shot.jobs`. It is 1 when every processor already has a frame of its own.
 
 `host.run`, `host.ask` and the workers take a command of any length that macOS allows. The limit of 127 arguments is gone.
@@ -344,6 +353,7 @@ A film that draws a live stream opens it without asking anybody. Drawing asks th
 - **Dither** is white PCG noise, one value for each pixel and channel.
 - **Pick.** The report names no `draw_index` and no mesh. A lamp has a `light_index` of its own, because lamps are not objects here.
 - **Scout.** It paints small pictures without tracing them, and `setup` runs in full. Upstream's scout skips the simulations.
+- **Lint.** The report has upstream's names and limits, plus `groups`, `pixels` and, for several stages in a frame, `stages`. The contrast rule knows a look from `stagegrade.set` and of it only the pool of light, as upstream. It does not know which of `display` and `develop` the film calls in `finish`, and sees nothing of a film that calls `gradefilm` itself. What a film paints under its stage is unknown to it too, so a film says it with `stage.ground`.
 - **Golden.** The tiles are packed with zlib, not zstd, so files of upstream do not fit. "In-process" means one run of the film, whose workers are processes too.
 - **Preview.** Drafts use one shutter tap and at most four samples, at half size when full size cannot keep up. A picture at rest gets finer in three renders, with 16, 64 and all samples, and not sample by sample. The camera turns around the point in focus, because our cameras keep no target. Below the ground guard the eye stops at a height of 0.04 while the angle goes on. The right button slides the camera, and with Shift it lifts it. N hides the names, because L is the loop.
 - **Viewer.** Every film or file runs in a process of its own, so one that fails does not take the window along. The library lists the films in the project root. A GLB gets the exposure and vignette of upstream's studio, without its grain and ambient pool.
@@ -356,7 +366,7 @@ A film that draws a live stream opens it without asking anybody. Drawing asks th
 
 ## Tests
 
-`./velashot test host film published`, then `capture capturescout capturegolden capturepick videoin videoincolor mediacopy`, then `launcher capturelayout filmfinish medialive mediastream`, then `mediaexr mediafolder mediacache mediamaterial mediaplane mediasurface mediacylinder mediarecovery`, then `encode exr picture preview previewcamera viewer`. The launcher runs 6 tests at the same time. `VELASHOT_TEST_JOBS` changes that.
+`./velashot test host film published`, then `capture capturescout capturegolden capturepick videoin videoincolor mediacopy`, then `launcher capturelayout capturelint filmfinish medialive mediastream`, then `mediaexr mediafolder mediacache mediamaterial mediaplane mediasurface mediacylinder mediarecovery`, then `encode exr picture preview previewcamera viewer`. The launcher runs 6 tests at the same time. `VELASHOT_TEST_JOBS` changes that.
 
 ## Checked
 
@@ -391,7 +401,7 @@ A feature that shows in none of them, such as a new meaning for the first 12 mat
 
 ### Others
 
-- `ARCHITECTURE.md`: add these to the package table: `viewer`, `viewerfile`, `viewerglb`, `videoin`, `capture`, `capturepng`, `capturescout`, `capturegolden`, `capturepick`, `mediacopy`, `mediavelvet`, `mediaexr`, `mediafile`, `mediafolder`, `mediacache`, `mediamaterial`, `mediaplane`, `mediasurface`, `mediacylinder`, `mediarecovery`, `medialive`, `mediastream`, `capturelayout`.
+- `ARCHITECTURE.md`: add these to the package table: `viewer`, `viewerfile`, `viewerglb`, `videoin`, `capture`, `capturepng`, `capturescout`, `capturegolden`, `capturepick`, `mediacopy`, `mediavelvet`, `mediaexr`, `mediafile`, `mediafolder`, `mediacache`, `mediamaterial`, `mediaplane`, `mediasurface`, `mediacylinder`, `mediarecovery`, `medialive`, `mediastream`, `capturelayout`, `capturerecord`, `capturelint`.
 - For the agents of `project` and its documents: `mediafolder`, `picture.jpeg`, `picture.profile709` and `encode.piece` are the parts of `project_os_mac.m` and `avwriter_piece_mac.m` that they need.
 
 ## Language gaps

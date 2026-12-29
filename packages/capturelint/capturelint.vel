@@ -1,0 +1,647 @@
+// `--lint` of a film with a stage. The launcher starts it as tools/lint.vel with the built
+// film and the arguments of the run. It has the film leave what its stage draws in every
+// frame, gives that to packages/verify, and then has the film look at its pixels. The order,
+// the report and the exit status are those of Bloodshot's src/host/commands/cli.blood and
+// src/host/capture/verify_scene.blood: the picture first, then the sound, and status 1 for
+// any finding.
+import capture
+import capturerecord
+import clock
+import commands
+import host
+import json
+import net
+import num
+import scan
+import stage
+import verify
+import verifyaudio
+import verifymotion
+import verifyrules
+import verifytrack
+
+// Upstream lists 64 defects. All of them are kept here, because a line that is hard to read
+// for a whole scene would use them up, and the report puts equal ones in a row together.
+const most = 65536
+const mostListed = 64
+
+struct About {
+    durationNs: u64
+    fps: u64
+    first: u64
+    stop: u64
+    files: u64
+    samples: u64
+    degrees: f64
+}
+
+fn wholes(film: string, name: string, mut out: vector) -> Result<u64> {
+    list = json.raw(film, name)?
+    one = json.at(list, 0)
+    while one.ok {
+        push(mut out, commands.whole(one.value)?)
+        one = json.at(list, out.len)
+    }
+    return success(out.len)
+}
+
+fn whole(film: string, name: string) -> Result<u64> { return commands.whole(json.raw(film, name)?) }
+
+fn about(words: string, mut ranges: vector, mut cuts: vector, mut whips: vector) -> Result<About> {
+    film = json.parse(words)?
+    wholes(film, "ranges", mut ranges)?
+    wholes(film, "cuts", mut cuts)?
+    wholes(film, "whips", mut whips)?
+    degrees = commands.number(json.raw(film, "degrees")?)?
+    return success(About(whole(film, "durationNs")?, whole(film, "fps")?, whole(film, "first")?, whole(film, "stop")?, whole(film, "files")?, whole(film, "samples")?, degrees))
+}
+
+// ---- The records of packages/capturerecord ----
+
+// How many stages the fullest frame shows, and the size of the first one: its pixels, and
+// its points as the bits of doubles.
+fn survey(scene: string, files: u64, mut size: u64[]) -> u64 {
+    stages = 0
+    head = array(2)
+    here = 0
+    for w in 0..files {
+        path = capturerecord.fileOf(scene, w)
+        at = 0
+        while host.hostReadWords(path, at, mut head) == 2 {
+            if head[0] == u64(capturerecord.Record.Frame) { here = 0 }
+            if head[0] == u64(capturerecord.Record.List) {
+                here = here + 1
+                if stages == 0 {
+                    s = array(5)
+                    if host.hostReadWords(path, at + 4, mut s) < 5 { fail("lint: " + path + " is cut off") }
+                    for i in 0..4 { size[i] = s[i + 1] }
+                }
+                if here > stages { stages = here }
+            }
+            at = at + 2 + head[1]
+        }
+    }
+    return stages
+}
+
+// Where a record is: one more than the number of its file, or 0 for none, and its first word.
+struct Place {
+    file: u64
+    at: u64
+}
+
+fn nowhere() -> Place { return Place(0, 0) }
+
+// The words of a record, or an empty buffer for none.
+fn record(scene: string, p: Place) -> u64[] {
+    if p.file == 0 { return array(0) }
+    path = capturerecord.fileOf(scene, p.file - 1)
+    head = array(2)
+    if host.hostReadWords(path, p.at, mut head) != 2 { fail("lint: " + path + " is cut off") }
+    words = array(head[1])
+    if host.hostReadWords(path, p.at + 2, mut words) != words.len { fail("lint: " + path + " is cut off") }
+    return move words
+}
+
+// ---- Findings, one row each ----
+
+// Rule, Item and Detail are places in the texts. A finding that goes on from frame to frame
+// is one row from First to Last, and Count is how often the rule was broken in them. Up to
+// `pause` frames without it do not end a row.
+const pause = 12
+
+enum Row { Stage, Rule, Item, Detail, First, Last, Count, Boxed, X, Y, W, H }
+
+fn field(rows: vector, i: u64, what: Row) -> u64 { return rows[i * Row.len + u64(what)] }
+
+fn real(rows: vector, i: u64, what: Row) -> f64 { return fromBits(field(rows, i, what)) }
+
+fn tell(mut rows: vector, mut texts: stringVector, k: u64, rule: string, item: string, detail: string, f: u64, count: u64, boxed: bool, r: verifyrules.Box) {
+    i = rows.len / Row.len
+    while i > 0 {
+        i = i - 1
+        last = field(rows, i, Row.Last)
+        same = field(rows, i, Row.Stage) == k && last <= f && f - last <= pause + 1
+        if same && texts[field(rows, i, Row.Rule)] == rule && texts[field(rows, i, Row.Item)] == item {
+            rows[i * Row.len + u64(Row.Last)] = f
+            rows[i * Row.len + u64(Row.Count)] = field(rows, i, Row.Count) + count
+            return
+        }
+        // Rows come in the order of their first frame, and a scene has few at a time.
+        if rows.len / Row.len - i > 512 { i = 0 }
+    }
+    push(mut rows, k)
+    push(mut rows, texts.len)
+    push(mut texts, rule)
+    push(mut rows, texts.len)
+    push(mut texts, item)
+    push(mut rows, texts.len)
+    push(mut texts, detail)
+    push(mut rows, f)
+    push(mut rows, f)
+    push(mut rows, count)
+    if boxed { push(mut rows, 1) } else { push(mut rows, 0) }
+    push(mut rows, floatBits(r.x))
+    push(mut rows, floatBits(r.y))
+    push(mut rows, floatBits(r.w))
+    push(mut rows, floatBits(r.h))
+}
+
+// ---- Which item it is ----
+
+fn slotOf(t: u64[], f: u64) -> u64 { return (f - verifyrules.count(t, verifyrules.Count.First)) % 4 }
+
+// The words of a line, "box" for a box, and the number that the film gave it.
+fn nodeName(ring: vectors, slot: u64, i: u64) -> string {
+    row = verifytrack.NODES + slot
+    a = "box"
+    if verifytrack.node(ring[row], i, verifytrack.Node.Marks) & verifytrack.TEXT != 0 { a = jsonQuote(verifytrack.wordsOf(ring, slot, i)) }
+    name = verifytrack.node(ring[row], i, verifytrack.Node.Name)
+    if name != 0 { a = a + " #" + text(name) }
+    return a
+}
+
+// One more than the place of an item with this key in a frame, or 0.
+fn placeOf(ring: vectors, slot: u64, key: u64) -> u64 {
+    row = verifytrack.NODES + slot
+    for i in 0..verifytrack.count(ring[row]) {
+        if verifytrack.node(ring[row], i, verifytrack.Node.Key) == key { return i + 1 }
+    }
+    return 0
+}
+
+fn kindName(k: stage.Kind) -> string {
+    match k {
+        Text { return "text" }
+        Image { return "picture" }
+        Movie { return "movie" }
+        Drawing { return "drawing" }
+        Stroke { return "stroke" }
+        Path { return "path" }
+        Stamp { return "stamp" }
+        Glow { return "glow" }
+        Gradient { return "gradient" }
+        Triangle { return "triangle" }
+        else { return "box" }
+    }
+}
+
+fn close(a: f64, b: f64) -> bool { return num.abs(a - b) < 0.001 }
+
+// The item of the frame that was checked last whose place on screen is this box, or "".
+fn itemAt(ring: vectors, slot: u64, r: verifyrules.Box) -> string {
+    v = verifytrack.VIEW
+    found = 0
+    for pass in 0..2 {
+        for i in 0..verifytrack.items(ring) {
+            a = verifytrack.rect(ring[v], i, verifytrack.Seen.ScreenX)
+            b = verifytrack.rect(ring[v], i, verifytrack.Seen.ShownX)
+            exact = close(a.x, r.x) && close(a.y, r.y) && close(a.h, r.h) && (close(a.w, r.w) || pass == 1)
+            shown = close(b.x, r.x) && close(b.y, r.y) && close(b.h, r.h) && close(b.w, r.w)
+            if found == 0 && (exact || shown) { found = i + 1 }
+        }
+    }
+    if found == 0 { return "" }
+    turn = verifytrack.seen(ring[v], found - 1, verifytrack.Seen.Node)
+    if turn != 0 { return nodeName(ring, slot, turn - 1) }
+    return kindName(verifytrack.kind(ring[v], found - 1))
+}
+
+// The rules about clips count the lines, boxes, pictures and strokes of a frame, each kind
+// by itself, and begin with "run:3: ". Gives that item, or "".
+fn itemOf(ring: vectors, slot: u64, detail: string) -> string {
+    colon = commands.find(detail, ":", 0)
+    end = commands.find(detail, ":", colon + 1)
+    if end >= detail.len { return "" }
+    n = commands.whole(commands.cut(detail, colon + 1, end))
+    if !n.ok { return "" }
+    what = commands.cut(detail, 0, colon)
+    v = verifytrack.VIEW
+    for i in 0..verifytrack.items(ring) {
+        if verifytrack.seen(ring[v], i, verifytrack.Seen.Number) != n.value { continue }
+        name = kindName(verifytrack.kind(ring[v], i))
+        fits = what == "run" && name == "text" || what == "quad" && (name == "box" || name == "gradient" || name == "glow") || what == "image" && (name == "picture" || name == "movie" || name == "drawing")
+        if fits {
+            turn = verifytrack.seen(ring[v], i, verifytrack.Seen.Node)
+            if turn != 0 { return nodeName(ring, slot, turn - 1) }
+            return name
+        }
+    }
+    return ""
+}
+
+// ---- One stage through the film ----
+
+const RULES = 13
+
+// The rules that only count, Lint and then Pad, start each frame from zero here, so that
+// every frame can say which item it was. `sums` keeps their totals.
+fn hide(mut t: u64[]) {
+    for i in 0..verifyrules.Lint.len { t[verifyrules.LINTS + i * 3] = 0 }
+    for i in 0..verifyrules.Pad.len { t[verifyrules.PADS + i * 3] = 0 }
+}
+
+fn placeIn(i: u64) -> u64 {
+    if i < verifyrules.Lint.len { return verifyrules.LINTS + i * 3 }
+    return verifyrules.PADS + (i - verifyrules.Lint.len) * 3
+}
+
+fn ruleName(i: u64) -> string {
+    if i < verifyrules.Lint.len { return verifyrules.lintName(verifyrules.Lint(i)) }
+    return verifyrules.padName(verifyrules.Pad(i - verifyrules.Lint.len))
+}
+
+// What these rules have to say. The others bring their own words.
+fn ruleWhy(t: u64[], i: u64) -> string {
+    if i >= verifyrules.Lint.len {
+        match verifyrules.Pad(i - verifyrules.Lint.len) {
+            Crowded { return "less than " + verifyrules.number(verifyrules.limit(t, verifyrules.Setting.Pad)) + " points from another line of its group" }
+            Overlap { return "lies over another line of its group" }
+            Outside { return "reaches out of the frame" }
+            Cut { return "a line less than " + verifyrules.number(verifyrules.limit(t, verifyrules.Setting.Pad)) + " points from the edge of the frame" }
+        }
+    }
+    match verifyrules.Lint(i) {
+        PopIn { return "is there at once, without a fade" }
+        PopOut { return "is gone at once, without a fade" }
+        Jump { return "moves too far in one frame" }
+        Teleport { return "is somewhere else at once" }
+        Snap { return "starts, stops or turns at once" }
+        Jiggle { return "goes back and forth between frames" }
+        FadeCut { return "is cut off in the middle of a fade" }
+        NonFinite { return "has a place or an opacity that is not a number" }
+        Duplicate { return "two items of a frame have the same name" }
+    }
+}
+
+fn harvest(mut t: u64[], notes: stringVector, ring: vectors, k: u64, latest: u64, from: u64, mut sums: u64[], mut rows: vector, mut texts: stringVector) {
+    for i in 0..RULES {
+        at = placeIn(i)
+        if t[at] == 0 { continue }
+        if sums[i * 3] == 0 {
+            sums[i * 3 + 1] = t[at + 1]
+            sums[i * 3 + 2] = t[at + 2]
+        }
+        sums[i * 3] = sums[i * 3] + t[at]
+        f = t[at + 1]
+        slot = slotOf(t, f)
+        place = placeOf(ring, slot, t[at + 2])
+        // What went away was in the frame before.
+        if place == 0 && f > verifyrules.count(t, verifyrules.Count.First) {
+            slot = slotOf(t, f - 1)
+            place = placeOf(ring, slot, t[at + 2])
+        }
+        item = ""
+        r = verifyrules.Box(0.0, 0.0, 0.0, 0.0)
+        if place > 0 {
+            item = nodeName(ring, slot, place - 1)
+            b = verifytrack.nodeRect(ring[verifytrack.NODES + slot], place - 1, verifytrack.Node.X)
+            r = verifyrules.Box(b.x, b.y, b.w, b.h)
+        }
+        tell(mut rows, mut texts, k, ruleName(i), item, ruleWhy(t, i), f, t[at], place > 0, r)
+    }
+    for i in from..verifyrules.defects(t) {
+        f = verifyrules.defect(t, i, verifyrules.Defect.Frame)
+        key = verifyrules.defect(t, i, verifyrules.Defect.Key)
+        r = verifyrules.Box(fromBits(verifyrules.defect(t, i, verifyrules.Defect.X)), fromBits(verifyrules.defect(t, i, verifyrules.Defect.Y)), fromBits(verifyrules.defect(t, i, verifyrules.Defect.W)), fromBits(verifyrules.defect(t, i, verifyrules.Defect.H)))
+        boxed = verifyrules.defect(t, i, verifyrules.Defect.Boxed) == 1
+        item = ""
+        place = 0
+        if key != 0 { place = placeOf(ring, slotOf(t, f), key) }
+        if place > 0 { item = nodeName(ring, slotOf(t, f), place - 1) } else if f == latest {
+            item = itemOf(ring, slotOf(t, f), verifyrules.detailOf(t, notes, i))
+            if item == "" && boxed { item = itemAt(ring, slotOf(t, f), r) }
+        }
+        tell(mut rows, mut texts, k, verifyrules.ruleOf(t, notes, i), item, verifyrules.detailOf(t, notes, i), f, 1, boxed, r)
+    }
+}
+
+// The samples of the shutter in a frame, with --shutter-range.
+fn samplesAt(a: About, ranges: vector, f: u64) -> u64 {
+    for i in 0..ranges.len / 3 {
+        if f >= ranges[i * 3] && f < ranges[i * 3 + 1] { return ranges[i * 3 + 2] }
+    }
+    return a.samples
+}
+
+// What a frame of one stage is made of.
+struct Parts {
+    listFile: u64
+    listAt: u64
+    facesFile: u64
+    facesAt: u64
+}
+
+// The words of the last look with this mark, or an empty buffer. `looks` has the mark, the
+// file and the place of each.
+fn lookOf(scene: string, looks: vector, mark: u64) -> u64[] {
+    p = nowhere()
+    i = looks.len
+    while i > 0 && mark != 0 && p.file == 0 {
+        i = i - 3
+        if looks[i] == mark { p = Place(looks[i + 1], looks[i + 2]) }
+    }
+    words = record(scene, p)
+    if words.len == 0 { return array(0) }
+    out = array(words.len - 1)
+    for k in 0..out.len { out[k] = words[k + 1] }
+    return move out
+}
+
+// Give one frame to the rules, an empty one if it does not show the stage. False when the
+// first finding ends the check.
+fn one(scene: string, a: About, ranges: vector, size: u64[], k: u64, f: u64, p: Parts, looks: vector, mut t: u64[], mut notes: stringVector, mut ring: vectors, mut sums: u64[], mut rows: vector, mut texts: stringVector) -> bool {
+    s = vector()
+    list = record(scene, Place(p.listFile, p.listAt))
+    wide = 0
+    if list.len > 0 {
+        for i in 0..list[0] { push(mut s, list[2 + i]) }
+        wide = list[1]
+    } else { stage.beginSized(mut s, size[2], size[3], fromBits(size[0]), fromBits(size[1]), clock.frameNs(f, a.fps)) }
+    lens = array(wide)
+    for i in 0..wide { lens[i] = list[2 + list[0] + i] }
+    grade = lookOf(scene, looks, s[stage.LOOK])
+    trunk = record(scene, Place(p.facesFile, p.facesAt))
+    hide(mut t)
+    from = verifyrules.defects(t)
+    // Motion is checked a frame late, when the next one is known.
+    if f > a.first { verifyrules.put(mut t, verifyrules.Count.Samples, samplesAt(a, ranges, f - 1)) }
+    going = verify.frame(mut t, mut notes, mut ring, mut s, trunk, f, lens, grade)
+    harvest(mut t, notes, ring, k, f, from, mut sums, mut rows, mut texts)
+    hide(mut t)
+    return going
+}
+
+// Check the stage that every frame shows as number `k`.
+fn check(scene: string, a: About, ranges: vector, size: u64[], k: u64, mut t: u64[], mut notes: stringVector, mut ring: vectors, mut rows: vector, mut texts: stringVector) {
+    began = net.now()
+    verify.begin(mut ring)
+    sums = array(RULES * 3)
+    head = array(2)
+    number = array(1)
+    p = Parts(0, 0, 0, 0)
+    looks = vector()
+    going = true
+    frames = 0
+    n = 0
+    w = 0
+    at = 0
+    while going && w < a.files {
+        path = capturerecord.fileOf(scene, w)
+        more = host.hostReadWords(path, at, mut head) == 2
+        what = capturerecord.Record.Frame
+        if more { what = capturerecord.Record(head[0]) }
+        match what {
+            Frame {
+                // The frame before is complete.
+                if frames > 0 && (more || w + 1 == a.files) {
+                    going = one(scene, a, ranges, size, k, a.first + frames - 1, p, looks, mut t, mut notes, mut ring, mut sums, mut rows, mut texts)
+                }
+                if more {
+                    if host.hostReadWords(path, at + 2, mut number) != 1 || number[0] != a.first + frames { fail("lint: frame " + text(a.first + frames) + " is missing") }
+                    frames = frames + 1
+                    n = 0
+                    p.listFile = 0
+                }
+            }
+            Faces {
+                p.facesFile = w + 1
+                p.facesAt = at
+            }
+            Look {
+                if host.hostReadWords(path, at + 2, mut number) != 1 { fail("lint: " + path + " is cut off") }
+                push(mut looks, number[0])
+                push(mut looks, w + 1)
+                push(mut looks, at)
+            }
+            List {
+                if n == k {
+                    p.listFile = w + 1
+                    p.listAt = at
+                }
+                n = n + 1
+            }
+        }
+        if more { at = at + 2 + head[1] } else {
+            w = w + 1
+            at = 0
+        }
+    }
+    if going && frames != a.stop - a.first { fail("lint: the film left " + text(frames) + " of " + text(a.stop - a.first) + " frames") }
+    // As verify.end does, with a look at which items break a rule in the last frame.
+    if going && frames > 0 {
+        verifyrules.put(mut t, verifyrules.Count.Samples, samplesAt(a, ranges, a.stop - 1))
+        from = verifyrules.defects(t)
+        verifymotion.check(mut t, mut notes, ring, a.stop - 1)
+        harvest(mut t, notes, ring, k, a.stop, from, mut sums, mut rows, mut texts)
+    }
+    for i in 0..RULES {
+        for j in 0..3 { t[placeIn(i) + j] = sums[i * 3 + j] }
+    }
+    verifyrules.finish(mut t, mut notes, net.now() - began)
+}
+
+// ---- The report ----
+
+fn boxJson(rows: vector, i: u64) -> string {
+    if field(rows, i, Row.Boxed) == 0 { return "null" }
+    return verifyrules.boxJson(real(rows, i, Row.X), real(rows, i, Row.Y), real(rows, i, Row.W), real(rows, i, Row.H))
+}
+
+fn rowsJson(rows: vector, texts: stringVector, fps: u64) -> string {
+    parts = stringVector()
+    for i in 0..rows.len / Row.len {
+        first = field(rows, i, Row.First)
+        ns = clock.frameNs(first, fps)
+        a = "{\"stage\":" + text(field(rows, i, Row.Stage)) + ",\"rule\":" + jsonQuote(texts[field(rows, i, Row.Rule)]) + ",\"item\":" + jsonQuote(texts[field(rows, i, Row.Item)])
+        a = a + ",\"first_frame\":" + text(first) + ",\"last_frame\":" + text(field(rows, i, Row.Last)) + ",\"time_ns\":" + text(ns) + ",\"time\":" + jsonQuote(commands.timecode(ns))
+        push(mut parts, a + ",\"count\":" + text(field(rows, i, Row.Count)) + ",\"bbox\":" + boxJson(rows, i) + ",\"detail\":" + jsonQuote(texts[field(rows, i, Row.Detail)]) + "}")
+    }
+    return "[" + joinText(parts, ",") + "]"
+}
+
+fn tidy(x: f64) -> string {
+    if !verifyrules.finite(x) { return "?" }
+    return verifyrules.number(commands.even(x * 10.0) / 10.0)
+}
+
+// One finding on a line: when, which rule, which item and where, and why.
+fn rowText(rows: vector, texts: stringVector, i: u64, fps: u64, many: bool) -> string {
+    first = field(rows, i, Row.First)
+    last = field(rows, i, Row.Last)
+    span = "f" + text(first)
+    if last > first { span = span + "..f" + text(last) }
+    a = commands.timecode(clock.frameNs(first, fps)) + "  " + commands.padRight(span, 12) + "  " + commands.padRight(texts[field(rows, i, Row.Rule)], 17)
+    if many { a = a + "  stage " + text(field(rows, i, Row.Stage) + 1) }
+    item = texts[field(rows, i, Row.Item)]
+    if item != "" { a = a + "  " + item }
+    if field(rows, i, Row.Boxed) == 1 {
+        a = a + "  at " + tidy(real(rows, i, Row.X)) + ", " + tidy(real(rows, i, Row.Y)) + ", " + tidy(real(rows, i, Row.W)) + "x" + tidy(real(rows, i, Row.H))
+    }
+    if field(rows, i, Row.Count) > 1 { a = a + "  " + text(field(rows, i, Row.Count)) + "x" }
+    return a + "  " + texts[field(rows, i, Row.Detail)]
+}
+
+fn yes(x: bool) -> string { return commands.yes(x) }
+
+// ---- The run ----
+
+fn has(args: stringVector, name: string) -> bool { return commands.has(args, name) }
+
+// Run the film again for a part of the work, with what it prints going to our output.
+fn film(binary: string, args: stringVector, part: string) -> u64 {
+    words = stringVector()
+    push(mut words, binary)
+    for a in args {
+        if commands.find(a, "\n", 0) < a.len { fail("lint: an argument has a line feed in it") }
+        push(mut words, a)
+    }
+    if part != "" {
+        push(mut words, "--lint-part")
+        push(mut words, part)
+    }
+    return host.run(joinText(words, "\n"))
+}
+
+fn run(binary: string, args: stringVector) -> Result<u64> {
+    scene = host.setting("VELASHOT_SCENE")
+    began = net.now()
+    status = film(binary, args, "stage")
+    // The film has said why.
+    if status != 0 { return success(status) }
+    ranges = vector()
+    cuts = vector()
+    whips = vector()
+    raw = host.read(scene + ".json")
+    a = about(scan.asText(raw)?, mut ranges, mut cuts, mut whips)?
+    size = array(4)
+    stages = survey(scene, a.files, mut size)
+    // A film can import the stage and not use it in these frames.
+    if stages == 0 { return success(film(binary, args, "")) }
+
+    bare = has(args, "--json")
+    quick = has(args, "--fail-fast")
+    cfg = verifyrules.settings()
+    verifyrules.set(mut cfg, verifyrules.Setting.From, f64(a.first))
+    verifyrules.set(mut cfg, verifyrules.Setting.To, f64(a.stop))
+    verifyrules.set(mut cfg, verifyrules.Setting.Defects, f64(most))
+    if quick { verifyrules.set(mut cfg, verifyrules.Setting.FailFast, 1.0) }
+    wide = fromBits(size[0])
+    plan = verifyrules.Plan(wide, fromBits(size[1]), a.durationNs, a.fps, f64(size[2]) / wide, a.samples, a.degrees)
+    rows = vector()
+    texts = stringVector()
+    reports = stringVector()
+    lines = stringVector()
+    found = 0
+    frames = 0
+    total = 0
+    clean = true
+    stopped = false
+    // The stages of a frame are checked one after another. The sound counts with the last.
+    for k in 0..stages {
+        t = verifyrules.start(cfg, plan, cuts, whips)
+        notes = stringVector()
+        ring = vectors(verifytrack.ROWS)
+        check(scene, a, ranges, size, k, mut t, mut notes, mut ring, mut rows, mut texts)
+        stopped = quick && !verifyrules.clean(t)
+        if !bare {
+            for i in found..rows.len / Row.len { print(rowText(rows, texts, i, a.fps, stages > 1)) }
+        }
+        found = rows.len / Row.len
+        ends = k + 1 == stages && !stopped
+        if ends {
+            // A film that stops here has said why, and still gets its report.
+            film(binary, args, "pixels")
+        }
+        sound = soundOf(scene, args, ends)
+        if sound.len > 0 {
+            verifyrules.includeSound(mut t, mut notes, sound, false)
+            if !bare { print(verifyaudio.summary(sound)) }
+        }
+        if verifyrules.count(t, verifyrules.Count.Checked) > frames { frames = verifyrules.count(t, verifyrules.Count.Checked) }
+        total = total + verifyrules.findings(t)
+        clean = clean && verifyrules.clean(t)
+        if verifyrules.defects(t) > mostListed { verifyrules.put(mut t, verifyrules.Count.Listed, mostListed) }
+        if bare { push(mut reports, verify.json(t, notes, ring, sound)) } else {
+            line = commands.trim(verifyrules.summary(t, notes))
+            if stages > 1 { line = "stage " + text(k + 1) + ": " + line }
+            push(mut lines, line)
+        }
+        if stopped { break }
+    }
+    pixels = "null"
+    painted = false
+    spots = 0
+    if !stopped {
+        pixels = "{\"stopped\":true}"
+        painted = host.exists(scene + ".pixels")
+        if painted {
+            data = host.read(scene + ".pixels")
+            pixels = scan.asText(data)?
+            one = json.raw(pixels, "defects")?
+            spot = json.at(one, 0)
+            while spot.ok {
+                spots = spots + 1
+                spot = json.at(one, spots)
+            }
+        }
+    }
+    clean = clean && spots == 0 && (painted || stopped)
+    if bare {
+        print(combined(reports, clean, frames, total, net.now() - began, rowsJson(rows, texts, a.fps), pixels))
+    } else {
+        for l in lines { print(l) }
+        if !stopped {
+            line = "pixels: clean"
+            if spots > 0 { line = "pixels: " + text(spots) + " defects" }
+            if !painted { line = "pixels: not checked to the end, because the film stopped" }
+            print(line)
+        }
+    }
+    if clean { return success(0) }
+    return success(1)
+}
+
+// The mix that the film left, checked as upstream does, or an empty report without one.
+fn soundOf(scene: string, args: stringVector, wanted: bool) -> u64[] {
+    if !wanted { return array(0) }
+    path = scene + ".sound"
+    held = host.size(path)
+    if !held.ok { return array(0) }
+    track = array(held.value / 8)
+    if host.hostReadWords(path, 0, mut track) != track.len { fail("cannot read " + path) }
+    r = verifyaudio.rules()
+    if has(args, "--loop") { r = verifyaudio.Rules(r.offset, r.clicks, r.correlation, r.subSide, true, r.seam, r.hardIn, r.hardOut) }
+    return verifyaudio.check(track, verifyaudio.gate(), r)
+}
+
+// One object with upstream's names. With one stage it is the report of verify.json, and what
+// Velashot adds comes after it. With several, each has its report in "stages".
+fn combined(reports: stringVector, clean: bool, frames: u64, total: u64, ms: u64, rows: string, pixels: string) -> string {
+    more = ",\"groups\":" + rows + ",\"pixels\":" + pixels + "}"
+    if reports.len == 1 {
+        one = reports[0]
+        // The report starts with "clean", which also has to count the pixels.
+        comma = commands.find(one, ",", 0)
+        return "{\"clean\":" + yes(clean) + commands.cut(one, comma, one.len - 1) + more
+    }
+    a = "{\"clean\":" + yes(clean) + ",\"frames\":" + text(frames) + ",\"elapsed_ms\":" + text(ms) + ",\"findings\":{\"total\":" + text(total) + "}"
+    return a + ",\"stages\":[" + joinText(reports, ",") + "]" + more
+}
+
+const usage = "usage: velashot lint <film> [flags]   The same as velashot verify <film>, or velashot run <film> --lint"
+
+fn main() {
+    // The launcher gives the path of a film that it has built.
+    word = arg(2)
+    if word == "--help" || word == "-h" {
+        print(usage)
+        return
+    }
+    if word == "" || word[0] != '/' || host.setting("VELASHOT_SCENE") == "" { commands.stop("lint", usage, 2) }
+    args = stringVector()
+    commands.given(3, mut args)
+    out = run(arg(2), args)
+    if !out.ok { commands.stop("lint", out.error, 1) }
+    host.exit(out.value)
+}
