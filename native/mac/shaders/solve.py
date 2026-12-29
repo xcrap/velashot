@@ -308,7 +308,8 @@ class Solve(Translator):
         for p, t, _ in params:
             if p in ('index_', 'total_') or p.startswith('push_') or p in spec.own:
                 continue
-            kind = 'buffer' if self.full(spec.module, t).endswith('[]') else 'real' if t == 'f64' else 'flag' if t == 'bool' else 'whole'
+            full = self.full(spec.module, t)
+            kind = 'floats' if full == 'f64[]' else 'buffer' if full.endswith('[]') else 'real' if t == 'f64' else 'flag' if t == 'bool' else 'whole'
             listed.append((p, ('held-' if p in spec.given else '') + kind))
         return listed, [p for p, _, _ in params]
 
@@ -317,9 +318,9 @@ def wrapper(kernel, call, listed, order, extra, own={}):
     """The kernel around a function. `order` names its parameters."""
     binds, args, buffers, words = [], {}, 0, 0
     for p, kind in listed:
-        if kind == 'buffer':
+        if kind in ('buffer', 'floats'):
             binds.append(f'device uint *buffer{buffers} [[buffer({buffers})]]')
-            args[p] = f'buffer{buffers}'
+            args[p] = f'buffer{buffers}' if kind == 'buffer' else f'(device float *)buffer{buffers}'
             buffers += 1
             continue
         w = f'words_[{words}]'
@@ -328,7 +329,7 @@ def wrapper(kernel, call, listed, order, extra, own={}):
             w = f'held_[{w}]'
         args[p] = f'real_of({w})' if kind.endswith('real') else f'{w} != 0u' if kind.endswith('flag') else w
     args |= {'index_': 'index_', 'total_': 'total_', 'held_': 'held_', **extra, **{n: f'own_{n}' for n in own}}
-    out = [f'// kernel {kernel}: ' + ' '.join(f'{p}={k}' for p, k in listed)]
+    out = [f'// kernel {kernel}: ' + ' '.join(f'{p}={"buffer" if k == "floats" else k}' for p, k in listed)]
     top = binds + ['constant uint *words_ [[buffer(29)]]', 'device uint *held_ [[buffer(30)]]', 'uint index_ [[thread_position_in_grid]]', 'uint total_ [[threads_per_grid]]']
     out.append(f'kernel void {kernel}({", ".join(top)}) {{')
     out.append('    if (words_[63] && held_[words_[63] - 1u]) return;')
@@ -564,6 +565,32 @@ LIBRARIES = {
         'gather': Loop('tracesmokeburst.gather', 0, 2),
         'projectFaces': Loop('tracesmokeburst.project', 0),
         'projectSpeeds': Loop('tracesmokeburst.project', 3),
+    },
+    'fire': {
+        # pyrofire. `taps` holds the streams of all ticks, one after the other.
+        'predict': Loop('pyrofire.predict', 0, 3),
+        'react': Loop('pyrofire.react', 2, 3, 'taps', more='tapsAt=whole', change=[
+            ('taps[0u] > 0u', 'taps[tapsAt] > 0u'), ('pyrofire_streams(f, taps,', 'pyrofire_streams(f, taps + tapsAt,')]),
+        'divergence': Loop('pyrofire.divergence', 0, 3),
+        'relax': Loop('pyrofire.relax', 0, 3),
+        'project': Loop('pyrofire.project', 0, 3),
+        # pyroair
+        'trace': Loop('pyroair.trace', 0, 3),
+        'carryOut': Loop('pyroair.carry', 0, 3),
+        'carryBack': Loop('pyroair.carry', 5, 3, own='s=12 o=4 e=4'),
+        'mirror': Loop('pyroair.mirror', 0, 3),
+        'stir': Loop('pyroair.stir', 0, 3),
+        # A thread for each column of cells.
+        'settle': Loop('pyroair.settle', 0, 2, own='line=512'),
+        'places': Loop('pyroair.shove', 0, 1, 'now'),
+        'shove': Loop('pyroair.shove', 1, 1, 'now'),
+        'coarsen': Loop('pyroair.coarsen', 2),
+        'sides': Loop('pyroair.pressure', 0, 3),
+        'smooth': Loop('pyroair.smooth', 0, 3),
+        'restrict': Loop('pyroair.restrict', 0, 3),
+        'prolong': Loop('pyroair.prolong', 0, 3),
+        'ends': Loop('pyroair.pressure', 4, 3),
+        'collect': Loop('pyroair.collect', 0, 3),
     },
 }
 
