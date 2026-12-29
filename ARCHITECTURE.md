@@ -88,6 +88,7 @@ Later packages document their functions in `docs/port/`:
 | [cloth](docs/port/cloth.md) | `xpbd*`, `avbd*`. A simulated world is one `vector` |
 | [edit](docs/port/edit.md) | `edit*`, `projectdoc*`, `projectops*`, `projectpack*` |
 | [media](docs/port/media.md) | `projectmedia*`, `plate*` |
+| [finish](docs/port/finish.md) | `projecttext*`, `projecttrack*`, `cleanup*` |
 | [verify](docs/port/verify.md) | `verify*`, `measure*`, `qa*` |
 | [commands](docs/port/commands.md) | `commands*`, `worker*`, and the programs in `tools/` |
 | [native](docs/port/native.md) | `film`, `host`, `gpu`, `encode`, `exr`, `picture`, `preview*`, `capture*`, `videoin*`, `viewer*`, `media*` |
