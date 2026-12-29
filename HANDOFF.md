@@ -9,7 +9,7 @@ Velashot is a full port of [Bloodshot](https://github.com/anomalyco/bloodshot), 
 | Branch | What | State |
 | --- | --- | --- |
 | `main` | The finished port | All 583 tests pass |
-| `gpu2d` | Starts from `main`. The common ground of the work, and the looks `appleDarkBy` and `cinemaBy` on the GPU | Finished and tested so far |
+| `gpu2d` | Starts from `main`. The common ground of the work, and the looks `appleDarkBy` and `cinemaBy` on the GPU | All 584 tests pass |
 | `wip/paint` | `gpucanvas`: who has the newest pixels of a canvas, the processor or the GPU. The kernels of the shutter | `gpucanvas` works and is tested, but no film uses it yet |
 | `wip/look` | 39 more kernels for all other looks | They compile. Nothing calls them yet, so they may be wrong |
 | `wip/effect` | Layers, blends, masks, blurs, effects, transitions | Most are right. Glow, matte spread and strong grain are wrong on the GPU |
@@ -64,7 +64,7 @@ When all of it is done, update README.md ("What is missing"), the table of packa
 - The CPU stays the default. Without `--gpu` every byte of a picture stays as it is. With it, no channel is off by more than 1 of 255. Write down each exception with its reason.
 - A test of the GPU that prints `skipped` still counts as passed. Look for that word before you trust it.
 - Commit a part when it is finished and tested. Name the files, no `git add -A`: Vela's compiler sometimes leaves files in the folder for a moment.
-- Before a commit, stage the files and run `sh tools/check.sh NAME`. It tests exactly what is staged: all tests, the shaders against the packages, and 14 frames of the films, which must stay the same.
+- Before a commit, stage the files and run `sh tools/check.sh NAME`. It tests exactly what is staged: all tests, the shaders against the packages, and 14 frames of the films. The 12 without `--gpu` must stay the same. `gpu_big.png` and `gpu_fur.png` differ from `main` since their look runs on the GPU: 96 of 6,220,800 and 6 of 921,600 values are off by 1.
 - If several agents work at once, no two change the same files.
 
 ## Decisions for the owner
