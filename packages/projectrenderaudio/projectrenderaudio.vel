@@ -1,0 +1,518 @@
+import host
+import linalg
+import mediafolder
+import projectdoc
+import projectdoccheck
+import projectdocnum
+import projectdocpath
+import projectmediaout
+
+// ---- project/render/render_audio.blood ----
+//
+// The sound of a project as text for ffmpeg: which clips play, from which sample, with which
+// filters. projectrenderffmpeg renders with it, projectrendermux mixes with it, and
+// projectrendersound makes the same sound without ffmpeg from the same numbers.
+//
+// Arguments of ffmpeg are a list of texts, one argument each. `record` is a media record of
+// projectdocvalid. Sound has 48000 samples a second.
+
+const HZ = 48000
+// A longer graph goes to ffmpeg in a file.
+const INLINE = 16384
+
+struct Ran {
+    // Nothing went wrong.
+    ok: bool
+    // The frame has a size that the direct path cannot crop; draw a whole frame instead.
+    canvas: bool
+    frames: i64
+    error: string
+}
+
+fn overflow() -> string { return projectdoc.broken("rational overflow") }
+
+fn whole(n: i64) -> linalg.Ratio { return projectdoccheck.whole(n) }
+
+fn hz() -> linalg.Ratio { return linalg.Ratio(48000, 1) }
+
+fn product(a: linalg.Ratio, b: linalg.Ratio) -> Result<linalg.Ratio> {
+    r = linalg.ratioProduct(a, b)
+    if !r.ok { return failure(overflow()) }
+    return r
+}
+
+fn quotient(a: linalg.Ratio, b: linalg.Ratio) -> Result<linalg.Ratio> {
+    r = linalg.ratioQuotient(a, b)
+    if !r.ok { return failure(overflow()) }
+    return r
+}
+
+fn sum(a: linalg.Ratio, b: linalg.Ratio) -> Result<linalg.Ratio> {
+    r = linalg.ratioSum(a, b)
+    if !r.ok { return failure(overflow()) }
+    return r
+}
+
+fn same(a: linalg.Ratio, b: linalg.Ratio) -> bool { return linalg.ratioCompare(a, b) == 0 }
+
+fn joined(items: stringVector, sep: string) -> string {
+    out = byteVector()
+    first = true
+    for s in items {
+        if !first { push(mut out, sep) }
+        push(mut out, s)
+        first = false
+    }
+    return projectdoc.asString(out)
+}
+
+// Adds the arguments of a text, separated by one space. For arguments without spaces.
+fn words(mut out: stringVector, s: string) {
+    parts = stringVector()
+    projectdoccheck.eachName(s, mut parts)
+    for p in parts { push(mut out, p) }
+}
+
+// ---- what plays ----
+
+fn end(d: vector, clip: u64) -> i64 {
+    return projectdoc.getInt(d, clip, "at", 0) + projectdoc.getInt(d, clip, "duration", 0)
+}
+
+fn recordOf(d: vector, media: u64, clip: u64) -> u64 {
+    row = projectdoc.rowWith(d, media, "id", projectdoc.getText(d, clip, "src"))
+    if row >= projectdoc.count(d, media) { return projectdoc.NONE }
+    return projectdoc.item(d, media, row)
+}
+
+fn heard(d: vector, clip: u64) -> bool {
+    v = projectdoc.get(d, clip, "audio")
+    return v == projectdoc.NONE || projectdoc.truthy(d, v)
+}
+
+// Two fields that are the same, or that both have their usual value.
+fn sameField(d: vector, a: u64, b: u64, name: string) -> bool {
+    return projectdoc.getNumber(d, a, name, 0.0) == projectdoc.getNumber(d, b, name, 0.0)
+}
+
+// Whether `b` goes on exactly where `a` ends, on the timeline and in the source, so that both
+// can play as one piece without a click.
+fn continuous(d: vector, a: u64, b: u64) -> bool {
+    if projectdoc.has(d, a, "ramp") || projectdoc.has(d, b, "ramp") { return false }
+    if !sameField(d, a, b, "track") { return false }
+    if projectdoc.getText(d, a, "src") != projectdoc.getText(d, b, "src") { return false }
+    if end(d, a) != projectdoc.getInt(d, b, "at", 0) || !heard(d, a) || !heard(d, b) { return false }
+    if !sameField(d, a, b, "audio_offset_samples") || !sameField(d, a, b, "gain_db") { return false }
+    if projectdoc.truthy(d, projectdoc.get(d, a, "fade_out")) || projectdoc.truthy(d, projectdoc.get(d, b, "fade_in")) { return false }
+    p = projectdoccheck.speedOf(d, a, "clip")
+    q = projectdoccheck.speedOf(d, b, "clip")
+    if !p.ok || !q.ok { return false }
+    if !same(p.value, q.value) { return false }
+    long = linalg.ratioProduct(p.value, whole(projectdoc.getInt(d, a, "duration", 0)))
+    if !long.ok { return false }
+    last = linalg.ratioSum(whole(projectdoc.getInt(d, a, "in", 0)), long.value)
+    return last.ok && same(last.value, whole(projectdoc.getInt(d, b, "in", 0)))
+}
+
+fn sounds(d: vector, media: u64, clip: u64) -> bool {
+    return projectdoc.getFlag(d, recordOf(d, media, clip), "audio", false)
+}
+
+// Whether clip `a` of the list plays before `b`: by track, then by time, then by place.
+fn before(d: vector, a: u64, b: u64) -> bool {
+    ta = projectdoc.getInt(d, a, "track", 0)
+    tb = projectdoc.getInt(d, b, "track", 0)
+    if ta != tb { return ta < tb }
+    return projectdoc.getInt(d, a, "at", 0) < projectdoc.getInt(d, b, "at", 0)
+}
+
+fn ordered(d: vector, list: u64, mut out: vector) {
+    for i in 0..projectdoc.count(d, list) {
+        clip = projectdoc.item(d, list, i)
+        push(mut out, clip)
+        k = out.len - 1
+        while k > 0 && before(d, clip, out[k - 1]) {
+            out[k] = out[k - 1]
+            k = k - 1
+        }
+        out[k] = clip
+    }
+}
+
+// The clips in the order they are laid over each other. With sound, clips that go on where
+// the last one ended give their sound to one clip without a picture in front of them.
+fn planned(mut d: vector, doc: u64, media: u64, audio: bool, mut out: vector) {
+    clips = projectdoc.get(d, doc, "clips")
+    if !projectdoc.isList(d, clips) { return }
+    order = vector()
+    ordered(d, clips, mut order)
+    i = 0
+    while i < order.len {
+        j = i + 1
+        while audio && j < order.len && continuous(d, order[j - 1], order[j]) && sounds(d, media, order[j - 1]) { j = j + 1 }
+        if j == i + 1 {
+            push(mut out, order[i])
+        } else {
+            last = order[j - 1]
+            long = projectdoc.int(mut d, end(d, last) - projectdoc.getInt(d, order[i], "at", 0))
+            fade = projectdoc.get(d, last, "fade_out")
+            if fade == projectdoc.NONE { fade = projectdoc.int(mut d, 0) }
+            one = projectdoc.with(mut d, order[i], "video", projectdoc.flag(false))
+            one = projectdoc.with(mut d, one, "duration", long)
+            one = projectdoc.with(mut d, one, "fade_out", fade)
+            push(mut out, one)
+            for k in i..j {
+                mute = projectdoc.with(mut d, order[k], "audio", projectdoc.flag(false))
+                push(mut out, mute)
+            }
+        }
+        i = j
+    }
+}
+
+fn hasFades(d: vector, doc: u64, media: u64) -> bool {
+    clips = projectdoc.get(d, doc, "clips")
+    if !projectdoc.isList(d, clips) { return false }
+    for i in 0..projectdoc.count(d, clips) {
+        c = projectdoc.item(d, clips, i)
+        faded = projectdoc.truthy(d, projectdoc.get(d, c, "fade_in")) || projectdoc.truthy(d, projectdoc.get(d, c, "fade_out"))
+        if faded && heard(d, c) && sounds(d, media, c) { return true }
+    }
+    return false
+}
+
+// ---- samples ----
+
+// The sample at a frame, which may be a fraction. Halves go to the even one.
+fn sampleOf(rate: linalg.Ratio, frame: linalg.Ratio) -> Result<i64> {
+    unit = quotient(hz(), rate)?
+    return success(linalg.ratioRound(product(frame, unit)?))
+}
+
+fn sample(rate: linalg.Ratio, frame: i64) -> Result<i64> { return sampleOf(rate, whole(frame)) }
+
+// Where ffmpeg starts to read, in microseconds: a tenth of a second early.
+fn seek(source: linalg.Ratio) -> Result<i64> {
+    n = linalg.ratioFloor(product(source, whole(10))?) - 1
+    if n < 0 { return success(i64(0)) }
+    return success(n * 100000)
+}
+
+// How long after zero the first picture of a file starts, in seconds. Clips count from there.
+fn videoStart(d: vector, record: u64) -> linalg.Ratio {
+    said = projectdoc.getText(d, record, "video_start")
+    if !projectdoc.getFlag(d, record, "video", false) || said.len == 0 { return whole(0) }
+    r = linalg.parseRatio(said)
+    if !r.ok { return whole(0) }
+    if linalg.ratioCompare(r.value, whole(0)) <= 0 { return whole(0) }
+    return r.value
+}
+
+fn isAac(d: vector, record: u64) -> bool {
+    v = projectdoc.get(d, projectdoc.get(d, record, "json"), "audio_codec")
+    return projectdoc.is(d, v, "aac") || projectdoc.is(d, v, "aac_latm")
+}
+
+// AAC, and any mix with fades, is read from the start of the clip, so that every render
+// decodes the same packets.
+fn audioSeek(d: vector, clip: u64, record: u64, rate: linalg.Ratio, speed: linalg.Ratio, first: i64, fades: bool) -> Result<i64> {
+    source = projectdoc.getInt(d, clip, "in", 0)
+    if projectdoccheck.isOne(speed) && !fades && !isAac(d, record) { source = source + first - projectdoc.getInt(d, clip, "at", 0) }
+    at = quotient(whole(source), rate)?
+    late = linalg.ratio(projectdoc.getInt(d, clip, "audio_offset_samples", 0), 48000)
+    if !late.ok { return failure(overflow()) }
+    at = sum(at, late.value)?
+    at = sum(at, videoStart(d, record))?
+    return seek(at)
+}
+
+fn native(rate: linalg.Ratio, frame: linalg.Ratio) -> Result {
+    t = quotient(frame, rate)?
+    pos = "SR*" + text(t.top) + "/" + text(t.bottom)
+    return success("(round(" + pos + ")-eq(mod(" + pos + ",2),0.5))")
+}
+
+// ---- filters ----
+
+// Plays `count` samples at another speed and the same pitch. Short sounds are repeated at the
+// end, since the filter needs some to work with.
+fn tempo(speed: linalg.Ratio, count: i64, mut out: stringVector) -> Result<bool> {
+    block = i64(1024)
+    tail = i64(2) * block + count % block
+    if count < tail { tail = count }
+    grown = quotient(product(whole(i64(4) * block), linalg.ratioMax(whole(1), speed))?, whole(tail))?
+    repeats = linalg.ratioCeil(grown)
+    push(mut out, "apad=whole_len=" + text(count))
+    push(mut out, "asetnsamples=n=" + text(block) + ":p=0")
+    push(mut out, "aloop=loop=" + text(repeats) + ":start=" + text(count - tail) + ":size=" + text(tail))
+    clock = i64(48000)
+    samples = count
+    left = speed
+    while linalg.ratioCompare(left, whole(1)) < 0 && samples < i64(4) * block && clock > 6000 {
+        clock = clock / 2
+        samples = samples * 2
+    }
+    if clock != 48000 { push(mut out, "asetrate=" + text(clock)) }
+    while !projectdoccheck.isOne(left) {
+        step = linalg.ratioMin(whole(2), linalg.ratioMax(linalg.Ratio(1, 2), left))
+        push(mut out, "atempo=" + projectdocnum.write(linalg.ratioValue(step)))
+        left = quotient(left, step)?
+        if clock != 48000 {
+            if projectdoccheck.isOne(left) { clock = i64(48000) } else { clock = clock * 2 }
+            push(mut out, "asetrate=" + text(clock))
+        }
+    }
+    return success(true)
+}
+
+// A fade from frame `left` to `right`: the first sample and how many.
+struct Fade {
+    first: i64
+    steps: i64
+}
+
+fn fade(rate: linalg.Ratio, left: i64, right: i64, out: bool) -> Result<Fade> {
+    first = sample(rate, left)? + 1
+    last = sample(rate, right)?
+    steps = last - first
+    if steps < 1 { steps = i64(1) }
+    if out { return success(Fade(last - steps, steps)) }
+    return success(Fade(first, steps))
+}
+
+// Gain, fades and the delay that puts a clip on the timeline of a mix from frame `start` on.
+fn controls(d: vector, clip: u64, rate: linalg.Ratio, start: i64, first: i64, mut filters: stringVector) -> Result<bool> {
+    late = sample(rate, first)? - sample(rate, start)?
+    gain = projectdoc.getNumber(d, clip, "gain_db", 0.0)
+    if gain != 0.0 { push(mut filters, "volume=" + projectdocnum.write(gain) + "dB") }
+    into = projectdoc.getInt(d, clip, "fade_in", 0)
+    away = projectdoc.getInt(d, clip, "fade_out", 0)
+    if into != 0 || away != 0 {
+        at = projectdoc.getInt(d, clip, "at", 0)
+        push(mut filters, "asetpts=N+" + text(sample(rate, first)? + 1))
+        if into != 0 {
+            f = fade(rate, at, at + into, false)?
+            push(mut filters, "afade=t=in:ss=" + text(f.first) + ":ns=" + text(f.steps) + ":curve=qsin")
+        }
+        if away != 0 {
+            f = fade(rate, end(d, clip) - away, end(d, clip), true)?
+            push(mut filters, "afade=t=out:ss=" + text(f.first) + ":ns=" + text(f.steps) + ":curve=qsin")
+        }
+        push(mut filters, "asetpts=N")
+    }
+    if late != 0 { push(mut filters, "adelay=" + text(late) + "S:all=1") }
+    return success(true)
+}
+
+// Which samples of the source a clip plays between two frames of the project.
+struct Piece {
+    // Silence before the source starts.
+    head: i64
+    // The samples of the source, counted from the start of the file.
+    first: i64
+    last: i64
+    // Where the part that plays starts in them, at the speed of the clip.
+    skip: i64
+    length: i64
+}
+
+fn piece(d: vector, clip: u64, rate: linalg.Ratio, speed: linalg.Ratio, first: i64, finish: i64, origin: linalg.Ratio) -> Result<Piece> {
+    from = sum(whole(projectdoc.getInt(d, clip, "in", 0)), product(origin, rate)?)?
+    skip = sample(rate, first)? - sample(rate, projectdoc.getInt(d, clip, "at", 0))?
+    length = sample(rate, finish)? - sample(rate, first)?
+    begins = sampleOf(rate, from)?
+    if projectdoccheck.isOne(speed) {
+        begins = begins + skip + projectdoc.getInt(d, clip, "audio_offset_samples", 0)
+        head = i64(0)
+        if begins < 0 {
+            head = i64(0) - begins
+            if head > length { head = length }
+            begins = i64(0)
+        }
+        return success(Piece(head, begins, begins + length - head, 0, length))
+    }
+    to = sum(from, product(speed, whole(projectdoc.getInt(d, clip, "duration", 0)))?)?
+    return success(Piece(0, begins, sampleOf(rate, to)?, skip, length))
+}
+
+// Every filter for the sound of one clip, joined with commas.
+fn chain(d: vector, clip: u64, rate: linalg.Ratio, speed: linalg.Ratio, start: i64, first: i64, finish: i64, from: i64, origin: linalg.Ratio) -> Result {
+    p = piece(d, clip, rate, speed, first, finish, origin)?
+    filters = stringVector()
+    if projectdoccheck.isOne(speed) {
+        push(mut filters, "atrim=start=" + text(from) + "us")
+    } else {
+        source = sum(whole(projectdoc.getInt(d, clip, "in", 0)), product(origin, rate)?)?
+        left = native(rate, source)?
+        right = native(rate, sum(source, product(speed, whole(projectdoc.getInt(d, clip, "duration", 0)))?)?)?
+        push(mut filters, "asettb=1/sr,asetpts='PTS-" + left + "',atrim=start_pts=0,asetpts='PTS+" + left + "-" + right + "',atrim=end_pts=0,asetpts='PTS+" + right + "'")
+    }
+    push(mut filters, "aresample=48000")
+    push(mut filters, "aformat=sample_fmts=fltp:channel_layouts=stereo")
+    push(mut filters, "atrim=start_pts=" + text(p.first) + ":end_pts=" + text(p.last))
+    push(mut filters, "asetpts=PTS-" + text(p.first))
+    push(mut filters, "aresample=async=1:first_pts=0")
+    if p.head != 0 { push(mut filters, "adelay=" + text(p.head) + "S:all=1") }
+    if !projectdoccheck.isOne(speed) { tempo(speed, p.last - p.first, mut filters)? }
+    push(mut filters, "atrim=start_sample=" + text(p.skip) + ":end_sample=" + text(p.skip + p.length))
+    if p.skip != 0 { push(mut filters, "asetpts=PTS-STARTPTS") }
+    controls(d, clip, rate, start, first, mut filters)?
+    return success(joined(filters, ","))
+}
+
+// The arguments that open the file of a clip.
+fn input(d: vector, record: u64, from: i64, mut out: stringVector) {
+    if from != 0 { words(mut out, "-ss " + text(from) + "us -noaccurate_seek") }
+    json = projectdoc.get(d, record, "json")
+    sound = projectdoc.get(d, json, "audio_codec")
+    path = projectdoc.getText(d, record, "path")
+    plain = !projectdoc.isText(d, sound) || projectdoc.is(d, sound, "aac")
+    mp4 = projectdocpath.suffix(path)
+    if projectdoc.is(d, projectdoc.get(d, json, "video_codec"), "h264") && plain && projectdoc.getInt(d, record, "frames", 0) != 0 && (mp4 == ".mp4" || mp4 == ".MP4") {
+        push(mut out, "-nofind_stream_info")
+    }
+    words(mut out, "-protocol_whitelist file -threads:v 4 -i")
+    push(mut out, path)
+}
+
+// The arguments for a finished movie or a picture.
+fn encoding(codec: string, audio: bool, quality: i64, keyframes: i64, mut out: stringVector) -> Result<bool> {
+    if codec == "png" {
+        words(mut out, "-c:v png -pix_fmt rgb24 -frames:v 1 -f image2pipe")
+        return success(true)
+    }
+    if codec == "h264" {
+        words(mut out, "-c:v libx264 -preset veryfast -crf " + text(quality))
+    } else if codec == "hevc" {
+        words(mut out, "-c:v libx265 -preset veryfast -crf " + text(quality) + " -x265-params log-level=error:colorprim=bt709:transfer=bt709:colormatrix=bt709:range=limited")
+    } else if codec == "h264_videotoolbox" || codec == "hevc_videotoolbox" {
+        level = i64(100) - i64(projectdoccheck.roundEven(90.0 * f64(quality) / 51.0))
+        words(mut out, "-c:v " + codec + " -q:v " + text(level))
+    } else if codec == "prores" {
+        words(mut out, "-c:v prores_ks -profile:v 3")
+    } else {
+        return failure(projectdoc.broken("unsupported render codec: " + codec))
+    }
+    if keyframes != 0 { words(mut out, "-g " + text(keyframes)) }
+    if codec == "hevc" || codec == "hevc_videotoolbox" { words(mut out, "-tag:v hvc1") }
+    if codec == "prores" { words(mut out, "-pix_fmt yuv422p10le") } else { words(mut out, "-pix_fmt yuv420p") }
+    words(mut out, "-color_range tv -color_primaries bt709 -color_trc bt709 -colorspace bt709")
+    if audio {
+        if codec == "prores" { words(mut out, "-c:a pcm_s24le") } else { words(mut out, "-c:a aac -b:a 256k") }
+    }
+    words(mut out, "-movie_timescale 48000 -movflags +faststart+write_colr")
+    return success(true)
+}
+
+// ---- running ffmpeg ----
+
+// The option that reads a filter graph from a file. Version 7 has a new spelling and version
+// 9 only that one.
+fn graphFlag(help: string) -> string {
+    if contains(help, "-filter_complex_script") && !contains(help, "-/filter_complex") { return "-filter_complex_script" }
+    return "-/filter_complex"
+}
+
+fn hasLongGraph(args: stringVector) -> bool {
+    i = 0
+    while i + 1 < args.len {
+        if args[i] == "-i" { i = i + 2 } else {
+            if args[i] == "-filter_complex" {
+                graph = args[i + 1]
+                if graph.len > INLINE { return true }
+            }
+            i = i + 1
+        }
+    }
+    return false
+}
+
+// Copies `args` with every long graph in a file of `folder`.
+fn spilled(args: stringVector, folder: string, flag: string, mut out: stringVector) -> Result<bool> {
+    n = 0
+    i = 0
+    while i < args.len {
+        word = args[i]
+        long = false
+        if i + 1 < args.len && word == "-filter_complex" {
+            graph = args[i + 1]
+            long = graph.len > INLINE
+        }
+        if long {
+            path = projectdocpath.joined(folder, "filter-" + text(n) + ".txt")
+            if !projectdocpath.writeText(path, args[i + 1]) { return failure(projectdoc.broken("cannot write " + path)) }
+            push(mut out, flag)
+            push(mut out, path)
+            n = n + 1
+            i = i + 2
+        } else if word == "-i" && i + 1 < args.len {
+            push(mut out, word)
+            push(mut out, args[i + 1])
+            i = i + 2
+        } else {
+            push(mut out, word)
+            i = i + 1
+        }
+    }
+    return success(true)
+}
+
+// The frames that ffmpeg reports with "-progress pipe:1".
+fn reported(said: string, total: i64, mut done: vector) -> i64 {
+    frames = i64(0)
+    at = 0
+    while at < said.len {
+        stop = at
+        while stop < said.len && said[stop] != '\n' { stop = stop + 1 }
+        if projectdoc.starts(said, at, "frame=") {
+            from = at + 6
+            while from < stop && said[from] == ' ' { from = from + 1 }
+            if projectdoccheck.digitsOnly(said, from, stop) && stop - from < 16 {
+                n = projectdoccheck.plain(said, from, stop)
+                if frames < n && n < total { push(mut done, u64(n)) }
+                frames = n
+            }
+        }
+        at = stop + 1
+    }
+    return frames
+}
+
+fn say(done: i64, total: i64) {
+    host.say("{\"event\":\"progress\",\"done\":" + text(done) + ",\"total\":" + text(total) + "}")
+}
+
+// Runs ffmpeg. `folder` is where a long graph may wait; nothing stays there.
+fn attempt(args: stringVector, total: i64, progress: bool, folder: string) -> Ran {
+    said = host.ask("true")
+    done = vector()
+    if hasLongGraph(args) {
+        help = host.ask("ffmpeg\n-hide_banner\n-h\nlong")
+        if !help.ok { return Ran(false, false, 0, projectdoc.broken("cannot run ffmpeg: " + help.error)) }
+        stage = projectmediaout.begin(projectdocpath.joined(folder, "filtergraph"))
+        if !stage.ok { return Ran(false, false, 0, stage.error) }
+        place = stage.value
+        moved = stringVector()
+        fine = spilled(args, projectdocpath.parent(place.path), graphFlag(help.value), mut moved)
+        if fine.ok { said = host.ask(joined(moved, "\n")) }
+        projectmediaout.drop(place)
+        if !fine.ok { return Ran(false, false, 0, fine.error) }
+    } else {
+        said = host.ask(joined(args, "\n"))
+    }
+    if !said.ok {
+        if said.error == "ffmpeg is not installed" { return Ran(false, false, 0, projectdoc.broken("ffmpeg is not installed")) }
+        return Ran(false, contains(said.error, "[crop@full_canvas "), 0, projectdoc.broken("ffmpeg failed: " + said.error))
+    }
+    frames = reported(said.value, total, mut done)
+    if progress { for n in done { say(i64(n), total) } }
+    if frames != total { return Ran(false, false, frames, projectdoc.broken("ffmpeg rendered " + text(frames) + " frames, expected " + text(total))) }
+    if progress { say(total, total) }
+    return Ran(true, false, frames, "")
+}
+
+fn run(args: stringVector, total: i64, progress: bool, folder: string) -> Result<bool> {
+    r = attempt(args, total, progress, folder)
+    if !r.ok { return failure(r.error) }
+    return success(true)
+}

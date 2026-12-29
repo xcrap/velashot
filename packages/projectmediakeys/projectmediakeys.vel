@@ -1,0 +1,468 @@
+import decimal
+import linalg
+import num
+import projectdoc
+import projectdoccheck
+import projectdocpath
+import projectdocramp
+import projectdocsave
+import projectmedia
+import projectmediadecimal
+import projectmediaout
+import projectmediapcm
+
+// `project audio-keys`: the loudness of a source as keys that move a property of a clip.
+// From Bloodshot's src/project/media/audio_keys.blood.
+//
+//     command(args)      the command, without its verb
+//     envelope(...)      one level from 0 to 1 a frame
+//     curve(...)         the few keys that follow those levels closely enough
+//
+// The level is the mean power of a frame, followed with one time constant up and another
+// down, then its root. Keys are put where a straight line between two others is worst, until
+// no frame is further off than `tolerance` times the range, or there are `limit` keys.
+
+struct Span {
+    start: i64
+    end: i64
+    // The first frame the follower sees, before `start`.
+    warm: i64
+}
+
+struct Follow {
+    attack: f64
+    release: f64
+    sensitivity: f64
+}
+
+struct Range {
+    quiet: f64
+    loud: f64
+    // Whether the ends are whole numbers and written as such.
+    whole: bool
+}
+
+struct Limits {
+    low: f64
+    high: f64
+    span: f64
+    tolerance: f64
+}
+
+fn overflow() -> string {
+    return projectdoc.broken("rational overflow")
+}
+
+fn seconds(frame: i64, rate: linalg.Ratio) -> Result<linalg.Ratio> {
+    q = linalg.ratioQuotient(projectdoccheck.whole(frame), rate)
+    if !q.ok { return failure(overflow()) }
+    return q
+}
+
+// How much of its state the follower keeps in a frame.
+fn keeps(ms: f64, rate: f64) -> f64 {
+    if ms == 0.0 { return 0.0 }
+    return num.exp(-1000.0 / (ms * rate))
+}
+
+// ---- levels ----
+
+// The first sample of a frame, counted from the first one decoded.
+fn firstSample(frame: i64, rate: linalg.Ratio, hz: u64, begin: i64) -> i64 {
+    step = i64(hz) * rate.bottom
+    return (frame * step + rate.top - 1) / rate.top - begin * i64(hz)
+}
+
+// Fills `levels` with the bits of one double a frame.
+fn envelope(path: string, rate: linalg.Ratio, span: Span, how: Follow, mut levels: vector) -> Result<bool> {
+    begin = linalg.ratioFloor(seconds(span.warm, rate)?)
+    finish = linalg.ratioCeil(seconds(span.end, rate)?)
+    data = projectmediapcm.decode(path, begin, finish)?
+    p = projectmediapcm.about(data, finish - begin)?
+    fps = linalg.ratioValue(rate)
+    attack = keeps(how.attack, fps)
+    release = keeps(how.release, fps)
+    state = 0.0
+    channels = i64(p.channels)
+    left = firstSample(span.warm, rate, p.rate, begin) * channels
+    // Frames are never negative here.
+    for f in u64(span.warm)..u64(span.end) {
+        frame = i64(f)
+        right = firstSample(frame + 1, rate, p.rate, begin) * channels
+        low = left
+        if low < 0 { low = i64(0) }
+        high = right
+        if high > i64(p.samples) { high = i64(p.samples) }
+        power = 0.0
+        if high > low {
+            sum = i64(0)
+            for i in u64(low)..u64(high) {
+                s = projectmediapcm.sample(data, p, i)
+                sum = sum + s * s
+            }
+            power = f64(sum) / f64((high - low) * 1073741824)
+        }
+        keep = release
+        if power > state { keep = attack }
+        state = power + keep * (state - power)
+        if frame >= span.start { push(mut levels, floatBits(num.min(how.sensitivity * sqrt(state), 1.0))) }
+        left = right
+    }
+    return success(true)
+}
+
+// ---- eight digits ----
+
+// The double nearest to x that eight significant digits can write, a tie to the even one.
+fn eight(x: f64) -> f64 {
+    if x == 0.0 || !decimal.finite(x) { return x }
+    s = decimal.shortest(x)
+    digits = s.digits
+    if digits.len <= 8 { return x }
+    n = 0
+    for i in 0..8 { n = n * 10 + (digits[i] - '0') }
+    next = digits[8]
+    up = next > '5' || (next == '5' && digits.len > 9)
+    if next == '5' && digits.len == 9 {
+        // The shortest text looks like a tie. The double itself may be to one side of it.
+        way = side(num.abs(x), n * 10 + 5, s.point - 9)
+        up = way > 0 || (way == 0 && n % 2 == 1)
+    }
+    if up { n = n + 1 }
+    word = text(n) + "e" + text(s.point - 8)
+    near = decimal.read(word, 0, word.len)
+    if x < 0.0 { return 0.0 - near.value }
+    return near.value
+}
+
+// -1, 0 or 1 as x is below, at or above n * 10^tens.
+fn side(x: f64, n: u64, tens: i64) -> i64 {
+    bits = floatBits(x)
+    e = i64(bits >> 52)
+    m = bits & 4503599627370495
+    if e == 0 { e = i64(1) } else { m = m + 4503599627370496 }
+    e = e - 1075
+    a = vector()
+    decimal.assign(mut a, m)
+    b = vector()
+    decimal.assign(mut b, n)
+    if tens < 0 { decimal.raise(mut a, u64(i64(0) - tens)) } else { decimal.raise(mut b, u64(tens)) }
+    if e < 0 { decimal.shift(mut b, u64(i64(0) - e)) } else { decimal.shift(mut a, u64(e)) }
+    return decimal.order(a, b)
+}
+
+// ---- keys ----
+
+// The value of a level. `whole` says that it is an end of the range, as it was given.
+struct Value {
+    at: f64
+    whole: bool
+}
+
+fn valueOf(level: f64, range: Range, l: Limits) -> Value {
+    if level == 1.0 { return Value(range.loud, range.whole) }
+    x = range.quiet + (range.loud - range.quiet) * level
+    if !(x > l.low) { return Value(l.low, range.whole) }
+    if !(x < l.high) { return Value(l.high, range.whole) }
+    return Value(x, false)
+}
+
+// A key gets a short number where that changes next to nothing.
+fn keyOf(v: Value, l: Limits) -> Value {
+    x = v.at
+    if l.low < x && x < l.high {
+        short = eight(x)
+        cap = num.min(l.tolerance, 0.0000001)
+        if l.low <= short && short <= l.high && num.abs(short - x) / l.span <= cap { return Value(short, false) }
+    }
+    return v
+}
+
+// A heap of the stretches between keys, the worst first: five words each, the error, the
+// depth, the start, where to split and the end.
+fn before(h: vector, i: u64, j: u64) -> bool {
+    a = fromBits(h[5 * i])
+    b = fromBits(h[5 * j])
+    if a != b { return a > b }
+    for k in 1..5 { if h[5 * i + k] != h[5 * j + k] { return h[5 * i + k] < h[5 * j + k] } }
+    return false
+}
+
+fn swap(mut h: vector, i: u64, j: u64) {
+    for k in 0..5 {
+        x = h[5 * i + k]
+        h[5 * i + k] = h[5 * j + k]
+        h[5 * j + k] = x
+    }
+}
+
+fn insert(mut h: vector, error: f64, depth: u64, a: u64, split: u64, b: u64) {
+    push(mut h, floatBits(error))
+    push(mut h, depth)
+    push(mut h, a)
+    push(mut h, split)
+    push(mut h, b)
+    i = h.len / 5 - 1
+    while i > 0 {
+        up = (i - 1) / 2
+        if !before(h, i, up) { return }
+        swap(mut h, i, up)
+        i = up
+    }
+}
+
+// Takes the first stretch off. `n` is how many the heap still counts.
+fn sink(mut h: vector, n: u64) {
+    i = 0
+    while 2 * i + 1 < n {
+        c = 2 * i + 1
+        if c + 1 < n { if before(h, c + 1, c) { c = c + 1 } }
+        if !before(h, c, i) { return }
+        swap(mut h, i, c)
+        i = c
+    }
+}
+
+// Finds the worst frame between two keys.
+fn stretch(values: vector, kept: vector, mut h: vector, a: u64, b: u64, depth: u64, span: f64, most: u64) {
+    base = fromBits(kept[a])
+    delta = fromBits(kept[b]) - base
+    worst = 0.0
+    split = a
+    for i in a + 1..b {
+        error = num.abs(fromBits(values[i]) - (base + f64(i - a) / f64(b - a) * delta))
+        if error > worst {
+            worst = error
+            split = i
+        }
+    }
+    if worst == 0.0 { return }
+    if depth >= most { split = (a + b) / 2 }
+    insert(mut h, worst / span, depth, a, split, b)
+}
+
+// Fills `places` with frames counted from 0 and `keys` with nodes of values, and gives the
+// worst error as a part of the range.
+fn curve(mut d: vector, levels: vector, range: Range, tolerance: f64, limit: u64, mut places: vector, mut keys: vector) -> f64 {
+    low = num.min(range.quiet, range.loud)
+    high = num.max(range.quiet, range.loud)
+    l = Limits(low, high, high - low, tolerance)
+    values = vector()
+    wholes = vector()
+    same = true
+    for level in levels {
+        v = valueOf(fromBits(level), range, l)
+        push(mut values, floatBits(v.at))
+        push(mut wholes, bit(v.whole))
+        if v.at != fromBits(values[0]) { same = false }
+    }
+    if same {
+        push(mut places, 0)
+        push(mut keys, node(mut d, Value(fromBits(values[0]), wholes[0] == 1)))
+        return 0.0
+    }
+    n = values.len
+    last = n - 1
+    kept = vector()
+    // 0 for no key, 1 for a key, 2 for one that is an end of the range.
+    state = vector()
+    for i in 0..n {
+        push(mut kept, 0)
+        push(mut state, 0)
+    }
+    set(values, wholes, 0, l, mut kept, mut state)
+    set(values, wholes, last, l, mut kept, mut state)
+    count = 2
+    most = 0
+    while n >> most != 0 { most = most + 1 }
+    most = 2 * most
+    h = vector()
+    stretch(values, kept, mut h, 0, last, 0, l.span, most)
+    while h.len > 0 && count < limit {
+        if fromBits(h[0]) <= tolerance { break }
+        depth = h[1] + 1
+        a = h[2]
+        split = h[3]
+        b = h[4]
+        size = h.len / 5 - 1
+        swap(mut h, 0, size)
+        for k in 0..5 { gone = pop(mut h) }
+        sink(mut h, size)
+        if state[split] == 0 { count = count + 1 }
+        set(values, wholes, split, l, mut kept, mut state)
+        stretch(values, kept, mut h, a, split, depth, l.span, most)
+        stretch(values, kept, mut h, split, b, depth, l.span, most)
+    }
+    rounding = 0.0
+    for i in 0..n {
+        if state[i] != 0 {
+            rounding = num.max(rounding, num.abs(fromBits(kept[i]) - fromBits(values[i])))
+            push(mut places, i)
+            push(mut keys, node(mut d, Value(fromBits(kept[i]), state[i] == 2)))
+        }
+    }
+    rounding = rounding / l.span
+    if h.len > 0 { rounding = num.max(rounding, fromBits(h[0])) }
+    return rounding
+}
+
+fn set(values: vector, wholes: vector, i: u64, l: Limits, mut kept: vector, mut state: vector) {
+    v = keyOf(Value(fromBits(values[i]), wholes[i] == 1), l)
+    kept[i] = floatBits(v.at)
+    state[i] = 1 + bit(v.whole)
+}
+
+fn bit(b: bool) -> u64 {
+    if b { return 1 }
+    return 0
+}
+
+fn node(mut d: vector, v: Value) -> u64 {
+    if v.whole { return projectdoc.int(mut d, i64(v.at)) }
+    return projectdoc.real(mut d, v.at)
+}
+
+// ---- the command ----
+
+struct Number {
+    value: f64
+    whole: bool
+}
+
+fn realOf(flag: string, raw: string) -> Result<f64> {
+    n = projectmediadecimal.read(raw)
+    if !n.ok { return failure(projectdoc.usage("argument " + flag + ": invalid float value: '" + raw + "'")) }
+    return success(n.value)
+}
+
+fn intOf(flag: string, raw: string) -> Result<i64> {
+    n = projectdocramp.pyInt(raw)
+    if !n.ok { return failure(projectdoc.usage("argument " + flag + ": invalid integer value: '" + raw + "'")) }
+    return n
+}
+
+fn inside(x: f64, low: f64, high: f64, field: string, words: string) -> Result<bool> {
+    return projectdoc.require(x >= low && x <= high, field, "expected a finite number in " + words)
+}
+
+// How many frames before the range the follower starts: forty times the slower constant.
+fn warming(rate: linalg.Ratio, slow: Number) -> Result<i64> {
+    if !slow.whole { return success(i64(num.ceil(40.0 * slow.value * linalg.ratioValue(rate) / 1000.0))) }
+    all = linalg.ratioProduct(projectdoccheck.whole(i64(slow.value) * 40), rate)
+    if !all.ok { return failure(overflow()) }
+    q = linalg.ratioQuotient(all.value, projectdoccheck.whole(1000))
+    if !q.ok { return failure(overflow()) }
+    return success(linalg.ratioCeil(q.value))
+}
+
+fn command(args: stringVector) -> Result {
+    inputs = stringVector()
+    rateWords = "60"
+    from = "0"
+    to = ""
+    at = i64(0)
+    limit = i64(512)
+    range = Range(0.0, 1.0, true)
+    tagged = false
+    attack = Number(12.0, true)
+    release = Number(80.0, true)
+    sensitivity = 3.0
+    tolerance = 0.02
+    i = 0
+    while i < args.len {
+        a = args[i]
+        next = i + 1
+        if a == "--json" {
+            i = next
+            continue
+        }
+        if a == "--tag-range" {
+            tagged = true
+        } else if a == "--range" {
+            if i + 2 >= args.len { return failure(projectdoc.usage("argument --range: expected 2 arguments")) }
+            range = Range(realOf("--range", args[i + 1])?, realOf("--range", args[i + 2])?, false)
+            next = i + 3
+        } else if projectmediaout.isFlag(a, "--range") {
+            return failure(projectdoc.usage("argument --range: expected 2 arguments"))
+        } else if a.len > 0 && a[0] == '-' {
+            flag = ""
+            names = stringVector()
+            projectdoccheck.eachName("--rate --from --to --at --attack-ms --release-ms --sensitivity --error --limit", mut names)
+            for name in names { if projectmediaout.isFlag(a, name) { flag = name } }
+            if flag == "" { return failure(projectdoc.usage("unrecognized argument: " + a)) }
+            v = projectmediaout.value(args, i, flag)?
+            next = v.next
+            word = v.text
+            if flag == "--rate" { rateWords = word }
+            if flag == "--from" { from = word }
+            if flag == "--to" { to = word }
+            if flag == "--at" { at = intOf(flag, word)? }
+            if flag == "--limit" { limit = intOf(flag, word)? }
+            if flag == "--attack-ms" { attack = Number(realOf(flag, word)?, false) }
+            if flag == "--release-ms" { release = Number(realOf(flag, word)?, false) }
+            if flag == "--sensitivity" { sensitivity = realOf(flag, word)? }
+            if flag == "--error" { tolerance = realOf(flag, word)? }
+        } else {
+            push(mut inputs, a)
+        }
+        i = next
+    }
+    if inputs.len != 1 { return failure(projectdoc.usage("audio-keys requires exactly one input path")) }
+    d = vector()
+    projectdoc.begin(mut d)
+    pairs = vector()
+    projectdoc.addText(mut d, mut pairs, "rate", rateWords)
+    clock = projectdoc.made(mut d, pairs)
+    rate = projectdoccheck.rateOf(d, clock)?
+    source = projectdocpath.realOr(projectdocpath.absolute(inputs[0]))
+    record = projectmedia.probe(mut d, source, source)?
+    projectdoc.require(projectdoc.getFlag(d, record, "audio", false), "input", "choose a source with audio")?
+    total = projectmedia.fullFrames(d, record, rate)?
+    start = projectdoccheck.frameAt(d, clock, from)?
+    end = total
+    if to != "" { end = projectdoccheck.frameAt(d, clock, to)? }
+    projectdoc.require(start >= 0 && start < end && end <= total, "range", "expected a nonempty range within [0," + text(total) + ")")?
+    most = linalg.ratioProduct(rate, projectdoccheck.whole(300))
+    if !most.ok { return failure(overflow()) }
+    projectdoc.require(linalg.ratioCompare(projectdoccheck.whole(end - start), most.value) <= 0, "range", "use --from and --to to analyze at most 300 seconds at a time")?
+    top = i64(projectdoc.MAX_FRAME)
+    projectdoc.require(at >= i64(0) - top && at <= top - (end - start - 1), "at", "expected an integer in " + text(i64(0) - top) + ".." + text(top - (end - start - 1)))?
+    projectdoc.require(limit >= 2 && limit <= 4096, "limit", "expected an integer in 2..4096")?
+    inside(range.quiet, -1000000.0, 1000000.0, "range", "-1000000..1000000")?
+    inside(range.loud, -1000000.0, 1000000.0, "range", "-1000000..1000000")?
+    inside(attack.value, 0.0, 1000.0, "attack_ms", "0..1000")?
+    inside(release.value, 0.0, 1000.0, "release_ms", "0..1000")?
+    inside(sensitivity, 0.0, 32.0, "sensitivity", "0..32")?
+    inside(tolerance, 0.0, 1.0, "error", "0..1")?
+    slow = attack
+    if release.value > attack.value { slow = release }
+    warm = start - warming(rate, slow)?
+    if warm < 0 { warm = i64(0) }
+    levels = vector()
+    envelope(projectdoc.getText(d, record, "path"), rate, Span(start, end, warm), Follow(attack.value, release.value, sensitivity), mut levels)?
+    places = vector()
+    values = vector()
+    worst = curve(mut d, levels, range, tolerance, u64(limit), mut places, mut values)
+    list = vector()
+    for k in 0..places.len {
+        e = vector()
+        projectdoc.addInt(mut d, mut e, "at", at + i64(places[k]))
+        projectdoc.add(mut d, mut e, "value", values[k])
+        if tagged && k == 0 {
+            r = vector()
+            projectdoc.add(mut d, mut r, "quiet", node(mut d, Value(range.quiet, range.whole)))
+            projectdoc.add(mut d, mut r, "loud", node(mut d, Value(range.loud, range.whole)))
+            projectdoc.add(mut d, mut e, "audio_range", projectdoc.made(mut d, r))
+        }
+        push(mut list, projectdoc.made(mut d, e))
+    }
+    out = vector()
+    projectdoc.add(mut d, mut out, "input", projectdoc.get(d, record, "path"))
+    projectdoc.addText(mut d, mut out, "rate", linalg.ratioText(rate))
+    projectdoc.addInt(mut d, mut out, "start", start)
+    projectdoc.addInt(mut d, mut out, "end", end)
+    projectdoc.add(mut d, mut out, "keys", projectdoc.listed(mut d, list))
+    projectdoc.add(mut d, mut out, "max_error", projectdoc.real(mut d, worst))
+    projectdoc.add(mut d, mut out, "capped", projectdoc.flag(worst > tolerance))
+    return projectdocsave.answer(mut d, projectdoc.made(mut d, out))
+}

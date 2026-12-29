@@ -1,0 +1,645 @@
+import commandspin
+import effect
+import linalg
+import num
+import projectdoc
+import projectdocfx
+import projecthostclock
+import projecthostcurve
+import shape
+import track2d
+
+// A clip on a tracked plane or cloth: which observation of the track belongs to a
+// moment of a frame, and the warp that puts the picture there.
+//
+// Binding in the scene vector `s` (see projecthostclock):
+//   0 PLANE or CLOTH, 1 policy, 2 duration, 3 first tracking frame (i64), 4 tick,
+//   5 phase, 6 step, 7 scale, 8 picture blur, 9 position of the picture ordinals or 0,
+//   then for a plane: 10 the words of the track, 11 their number, 12 the offset curves:
+//     a count and for each its axis and keys;
+//   for a cloth: 10 first observation, 11 the keys: a count and for each two grid
+//     positions, both one more than upstream's, 12 finish, 13 strength, 14 light, 15 scale.
+
+const PLANE = 1
+const CLOTH = 2
+const SAFE = 9007199254740991
+
+// ---- project/host/project_pin.blood ----
+
+// Where a moment falls in the track.
+struct Place {
+    frame: i64
+    part: f64
+}
+
+struct Tap {
+    shown: bool
+    frame: u64
+    part: f64
+}
+
+fn goodRate(n: u64, den: u64) -> bool {
+    return den > 0 && den <= 1000000 && n >= den && n <= 240 * den
+}
+
+fn policyOf(name: string) -> Result<commandspin.Policy> {
+    if name == "hold" { return success(commandspin.Policy.Hold) }
+    if name == "hide" { return success(commandspin.Policy.Hide) }
+    if name == "error" { return success(commandspin.Policy.Error) }
+    return failure("pin.loss: expected hold, hide or error")
+}
+
+// Checks the times of the pin `v` and writes the first ten words of its binding.
+fn clockInto(d: vector, v: u64, rateNum: u64, rateDen: u64, duration: u64, kind: u64, mut s: vector) -> Result<u64> {
+    n = projecthostclock.natural(d, v, "rate_num", 0)
+    den = projecthostclock.natural(d, v, "rate_den", 0)
+    if !goodRate(n, den) || !goodRate(rateNum, rateDen) {
+        return failure("pin: expected tracking and project rates in 1..240 fps, denominators 1..1000000")
+    }
+    if duration == 0 || duration > SAFE { return failure("pin: expected a positive duration up to 2^53-1 frames") }
+    start = projectdoc.getInt(d, v, "in_num", 0)
+    under = projecthostclock.natural(d, v, "in_den", 0)
+    if under == 0 || under > 1000000 || start < -9007199254740991 || start > 9007199254740991 {
+        return failure("pin.in: expected |numerator| <= 2^53-1, denominator 1..1000000")
+    }
+    least = projectdoc.getNumber(d, v, "min_confidence", -1.0)
+    if !(least >= 0.0 && least <= 1.0) { return failure("pin.min_confidence: expected 0..1") }
+    policy = policyOf(projectdoc.getText(d, v, "loss"))?
+    pictures = 0
+    list = projectdoc.get(d, v, "pictures")
+    if projectdoc.isList(d, list) {
+        count = projectdoc.count(d, list)
+        if count != duration || duration > 100000 {
+            return failure("pin.pictures: expected one ordinal per clip frame, at most 100000")
+        }
+        pictures = s.len
+        push(mut s, count)
+        for i in 0..count {
+            frame = projectdoc.whole(d, projectdoc.item(d, list, i), -1)
+            if frame < 0 || frame >= 2147483647 { return failure("pin.pictures: ordinal outside 0..2147483646") }
+            push(mut s, u64(frame))
+        }
+    }
+    blur = projectdoc.getNumber(d, v, "picture_blur", 0.0)
+    if !(blur >= 0.0 && blur <= 1.0) || blur > 0.0 && pictures == 0 {
+        return failure("pin.picture_blur: expected 0..1 with a picture clock")
+    }
+    // The in-point can take more than 64 bits in ticks of the rate. A trim adds whole
+    // ticks, so what is left under a tick stays apart.
+    scale = den * rateNum
+    rest = start % i64(under)
+    if rest < 0 { rest = rest + i64(under) }
+    origin = linalg.wideDivide(linalg.wideProduct(u64(rest), scale), under)
+    at = s.len
+    push(mut s, kind)
+    push(mut s, u64(policy))
+    push(mut s, duration)
+    push(mut s, u64((start - rest) / i64(under)))
+    push(mut s, origin.quotient)
+    push(mut s, floatBits(f64(origin.rest) / f64(under)))
+    push(mut s, n * rateDen)
+    push(mut s, scale)
+    push(mut s, floatBits(blur))
+    push(mut s, pictures)
+    return success(at)
+}
+
+fn policy(s: vector, at: u64) -> commandspin.Policy { return commandspin.Policy(s[at + 1]) }
+
+// The track at a frame of the clip. The elapsed time is divided once, as whole numbers,
+// so nothing is rounded to frames per second, and a shutter fraction stays apart from a
+// frame number that may be large or below zero.
+fn position(s: vector, at: u64, local: f64) -> Place {
+    step = s[at + 6]
+    scale = s[at + 7]
+    whole = u64(local)
+    elapsed = linalg.wideDivide(linalg.wideProduct(whole, step), scale)
+    tap = local - f64(whole)
+    tick = s[at + 4] + elapsed.rest
+    frame = i64(s[at + 3]) + i64(elapsed.quotient)
+    if tick >= scale {
+        tick = tick - scale
+        frame = frame + 1
+    }
+    sub = (f64(tick) + fromBits(s[at + 5]) + tap * f64(step)) / f64(scale)
+    // Local 156.2 at a ratio of 5/2 with an in-point of -1/2 is exactly key 390. Only a
+    // boundary that maps back to the same local time counts as reached.
+    if tap > 0.0 {
+        key = num.round(sub)
+        if local + (key - sub) * f64(scale) / f64(step) == local { sub = key }
+    }
+    carry = num.floor(sub)
+    return Place(frame + i64(carry), sub - carry)
+}
+
+fn none() -> Tap { return Tap(false, 0, 0.0) }
+
+// A clip belongs to an output frame and not to each of its shutter taps: the centre is
+// found first and only the rest is shifted. `start` and `stop` bound the track.
+fn tap(s: vector, at: u64, whole: u64, phase: f64, start: u64, stop: u64) -> Tap {
+    if whole >= s[at + 2] { return none() }
+    if s[at + 9] != 0 {
+        // The exposure belongs to the picture on screen, also when that one is repeated
+        // or skipped, and nothing is interpolated across a cut.
+        list = s[at + 9]
+        if whole >= s[list] { return none() }
+        frame = s[list + 1 + whole]
+        if frame < start || frame >= stop { return none() }
+        blur = fromBits(s[at + 8])
+        if blur > 0.0 {
+            shift = num.clamp(phase, -0.5, 0.5) * blur
+            if shift < 0.0 && frame > start { return Tap(true, frame - 1, 1.0 + shift) }
+            if shift > 0.0 && frame + 1 < stop { return Tap(true, frame, shift) }
+        }
+        return Tap(true, frame, 0.0)
+    }
+    c = position(s, at, f64(whole))
+    if c.frame < i64(start) || c.frame >= i64(stop) { return none() }
+    sub = c.part + phase * f64(s[at + 6]) / f64(s[at + 7])
+    carry = num.floor(sub)
+    moved = c.frame + i64(carry)
+    // Only the ends of the track are extended. A loss inside it goes by the policy.
+    if moved < i64(start) { return Tap(true, start, 0.0) }
+    if moved >= i64(stop) { return Tap(true, stop - 1, 0.0) }
+    return Tap(true, u64(moved), sub - carry)
+}
+
+// ---- The surface of a plane and its corrections ----
+
+// Four corners given in the reference picture, and eight curves that correct them later.
+// `quad` gets the corners. Gives the position of the curves.
+fn surfaceInto(d: vector, v: u64, mut quad: u64[], mut s: vector) -> Result<u64> {
+    corners = projectdoc.get(d, v, "corners")
+    offsets = projectdoc.get(d, v, "offsets")
+    many = 0
+    if projectdoc.isList(d, offsets) { many = projectdoc.count(d, offsets) }
+    count = 0
+    if projectdoc.isList(d, corners) { count = projectdoc.count(d, corners) }
+    if count != 8 || many != 0 && many != 8 { return failure("pin.surface: expected four [x,y] pairs") }
+    for i in 0..8 {
+        x = projectdoc.number(d, projectdoc.item(d, corners, i), 0.0)
+        if !projectdoc.isNumber(d, projectdoc.item(d, corners, i)) || !(num.abs(x) <= 65536.0) {
+            return failure("pin.surface.corners[" + text(i / 2) + "]: expected coordinates in -65536..65536")
+        }
+        quad[i] = floatBits(projectdocfx.single(x))
+    }
+    if !commandspin.convex(quad) { return failure("pin.surface.corners: expected a strictly convex quad") }
+    curves = vector()
+    for axis in 0..many {
+        raw = projectdoc.item(d, offsets, axis)
+        name = "pin.surface.offsets[" + text(axis / 2) + "][" + text(axis % 2) + "]"
+        n = 0
+        if projectdoc.isList(d, raw) { n = projectdoc.count(d, raw) }
+        if n == 0 || n > 4096 { return failure(name + ": expected 1..4096 keys") }
+        last = i64(-1)
+        for i in 0..n {
+            key = projectdoc.item(d, raw, i)
+            frame = projectdoc.whole(d, projectdoc.get(d, key, "at"), -1)
+            if frame < 0 || frame > 2147483646 || frame <= last {
+                return failure(name + "[" + text(i) + "]: expected increasing absolute tracking frames")
+            }
+            last = frame
+            value = projectdoc.get(d, key, "value")
+            if !projectdoc.isNumber(d, value) || !(num.abs(projectdoc.number(d, value, 0.0)) <= 65536.0) {
+                return failure(name + "[" + text(i) + "]: expected -65536..65536 px")
+            }
+        }
+        push(mut curves, projecthostcurve.keysInto(d, raw, name, -65536.0, 65536.0, mut s)?)
+    }
+    at = s.len
+    push(mut s, curves.len)
+    for i in 0..curves.len {
+        push(mut s, i)
+        push(mut s, curves[i])
+    }
+    return success(at)
+}
+
+// The track around one frame. commandspin reads a whole track, and here that track is a
+// stretch of the scene, so the frame, the next one and the one that a loss holds are
+// copied into a track of three.
+fn window(s: vector, at: u64, frame: u64) -> u64[] {
+    pin = array(commandspin.HEAD + 3 * commandspin.KEY)
+    track = s[at + 10]
+    first = s[track + commandspin.FIRST]
+    i = frame - first
+    pin[commandspin.FIRST] = frame
+    pin[commandspin.END] = frame + 1
+    from = track + commandspin.HEAD + i * commandspin.KEY
+    for k in 0..commandspin.KEY { pin[commandspin.HEAD + k] = s[from + k] }
+    good = pin[commandspin.HEAD + commandspin.GOOD]
+    if good == i + 1 { pin[commandspin.HEAD + commandspin.GOOD] = 1 }
+    if good != 0 && good != i + 1 {
+        pin[commandspin.HEAD + commandspin.GOOD] = 3
+        held = track + commandspin.HEAD + (good - 1) * commandspin.KEY
+        for k in 0..commandspin.KEY { pin[commandspin.HEAD + 2 * commandspin.KEY + k] = s[held + k] }
+    }
+    if frame + 1 < s[track + commandspin.END] {
+        next = commandspin.HEAD + commandspin.KEY
+        for k in 0..commandspin.KEY { pin[next + k] = s[from + commandspin.KEY + k] }
+        if pin[next + commandspin.GOOD] == i + 2 { pin[next + commandspin.GOOD] = 2 } else { pin[next + commandspin.GOOD] = 0 }
+    }
+    return move pin
+}
+
+fn start(s: vector, at: u64) -> u64 { return s[s[at + 10] + commandspin.FIRST] }
+
+fn stop(s: vector, at: u64) -> u64 { return s[s[at + 10] + commandspin.END] }
+
+fn measured(s: vector, at: u64, frame: u64) -> bool {
+    if frame < start(s, at) || frame >= stop(s, at) { return false }
+    i = frame - start(s, at)
+    return s[s[at + 10] + commandspin.HEAD + i * commandspin.KEY + commandspin.GOOD] == i + 1
+}
+
+fn poseAt(s: vector, at: u64, frame: u64, part: f64, policy: commandspin.Policy, mut quad: u64[]) -> Result<commandspin.Pose> {
+    if frame < start(s, at) || frame >= stop(s, at) {
+        if policy == commandspin.Policy.Error { return failure("pin: invalid time at track frame " + text(frame)) }
+        return success(commandspin.hidden())
+    }
+    pin = window(s, at, frame)
+    r = commandspin.sample(pin, frame, part, policy, mut quad)
+    if r.ok {
+        p = r.value
+        if p.held { p.observation = start(s, at) + s[s[at + 10] + commandspin.HEAD + (frame - start(s, at)) * commandspin.KEY + commandspin.GOOD] - 1 }
+        return success(p)
+    }
+    name = "pin: track frame " + text(frame)
+    if pin[commandspin.HEAD] != 0 {
+        return failure(name + " lost (" + commandspin.lossName(track2d.Loss(pin[commandspin.HEAD])) + ")")
+    }
+    if pin[commandspin.HEAD + commandspin.GOOD] != 1 { return failure(name + " below min_confidence") }
+    return failure("pin: folded corners at track frame " + text(frame))
+}
+
+fn offset(s: vector, at: u64, curve: u64, p: commandspin.Pose) -> projecthostcurve.Sampled {
+    r = projecthostcurve.sampleKnots(s, s[s[at + 12] + 2 + 2 * curve], f64(p.observation), p.fraction)
+    r.value = projectdocfx.single(r.value)
+    return r
+}
+
+// Adds the corrections to the corners.
+fn correct(s: vector, at: u64, p: commandspin.Pose, mut quad: u64[]) {
+    for i in 0..s[s[at + 12]] {
+        axis = s[s[at + 12] + 1 + 2 * i]
+        o = offset(s, at, i, p)
+        quad[axis] = floatBits(fromBits(quad[axis]) + o.value)
+    }
+}
+
+// The step along the edge from corner `i`, on the axis `k`.
+fn edge(quad: u64[], i: u64, k: u64) -> f64 {
+    return fromBits(quad[(i + 1) % 4 * 2 + k]) - fromBits(quad[i % 4 * 2 + k])
+}
+
+fn turnOf(a: u64[], i: u64, b: u64[], j: u64) -> f64 {
+    return edge(a, i, 0) * edge(b, j, 1) - edge(a, i, 1) * edge(b, j, 0)
+}
+
+// Two convex shapes can collapse on the way from one to the other. The turn between two
+// edges that move along lines is a(1-t)^2 + b*t*(1-t) + c*t^2. With ends of one sign it
+// reaches zero only when the middle term opposes them and b^2 >= 4ac. A corner may leave
+// its line by `radius`.
+fn folds(x: u64[], y: u64[], radius: f64) -> bool {
+    for i in 0..4 {
+        j = (i + 1) % 4
+        sign = 1.0
+        if turnOf(x, i, x, j) < 0.0 { sign = -1.0 }
+        e = num.max(num.abs(edge(x, i, 0)) + num.abs(edge(x, i, 1)), num.abs(edge(y, i, 0)) + num.abs(edge(y, i, 1)))
+        f = num.max(num.abs(edge(x, j, 0)) + num.abs(edge(x, j, 1)), num.abs(edge(y, j, 0)) + num.abs(edge(y, j, 1)))
+        margin = 2.0 * radius * (e + f + 4.0 * radius)
+        a = sign * turnOf(x, i, x, j) - margin
+        b = sign * (turnOf(x, i, y, j) + turnOf(y, i, x, j)) - 2.0 * margin
+        c = sign * turnOf(y, i, y, j) - margin
+        if a <= 0.0 || c <= 0.0 || b < 0.0 && b * b >= 4.0 * a * c { return true }
+    }
+    return false
+}
+
+// Lines and holds go straight from one pose to the other. For eased curves the way off
+// that line is bounded by their range, and a stretch is halved only when that bound says
+// nothing. What cannot be proven is refused.
+fn checkSurface(s: vector, at: u64, a: commandspin.Pose, quadA: u64[], b: commandspin.Pose, quadB: u64[], depth: u64) -> Result<bool> {
+    x = array(8)
+    y = array(8)
+    for i in 0..8 {
+        x[i] = quadA[i]
+        y[i] = quadB[i]
+    }
+    correct(s, at, a, mut x)
+    correct(s, at, b, mut y)
+    frame = text(a.observation)
+    if !commandspin.convex(x) || !commandspin.convex(y) || turnOf(quadA, 0, quadA, 1) * turnOf(x, 0, x, 1) <= 0.0 {
+        return failure("pin.surface: invalid corrected quad at track frame " + frame)
+    }
+    radius = 0.0
+    for i in 0..s[s[at + 12]] {
+        low = offset(s, at, i, a)
+        if low.eased {
+            high = offset(s, at, i, b)
+            radius = num.max(radius, num.abs(high.value - low.value))
+        }
+    }
+    if !folds(x, y, radius) { return success(true) }
+    if radius == 0.0 || depth == 0 {
+        return failure("pin.surface: corners may fold between track frames " + frame + " and " + text(a.observation + 1))
+    }
+    quad = array(8)
+    middle = poseAt(s, at, a.observation, (a.fraction + b.fraction) * 0.5, commandspin.Policy.Error, mut quad)?
+    checkSurface(s, at, a, quadA, middle, quad, depth - 1)?
+    return checkSurface(s, at, middle, quad, b, quadB, depth - 1)
+}
+
+fn corrected(s: vector, at: u64) -> bool { return s[s[at + 12]] > 0 }
+
+fn checkInterval(s: vector, at: u64, frame: u64, low: f64, high: f64) -> Result<bool> {
+    x = array(8)
+    y = array(8)
+    a = poseAt(s, at, frame, low, commandspin.Policy.Error, mut x)?
+    // The end belongs to the same key. A missing next observation keeps this pose up to
+    // the cut and does not spoil the clip before it.
+    b = poseAt(s, at, frame, high, commandspin.Policy.Error, mut y)?
+    if folds(x, y, 0.0) {
+        return failure("pin: corners fold between track frames " + text(frame) + " and " + text(frame + 1))
+    }
+    if corrected(s, at) { return checkSurface(s, at, a, x, b, y, 8) }
+    return success(true)
+}
+
+// Checks what the clip shows of the track, or the exposure around each chosen picture.
+fn preflight(s: vector, at: u64) -> Result<bool> {
+    policy = policy(s, at)
+    strict = policy == commandspin.Policy.Error
+    quad = array(8)
+    if s[at + 9] != 0 {
+        radius = fromBits(s[at + 8]) * 0.5
+        for i in 0..s[s[at + 9]] {
+            frame = s[s[at + 9] + 1 + i]
+            r = poseAt(s, at, frame, 0.0, policy, mut quad)
+            if !r.ok {
+                if strict { return failure(r.error) }
+                continue
+            }
+            p = r.value
+            if !p.shown { continue }
+            if radius == 0.0 || p.held {
+                if corrected(s, at) { checkSurface(s, at, p, quad, p, quad, 0)? }
+                continue
+            }
+            if frame > start(s, at) && measured(s, at, frame - 1) { checkInterval(s, at, frame - 1, 1.0 - radius, 1.0)? }
+            checkInterval(s, at, frame, 0.0, radius)?
+        }
+        return success(true)
+    }
+    first = position(s, at, 0.0)
+    end = position(s, at, f64(s[at + 2]))
+    last = end.frame
+    if end.part > 0.0 { last = last + 1 }
+    from = i64(start(s, at))
+    to = i64(stop(s, at))
+    if strict && (first.frame < from || last > to) {
+        return failure("pin: visible clip needs track frames [" + signed(first.frame) + ", " + signed(last) + "), available [" + text(start(s, at)) + ", " + text(stop(s, at)) + ")")
+    }
+    if first.frame > from { from = first.frame }
+    if last < to { to = last }
+    if to <= from { return success(true) }
+    for frame in u64(from)..u64(to) {
+        low = 0.0
+        high = 1.0
+        if i64(frame) == first.frame { low = first.part }
+        if i64(frame) == end.frame { high = end.part }
+        // A gap that is hidden has no geometry. A pose held from before this trim still
+        // needs its last good shape checked.
+        if !strict {
+            r = poseAt(s, at, frame, 0.0, policy, mut quad)
+            if !r.ok { continue }
+            p = r.value
+            if !p.shown { continue }
+            if p.held {
+                if corrected(s, at) { checkSurface(s, at, p, quad, p, quad, 0)? }
+                continue
+            }
+        }
+        checkInterval(s, at, frame, low, high)?
+    }
+    return success(true)
+}
+
+fn signed(n: i64) -> string {
+    if n < 0 { return "-" + text(u64(i64(0) - n)) }
+    return text(u64(n))
+}
+
+fn planeInto(d: vector, v: u64, rateNum: u64, rateDen: u64, duration: u64, mut s: vector) -> Result<u64> {
+    at = clockInto(d, v, rateNum, rateDen, duration, PLANE, mut s)?
+    for i in 0..3 { push(mut s, 0) }
+    patch = projectdoc.get(d, v, "clone_patch")
+    surface = projectdoc.get(d, v, "surface")
+    clone = commandspin.noClone()
+    if patch > projectdoc.NULL {
+        if s[at + 9] == 0 { return failure("pin.clone: bind to displayed movie pictures") }
+        clone = commandspin.Clone(projectdoc.getNumber(d, patch, "dx", 0.0), projectdoc.getNumber(d, patch, "dy", 0.0), projectdoc.getNumber(d, patch, "smooth", 0.0))
+    }
+    given = 0
+    if surface > projectdoc.NULL { given = 8 }
+    corners = array(given)
+    if given > 0 {
+        s[at + 12] = surfaceInto(d, surface, mut corners, mut s)?
+    } else {
+        s[at + 12] = s.len
+        push(mut s, 0)
+    }
+    path = projectdoc.getText(d, v, "path")
+    track = vector()
+    r = readTrack(path, projectdoc.getNumber(d, v, "min_confidence", 0.0), corners, clone, mut track)
+    if !r.ok { return failure("pin.path '" + path + "': " + r.error) }
+    s[at + 10] = s.len
+    s[at + 11] = track.len
+    for w in track { push(mut s, w) }
+    if policy(s, at) == commandspin.Policy.Error || surface > projectdoc.NULL || patch > projectdoc.NULL { preflight(s, at)? }
+    return success(at)
+}
+
+fn readTrack(path: string, least: f64, corners: u64[], clone: commandspin.Clone, mut track: vector) -> Result<bool> {
+    doc = commandspin.read(path)?
+    return commandspin.parse(doc, least, corners, clone, mut track)
+}
+
+// ---- project/host/project_surface.blood ----
+
+fn clothInto(d: vector, v: u64, mesh: u64, rateNum: u64, rateDen: u64, duration: u64, words: u64, mut s: vector) -> Result<u64> {
+    first = projecthostclock.natural(d, mesh, "first", 0)
+    list = projectdoc.get(d, mesh, "offsets")
+    n = 0
+    if projectdoc.isList(d, list) { n = projectdoc.count(d, list) }
+    if projectdoc.get(d, v, "surface") > projectdoc.NULL || projectdoc.get(d, v, "clone_patch") > projectdoc.NULL || first > 2147483645 || n < 2 || n > 10000 || first + n > 2147483647 {
+        return failure("pin: expected a single mesh with 2..10000 observations")
+    }
+    at = clockInto(d, v, rateNum, rateDen, duration, CLOTH, mut s)?
+    policy = policy(s, at)
+    begin = position(s, at, 0.0)
+    last = position(s, at, f64(duration))
+    end = last.frame
+    if last.part > 0.0 { end = end + 1 }
+    error = policy == commandspin.Policy.Error
+    strict = error && s[at + 9] == 0
+    if strict && (begin.frame < i64(first) || end > i64(first + n)) {
+        return failure("pin: visible clip needs mesh frames [" + signed(begin.frame) + ", " + signed(end) + ")")
+    }
+    if error && s[at + 9] != 0 {
+        for i in 0..s[s[at + 9]] {
+            frame = s[s[at + 9] + 1 + i]
+            if frame < first || frame - first >= n { return failure("pin: missing mesh frame " + text(frame)) }
+            if projectdoc.whole(d, projectdoc.item(d, list, frame - first), -1) < 0 { return failure("pin: lost or weak mesh at frame " + text(frame)) }
+        }
+    }
+    keys = vector()
+    previous = 0
+    for i in 0..n {
+        frame = first + i
+        a = projectdoc.whole(d, projectdoc.item(d, list, i), -2)
+        if a < -1 || a >= i64(words) { return failure("pin: grid offset outside the surface bank at frame " + text(frame)) }
+        if a < 0 {
+            if strict && i64(frame) >= begin.frame && i64(frame) < end { return failure("pin: lost or weak mesh at frame " + text(frame)) }
+            held = 0
+            if policy == commandspin.Policy.Hold { held = previous }
+            push(mut keys, held)
+            push(mut keys, held)
+            continue
+        }
+        previous = u64(a) + 1
+        b = previous
+        if i + 1 < n {
+            next = projectdoc.whole(d, projectdoc.item(d, list, i + 1), -1)
+            if next >= 0 { b = u64(next) + 1 }
+        }
+        push(mut keys, previous)
+        push(mut keys, b)
+    }
+    push(mut s, first)
+    push(mut s, 0)
+    push(mut s, projecthostclock.natural(d, mesh, "finish", 0))
+    push(mut s, floatBits(projectdoc.getNumber(d, mesh, "strength", 0.0)))
+    push(mut s, floatBits(projectdoc.getNumber(d, mesh, "light", 0.0)))
+    push(mut s, floatBits(projectdoc.getNumber(d, mesh, "scale", 0.0)))
+    s[at + 11] = s.len
+    push(mut s, n)
+    for w in keys { push(mut s, w) }
+    return success(at)
+}
+
+// Compiles the pin `v` of a clip. `words` is the length of the bank of grids.
+fn bindingInto(d: vector, v: u64, rateNum: u64, rateDen: u64, duration: u64, words: u64, mut s: vector) -> Result<u64> {
+    mesh = projectdoc.get(d, v, "mesh")
+    if mesh > projectdoc.NULL { return clothInto(d, v, mesh, rateNum, rateDen, duration, words, mut s) }
+    return planeInto(d, v, rateNum, rateDen, duration, mut s)
+}
+
+// The warp of `source` at a moment of a frame of the clip, as an effect of
+// packages/effect. False when the clip is not to be seen.
+fn sampleTap(s: vector, at: u64, whole: u64, phase: f64, source: shape.Box, mut fx: u64[]) -> bool {
+    if s[at] == CLOTH { return clothTap(s, at, whole, phase, source, mut fx) }
+    t = tap(s, at, whole, phase, start(s, at), stop(s, at))
+    if !t.shown { return false }
+    // A tap after the centre already holds before a gap. One before it may not replace
+    // what the policy says about the centre by the key before.
+    if fromBits(s[at + 8]) > 0.0 && phase < 0.0 && t.part > 0.0 && t.frame + 1 < stop(s, at) {
+        if !measured(s, at, t.frame) || !measured(s, at, t.frame + 1) { return warp(s, at, t.frame + 1, 0.0, source, mut fx) }
+    }
+    return warp(s, at, t.frame, t.part, source, mut fx)
+}
+
+fn warp(s: vector, at: u64, frame: u64, part: f64, source: shape.Box, mut fx: u64[]) -> bool {
+    quad = array(8)
+    r = poseAt(s, at, frame, part, policy(s, at), mut quad)
+    if !r.ok { return false }
+    p = r.value
+    if !p.shown { return false }
+    correct(s, at, p, mut quad)
+    record = commandspin.effect(quad, source)
+    for i in 0..fx.len { fx[i] = record[i] }
+    return true
+}
+
+fn clothTap(s: vector, at: u64, whole: u64, phase: f64, source: shape.Box, mut fx: u64[]) -> bool {
+    first = s[at + 10]
+    keys = s[at + 11]
+    n = s[keys]
+    t = tap(s, at, whole, phase, first, first + n)
+    if !t.shown { return false }
+    key = keys + 1 + 2 * (t.frame - first)
+    a = s[key]
+    b = s[key + 1]
+    // Two equal grids mean that nothing can be interpolated here. A tap before the centre
+    // then goes by the policy of the centre.
+    if fromBits(s[at + 8]) > 0.0 && phase < 0.0 && t.part > 0.0 && a == b && t.frame + 1 < first + n {
+        a = s[key + 2]
+        b = a
+    }
+    if a == 0 { return false }
+    record = effect.surfaceGridFx(source, a - 1, b - 1, projectdocfx.single(t.part))
+    if s[at + 12] <= u64(effect.Finish.Foil) {
+        effect.finishPrint(mut record, effect.Finish(s[at + 12]), fromBits(s[at + 13]), fromBits(s[at + 14]), fromBits(s[at + 15]))
+    }
+    for i in 0..fx.len { fx[i] = record[i] }
+    return true
+}
+
+fn isCloth(s: vector, at: u64) -> bool { return s[at] == CLOTH }
+
+// Checks a bank of grids and puts it into `grids`. A list of numbers: each record as
+// packages/effect keeps it, which is also how upstream's shader reads it.
+fn bankInto(d: vector, list: u64, mut grids: vector) -> Result<bool> {
+    n = projectdoc.count(d, list)
+    if n > 16777216 { return failure("surface grids exceed 16777216 words") }
+    raw = vector()
+    for i in 0..n { push(mut raw, floatBits(projectdocfx.single(projectdoc.number(d, projectdoc.item(d, list, i), 0.0)))) }
+    at = 0
+    while at < n {
+        head = fromBits(raw[at])
+        cloth = head == -1.0 || head == -3.0
+        folded = head == -2.0 || head == -3.0
+        g = at
+        if cloth { g = at + 8 }
+        if head == -2.0 { g = at + 1 }
+        if g + 2 > n { return failure("truncated surface grid") }
+        cols = side(raw[g])
+        rows = side(raw[g + 1])
+        if cols == 0 || rows == 0 { return failure("expected 2..17 columns and rows in surface grid") }
+        points = array(2 * cols * rows)
+        end = g + 2 + points.len
+        many = 0
+        if folded { many = cols * rows }
+        depths = array(many)
+        if !copied(raw, g + 2, mut points) || !copied(raw, end, mut depths) { return failure("truncated surface grid") }
+        end = end + many
+        if cloth {
+            axis = side(raw[at + 1])
+            fine = side(raw[at + 7])
+            if axis < 9 || axis > 129 { return failure("invalid cloth axis") }
+            if fine <= axis || fine > 513 { return failure("invalid dense height axis") }
+            fields = array(6 * axis * axis)
+            pairs = array(fine * fine)
+            if !copied(raw, end, mut fields) || !copied(raw, end + fields.len, mut pairs) { return failure("truncated surface grid") }
+            end = end + fields.len + pairs.len
+            kind = effect.Cloth(fromBits(raw[at + 2]), fromBits(raw[at + 3]), fromBits(raw[at + 4]), fromBits(raw[at + 5]), fromBits(raw[at + 6]))
+            effect.addCloth(mut grids, kind, cols, rows, points, depths, axis, fields, fine, pairs)?
+        } else if folded { effect.addFolded(mut grids, cols, rows, points, depths)? } else { effect.addGrid(mut grids, cols, rows, points)? }
+        at = end
+    }
+    return success(true)
+}
+
+// A small whole number of a bank, or 0.
+fn side(bits: u64) -> u64 {
+    x = fromBits(bits)
+    if !(x >= 0.0 && x <= 513.0) || x != num.floor(x) { return 0 }
+    return u64(x)
+}
+
+// Copies words `at` and on. False when the bank ends before that.
+fn copied(raw: vector, at: u64, mut out: u64[]) -> bool {
+    if at + out.len > raw.len { return false }
+    for i in 0..out.len { out[i] = raw[at + i] }
+    return true
+}

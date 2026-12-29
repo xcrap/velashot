@@ -1,0 +1,798 @@
+import host
+import linalg
+import mediafolder
+import projectdoc
+import projectdoccheck
+import projectdocpath
+import projectdocramp
+import projectdocsave
+import projectdocvalid
+import projectmediacache
+import projectmediaout
+import projectmediapictures
+
+// `project conform`: an FFV1 recording in Matroska as a ProRes movie that macOS plays, with
+// the same pictures at the same times and the same sound. Ported from Bloodshot's
+// src/project/media/conform.blood, conform_media.blood and conform_plan.blood.
+//
+//     command(args)                       the command, without its verb
+//     convert(mut d, source, out, grid)   writes `out`, which must not exist, and gives the
+//                                         facts of the reply. `grid` is a rate, or "" to
+//                                         keep the times of the source
+//     needed(d, record)                   whether a source has to be converted to be shown
+//     conformed(mut d, record, cache)     the path to read for a source: its own, or that of
+//                                         a converted copy in the folder `cache`
+//
+// Recorders write whole milliseconds. With a grid every time has to be the one that the rate
+// gives when it is rounded, and the movie gets the exact times back. Nothing is guessed: a
+// source that does not fit is refused, and the movie is compared with its source, picture by
+// picture and sample by sample, before it gets its name. Colors, size and turn stay as they
+// are.
+
+const MOST = 16384
+const TAG = "motion_source_clock"
+const MOST_INPUT = 536870912
+const MOST_OUTPUT = 4294967296
+const VERSION = 1
+const FIELDS = "stream=codec_type,codec_name,codec_tag_string,time_base,start_pts,duration_ts,width,height,pix_fmt,field_order,sample_aspect_ratio,color_transfer,color_range,avg_frame_rate,r_frame_rate,channels,sample_rate:stream_disposition=attached_pic:stream_tags=duration,rotate:stream_side_data=displaymatrix,rotation:format=format_name:format_tags=motion_source_clock"
+
+struct Sound {
+    has: bool
+    rate: i64
+    channels: i64
+    first: i64
+    low: i64
+    high: i64
+    delay: i64
+    decoded: i64
+}
+
+// The times of the pictures are in a vector beside it.
+struct Target {
+    scale: i64
+    end: i64
+    filter: string
+}
+
+// ---- members of what ffprobe says ----
+
+fn bad(key: string) -> string {
+    return projectdoc.trouble("invalid_media", "input", "Missing or inconsistent metadata: " + key, "")
+}
+
+fn need(ok: bool, code: string, field: string, message: string) -> Result<bool> {
+    if !ok { return failure(projectdoc.trouble(code, field, message, "")) }
+    return success(true)
+}
+
+fn member(d: vector, v: u64, key: string) -> Result<u64> {
+    x = projectdoc.get(d, v, key)
+    if x == projectdoc.NONE { return failure(bad("'" + key + "'")) }
+    return success(x)
+}
+
+fn words(d: vector, v: u64, key: string) -> Result {
+    x = member(d, v, key)?
+    if !projectdoc.isText(d, x) { return failure(bad("'" + key + "'")) }
+    return success(projectdoc.textOf(d, x))
+}
+
+fn whole(d: vector, v: u64, key: string) -> Result<i64> {
+    x = member(d, v, key)?
+    if !projectdoc.isNumber(d, x) && !projectdoc.isText(d, x) { return failure(bad("'" + key + "'")) }
+    n = projectdocramp.jsonInt(d, x)
+    if !n.ok { return failure(bad("'" + key + "'")) }
+    return n
+}
+
+// Whether a member is one of some words. A missing one counts as `other`.
+fn oneOf(d: vector, v: u64, key: string, other: string, allowed: string) -> bool {
+    x = projectdoc.get(d, v, key)
+    said = other
+    if x != projectdoc.NONE {
+        if !projectdoc.isText(d, x) { return false }
+        said = projectdoc.textOf(d, x)
+    }
+    names = stringVector()
+    projectdoccheck.eachName(allowed, mut names)
+    for n in names { if n == said { return true } }
+    return false
+}
+
+fn run(command: string, code: string) -> Result {
+    said = host.ask(command)
+    if !said.ok { return failure(projectdoc.trouble(code, "input", said.error, "")) }
+    return said
+}
+
+fn probe(mut d: vector, path: string, extra: string, output: bool) -> Result<u64> {
+    command = "ffprobe\n-v\nerror\n-protocol_whitelist\nfile\n"
+    if !output { command = command + "-format_whitelist\nmatroska,webm\n" }
+    return projectdoc.parse(mut d, run(command + extra + "\n-of\njson\n" + path, "probe_failed")?)
+}
+
+// The streams of a file: video, sound or NONE, and the format.
+struct Streams {
+    video: u64
+    audio: u64
+    format: u64
+}
+
+fn streams(mut d: vector, path: string, output: bool) -> Result<Streams> {
+    said = probe(mut d, path, "-show_entries\n" + FIELDS, output)?
+    list = member(d, said, "streams")?
+    if !projectdoc.isList(d, list) { return failure(bad("'streams'")) }
+    video = projectdoc.NONE
+    audio = projectdoc.NONE
+    videos = 0
+    audios = 0
+    for i in 0..projectdoc.count(d, list) {
+        s = projectdoc.item(d, list, i)
+        kind = words(d, s, "codec_type")?
+        if kind == "video" {
+            if videos == 0 { video = s }
+            videos = videos + 1
+        } else if kind == "audio" {
+            if audios == 0 { audio = s }
+            audios = audios + 1
+        }
+    }
+    ok = videos == 1 && audios <= 1 && projectdoc.count(d, list) == 1 + audios
+    if ok { ok = !projectdoc.truthy(d, projectdoc.get(d, member(d, video, "disposition")?, "attached_pic")) }
+    need(ok, "unsupported_streams", "input", "Expected one video, at most one audio track, no auxiliary tracks")?
+    return success(Streams(video, audio, member(d, said, "format")?))
+}
+
+// ---- turns ----
+
+fn matrixOf(raw: string, mut out: vector) -> Result<bool> {
+    lines = stringVector()
+    split(raw, 10, mut lines)
+    for line in lines {
+        colon = line.len
+        next = line.len
+        for i in 0..line.len {
+            if line[i] == ':' { if colon == line.len { colon = i } else if next == line.len { next = i } }
+        }
+        if colon < line.len {
+            numbers = stringVector()
+            split(projectdocpath.cut(line, colon + 1, next), 32, mut numbers)
+            for word in numbers {
+                w = projectdocramp.trimmed(word)
+                if w != "" { push(mut out, u64(projectdocramp.pyInt(w)?)) }
+            }
+        }
+    }
+    return success(true)
+}
+
+fn split(s: string, mark: u64, mut out: stringVector) {
+    from = 0
+    for i in 0..s.len {
+        if s[i] == mark {
+            push(mut out, projectdocpath.cut(s, from, i))
+            from = i + 1
+        }
+    }
+    push(mut out, projectdocpath.cut(s, from, s.len))
+}
+
+fn turnOf(n: i64) -> i64 {
+    r = n % 360
+    if r < 0 { return r + 360 }
+    return r
+}
+
+// How far a picture is turned against the clock. Only quarter turns pass.
+fn orientation(d: vector, v: u64) -> Result<i64> {
+    list = projectdoc.get(d, v, "side_data_list")
+    found = projectdoc.NONE
+    count = 0
+    if projectdoc.isList(d, list) {
+        for i in 0..projectdoc.count(d, list) {
+            side = projectdoc.item(d, list, i)
+            if projectdoc.isMap(d, side) && projectdoc.has(d, side, "displaymatrix") {
+                found = side
+                count = count + 1
+            }
+        }
+    }
+    need(count <= 1, "unsupported_transform", "input", "Multiple display matrices")?
+    turn = i64(0)
+    if count == 1 {
+        got = vector()
+        matrixOf(words(d, found, "displaymatrix")?, mut got)?
+        said = projectdoc.get(d, found, "rotation")
+        if projectdoc.isNumber(d, said) || projectdoc.isText(d, said) {
+            n = projectdocramp.jsonInt(d, said)
+            if n.ok { turn = turnOf(n.value) }
+        }
+        c = i64(0)
+        s = i64(0)
+        if turn == 0 { c = i64(65536) } else if turn == 90 { s = i64(65536) } else if turn == 180 { c = -65536 } else if turn == 270 { s = -65536 } else {
+            return failure(projectdoc.trouble("unsupported_transform", "input", "Only pure quarter turns can be passed through", ""))
+        }
+        want = vector()
+        push(mut want, u64(c))
+        push(mut want, u64(i64(0) - s))
+        push(mut want, 0)
+        push(mut want, u64(s))
+        push(mut want, u64(c))
+        push(mut want, 0)
+        push(mut want, 0)
+        push(mut want, 0)
+        push(mut want, 1073741824)
+        same = got.len == 9
+        if same { for i in 0..9 { if got[i] != want[i] { same = false } } }
+        need(same, "unsupported_transform", "input", "Refusing mirror, scale, shear or translation")?
+    }
+    tags = projectdoc.get(d, v, "tags")
+    if projectdoc.isMap(d, tags) {
+        for i in 0..projectdoc.count(d, tags) {
+            if projectdocvalid.lower(projectdoc.keyOf(d, tags, i)) == "rotate" {
+                q = projectdocramp.jsonRatio(d, projectdoc.valueOf(d, tags, i))?
+                same = q.bottom == 1
+                if same { same = turnOf(q.top) == turn }
+                need(same, "unsupported_transform", "input", "Ambiguous rotation tag")?
+            }
+        }
+    }
+    return success(turn)
+}
+
+// ---- the pictures of the source ----
+
+fn overflow() -> string {
+    return projectdoc.broken("rational overflow")
+}
+
+fn flagsOk(raw: string) -> bool {
+    from = 0
+    to = raw.len
+    while from < to && raw[from] == '_' { from = from + 1 }
+    while to > from && raw[to - 1] == '_' { to = to - 1 }
+    return from == to || (to == from + 1 && raw[from] == 'K')
+}
+
+// "00:00:01.250000000" in milliseconds.
+fn endOf(d: vector, v: u64) -> Result<linalg.Ratio> {
+    said = projectdoc.get(d, projectdoc.get(d, v, "tags"), "DURATION")
+    tag = ""
+    if projectdoc.isText(d, said) { tag = projectdoc.textOf(d, said) } else if !projectdoc.isNothing(said) { return failure(bad("'DURATION'")) }
+    parts = stringVector()
+    split(tag, 58, mut parts)
+    shape = parts.len == 3
+    if shape {
+        h = parts[0]
+        m = parts[1]
+        s = parts[2]
+        shape = projectdoccheck.digitsOnly(h, 0, h.len) && m.len == 2 && projectdoccheck.digitsOnly(m, 0, 2) && s.len >= 2
+        if shape { shape = projectdoccheck.digitsOnly(s, 0, 2) }
+        if shape && s.len > 2 { shape = s[2] == '.' && s.len >= 4 && projectdoccheck.digitsOnly(s, 3, s.len) }
+    }
+    need(shape, "unknown_video_end", "input", "Need an explicit video end, not the overall audio/container duration")?
+    long = projectdoc.trouble("unknown_video_end", "input", "Invalid or nonintegral video end, or longer than 300 seconds", "")
+    hours = projectdocramp.pyInt(parts[0])
+    if !hours.ok { return failure(long) }
+    if hours.value != 0 { return failure(long) }
+    minutes = projectdocramp.pyInt(parts[1])?
+    seconds = linalg.parseRatio(parts[2])
+    if !seconds.ok { return failure(long) }
+    sum = linalg.ratioSum(projectdoccheck.whole(minutes * 60), seconds.value)
+    if !sum.ok { return failure(overflow()) }
+    ms = linalg.ratioProduct(sum.value, projectdoccheck.whole(1000))
+    if !ms.ok { return failure(overflow()) }
+    q = ms.value
+    if q.bottom != 1 || q.top > 300000 { return failure(long) }
+    return success(q)
+}
+
+// Fills the times of the pictures and what each packet says of its length, as nodes, and
+// gives the end, all in milliseconds.
+fn table(mut d: vector, path: string, v: u64, mut pts: vector, mut lengths: vector) -> Result<i64> {
+    need(words(d, v, "codec_name")? == "ffv1" && words(d, v, "time_base")? == "1/1000", "unsupported_source", "input", "Expected millisecond FFV1 Matroska")?
+    w = whole(d, v, "width")?
+    h = whole(d, v, "height")?
+    pixels = words(d, v, "pix_fmt")?
+    shape = w % 2 == 0 && h % 2 == 0 && w >= 16 && w <= 4096 && h >= 16 && h <= 4096
+    shape = shape && oneOf(d, v, "sample_aspect_ratio", "1:1", "1:1 N/A") && oneOf(d, v, "field_order", "progressive", "progressive unknown")
+    need(shape, "unsupported_geometry", "input", "Expected even, square-pixel progressive video")?
+    known = oneOf(d, v, "pix_fmt", "", "gray yuv420p yuv422p yuv420p10le yuv422p10le") && oneOf(d, v, "color_transfer", "unknown", "unknown bt709 smpte170m")
+    known = known && (pixels == "gray" || oneOf(d, v, "color_range", "tv", "tv"))
+    need(known, "unsupported_format", "input", "Expected SDR gray or limited-range 4:2:0/4:2:2 without alpha")?
+    said = probe(mut d, path, "-select_streams\nv:0\n-read_intervals\n%+#16385\n-show_entries\npacket=pts,duration,flags:frame=pts,width,height,pix_fmt,interlaced_frame", false)?
+    rows = member(d, said, "packets_and_frames")?
+    if !projectdoc.isList(d, rows) { return failure(bad("'packets_and_frames'")) }
+    packets = vector()
+    frames = vector()
+    for i in 0..projectdoc.count(d, rows) {
+        row = projectdoc.item(d, rows, i)
+        kind = words(d, row, "type")?
+        if kind == "packet" { push(mut packets, row) } else if kind == "frame" { push(mut frames, row) }
+    }
+    need(frames.len > 0 && frames.len <= MOST && frames.len == packets.len, "picture_count", "input", "Expected one decoded picture per packet, at most 16384")?
+    for p in packets {
+        push(mut pts, u64(whole(d, p, "pts")?))
+        length = projectdoc.get(d, p, "duration")
+        if length == projectdoc.NONE { length = projectdoc.NULL }
+        push(mut lengths, length)
+    }
+    settled = pts[0] == 0
+    if settled { settled = whole(d, v, "start_pts")? == 0 }
+    if !settled {
+        return failure(projectdoc.trouble("nonzero_origin", "input", "Metal erases a leading empty edit; refusing to silently rebase", "{\"first_ms\":" + text(i64(pts[0])) + "}"))
+    }
+    ok = true
+    for i in 1..pts.len { if i64(pts[i]) <= i64(pts[i - 1]) { ok = false } }
+    if ok {
+        for i in 0..frames.len {
+            f = frames[i]
+            ok = whole(d, f, "pts")? == i64(pts[i]) && whole(d, f, "width")? == w && whole(d, f, "height")? == h
+            ok = ok && words(d, f, "pix_fmt")? == pixels && whole(d, f, "interlaced_frame")? == 0 && flagsOk(words(d, packets[i], "flags")?)
+            if !ok { break }
+        }
+    }
+    need(ok, "invalid_timeline", "input", "Missing, reordered, discarded or incompatible picture")?
+    end = endOf(d, v)?
+    need(i64(pts[pts.len - 1]) < end.top, "unknown_video_end", "input", "Invalid or nonintegral video end, or longer than 300 seconds")?
+    return success(end.top)
+}
+
+// ---- the clock of the movie ----
+
+fn rateIn(d: vector, v: u64, key: string) -> Result<linalg.Ratio> {
+    missing = projectdoc.trouble("unproven_grid", "grid", "Missing video rate; use --preserve-pts", "")
+    x = projectdoc.get(d, v, key)
+    if x == projectdoc.NONE { return failure(missing) }
+    if projectdoc.isInt(d, x) { return success(projectdoccheck.whole(projectdoc.whole(d, x, 0))) }
+    if !projectdoc.isText(d, x) { return failure(bad("argument should be a string or a Rational instance")) }
+    q = linalg.parseRatio(projectdoc.textOf(d, x))
+    if !q.ok { return failure(missing) }
+    return q
+}
+
+fn equalRatio(a: linalg.Ratio, b: linalg.Ratio) -> bool {
+    return a.top == b.top && a.bottom == b.bottom
+}
+
+fn unfit(field: string, message: string, i: u64, actual: string, expected: i64) -> string {
+    return projectdoc.trouble("unproven_grid", field, message, "{\"ordinal\":" + text(i) + ",\"actual_ms\":" + actual + ",\"expected_ms\":" + text(expected) + "}")
+}
+
+// Checks that all times are those of the rate `g`, rounded to milliseconds.
+fn proven(mut d: vector, g: linalg.Ratio, v: u64, pts: vector, end: i64, lengths: vector) -> Result<bool> {
+    declared = rateIn(d, v, "avg_frame_rate")?
+    nominal = rateIn(d, v, "r_frame_rate")?
+    need(declared.top > 0 && equalRatio(declared, nominal), "unproven_grid", "input", "No consistent rate; use --preserve-pts")?
+    period = linalg.Ratio(declared.bottom, declared.top)
+    // A recorder that writes 29.97 means 30000/1001, whose period it had to shorten.
+    ntsc = linalg.ratio(1001, i64(1000) * linalg.ratioRound(g))
+    if !ntsc.ok { return failure(overflow()) }
+    near = linalg.limitDenominator(ntsc.value, 30000)
+    if !near.ok { return failure(overflow()) }
+    if equalRatio(period, near.value) { period = ntsc.value }
+    same = equalRatio(g, declared)
+    if !same {
+        one = linalg.ratioProduct(g, period)
+        if !one.ok { return failure(overflow()) }
+        same = projectdoccheck.isOne(one.value)
+    }
+    if !same {
+        return failure(projectdoc.trouble("grid_mismatch", "grid", "Requested clock differs from source", "{\"declared\":\"" + linalg.ratioText(declared) + "\"}"))
+    }
+    step = linalg.ratioProduct(period, projectdoccheck.whole(1000))
+    if !step.ok { return failure(overflow()) }
+    ms = step.value
+    need(i64(pts.len) >= ms.bottom, "unproven_grid", "input", "Less than one rounding cycle; use --preserve-pts")?
+    length = linalg.ratioTrunc(ms)
+    for i in 0..pts.len + 1 {
+        value = end
+        if i < pts.len { value = i64(pts[i]) }
+        exact = linalg.ratioProduct(ms, projectdoccheck.whole(i64(i)))
+        if !exact.ok { return failure(overflow()) }
+        up = linalg.ratioSum(exact.value, linalg.Ratio(1, 2))
+        if !up.ok { return failure(overflow()) }
+        expected = linalg.ratioFloor(up.value)
+        place = linalg.ratioQuotient(projectdoccheck.whole(i64(i) * 1000), g)
+        if !place.ok { return failure(overflow()) }
+        miss = linalg.ratioDifference(projectdoccheck.whole(value), place.value)
+        if !miss.ok { return failure(overflow()) }
+        if value != expected || linalg.ratioCompare(linalg.ratioAbs(miss.value)?, projectdoccheck.whole(1)) >= 0 {
+            field = "pts"
+            if i == pts.len { field = "end" }
+            return failure(unfit(field, "Timestamp does not fit the grid; use --preserve-pts", i, text(value), expected))
+        }
+        if i < pts.len {
+            if !projectdoc.isWhole(d, lengths[i]) || projectdoc.whole(d, lengths[i], 0) != length {
+                said = projectdoc.encode(d, lengths[i])?
+                return failure(unfit("duration", "Packet duration does not fit the grid; use --preserve-pts", i, said, length))
+            }
+        }
+    }
+    return success(true)
+}
+
+// The ticks a second and the times of the movie. A grid of 0/1 keeps those of the source.
+fn target(mut d: vector, grid: linalg.Ratio, v: u64, pts: vector, end: i64, lengths: vector, mut times: vector) -> Result<Target> {
+    n = pts.len
+    if grid.top == 0 {
+        for t in pts { push(mut times, t) }
+        tail = end - i64(pts[n - 1])
+        return success(Target(1000, end, "setts=duration=if(eq(N\\," + text(n - 1) + ")\\," + text(tail) + "\\,DURATION)"))
+    }
+    proven(mut d, grid, v, pts, end, lengths)?
+    tick = u64(grid.bottom)
+    for i in 0..n { push(mut times, i * tick) }
+    t = text(tick)
+    return success(Target(grid.top, i64(n * tick), "setts=pts=N*" + t + ":dts=N*" + t + ":duration=" + t))
+}
+
+// ---- the sound ----
+
+fn floorDivide(a: i64, b: i64) -> i64 {
+    q = a / b
+    if a % b != 0 && (a < 0) != (b < 0) { return q - 1 }
+    return q
+}
+
+fn broken(n: i64) -> string {
+    return projectdoc.trouble("audio_discontinuity", "input", "No continuous sample clock fits all timestamps", "{\"at_sample\":" + text(n) + "}")
+}
+
+// Where the first sample of the sound belongs. Its times are whole milliseconds; the place
+// has to fit all of them.
+fn soundOf(mut d: vector, path: string, a: u64) -> Result<Sound> {
+    if a == projectdoc.NONE { return success(Sound(false, 0, 0, 0, 0, 0, 0, 0)) }
+    rate = whole(d, a, "sample_rate")?
+    channels = whole(d, a, "channels")?
+    codec = words(d, a, "codec_name")?
+    ok = (codec == "pcm_s16le" || codec == "pcm_s24le" || codec == "aac") && (rate == 44100 || rate == 48000) && (channels == 1 || channels == 2)
+    if ok { ok = words(d, a, "time_base")? == "1/1000" }
+    need(ok, "unsupported_audio", "input", "Expected 44.1/48 kHz mono or stereo PCM16, PCM24 or AAC")?
+    said = probe(mut d, path, "-select_streams\na:0\n-read_intervals\n%+#32769\n-show_entries\nframe=pts,nb_samples,channels", false)?
+    frames = member(d, said, "frames")?
+    if !projectdoc.isList(d, frames) { return failure(bad("'frames'")) }
+    count = projectdoc.count(d, frames)
+    need(count > 0 && count <= 32768, "unsupported_audio", "input", "Audio outside bounded analysis")?
+    first = whole(d, projectdoc.item(d, frames, 0), "pts")?
+    need(first >= 0 && first <= 300000, "audio_origin", "input", "Cannot safely place leading audio")?
+    low = i64(0)
+    high = i64(300) * rate
+    n = i64(0)
+    for i in 0..count {
+        f = projectdoc.item(d, frames, i)
+        center = whole(d, f, "pts")? * rate - i64(1000) * n
+        l = floorDivide(center - rate / 2 + 999, 1000)
+        h = floorDivide(center + rate / 2 - 1, 1000)
+        if l > low { low = l }
+        if h < high { high = h }
+        if low > high { return failure(broken(n)) }
+        more = whole(d, f, "nb_samples")?
+        if whole(d, f, "channels")? != channels || more <= 0 { return failure(broken(n)) }
+        n = n + more
+    }
+    delay = floorDivide(first * rate + 500, 1000)
+    if delay < low { delay = low }
+    if delay > high { delay = high }
+    need(n + delay <= i64(300) * rate, "unsupported_audio", "input", "Audio exceeds 300 seconds")?
+    return success(Sound(true, rate, channels, first, low, high, delay, n))
+}
+
+fn soundWords(s: Sound) -> string {
+    if !s.has { return "-an" }
+    filter = "asettb=1/sr,asetpts=N"
+    if s.delay != 0 { filter = filter + ",adelay=" + text(s.delay) + "S:all=1" }
+    return "-map\n0:a:0\n-af\n" + filter + "\n-c:a\npcm_s24le"
+}
+
+// The command that hashes the samples of a source, moved by `delay`, or of the movie.
+fn hashWords(path: string, source: bool, delay: i64) -> string {
+    command = "ffmpeg\n-nostdin\n-v\nerror\n-xerror\n-protocol_whitelist\nfile\n"
+    if source { command = command + "-format_whitelist\nmatroska,webm\n" }
+    return command + "-i\n" + path + "\n-map\n0:a:0\n-af\nadelay=" + text(delay) + "S:all=1\n-c:a\npcm_s24le\n-f\nhash\n-"
+}
+
+// ---- the movie ----
+
+fn scaledTime(ticks: i64, scale: i64) -> Result<u64> {
+    q = linalg.wideDivide(linalg.wideProduct(u64(ticks), 1000000000), u64(scale))
+    if q.over { return failure(projectdoc.broken("time arithmetic overflow")) }
+    return success(q.quotient)
+}
+
+// Compares the finished movie with its plan and its source.
+fn verify(mut d: vector, out: string, source: string, v: u64, turn: i64, clock: string, t: Target, times: vector, sound: Sound, mut starts: vector) -> Result<bool> {
+    all = streams(mut d, out, true)?
+    o = all.video
+    ok = words(d, o, "codec_name")? == "prores" && words(d, o, "codec_tag_string")? == "apch" && words(d, o, "time_base")? == "1/" + text(t.scale)
+    ok = ok && whole(d, o, "start_pts")? == 0 && whole(d, o, "duration_ts")? == t.end
+    ok = ok && whole(d, o, "width")? == whole(d, v, "width")? && whole(d, o, "height")? == whole(d, v, "height")? && orientation(d, o)? == turn
+    if ok {
+        kept = projectdoc.parse(mut d, words(d, member(d, all.format, "tags")?, TAG)?)?
+        meant = projectdoc.parse(mut d, clock)?
+        ok = projectdoc.equal(d, kept, meant)
+    }
+    need(ok, "verify_failed", "input", "MOV clock or geometry changed")?
+    packets = member(d, probe(mut d, out, "-select_streams\nv:0\n-show_entries\npacket=pts,dts,duration", true)?, "packets")?
+    if !projectdoc.isList(d, packets) { return failure(bad("'packets'")) }
+    ok = projectdoc.count(d, packets) == times.len
+    if ok {
+        for i in 0..times.len {
+            p = projectdoc.item(d, packets, i)
+            next = t.end
+            if i + 1 < times.len { next = i64(times[i + 1]) }
+            at = i64(times[i])
+            ok = whole(d, p, "pts")? == at && whole(d, p, "dts")? == at && whole(d, p, "duration")? == next - at
+            if !ok { break }
+        }
+    }
+    need(ok, "verify_failed", "input", "MOV sample table differs")?
+    e = vector()
+    projectdoc.add(mut d, mut e, "video", projectdoc.TRUE)
+    projectdoc.addText(mut d, mut e, "path", out)
+    record = projectdocvalid.record(mut d, "out", projectdoc.made(mut d, e), out)
+    length = projectmediapictures.timeline(d, record, "out", linalg.Ratio(0, 1), mut starts)?
+    ok = starts.len == times.len && length == scaledTime(t.end, t.scale)?
+    if ok { for i in 0..times.len { if starts[i] != scaledTime(i64(times[i]), t.scale)? { ok = false } } }
+    need(ok, "metal_mismatch", "out", "The native edit differs from the MOV clock")?
+    need((all.audio != projectdoc.NONE) == sound.has, "audio_verify", "input", "Audio stream count changed")?
+    if sound.has {
+        a = all.audio
+        ok = words(d, a, "codec_name")? == "pcm_s24le" && whole(d, a, "channels")? == sound.channels && whole(d, a, "sample_rate")? == sound.rate
+        ok = ok && whole(d, a, "start_pts")? == 0 && whole(d, a, "duration_ts")? == sound.delay + sound.decoded
+        if ok { ok = run(hashWords(source, true, sound.delay), "audio_verify")? == run(hashWords(out, false, 0), "audio_verify")? }
+        need(ok, "audio_verify", "input", "PCM count or waveform changed")?
+    }
+    return success(true)
+}
+
+fn clockOf(mut d: vector, v: u64, pts: vector, end: i64, grid: string) -> Result {
+    c = vector()
+    projectdoc.addInt(mut d, mut c, "version", 1)
+    projectdoc.addText(mut d, mut c, "time_base", "1/1000")
+    list = vector()
+    for t in pts { push(mut list, projectdoc.int(mut d, i64(t))) }
+    projectdoc.add(mut d, mut c, "pts", projectdoc.listed(mut d, list))
+    projectdoc.addInt(mut d, mut c, "end", end)
+    if grid == "" { projectdoc.add(mut d, mut c, "grid", projectdoc.NULL) } else { projectdoc.addText(mut d, mut c, "grid", grid) }
+    projectdoc.addText(mut d, mut c, "rate", words(d, v, "avg_frame_rate")?)
+    return projectdoc.encode(d, projectdoc.made(mut d, c))
+}
+
+fn gridOf(grid: string) -> Result<linalg.Ratio> {
+    if grid == "" { return success(linalg.Ratio(0, 1)) }
+    return projectdoccheck.ratioText(grid, "grid", projectdoccheck.whole(1), projectdoccheck.whole(240))
+}
+
+// The rate at which a project would show the movie: the grid, or what the source says.
+fn projectRate(d: vector, v: u64, grid: linalg.Ratio) -> linalg.Ratio {
+    if grid.top > 0 { return grid }
+    q = projectdoccheck.ratio(d, projectdoc.get(d, v, "avg_frame_rate"), "rate", projectdoccheck.whole(1), projectdoccheck.whole(240))
+    if q.ok { return q.value }
+    return linalg.Ratio(0, 1)
+}
+
+// Different pictures that `count` frames of a project show.
+fn distinct(starts: vector, rate: linalg.Ratio, count: i64) -> Result<i64> {
+    all = projectmediapictures.Part(0, starts.len)
+    n = i64(0)
+    last = i64(-1)
+    for i in 0..u64(count) {
+        ns = projectmediapictures.gridAt(i, rate)?
+        k = projectmediapictures.startedBy(starts, all, i64(ns))
+        if k != last { n = n + 1 }
+        last = k
+    }
+    return success(n)
+}
+
+fn convert(mut d: vector, source: string, out: string, gridWords: string) -> Result<u64> {
+    grid = gridOf(gridWords)?
+    first = projectdocpath.info(source)
+    if !first.ok { return failure(projectdoc.broken(first.error)) }
+    before = first.value
+    need(before.kind == mediafolder.Kind.File && before.size > 0 && before.size <= MOST_INPUT, "input_limit", "input", "Local file up to 512 MiB required")?
+    all = streams(mut d, source, false)?
+    v = all.video
+    need(words(d, all.format, "format_name")? == "matroska,webm", "unsupported_source", "input", "Expected Matroska")?
+    turn = orientation(d, v)?
+    pts = vector()
+    lengths = vector()
+    end = table(mut d, source, v, mut pts, mut lengths)?
+    times = vector()
+    t = target(mut d, grid, v, pts, end, lengths, mut times)?
+    sound = soundOf(mut d, source, all.audio)?
+    movie = t.scale
+    if sound.has { movie = t.scale / i64(linalg.gcd(u64(t.scale), u64(sound.rate))) * sound.rate }
+    need(movie <= 2147483647, "clock_overflow", "input", "No exact shared movie timescale")?
+    clock = clockOf(mut d, v, pts, end, gridWords)?
+    command = "ffmpeg\n-nostdin\n-v\nerror\n-xerror\n-n\n-copyts\n-noautorotate\n-protocol_whitelist\nfile\n-format_whitelist\nmatroska,webm\n-i\n" + source + "\n-map\n0:v:0\n" + soundWords(sound)
+    command = command + "\n-map_metadata\n-1\n-map_chapters\n-1\n-fps_mode:v\npassthrough\n-enc_time_base:v\n1/" + text(t.scale) + "\n-bsf:v\n" + t.filter
+    command = command + "\n-c:v\nprores_ks\n-profile:v\n3\n-pix_fmt\nyuv422p10le\n-threads:v\n6\n-video_track_timescale\n" + text(t.scale) + "\n-movie_timescale\n" + text(movie)
+    command = command + "\n-avoid_negative_ts\ndisabled\n-movflags\n+faststart+use_metadata_tags\n-metadata\n" + TAG + "=" + clock + "\n-fs\n4294967296\n" + out
+    run(command, "encode_failed")?
+    made = mediafolder.infoOf(out)
+    if !made.ok { return failure(projectdoc.broken(made.error)) }
+    written = made.value
+    need(written.size <= MOST_OUTPUT, "output_limit", "input", "ProRes movie exceeds 4 GiB")?
+    starts = vector()
+    verify(mut d, out, source, v, turn, clock, t, times, sound, mut starts)?
+    rate = projectRate(d, v, grid)
+    frames = i64(0)
+    shown = i64(0)
+    if rate.top > 0 {
+        long = linalg.ratioProduct(projectdoccheck.whole(t.end), rate)
+        if !long.ok { return failure(overflow()) }
+        part = linalg.ratioQuotient(long.value, projectdoccheck.whole(t.scale))
+        if !part.ok { return failure(overflow()) }
+        frames = linalg.ratioFloor(part.value)
+        shown = distinct(starts, rate, frames)?
+    }
+    each = rate.top > 0 && frames == shown && shown == i64(pts.len)
+    need(grid.top == 0 || each, "grid_mismatch", "grid", "Project would skip or repeat pictures")?
+    last = projectdocpath.info(source)
+    same = last.ok
+    if same { same = projectmediacache.alike(before, last.value) }
+    need(same, "changed_input", "input", "Source changed during conform")?
+    warnings = vector()
+    if !each {
+        if rate.top > 0 { push(mut warnings, projectdoc.words(mut d, "sampling_not_one_to_one")) } else { push(mut warnings, projectdoc.words(mut d, "unknown_sampling_rate")) }
+    }
+    if turn != 0 { push(mut warnings, projectdoc.words(mut d, "rotate_tracking_coordinates")) }
+    heard = projectdoc.NULL
+    if sound.has {
+        a = vector()
+        projectdoc.addInt(mut d, mut a, "rate", sound.rate)
+        projectdoc.addInt(mut d, mut a, "channels", sound.channels)
+        projectdoc.addInt(mut d, mut a, "first_ms", sound.first)
+        both = vector()
+        push(mut both, projectdoc.int(mut d, sound.low))
+        push(mut both, projectdoc.int(mut d, sound.high))
+        projectdoc.add(mut d, mut a, "origin_samples", projectdoc.listed(mut d, both))
+        projectdoc.addInt(mut d, mut a, "delay_samples", sound.delay)
+        projectdoc.addInt(mut d, mut a, "decoded_samples", sound.decoded)
+        heard = projectdoc.made(mut d, a)
+    }
+    label = gridWords
+    if label == "" { label = "preserve" }
+    note = "Use pin.plate. Original PTS can repeat or skip pictures on a project grid."
+    if each { note = "Use pin.plate with the exact project rate." }
+    r = vector()
+    projectdoc.addText(mut d, mut r, "out", out)
+    projectdoc.addInt(mut d, mut r, "pictures", i64(pts.len))
+    projectdoc.addText(mut d, mut r, "clock", label)
+    projectdoc.addText(mut d, mut r, "original_pts_tag", TAG)
+    projectdoc.addInt(mut d, mut r, "source_end_ms", end)
+    projectdoc.addInt(mut d, mut r, "duration_ns", i64(scaledTime(t.end, t.scale)?))
+    projectdoc.addText(mut d, mut r, "time_base", "1/" + text(t.scale))
+    if rate.top > 0 {
+        projectdoc.addText(mut d, mut r, "project_rate", linalg.ratioText(rate))
+        projectdoc.addInt(mut d, mut r, "project_frames", frames)
+        projectdoc.addInt(mut d, mut r, "distinct_pictures", shown)
+    } else {
+        projectdoc.add(mut d, mut r, "project_rate", projectdoc.NULL)
+        projectdoc.add(mut d, mut r, "project_frames", projectdoc.NULL)
+        projectdoc.add(mut d, mut r, "distinct_pictures", projectdoc.NULL)
+    }
+    projectdoc.add(mut d, mut r, "one_to_one", projectdoc.flag(each))
+    projectdoc.addInt(mut d, mut r, "rotation_ccw", turn)
+    projectdoc.add(mut d, mut r, "direct_pin_geometry", projectdoc.flag(turn == 0))
+    projectdoc.add(mut d, mut r, "audio", heard)
+    projectdoc.add(mut d, mut r, "warnings", projectdoc.listed(mut d, warnings))
+    projectdoc.addText(mut d, mut r, "note", note)
+    return success(projectdoc.made(mut d, r))
+}
+
+// ---- the command ----
+
+fn file(mut d: vector, input: string, outWords: string, grid: string) -> Result<u64> {
+    source = projectdocpath.real(input)?
+    if !projectdocpath.isThere(source) { return failure(projectdoc.broken("[Errno 2] No such file or directory: '" + source + "'")) }
+    out = projectdocsave.outputPath(outWords)
+    gridOf(grid)?
+    need(projectdocvalid.lower(projectdocpath.suffix(out)) == ".mov", "invalid_output", "out", "Use a new .mov path")?
+    inputs = stringVector()
+    push(mut inputs, source)
+    projectmediaout.check(out, inputs, false)?
+    stage = projectmediaout.begin(out)?
+    made = convert(mut d, source, stage.path, grid)
+    if !made.ok {
+        projectmediaout.drop(stage)
+        return made
+    }
+    projectmediaout.finish(stage, out, false)?
+    named = projectdoc.words(mut d, out)
+    return success(projectdoc.with(mut d, made.value, "out", named))
+}
+
+fn command(args: stringVector) -> Result {
+    inputs = stringVector()
+    out = ""
+    grid = ""
+    outGiven = false
+    gridGiven = false
+    preserve = false
+    only = false
+    i = 0
+    while i < args.len {
+        a = args[i]
+        next = i + 1
+        if only {
+            push(mut inputs, a)
+        } else if a == "--" {
+            only = true
+        } else if a == "-o" || projectmediaout.isFlag(a, "--out") {
+            flag = "--out"
+            if a == "-o" { flag = "-o" }
+            v = projectmediaout.value(args, i, flag)?
+            out = v.text
+            outGiven = true
+            next = v.next
+        } else if projectmediaout.isFlag(a, "--grid") {
+            v = projectmediaout.value(args, i, "--grid")?
+            grid = v.text
+            gridGiven = true
+            next = v.next
+        } else if a == "--preserve-pts" {
+            preserve = true
+        } else if a != "--json" {
+            if a.len > 1 && a[0] == '-' { return failure(projectdoc.usage("unrecognized argument: " + a)) }
+            push(mut inputs, a)
+        }
+        i = next
+    }
+    if inputs.len != 1 { return failure(projectdoc.usage("conform requires exactly one input path")) }
+    if !outGiven { return failure(projectdoc.usage("the following arguments are required: -o/--out")) }
+    if gridGiven && preserve { return failure(projectdoc.usage("--grid cannot be used with --preserve-pts")) }
+    if !gridGiven && !preserve { return failure(projectdoc.usage("the following arguments are required: --grid or --preserve-pts")) }
+    // An empty grid is a wrong one, not a missing one.
+    if gridGiven && grid == "" { return failure(projectdoc.invalid("grid", projectdoc.FRACTION)) }
+    d = vector()
+    projectdoc.begin(mut d)
+    return projectdocsave.answer(mut d, file(mut d, inputs[0], out, grid)?)
+}
+
+// ---- copies in the cache ----
+
+fn required(path: string) -> string {
+    return projectdoc.trouble("conform_required", path, "For Metal, use project conform --grid RATE or --preserve-pts and probe the resulting MOV. See schema --section conform.", "")
+}
+
+fn needed(d: vector, record: u64) -> bool {
+    json = projectdoc.get(d, record, "json")
+    movie = projectdoc.getFlag(d, record, "video", false) && !projectdoc.getFlag(d, record, "still", false)
+    return movie && projectdoc.getText(d, json, "video_codec") == "ffv1" && projectdocvalid.endsWith(projectdocvalid.lower(projectdoc.getText(d, record, "path")), ".mkv")
+}
+
+// A copy on the exact grid of the source when its times prove one, and otherwise with the
+// times that it has. Upstream leaves this to the person, with the command above.
+fn conformed(mut d: vector, record: u64, cache: string) -> Result {
+    path = projectdoc.getText(d, record, "path")
+    if !needed(d, record) { return success(path) }
+    if cache == "" { return failure(required(path)) }
+    folder = projectmediacache.folderOf(cache)?
+    e = vector()
+    projectdoc.addText(mut d, mut e, "kind", "conform")
+    projectdoc.addInt(mut d, mut e, "version", i64(VERSION))
+    projectdoc.addText(mut d, mut e, "source", projectmediacache.sourceHash(mut d, folder, path)?)
+    facts = projectdoc.made(mut d, e)
+    name = projectmediacache.nameOf("conform", projectmediacache.key(d, facts)?, "mov")
+    out = projectdocpath.joined(folder, name)
+    if projectmediacache.find(mut d, folder, name)? != projectdoc.NONE { return success(out) }
+    staged = projectmediacache.stage(folder, name)?
+    grid = projectdoc.getText(d, projectdoc.get(d, record, "json"), "rate")
+    made = convert(mut d, path, staged, grid)
+    if !made.ok {
+        projectmediacache.unstage(staged)
+        code = projectdoc.codeOf(made.error)
+        if code != "unproven_grid" && code != "grid_mismatch" && code != "invalid" { return failure(made.error) }
+        made = convert(mut d, path, staged, "")
+    }
+    if !made.ok {
+        projectmediacache.unstage(staged)
+        return failure(made.error)
+    }
+    reply = projectdoc.without(mut d, made.value, "out")
+    projectmediacache.publish(mut d, folder, name, staged, reply)?
+    return success(out)
+}

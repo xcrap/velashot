@@ -1,0 +1,544 @@
+import audio
+import exr
+import host
+import layer
+import linalg
+import mediafolder
+import picture
+import projectdoc
+import projectdoccheck
+import projectdocpath
+import projectdocvalid
+import projectmedia
+import projectmediacache
+import projectmediaconform
+import projectmediapictures
+import projectmediaprobe
+import projectmediaproxy
+import videoin
+
+// Decoded pictures and sound of a project's files, at a project time.
+//
+//     reel = vector()
+//     projectmediareel.open(mut d, summary, 0, "", mut reel)?
+//     n = projectmediareel.pictureAt(mut d, doc, summary, mut reel, clip, frame)?
+//     if n >= 0 {
+//         s = projectmediareel.size(reel, source)
+//         p = layer.make(s.width, s.height, s.wide, s.high)
+//         projectmediareel.read(d, mut reel, source, n, mut p)?
+//     }
+//     projectmediareel.close(mut reel)
+//
+// `source` is the place of a record in summary.media, `clip` that of a clip in doc.clips
+// and `frame` a frame of the whole project. A child project has a reel of its own: give
+// child.doc as `doc` and the child as `summary`.
+//
+//     open(mut d, summary, side, cache, mut reel)
+//         side 0 reads the sources. Otherwise a movie with a longer side than that is read
+//         from a small copy in the folder `cache`, which is made if it is not there. Pieces
+//         of sound are kept in that folder too, and ProRes copies of FFV1 recordings, which
+//         macOS cannot decode; "" keeps nothing and refuses those recordings. Open a reel in every
+//         process that decodes, and never before a fork made by hand.
+//     single(mut d, path, mut reel)
+//         a reel of one file, source 0, and its record as the answer
+//     size(reel, source)
+//         pixels, and points where a pixel is square. Upright.
+//     count(d, mut reel, source), startOf(d, mut reel, source, picture)
+//         how many pictures there are, and when one starts, in nanoseconds
+//     pictureAt(mut d, doc, summary, mut reel, clip, frame)
+//         the picture a clip shows, counted from 0, or -1 for nothing: outside the clip, or
+//         before the first picture. In point, speed, freezes, reversed and ramped clips,
+//         clips on the clock of pictures and files with rounded times are all in it.
+//     read(d, mut reel, source, picture, mut p)
+//         one picture as a plate: upright, linear Rec. 709, premultiplied. Not for a live
+//         source: platelive.fetch has its file, and linearPicture reads that
+//     linearPicture(path, layer, field, mut p)
+//         the same for one EXR file. `field` is for the errors
+//     soundAt(d, doc, summary, clip, sample)
+//         the sample of the source under sample `sample` of the project, at 48000 a second,
+//         for a clip at speed 1
+//     sound(mut d, mut reel, source, first, mut track)
+//         fills a 48 kHz stereo track from sample `first` on. Sample 0 plays with the first
+//         picture. Silent where the source has no sound, and false when it never has any.
+//
+// Movies open when they are first needed. At most 24 are open at once; the one that was not
+// used for the longest time closes. Fades, gains, tempo and mixing belong to the caller.
+// The rules for time are those of Bloodshot's src/project/media/pictures.blood and
+// src/project/render/render_audio.blood.
+
+enum Kind { Other, Movie, Still, Linear, Sequence, Sound }
+
+struct Size {
+    width: u64
+    height: u64
+    wide: f64
+    high: f64
+}
+
+const MARK = 0x7265656c
+const HEAD = 8
+const STRIDE = 16
+const MOST_OPEN = 24
+const HZ = 48000
+const PIECE = 480000
+const NOWHERE = 0
+
+// ---- what a reel holds ----
+//
+// Words 0 to 7: a mark, how many sources, a counter, the folder as a node, the longest side.
+// Then sixteen words a source: 0 kind, 1 record, 2 and 3 pixels, 4 and 5 points, 6 the open
+// movie, 7 when it was used, 8 and 9 where the starts are and how many, 10 the path to
+// decode as a node, 11 where the starts of a small copy are. Behind them the starts.
+
+fn at(reel: vector, source: u64) -> u64 {
+    if reel.len < HEAD || reel[0] != MARK { fail("projectmediareel: the reel is not open") }
+    if source >= reel[1] { fail("projectmediareel: the reel has " + text(reel[1]) + " sources") }
+    return HEAD + source * STRIDE
+}
+
+fn kindOf(d: vector, record: u64) -> Kind {
+    json = projectdoc.get(d, record, "json")
+    if projectdoc.getFlag(d, record, "is_generator", false) || projectdoc.getFlag(d, record, "is_comp", false) || projectdoc.getFlag(d, record, "is_lut", false) { return Kind.Other }
+    if projectdoc.truthy(d, projectdoc.get(d, json, "exr_sequence")) { return Kind.Sequence }
+    if projectdoc.has(d, json, "take") || projectdoc.getText(d, record, "path") == "" { return Kind.Other }
+    if projectdoc.getFlag(d, record, "still", false) {
+        if projectdoc.has(d, json, "exr_compression") { return Kind.Linear }
+        return Kind.Still
+    }
+    if projectdoc.getFlag(d, record, "video", false) { return Kind.Movie }
+    if projectdoc.getFlag(d, record, "audio", false) { return Kind.Sound }
+    return Kind.Other
+}
+
+fn open(mut d: vector, summary: u64, side: u64, cache: string, mut reel: vector) -> Result<bool> {
+    close(mut reel)
+    folder = ""
+    if cache != "" { folder = projectmediacache.folderOf(cache)? }
+    if side > 0 && folder == "" { return failure(projectdoc.invalid("cache", "expected a folder")) }
+    media = projectdoc.get(d, summary, "media")
+    kept = projectdoc.words(mut d, folder)
+    push(mut reel, MARK)
+    push(mut reel, projectdoc.count(d, media))
+    push(mut reel, 0)
+    push(mut reel, kept)
+    push(mut reel, side)
+    for i in 5..HEAD { push(mut reel, 0) }
+    for i in 0..projectdoc.count(d, media) {
+        record = projectdoc.item(d, media, i)
+        kind = kindOf(d, record)
+        if kind == Kind.Movie && folder != "" && projectmediaconform.needed(d, record) {
+            // From here on the converted copy is the source.
+            copy = projectmediaconform.conformed(mut d, record, folder)?
+            record = projectmedia.probe(mut d, projectdoc.getText(d, record, "id"), copy)?
+        }
+        way = projectdoc.get(d, record, "path")
+        s = projectdocvalid.shape(d, record)
+        up = projectdoccheck.turned(s.width, s.height, s.rotation)
+        // A still keeps the turn of its EXIF header in the record too.
+        points = projectmedia.displaySize(d, record)
+        if kind == Kind.Movie && projectmediaproxy.wanted(d, record, side) {
+            small = projectmediaproxy.made(mut d, record, side, folder)?
+            way = projectdoc.words(mut d, small)
+            up = projectmediaproxy.fit(u64(up.a), u64(up.b), side)
+        }
+        push(mut reel, u64(kind))
+        push(mut reel, record)
+        push(mut reel, u64(up.a))
+        push(mut reel, u64(up.b))
+        push(mut reel, floatBits(f64(points.a)))
+        push(mut reel, floatBits(f64(points.b)))
+        for k in 6..10 { push(mut reel, 0) }
+        push(mut reel, way)
+        for k in 11..STRIDE { push(mut reel, 0) }
+    }
+    return success(true)
+}
+
+fn single(mut d: vector, path: string, mut reel: vector) -> Result<u64> {
+    record = projectmedia.probe(mut d, "source", projectdocpath.realOr(projectdocpath.absolute(path)))?
+    rows = vector()
+    push(mut rows, record)
+    pairs = vector()
+    projectdoc.add(mut d, mut pairs, "media", projectdoc.listed(mut d, rows))
+    open(mut d, projectdoc.made(mut d, pairs), 0, "", mut reel)?
+    return success(record)
+}
+
+fn close(mut reel: vector) {
+    if reel.len >= HEAD && reel[0] == MARK {
+        for i in 0..reel[1] {
+            movie = reel[HEAD + i * STRIDE + 6]
+            if movie != NOWHERE { videoin.close(movie) }
+        }
+    }
+    clear(mut reel)
+}
+
+fn size(reel: vector, source: u64) -> Size {
+    b = at(reel, source)
+    return Size(reel[b + 2], reel[b + 3], fromBits(reel[b + 4]), fromBits(reel[b + 5]))
+}
+
+fn fieldOf(d: vector, reel: vector, source: u64) -> string {
+    return "media." + projectdoc.getText(d, reel[at(reel, source) + 1], "id")
+}
+
+// ---- movies ----
+
+fn oldest(reel: vector) -> u64 {
+    found = 0
+    for i in 0..reel[1] {
+        b = HEAD + i * STRIDE
+        if reel[b + 6] != NOWHERE {
+            if found == 0 { found = b } else if reel[b + 7] < reel[found + 7] { found = b }
+        }
+    }
+    return found
+}
+
+fn openMovies(reel: vector) -> u64 {
+    n = 0
+    for i in 0..reel[1] { if reel[HEAD + i * STRIDE + 6] != NOWHERE { n = n + 1 } }
+    return n
+}
+
+fn drop(mut reel: vector, b: u64) {
+    videoin.close(reel[b + 6])
+    reel[b + 6] = NOWHERE
+}
+
+// Keeps the starts of a movie behind the sources and gives their place.
+fn keep(mut reel: vector, starts: vector) -> u64 {
+    place = reel.len
+    for x in starts { push(mut reel, x) }
+    return place
+}
+
+// Reads when the pictures start, once for each source.
+fn timed(d: vector, mut reel: vector, source: u64) -> Result<bool> {
+    b = at(reel, source)
+    if reel[b + 9] > 0 { return success(true) }
+    starts = vector()
+    record = reel[b + 1]
+    if projectmediaconform.needed(d, record) { return failure(projectmediaconform.required(projectdoc.getText(d, record, "path"))) }
+    projectmediapictures.timeline(d, record, fieldOf(d, reel, source), linalg.Ratio(0, 1), mut starts)?
+    reel[b + 8] = keep(mut reel, starts)
+    reel[b + 9] = starts.len
+    reel[b + 11] = reel[b + 8]
+    return success(true)
+}
+
+// The open movie of a source.
+fn movieOf(d: vector, mut reel: vector, source: u64) -> Result<u64> {
+    timed(d, mut reel, source)?
+    b = at(reel, source)
+    reel[2] = reel[2] + 1
+    reel[b + 7] = reel[2]
+    if reel[b + 6] != NOWHERE { return success(reel[b + 6]) }
+    while openMovies(reel) >= MOST_OPEN { drop(mut reel, oldest(reel)) }
+    path = projectdoc.textOf(d, reel[b + 10])
+    s = videoin.open(path)
+    // Others in this process may hold movies too.
+    while !s.ok && openMovies(reel) > 0 {
+        if !contains(s.error, "too many movies are open") { break }
+        drop(mut reel, oldest(reel))
+        s = videoin.open(path)
+    }
+    if !s.ok { return failure(projectmediapictures.stuck(fieldOf(d, reel, source), path, s.error)) }
+    found = s.value
+    if !projectdoc.is(d, projectdoc.get(d, reel[b + 1], "path"), path) && reel[b + 11] == reel[b + 8] {
+        // A small copy: the same pictures, at times that its own clock may round.
+        all = videoin.starts(found.movie)
+        if all.len != reel[b + 9] {
+            videoin.close(found.movie)
+            return failure(projectmediapictures.stuck(fieldOf(d, reel, source), path, "the small copy has " + text(all.len) + " pictures and its source " + text(reel[b + 9])))
+        }
+        own = vector()
+        for x in all { push(mut own, x) }
+        reel[b + 11] = keep(mut reel, own)
+    }
+    reel[b + 6] = found.movie
+    return success(found.movie)
+}
+
+fn count(d: vector, mut reel: vector, source: u64) -> Result<u64> {
+    b = at(reel, source)
+    kind = Kind(reel[b])
+    if kind == Kind.Movie {
+        timed(d, mut reel, source)?
+        return success(reel[b + 9])
+    }
+    if kind == Kind.Sequence { return success(u64(projectdoc.getInt(d, reel[b + 1], "frames", 0))) }
+    if kind == Kind.Still || kind == Kind.Linear { return success(1) }
+    return success(0)
+}
+
+// A sequence without a rate of its own has no times here: it plays at that of the project.
+fn startOf(d: vector, mut reel: vector, source: u64, picture: u64) -> Result<u64> {
+    n = count(d, mut reel, source)?
+    if picture >= n { return failure(projectdoc.invalid("picture", "expected an integer in 0.." + text(i64(n) - 1))) }
+    b = at(reel, source)
+    if Kind(reel[b]) == Kind.Sequence { timed(d, mut reel, source)? }
+    if reel[b + 9] == 0 { return success(0) }
+    return success(reel[reel[b + 8] + picture])
+}
+
+// ---- which picture ----
+
+fn sourceOf(d: vector, summary: u64, clip: u64) -> u64 {
+    return projectdoc.rowWith(d, projectdoc.get(d, summary, "media"), "id", projectdoc.getText(d, clip, "src"))
+}
+
+fn pictureAt(mut d: vector, doc: u64, summary: u64, mut reel: vector, clip: u64, frame: i64) -> Result<i64> {
+    clips = projectdoc.get(d, doc, "clips")
+    field = "clips[" + text(clip) + "]"
+    if clip >= projectdoc.count(d, clips) { return failure(projectdoc.invalid(field, "there is no such clip")) }
+    c = projectdoc.item(d, clips, clip)
+    start = projectdoc.getInt(d, c, "at", 0)
+    if frame < start || frame >= start + projectdoc.getInt(d, c, "duration", 0) { return success(-1) }
+    source = sourceOf(d, summary, c)
+    if source >= reel[1] { return failure(projectdoc.invalid(field + ".src", "unknown media")) }
+    b = at(reel, source)
+    kind = Kind(reel[b])
+    if kind == Kind.Still || kind == Kind.Linear { return success(0) }
+    if kind != Kind.Movie && kind != Kind.Sequence { return failure(projectdoc.invalid(field + ".src", "expected a file with pictures")) }
+    rate = projectdoccheck.rateOf(d, doc)?
+    frames = vector()
+    push(mut frames, u64(frame))
+    out = vector()
+    if kind == Kind.Sequence {
+        projectmediapictures.selectSequence(d, c, reel[b + 1], rate, frames, field, mut out)?
+    } else {
+        timed(d, mut reel, source)?
+        part = projectmediapictures.Part(reel[b + 8], reel[b + 9])
+        projectmediapictures.selectIn(d, c, reel[b + 1], reel, part, rate, frames, field, mut out)?
+    }
+    return success(i64(out[0]))
+}
+
+// ---- pixels ----
+
+// What is not a number turns black, as upstream draws it.
+fn cleaned(mut p: u64[]) {
+    for i in 8..p.len { if (p[i] >> 52) & 0x7FF == 0x7FF { p[i] = 0 } }
+}
+
+fn linearPicture(path: string, name: string, field: string, mut p: u64[]) -> Result<bool> {
+    if !host.exists(path) { return failure(projectdoc.trouble("source_missing", path, "expected every EXR frame to exist", "")) }
+    data = host.read(path)
+    good = exr.rec709(data, name)
+    if good.ok { good = exr.decode(data, name, mut p) }
+    if !good.ok { return failure(projectmediapictures.stuck(field, path, good.error)) }
+    cleaned(mut p)
+    return success(true)
+}
+
+// A PNG or a JPEG. The process keeps the last few, as packages/mediafile does.
+fn photo(path: string, field: string, mut p: u64[]) -> Result<bool> {
+    key = array(8)
+    if host.hostIdentity(path, mut key) == 0 { return failure(projectdoc.trouble("source_missing", path, "expected a local media file", "")) }
+    key[7] = 3
+    if host.hostShelfSize(key) == p.len {
+        wide = p[2]
+        high = p[3]
+        if host.hostShelfTake(key, mut p) == 1 {
+            p[2] = wide
+            p[3] = high
+            return success(true)
+        }
+    }
+    data = host.read(path)
+    info = picture.probe(data, picture.Use.Photo)
+    if !info.ok { return failure(projectmediapictures.stuck(field, path, info.error)) }
+    s = info.value
+    if s.width != p[0] || s.height != p[1] { return failure(projectmediapictures.stuck(field, path, "the picture is " + text(s.width) + "x" + text(s.height))) }
+    t = array(8 + s.width * s.height * s.channels)
+    t[0] = s.width
+    t[1] = s.height
+    t[2] = s.channels
+    done = picture.decode(data, picture.Use.Photo, mut t)
+    if !done.ok { return failure(projectmediapictures.stuck(field, path, done.error)) }
+    q = layer.fromTexture(t)
+    for i in 8..p.len { p[i] = q[i] }
+    host.hostShelfKeep(key, p)
+    return success(true)
+}
+
+fn read(d: vector, mut reel: vector, source: u64, number: i64, mut p: u64[]) -> Result<bool> {
+    b = at(reel, source)
+    kind = Kind(reel[b])
+    field = fieldOf(d, reel, source)
+    n = count(d, mut reel, source)?
+    if number < 0 || number >= i64(n) { return failure(projectdoc.invalid("picture", "expected an integer in 0.." + text(i64(n) - 1))) }
+    if p.len != 8 + reel[b + 2] * reel[b + 3] * 4 || p[0] != reel[b + 2] || p[1] != reel[b + 3] || p[4] != 4 {
+        return failure(projectdoc.broken("a plate for " + field + " needs " + text(reel[b + 2]) + "x" + text(reel[b + 3]) + " pixels"))
+    }
+    record = reel[b + 1]
+    path = projectdoc.getText(d, record, "path")
+    if kind == Kind.Movie {
+        movie = movieOf(d, mut reel, source)?
+        got = videoin.read(movie, reel[reel[b + 11] + u64(number)], true, mut p)
+        if !got.ok { return failure(projectmediapictures.stuck(field, path, got.error)) }
+        if got.value != u64(number) { return failure(projectmediapictures.stuck(field, path, "picture " + text(number) + " came out as " + text(got.value))) }
+        return success(true)
+    }
+    if kind == Kind.Still { return photo(path, field, mut p) }
+    json = projectdoc.get(d, record, "json")
+    if projectdoc.has(d, json, "stream_plate") { return failure(projectdoc.broken("a picture of the live source " + field + " comes from platelive.fetch")) }
+    if kind == Kind.Sequence { path = projectdoc.textOf(d, projectdoc.item(d, projectdoc.get(d, json, "frame_paths"), u64(number))) }
+    return linearPicture(path, projectdoc.getText(d, json, "layer"), field, mut p)
+}
+
+// ---- sound ----
+
+// A frame as a sample at 48000 a second, a tie to the even one.
+fn sampleOf(rate: linalg.Ratio, frame: linalg.Ratio) -> Result<i64> {
+    unit = linalg.ratioQuotient(projectdoccheck.whole(i64(HZ)), rate)
+    if !unit.ok { return failure(projectdoc.broken("rational overflow")) }
+    q = linalg.ratioProduct(frame, unit.value)
+    if !q.ok { return failure(projectdoc.broken("rational overflow")) }
+    return success(linalg.ratioRound(q.value))
+}
+
+// When the first picture starts on the clock of the file, or zero.
+fn origin(d: vector, record: u64) -> linalg.Ratio {
+    if !projectdoc.getFlag(d, record, "video", false) { return linalg.Ratio(0, 1) }
+    q = linalg.parseRatio(projectdoc.getText(d, record, "video_start"))
+    if !q.ok { return linalg.Ratio(0, 1) }
+    r = q.value
+    if r.top <= 0 { return linalg.Ratio(0, 1) }
+    return r
+}
+
+fn originSample(d: vector, record: u64) -> Result<i64> {
+    return sampleOf(linalg.Ratio(1, 1), origin(d, record))
+}
+
+fn soundAt(d: vector, doc: u64, summary: u64, clip: u64, sample: i64) -> Result<i64> {
+    clips = projectdoc.get(d, doc, "clips")
+    field = "clips[" + text(clip) + "]"
+    if clip >= projectdoc.count(d, clips) { return failure(projectdoc.invalid(field, "there is no such clip")) }
+    c = projectdoc.item(d, clips, clip)
+    if projectdoc.has(d, c, "ramp") || !projectdoccheck.isOne(projectmediapictures.speedOf(d, c)?) { return failure(projectdoc.invalid(field + ".speed", "expected a clip at speed 1")) }
+    source = sourceOf(d, summary, c)
+    media = projectdoc.get(d, summary, "media")
+    if source >= projectdoc.count(d, media) { return failure(projectdoc.invalid(field + ".src", "unknown media")) }
+    record = projectdoc.item(d, media, source)
+    rate = projectdoccheck.rateOf(d, doc)?
+    // Upstream rounds the in point together with the start of the picture.
+    lead = linalg.ratioProduct(origin(d, record), rate)
+    if !lead.ok { return failure(projectdoc.broken("rational overflow")) }
+    from = linalg.ratioSum(projectdoccheck.whole(projectdoc.getInt(d, c, "in", 0)), lead.value)
+    if !from.ok { return failure(projectdoc.broken("rational overflow")) }
+    first = sampleOf(rate, from.value)? - originSample(d, record)?
+    passed = sample - sampleOf(rate, projectdoccheck.whole(projectdoc.getInt(d, c, "at", 0)))?
+    return success(first + passed + projectdoc.getInt(d, c, "audio_offset_samples", 0))
+}
+
+// Ten seconds of a file as 32-bit floats, on the clock of the file. The filters are those of
+// upstream's clips at speed 1.
+fn piece(mut d: vector, folder: string, path: string, n: u64) -> Result {
+    parts = vector()
+    projectdoc.addText(mut d, mut parts, "kind", "sound")
+    projectdoc.addInt(mut d, mut parts, "version", 1)
+    projectdoc.addText(mut d, mut parts, "source", projectmediacache.sourceHash(mut d, folder, path)?)
+    projectdoc.addInt(mut d, mut parts, "piece", i64(n))
+    facts = projectdoc.made(mut d, parts)
+    name = projectmediacache.nameOf("sound", projectmediacache.key(d, facts)?, "f32")
+    out = projectdocpath.joined(folder, name)
+    if projectmediacache.find(mut d, folder, name)? != projectdoc.NONE { return success(out) }
+    staged = projectmediacache.stage(folder, name)?
+    // Upstream starts one to two tenths of a second early, so that the decoder has settled.
+    seek = 0
+    if n > 0 { seek = n * 10000000 - 100000 }
+    first = n * PIECE
+    cut = "atrim=start=" + text(seek) + "us,aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,atrim=start_pts=" + text(first) + ":end_pts=" + text(first + PIECE)
+    cut = cut + ",asetpts=PTS-" + text(first) + ",aresample=async=1:first_pts=0,apad=whole_len=" + text(PIECE) + ",atrim=end_sample=" + text(PIECE)
+    command = "ffmpeg\n-v\nerror\n-nostdin\n-y\n-copyts\n"
+    if seek > 0 { command = command + "-ss\n" + text(seek) + "us\n-noaccurate_seek\n" }
+    command = command + "-protocol_whitelist\nfile\n-i\n" + path + "\n-map\n0:a:0\n-af\n" + cut + "\n-f\nf32le\n-c:a\npcm_f32le\n" + staged
+    said = host.ask(command)
+    if !said.ok {
+        projectmediacache.unstage(staged)
+        return failure(projectdoc.trouble("audio_failed", path, "ffmpeg cannot decode the sound: " + said.error, ""))
+    }
+    // After the end of the sound ffmpeg writes nothing at all.
+    about = mediafolder.infoOf(staged)
+    if about.ok {
+        entry = about.value
+        if entry.size == 0 {
+            projectmediacache.unstage(staged)
+            return success("")
+        }
+    }
+    projectmediacache.publish(mut d, folder, name, staged, facts)?
+    return success(out)
+}
+
+fn fromPieces(mut d: vector, folder: string, path: string, first: i64, mut track: u64[]) -> Result<bool> {
+    end = first + i64(track[0])
+    if end <= 0 { return success(true) }
+    from = first
+    if from < 0 { from = i64(0) }
+    n = u64(from) / PIECE
+    while n * PIECE < u64(end) {
+        file = piece(mut d, folder, path, n)?
+        // Silence from here on, unless the file starts later than this piece.
+        if file != "" {
+            data = host.read(file)
+            low = n * PIECE
+            if low < u64(from) { low = u64(from) }
+            high = (n + 1) * PIECE
+            if high > u64(end) { high = u64(end) }
+            if data.len < PIECE * 8 { high = low }
+            for i in low..high {
+                a = (i - n * PIECE) * 8
+                to = 8 + (u64(i64(i) - first)) * 2
+                track[to] = floatBits(exr.fromSingle(data[a] | data[a + 1] << 8 | data[a + 2] << 16 | data[a + 3] << 24))
+                track[to + 1] = floatBits(exr.fromSingle(data[a + 4] | data[a + 5] << 8 | data[a + 6] << 16 | data[a + 7] << 24))
+            }
+        }
+        n = n + 1
+    }
+    return success(true)
+}
+
+// The whole sound at once through Apple's decoder, for a reel without a folder.
+fn fromFile(path: string, first: i64, mut track: u64[]) -> Result<bool> {
+    info = array(2)
+    got = host.hostSoundOpen(path, mut info)
+    if !got.ok { return failure(projectdoc.trouble("audio_failed", path, got.error, "")) }
+    t = array(8 + info[0] * 2)
+    host.hostSoundTake(mut t)
+    if info[1] != HZ && info[0] > 0 {
+        fitted = audio.convert(t, HZ)
+        copied(fitted, first, mut track)
+        return success(true)
+    }
+    copied(t, first, mut track)
+    return success(true)
+}
+
+fn copied(t: u64[], first: i64, mut track: u64[]) {
+    for i in 0..track[0] {
+        from = first + i64(i)
+        if from >= 0 && from < i64(t[0]) {
+            track[8 + 2 * i] = t[8 + 2 * u64(from)]
+            track[9 + 2 * i] = t[9 + 2 * u64(from)]
+        }
+    }
+}
+
+fn sound(mut d: vector, mut reel: vector, source: u64, first: i64, mut track: u64[]) -> Result<bool> {
+    b = at(reel, source)
+    if track.len < 8 { return failure(projectdoc.broken("expected a track of packages/audio")) }
+    if track[1] != HZ || track.len != 8 + 2 * track[0] { return failure(projectdoc.broken("expected a track at 48000 samples a second")) }
+    for i in 8..track.len { track[i] = 0 }
+    record = reel[b + 1]
+    if !projectdoc.getFlag(d, record, "audio", false) || projectdoc.getText(d, record, "path") == "" { return success(false) }
+    path = projectdoc.getText(d, record, "path")
+    from = first + originSample(d, record)?
+    folder = projectdoc.textOf(d, reel[3])
+    if folder == "" { return fromFile(path, from, mut track) }
+    return fromPieces(mut d, folder, path, from, mut track)
+}

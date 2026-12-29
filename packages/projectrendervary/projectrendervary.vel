@@ -1,0 +1,489 @@
+import host
+import linalg
+import num
+import projectdoc
+import projectdoccheck
+import projectdocramp
+import projectrenderaudio
+
+// ---- project/schema/varispeed.blood, scripts/project/varispeed.c ----
+//
+// The sound of clips with a speed ramp: the pitch follows the speed. Each clip gets a stem
+// of 48 kHz stereo sound on the exact clock of its pictures, so cuts within one ramp make no
+// click.
+//
+//     windows = vector()
+//     sources = vector()
+//     ramps = vectors(17)
+//     n = projectrendervary.plan(mut d, doc, media, rate, start, end, mut windows, mut sources, mut ramps)?
+//     projectrendervary.check(d, sources)?          the sound of the files has no gaps
+//     projectrendervary.fill(windows, i, ramps[i], samples, sound, head, mut out)?
+//
+// A row of `windows` is WINDOW words long and one of `sources` SOURCE words, see below.
+
+const PAD = 770
+const STEMS = 16
+const FILES = 8
+const STEM_SAMPLES = 5760000
+const WORK_SAMPLES = 14400000
+// One thousandth of a second. Matroska rounds times to that.
+const JITTER = 48
+
+const RADIUS = 48
+const TABLE = 4096
+
+// A stem: node of the clip, place in `sources`, first and last sample of the project, the
+// frame where the ramp starts, the samples of the source that the filter may use, and the
+// samples it needs.
+const WINDOW = 9
+// A file: node of its record, 1 for AAC, first sample, end, padding, the part that all
+// stems need (first sample and end), the second to start at, the most samples to decode, and
+// the sample under the first picture. Samples of a file count from its zero, those of a stem
+// from the first picture.
+const SOURCE = 10
+
+struct Center {
+    // The sample of the source before the point, and how far behind it the point lies.
+    at: i64
+    phase: f64
+    speed: f64
+}
+
+fn samplesOf(rate: linalg.Ratio) -> Result<linalg.Ratio> {
+    r = linalg.ratioQuotient(linalg.Ratio(48000, 1), rate)
+    if !r.ok { return failure(projectrenderaudio.overflow()) }
+    return r
+}
+
+fn more(a: i64, b: i64) -> i64 {
+    if a > b { return a }
+    return b
+}
+
+fn less(a: i64, b: i64) -> i64 {
+    if a < b { return a }
+    return b
+}
+
+// Clips with a ramp and sound, by track and time.
+fn ramped(d: vector, doc: u64, mut out: vector) {
+    clips = projectdoc.get(d, doc, "clips")
+    if !projectdoc.isList(d, clips) { return }
+    all = vector()
+    projectrenderaudio.ordered(d, clips, mut all)
+    for clip in all {
+        if projectdoc.has(d, clip, "ramp") && projectdoc.truthy(d, projectdoc.get(d, clip, "audio")) { push(mut out, clip) }
+    }
+}
+
+fn compiled(d: vector, clip: u64, rate: linalg.Ratio, mut r: vector) -> Result<bool> {
+    return projectdocramp.compile(d, clip, projectdoc.getInt(d, clip, "duration", 0), rate, "clip", mut r)
+}
+
+fn sameKeys(a: vector, b: vector) -> bool {
+    if projectdocramp.keys(a) != projectdocramp.keys(b) { return false }
+    for i in 0..projectdocramp.keys(a) {
+        x = projectdocramp.keyOf(a, i)
+        y = projectdocramp.keyOf(b, i)
+        if x.at != y.at || x.top != y.top || x.bottom != y.bottom || x.hold != y.hold { return false }
+    }
+    return true
+}
+
+// Whether `b` is the next part of the take that `a` belongs to.
+fn joined(d: vector, a: u64, b: u64, ra: vector, rb: vector) -> bool {
+    if projectdoc.getInt(d, a, "track", 0) != projectdoc.getInt(d, b, "track", 0) { return false }
+    if projectdoc.getText(d, a, "src") != projectdoc.getText(d, b, "src") { return false }
+    if projectdoc.getInt(d, a, "in", 0) != projectdoc.getInt(d, b, "in", 0) { return false }
+    if projectrenderaudio.end(d, a) != projectdoc.getInt(d, b, "at", 0) { return false }
+    if projectdoc.getInt(d, a, "at", 0) - projectdocramp.offset(ra) != projectdoc.getInt(d, b, "at", 0) - projectdocramp.offset(rb) { return false }
+    return sameKeys(ra, rb)
+}
+
+// The source sample at a frame of the clip, as an exact number.
+fn sampleAt(r: vector, local: i64, samples: linalg.Ratio) -> Result<linalg.Ratio> {
+    at = projectdocramp.sourceAt(r, local)?
+    return projectrenderaudio.product(at, samples)
+}
+
+fn peak(r: vector) -> linalg.Ratio {
+    best = linalg.Ratio(1, 1)
+    for i in 0..projectdocramp.keys(r) {
+        k = projectdocramp.keyOf(r, i)
+        s = linalg.Ratio(k.top, k.bottom)
+        if linalg.ratioCompare(s, best) > 0 { best = s }
+    }
+    return best
+}
+
+fn tooMany() -> string { return projectdoc.broken("varispeed: at most 16 stems from 8 sources per mix window") }
+
+// The stems between two frames of the project, and their count. `ramps` needs 17 rows; the
+// compiled ramp of stem i is in row i. Asks ffprobe about each file.
+fn plan(mut d: vector, doc: u64, media: u64, rate: linalg.Ratio, start: i64, end: i64, mut windows: vector, mut sources: vector, mut ramps: vectors) -> Result<u64> {
+    clear(mut windows)
+    clear(mut sources)
+    samples = samplesOf(rate)?
+    list = vector()
+    ramped(d, doc, mut list)
+    n = 0
+    total = i64(0)
+    work = i64(0)
+    i = 0
+    r = vector()
+    q = vector()
+    while i < list.len {
+        // One take: clips i to j share a ramp.
+        compiled(d, list[i], rate, mut r)?
+        support = linalg.ratioRound(sampleAt(r, 0, samples)?)
+        j = i + 1
+        while j < list.len {
+            compiled(d, list[j - 1], rate, mut r)?
+            compiled(d, list[j], rate, mut q)?
+            if !joined(d, list[j - 1], list[j], r, q) { break }
+            j = j + 1
+        }
+        compiled(d, list[j - 1], rate, mut r)?
+        limit = linalg.ratioRound(sampleAt(r, projectdocramp.duration(r), samples)?)
+        for k in i..j {
+            clip = list[k]
+            compiled(d, clip, rate, mut r)?
+            at = projectdoc.getInt(d, clip, "at", 0)
+            begin = more(start, at)
+            finish = less(end, at + projectdocramp.duration(r))
+            if begin < finish {
+                left = projectrenderaudio.sample(rate, begin)?
+                right = projectrenderaudio.sample(rate, finish)?
+                low = more(support, linalg.ratioFloor(sampleAt(r, begin - at, samples)?) - PAD)
+                high = less(limit, linalg.ratioCeil(sampleAt(r, finish - at, samples)?) + PAD)
+                record = projectrenderaudio.recordOf(d, media, clip)
+                place = 0
+                while place * SOURCE < sources.len {
+                    if projectdoc.getText(d, sources[place * SOURCE], "path") == projectdoc.getText(d, record, "path") { break }
+                    place = place + 1
+                }
+                if place * SOURCE == sources.len {
+                    push(mut sources, record)
+                    for w in 1..SOURCE { push(mut sources, 0) }
+                }
+                total = total + right - left
+                work = work + linalg.ratioCeil(projectrenderaudio.product(linalg.Ratio(right - left, 1), peak(r))?)
+                if n + 1 > STEMS || place + 1 > FILES { return failure(tooMany()) }
+                if total > STEM_SAMPLES || work > WORK_SAMPLES { return failure(projectdoc.broken("varispeed: mix exceeds 120 stem seconds or 300 speed-weighted seconds")) }
+                push(mut windows, clip)
+                push(mut windows, place)
+                push(mut windows, u64(left))
+                push(mut windows, u64(right))
+                push(mut windows, u64(at - projectdocramp.offset(r)))
+                push(mut windows, u64(support))
+                push(mut windows, u64(limit))
+                push(mut windows, u64(low))
+                push(mut windows, u64(high))
+                compiled(d, clip, rate, mut ramps[n])?
+                n = n + 1
+            }
+        }
+        i = j
+    }
+    decoded = i64(0)
+    for s in 0..sources.len / SOURCE {
+        b = s * SOURCE
+        sound = projectdocramp.sound(mut d, projectdoc.getText(d, sources[b], "path"))?
+        low = i64(9007199254740991)
+        high = i64(0)
+        for w in 0..n {
+            if windows[w * WINDOW + 1] == s {
+                low = less(low, i64(windows[w * WINDOW + 7]))
+                high = more(high, i64(windows[w * WINDOW + 8]))
+            }
+        }
+        shift = projectrenderaudio.sampleOf(linalg.Ratio(1, 1), projectrenderaudio.videoStart(d, sources[b]))?
+        low = more(sound.first, low + shift)
+        high = less(sound.end, high + shift)
+        seek = i64(0)
+        if !sound.aac { seek = more(0, low / 48000 - 1) }
+        allowance = high - more(sound.first, (seek - 4) * 48000) + 16384
+        if low < high {
+            decoded = decoded + allowance + sound.padding
+            if decoded > WORK_SAMPLES { return failure(projectdoc.broken("varispeed: combined continuous decode exceeds 300 seconds")) }
+        }
+        if sound.aac { sources[b + 1] = 1 }
+        sources[b + 2] = u64(sound.first)
+        sources[b + 3] = u64(sound.end)
+        sources[b + 4] = u64(sound.padding)
+        sources[b + 5] = u64(low)
+        sources[b + 6] = u64(high)
+        sources[b + 7] = u64(seek)
+        sources[b + 8] = u64(allowance)
+        sources[b + 9] = u64(shift)
+    }
+    return success(n)
+}
+
+// ---- gaps ----
+
+// Reads the frames of a file as ffmpeg's framecrc lists them: stream, dts, pts, samples.
+// Every frame must follow the one before. `b` is the start of a row of `sources`.
+fn continuous(said: string, sources: vector, b: u64) -> Result<bool> {
+    first = i64(sources[b + 2])
+    low = i64(sources[b + 5])
+    seek = sources[b + 7]
+    jitter = i64(0)
+    if sources[b + 1] == 1 { jitter = i64(JITTER) }
+    expected = i64(0)
+    before = i64(0)
+    seen = false
+    at = 0
+    numbers = vector()
+    while at < said.len {
+        stop = at
+        while stop < said.len && said[stop] != '\n' { stop = stop + 1 }
+        if stop > at && said[at] != '#' {
+            fields(said, at, stop, mut numbers)
+            if numbers.len < 4 { return failure(projectdoc.broken("varispeed: cannot verify decoded 48 kHz stereo timestamps")) }
+            pts = i64(numbers[2])
+            count = i64(numbers[3])
+            allowed = jitter
+            if !seen {
+                expected = first
+                if seek != 0 { expected = pts } else { allowed = i64(0) }
+                if first > pts || pts > low { return failure(projectdoc.broken("varispeed: decoder missed the start of the source window")) }
+            }
+            off = pts - expected
+            if off < 0 { off = i64(0) - off }
+            if (seen && pts <= before) || off > allowed || count <= 0 {
+                return failure(projectdoc.broken("varispeed: discontinuous audio at sample " + text(expected) + ", got " + text(pts)))
+            }
+            seen = true
+            before = pts
+            expected = expected + count
+        }
+        at = stop + 1
+    }
+    if !seen || expected < i64(sources[b + 6]) { return failure(projectdoc.broken("varispeed: incomplete audio or decoder preroll exceeded its budget")) }
+    return success(true)
+}
+
+// The whole numbers of a row with commas, as far as they go.
+fn fields(s: string, from: u64, end: u64, mut out: vector) {
+    clear(mut out)
+    at = from
+    while at < end {
+        while at < end && s[at] == ' ' { at = at + 1 }
+        stop = at
+        while stop < end && s[stop] != ',' { stop = stop + 1 }
+        first = at
+        if first < stop && s[first] == '-' { first = first + 1 }
+        if first == stop || stop - first > 18 || !projectdoccheck.digitsOnly(s, first, stop) { return }
+        v = projectdoccheck.plain(s, first, stop)
+        if first > at { v = i64(0) - v }
+        push(mut out, u64(v))
+        at = stop + 1
+    }
+}
+
+// Decodes the part of each file that the stems need and fails when a sample is missing.
+fn check(d: vector, sources: vector) -> Result<bool> {
+    for s in 0..sources.len / SOURCE {
+        b = s * SOURCE
+        if i64(sources[b + 5]) < i64(sources[b + 6]) {
+            args = stringVector()
+            projectrenderaudio.words(mut args, "ffmpeg -hide_banner -nostdin -loglevel error -nostats -xerror -copyts -protocol_whitelist file -vn")
+            if sources[b + 7] != 0 { projectrenderaudio.words(mut args, "-seek_timestamp 1 -ss " + text(sources[b + 7])) }
+            push(mut args, "-i")
+            push(mut args, projectdoc.getText(d, sources[b], "path"))
+            projectrenderaudio.words(mut args, "-map 0:a:0 -af asettb=1/48000,atrim=end_sample=" + text(sources[b + 8]) + " -c:a pcm_f32le -f framecrc -")
+            said = host.ask(projectrenderaudio.joined(args, "\n"))
+            if !said.ok { return failure(projectdoc.broken("varispeed: audio processing failed: " + said.error)) }
+            continuous(said.value, sources, b)?
+        }
+    }
+    return success(true)
+}
+
+// ---- the filter ----
+
+// A sinc under a Blackman window, sampled 4096 times between two samples.
+fn table() -> f64[] {
+    t = floats(RADIUS * TABLE + 1)
+    t[0] = 0.935
+    for i in 1..RADIUS * TABLE {
+        z = num.pi() * f64(i) / f64(TABLE)
+        t[i] = num.sin(0.935 * z) / z * (0.42 + 0.5 * num.cos(z / f64(RADIUS)) + 0.08 * num.cos(2.0 * z / f64(RADIUS)))
+    }
+    return move t
+}
+
+fn wideSum(a: linalg.Wide, b: linalg.Wide) -> linalg.Wide {
+    low = a.low + b.low
+    if low < a.low { return linalg.Wide(a.high + b.high + 1, low) }
+    return linalg.Wide(a.high + b.high, low)
+}
+
+fn wideLeft(a: linalg.Wide, b: linalg.Wide) -> linalg.Wide {
+    if a.low < b.low { return linalg.Wide(a.high - b.high - 1, a.low - b.low) }
+    return linalg.Wide(a.high - b.high, a.low - b.low)
+}
+
+fn times(a: linalg.Wide, k: u64) -> linalg.Wide {
+    p = linalg.wideProduct(a.low, k)
+    return linalg.Wide(p.high + a.high * k, p.low)
+}
+
+fn real(a: linalg.Wide) -> f64 { return f64(a.high) * 18446744073709551616.0 + f64(a.low) }
+
+struct Parts {
+    whole: u64
+    high: u64
+    low: u64
+}
+
+// How often `b` fits in `a`, and the rest.
+fn parts(a: linalg.Wide, b: linalg.Wide) -> Parts {
+    if a.high == 0 && b.high == 0 { return Parts(a.low / b.low, 0, a.low % b.low) }
+    if b.high == 0 {
+        q = linalg.wideDivide(a, b.low)
+        return Parts(q.quotient, 0, q.rest)
+    }
+    rest = linalg.Wide(0, 0)
+    whole = 0
+    for i in 0..128 {
+        shift = 127 - i
+        bit = 0
+        if shift > 63 { bit = (a.high >> (shift - 64)) & 1 } else { bit = (a.low >> shift) & 1 }
+        rest = linalg.Wide(rest.high << 1 | rest.low >> 63, rest.low << 1 | bit)
+        whole = whole << 1
+        if !linalg.wideLess(rest, b) {
+            rest = wideLeft(rest, b)
+            whole = whole | 1
+        }
+    }
+    return Parts(whole, rest.high, rest.low)
+}
+
+// Where the middle of sample `n` of the project lies in the source. `current` is the segment
+// of the ramp for it, or one before.
+fn center(r: vector, samples: linalg.Ratio, origin: i64, n: i64, mut current: vector) -> Result<Center> {
+    p = u64(samples.top)
+    q = u64(samples.bottom)
+    d = 2 * p
+    // The time since the ramp began, in units of 1 / d frames.
+    t = (i64(2) * n + 1) * i64(q) - i64(d) * origin
+    k = current[0]
+    count = projectdocramp.keys(r) - 1
+    while k + 1 < count {
+        next = projectdocramp.segment(r, k + 1)
+        if t < i64(d) * next.start { break }
+        k = k + 1
+    }
+    current[0] = k
+    s = projectdocramp.segment(r, k)
+    u = t - i64(d) * s.start
+    if u < 0 { return failure(projectdoc.broken("varispeed: negative ramp time")) }
+    v = u64(u)
+    // The speed never falls below zero within a segment, so every sum here is positive.
+    flat = linalg.wideProduct(u64(s.b), d)
+    bend = linalg.wideProduct(linalg.magnitude(s.a), v)
+    inner = flat
+    twice = flat
+    if s.a < 0 {
+        inner = wideLeft(flat, bend)
+        twice = wideLeft(inner, bend)
+    } else {
+        inner = wideSum(flat, bend)
+        twice = wideSum(inner, bend)
+    }
+    top = wideSum(times(linalg.wideProduct(u64(s.c), d), d), times(inner, v))
+    bottom = times(linalg.wideProduct(2 * d, u64(s.scale)), q)
+    x = parts(top, bottom)
+    phase = 0.0
+    half = linalg.Wide(bottom.high >> 1, bottom.high << 63 | bottom.low >> 1)
+    rest = linalg.Wide(x.high, x.low)
+    if linalg.wideLess(rest, half) { phase = 0.0 - real(wideLeft(half, rest)) / real(bottom) } else { phase = real(wideLeft(rest, half)) / real(bottom) }
+    return success(Center(i64(x.whole), phase, real(twice) / (f64(d) * f64(s.scale))))
+}
+
+fn steady(r: vector) -> bool {
+    for i in 0..projectdocramp.keys(r) - 1 {
+        s = projectdocramp.segment(r, i)
+        if s.a != 0 || s.b != s.scale { return false }
+    }
+    return true
+}
+
+// The samples of the source that stem `w` needs for the samples `from` to `to` of the
+// project: the first one and the end.
+struct Reach {
+    first: i64
+    end: i64
+}
+
+fn reach(windows: vector, w: u64, r: vector, samples: linalg.Ratio, from: i64, to: i64) -> Result<Reach> {
+    b = w * WINDOW
+    origin = i64(windows[b + 4])
+    k = vector()
+    push(mut k, 0)
+    a = center(r, samples, origin, from, mut k)?
+    z = center(r, samples, origin, to - 1, mut k)?
+    return success(Reach(more(i64(windows[b + 5]), a.at - PAD), less(i64(windows[b + 6]), z.at + PAD)))
+}
+
+// Fills `out`, a track of packages/audio, with stem `w` from sample `from` of the project on.
+// Sample 0 of `sound` is sample `head` of the source. `first` and `end` are where the sound
+// of the source begins and ends; outside there is silence.
+fn fill(windows: vector, w: u64, r: vector, samples: linalg.Ratio, sinc: f64[], sound: u64[], head: i64, first: i64, end: i64, from: i64, mut out: u64[]) -> Result<bool> {
+    b = w * WINDOW
+    origin = i64(windows[b + 4])
+    low = i64(windows[b + 5])
+    high = i64(windows[b + 6])
+    plain = steady(r)
+    k = vector()
+    push(mut k, 0)
+    size = i64(sound[0])
+    reachMost = f64(RADIUS * TABLE)
+    for n in 0..out[0] {
+        c = center(r, samples, origin, from + i64(n), mut k)?
+        left = 0.0
+        right = 0.0
+        if c.at >= first && c.at < end {
+            if !(c.speed > 0.0 && c.speed <= 16.0) { return failure(projectdoc.broken("varispeed: invalid instantaneous speed")) }
+            if plain && c.phase == 0.0 && c.at >= low && c.at < high {
+                at = c.at - head
+                if at < 0 || at >= size { return failure(projectdoc.broken("varispeed: source outside decoded window")) }
+                left = fromBits(sound[8 + 2 * u64(at)])
+                right = fromBits(sound[9 + 2 * u64(at)])
+            } else {
+                // A faster source needs a lower cutoff, so the filter gets wider.
+                stretch = c.speed
+                if stretch < 1.0 { stretch = 1.0 }
+                radius = i64(num.ceil(f64(RADIUS) * stretch))
+                start = more(c.at - radius, low)
+                stop = less(c.at + radius + 1, high)
+                scale = f64(TABLE) / stretch
+                sum = 0.0
+                i = start
+                while i < stop {
+                    pos = num.abs(f64(i - c.at) - c.phase) * scale
+                    if pos < reachMost {
+                        j = u64(pos)
+                        g = sinc[j] + (sinc[j + 1] - sinc[j]) * (pos - f64(j))
+                        sum = sum + g
+                        if i >= first && i < end {
+                            at = i - head
+                            if at < 0 || at >= size { return failure(projectdoc.broken("varispeed: source outside decoded window")) }
+                            left = left + fromBits(sound[8 + 2 * u64(at)]) * g
+                            right = right + fromBits(sound[9 + 2 * u64(at)]) * g
+                        }
+                    }
+                    i = i + 1
+                }
+                if !(sum > 0.005) { return failure(projectdoc.broken("varispeed: empty filter support")) }
+                left = left / sum
+                right = right / sum
+            }
+        }
+        out[8 + 2 * n] = floatBits(left)
+        out[9 + 2 * n] = floatBits(right)
+    }
+    return success(true)
+}

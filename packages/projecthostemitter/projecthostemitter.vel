@@ -1,0 +1,512 @@
+import color
+import linalg
+import num
+import particle
+import projectdoc
+import projectdoccheck
+import projectdocfx
+import projecthostcurve
+import projecthostsource
+import shape
+import stagepaint
+import vec
+
+// ---- project/host/project_particles.blood ----
+//
+// Particles of a clip. What a particle is launched with is fixed once for each burst.
+// The live controls follow the source's own frames, a shutter sample at a time, and births
+// follow the same clock in nanoseconds.
+//
+// In the scene vector `s` (see projecthostclock) an emitter is 0 one to add light, 1 the
+// scale of the sizes, 2 the seconds a streak lasts, 3 to 6 its Budget, 7 how many live
+// controls and 8 how many bursts, then the words of its `particle` system, two words for
+// each control, the control and its keys, and five for each burst: when, how many, how
+// fast and which way.
+
+const SYSTEM = 9
+const BURST = 5
+const CONTROLS = "offset_x offset_y size_scale alpha streak_ms"
+const MOST_DRAWS = 64
+const MOST_PARTICLES = 1048576
+const MOST_PIXELS = 268435456
+
+// The most a frame of this source can cost. Bursts that follow each other are drawn one
+// by one, a stream and its first burst together.
+struct Budget {
+    draws: u64
+    candidates: u64
+    pixels: u64
+    events: bool
+}
+
+fn budgetOf(s: vector, at: u64) -> Budget {
+    return Budget(s[at + 3], s[at + 4], s[at + 5], s[at + 6] == 1)
+}
+
+fn include(total: Budget, peak: Budget, frame: u64) -> Result<Budget> {
+    t = Budget(total.draws + peak.draws, total.candidates + peak.candidates, total.pixels + peak.pixels, total.events || peak.events)
+    where = "frame " + text(frame) + ": "
+    if t.draws > MOST_DRAWS {
+        return failure(where + "particle budget requires " + text(t.draws) + " draws across layers, limit " + text(MOST_DRAWS))
+    }
+    if t.events && t.candidates > MOST_PARTICLES {
+        return failure(where + "particle budget requires " + text(t.candidates) + " candidates across layers, limit " + text(MOST_PARTICLES))
+    }
+    if t.pixels > MOST_PIXELS {
+        return failure(where + "overlapping particle layers exceed " + text(MOST_PIXELS) + " estimated pixels; reduce overdraw")
+    }
+    return success(t)
+}
+
+// ---- reading ----
+
+fn real(d: vector, o: u64, name: string, other: f64) -> f64 {
+    return projectdocfx.single(projectdoc.getNumber(d, o, name, other))
+}
+
+fn whole(d: vector, o: u64, name: string) -> u64 {
+    n = projectdoc.getInt(d, o, name, -1)
+    if n < 0 { return 0xFFFFFFFFFFFFFFFF }
+    return u64(n)
+}
+
+fn between(x: f64, low: f64, high: f64) -> bool { return x >= low && x <= high }
+
+fn pair(d: vector, o: u64, name: string, limit: f64) -> Result<shape.Point> {
+    v = projectdoc.get(d, o, name)
+    p = shape.Point(real(d, v, "x", 0.0), real(d, v, "y", 0.0))
+    if !(num.abs(p.x) <= limit && num.abs(p.y) <= limit) { return failure("particles: invalid vector") }
+    return success(p)
+}
+
+fn stages(d: vector, o: u64, name: string, limit: f64, mut system: u64[], at: u64) -> Result {
+    c = projectdoc.get(d, o, name)
+    a = real(d, c, "start", -1.0)
+    b = real(d, c, "mid", -1.0)
+    e = real(d, c, "end", -1.0)
+    m = real(d, c, "mid_at", 0.0)
+    if !(between(a, 0.0, limit) && between(b, 0.0, limit) && between(e, 0.0, limit) && m >= 0.0009999999 && m <= 0.9990000001) {
+        return failure("particles: invalid size or fade curve")
+    }
+    particle.curve(mut system, at, a, b, e, m)
+    return success("")
+}
+
+// A color stop, whose alpha takes on that of the whole source.
+struct Stop {
+    ink: color.Rgb
+    alpha: f64
+}
+
+fn stopOf(d: vector, v: u64, alpha: f64) -> Result<Stop> {
+    rgb = projecthostsource.rgbOf(d, v, "rgb")
+    a = real(d, v, "alpha", 1.0)
+    if rgb > 0xffffff || !between(a, 0.0, 1.0) { return failure("particles: invalid color") }
+    return success(Stop(projecthostsource.ink(rgb), alpha * a))
+}
+
+// Nanoseconds from the start of the source to one of its frames.
+fn nanoseconds(at: u64, rateNum: u64, rateDen: u64, where: string) -> Result<u64> {
+    w = linalg.wideProduct(at, rateDen * 1000000000)
+    if w.high >= rateNum { return failure(where + ": source time overflow") }
+    r = linalg.wideDivide(w, rateNum)
+    return success(r.quotient)
+}
+
+fn forces(d: vector, f: u64, rateNum: u64, rateDen: u64, mut system: u64[]) -> Result {
+    stops = projectdoc.get(d, f, "stops")
+    n = 0
+    if projectdoc.isList(d, stops) { n = projectdoc.count(d, stops) }
+    if n < 1 || n > 16 { return failure("particles.physics: expected 1..16 combined force intervals including source frame 0") }
+    if rateNum == 0 || rateDen == 0 || rateDen > 18446744073 { return failure("particles.physics: invalid source clock") }
+    gravity = real(d, f, "gravity_random", 0.0)
+    wind = real(d, f, "wind_random", 0.0)
+    drag = real(d, f, "drag_random", 0.0)
+    bounce = real(d, f, "bounce_random", 0.0)
+    friction = real(d, f, "friction_random", 0.0)
+    if !(between(gravity, 0.0, 1.0) && between(wind, 0.0, 1.0) && between(drag, 0.0, 1.0) && between(bounce, 0.0, 1.0) && between(friction, 0.0, 1.0)) {
+        return failure("particles: expected 0..1 variation")
+    }
+    particle.vary(mut system, gravity, wind, drag, bounce)?
+    plane = projectdoc.get(d, f, "plane")
+    floor = plane > projectdoc.NULL
+    if floor {
+        x0 = projectdoc.getNumber(d, plane, "x0", 1.0e9)
+        y0 = projectdoc.getNumber(d, plane, "y0", 1.0e9)
+        x1 = projectdoc.getNumber(d, plane, "x1", 1.0e9)
+        y1 = projectdoc.getNumber(d, plane, "y1", 1.0e9)
+        dx = x1 - x0
+        dy = y1 - y0
+        long = sqrt(dx * dx + dy * dy)
+        if !(long >= 0.1 && num.abs(x0) <= 65536.0 && num.abs(y0) <= 65536.0 && num.abs(x1) <= 65536.0 && num.abs(y1) <= 65536.0) {
+            return failure("particles.plane: expected endpoints at least 0.1 px apart within ±65536")
+        }
+        particle.floorLine(mut system, dy / long, (0.0 - dx) / long, (dy * x0 - dx * y0) / long)?
+    }
+    before = 0
+    for i in 0..n {
+        k = projectdoc.item(d, stops, i)
+        where = "particles.physics.stops[" + text(i) + "]"
+        at = whole(d, k, "at")
+        if (i == 0 && at != 0) || at > 9007199254740991 { return failure(where + ": expected safe source frames starting at 0") }
+        gx = real(d, k, "gravity_x", 0.0)
+        gy = real(d, k, "gravity_y", 0.0)
+        wx = real(d, k, "wind_x", 0.0)
+        wy = real(d, k, "wind_y", 0.0)
+        slow = real(d, k, "drag", 0.0)
+        far = num.max(num.max(num.abs(gx), num.abs(gy)), num.max(num.abs(wx), num.abs(wy)))
+        if !(far <= 100000.0 && between(slow, 0.0, 1000.0)) {
+            return failure(where + ": expected gravity and wind within ±100000 and drag in 0..1000")
+        }
+        damping = real(d, k, "bounce_damping", 0.0)
+        rub = real(d, k, "friction", 0.0)
+        if !(between(damping, 0.0, 1.0) && between(rub, 0.0, 1.0)) { return failure(where + ": expected bounce_damping and friction in 0..1") }
+        if !floor && (damping != 0.0 || rub != 0.0 || bounce != 0.0 || friction != 0.0) {
+            return failure("particles.physics: bounce and friction require a plane")
+        }
+        ns = nanoseconds(at, rateNum, rateDen, where)?
+        if i > 0 && ns <= before { return failure("particles: force times must increase") }
+        before = ns
+        particle.force(mut system, ns, particle.Force(gx, gy, wx, wy, slow, damping, rub, friction))?
+    }
+    return success("")
+}
+
+// Keys that stay inside what the packer promised, because the budget counts on it.
+fn keysInto(d: vector, curve: u64, name: string, low: f64, high: f64, ceiling: f64, mut s: vector) -> Result<u64> {
+    list = projectdoc.get(d, curve, "keys")
+    n = 0
+    if projectdoc.isList(d, list) { n = projectdoc.count(d, list) }
+    where = "particles." + name
+    if n == 0 || n > projecthostcurve.KEYS { return failure(where + ": expected 1..65536 keys") }
+    last = i64(0)
+    for i in 0..n {
+        key = projectdoc.item(d, list, i)
+        v = projectdoc.get(d, key, "at")
+        t = projectdoc.whole(d, v, 0)
+        if !projectdoc.isInt(d, v) || t < -9007199254740991 || t > 9007199254740991 || (i > 0 && t <= last) {
+            return failure(where + "[" + text(i) + "]: expected strictly increasing safe signed frames")
+        }
+        last = t
+        x = projectdoc.getNumber(d, key, "value", high + 1.0)
+        if !(x >= low && x <= high && projectdocfx.single(x) <= ceiling) {
+            return failure(where + "[" + text(i) + "]: value outside " + projectdoccheck.bound(low) + ".." + projectdoccheck.bound(high) + " or declared envelope")
+        }
+    }
+    return projecthostcurve.keysInto(d, list, where, low, high, mut s)
+}
+
+fn direction(degrees: f64) -> vec.V3 {
+    a = degrees * 0.017453292519943295
+    return vec.V3(projectdocfx.single(num.cos(a)), projectdocfx.single(num.sin(a)), 0.0)
+}
+
+// The area all sprites can cover before the clip is moved: half a pixel of padding on each
+// side and the longest streak a particle can draw. Drag bounds what gravity adds by 1/k.
+fn pixels(d: vector, e: u64, peak: u64, size: f64, scale: f64, speed: f64) -> Result<u64> {
+    if peak > MOST_PARTICLES { return failure("particles: peak " + text(peak) + " candidates exceeds " + text(MOST_PARTICLES)) }
+    width = 1.0 + size * scale
+    if width > 2049.0 { return failure("particles.size_scale: peak diameter exceeds 2048 px") }
+    t = projectdoc.getNumber(d, e, "life_ms", 0.0) * 0.001
+    k = real(d, e, "drag", 0.0)
+    g = projectdoc.get(d, e, "gravity")
+    gx = real(d, g, "x", 0.0)
+    gy = real(d, g, "y", 0.0)
+    pull = sqrt(gx * gx + gy * gy)
+    f = projectdoc.get(d, e, "physics")
+    if f > projectdoc.NULL {
+        pull = 0.0
+        k = 1000.0
+        stops = projectdoc.get(d, f, "stops")
+        for i in 0..projectdoc.count(d, stops) {
+            p = projectdoc.item(d, stops, i)
+            x = real(d, p, "gravity_x", 0.0)
+            y = real(d, p, "gravity_y", 0.0)
+            u = real(d, p, "wind_x", 0.0)
+            v = real(d, p, "wind_y", 0.0)
+            a = sqrt(x * x + y * y) * (1.0 + real(d, f, "gravity_random", 0.0)) + sqrt(u * u + v * v) * (1.0 + real(d, f, "wind_random", 0.0))
+            pull = num.max(pull, a)
+            k = num.min(k, real(d, p, "drag", 0.0) * (1.0 - real(d, f, "drag_random", 0.0)))
+        }
+    }
+    travel = t
+    if k * t > 1.0 { travel = 1.0 / k }
+    fast = speed * (1.0 + real(d, e, "speed_random", 0.0)) + pull * travel
+    all = f64(peak) * width * (width + fast * real(d, e, "streak_ms", 0.0) * 0.001)
+    if all > f64(MOST_PIXELS) { return failure("particles: excessive overdraw; reduce size, streak_ms or count") }
+    return success(u64(num.ceil(all)))
+}
+
+fn emitterInto(d: vector, e: u64, r: shape.Box, rateNum: u64, rateDen: u64, mut s: vector) -> Result<u64> {
+    seed = whole(d, e, "seed")
+    life = whole(d, e, "life_ms")
+    delay = whole(d, e, "delay_ms")
+    rate = whole(d, e, "rate")
+    burst = whole(d, e, "burst")
+    if seed > 9007199254740991 || life == 0 || life > 3600000 || delay > 86400000 || rate > 100000000 || burst > MOST_PARTICLES {
+        return failure("particles: invalid seed, life, delay, burst or rate")
+    }
+    radius = real(d, e, "radius", 0.0)
+    if !(num.abs(r.x) <= 15360.0 && num.abs(r.y) <= 15360.0 && r.w > 0.0 && r.w <= 15360.0 && r.h > 0.0 && r.h <= 15360.0 && between(radius, 0.0, 65536.0)) {
+        return failure("particles: invalid rectangle or radius")
+    }
+    speed = real(d, e, "speed", 0.0)
+    angle = projectdoc.getNumber(d, e, "angle", 0.0)
+    spread = real(d, e, "spread", 0.0)
+    speedRandom = real(d, e, "speed_random", 0.0)
+    lifeRandom = real(d, e, "life_random", 0.0)
+    drag = real(d, e, "drag", 0.0)
+    streak = real(d, e, "streak_ms", 0.0)
+    scale = real(d, e, "size_scale", 1.0)
+    alpha = real(d, e, "alpha", 1.0)
+    turn = real(d, e, "color_at", 0.5)
+    fine = between(speed, 0.0, 100000.0) && num.abs(angle) <= 360000.0 && between(spread, 0.0, 180.0) && between(speedRandom, 0.0, 1.0)
+    fine = fine && between(lifeRandom, 0.0, 1.0) && between(drag, 0.0, 1000.0) && between(streak, 0.0, 60000.0) && between(scale, 0.0, 16.0)
+    if !(fine && between(alpha, 0.0, 1.0) && turn >= 0.0009999999 && turn <= 0.9990000001) { return failure("particles: invalid motion or appearance") }
+    origin = pair(d, e, "origin", 10.0)?
+    extent = pair(d, e, "extent", 65536.0)?
+    system = particle.system(seed)
+    form = projectdoc.getText(d, e, "shape")
+    if form == "point" { particle.shape(mut system, particle.Shape.Point, vec.V3(0.0, 0.0, 0.0)) } else if form == "line" {
+        particle.shape(mut system, particle.Shape.Line, vec.V3(extent.x, extent.y, 0.0))
+    } else if form == "box" {
+        if extent.x < 0.0 || extent.y < 0.0 { return failure("particles: negative box half-extent") }
+        particle.shape(mut system, particle.Shape.Box, vec.V3(extent.x, extent.y, 0.0))
+    } else if form == "sphere" { particle.shape(mut system, particle.Shape.Ball, vec.V3(radius, 0.0, 0.0)) } else if form == "shell" {
+        particle.shape(mut system, particle.Shape.Shell, vec.V3(radius, 0.0, 0.0))
+    } else { return failure("particles: unknown shape") }
+    blend = projectdoc.getText(d, e, "blend")
+    if blend != "normal" && blend != "add" { return failure("particles: unknown blend") }
+    a = stopOf(d, projectdoc.get(d, e, "color"), alpha)?
+    b = stopOf(d, projectdoc.get(d, e, "end_color"), alpha)?
+    m = Stop(color.mix(a.ink, b.ink, turn), a.alpha + (b.alpha - a.alpha) * turn)
+    if projectdoc.get(d, e, "mid_color") > projectdoc.NULL { m = stopOf(d, projectdoc.get(d, e, "mid_color"), alpha)? }
+    system[particle.START] = delay * 1000000
+    system[particle.BURST] = burst
+    system[particle.RATE] = rate
+    system[particle.LIFE] = life * 1000000
+    particle.set(mut system, particle.LIFE_RANDOM, lifeRandom)
+    vec.store(mut system, particle.ORIGIN, vec.V3(r.x + origin.x * r.w, r.y + origin.y * r.h, 0.0))
+    drift = pair(d, e, "emitter_velocity", 100000.0)?
+    vec.store(mut system, particle.DRIFT, vec.V3(drift.x, drift.y, 0.0))
+    vec.store(mut system, particle.DIRECTION, direction(angle))
+    particle.set(mut system, particle.SPREAD, spread)
+    particle.set(mut system, particle.SPEED, speed)
+    particle.set(mut system, particle.SPEED_RANDOM, speedRandom)
+    pull = pair(d, e, "gravity", 100000.0)?
+    vec.store(mut system, particle.GRAVITY, vec.V3(pull.x, pull.y, 0.0))
+    particle.set(mut system, particle.DRAG, drag)
+    stages(d, e, "size", 2048.0, mut system, particle.SIZE)?
+    stages(d, e, "fade", 1.0, mut system, particle.OPACITY)?
+    particle.tint(mut system, 0, a.ink, a.alpha)
+    particle.tint(mut system, 1, m.ink, m.alpha)
+    particle.tint(mut system, 2, b.ink, b.alpha)
+    particle.set(mut system, particle.TINT + 12, turn)
+    physics = projectdoc.get(d, e, "physics")
+    if physics > projectdoc.NULL { forces(d, physics, rateNum, rateDen, mut system)? }
+
+    // The controls that move.
+    tracks = vector()
+    speeds = 0
+    angles = 0
+    curves = projectdoc.get(d, e, "curves")
+    n = 0
+    if projectdoc.isList(d, curves) { n = projectdoc.count(d, curves) }
+    seen = dict()
+    names = stringVector()
+    projectdoccheck.eachName(CONTROLS, mut names)
+    for i in 0..n {
+        curve = projectdoc.item(d, curves, i)
+        name = projectdoc.getText(d, curve, "name")
+        if hasKey(seen, name) { return failure("particles." + name + ": duplicate curve") }
+        seen[name] = 1
+        if name == "speed" { speeds = keysInto(d, curve, name, 0.0, 100000.0, speed, mut s)? } else if name == "angle" {
+            angles = keysInto(d, curve, name, -360000.0, 360000.0, 360000.0, mut s)?
+        } else {
+            k = 0
+            while k < names.len {
+                if names[k] == name { break }
+                k = k + 1
+            }
+            if k == names.len { return failure("particles: unknown control '" + name + "'") }
+            low = 0.0
+            high = 65536.0
+            ceiling = 65536.0
+            if k < 2 { low = -65536.0 }
+            if k == 2 {
+                high = 16.0
+                ceiling = scale
+            }
+            if k == 3 {
+                high = 1.0
+                ceiling = 1.0
+            }
+            if k == 4 {
+                high = 60000.0
+                ceiling = streak
+            }
+            keys = keysInto(d, curve, name, low, high, ceiling, mut s)?
+            push(mut tracks, k)
+            push(mut tracks, keys)
+        }
+    }
+
+    // The bursts, and the most that is alive at once.
+    events = projectdoc.get(d, e, "events")
+    count = 0
+    if projectdoc.isList(d, events) { count = projectdoc.count(d, events) }
+    bursts = vector()
+    stream = (rate * life + 999) / 1000
+    draws = 0
+    most = 0
+    if count == 0 && speeds == 0 && angles == 0 {
+        // When the first burst dies a birth of the stream takes its place.
+        more = 0
+        if stream > 0 { more = stream - 1 }
+        most = burst + more
+        if stream > most { most = stream }
+        if most > 0 { draws = 1 }
+    } else {
+        if (speeds != 0 || angles != 0) && rate != 0 {
+            return failure("particles: keyed speed or angle requires rate=0; continuous streams need constant speed and angle")
+        }
+        if count > 4096 || delay != 0 || burst == 0 { return failure("particles: expected a positive burst or 1..4096 events and delay_ms=0") }
+        if rateNum == 0 || rateDen == 0 || rateDen > 18446744073 { return failure("particles: invalid burst clock") }
+        base = 0
+        if stream > 0 { base = 1 }
+        alive = stream
+        first = 0
+        last = 0
+        total = count
+        if total == 0 { total = 1 }
+        for i in 0..total {
+            at = 0
+            value = burst
+            if count > 0 {
+                at = whole(d, projectdoc.item(d, events, i), "at")
+                value = whole(d, projectdoc.item(d, events, i), "value")
+            }
+            where = "particles.burst[" + text(i) + "]"
+            if at > 9007199254740991 || (i > 0 && at <= last) || value == 0 || value > burst {
+                return failure(where + ": expected increasing safe frames and a count within the burst envelope")
+            }
+            last = at
+            ns = nanoseconds(at, rateNum, rateDen, where)?
+            while first < i {
+                if ns - bursts[first * BURST] < life * 1000000 { break }
+                alive = alive - bursts[first * BURST + 1]
+                first = first + 1
+            }
+            alive = alive + value
+            now = base + i - first + 1
+            if alive > MOST_PARTICLES || now > MOST_DRAWS {
+                return failure(where + ": overlapping burst budget exceeded; at most " + text(MOST_DRAWS) + " draws and " + text(MOST_PARTICLES) + " candidates")
+            }
+            if now > draws { draws = now }
+            if alive > most { most = alive }
+            launch = speed
+            if speeds != 0 { launch = projecthostcurve.sample(s, speeds, f64(at)) }
+            way = vec.load(system, particle.DIRECTION)
+            if angles != 0 { way = direction(projecthostcurve.sample(s, angles, f64(at))) }
+            push(mut bursts, ns)
+            push(mut bursts, value)
+            push(mut bursts, floatBits(launch))
+            push(mut bursts, floatBits(way.x))
+            push(mut bursts, floatBits(way.y))
+        }
+    }
+    size = num.max(fromBits(system[particle.SIZE]), num.max(fromBits(system[particle.SIZE + 1]), fromBits(system[particle.SIZE + 2])))
+    area = pixels(d, e, most, size, scale, speed)?
+    at = s.len
+    push(mut s, projecthostsource.bit(blend == "add"))
+    push(mut s, floatBits(scale))
+    push(mut s, floatBits(streak * 0.001))
+    push(mut s, draws)
+    push(mut s, most)
+    push(mut s, area)
+    push(mut s, projecthostsource.bit(count > 0))
+    push(mut s, tracks.len / 2)
+    push(mut s, bursts.len / BURST)
+    for w in system { push(mut s, w) }
+    for w in tracks { push(mut s, w) }
+    for w in bursts { push(mut s, w) }
+    return success(at)
+}
+
+// ---- drawing ----
+
+fn cloudOn(mut c: u64[], system: u64[], ns: u64, additive: u64, streak: f64) {
+    w = particle.window(system, ns)
+    if w.end <= w.first { return }
+    cloud = particle.at(system, ns)
+    // The painter reads an item of a stage: see `dots` in stagepaint.
+    item = vector()
+    for i in 0..10 { push(mut item, 0) }
+    push(mut item, additive)
+    push(mut item, floatBits(num.clamp(streak, 0.0, 60.0)))
+    push(mut item, cloud[0])
+    for i in 0..cloud[0] {
+        k = particle.CLOUD_HEAD + i * particle.ITEM
+        push(mut item, cloud[k])
+        push(mut item, cloud[k + 1])
+        push(mut item, cloud[k + particle.RADIUS])
+        push(mut item, cloud[k + particle.VELOCITY])
+        push(mut item, cloud[k + particle.VELOCITY + 1])
+        for q in 0..4 { push(mut item, cloud[k + particle.INK + q]) }
+    }
+    free = array(1)
+    stagepaint.dots(mut c, item, 0, stagepaint.View(1.0, 0.0, 0.0, 1.0), free)
+}
+
+// Draw at `ns` of the emitter's clock and at `frame` of the source, moved by dx, dy.
+fn drawOn(mut c: u64[], s: vector, at: u64, ns: u64, frame: f64, alpha: f64, dx: f64, dy: f64) {
+    system = array(particle.WORDS)
+    for i in 0..particle.WORDS { system[i] = s[at + SYSTEM + i] }
+    x = dx
+    y = dy
+    scale = fromBits(s[at + 1])
+    opacity = alpha
+    streak = fromBits(s[at + 2])
+    tracks = at + SYSTEM + particle.WORDS
+    for i in 0..s[at + 7] {
+        v = projecthostcurve.sample(s, s[tracks + 2 * i + 1], frame)
+        k = s[tracks + 2 * i]
+        if k == 0 { x = x + v }
+        if k == 1 { y = y + v }
+        if k == 2 { scale = v }
+        if k == 3 { opacity = opacity * v }
+        if k == 4 { streak = v * 0.001 }
+    }
+    // An offset moves the finished motion, with the line it bounces on.
+    origin = vec.load(system, particle.ORIGIN)
+    vec.store(mut system, particle.ORIGIN, vec.V3(origin.x + x, origin.y + y, 0.0))
+    particle.moveFloor(mut system, x, y)
+    for i in 0..3 {
+        particle.set(mut system, particle.SIZE + i, fromBits(system[particle.SIZE + i]) * scale)
+        particle.set(mut system, particle.OPACITY + i, fromBits(system[particle.OPACITY + i]) * opacity)
+    }
+    // A streak stops where the floor is.
+    particle.set(mut system, particle.STREAK, streak)
+    n = s[at + 8]
+    if n == 0 {
+        cloudOn(mut c, system, ns, s[at], streak)
+        return
+    }
+    // The packed burst is only the largest one. The stream lies under all of them.
+    if system[particle.RATE] != 0 {
+        system[particle.BURST] = 0
+        cloudOn(mut c, system, ns, s[at], streak)
+    }
+    system[particle.RATE] = 0
+    first = tracks + 2 * s[at + 7]
+    for i in 0..n {
+        b = first + i * BURST
+        if s[b] <= ns && ns - s[b] < system[particle.LIFE] {
+            system[particle.START] = s[b]
+            system[particle.BURST] = s[b + 1]
+            system[particle.SPEED] = s[b + 2]
+            vec.store(mut system, particle.DIRECTION, vec.V3(fromBits(s[b + 3]), fromBits(s[b + 4]), 0.0))
+            cloudOn(mut c, system, ns, s[at], streak)
+        }
+    }
+}

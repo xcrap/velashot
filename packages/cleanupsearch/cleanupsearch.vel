@@ -1,0 +1,652 @@
+import cleanupframe
+import num
+import projectdoc
+import projectdoccheck
+import projectdocgen
+import projectrenderpreview
+import projectrenderscene
+import projecttrackfollow
+import projecttrackpin
+import projecttrackround
+
+// Finds places in the plate that could cover a blemish: `clone --suggest`. From upstream's
+// src/project/cleanup/clone_search.blood and clone_search_score.blood.
+//
+// It looks at up to five pictures of the plate. In each it takes the colors in a ring just
+// outside the target, and ranks shifts of the patch by how well they continue that ring and
+// how much their inside looks like it. All positions are on the tracked plane, so a shift
+// that is good in one picture is tried in the others at the place it would really have.
+//
+// Quads are f64[8]: x and y of the corners TL, TR, BR, BL in reference pixels.
+
+// The soft box of a mask in its own raster of w * h pixels.
+struct Area {
+    w: i64
+    h: i64
+    cx: f64
+    cy: f64
+    halfW: f64
+    halfH: f64
+    radius: f64
+    feather: f64
+}
+
+struct Size {
+    w: u64
+    h: u64
+}
+
+// What the search found out about one picture, in a f64[] with FRAME numbers for each.
+const MOTION = 0
+const RING = 9
+const SEEN = 153
+const COUNT = 201
+const BASE = 202
+const LOW = 207
+const HIGH = 208
+const GRAIN = 209
+const FRAME = 210
+
+// A row of the ranking in a vector: score, dx, dy and the five parts of the score.
+const ROW = 8
+
+// ---- colors (clone_search_score.blood) ----
+
+// The mean color around a pixel, two pixels away from it, and the green contrast across it
+// in both directions: r, g, b, d1, d2.
+fn pixel(raw: u8[], from: u64, width: u64, x: f64, y: f64, mut out: f64[], at: u64) {
+    i = from + (u64(y) * width + u64(x)) * 4
+    a = i - 8
+    b = i + 8
+    c = i - 8 * width
+    e = i + 8 * width
+    for k in 0..3 {
+        n = raw[a + 2 - k] + raw[b + 2 - k] + raw[c + 2 - k] + raw[e + 2 - k]
+        out[at + k] = f64(n) / 4.0
+    }
+    out[at + 3] = num.abs(f64(raw[a + 1]) - f64(raw[b + 1]))
+    out[at + 4] = num.abs(f64(raw[c + 1]) - f64(raw[e + 1]))
+}
+
+// The means of n samples, and the darkest and lightest of them without the last 4 in 100:
+// seven numbers. `contrast` gets the larger contrast of each sample, sorted.
+fn stats(p: f64[], n: u64, mut out: f64[], mut contrast: vector) {
+    clear(mut contrast)
+    light = vector()
+    sums = floats(5)
+    for i in 0..n {
+        o = 5 * i
+        for k in 0..5 { sums[k] = sums[k] + p[o + k] }
+        push(mut light, floatBits(0.2126 * p[o] + 0.7152 * p[o + 1] + 0.0722 * p[o + 2]))
+        push(mut contrast, floatBits(num.max(p[o + 3], p[o + 4])))
+    }
+    // Nothing here is negative, so the order of the bits is the order of the numbers.
+    sort(mut light)
+    sort(mut contrast)
+    all = f64(n)
+    if n == 0 { all = 1.0 }
+    for k in 0..5 { out[k] = sums[k] / all }
+    out[5] = 0.0
+    out[6] = 0.0
+    if n == 0 { return }
+    tail = n / 25
+    out[5] = fromBits(light[tail])
+    out[6] = fromBits(light[n - 1 - tail])
+}
+
+// Points on the edge of the mask, 12 a side, and points inside it, as x, y by turns. They
+// are half a pixel up and left of the place, which `measure` adds again.
+fn stencil(mut d: vector, quad: f64[], a: Area, mut seam: vector, mut core: vector) -> Result<bool> {
+    order = [0, 1, 3, 2]
+    list = vector()
+    for k in order {
+        pair = vector()
+        push(mut pair, projectdoc.real(mut d, quad[2 * k]))
+        push(mut pair, projectdoc.real(mut d, quad[2 * k + 1]))
+        push(mut list, projectdoc.listed(mut d, pair))
+    }
+    corners = projectdoc.listed(mut d, list)
+    w = a.halfW
+    h = a.halfH
+    r = a.radius
+    for edge in 0..4 {
+        for i in 0..12 {
+            t = (f64(i) + 0.5) / 6.0 - 1.0
+            ux = t
+            uy = 0.0 - 1.0
+            if edge == 1 {
+                ux = 1.0
+                uy = t
+            } else if edge == 2 {
+                ux = 0.0 - t
+                uy = 1.0
+            } else if edge == 3 {
+                ux = 0.0 - 1.0
+                uy = 0.0 - t
+            }
+            px = ux * w
+            py = uy * h
+            aa = num.max(r - w, num.min(w - r, px))
+            bb = num.max(r - h, num.min(h - r, py))
+            far = projectdocgen.hypot(px - aa, py - bb)
+            if far > r {
+                px = aa + (px - aa) * r / far
+                py = bb + (py - bb) * r / far
+            }
+            p = projecttrackfollow.point(d, corners, 2, 2, (a.cx + px) / f64(a.w), (a.cy + py) / f64(a.h), false)?
+            push(mut seam, floatBits(p.x - 0.5))
+            push(mut seam, floatBits(p.y - 0.5))
+        }
+    }
+    for i in 0..19 {
+        for j in 0..19 {
+            x = w * (f64(i) - 9.0) / 9.5
+            y = h * (f64(j) - 9.0) / 9.5
+            tx = num.max(0.0, num.abs(x) - w + r)
+            ty = num.max(0.0, num.abs(y) - h + r)
+            if projectdocgen.hypot(tx, ty) <= r {
+                p = projecttrackfollow.point(d, corners, 2, 2, (a.cx + x) / f64(a.w), (a.cy + y) / f64(a.h), false)?
+                push(mut core, floatBits(p.x - 0.5))
+                push(mut core, floatBits(p.y - 0.5))
+            }
+        }
+    }
+    return success(true)
+}
+
+// The colors 5 pixels outside the target in one picture. `at` is where the numbers of this
+// picture begin in `f`; its motion is there already.
+fn ring(raw: u8[], from: u64, size: Size, corners: f64[], mut f: f64[], at: u64) -> Result<bool> {
+    p = floats(8)
+    m = floats(9)
+    for k in 0..9 { m[k] = f[at + MOTION + k] }
+    projecttrackpin.project(corners, m, mut p)?
+    sign = projecttrackpin.winding(p)
+    projectdoc.require(sign != 0, "track", "collapsed target projection")?
+    side = f64(sign)
+    samples = floats(240)
+    one = floats(5)
+    n = 0
+    for edge in 0..4 {
+        a = 2 * edge
+        b = 2 * ((edge + 1) % 4)
+        dx = p[b] - p[a]
+        dy = p[b + 1] - p[a + 1]
+        long = projectdocgen.hypot(dx, dy)
+        ox = 5.0 * side * dy / long
+        oy = 0.0 - 5.0 * side * dx / long
+        for i in 0..12 {
+            t = (f64(i) + 0.5) / 12.0
+            x = p[a] + dx * t + ox
+            y = p[a + 1] + dy * t + oy
+            if x >= 2.0 && x < f64(size.w) - 2.0 && y >= 2.0 && y < f64(size.h) - 2.0 {
+                pixel(raw, from, size.w, x, y, mut one, 0)
+                k = edge * 12 + i
+                for c in 0..3 { f[at + RING + 3 * k + c] = one[c] }
+                for c in 0..5 { samples[5 * n + c] = one[c] }
+                f[at + SEEN + k] = 1.0
+                n = n + 1
+            }
+        }
+    }
+    projectdoc.require(n >= 24, "suggest", "not enough visible background around the padded target")?
+    out = floats(7)
+    contrast = vector()
+    stats(samples, n, mut out, mut contrast)
+    f[at + COUNT] = f64(n)
+    for k in 0..5 { f[at + BASE + k] = out[k] }
+    f[at + LOW] = out[5]
+    f[at + HIGH] = out[6]
+    f[at + GRAIN] = fromBits(contrast[9 * n / 10])
+    return success(true)
+}
+
+// What a patch shifted by dx, dy looks like in one picture: the error along the edge, the
+// difference in tint, in texture, and what stands out. False when part of it is outside.
+fn measure(raw: u8[], from: u64, size: Size, f: f64[], at: u64, seam: vector, inside: vector, dx: f64, dy: f64, mut patch: f64[], mut out: f64[]) -> bool {
+    m = at + MOTION
+    error = 0.0
+    edges = seam.len / 2
+    count = edges + inside.len / 2
+    one = floats(5)
+    n = 0
+    for i in 0..count {
+        u = 0.0 - dx
+        v = 0.0 - dy
+        if i < edges {
+            u = fromBits(seam[2 * i]) - dx
+            v = fromBits(seam[2 * i + 1]) - dy
+        } else {
+            u = fromBits(inside[2 * (i - edges)]) - dx
+            v = fromBits(inside[2 * (i - edges) + 1]) - dy
+        }
+        z = f[m + 6] * u + f[m + 7] * v + 1.0
+        if num.abs(z) < 1.0e-12 { return false }
+        x = (f[m] * u + f[m + 1] * v + f[m + 2]) / z + 0.5
+        y = (f[m + 3] * u + f[m + 4] * v + f[m + 5]) / z + 0.5
+        if !(x >= 2.0 && x < f64(size.w) - 2.0 && y >= 2.0 && y < f64(size.h) - 2.0) { return false }
+        if i < edges {
+            if f[at + SEEN + i] == 1.0 {
+                pixel(raw, from, size.w, x, y, mut one, 0)
+                r = one[0] - f[at + RING + 3 * i]
+                g = one[1] - f[at + RING + 3 * i + 1]
+                b = one[2] - f[at + RING + 3 * i + 2]
+                error = error + (r * r + g * g + b * b)
+            }
+        } else {
+            pixel(raw, from, size.w, x, y, mut patch, 5 * n)
+            n = n + 1
+        }
+    }
+    mean = floats(7)
+    contrast = vector()
+    stats(patch, n, mut mean, mut contrast)
+    b = at + BASE
+    green = mean[1] - f[b + 1]
+    out[0] = sqrt(error / (3.0 * f[at + COUNT]))
+    out[1] = projectdocgen.hypot(mean[0] - f[b] - green, mean[2] - f[b + 2] - green)
+    out[2] = (num.abs(mean[3] - f[b + 3]) + num.abs(mean[4] - f[b + 4])) / 2.0
+    over = 0.0
+    if n >= 2 { over = fromBits(contrast[n - 2]) - 2.0 * f[at + GRAIN] }
+    out[3] = num.max(0.0, num.max(f[at + LOW] - mean[5], num.max(mean[6] - f[at + HIGH], over)))
+    return true
+}
+
+// ---- the ranking ----
+
+fn before(rows: vector, a: u64, b: u64) -> bool {
+    x = fromBits(rows[a])
+    y = fromBits(rows[b])
+    if x != y { return x < y }
+    if i64(rows[a + 1]) != i64(rows[b + 1]) { return i64(rows[a + 1]) < i64(rows[b + 1]) }
+    return i64(rows[a + 2]) < i64(rows[b + 2])
+}
+
+// The rows from the lowest score to the highest, sorted by merging. Two rows never have the
+// same shift, so the order is complete.
+fn sorted(rows: vector, mut out: vector) {
+    n = rows.len / ROW
+    now = vector()
+    for i in 0..n { push(mut now, i * ROW) }
+    wide = 1
+    while wide < n {
+        next = vector()
+        at = 0
+        while at < n {
+            i = at
+            j = at + wide
+            if j > n { j = n }
+            mid = j
+            end = at + 2 * wide
+            if end > n { end = n }
+            while i < mid || j < end {
+                left = j == end
+                if !left && i < mid { left = !before(rows, now[j], now[i]) }
+                if left {
+                    push(mut next, now[i])
+                    i = i + 1
+                } else {
+                    push(mut next, now[j])
+                    j = j + 1
+                }
+            }
+            at = end
+        }
+        clear(mut now)
+        for x in next { push(mut now, x) }
+        wide = 2 * wide
+    }
+    clear(mut out)
+    for at in now { for k in 0..ROW { push(mut out, rows[at + k]) } }
+}
+
+// Four directions and how far the target reaches along each: a shift by less than that in
+// all of them would take the patch from the target itself.
+fn axes(quad: f64[], mut out: f64[]) -> f64 {
+    longest = 0.0
+    for e in 0..4 {
+        a = 2 * e
+        b = 2 * ((e + 1) % 4)
+        dx = quad[b] - quad[a]
+        dy = quad[b + 1] - quad[a + 1]
+        long = projectdocgen.hypot(dx, dy)
+        longest = num.max(longest, long)
+        x = dx / long
+        y = (0.0 - dy) / long
+        low = 0.0
+        high = 0.0
+        for k in 0..4 {
+            s = x * quad[2 * k + 1] + y * quad[2 * k]
+            if k == 0 || s < low { low = s }
+            if k == 0 || s > high { high = s }
+        }
+        out[3 * e] = x
+        out[3 * e + 1] = y
+        out[3 * e + 2] = high - low + 5.0
+    }
+    return longest
+}
+
+// Scores shifts, given as dx, dy by turns, and leaves the rows in `out`, best first.
+// `f` has the numbers of each picture and `raw` its bytes, one picture after the other.
+fn rank(raw: u8[], f: f64[], size: Size, quad: f64[], axis: f64[], scale: f64, seam: vector, inside: vector, shifts: vector, mut out: vector) {
+    rows = vector()
+    count = f.len / FRAME
+    all = f64(count)
+    part = floats(4)
+    patch = floats(5 * (inside.len / 2) + 5)
+    for s in 0..shifts.len / 2 {
+        dx = f64(i64(shifts[2 * s]))
+        dy = f64(i64(shifts[2 * s + 1]))
+        ok = true
+        for k in 0..4 {
+            x = quad[2 * k] - dx
+            y = quad[2 * k + 1] - dy
+            if !(x >= 1.0 && x <= f64(size.w) - 1.0 && y >= 1.0 && y <= f64(size.h) - 1.0) { ok = false }
+        }
+        if !ok { continue }
+        apart = false
+        for e in 0..4 { if num.abs(axis[3 * e] * dy + axis[3 * e + 1] * dx) >= axis[3 * e + 2] { apart = true } }
+        if !apart { continue }
+        edge = 0.0
+        tint = 0.0
+        texture = 0.0
+        most = 0.0
+        for i in 0..count {
+            if !measure(raw, i * size.w * size.h * 4, size, f, i * FRAME, seam, inside, dx, dy, mut patch, mut part) {
+                ok = false
+                break
+            }
+            edge = edge + part[0]
+            tint = tint + part[1]
+            texture = texture + part[2]
+            most = num.max(most, part[3])
+        }
+        if !ok { continue }
+        t0 = edge / all
+        t1 = 2.0 * tint / all
+        t2 = texture / all
+        t3 = most / 2.0
+        near = 8.0 * num.max(0.0, 1.0 - projectdocgen.hypot(dx, dy) / (1.8 * scale))
+        push(mut rows, floatBits(t0 + t1 + t2 + t3 + near))
+        push(mut rows, shifts[2 * s])
+        push(mut rows, shifts[2 * s + 1])
+        push(mut rows, floatBits(t0))
+        push(mut rows, floatBits(t1))
+        push(mut rows, floatBits(t2))
+        push(mut rows, floatBits(t3))
+        push(mut rows, floatBits(near))
+    }
+    sorted(rows, mut out)
+}
+
+fn distance(rows: vector, at: u64, dx: u64, dy: u64) -> f64 {
+    return projectdocgen.hypot(f64(i64(rows[at + 1]) - i64(dx)), f64(i64(rows[at + 2]) - i64(dy)))
+}
+
+// ---- the search (clone_search.blood) ----
+
+fn coveredBy(mut d: vector, track: u64, poses: vector, corners: f64[], dx: f64, dy: f64, smooth: f64, low: f64) -> Result<bool> {
+    frames = projectdoc.get(d, track, "frames")
+    w = f64(projectdoc.getInt(d, track, "width", 0))
+    h = f64(projectdoc.getInt(d, track, "height", 0))
+    shifted = floats(8)
+    for i in 0..4 {
+        shifted[2 * i] = corners[2 * i] - dx
+        shifted[2 * i + 1] = corners[2 * i + 1] - dy
+    }
+    e = vector()
+    projectdoc.add(mut d, mut e, "dx", projectdoc.real(mut d, dx))
+    projectdoc.add(mut d, mut e, "dy", projectdoc.real(mut d, dy))
+    projectdoc.add(mut d, mut e, "smooth", projectdoc.real(mut d, smooth))
+    patch = projectdoc.made(mut d, e)
+    m = floats(9)
+    from = floats(8)
+    to = floats(8)
+    image = floats(8)
+    for index in poses {
+        if !projecttrackpin.matrix(d, projectdoc.get(d, projectdoc.item(d, frames, index), "motion"), mut m) { return success(false) }
+        projecttrackpin.project(shifted, m, mut from)?
+        for k in 0..4 {
+            x = from[2 * k]
+            y = from[2 * k + 1]
+            if x < 1.0 || y < 1.0 || x > w - 1.0 || y > h - 1.0 { return success(false) }
+        }
+        if smooth != 0.0 {
+            projecttrackpin.project(corners, m, mut to)?
+            projecttrackpin.clonePoints(d, track, i64(index), patch, low, mut image)?
+            side = f64(projecttrackpin.winding(image))
+            for edge in 0..4 {
+                a = 2 * edge
+                b = 2 * ((edge + 1) % 4)
+                ex = image[b] - image[a]
+                ey = image[b + 1] - image[a + 1]
+                for k in 0..4 {
+                    if side * (ex * (to[2 * k + 1] - image[a + 1]) - ey * (to[2 * k] - image[a])) <= 0.0 { return success(false) }
+                }
+            }
+        }
+    }
+    return success(true)
+}
+
+// Whether the picture has something to show under the whole patch at every pose.
+fn covered(mut d: vector, track: u64, poses: vector, corners: f64[], dx: f64, dy: f64, smooth: f64, low: f64) -> bool {
+    r = coveredBy(mut d, track, poses, corners, dx, dy, smooth, low)
+    if !r.ok { return false }
+    return r.value
+}
+
+fn holds(list: vector, x: u64) -> bool {
+    for y in list { if y == x { return true } }
+    return false
+}
+
+// Up to five pictures spread over the observed ones, with the reference among them.
+fn probesOf(observed: vector, reference: i64, mut out: vector) {
+    clear(mut out)
+    for k in 0..5 {
+        at = u64(projecttrackround.even(f64((observed.len - 1) * k) / 4.0))
+        if !holds(out, observed[at]) { push(mut out, observed[at]) }
+    }
+    if holds(observed, u64(reference)) && !holds(out, u64(reference)) {
+        best = 0
+        for i in 1..out.len {
+            a = num.abs(f64(i64(out[i]) - reference))
+            b = num.abs(f64(i64(out[best]) - reference))
+            if a < b || a == b && i64(out[i]) < i64(out[best]) { best = i }
+        }
+        out[best] = u64(reference)
+    }
+    sort(mut out)
+}
+
+// The project with nothing but the plate in it.
+fn alone(mut d: vector, doc: u64, plate: u64) -> u64 {
+    clips = vector()
+    push(mut clips, projectdoc.without(mut d, plate, "parent"))
+    src = projectdoc.getText(d, plate, "src")
+    media = vector()
+    projectdoc.add(mut d, mut media, src, projectdoc.get(d, projectdoc.get(d, doc, "media"), src))
+    e = vector()
+    projectdoc.addFrom(mut d, mut e, doc, "version")
+    projectdoc.addFrom(mut d, mut e, doc, "size")
+    projectdoc.addFrom(mut d, mut e, doc, "rate")
+    projectdoc.add(mut d, mut e, "clips", projectdoc.listed(mut d, clips))
+    projectdoc.add(mut d, mut e, "media", projectdoc.made(mut d, media))
+    return projectdoc.made(mut d, e)
+}
+
+fn pairOf(mut d: vector, x: f64, y: f64) -> u64 {
+    list = vector()
+    push(mut list, projectdoc.real(mut d, x))
+    push(mut list, projectdoc.real(mut d, y))
+    return projectdoc.listed(mut d, list)
+}
+
+fn intsOf(mut d: vector, values: vector) -> u64 {
+    list = vector()
+    for x in values { push(mut list, projectdoc.int(mut d, i64(x))) }
+    return projectdoc.listed(mut d, list)
+}
+
+struct Terms {
+    smooth: f64
+    low: f64
+    loss: string
+}
+
+// The grid, the best places on it, and a finer look around those: rows in `out`, best first.
+fn searched(mut d: vector, raw: u8[], f: f64[], size: Size, quad: f64[], area: Area, mut out: vector) -> Result<f64> {
+    axis = floats(12)
+    longest = axes(quad, mut axis)
+    cross = (quad[4] - quad[0]) * (quad[7] - quad[3]) - (quad[5] - quad[1]) * (quad[6] - quad[2])
+    scale = num.max(1.0, sqrt(num.abs(cross) / 2.0))
+    step = i64(num.ceil(num.max(96.0, 2.5 * longest) / 18.0))
+    seam = vector()
+    core = vector()
+    stencil(mut d, quad, area, mut seam, mut core)?
+    grid = vector()
+    for i in 0..37 {
+        for j in 0..37 {
+            push(mut grid, u64((i64(i) - 18) * step))
+            push(mut grid, u64((i64(j) - 18) * step))
+        }
+    }
+    coarse = vector()
+    for i in 0..(core.len / 2 + 15) / 16 {
+        push(mut coarse, core[32 * i])
+        push(mut coarse, core[32 * i + 1])
+    }
+    rows = vector()
+    rank(raw, f, size, quad, axis, scale, seam, coarse, grid, mut rows)
+    apart = num.max(f64(step), scale / 3.0)
+    seeds = vector()
+    for r in 0..rows.len / ROW {
+        at = r * ROW
+        far = true
+        for s in 0..seeds.len / 2 { if distance(rows, at, seeds[2 * s], seeds[2 * s + 1]) < apart { far = false } }
+        if far {
+            push(mut seeds, rows[at + 1])
+            push(mut seeds, rows[at + 2])
+            if seeds.len == 24 { break }
+        }
+    }
+    fine = vector()
+    for s in 0..seeds.len / 2 {
+        for i in 0..5 {
+            for j in 0..5 {
+                x = u64(i64(seeds[2 * s]) + i64(projecttrackround.even((f64(i) - 2.0) * f64(step) / 3.0)))
+                y = u64(i64(seeds[2 * s + 1]) + i64(projecttrackround.even((f64(j) - 2.0) * f64(step) / 3.0)))
+                known = false
+                for k in 0..fine.len / 2 { if fine[2 * k] == x && fine[2 * k + 1] == y { known = true } }
+                if !known {
+                    push(mut fine, x)
+                    push(mut fine, y)
+                }
+            }
+        }
+    }
+    rank(raw, f, size, quad, axis, scale, seam, core, fine, mut out)
+    return success(scale)
+}
+
+// {suggestions, search} for `clone --suggest`. `pictures` has the picture under each frame
+// from `start` on.
+fn suggest(mut d: vector, p: projectrenderscene.Project, plate: u64, track: u64, start: i64, pictures: vector, quad: f64[], area: Area, center: f64[], how: Terms) -> Result<u64> {
+    size = Size(u64(projectdoc.getInt(d, p.summary, "width", 0)), u64(projectdoc.getInt(d, p.summary, "height", 0)))
+    projectdoc.require(size.w * size.h <= 4096 * 2160, "size", "suggest supports up to 4096 x 2160 total pixels")?
+    projectdoc.require(how.smooth >= 0.0 && how.smooth <= 12.0 && how.low >= 0.0 && how.low <= 1.0, "suggest", "invalid smoothing or confidence")?
+    times = wordMap()
+    distinct = 0
+    for k in 0..pictures.len {
+        if !hasKey(times, pictures[k]) { distinct = distinct + 1 }
+        times[pictures[k]] = u64(start + i64(k))
+    }
+    projectdoc.require(distinct <= 16384, "range", "select at most 16384 distinct pictures for suggestions")?
+
+    frames = projectdoc.get(d, track, "frames")
+    poses = vector()
+    observed = vector()
+    last = i64(-1)
+    held = i64(-1)
+    for i in 0..projectdoc.count(d, frames) {
+        key = projectdoc.item(d, frames, i)
+        if projecttrackpin.usable(d, key, how.low) { last = i64(i) }
+        picture = projectdoc.getInt(d, key, "frame", 0)
+        if !hasKey(times, u64(picture)) { continue }
+        if i64(i) == last {
+            push(mut observed, u64(picture))
+            push(mut poses, i)
+            held = last
+        } else if how.loss == "hold" && last >= 0 {
+            if held != last { push(mut poses, u64(last)) }
+            held = last
+        } else if how.loss == "error" {
+            return failure(projectdoc.invalid("track", "no usable pose at picture " + text(picture)))
+        }
+    }
+    projectdoc.require(observed.len > 0, "track", "need a tracked picture in the selected range")?
+    from = projectdoc.getInt(d, track, "from", 0)
+    probes = vector()
+    probesOf(observed, projectdoc.getInt(d, track, "reference", from), mut probes)
+
+    scene = alone(mut d, p.doc, plate)
+    shown = projectrenderscene.Project(scene, p.summary, projectdoccheck.extent(d, scene))
+    bytes = size.w * size.h * 4
+    raw = heap(probes.len * bytes)
+    f = floats(probes.len * FRAME)
+    m = floats(9)
+    moments = vector()
+    for x in probes { push(mut moments, times[x]) }
+    cleanupframe.shots(mut d, shown, moments, size.w, size.h, projectrenderpreview.whole(d, shown), true, mut raw)?
+    for i in 0..probes.len {
+        opaque = true
+        for k in 0..size.w * size.h { if raw[i * bytes + 4 * k + 3] != 255 { opaque = false } }
+        projectdoc.require(opaque, "plate", "expected an opaque movie at every sample")?
+        key = projectdoc.item(d, frames, u64(i64(probes[i]) - from))
+        if !projecttrackpin.matrix(d, projectdoc.get(d, key, "motion"), mut m) {
+            return failure(projectdoc.invalid("track", "frame " + text(probes[i]) + ": expected a finite 3x3 motion matrix"))
+        }
+        for k in 0..9 { f[i * FRAME + MOTION + k] = m[k] }
+        ring(raw, i * bytes, size, quad, mut f, i * FRAME)?
+    }
+
+    rows = vector()
+    scale = searched(mut d, raw, f, size, quad, area, mut rows)?
+    found = vector()
+    taken = vector()
+    names = stringVector()
+    projectdoccheck.eachName("seam_rgb_rms chroma_penalty texture_delta outlier_penalty near_penalty", mut names)
+    limit = rows.len / ROW
+    if limit > 48 { limit = 48 }
+    for r in 0..limit {
+        if found.len == 3 { break }
+        at = r * ROW
+        close = false
+        for k in 0..taken.len / 2 { if distance(rows, at, taken[2 * k], taken[2 * k + 1]) < scale / 2.0 { close = true } }
+        if close { continue }
+        dx = f64(i64(rows[at + 1]))
+        dy = f64(i64(rows[at + 2]))
+        if !covered(mut d, track, poses, quad, dx, dy, how.smooth, how.low) { continue }
+        e = vector()
+        projectdoc.add(mut d, mut e, "sample", pairOf(mut d, center[0] - dx, center[1] - dy))
+        projectdoc.add(mut d, mut e, "offset", pairOf(mut d, dx, dy))
+        projectdoc.add(mut d, mut e, "score", projectdoc.real(mut d, projecttrackround.near(fromBits(rows[at]), 3)))
+        for k in 0..5 { projectdoc.add(mut d, mut e, names[k], projectdoc.real(mut d, projecttrackround.near(fromBits(rows[at + 3 + k]), 3))) }
+        push(mut found, projectdoc.made(mut d, e))
+        push(mut taken, rows[at + 1])
+        push(mut taken, rows[at + 2])
+    }
+    projectdoc.require(found.len > 0, "suggest", "no separate in-frame donor found; try a smaller target or shorter range")?
+
+    s = vector()
+    projectdoc.add(mut d, mut s, "pictures", intsOf(mut d, probes))
+    projectdoc.add(mut d, mut s, "frames", intsOf(mut d, moments))
+    projectdoc.addInt(mut d, mut s, "poses_checked", i64(poses.len))
+    projectdoc.addText(mut d, mut s, "advisory", "Lower is better. Check for repeated detail or passing objects. The guarded ops use the first offset; reuse any other with --offset.")
+    out = vector()
+    projectdoc.add(mut d, mut out, "suggestions", projectdoc.listed(mut d, found))
+    projectdoc.add(mut d, mut out, "search", projectdoc.made(mut d, s))
+    return success(projectdoc.made(mut d, out))
+}

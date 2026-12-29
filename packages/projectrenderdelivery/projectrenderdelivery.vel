@@ -1,0 +1,310 @@
+import host
+import linalg
+import mediafolder
+import num
+import projectdoc
+import projectdoccheck
+import projectdocnum
+import projectdocpath
+import projectmedialoudness
+import projectmediaout
+import projectrender
+import projectrenderaudio
+import projectrenderscene
+import projectrendersound
+
+// ---- project/render/delivery.blood, and cli.delivery_rate of project/cli/cli_render_args.blood ----
+//
+// A movie that has to stay below a number of bytes: HEVC from x265 in two passes, made from
+// one ProRes master, with sound that is measured after its encoder. It takes ffmpeg.
+//
+//     ask = projectrenderdelivery.Ask(12000000, 128)
+//     stats = projectrenderdelivery.render(mut d, p, staged, how, ask, 10)?
+
+const MOST = 500000
+
+struct Ask {
+    // The most bytes of the file.
+    bytes: i64
+    // 96, 128 or 256.
+    audio: i64
+}
+
+fn floorDiv(a: i64, b: i64) -> i64 {
+    q = a / b
+    if a % b != 0 && a < 0 { return q - 1 }
+    return q
+}
+
+// ---- a rate for --video-mbps or --max-bytes ----
+
+// "36" or "8.25": up to three digits on either side.
+fn mbps(s: string) -> Result<i64> {
+    wrong = projectdoc.invalid("video-mbps", "use decimal Mbps with at most three fractional digits, e.g. 36 or 8.25")
+    whole = 0
+    before = 0
+    part = 0
+    after = 0
+    point = false
+    for c in s {
+        if c == '.' && !point {
+            point = true
+        } else {
+            if c < '0' || c > '9' { return failure(wrong) }
+            if point {
+                after = after + 1
+                part = part * 10 + c - '0'
+            } else {
+                before = before + 1
+                whole = whole * 10 + c - '0'
+            }
+            if before > 3 || after > 3 { return failure(wrong) }
+        }
+    }
+    if before == 0 || (point && after == 0) { return failure(wrong) }
+    while after < 3 {
+        part = part * 10
+        after = after + 1
+    }
+    return success(i64(whole * 1000 + part))
+}
+
+// Kilobits a second for one pass. `video` is empty when `bytes` gives the size.
+fn rateFor(video: string, bytes: i64, seconds: linalg.Ratio, audio: bool) -> Result<i64> {
+    if video != "" {
+        kbps = mbps(video)?
+        projectdoc.require(kbps >= 100 && kbps <= MOST, "video-mbps", "expected 0.1..500 Mbps")?
+        return success(kbps)
+    }
+    if bytes > 9007199254740991 { return success(MOST) }
+    budget = (floorDiv(bytes * 95, 100) - 65536) * 8
+    ms = linalg.ratioProduct(seconds, projectdoccheck.whole(1000))
+    if !ms.ok { return failure(projectdoc.broken("delivery duration overflow")) }
+    share = linalg.ratioQuotient(projectdoccheck.whole(budget), ms.value)
+    if !share.ok { return failure(projectdoc.broken("delivery duration overflow")) }
+    kbps = linalg.ratioFloor(share.value)
+    if audio { kbps = kbps - 256 }
+    projectdoc.require(kbps >= 100, "max-bytes", "too small for the requested range; shorten the range or raise the cap")?
+    if kbps > MOST { return success(MOST) }
+    return success(kbps)
+}
+
+// ---- two passes ----
+
+// Refuses what two passes cannot take, and a disk that is too full.
+fn preflight(folder: string, w: i64, h: i64, frames: i64, rate: linalg.Ratio, bytes: i64) -> Result<bool> {
+    projectdoc.require(w * h <= 8294400, "size", "two-pass delivery accepts up to 3840×2160 pixels")?
+    fits = false
+    if frames > 0 && frames <= 14400 {
+        most = projectrenderaudio.product(projectdoccheck.whole(120), rate)?
+        fits = linalg.ratioCompare(projectdoccheck.whole(frames), most) <= 0
+    }
+    projectdoc.require(fits, "range", "two-pass delivery accepts up to 120 seconds and 14400 frames")?
+    pixels = ((w + 15) / 16) * ((h + 15) / 16) * 256 * frames
+    projectdoc.require(pixels <= 8589934592, "range", "two-pass intermediate too large; shorten the range")?
+    most = (frames * 125 * MOST * rate.bottom + rate.top - 1) / rate.top
+    if bytes < most { most = bytes }
+    needed = pixels * 8 + 268435456 + most
+    left = mediafolder.free(folder)
+    if !left.ok { return failure(projectdoc.broken("cannot check free disk space")) }
+    if left.value < u64(needed) {
+        return failure(projectdoc.trouble("insufficient_space", "out", "not enough free space for the ProRes intermediate", "{\"required_bytes\":" + text(needed) + "}"))
+    }
+    return success(true)
+}
+
+fn ffmpeg(folder: string, rest: string) -> Result<bool> {
+    args = stringVector()
+    projectrenderaudio.words(mut args, "ffmpeg -hide_banner -v error -nostdin -nostats -xerror -y -abort_on empty_output+empty_output_stream -filter_threads 4 -protocol_whitelist file -threads:v 4 -i")
+    push(mut args, projectdocpath.joined(folder, "master.mov"))
+    said = host.ask(projectrenderaudio.joined(args, "\n") + "\n" + rest)
+    if said.ok { return success(true) }
+    if contains(said.error, "x265 [error]: requested bitrate is too low") {
+        return failure(projectdoc.trouble("size_limit", "max-bytes", "remaining video budget is below x265's minimum bitrate", ""))
+    }
+    return failure(projectdoc.trouble("delivery_failed", "out", said.error, ""))
+}
+
+struct Payload {
+    bytes: i64
+    packets: i64
+}
+
+// How many bytes the packets of one stream have, without the container.
+fn payload(path: string, stream: string) -> Result<Payload> {
+    said = host.ask("ffprobe\n-v\nerror\n-protocol_whitelist\nfile\n-select_streams\n" + stream + "\n-show_entries\npacket=size\n-of\ndefault=nw=1:nk=1\n" + path)
+    if !said.ok { return failure(projectdoc.trouble("delivery_failed", "out", said.error, "")) }
+    s = said.value
+    total = 0
+    count = 0
+    n = 0
+    inside = false
+    for i in 0..s.len + 1 {
+        digit = false
+        if i < s.len { digit = s[i] >= '0' && s[i] <= '9' }
+        if digit {
+            n = n * 10 + s[i] - '0'
+            inside = true
+        } else if inside {
+            total = total + n
+            count = count + 1
+            n = 0
+            inside = false
+        }
+    }
+    if total == 0 { return failure(projectdoc.trouble("delivery_failed", "out", "missing " + stream + " packets", "")) }
+    return success(Payload(i64(total), i64(count)))
+}
+
+// ffmpeg takes a parameter list apart at ":", so that and its own marks need a backslash.
+fn quoted(s: string) -> string {
+    b = byteVector()
+    for c in s {
+        if c == ':' || c == '\\' || c == '\'' || c == '=' { push(mut b, '\\') }
+        push(mut b, c)
+    }
+    return projectdoc.asString(b)
+}
+
+fn pass(folder: string, movie: string, rate: linalg.Ratio, frames: i64, kbps: i64, step: u64, audio: bool, keyframes: i64) -> Result<bool> {
+    a = stringVector()
+    if audio && step == 2 {
+        projectrenderaudio.words(mut a, "-protocol_whitelist file -i")
+        push(mut a, projectdocpath.joined(folder, "audio.m4a"))
+    }
+    projectrenderaudio.words(mut a, "-map 0:v:0 -fps_mode passthrough -enc_time_base:v " + text(rate.bottom) + "/" + text(rate.top))
+    projectrenderaudio.words(mut a, "-vf format=yuv420p10le,setparams=range=tv:color_primaries=bt709:color_trc=bt709:colorspace=bt709")
+    projectrenderaudio.words(mut a, "-c:v libx265 -preset medium -b:v " + text(kbps) + "k -pix_fmt yuv420p10le -x265-params")
+    push(mut a, "pass=" + text(step) + ":stats=" + quoted(projectdocpath.joined(folder, "video.stats")) + ":log-level=error:pools=16:frame-threads=4:colorprim=bt709:transfer=bt709:colormatrix=bt709:range=limited")
+    projectrenderaudio.words(mut a, "-color_range tv -colorspace bt709 -color_primaries bt709 -color_trc bt709")
+    if keyframes != 0 { projectrenderaudio.words(mut a, "-g " + text(keyframes)) }
+    if frames < 3 { projectrenderaudio.words(mut a, "-bf 0") }
+    if step == 1 {
+        projectrenderaudio.words(mut a, "-an -f null -")
+    } else {
+        if audio { projectrenderaudio.words(mut a, "-map 1:a:0 -c:a copy") }
+        projectrenderaudio.words(mut a, "-tag:v hvc1 -video_track_timescale " + text(rate.top) + " -movie_timescale 48000 -map_metadata -1 -map_chapters -1 -movflags +faststart+write_colr")
+        push(mut a, movie)
+    }
+    return ffmpeg(folder, projectrenderaudio.joined(a, "\n"))
+}
+
+struct Sound {
+    gain: f64
+    heard: bool
+    integrated: f64
+    loud: bool
+    peak: f64
+}
+
+// AAC adds peaks of its own, so a loud mix is turned down once.
+fn sound(folder: string, samples: i64, kbps: i64) -> Result<Sound> {
+    path = projectdocpath.joined(folder, "audio.m4a")
+    trim = "atrim=end_sample=" + text(samples)
+    gain = 0.0
+    for turn in 0..2 {
+        filter = trim
+        if gain != 0.0 { filter = trim + ",volume=" + projectdocnum.write(gain) + "dB" }
+        ffmpeg(folder, "-map\n0:a:0\n-af\n" + filter + "\n-c:a\naac\n-b:a\n" + text(kbps) + "k\n-movie_timescale\n48000\n" + path)?
+        inputs = stringVector()
+        projectrenderaudio.words(mut inputs, "-protocol_whitelist file -i")
+        push(mut inputs, path)
+        push(mut inputs, "-filter_complex")
+        push(mut inputs, "[1:a:0]" + trim + "[cut]")
+        l = projectmedialoudness.meter(inputs, "[cut]", samples, folder)?
+        if !l.loud || l.peak <= -1.0 { return success(Sound(gain, l.heard, l.integrated, l.loud, l.peak)) }
+        if turn == 1 {
+            return failure(projectdoc.trouble("audio_peak", "audio", "decoded AAC exceeds -1 dBTP after correction", "{\"audio_peak_dbtp\":" + projectdocnum.write(l.peak) + ",\"audio_gain_db\":" + projectdocnum.write(gain) + "}"))
+        }
+        gain = 0.0 - num.ceil((l.peak + 1.5) * 100.0) / 100.0
+    }
+    return failure(projectdoc.broken("no sound"))
+}
+
+// How many kilobits a second are left for the pictures. Zero is too little.
+fn left(bytes: i64, rate: linalg.Ratio, frames: i64) -> i64 {
+    if bytes <= 0 { return 0 }
+    below = rate.bottom * 1000 * frames
+    above = rate.top * 8
+    if bytes >= (below * MOST + above - 1) / above { return MOST }
+    return bytes * above / below
+}
+
+fn sizeOf(path: string) -> Result<i64> {
+    i = projectdocpath.info(path)
+    if !i.ok { return failure(projectdoc.broken("cannot stat " + path)) }
+    info = i.value
+    return success(i64(info.size))
+}
+
+fn realNode(mut d: vector, there: bool, x: f64) -> u64 {
+    if !there { return projectdoc.NULL }
+    return projectdoc.real(mut d, x)
+}
+
+fn render(mut d: vector, p: projectrenderscene.Project, out: string, how: projectrender.How, ask: Ask, jobs: u64) -> Result<u64> {
+    projectdoc.require(ask.audio == 96 || ask.audio == 128 || ask.audio == 256, "audio-kbps", "expected 96, 128 or 256")?
+    projectdoc.require(ask.bytes > 0, "max-bytes", "expected a positive byte budget")?
+    frames = how.end - how.start
+    reserve = frames * 32 + 4096
+    most = ",\"max_bytes\":" + text(ask.bytes) + "}"
+    if ask.bytes <= reserve { return failure(projectdoc.trouble("size_limit", "max-bytes", "insufficient space for the container", "{" + projectdocpath.cut(most, 1, most.len))) }
+    rate = projectdoccheck.rateOf(d, p.doc)?
+    preflight(projectdocpath.parent(out), projectdoc.getInt(d, p.summary, "width", 0), projectdoc.getInt(d, p.summary, "height", 0), frames, rate, ask.bytes)?
+    stage = projectmediaout.begin(out)?
+    done = passes(mut d, p, projectdocpath.parent(stage.path), stage.path, how, ask, rate, jobs)
+    if done.ok {
+        if !host.rename(stage.path, out) { done = failure(projectdoc.broken("cannot replace output: " + out)) }
+    }
+    projectmediaout.drop(stage)
+    return done
+}
+
+fn passes(mut d: vector, p: projectrenderscene.Project, folder: string, movie: string, how: projectrender.How, ask: Ask, rate: linalg.Ratio, jobs: u64) -> Result<u64> {
+    frames = how.end - how.start
+    master = projectrender.How(how.start, how.end, how.quality, 0, 0, how.proof, how.flags & (projectrender.AUDIO + projectrender.HASHES + projectrender.PROGRESS))
+    receipt = projectrender.render(mut d, p, projectdocpath.joined(folder, "master.mov"), "prores", master, jobs)?
+    audio = projectrender.has(how, projectrender.AUDIO)
+    heard = Sound(0.0, false, 0.0, false, 0.0)
+    part = Payload(0, 0)
+    if audio {
+        samples = i64(projectrendersound.count(d, p.doc, how.start, how.end)?)
+        heard = sound(folder, samples, ask.audio)?
+        part = payload(projectdocpath.joined(folder, "audio.m4a"), "a:0")?
+    }
+    kbps = left(ask.bytes - part.bytes - (frames * 32 + 4096) - part.packets * 8, rate, frames)
+    if kbps < 1 {
+        return failure(projectdoc.trouble("size_limit", "max-bytes", "insufficient space for video after audio and container", "{\"max_bytes\":" + text(ask.bytes) + ",\"audio_bytes\":" + text(part.bytes) + "}"))
+    }
+    pass(folder, movie, rate, frames, kbps, 1, audio, how.keyframes)?
+    found = sizeOf(projectdocpath.joined(folder, "video.stats"))
+    good = found.ok
+    if good { good = found.value > 0 }
+    if !good { return failure(projectdoc.trouble("delivery_failed", "codec", "x265 did not produce first-pass statistics", "")) }
+    turns = 2
+    while true {
+        pass(folder, movie, rate, frames, kbps, 2, audio, how.keyframes)?
+        size = sizeOf(movie)?
+        if size <= ask.bytes { break }
+        again = i64(0)
+        if turns == 2 {
+            video = payload(movie, "v:0")?
+            again = floorDiv(kbps * (ask.bytes - size + video.bytes) * 97, video.bytes * 100)
+        }
+        if again < 1 {
+            return failure(projectdoc.trouble("size_limit", "max-bytes", "encoded movie exceeds the byte cap; output not replaced", "{\"bytes\":" + text(size) + ",\"max_bytes\":" + text(ask.bytes) + ",\"video_bitrate_kbps\":" + text(kbps) + "}"))
+        }
+        kbps = again
+        turns = turns + 1
+    }
+    e = vector()
+    projectdoc.pairsOf(d, receipt, mut e)
+    projectdoc.addInt(mut d, mut e, "video_bitrate_kbps", kbps)
+    projectdoc.addInt(mut d, mut e, "video_passes", i64(turns))
+    if audio { projectdoc.addInt(mut d, mut e, "audio_bitrate_kbps", ask.audio) } else { projectdoc.add(mut d, mut e, "audio_bitrate_kbps", projectdoc.NULL) }
+    projectdoc.addInt(mut d, mut e, "audio_bytes", part.bytes)
+    projectdoc.add(mut d, mut e, "audio_gain_db", realNode(mut d, audio, heard.gain))
+    projectdoc.add(mut d, mut e, "audio_lufs", realNode(mut d, heard.heard, heard.integrated))
+    projectdoc.add(mut d, mut e, "audio_peak_dbtp", realNode(mut d, heard.loud, heard.peak))
+    return success(projectdoc.made(mut d, e))
+}

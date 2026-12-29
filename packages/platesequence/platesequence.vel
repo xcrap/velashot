@@ -1,0 +1,420 @@
+import exr
+import host
+import linalg
+import mediafolder
+import net
+import projectdoc
+import projectdoccheck
+import projectdocpath
+import projectdocsave
+import projectdocvalid
+import projectmedia
+import projectmediadecimal
+import projectmedialoudness
+import projectmediaout
+import projectmediapcm
+import projectrenderaudio
+import projectrendermux
+
+// `project render --codec exr_sequence`: a folder with one linear EXR file per frame, the
+// mix as audio.wav and a manifest.json. From Bloodshot's
+// src/project/plate/exr_sequence.blood.
+//
+//     how = platesequence.How(start, end, audio, transparent, hash)
+//     reply = platesequence.render(mut d, path, doc, summary, out, revision, how, draw)?
+//
+// The renderer gives `draw`, which writes the pictures and answers with a map of its
+// numbers, or projectdoc.NULL:
+//
+//     draw(mut d, doc, summary, folder, how) -> Result<u64>
+//
+// with one `platesequence.write(folder, frame, picture)?` for each frame in
+// [how.start, how.end). Workers may write different frames at once.
+//
+// Everything is made in a hidden folder beside `out`, read back, and moved there in one
+// step. That happens only while the project, and every file it uses, is still the same.
+
+const HZ = 48000
+const MOST = 10000
+
+struct How {
+    start: i64
+    end: i64
+    audio: bool
+    transparent: bool
+    hash: bool
+}
+
+fn frameFile(frame: i64) -> string {
+    digits = text(frame)
+    out = byteVector()
+    push(mut out, "frame-")
+    i = digits.len
+    while i < 10 {
+        push(mut out, '0')
+        i = i + 1
+    }
+    push(mut out, digits)
+    push(mut out, ".exr")
+    return projectdoc.asString(out)
+}
+
+// The bytes in front of the first line of every file: HALF pixels, no compression.
+fn header(width: u64, height: u64) -> u8[] {
+    one = array(12)
+    one[0] = 1
+    one[1] = 1
+    one[2] = floatBits(1.0)
+    one[3] = floatBits(1.0)
+    one[4] = 4
+    small = exr.encode(one, exr.halfKind, exr.Packing.None)
+    // One offset, and one line with its place, its size and one pixel.
+    out = heap(small.len - 24)
+    for i in 0..out.len { out[i] = small[i] }
+    for k in 0..2 {
+        name = "dataWindow"
+        if k == 1 { name = "displayWindow" }
+        at = exr.attribute(out, 8, name, "box2i")
+        exr.put(mut out, at + 12, width - 1, 4)
+        exr.put(mut out, at + 16, height - 1, 4)
+    }
+    return move out
+}
+
+// Writes the picture of one frame, scene linear with its color multiplied by its alpha.
+fn write(folder: string, frame: i64, c: u64[]) -> Result<bool> {
+    name = frameFile(frame)
+    way = mediafolder.open(folder)
+    if !way.ok { return failure(projectdoc.broken(projectdocpath.systemError(way.error, folder))) }
+    data = exr.encode(c, exr.halfKind, exr.Packing.None)
+    done = mediafolder.write(way.value, name, data)
+    mediafolder.close(way.value)
+    if !done.ok { return failure(projectdoc.broken(projectdocpath.systemError(done.error, projectdocpath.joined(folder, name)))) }
+    return success(true)
+}
+
+// ---- the files behind the project ----
+
+fn filesOf(d: vector, summary: u64, mut out: stringVector) {
+    projectdocsave.dependencies(d, summary, mut out)
+    projectdocsave.pinFiles(d, projectdoc.get(d, summary, "pins"), mut out)
+}
+
+fn hasName(list: stringVector, name: string) -> bool {
+    for n in list { if n == name { return true } }
+    return false
+}
+
+fn sameNames(a: stringVector, b: stringVector) -> bool {
+    if a.len != b.len { return false }
+    x = stringVector()
+    y = stringVector()
+    for s in a { push(mut x, s) }
+    for s in b { push(mut y, s) }
+    sort(mut x)
+    sort(mut y)
+    for i in 0..x.len { if x[i] != y[i] { return false } }
+    return true
+}
+
+// Tells a file from any other and from itself after a change.
+fn identity(i: mediafolder.Info) -> string {
+    return text(i.device) + ":" + text(i.number) + ":" + text(i.size) + ":" + text(i.written) + ":" + text(i.changed)
+}
+
+fn stampOf(path: string) -> Result {
+    i = mediafolder.infoOf(path)
+    if !i.ok { return failure(projectdoc.broken(projectdocpath.systemError(i.error, path))) }
+    info = i.value
+    if info.kind != mediafolder.Kind.File { return failure(projectdoc.trouble("invalid_source", "package", "expected a regular file", "")) }
+    return success(identity(info))
+}
+
+// Refuses a place that is taken, with the reason.
+fn target(out: string, parent: mediafolder.Folder, inputs: stringVector) -> Result<bool> {
+    now = mediafolder.infoOf(projectdocpath.parent(out))
+    then = mediafolder.info(parent, "")
+    same = now.ok && then.ok
+    if same {
+        a = now.value
+        b = then.value
+        same = a.device == b.device && a.number == b.number
+    }
+    if !same { return failure(projectdoc.trouble("protected_output", "out", "output parent changed while packaging", "")) }
+    name = projectdocpath.lastName(out)
+    there = mediafolder.info(parent, name)
+    if !there.ok {
+        if mediafolder.trouble(there.error) == mediafolder.Trouble.Missing { return success(true) }
+        return failure(projectdoc.broken(projectdocpath.systemError(there.error, name)))
+    }
+    found = there.value
+    if found.kind == mediafolder.Kind.Link { return failure(projectdoc.trouble("protected_output", "out", "refusing to replace a link: " + out, "")) }
+    for p in inputs { if projectdocpath.sameFile(out, p) { return failure(projectdocsave.guarded(out)) } }
+    return failure(projectdoc.trouble("exists", "out", "destination already exists: " + out, ""))
+}
+
+// ---- the sound ----
+
+// Writes the mix of the frames as 24 bit sound and checks its length.
+fn sound(mut d: vector, doc: u64, summary: u64, how: How, path: string, samples: i64) -> Result<bool> {
+    stage = projectmediaout.begin(projectdocpath.joined(projectmediapcm.temporary(), "velashot-sequence"))?
+    done = soundIn(mut d, doc, summary, how, path, projectdocpath.parent(stage.path))
+    projectmediaout.drop(stage)
+    if !done.ok { return done }
+    said = host.ask("ffprobe\n-v\nerror\n-show_entries\nstream=codec_name,channels,duration_ts,time_base\n-of\njson\n" + path)
+    ok = said.ok
+    if ok {
+        streams = projectdoc.get(d, projectdoc.parse(mut d, said.value)?, "streams")
+        ok = projectdoc.count(d, streams) == 1
+        if ok {
+            s = projectdoc.item(d, streams, 0)
+            ok = projectdoc.getText(d, s, "codec_name") == "pcm_s24le" && projectdoc.getInt(d, s, "channels", 0) == 2
+            if ok { ok = projectdoc.getText(d, s, "time_base") == "1/48000" && projectdoc.getInt(d, s, "duration_ts", -1) == samples }
+        }
+    }
+    return projectdoc.require(ok, "audio", "incomplete EXR sequence mix")
+}
+
+fn soundIn(mut d: vector, doc: u64, summary: u64, how: How, path: string, folder: string) -> Result<bool> {
+    mix = projectrendermux.mix(mut d, doc, summary, how.start, how.end, folder)?
+    args = stringVector()
+    projectrenderaudio.words(mut args, "ffmpeg -v error -nostdin -n -xerror -copyts -start_at_zero -f lavfi -i nullsrc=s=16x16:d=0.04")
+    inputs = projectdoc.get(d, mix, "inputs")
+    for i in 0..projectdoc.count(d, inputs) { push(mut args, projectdoc.textOf(d, projectdoc.item(d, inputs, i))) }
+    push(mut args, "-map")
+    push(mut args, projectdoc.getText(d, mix, "mix"))
+    projectrenderaudio.words(mut args, "-map_metadata -1 -map_chapters -1 -c:a pcm_s24le")
+    push(mut args, path)
+    said = projectmedialoudness.run(args, folder)
+    if !said.ok { return failure(projectdoc.trouble("audio_mix", "audio", said.error, "")) }
+    return success(true)
+}
+
+// ---- the folder ----
+
+fn facts(mut d: vector, doc: u64, summary: u64, revision: string, how: How, bytes: i64, samples: i64, mut e: vector) -> Result<bool> {
+    projectdoc.addInt(mut d, mut e, "version", 1)
+    projectdoc.addText(mut d, mut e, "revision", revision)
+    two = vector()
+    push(mut two, projectdoc.int(mut d, how.start))
+    push(mut two, projectdoc.int(mut d, how.end))
+    projectdoc.add(mut d, mut e, "range", projectdoc.listed(mut d, two))
+    projectdoc.addInt(mut d, mut e, "frames", how.end - how.start)
+    size = vector()
+    push(mut size, projectdoc.int(mut d, projectdoc.getInt(d, summary, "width", 0)))
+    push(mut size, projectdoc.int(mut d, projectdoc.getInt(d, summary, "height", 0)))
+    projectdoc.add(mut d, mut e, "size", projectdoc.listed(mut d, size))
+    projectdoc.addFrom(mut d, mut e, doc, "rate")
+    projectdoc.addText(mut d, mut e, "pattern", "frame-%010d.exr")
+    projectdoc.addInt(mut d, mut e, "frame_bytes", bytes)
+    projectdoc.addText(mut d, mut e, "working_space", "lin_rec709_scene")
+    projectdoc.addText(mut d, mut e, "working_format", "rgba16f")
+    projectdoc.addText(mut d, mut e, "output_alpha", "associated")
+    projectdoc.add(mut d, mut e, "transparent", projectdoc.flag(how.transparent))
+    projectdoc.add(mut d, mut e, "audio", projectdoc.flag(how.audio))
+    projectdoc.addText(mut d, mut e, "output_range", "signed_half")
+    projectdoc.add(mut d, mut e, "clips_to_unit_range", projectdoc.flag(false))
+    if projectdoc.has(d, doc, "optical_glow") {
+        glow = projectdoccheck.opticalGlow(mut d, projectdoc.get(d, doc, "optical_glow"))?
+        projectdoc.add(mut d, mut e, "optical_glow", glow)
+    }
+    if how.audio {
+        projectdoc.addText(mut d, mut e, "sound", "audio.wav")
+        projectdoc.addInt(mut d, mut e, "audio_samples", samples)
+        projectdoc.addInt(mut d, mut e, "sample_rate", i64(HZ))
+        projectdoc.addText(mut d, mut e, "audio_codec", "pcm_s24le")
+    }
+    return success(true)
+}
+
+struct Made {
+    bytes: i64
+    manifest: string
+    stats: u64
+}
+
+// Fills the hidden folder `stage` and checks it. `stamps` gets what every file is, by the
+// places of `names`.
+fn filled(mut d: vector, doc: u64, summary: u64, how: How, stage: string, folder: mediafolder.Folder, meta: vector, bytes: i64, samples: i64, draw: scoped fn(mut vector, u64, u64, string, How) -> Result<u64>, mut names: stringVector, mut stamps: stringVector) -> Result<Made> {
+    stats = draw(mut d, doc, summary, stage, how)?
+    for i in 0..u64(how.end - how.start) { push(mut names, frameFile(how.start + i64(i))) }
+    if how.audio {
+        path = projectdocpath.joined(stage, "audio.wav")
+        sound(mut d, doc, summary, how, path, samples)?
+        push(mut names, "audio.wav")
+    }
+    contents(folder, names, "unexpected sequence contents")?
+    head = header(u64(projectdoc.getInt(d, summary, "width", 0)), u64(projectdoc.getInt(d, summary, "height", 0)))
+    digests = vector()
+    total = i64(0)
+    for name in names {
+        info = mediafolder.info(folder, name)
+        projectdoc.require(info.ok, "out", "invalid file: " + name)?
+        i = info.value
+        fine = i.kind == mediafolder.Kind.File && i.links == 1
+        projectdoc.require(fine, "out", "invalid file: " + name)?
+        path = projectdocpath.joined(stage, name)
+        if projectdocvalid.endsWith(name, ".exr") {
+            wrong = "invalid signed EXR: " + name
+            projectdoc.require(i64(i.size) == bytes, "out", wrong)?
+            data = host.read(path)
+            fine = data.len == u64(bytes)
+            if fine { for k in 0..head.len { if data[k] != head[k] { fine = false } } }
+            projectdoc.require(fine, "out", wrong)?
+            if how.hash { projectdoc.addText(mut d, mut digests, name, host.sha256(data)) }
+        } else if how.hash {
+            projectdoc.addText(mut d, mut digests, name, projectdoc.fingerprint(path)?)
+        }
+        push(mut stamps, identity(i))
+        total = total + i64(i.size)
+    }
+    e = vector()
+    for v in meta { push(mut e, v) }
+    if how.hash { projectdoc.add(mut d, mut e, "sha256", projectdoc.made(mut d, digests)) }
+    said = projectdoc.encode(d, projectdoc.made(mut d, e))? + "\n"
+    data = projectdocpath.buffer(said)
+    done = mediafolder.write(folder, "manifest.json", data)
+    if !done.ok { return failure(projectdoc.broken(projectdocpath.systemError(done.error, projectdocpath.joined(stage, "manifest.json")))) }
+    push(mut names, "manifest.json")
+    push(mut stamps, stampOf(projectdocpath.joined(stage, "manifest.json"))?)
+    return success(Made(total + i64(data.len), host.sha256(data), stats))
+}
+
+fn contents(folder: mediafolder.Folder, names: stringVector, message: string) -> Result<bool> {
+    found = stringVector()
+    all = mediafolder.names(folder, mut found)
+    if !all.ok { return failure(projectdoc.broken(all.error)) }
+    return projectdoc.require(sameNames(found, names), "out", message)
+}
+
+// The project and its files are what they were when the export began.
+fn unchanged(mut d: vector, path: string, doc: u64, revision: string, links: stringVector, inputs: stringVector, before: stringVector) -> Result<bool> {
+    projectdocsave.checkBase(d, projectdocsave.read(mut d, path)?, revision)?
+    fresh = projectdocvalid.check(mut d, doc, projectdocpath.parent(path), projectmedia.look)?
+    now = stringVector()
+    filesOf(d, fresh, mut now)
+    projectdoc.require(sameNames(links, now), "project", "input reference changed during export")?
+    for i in 0..inputs.len {
+        if stampOf(inputs[i])? != before[i] { return failure(projectdoc.trouble("source_changed", "project", "input changed during export: " + inputs[i], "")) }
+    }
+    return success(true)
+}
+
+// Moves the finished folder to its name, with nobody writing the project meanwhile.
+fn published(mut d: vector, path: string, doc: u64, out: string, revision: string, parent: mediafolder.Folder, stage: string, folder: mediafolder.Folder, links: stringVector, inputs: stringVector, before: stringVector, names: stringVector, stamps: stringVector) -> Result<bool> {
+    unchanged(mut d, path, doc, revision, links, inputs, before)?
+    target(out, parent, inputs)?
+    contents(folder, names, "staged sequence changed")?
+    for i in 0..names.len {
+        info = mediafolder.info(folder, names[i])
+        same = info.ok
+        if same { same = identity(info.value) == stamps[i] }
+        projectdoc.require(same, "out", "staged file changed: " + names[i])?
+    }
+    name = projectdocpath.lastName(out)
+    moved = mediafolder.place(parent, stage, parent, name)
+    if !moved.ok {
+        if mediafolder.trouble(moved.error) == mediafolder.Trouble.Exists { return failure(projectdoc.trouble("exists", "out", "destination already exists: " + name, "")) }
+        return failure(projectdoc.broken(projectdocpath.systemError(moved.error, name)))
+    }
+    return success(true)
+}
+
+fn render(mut d: vector, path: string, doc: u64, summary: u64, out: string, revision: string, how: How, draw: scoped fn(mut vector, u64, u64, string, How) -> Result<u64>) -> Result<u64> {
+    count = how.end - how.start
+    projectdoc.require(count >= 1 && count <= i64(MOST), "range", "use 1..10000 frames per EXR sequence")?
+    name = projectdocpath.lastName(out)
+    projectdoc.require(name != "" && name != "." && name != ".." && !contains(out, "\n"), "out", "expected a new directory name")?
+    w = projectdoc.getInt(d, summary, "width", 0)
+    h = projectdoc.getInt(d, summary, "height", 0)
+    projectdoc.require(w <= 4096 && h <= 4096 && w * h <= 8847360, "size", "linear sequence exceeds the canvas limit")?
+    head = header(u64(w), u64(h))
+    bytes = i64(head.len) + h * (i64(16) + i64(8) * w)
+    samples = i64(0)
+    if how.audio {
+        rate = projectdoccheck.rateOf(d, doc)?
+        samples = projectmedialoudness.sampleOf(rate, how.end)? - projectmedialoudness.sampleOf(rate, how.start)?
+    }
+    links = stringVector()
+    filesOf(d, summary, mut links)
+    inputs = stringVector()
+    push(mut inputs, path)
+    for p in links { if !hasName(inputs, p) { push(mut inputs, p) } }
+    before = stringVector()
+    for p in inputs { push(mut before, stampOf(p)?) }
+    meta = vector()
+    facts(mut d, doc, summary, revision, how, bytes, samples, mut meta)?
+    began = net.now()
+    folder = projectdocpath.parent(out)
+    way = mediafolder.open(folder)
+    if !way.ok { return failure(projectdoc.broken(projectdocpath.systemError(way.error, folder))) }
+    made = inside(mut d, path, doc, summary, out, revision, how, draw, way.value, meta, bytes, samples, links, inputs, before)
+    mediafolder.close(way.value)
+    if !made.ok { return failure(made.error) }
+    got = made.value
+    ms = net.now() - began
+    if ms == 0 { ms = 1 }
+    e = vector()
+    for v in meta { push(mut e, v) }
+    projectdoc.addText(mut d, mut e, "out", out)
+    projectdoc.addText(mut d, mut e, "manifest", projectdocpath.joined(out, "manifest.json"))
+    projectdoc.addText(mut d, mut e, "engine", "linear")
+    projectdoc.addText(mut d, mut e, "codec", "exr")
+    projectdoc.addInt(mut d, mut e, "bytes", got.bytes)
+    projectdoc.addInt(mut d, mut e, "elapsed_ms", i64(ms))
+    projectdoc.add(mut d, mut e, "render_fps", projectdoc.real(mut d, projectmediadecimal.rounded(f64(count) * 1000.0 / f64(ms), 2)))
+    if how.hash { projectdoc.addText(mut d, mut e, "manifest_sha256", got.manifest) }
+    projectdoc.addFrom(mut d, mut e, got.stats, "stream_renders")
+    projectdoc.addFrom(mut d, mut e, got.stats, "stream_cached")
+    projectdoc.addFrom(mut d, mut e, got.stats, "stream_sources")
+    return success(projectdoc.made(mut d, e))
+}
+
+fn inside(mut d: vector, path: string, doc: u64, summary: u64, out: string, revision: string, how: How, draw: scoped fn(mut vector, u64, u64, string, How) -> Result<u64>, parent: mediafolder.Folder, meta: vector, bytes: i64, samples: i64, links: stringVector, inputs: stringVector, before: stringVector) -> Result<Made> {
+    target(out, parent, inputs)?
+    folder = projectdocpath.parent(out)
+    room = mediafolder.free(folder)
+    if !room.ok { return failure(projectdoc.broken(projectdocpath.systemError(room.error, folder))) }
+    needed = (how.end - how.start) * bytes + samples * 6
+    if u64(needed) > room.value {
+        return failure(projectdoc.trouble("space", "out", "not enough room for uncompressed HALF frames and audio", "{\"minimum_bytes\":" + text(needed) + ",\"free_bytes\":" + text(room.value) + "}"))
+    }
+    stage = projectdocsave.stageName(parent, folder, out)?
+    way = mediafolder.inside(parent, stage)
+    if !way.ok {
+        gone = mediafolder.dropFolder(parent, stage)
+        return failure(projectdoc.broken(projectdocpath.systemError(way.error, stage)))
+    }
+    names = stringVector()
+    stamps = stringVector()
+    made = filled(mut d, doc, summary, how, projectdocpath.joined(projectdocpath.realOr(folder), stage), way.value, meta, bytes, samples, draw, mut names, mut stamps)
+    error = ""
+    if made.ok {
+        home = mediafolder.open(projectdocpath.parent(path))
+        held = home.ok
+        if held {
+            hold = mediafolder.lock(home.value, mediafolder.Hold.Shared)
+            held = hold.ok
+        }
+        if held {
+            done = published(mut d, path, doc, out, revision, parent, stage, way.value, links, inputs, before, names, stamps)
+            if !done.ok { error = done.error }
+        } else {
+            error = projectdoc.broken("cannot lock output directory: " + projectdocpath.parent(path))
+        }
+        if home.ok { mediafolder.close(home.value) }
+    } else {
+        error = made.error
+    }
+    if error != "" {
+        found = stringVector()
+        all = mediafolder.names(way.value, mut found)
+        for n in found { gone = mediafolder.drop(way.value, n) }
+    }
+    mediafolder.close(way.value)
+    if error != "" {
+        gone = mediafolder.dropFolder(parent, stage)
+        return failure(error)
+    }
+    return made
+}

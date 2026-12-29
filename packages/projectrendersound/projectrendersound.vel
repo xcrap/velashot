@@ -1,0 +1,276 @@
+import audio
+import exr
+import linalg
+import num
+import projectdoc
+import projectdoccheck
+import projectmediareel
+import projectrenderaudio
+import projectrendervary
+
+// The sound of a project without ffmpeg's mixer: the plan of projectrenderaudio, played from
+// the pieces that projectmediareel decodes. What bloodshot src/project/render/mux.blood asks
+// ffmpeg to do with volume, afade, adelay, atempo and amix happens here with the same sample
+// numbers. A clip at another speed keeps its pitch.
+//
+//     t = audio.silent(48000, projectrendersound.count(d, doc, start, end)?)
+//     projectrendersound.mix(mut d, doc, summary, start, end, cache, mut t)?
+//
+// `cache` is a folder for pieces of sound, or "". The track holds the frames `start` to `end`
+// of the project and is not limited: clips that are loud together add up.
+
+const HOP = 1024
+const SEARCH = 512
+// Samples read at once when the pieces lie in a folder.
+const SPAN = 1440000
+
+fn count(d: vector, doc: u64, start: i64, end: i64) -> Result<u64> {
+    rate = projectdoccheck.rateOf(d, doc)?
+    n = projectrenderaudio.sample(rate, end)? - projectrenderaudio.sample(rate, start)?
+    if n < 0 { return success(0) }
+    return success(u64(n))
+}
+
+fn gainOf(d: vector, clip: u64) -> f64 { return num.pow(10.0, projectdoc.getNumber(d, clip, "gain_db", 0.0) / 20.0) }
+
+// A quarter of a sine from 0 to 1, as afade's qsin.
+fn rise(index: i64, steps: i64) -> f64 {
+    if index <= 0 { return 0.0 }
+    if index >= steps { return 1.0 }
+    return num.sin(f64(index) * num.pi() / (2.0 * f64(steps)))
+}
+
+// The level of a clip at a sample of the project.
+struct Level {
+    gain: f64
+    into: bool
+    away: bool
+    first: i64
+    steps: i64
+    last: i64
+    span: i64
+}
+
+fn levelOf(d: vector, clip: u64, rate: linalg.Ratio) -> Result<Level> {
+    into = projectdoc.getInt(d, clip, "fade_in", 0)
+    away = projectdoc.getInt(d, clip, "fade_out", 0)
+    at = projectdoc.getInt(d, clip, "at", 0)
+    end = projectrenderaudio.end(d, clip)
+    a = projectrenderaudio.Fade(0, 1)
+    b = projectrenderaudio.Fade(0, 1)
+    if into != 0 { a = projectrenderaudio.fade(rate, at, at + into, false)? }
+    if away != 0 { b = projectrenderaudio.fade(rate, end - away, end, true)? }
+    return success(Level(gainOf(d, clip), into != 0, away != 0, a.first, a.steps, b.first, b.steps))
+}
+
+fn loud(v: Level, sample: i64) -> f64 {
+    // The filters count from one.
+    n = sample + 1
+    g = v.gain
+    if v.into { g = g * rise(n - v.first, v.steps) }
+    if v.away { g = g * rise(v.last + v.span - n, v.span) }
+    return g
+}
+
+// Adds a piece that starts at sample `from` of the project to a mix that starts at `start`.
+fn laid(piece: u64[], skip: u64, length: u64, from: i64, start: i64, v: Level, mut out: u64[]) {
+    faded = v.into || v.away
+    base = u64(from - start)
+    for i in 0..length {
+        to = base + i
+        if to < out[0] && skip + i < piece[0] {
+            g = v.gain
+            if faded { g = loud(v, from + i64(i)) }
+            out[8 + 2 * to] = floatBits(fromBits(out[8 + 2 * to]) + g * fromBits(piece[8 + 2 * (skip + i)]))
+            out[9 + 2 * to] = floatBits(fromBits(out[9 + 2 * to]) + g * fromBits(piece[9 + 2 * (skip + i)]))
+        }
+    }
+}
+
+// ---- another speed, the same pitch ----
+
+fn mono(t: u64[], i: i64) -> f64 {
+    if i < 0 || i >= i64(t[0]) { return 0.0 }
+    return fromBits(t[8 + 2 * u64(i)]) + fromBits(t[9 + 2 * u64(i)])
+}
+
+// How well the sound at `b` goes on from what follows `a`.
+fn likeness(t: u64[], a: i64, b: i64, step: i64) -> f64 {
+    both = 0.0
+    power = 0.000000001
+    i = i64(0)
+    while i < i64(HOP) {
+        y = mono(t, b + i)
+        both = both + mono(t, a + i) * y
+        power = power + y * y
+        i = i + step
+    }
+    return both / sqrt(power)
+}
+
+// Plays `t` at `speed` for as many samples as `out` has: windows of the source with half of
+// them shared, each moved by up to 512 samples to where it fits best.
+fn stretched(t: u64[], speed: f64, mut out: u64[]) {
+    for i in 8..out.len { out[i] = 0 }
+    if t[0] == 0 { return }
+    w = floats(2 * HOP)
+    for i in 0..2 * HOP { w[i] = 0.5 - 0.5 * num.cos(num.pi() * (f64(i) + 0.5) / f64(HOP)) }
+    before = i64(0)
+    n = 0
+    // The first window starts half before the sound, so that its rise is not heard.
+    while n * HOP < out[0] + HOP {
+        ideal = i64(num.floor(f64(n * HOP) * speed + 0.5)) - i64(HOP)
+        at = ideal
+        if n > 0 {
+            next = before + i64(HOP)
+            if speed == 1.0 { at = next } else {
+                best = -1000000000.0
+                k = i64(0) - i64(SEARCH)
+                while k <= i64(SEARCH) {
+                    s = likeness(t, next, ideal + k, 8)
+                    if s > best {
+                        best = s
+                        at = ideal + k
+                    }
+                    k = k + 4
+                }
+                rough = at
+                best = -1000000000.0
+                k = i64(-3)
+                while k <= 3 {
+                    s = likeness(t, next, rough + k, 2)
+                    if s > best {
+                        best = s
+                        at = rough + k
+                    }
+                    k = k + 1
+                }
+            }
+        }
+        for i in 0..2 * HOP {
+            to = i64(n * HOP + i) - i64(HOP)
+            from = at + i64(i)
+            if to >= 0 && to < i64(out[0]) && from >= 0 && from < i64(t[0]) {
+                o = 8 + 2 * u64(to)
+                s = 8 + 2 * u64(from)
+                out[o] = floatBits(fromBits(out[o]) + w[i] * fromBits(t[s]))
+                out[o + 1] = floatBits(fromBits(out[o + 1]) + w[i] * fromBits(t[s + 1]))
+            }
+        }
+        before = at
+        n = n + 1
+    }
+}
+
+// ---- the mix ----
+
+// Adds one clip at speed 1, a stretch at a time.
+fn plain(mut d: vector, mut reel: vector, source: u64, p: projectrenderaudio.Piece, from: i64, start: i64, v: Level, kept: bool, mut out: u64[]) -> Result<bool> {
+    span = i64(p.length)
+    if kept && span > i64(SPAN) { span = i64(SPAN) }
+    done = p.head
+    while done < p.length {
+        n = p.length - done
+        if n > span { n = span }
+        t = audio.silent(48000, u64(n))
+        projectmediareel.sound(mut d, mut reel, source, p.first + done - p.head, mut t)?
+        laid(t, 0, u64(n), from + done, start, v, mut out)
+        done = done + n
+    }
+    return success(true)
+}
+
+fn quick(mut d: vector, mut reel: vector, source: u64, p: projectrenderaudio.Piece, speed: linalg.Ratio, from: i64, start: i64, v: Level, mut out: u64[]) -> Result<bool> {
+    t = audio.silent(48000, u64(p.last - p.first))
+    projectmediareel.sound(mut d, mut reel, source, p.first, mut t)?
+    s = audio.silent(48000, u64(p.skip + p.length))
+    stretched(t, linalg.ratioValue(speed), mut s)
+    laid(s, u64(p.skip), u64(p.length), from, start, v, mut out)
+    return success(true)
+}
+
+// Stem `w` of projectrendervary.plan as a track that starts at the first sample of its row.
+fn stem(mut d: vector, mut reel: vector, media: u64, windows: vector, sources: vector, w: u64, ramp: vector, samples: linalg.Ratio, sinc: f64[], mut out: u64[]) -> Result<bool> {
+    b = w * projectrendervary.WINDOW
+    f = windows[b + 1] * projectrendervary.SOURCE
+    shift = i64(sources[f + 9])
+    if i64(sources[f + 5]) >= i64(sources[f + 6]) { return success(false) }
+    need = projectrendervary.reach(windows, w, ramp, samples, i64(windows[b + 2]), i64(windows[b + 3]))?
+    if need.end <= need.first { return success(false) }
+    t = audio.silent(48000, u64(need.end - need.first))
+    source = projectdoc.rowWith(d, media, "id", projectdoc.getText(d, windows[b], "src"))
+    projectmediareel.sound(mut d, mut reel, source, need.first, mut t)?
+    projectrendervary.fill(windows, w, ramp, samples, sinc, t, need.first, i64(sources[f + 2]) - shift, i64(sources[f + 3]) - shift, i64(windows[b + 2]), mut out)?
+    return success(true)
+}
+
+// The sound of the frames `start` to `end`, added to `out`. False when no clip is heard.
+fn mixed(mut d: vector, mut reel: vector, doc: u64, summary: u64, start: i64, end: i64, kept: bool, mut out: u64[]) -> Result<bool> {
+    rate = projectdoccheck.rateOf(d, doc)?
+    media = projectdoc.get(d, summary, "media")
+    begin = projectrenderaudio.sample(rate, start)?
+    list = vector()
+    projectrenderaudio.planned(mut d, doc, media, true, mut list)
+    windows = vector()
+    sources = vector()
+    ramps = vectors(17)
+    stems = projectrendervary.plan(mut d, doc, media, rate, start, end, mut windows, mut sources, mut ramps)?
+    if stems > 0 { projectrendervary.check(d, sources)? }
+    sinc = projectrendervary.table()
+    samples = projectrendervary.samplesOf(rate)?
+    any = false
+    for clip in list {
+        at = projectdoc.getInt(d, clip, "at", 0)
+        first = projectrendervary.more(start, at)
+        finish = projectrendervary.less(end, projectrenderaudio.end(d, clip))
+        if first < finish && projectrenderaudio.sounds(d, media, clip) && projectrenderaudio.heard(d, clip) {
+            any = true
+            v = levelOf(d, clip, rate)?
+            if projectdoc.has(d, clip, "ramp") {
+                w = 0
+                while w < stems && windows[w * projectrendervary.WINDOW] != clip { w = w + 1 }
+                if w == stems { return failure(projectdoc.broken("'" + projectdoc.getText(d, clip, "id") + "'")) }
+                b = w * projectrendervary.WINDOW
+                t = audio.silent(48000, windows[b + 3] - windows[b + 2])
+                stem(mut d, mut reel, media, windows, sources, w, ramps[w], samples, sinc, mut t)?
+                laid(t, 0, t[0], i64(windows[b + 2]), begin, v, mut out)
+            } else {
+                speed = projectdoccheck.speedOf(d, clip, "clip")?
+                source = projectdoc.rowWith(d, media, "id", projectdoc.getText(d, clip, "src"))
+                from = projectrenderaudio.sample(rate, first)?
+                // The reel counts from the first picture, so the file starts at zero here.
+                p = projectrenderaudio.piece(d, clip, rate, speed, first, finish, projectdoccheck.whole(0))?
+                if projectdoccheck.isOne(speed) {
+                    plain(mut d, mut reel, source, p, from, begin, v, kept, mut out)?
+                } else {
+                    quick(mut d, mut reel, source, p, speed, from, begin, v, mut out)?
+                }
+            }
+        }
+    }
+    return success(any)
+}
+
+fn mix(mut d: vector, doc: u64, summary: u64, start: i64, end: i64, cache: string, mut out: u64[]) -> Result<bool> {
+    n = count(d, doc, start, end)?
+    if out.len != 8 + 2 * n || out[0] != n || out[1] != 48000 { return failure(projectdoc.broken("expected a track of " + text(n) + " samples")) }
+    reel = vector()
+    projectmediareel.open(mut d, summary, 0, cache, mut reel)?
+    done = mixed(mut d, mut reel, doc, summary, start, end, cache != "", mut out)
+    projectmediareel.close(mut reel)
+    return done
+}
+
+// Sound as plain 32-bit samples, for ffmpeg.
+fn raw(t: u64[]) -> u8[] {
+    b = heap(t[0] * 8)
+    for i in 0..2 * t[0] {
+        x = fromBits(t[8 + i])
+        v = exr.single(x)
+        b[4 * i] = v & 255
+        b[4 * i + 1] = (v >> 8) & 255
+        b[4 * i + 2] = (v >> 16) & 255
+        b[4 * i + 3] = v >> 24
+    }
+    return move b
+}

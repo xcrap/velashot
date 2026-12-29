@@ -1,0 +1,1241 @@
+import canvas
+import clock
+import color
+import comp
+import effect
+import host
+import layer
+import linalg
+import num
+import projectdoc
+import projectdoccheck
+import projectdocfx
+import projectdocpath
+import projectdocscene
+import projecthostclock
+import projecthostcurve
+import projecthosteffect
+import projecthostemitter
+import projecthostgroup
+import projecthostpath
+import projecthostpicture
+import projecthostpin
+import projecthostsource
+import projecthosttitle
+import projectmediaprobe
+import projectmediareel
+import scan
+import shape
+
+// Draws the frames of a scene from projectdocscene.
+//
+//     s = vector()                 what the scene was compiled to
+//     reel = vector()              the open media files
+//     banks = vectors(projecthostplayer.BANKS)       the LUTs and the tracked grids
+//     player = projecthostplayer.open(mut d, scene, summary, 0, cache, mut s, mut reel, mut banks)?
+//     c = projecthostplayer.frameOf(s, player)
+//     projecthostplayer.draw(d, s, player, mut reel, banks, frame, mut c)?
+//     projecthostplayer.close(mut reel)
+//
+// `summary` is what projectdocvalid.check gave, `frame` counts from the start of the
+// project. A frame depends on nothing but the project and its number, so any number of
+// processes may draw them in any order, as long as each opens the scene for itself.
+// `frameOf` gives a canvas, or a plate for a scene with transparent output. A canvas with
+// fewer pixels than the project has points gives a small frame of the same picture.
+//
+// This is upstream's painter for Metal, project/host/project_player.blood with
+// project_scene, project_pan, project_comp and project_lut, on plates of packages/layer.
+
+const BANKS = 10
+const NOWHERE = 0xffffffffffffffff
+const MOST_LAYERS = 64
+const SAFE = 9007199254740991
+
+// The kinds of source of a layer.
+const ADJUSTMENT = 0
+const DRAWN = 1
+const PATH = 2
+const TITLE = 3
+const PARTICLES = 4
+const PICTURE = 5
+const CHILD = 6
+const SEQUENCE = 7
+const MOVIE = 8
+
+// A layer in the scene vector: its place among the clips, at, end, duration, six words of
+// clock, then what follows.
+const INDEX = 0
+const AT = 1
+const END = 2
+const LONG = 3
+const CLOCK = 4
+const ON_PICTURES = 10
+const BIAS = 11
+const RECT = 12
+const CROP = 16
+const OPACITY = 20
+const KIND = 21
+const SOURCE = 22
+const BLEND = 23
+const PARENT = 24
+const ROUTE = 25
+const ISOLATION = 26
+const PIN = 27
+const BEFORE = 28
+const EFFECTS = 29
+const TRANSFORM = 30
+const CURVE_IN = 31
+const CURVE_LONG = 32
+const RAMP = 33
+const PAN = 34
+const STAYS = 35
+const LAYER = 36
+
+// A scene in the scene vector.
+const WIDTH = 0
+const HEIGHT = 1
+const FPS = 2
+const RATE_NUM = 3
+const RATE_DEN = 4
+const START = 5
+const STOP = 6
+const DEGREES = 7
+const SAMPLES = 8
+const CLEAR = 9
+const GROUPS = 10
+const LAYERS = 11
+const RUNS = 12
+const IDS = 13
+const CHILDREN = 14
+const BANK = 15
+const NONCE = 16
+const SCENE = 17
+
+// ---- checks of a clip (project/host/project_manifest.blood) ----
+
+fn real(d: vector, v: u64) -> f64 { return projectdocfx.single(projectdoc.number(d, v, 0.0)) }
+
+fn finite(x: f64) -> bool { return x - x == 0.0 }
+
+fn boxOf(d: vector, c: u64, i: u64, field: string) -> Result<shape.Box> {
+    v = projectdoc.get(d, c, field)
+    n = 0
+    if projectdoc.isList(d, v) { n = projectdoc.count(d, v) }
+    name = projecthostclock.clipName(i) + "." + field
+    if n != 4 { return failure(name + ": expected four numbers [x,y,width,height]") }
+    b = shape.Box(real(d, projectdoc.item(d, v, 0)), real(d, projectdoc.item(d, v, 1)), real(d, projectdoc.item(d, v, 2)), real(d, projectdoc.item(d, v, 3)))
+    if field == "crop" && b.x == 0.0 && b.y == 0.0 && b.w == 0.0 && b.h == 0.0 { return success(b) }
+    if !finite(b.x + b.w) || !finite(b.y + b.h) || !(b.w > 0.0 && b.h > 0.0) {
+        return failure(name + ": expected finite coordinates and positive extents")
+    }
+    return success(b)
+}
+
+fn dimension(px: u64) -> Result<u64> {
+    if px >= 16 && px <= 7680 && px % 2 == 0 { return success(px) }
+    return failure("width and height must be even pixels in 16..7680 (got " + text(px) + ")")
+}
+
+fn has(d: vector, c: u64, key: string) -> bool { return projecthostclock.filled(d, c, key) }
+
+// Adjustments change what lies below them, never a file or a child.
+fn checkAdjustment(d: vector, p: u64, c: u64, i: u64, isolation: u64, r: shape.Box, crop: shape.Box) -> Result {
+    name = projecthostclock.clipName(i)
+    if isolation != 0 { return failure(name + ": adjustment inside an isolated group") }
+    if projectdoc.getInt(d, c, "parent", -1) != -1 || has(d, c, "pin") || projectdoc.getText(d, c, "blend") != "normal" {
+        return failure(name + ": adjustment requires normal blend, no parent and no pin")
+    }
+    sourced = has(d, c, "generator") || has(d, c, "gradient") || has(d, c, "path") || has(d, c, "glyph") || has(d, c, "particles")
+    if projecthostclock.natural(d, c, "file", 0) != 0 || projecthostclock.natural(d, c, "image", 0) != 0 || sourced || projecthostclock.natural(d, c, "source_in", 0) != 0 || projecthostclock.natural(d, c, "speed_num", 0) != projecthostclock.natural(d, c, "speed_den", 0) {
+        return failure(name + ": adjustment cannot have a source or retiming")
+    }
+    if projectdoc.getInt(d, c, "matte_route", 0) < 0 { return failure(name + ": adjustment cannot produce a matte") }
+    width = projecthostclock.natural(d, p, "width", 0)
+    height = projecthostclock.natural(d, p, "height", 0)
+    if width * height > 3840 * 2160 { return failure(name + ": adjustment exceeds the 4K pixel limit (3840 x 2160)") }
+    if r.x != 0.0 || r.y != 0.0 || r.w != f64(width) || r.h != f64(height) || crop.w != 0.0 || crop.h != 0.0 {
+        return failure(name + ": adjustment requires the full canvas and no crop")
+    }
+    curves = projectdoc.get(d, c, "curves")
+    for k in 0..size(d, curves) {
+        if projectdoc.getText(d, projectdoc.item(d, curves, k), "name") != "opacity" { return failure(name + ": adjustment only accepts transform.opacity") }
+    }
+    effects = projectdoc.get(d, c, "effects")
+    n = size(d, effects)
+    if n == 0 || n > 16 { return failure(name + ": adjustment requires 1..16 effects") }
+    for k in 0..n { projecthosteffect.checkAdjustment(d, projectdoc.item(d, effects, k))? }
+    return success("")
+}
+
+fn size(d: vector, list: u64) -> u64 {
+    if !projectdoc.isList(d, list) { return 0 }
+    return projectdoc.count(d, list)
+}
+
+// ---- project/host/project_pan.blood ----
+//
+// Moves a picture behind a crop that stays. Only the axis with more picture than crop
+// moves, and neither the clock of the source nor the pin.
+
+fn panInto(d: vector, c: u64, r: shape.Box, crop: shape.Box, i: u64, mut s: vector) -> Result<u64> {
+    list = projectdoc.get(d, c, "pan")
+    if projectdoc.isNothing(list) { return success(0) }
+    name = projecthostclock.clipName(i) + ".pan"
+    drawn = projectdoc.getFlag(d, c, "adjustment", false) || has(d, c, "generator") || has(d, c, "gradient") || has(d, c, "particles") || has(d, c, "path") || has(d, c, "glyph")
+    if drawn || crop.w <= 0.0 || r.w < crop.w || r.h < crop.h || r.w != crop.w && r.h != crop.h {
+        return failure(name + ": expected a picture covering a fixed crop")
+    }
+    n = size(d, list)
+    if n == 0 || n > 65536 { return failure(name + ": expected 1..65536 keys") }
+    last = i64(0)
+    for k in 0..n {
+        key = projectdoc.item(d, list, k)
+        at = projectdoc.getInt(d, key, "at", 0)
+        if at < -9007199254740991 || at > 9007199254740991 || k > 0 && at <= last { return failure(name + "[" + text(k) + "].at: expected increasing safe signed frames") }
+        last = at
+        if !projectdoccheck.within(d, projectdoc.get(d, key, "value"), 0.0, 1.0) { return failure(name + "[" + text(k) + "].value: expected 0..1") }
+    }
+    return projecthostcurve.keysInto(d, list, name, 0.0, 1.0, mut s)
+}
+
+fn boxAt(s: vector, at: u64) -> shape.Box {
+    return shape.Box(fromBits(s[at]), fromBits(s[at + 1]), fromBits(s[at + 2]), fromBits(s[at + 3]))
+}
+
+fn pannedBox(s: vector, l: u64, whole: u64, phase: f64) -> shape.Box {
+    r = boxAt(s, l + RECT)
+    if s[l + PAN] == 0 { return r }
+    // The shutter may look past the ends of a clip that was split, where the curve goes on.
+    a = num.clamp01(projecthostcurve.sampleExact(s, s[l + PAN], f64(whole) + phase))
+    crop = boxAt(s, l + CROP)
+    return shape.Box(crop.x - (r.w - crop.w) * a, crop.y - (r.h - crop.h) * a, r.w, r.h)
+}
+
+// ---- project/host/project_lut.blood ----
+
+const LUT_BYTES = 12582912
+
+fn lutInto(path: string, slot: u64, mut seen: dict, mut bank: vector) -> Result<u64> {
+    name = "luts[" + text(slot) + "]"
+    if path.len == 0 { return failure(name + ": expected an absolute local file path") }
+    if path[0] != '/' { return failure(name + ": expected an absolute local file path") }
+    data = readBlob(path)
+    if !data.ok { return failure(name + ": cannot read '" + path + "'") }
+    raw = data.value
+    if raw.len == 0 || raw.len > LUT_BYTES { return failure(name + ": expected a nonempty regular file up to 12 MiB") }
+    own = projectdocpath.realOr(path)
+    if hasKey(seen, own) { return failure(name + ": duplicate LUT file") }
+    seen[own] = 1
+    bytes = heap(raw.len)
+    copyBytes(mut bytes, 0, raw, 0, raw.len)
+    source = scan.asText(bytes)
+    if !source.ok { return failure(name + ": invalid UTF-8 at byte " + text(badByte(bytes))) }
+    rows = vector()
+    edge = projectmediaprobe.table(source.value, slot, mut rows)?
+    cube = array(rows.len)
+    for i in 0..cube.len { cube[i] = rows[i] }
+    bound = effect.bindLut(mut bank, slot, cube)
+    if !bound.ok { return failure(name + ": " + bound.error) }
+    return success(edge)
+}
+
+// Where bytes stop being UTF-8.
+fn badByte(b: u8[]) -> u64 {
+    i = 0
+    while i < b.len {
+        c = b[i]
+        n = 1
+        if c >= 0xC2 && c <= 0xDF { n = 2 } else if c >= 0xE0 && c <= 0xEF { n = 3 } else if c >= 0xF0 && c <= 0xF4 { n = 4 } else if c >= 0x80 { return i }
+        if i + n > b.len { return i }
+        for k in 1..n { if b[i + k] & 0xC0 != 0x80 { return i } }
+        if c == 0xE0 && b[i + 1] < 0xA0 || c == 0xED && b[i + 1] > 0x9F || c == 0xF0 && b[i + 1] < 0x90 || c == 0xF4 && b[i + 1] > 0x8F { return i }
+        i = i + n
+    }
+    return i
+}
+
+// ---- files ----
+
+// The number of a file among the sources of the reel.
+fn sourceOf(d: vector, list: u64, path: string, still: bool) -> u64 {
+    for i in 0..projectdoc.count(d, list) {
+        record = projectdoc.item(d, list, i)
+        if projectdoc.getFlag(d, record, "still", false) == still && projectdoc.getText(d, record, "path") == path { return i }
+    }
+    return NOWHERE
+}
+
+// The number of a sequence, found by the row that projectdocscene makes for its record.
+fn sequenceOf(mut d: vector, list: u64, row: u64) -> u64 {
+    for i in 0..projectdoc.count(d, list) {
+        json = projectdoc.get(d, projectdoc.item(d, list, i), "json")
+        if projectdoc.truthy(d, projectdoc.get(d, json, "exr_sequence")) {
+            own = projectdocscene.sequence(mut d, json, "")
+            if own.ok { if projectdoc.equal(d, own.value, row) { return i } }
+        }
+    }
+    return NOWHERE
+}
+
+// The media records of a project and of its children in one list, so that one reel holds
+// every file.
+fn allMedia(mut d: vector, summary: u64) -> u64 {
+    rows = vector()
+    own = projectdoc.get(d, summary, "media")
+    for i in 0..projectdoc.count(d, own) { push(mut rows, projectdoc.item(d, own, i)) }
+    children = projectdoc.get(d, summary, "children")
+    for k in 0..size(d, children) {
+        list = projectdoc.get(d, projectdoc.item(d, children, k), "media")
+        for i in 0..size(d, list) { push(mut rows, projectdoc.item(d, list, i)) }
+    }
+    pairs = vector()
+    projectdoc.add(mut d, mut pairs, "media", projectdoc.listed(mut d, rows))
+    return projectdoc.made(mut d, pairs)
+}
+
+fn clockAt(s: vector, l: u64) -> projecthostclock.Clock {
+    k = l + CLOCK
+    return projecthostclock.Clock(s[k], s[k + 1], s[k + 2] == 1, s[k + 3], s[k + 4], s[k + 5])
+}
+
+// How long a movie is, in nanoseconds.
+fn lengthOf(d: vector, mut reel: vector, source: u64, list: u64) -> Result<u64> {
+    n = projectmediareel.count(d, mut reel, source)?
+    if n == 0 { return success(0) }
+    last = projectmediareel.startOf(d, mut reel, source, n - 1)?
+    end = last + 1
+    if n > 1 { end = 2 * last - projectmediareel.startOf(d, mut reel, source, n - 2)? }
+    known = linalg.parseRatio(projectdoc.getText(d, projectdoc.item(d, list, source), "seconds"))
+    if known.ok {
+        ns = linalg.ratioProduct(known.value, linalg.Ratio(1000000000, 1))
+        if ns.ok {
+            most = linalg.ratioFloor(ns.value)
+            if most > i64(end) { end = u64(most) }
+        }
+    }
+    return success(end)
+}
+
+// ---- project_scene ----
+
+// The first checks, with upstream's order and words.
+fn checkSpec(d: vector, p: u64) -> Result<u64> {
+    if projectdoc.getInt(d, p, "start", 0) >= projectdoc.getInt(d, p, "end", 0) || projectdoc.getInt(d, p, "start", 0) < 0 {
+        return failure("expected a nonempty frame range [start, end)")
+    }
+    turn = projectdoc.getInt(d, p, "shutter_deg", 0)
+    count = projectdoc.getInt(d, p, "shutter_samples", 1)
+    if turn < 0 || turn > 360 || count < 1 || count > 16 { return failure("expected shutter_deg 0..360 and shutter_samples 1..16") }
+    dimension(projecthostclock.natural(d, p, "width", 0))?
+    dimension(projecthostclock.natural(d, p, "height", 0))?
+    fps = projecthostclock.fps(projecthostclock.natural(d, p, "rate_num", 0), projecthostclock.natural(d, p, "rate_den", 0))?
+    w = linalg.wideProduct(projecthostclock.natural(d, p, "end", 0), 1000000000)
+    if w.high >= fps { return failure("end frame exceeds the encoder clock") }
+    return success(fps)
+}
+
+fn clearOf(d: vector, p: u64) -> Result<u64> {
+    see = projectdoc.getFlag(d, p, "transparent", false)
+    proof = projectdoc.get(d, p, "proof_rgb")
+    if projectdoc.isNothing(proof) {
+        if see { return success(0) }
+        return success(1)
+    }
+    rgb = projectdoc.whole(d, proof, -1)
+    if see || rgb < 0 || rgb > 0xffffff { return failure("expected an opaque proof color or transparent output") }
+    return success(u64(rgb) + 1)
+}
+
+struct Clip {
+    footage: bool
+    exr: bool
+    video: bool
+    child: u64
+    image: u64
+}
+
+fn sourceRules(d: vector, p: u64, c: u64, i: u64) -> Result<Clip> {
+    name = projecthostclock.clipName(i)
+    image = projecthostclock.natural(d, c, "image", 0)
+    series = projecthostclock.natural(d, c, "exr_seq", 0)
+    child = projecthostclock.natural(d, c, "comp", 0)
+    glyph = has(d, c, "glyph")
+    footage = !projectdoc.getFlag(d, c, "adjustment", false) && image == 0 && !has(d, c, "generator") && !has(d, c, "gradient") && !has(d, c, "particles") && !has(d, c, "path")
+    exr = series != 0
+    if exr && (!footage || child != 0 || projecthostclock.natural(d, c, "file", 0) != 0 || glyph || series > size(d, projectdoc.get(d, p, "exr_sequences"))) {
+        return failure(name + ".exr_seq: invalid EXR sequence source")
+    }
+    if child > size(d, projectdoc.get(d, p, "comps")) || child != 0 && (!footage || glyph) {
+        return failure(name + ".comp: expected a valid child canvas as the only source")
+    }
+    video = footage && child == 0 && !exr
+    plain = !projectdoc.getFlag(d, c, "reverse", false) && projecthostclock.natural(d, c, "speed_num", 0) == 1 && projecthostclock.natural(d, c, "speed_den", 0) == 1
+    if projectdoc.getFlag(d, c, "picture_clock", false) && (!(video || exr) || glyph || has(d, c, "ramp") || !plain) {
+        return failure(name + ".picture_clock: expected a 1x movie or EXR sequence without a ramp")
+    }
+    if has(d, c, "ramp") && (!(video || exr) || glyph || !plain) {
+        return failure(name + ".ramp: use a movie or EXR sequence without a scalar speed")
+    }
+    if image > size(d, projectdoc.get(d, p, "images")) { return failure(name + ".image: invalid image slot") }
+    effects = projectdoc.get(d, c, "effects")
+    for k in 0..size(d, effects) {
+        fx = projectdoc.item(d, effects, k)
+        if projectdoc.getText(d, fx, "kind") == "lut" {
+            slot = projecthosteffect.lutArgs(d, projectdoc.get(d, fx, "args"))?
+            if slot / 2 >= size(d, projectdoc.get(d, p, "luts")) { return failure(name + ".effects: missing luts[" + text(slot / 2) + "]") }
+        }
+    }
+    if video && projecthostclock.natural(d, c, "file", 0) >= size(d, projectdoc.get(d, p, "files")) {
+        return failure(name + ".file: no files[" + text(projecthostclock.natural(d, c, "file", 0)) + "]")
+    }
+    return success(Clip(footage, exr, video, child, image))
+}
+
+// What only a layer that shows needs: its source, its pin and its effects. Fills the words
+// of the layer from KIND on.
+fn styleInto(d: vector, p: u64, c: u64, i: u64, k: Clip, r: shape.Box, mut w: u64[], mut s: vector) -> Result<bool> {
+    rateNum = projecthostclock.natural(d, p, "rate_num", 0)
+    rateDen = projecthostclock.natural(d, p, "rate_den", 0)
+    generator = projectdoc.get(d, c, "generator")
+    glyph = projectdoc.get(d, c, "glyph")
+    if generator > projectdoc.NULL {
+        projecthostsource.prepared(d, generator, "generator " + text(i))?
+    }
+    effects = projectdoc.get(d, c, "effects")
+    before = size(d, effects)
+    pinned = has(d, c, "pin")
+    if before > 16 || pinned && before == 16 { return failure("expected at most 16 effects per clip including pin") }
+    if pinned {
+        spec = projectdoc.get(d, c, "pin")
+        after = projectdoc.get(d, spec, "after_effects")
+        if !projectdoc.isNothing(after) {
+            n = projectdoc.whole(d, after, 0)
+            if n < 0 || u64(n) > before { return failure("pin.after_effects exceeds effect count") }
+            before = u64(n)
+        }
+        w[PIN] = projecthostpin.bindingInto(d, spec, rateNum, rateDen, w[LONG], size(d, projectdoc.get(d, p, "surfaces")), mut s)?
+    }
+    w[BEFORE] = before
+    w[EFFECTS] = projecthosteffect.effectsInto(d, effects, mut s)?
+    w[TRANSFORM] = projecthostcurve.transformInto(d, projectdoc.get(d, c, "curves"), mut s)?
+    if glyph > projectdoc.NULL {
+        if generator <= projectdoc.NULL { return failure("glyph: expected a text generator") }
+        w[KIND] = TITLE
+        w[SOURCE] = projecthosttitle.glyphInto(d, glyph, generator, r, mut s)?
+    } else if generator > projectdoc.NULL {
+        w[KIND] = DRAWN
+        w[SOURCE] = projecthostsource.generatorInto(d, generator, "generator " + text(i), r.w, r.h, mut s)?
+    } else if has(d, c, "gradient") {
+        w[KIND] = DRAWN
+        w[SOURCE] = projecthostsource.gradientInto(d, projectdoc.get(d, c, "gradient"), mut s)
+    }
+    if has(d, c, "particles") {
+        if generator > projectdoc.NULL || has(d, c, "gradient") || k.image != 0 { return failure("particles: expected a single source per clip") }
+        w[KIND] = PARTICLES
+        w[SOURCE] = projecthostemitter.emitterInto(d, projectdoc.get(d, c, "particles"), r, rateNum, rateDen, mut s)?
+    }
+    if has(d, c, "path") {
+        if k.image != 0 || generator > projectdoc.NULL || has(d, c, "gradient") || glyph > projectdoc.NULL || has(d, c, "particles") {
+            return failure("path: expected only one source per clip")
+        }
+        w[KIND] = PATH
+        w[SOURCE] = projecthostpath.pathInto(d, projectdoc.get(d, c, "path"), r, mut s)?
+    }
+    w[BLEND] = projecthostgroup.blendCode(projectdoc.getText(d, c, "blend"))?
+    return success(true)
+}
+
+// Compiles one scene and puts its LUTs and grids into the pair of rows `bank` of `banks`.
+fn sceneInto(mut d: vector, p: u64, media: u64, bank: u64, mut s: vector, mut reel: vector, mut banks: vectors) -> Result<u64> {
+    fps = checkSpec(d, p)?
+    if has(d, p, "optical_glow") { return failure("optical_glow requires linear rendering") }
+    clear = clearOf(d, p)?
+    list = projectdoc.get(d, media, "media")
+    groups = projecthostgroup.groupsInto(d, projectdoc.get(d, p, "groups"), mut s)?
+    images = projectdoc.get(d, p, "images")
+    luts = projectdoc.get(d, p, "luts")
+    if size(d, images) > 64 { return failure("expected at most 64 image sources") }
+    if size(d, luts) > 4 { return failure("expected at most 4 LUTs") }
+    width = projecthostclock.natural(d, p, "width", 0)
+    height = projecthostclock.natural(d, p, "height", 0)
+    start = projecthostclock.natural(d, p, "start", 0)
+    stop = projecthostclock.natural(d, p, "end", 0)
+    if width * height > 3840 * 2160 {
+        rows = projectdoc.get(d, p, "groups")
+        for g in 0..size(d, rows) {
+            if projectdoc.getFlag(d, projectdoc.item(d, rows, g), "isolate", false) { return failure("isolated canvas exceeds the 4K pixel limit (3840 x 2160)") }
+        }
+    }
+    files = dict()
+    videos = 0
+    tags = dict()
+    ranges = dict()
+    current = 0
+    layers = vector()
+    clips = projectdoc.get(d, p, "clips")
+    for i in 0..size(d, clips) {
+        c = projectdoc.item(d, clips, i)
+        name = projecthostclock.clipName(i)
+        route = projectdoc.getInt(d, c, "matte_route", 0)
+        if route < -4194303 || route > 16777215 || route > 0 && route < 4 { return failure(name + ".matte_route: invalid route " + text(route)) }
+        parent = projectdoc.getInt(d, c, "parent", -1)
+        projecthostgroup.checkParent(s, groups, parent)?
+        isolation = projecthostgroup.isolation(s, groups, parent)
+        if route != 0 {
+            tag = 0
+            if route < 0 { tag = u64(i64(0) - route) } else { tag = u64(route) >> 2 }
+            key = text(tag)
+            if hasKey(tags, key) {
+                if route < 0 { return failure(name + ".matte_route: duplicate or late producer") }
+                if tags[key] != isolation { return failure(name + ".matte_route: crosses an isolation boundary") }
+            } else { tags[key] = isolation }
+        }
+        if route >= 0 && isolation != current {
+            if isolation != 0 {
+                if hasKey(ranges, text(isolation)) { return failure(name + ": isolated group must be contiguous in painter order") }
+                ranges[text(isolation)] = 1
+            }
+            current = isolation
+        }
+        k = sourceRules(d, p, c, i)?
+        at = projectdoc.getInt(d, c, "at", 0)
+        long = projectdoc.getInt(d, c, "duration", 0)
+        if long <= 0 || at < 0 || at > i64(9223372036854775807) - long { return failure(name + ": duration must be positive and at + duration must fit u64") }
+        curveIn = projecthostclock.natural(d, c, "curve_in", 0)
+        curveLong = projecthostclock.natural(d, c, "curve_duration", 0)
+        if curveLong > SAFE || curveIn > curveLong || curveLong != 0 && u64(long) > curveLong - curveIn {
+            return failure(name + ": curve window must cover the clip within safe frame bounds")
+        }
+        if !projectdoccheck.within(d, projectdoc.get(d, c, "opacity"), 0.0, 1.0) { return failure(name + ".opacity: expected 0..1") }
+        opacity = real(d, projectdoc.get(d, c, "opacity"))
+        r = boxOf(d, c, i, "rect")?
+        crop = boxOf(d, c, i, "crop")?
+        adjusting = projectdoc.getFlag(d, c, "adjustment", false)
+        if adjusting { checkAdjustment(d, p, c, i, isolation, r, crop)? }
+        clock = projecthostclock.clockOf(d, p, c, i)?
+        end = u64(at + long)
+        if end > stop { end = stop }
+        inactive = u64(at) >= stop || end <= start || opacity == 0.0
+        if inactive && !adjusting { continue }
+        w = array(LAYER)
+        w[INDEX] = i
+        w[AT] = u64(at)
+        w[END] = end
+        w[LONG] = u64(long)
+        w[CLOCK] = clock.first
+        w[CLOCK + 1] = clock.step
+        w[CLOCK + 2] = projecthostsource.bit(clock.reverse)
+        w[CLOCK + 3] = clock.scale
+        w[CLOCK + 4] = clock.nsNum
+        w[CLOCK + 5] = clock.nsDen
+        w[ON_PICTURES] = projecthostsource.bit(projectdoc.getFlag(d, c, "picture_clock", false))
+        w[BIAS] = projecthostclock.natural(d, c, "pts_bias_ns", 0)
+        putBox(mut w, RECT, r)
+        putBox(mut w, CROP, crop)
+        w[KIND] = ADJUSTMENT
+        w[PARENT] = u64(parent)
+        w[ROUTE] = u64(route)
+        if route >= 0 { w[ISOLATION] = isolation }
+        w[CURVE_IN] = curveIn
+        w[CURVE_LONG] = curveLong
+        styleInto(d, p, c, i, k, r, mut w, mut s)?
+        w[PAN] = panInto(d, c, r, crop, i, mut s)?
+        if inactive { continue }
+        if k.image != 0 {
+            w[KIND] = PICTURE
+            path = projectdoc.textOf(d, projectdoc.item(d, images, k.image - 1))
+            w[SOURCE] = sourceOf(d, list, path, true)
+            if w[SOURCE] == NOWHERE { return failure(name + ".image: cannot read '" + path + "'") }
+        }
+        if k.child != 0 {
+            w[KIND] = CHILD
+            w[SOURCE] = k.child
+        }
+        if k.exr {
+            w[KIND] = SEQUENCE
+            row = projectdoc.item(d, projectdoc.get(d, p, "exr_sequences"), projecthostclock.natural(d, c, "exr_seq", 0) - 1)
+            w[SOURCE] = sequenceOf(mut d, list, row)
+            if w[SOURCE] == NOWHERE { return failure(name + ".exr_seq: invalid EXR sequence source") }
+            frames = projecthostclock.natural(d, row, "count", 0)
+            past = name + ": source picture past EXR sequence end"
+            if w[ON_PICTURES] == 1 {
+                if clock.first >= frames || u64(long) > frames - clock.first { return failure(past) }
+            } else if has(d, c, "ramp") {
+                w[RAMP] = projecthostclock.rampInto(d, projectdoc.get(d, c, "ramp"), i, clock, u64(long), frames, mut s)?
+            } else {
+                latest = u64(long) - 1
+                if clock.reverse { latest = 0 }
+                if projecthostclock.ticks(clock, latest) / clock.scale >= frames { return failure(past) }
+            }
+        }
+        if k.video {
+            w[KIND] = MOVIE
+            path = projectdoc.textOf(d, projectdoc.item(d, projectdoc.get(d, p, "files"), projecthostclock.natural(d, c, "file", 0)))
+            if !hasKey(files, path) {
+                files[path] = 1
+                videos = videos + 1
+            }
+            if videos > 32 { return failure("render range uses more than 32 video sources; split the range") }
+            w[SOURCE] = sourceOf(d, list, path, false)
+            if w[SOURCE] == NOWHERE { return failure(name + ".file: cannot read '" + path + "'") }
+            movieRules(d, c, clock, i, list, mut reel, mut w, mut s)?
+        }
+        if w[KIND] == PATH { opacity = opacity * projecthostpath.layerOpacity(s, w[SOURCE]) }
+        w[OPACITY] = floatBits(opacity)
+        // Effects that are tied to a place in the frame keep the clip where it rests.
+        for j in 0..projecthosteffect.count(s, w[EFFECTS]) {
+            if projecthosteffect.staysPut(s, projecthosteffect.each(s, w[EFFECTS], j)) { w[STAYS] = 1 }
+        }
+        if w[PIN] != 0 { w[STAYS] = 1 }
+        push(mut layers, s.len)
+        for x in w { push(mut s, x) }
+    }
+    runs = vector()
+    ids = vector()
+    runsInto(s, layers, start, mut runs, mut ids)?
+
+    seen = dict()
+    for i in 0..size(d, luts) { lutInto(projectdoc.textOf(d, projectdoc.item(d, luts, i)), i, mut seen, mut banks[2 * bank])? }
+    surfaces = projectdoc.get(d, p, "surfaces")
+    if size(d, surfaces) > 0 { projecthostpin.bankInto(d, surfaces, mut banks[2 * bank + 1])? }
+
+    where = s.len
+    for i in 0..SCENE { push(mut s, 0) }
+    s[where + WIDTH] = width
+    s[where + HEIGHT] = height
+    s[where + FPS] = fps
+    s[where + RATE_NUM] = projecthostclock.natural(d, p, "rate_num", 0)
+    s[where + RATE_DEN] = projecthostclock.natural(d, p, "rate_den", 0)
+    s[where + START] = start
+    s[where + STOP] = stop
+    s[where + DEGREES] = projecthostclock.natural(d, p, "shutter_deg", 0)
+    s[where + SAMPLES] = projecthostclock.natural(d, p, "shutter_samples", 1)
+    s[where + CLEAR] = clear
+    s[where + GROUPS] = groups
+    s[where + LAYERS] = kept(mut s, layers)
+    s[where + RUNS] = kept(mut s, runs)
+    s[where + IDS] = kept(mut s, ids)
+    s[where + BANK] = bank
+    return success(where)
+}
+
+fn putBox(mut w: u64[], at: u64, b: shape.Box) {
+    w[at] = floatBits(b.x)
+    w[at + 1] = floatBits(b.y)
+    w[at + 2] = floatBits(b.w)
+    w[at + 3] = floatBits(b.h)
+}
+
+fn kept(mut s: vector, list: vector) -> u64 {
+    at = s.len
+    push(mut s, list.len)
+    for x in list { push(mut s, x) }
+    return at
+}
+
+fn movieRules(d: vector, c: u64, clock: projecthostclock.Clock, i: u64, list: u64, mut reel: vector, mut w: u64[], mut s: vector) -> Result<bool> {
+    name = projecthostclock.clipName(i)
+    source = w[SOURCE]
+    if w[ON_PICTURES] == 1 {
+        frames = projectmediareel.count(d, mut reel, source)?
+        if clock.first >= frames || w[LONG] > frames - clock.first { return failure(name + ": picture range exceeds " + text(frames) + " visible pictures") }
+        return success(true)
+    }
+    if has(d, c, "ramp") {
+        frames = projectmediareel.count(d, mut reel, source)?
+        w[RAMP] = projecthostclock.rampInto(d, projectdoc.get(d, c, "ramp"), i, clock, w[LONG], frames, mut s)?
+    }
+    limit = lengthOf(d, mut reel, source, list)?
+    latest = w[END] - w[AT] - 1
+    if clock.reverse { latest = 0 }
+    if projecthostclock.plateNs(s, clock, w[RAMP], latest) >= limit {
+        return failure(name + ": requested picture is beyond the source (" + text(limit) + "ns); reduce source_in, duration or speed")
+    }
+    return success(true)
+}
+
+// Which layers show from each frame on where one starts, in painting order. `runs` is
+// pairs of a frame and where its layers start in `ids`; drawing skips those that ended.
+fn runsInto(s: vector, layers: vector, start: u64, mut runs: vector, mut ids: vector) -> Result<bool> {
+    order = vector()
+    for i in 0..layers.len {
+        push(mut order, i)
+        k = order.len - 1
+        while k > 0 && s[layers[order[k - 1]] + AT] > s[layers[i] + AT] {
+            order[k] = order[k - 1]
+            k = k - 1
+        }
+        order[k] = i
+    }
+    offset = 0
+    load = projecthostemitter.Budget(0, 0, 0, false)
+    for id in order {
+        l = layers[id]
+        at = s[l + AT]
+        if start > at { at = start }
+        if s[l + END] <= at { continue }
+        fresh = runs.len == 0
+        if !fresh { fresh = runs[runs.len - 2] != at }
+        if fresh {
+            before = offset
+            offset = ids.len
+            push(mut runs, at)
+            push(mut runs, offset)
+            load = projecthostemitter.Budget(0, 0, 0, false)
+            for j in before..offset {
+                old = ids[j]
+                if s[layers[old] + END] > at {
+                    push(mut ids, old)
+                    load = budget(s, layers[old], load, at)?
+                }
+            }
+        }
+        if ids.len - offset >= MOST_LAYERS { return failure("frame " + text(at) + ": more than " + text(MOST_LAYERS) + " active video layers") }
+        load = budget(s, l, load, at)?
+        push(mut ids, id)
+        k = ids.len - 1
+        while k > offset && ids[k - 1] > id {
+            ids[k] = ids[k - 1]
+            ids[k - 1] = id
+            k = k - 1
+        }
+    }
+    return success(true)
+}
+
+fn budget(s: vector, l: u64, load: projecthostemitter.Budget, at: u64) -> Result<projecthostemitter.Budget> {
+    if s[l + KIND] != PARTICLES { return success(load) }
+    return projecthostemitter.include(load, projecthostemitter.budgetOf(s, s[l + SOURCE]), at)
+}
+
+// ---- project/host/project_comp.blood ----
+
+// The frame of a child that shows at a time, the exact inverse of the start of a frame,
+// so that a fraction of a nanosecond never picks the frame before.
+fn childPicture(ns: u64, count: u64, rateNum: u64, rateDen: u64) -> Result<u64> {
+    g = linalg.gcd(rateNum, rateDen)
+    top = rateNum / g
+    step = rateDen / g * 1000000000
+    end = linalg.wideDivide(linalg.wideProduct(count, step), top)
+    if ns >= end.quotient { return failure("precomp: requested frame is beyond the child timeline") }
+    q = linalg.wideDivide(linalg.wideProduct(ns + 1, top), step)
+    if q.rest == 0 { return success(q.quotient - 1) }
+    return success(q.quotient)
+}
+
+fn childOf(s: vector, at: u64, number: u64) -> u64 { return s[s[at + CHILDREN] + number] }
+
+fn childFrame(s: vector, at: u64, l: u64, whole: u64) -> Result<u64> {
+    child = childOf(s, at, s[l + SOURCE])
+    return childPicture(projecthostclock.sourceNs(clockAt(s, l), whole), s[child + STOP], s[child + RATE_NUM], s[child + RATE_DEN])
+}
+
+fn childrenInto(mut d: vector, p: u64, media: u64, at: u64, mut s: vector, mut reel: vector, mut banks: vectors) -> Result<bool> {
+    comps = projectdoc.get(d, p, "comps")
+    n = size(d, comps)
+    if n > 4 { return failure("precomp: at most four child canvases") }
+    pixels = 0
+    list = vector()
+    for i in 0..n {
+        c = projectdoc.item(d, comps, i)
+        whole = projectdoc.getInt(d, c, "start", -1) == 0 && projectdoc.getInt(d, c, "end", 0) > 0
+        if size(d, projectdoc.get(d, c, "comps")) != 0 || projectdoc.getFlag(d, c, "linear", false) || !projectdoc.getFlag(d, c, "transparent", false) || has(d, c, "proof_rgb") || !whole {
+            return failure("comps[" + text(i) + "]: expected one full, transparent Metal scene without subcomps")
+        }
+        checkSpec(d, c)?
+        pixels = pixels + projecthostclock.natural(d, c, "width", 0) * projecthostclock.natural(d, c, "height", 0)
+        if pixels > 3840 * 2160 { return failure("precomp: child canvases together exceed 4K") }
+        push(mut list, sceneInto(mut d, c, media, i + 1, mut s, mut reel, mut banks)?)
+    }
+    s[at + CHILDREN] = kept(mut s, list)
+    if n == 0 { return success(true) }
+    // Two clips may share a child only one after the other.
+    layers = s[at + LAYERS]
+    for i in 0..s[layers] {
+        l = s[layers + 1 + i]
+        if s[l + KIND] != CHILD { continue }
+        latest = s[l + END] - s[l + AT] - 1
+        if s[l + CLOCK + 2] == 1 { latest = 0 }
+        childFrame(s, at, l, latest)?
+        for j in 0..i {
+            o = s[layers + 1 + j]
+            if s[o + KIND] == CHILD && s[o + SOURCE] == s[l + SOURCE] && s[o + AT] < s[l + END] && s[l + AT] < s[o + END] {
+                return failure("precomp: overlapping exposures need separate child slots")
+            }
+        }
+    }
+    return success(true)
+}
+
+// ---- opening ----
+
+fn open(mut d: vector, scene: u64, summary: u64, side: u64, cache: string, mut s: vector, mut reel: vector, mut banks: vectors) -> Result<u64> {
+    if banks.len != BANKS { return failure("projecthostplayer: expected vectors(" + text(BANKS) + ")") }
+    for i in 0..BANKS { emptied(mut banks[i]) }
+    nonce = 1
+    if s.len > 0 { nonce = s[0] + 1 }
+    clear(mut s)
+    // Position 0 stands for nothing, so the scene starts with a word of its own: how often
+    // this vector was filled.
+    push(mut s, nonce)
+    media = allMedia(mut d, summary)
+    projectmediareel.open(mut d, media, side, cache, mut reel)?
+    at = sceneInto(mut d, scene, media, 0, mut s, mut reel, mut banks)?
+    childrenInto(mut d, scene, media, at, mut s, mut reel, mut banks)?
+    return success(at)
+}
+
+fn emptied(mut row: vector) { clear(mut row) }
+
+fn close(mut reel: vector) { projectmediareel.close(mut reel) }
+
+// ---- drawing ----
+
+// A moment of the shutter within a frame of a clip.
+struct Moment {
+    whole: u64
+    phase: f64
+    // The frame of the clip, held at its ends.
+    local: f64
+    // The frame its curves are read at.
+    curve: f64
+    // The picture or frame of the source.
+    source: f64
+}
+
+fn rest() -> shape.Affine { return shape.Affine(1.0, 0.0, 0.0, 1.0, 0.0, 0.0) }
+
+fn isRest(m: shape.Affine) -> bool { return m.a == 1.0 && m.b == 0.0 && m.c == 0.0 && m.d == 1.0 && m.e == 0.0 && m.f == 0.0 }
+
+fn momentOf(s: vector, l: u64, frame: u64, phase: f64) -> Moment {
+    whole = frame - s[l + AT]
+    long = s[l + LONG]
+    local = num.min(f64(long - 1), num.max(0.0, f64(whole) + phase))
+    delta = local - f64(whole)
+    on = false
+    if s[l + KIND] == TITLE { on = projecthosttitle.goesOn(s, s[l + SOURCE], whole, long, phase) }
+    if on {
+        local = f64(whole) + phase
+        delta = phase
+    }
+    curve = local
+    if s[l + CURVE_LONG] != 0 { curve = num.min(f64(s[l + CURVE_LONG] - 1), num.max(0.0, f64(s[l + CURVE_IN] + whole) + phase)) }
+    c = clockAt(s, l)
+    way = delta * f64(c.step)
+    if c.reverse { way = 0.0 - way }
+    source = (f64(projecthostclock.ticks(c, whole)) + way) / f64(c.scale)
+    if s[l + KIND] == PATH {
+        if projecthostpath.goesOn(s, s[l + SOURCE], whole, long, phase) { source = (f64(c.first) + f64(whole) * f64(c.step) + phase * f64(c.step)) / f64(c.scale) }
+    }
+    return Moment(whole, phase, local, curve, source)
+}
+
+// The clock of an emitter between two frames.
+fn emitterNs(s: vector, l: u64, local: f64) -> u64 {
+    c = clockAt(s, l)
+    whole = u64(local)
+    a = projecthostclock.sourceNs(c, whole)
+    part = local - f64(whole)
+    if !(part > 0.0) || whole + 1 >= s[l + LONG] { return a }
+    b = projecthostclock.sourceNs(c, whole + 1)
+    if b >= a {
+        step = u64(f64(b - a) * part)
+        if step > b - a { step = b - a }
+        return a + step
+    }
+    step = u64(f64(a - b) * part)
+    if step > a - b { step = a - b }
+    return a - step
+}
+
+// The picture of a movie that shows at a time: the last one that has started, or the first.
+fn pictureAt(d: vector, mut reel: vector, source: u64, ns: u64) -> Result<u64> {
+    n = projectmediareel.count(d, mut reel, source)?
+    low = 0
+    high = n
+    while low < high {
+        middle = (low + high) / 2
+        if projectmediareel.startOf(d, mut reel, source, middle)? <= ns { low = middle + 1 } else { high = middle }
+    }
+    if low == 0 { return success(0) }
+    return success(low - 1)
+}
+
+fn addSat(a: u64, b: u64) -> u64 {
+    if a > 0xffffffffffffffff - b { return 0xffffffffffffffff }
+    return a + b
+}
+
+// The number of the picture that layer `l` shows, from a movie, a sequence or a still.
+fn pictureOf(d: vector, s: vector, l: u64, mut reel: vector, whole: u64) -> Result<u64> {
+    kind = s[l + KIND]
+    if kind == PICTURE { return success(0) }
+    c = clockAt(s, l)
+    if s[l + ON_PICTURES] == 1 { return success(c.first + whole) }
+    if kind == SEQUENCE { return success(projecthostclock.picture(s, c, s[l + RAMP], whole)) }
+    if s[l + RAMP] != 0 { return success(projecthostclock.rampPicture(s, s[l + RAMP], whole)) }
+    return pictureAt(d, mut reel, s[l + SOURCE], addSat(projecthostclock.sourceNs(c, whole), s[l + BIAS]))
+}
+
+// The process keeps a few pictures, because every shutter tap of a frame asks for the same.
+const PICTURES = 0x70696374
+const FRAMES = 0x66726d65
+
+fn shelfKey(s: vector, kind: u64, source: u64, number: u64, w: u64, h: u64) -> u64[] {
+    key = array(8)
+    key[0] = kind
+    key[1] = s[0]
+    key[2] = source
+    key[3] = number
+    key[4] = w
+    key[5] = h
+    return move key
+}
+
+fn pictureOn(d: vector, s: vector, l: u64, mut reel: vector, whole: u64, r: shape.Box, clip: shape.Box, alpha: f64, share: bool, mut c: u64[]) -> Result<bool> {
+    source = s[l + SOURCE]
+    number = pictureOf(d, s, l, mut reel, whole)?
+    z = projectmediareel.size(reel, source)
+    p = layer.make(z.width, z.height, z.wide, z.high)
+    key = shelfKey(s, PICTURES, source, number, z.width, z.height)
+    found = 0
+    if share { found = host.hostShelfTake(key, mut p) }
+    if found != 1 {
+        projectmediareel.read(d, mut reel, source, i64(number), mut p)?
+        if share { host.hostShelfKeep(key, p) }
+    }
+    projecthostpicture.drawOn(mut c, p, r, clip, alpha)
+    return success(true)
+}
+
+fn childOn(d: vector, s: vector, at: u64, l: u64, mut reel: vector, banks: vectors, whole: u64, r: shape.Box, clip: shape.Box, alpha: f64, mut c: u64[]) -> Result<bool> {
+    child = childOf(s, at, s[l + SOURCE])
+    number = childFrame(s, at, l, whole)?
+    p = layer.make(s[child + WIDTH], s[child + HEIGHT], f64(s[child + WIDTH]), f64(s[child + HEIGHT]))
+    key = shelfKey(s, FRAMES, child, number, p[0], p[1])
+    found = 0
+    share = s[at + SAMPLES] > 1 && s[at + DEGREES] > 0
+    if share { found = host.hostShelfTake(key, mut p) }
+    if found != 1 {
+        draw(d, s, child, mut reel, banks, number, mut p)?
+        if share { host.hostShelfKeep(key, p) }
+    }
+    projecthostpicture.drawOn(mut c, p, r, clip, alpha)
+    return success(true)
+}
+
+// Draws the source of a layer, shifted by (dx, dy).
+fn sourceOn(d: vector, s: vector, at: u64, l: u64, mut reel: vector, banks: vectors, m: Moment, dx: f64, dy: f64, alpha: f64, mut c: u64[]) -> Result<bool> {
+    kind = s[l + KIND]
+    source = s[l + SOURCE]
+    r = boxAt(s, l + RECT)
+    if kind == PATH {
+        projecthostpath.drawOn(mut c, s, source, r.x + dx, r.y + dy, m.source, alpha)
+        return success(true)
+    }
+    if kind == TITLE {
+        projecthosttitle.drawOn(mut c, s, source, r.x + dx, r.y + dy, m.source, alpha)
+        return success(true)
+    }
+    if kind == PARTICLES {
+        projecthostemitter.drawOn(mut c, s, source, emitterNs(s, l, m.local), m.source, alpha, dx, dy)
+        return success(true)
+    }
+    if kind == DRAWN {
+        projecthostsource.drawOn(mut c, s, source, shape.Box(r.x + dx, r.y + dy, r.w, r.h), alpha)
+        return success(true)
+    }
+    r = pannedBox(s, l, m.whole, m.phase)
+    r = shape.Box(r.x + dx, r.y + dy, r.w, r.h)
+    clip = boxAt(s, l + CROP)
+    if clip.w > 0.0 { clip = shape.Box(clip.x + dx, clip.y + dy, clip.w, clip.h) }
+    if kind == CHILD { return childOn(d, s, at, l, mut reel, banks, m.whole, r, clip, alpha, mut c) }
+    share = s[at + SAMPLES] > 1 && s[at + DEGREES] > 0
+    return pictureOn(d, s, l, mut reel, m.whole, r, clip, alpha, share, mut c)
+}
+
+// Where a layer goes and how strongly it shows: an opacity of 0 for one that does not.
+fn placed(s: vector, at: u64, l: u64, frame: f64, m: Moment) -> comp.World {
+    x = projecthostcurve.at(s, s[l + TRANSFORM], m.curve)
+    w = projecthostgroup.poseIn(s, s[at + GROUPS], i64(s[l + PARENT]), frame, x)
+    w.opacity = w.opacity * fromBits(s[l + OPACITY])
+    if !(w.opacity > 0.0) || !layer.valid(w.map) { return projecthostgroup.nothing() }
+    return w
+}
+
+// Draws a layer with its effects onto the clear plate `p`. Gives the map from there onto
+// the frame. `back` is what lies behind the layer.
+fn plateOf(d: vector, s: vector, at: u64, l: u64, mut reel: vector, banks: vectors, frame: u64, m: Moment, w: comp.World, back: u64[], mut p: u64[]) -> Result<comp.World> {
+    fx = array(effect.WORDS)
+    pinned = s[l + PIN] != 0
+    crop = boxAt(s, l + CROP)
+    bounds = boxAt(s, l + RECT)
+    if crop.w > 0.0 { bounds = crop }
+    if pinned {
+        if !projecthostpin.sampleTap(s, s[l + PIN], m.whole, m.phase, bounds, mut fx) { return success(projecthostgroup.nothing()) }
+    }
+    out = w
+    alpha = 1.0
+    // The last steps of a fade are still visible over black. A layer that faint is laid
+    // down at a hundredth, and its picture carries the rest.
+    if !(w.opacity > 0.002) {
+        out.opacity = 0.01
+        alpha = projectdocfx.single(w.opacity * 100.0)
+    }
+    off = shape.Point(0.0, 0.0)
+    if s[l + STAYS] == 0 { off = projecthostcurve.restShift(bounds, f64(s[at + WIDTH]), f64(s[at + HEIGHT]), w.map) }
+    if off.x != 0.0 || off.y != 0.0 { out.map = projecthostcurve.back(w.map, off.x, off.y) }
+    sourceOn(d, s, at, l, mut reel, banks, m, off.x, off.y, alpha, mut p)?
+    n = projecthosteffect.count(s, s[l + EFFECTS])
+    if n > 0 || pinned {
+        stack = vector()
+        projecthosteffect.stackInto(s, s[l + EFFECTS], 0, s[l + BEFORE], m.curve, frame, off.x, off.y, mut stack)
+        if pinned { effect.add(mut stack, fx) }
+        projecthosteffect.stackInto(s, s[l + EFFECTS], s[l + BEFORE], n, m.curve, frame, off.x, off.y, mut stack)
+        bank = s[at + BANK]
+        done = effect.runWith(mut p, stack, banks[2 * bank], banks[2 * bank + 1], back, out.map)
+        if !done.ok { return failure(projecthostclock.clipName(s[l + INDEX]) + ": " + done.error) }
+    }
+    return success(out)
+}
+
+// The layer that gives the matte `tag` in a frame, or 0. A mask that does not show covers
+// nothing.
+fn producerOf(s: vector, at: u64, tag: u64, first: u64, last: u64, frame: u64) -> u64 {
+    for i in first..last {
+        l = layerAt(s, at, i)
+        if i64(s[l + ROUTE]) >= 0 || s[l + END] <= frame { continue }
+        if u64(i64(0) - i64(s[l + ROUTE])) == tag { return l }
+    }
+    return 0
+}
+
+// The layer at a place of the list of a run.
+fn layerAt(s: vector, at: u64, i: u64) -> u64 { return s[s[at + LAYERS] + 1 + s[s[at + IDS] + 1 + i]] }
+
+// Fills `mask` with a matte: alpha and light for each pixel.
+fn maskInto(d: vector, s: vector, at: u64, tag: u64, first: u64, last: u64, mut reel: vector, banks: vectors, frame: u64, phase: f64, c: u64[], mut mask: u64[]) -> Result<bool> {
+    for i in 0..4 { mask[i] = c[i] }
+    mask[4] = 2
+    l = producerOf(s, at, tag, first, last, frame)
+    if l == 0 { return success(true) }
+    m = momentOf(s, l, frame, phase)
+    w = placed(s, at, l, f64(frame) + phase, m)
+    if !(w.opacity > 0.0) { return success(true) }
+    p = layer.like(c)
+    o = plateOf(d, s, at, l, mut reel, banks, frame, m, w, c, mut p)?
+    if !(o.opacity > 0.0) { return success(true) }
+    done = layer.matte(c, p, o.map, layer.Look(o.opacity, 0.0, layer.Blend.Normal))
+    for i in 8..mask.len { mask[i] = done[i] }
+    return success(true)
+}
+
+// Mixes the filtered copy `p` into the frame. What an effect made clear shows the
+// background again.
+fn mixOn(mut c: u64[], p: u64[], strength: f64, mask: u64[], route: u64, clear: u64) {
+    lanes = 3
+    if c[4] == 4 { lanes = 4 }
+    paint = color.Rgb(0.0, 0.0, 0.0)
+    if clear > 1 { paint = projecthostsource.ink(clear - 1) }
+    for i in 0..c[0] * c[1] {
+        t = strength
+        if mask.len > 0 {
+            k = fromBits(mask[8 + i * 2 + (route & 1)])
+            if route & 2 == 2 { k = 1.0 - k }
+            t = t * k
+            if !(t > 0.0) { continue }
+        }
+        q = 8 + i * 4
+        o = 8 + i * lanes
+        if lanes == 4 {
+            for j in 0..4 {
+                x = fromBits(c[o + j])
+                c[o + j] = floatBits(num.clamp01(x + (fromBits(p[q + j]) - x) * t))
+            }
+        } else {
+            gone = 0.0
+            if clear > 1 { gone = (1.0 - fromBits(p[q + 3])) * t }
+            r = fromBits(c[o])
+            g = fromBits(c[o + 1])
+            b = fromBits(c[o + 2])
+            c[o] = floatBits(num.clamp01(r + (fromBits(p[q]) - r) * t + gone * paint.r))
+            c[o + 1] = floatBits(num.clamp01(g + (fromBits(p[q + 1]) - g) * t + gone * paint.g))
+            c[o + 2] = floatBits(num.clamp01(b + (fromBits(p[q + 2]) - b) * t + gone * paint.b))
+        }
+    }
+}
+
+// Draws one layer onto `c`, which is the frame or the plate of an isolated group.
+fn layerOn(d: vector, s: vector, at: u64, l: u64, first: u64, last: u64, mut reel: vector, banks: vectors, frame: u64, phase: f64, mut c: u64[]) -> Result<bool> {
+    m = momentOf(s, l, frame, phase)
+    route = i64(s[l + ROUTE])
+    words = 0
+    if route > 0 { words = 8 + c[0] * c[1] * 2 }
+    kind = s[l + KIND]
+    if kind == ADJUSTMENT {
+        x = projecthostcurve.at(s, s[l + TRANSFORM], m.curve)
+        strength = fromBits(s[l + OPACITY]) * x.opacity
+        if !(strength > 0.0) { return success(true) }
+        mask = array(words)
+        if route > 0 { maskInto(d, s, at, u64(route) >> 2, first, last, mut reel, banks, frame, phase, c, mut mask)? }
+        p = layer.opaque(c)
+        stack = vector()
+        projecthosteffect.stackInto(s, s[l + EFFECTS], 0, projecthosteffect.count(s, s[l + EFFECTS]), m.curve, frame, 0.0, 0.0, mut stack)
+        bank = s[at + BANK]
+        done = effect.runWith(mut p, stack, banks[2 * bank], banks[2 * bank + 1], c, rest())
+        if !done.ok { return failure(projecthostclock.clipName(s[l + INDEX]) + ": " + done.error) }
+        mixOn(mut c, p, strength, mask, u64(route) & 3, s[at + CLEAR])
+        return success(true)
+    }
+    w = placed(s, at, l, f64(frame) + phase, m)
+    if !(w.opacity > 0.0) { return success(true) }
+    blend = projecthostgroup.blendOf(s[l + BLEND])
+    bare = projecthosteffect.count(s, s[l + EFFECTS]) == 0 && s[l + PIN] == 0
+    // Pictures at rest need no plate of their own, nor does anything whole over the frame.
+    if bare && route == 0 && blend == layer.Blend.Normal && isRest(w.map) && (kind >= PICTURE || kind == DRAWN && w.opacity == 1.0) {
+        return sourceOn(d, s, at, l, mut reel, banks, m, 0.0, 0.0, w.opacity, mut c)
+    }
+    p = layer.like(c)
+    o = plateOf(d, s, at, l, mut reel, banks, frame, m, w, c, mut p)?
+    if !(o.opacity > 0.0) { return success(true) }
+    look = layer.Look(o.opacity, 0.0, blend)
+    if route > 0 {
+        mask = array(words)
+        maskInto(d, s, at, u64(route) >> 2, first, last, mut reel, banks, frame, phase, c, mut mask)?
+        layer.compositeMatte(mut c, p, o.map, look, mask, route & 1 == 1, route & 2 == 2)
+        return success(true)
+    }
+    layer.composite(mut c, p, o.map, look)
+    return success(true)
+}
+
+struct Active {
+    first: u64
+    last: u64
+}
+
+// The layers of the run a frame belongs to.
+fn activeAt(s: vector, at: u64, frame: u64) -> Active {
+    runs = s[at + RUNS]
+    n = s[runs] / 2
+    low = 0
+    high = n
+    while low < high {
+        middle = (low + high) / 2
+        if s[runs + 1 + 2 * middle] <= frame { low = middle + 1 } else { high = middle }
+    }
+    if low == 0 { return Active(0, 0) }
+    end = s[s[at + IDS]]
+    if low < n { end = s[runs + 2 + 2 * low] }
+    return Active(s[runs + 2 * low], end)
+}
+
+// One moment of the shutter onto `c`, which has the color of the background.
+fn tapOn(d: vector, s: vector, at: u64, mut reel: vector, banks: vectors, frame: u64, phase: f64, mut c: u64[]) -> Result<bool> {
+    a = activeAt(s, at, frame)
+    i = a.first
+    while i < a.last {
+        l = layerAt(s, at, i)
+        i = i + 1
+        if frame >= s[l + END] || i64(s[l + ROUTE]) < 0 { continue }
+        inside = s[l + ISOLATION]
+        if inside == 0 {
+            layerOn(d, s, at, l, a.first, a.last, mut reel, banks, frame, phase, mut c)?
+            continue
+        }
+        // An isolated group is a plate of its own until its last layer.
+        o = projecthostgroup.outerPose(s, s[at + GROUPS], inside, f64(frame) + phase)
+        seen = o.opacity > 0.0 && layer.valid(o.map)
+        words = 1
+        if seen { words = c[0] }
+        g = layer.make(words, c[1], fromBits(c[2]), fromBits(c[3]))
+        if seen { layerOn(d, s, at, l, a.first, a.last, mut reel, banks, frame, phase, mut g)? }
+        while i < a.last {
+            l = layerAt(s, at, i)
+            if i64(s[l + ROUTE]) >= 0 && s[l + ISOLATION] != inside { break }
+            i = i + 1
+            if !seen || frame >= s[l + END] || i64(s[l + ROUTE]) < 0 { continue }
+            layerOn(d, s, at, l, a.first, a.last, mut reel, banks, frame, phase, mut g)?
+        }
+        if seen {
+            look = layer.Look(o.opacity, 0.0, projecthostgroup.outerBlend(s, s[at + GROUPS], inside))
+            layer.composite(mut c, g, o.map, look)
+        }
+    }
+    return success(true)
+}
+
+fn cleared(mut c: u64[], clear: u64) {
+    if clear <= 1 {
+        for i in 8..c.len { c[i] = 0 }
+        return
+    }
+    p = projecthostsource.ink(clear - 1)
+    lanes = 3
+    if c[4] == 4 { lanes = 4 }
+    for i in 0..c[0] * c[1] {
+        o = 8 + i * lanes
+        c[o] = floatBits(p.r)
+        c[o + 1] = floatBits(p.g)
+        c[o + 2] = floatBits(p.b)
+        if lanes == 4 { c[o + 3] = floatBits(1.0) }
+    }
+}
+
+// Whether anything of a frame changes while the shutter is open.
+fn stirs(s: vector, at: u64, frame: u64) -> bool {
+    a = activeAt(s, at, frame)
+    for i in a.first..a.last {
+        l = layerAt(s, at, i)
+        if frame >= s[l + END] { continue }
+        kind = s[l + KIND]
+        if s[s[l + TRANSFORM] + 8] > 0 || s[l + PAN] != 0 || s[l + PIN] != 0 || kind == PARTICLES { return true }
+        if kind == TITLE { if projecthosttitle.live(s, s[l + SOURCE]) { return true } }
+        if kind == PATH { if projecthostpath.live(s, s[l + SOURCE]) { return true } }
+        for j in 0..projecthosteffect.count(s, s[l + EFFECTS]) { if projecthosteffect.moves(s, projecthosteffect.each(s, s[l + EFFECTS], j)) { return true } }
+        if i64(s[l + PARENT]) >= 0 { return true }
+    }
+    return false
+}
+
+// A canvas for the frames of a scene, or a plate for transparent ones.
+fn frameOf(s: vector, at: u64) -> u64[] {
+    c = small(s, at, s[at + WIDTH], s[at + HEIGHT])
+    return move c
+}
+
+// The same with other sides in pixels.
+fn small(s: vector, at: u64, width: u64, height: u64) -> u64[] {
+    lanes = 3
+    if s[at + CLEAR] == 0 { lanes = 4 }
+    c = array(8 + width * height * lanes)
+    c[0] = width
+    c[1] = height
+    c[2] = floatBits(f64(s[at + WIDTH]))
+    c[3] = floatBits(f64(s[at + HEIGHT]))
+    if lanes == 4 { c[4] = 4 }
+    return move c
+}
+
+// Draws a whole frame with its shutter. The moments of the shutter lie around the frame
+// and are averaged in linear light.
+fn draw(d: vector, s: vector, at: u64, mut reel: vector, banks: vectors, frame: u64, mut c: u64[]) -> Result<bool> {
+    n = s[at + SAMPLES]
+    cleared(mut c, s[at + CLEAR])
+    if n <= 1 || s[at + DEGREES] == 0 || !stirs(s, at, frame) { return tapOn(d, s, at, mut reel, banks, frame, 0.0, mut c) }
+    shutter = clock.Shutter(s[at + FPS], n, s[at + DEGREES])
+    centre = clock.frameNs(frame, s[at + FPS])
+    step = f64(clock.frameStepNs(s[at + FPS]))
+    total = array(c.len)
+    share = 1.0 / f64(n)
+    for k in 0..n {
+        t = clock.subsampleNs(centre, k, shutter)
+        phase = 0.0
+        if t >= centre { phase = f64(t - centre) / step } else { phase = 0.0 - f64(centre - t) / step }
+        if k > 0 { cleared(mut c, s[at + CLEAR]) }
+        tapOn(d, s, at, mut reel, banks, frame, phase, mut c)?
+        for i in 8..c.len { total[i] = floatBits(fromBits(total[i]) + fromBits(c[i]) * share) }
+    }
+    for i in 8..c.len { c[i] = total[i] }
+    return success(true)
+}

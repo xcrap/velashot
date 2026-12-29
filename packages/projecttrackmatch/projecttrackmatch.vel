@@ -1,0 +1,631 @@
+import host
+import num
+import projectdoc
+import projectdoccheck
+import projectdocgen
+import projectdocpath
+import projectdocvalid
+import projecthostplayer
+import projectops
+import projectrenderpreview
+import projectrenderscene
+import projectrenderscopes
+import projecttextargs
+import projecttrackround
+import scan
+
+// The `match` command: a grade that brings a shot to the exposure and the white balance of
+// another one, measured on pairs of patches that show the same thing. From upstream's
+// src/project/tracking/match.blood and match_cli.blood.
+//
+//     reply = projecttrackmatch.verb(mut d, args, projectmedia.look)?
+//
+// It measures frames the renderer draws, tries grades on them, and only offers one that
+// brings the pairs closer. Pairs marked "holdout" have no say in the grade and must not get
+// worse. When the patches cannot be trusted the answer has no grade and says why.
+
+const PLAN = "json! reference clip pairs emit-ops!"
+const MOST_PAIRS = 8
+const MOST_INPUT = 32768
+const MOST_EFFECTS = 16
+const UNRELIABLE = "proj_match_unreliable"
+
+// One side of a pair: its frame, whether it has a region, the region and the neutral patch.
+const SIDE = 10
+// What was measured on one side, in an f64[].
+const MEAN = 0
+const LEVEL = 1
+const RANGE = 2
+const TINT = 3
+const NEUTRAL = 5
+const CLIP = 7
+const ROW = 9
+
+fn unreliable(message: string) -> string { return projectdoc.trouble(UNRELIABLE, "", message, "") }
+
+// ---- the pairs (match.blood) ----
+
+fn isOne(d: vector, v: u64) -> bool { return v == projectdoc.NONE || projectdoc.number(d, v, 0.0) == 1.0 }
+
+// The shot has to stand alone at the frame and fill the picture, or the patch may show
+// something else.
+fn alone(d: vector, p: projectrenderscene.Project, frame: i64, field: string, only: string) -> Result<bool> {
+    clips = projectdoc.get(d, p.doc, "clips")
+    projectdoc.require(projectdoc.isList(d, clips), "clips", "expected an array")?
+    count = 0
+    shot = projectdoc.NONE
+    for i in 0..projectdoc.count(d, clips) {
+        c = projectdoc.item(d, clips, i)
+        at = projectdoc.getInt(d, c, "at", 0)
+        if at <= frame && frame < at + projectdoc.getInt(d, c, "duration", 0) && projectdoc.getFlag(d, c, "video", true) {
+            opacity = projectdoc.get(d, c, "opacity")
+            record = projectdocvalid.mediaOf(d, p.summary, projectdoc.getText(d, c, "src"))
+            if projectdoc.getFlag(d, record, "video", false) && (opacity == projectdoc.NONE || projectdoc.truthy(d, opacity)) {
+                if count == 0 { shot = c }
+                count = count + 1
+            }
+        }
+    }
+    ok = count == 1
+    if ok && only != "" { ok = projectdoc.getText(d, shot, "id") == only }
+    projectdoc.require(ok, field + ".at", "expected the shot alone, without overlays or transitions")?
+    record = projectdocvalid.mediaOf(d, p.summary, projectdoc.getText(d, shot, "src"))
+    json = projectdoc.get(d, record, "json")
+    ok = projectdoc.has(d, json, "path") && !projectdoc.getFlag(d, record, "still", false) && !projectdoc.truthy(d, projectdoc.get(d, json, "alpha_capable"))
+    if !isOne(d, projectdoc.get(d, shot, "opacity")) || projectdoc.textOr(d, shot, "blend", "normal") != "normal" { ok = false }
+    names = stringVector()
+    projectdoccheck.eachName("transform pin parent", mut names)
+    for name in names { if projectdoc.truthy(d, projectdoc.get(d, shot, name)) { ok = false } }
+    rect = projectdoc.get(d, shot, "rect")
+    if rect != projectdoc.NONE {
+        if projectdoc.count(d, rect) != 4 { ok = false }
+        if ok {
+            ok = projectdoc.number(d, projectdoc.item(d, rect, 0), -1.0) == 0.0 && projectdoc.number(d, projectdoc.item(d, rect, 1), -1.0) == 0.0
+            ok = ok && projectdoc.number(d, projectdoc.item(d, rect, 2), -1.0) == f64(projectdoc.getInt(d, p.summary, "width", 0))
+            ok = ok && projectdoc.number(d, projectdoc.item(d, rect, 3), -1.0) == f64(projectdoc.getInt(d, p.summary, "height", 0))
+        }
+    }
+    return projectdoc.require(ok, field, "use an opaque, full-canvas video clip")
+}
+
+// Adds the numbers of one side to `out`. `want` is whether it needs a neutral patch: 1, 0,
+// or 2 when it is free to choose. Answers with whether it has one.
+fn sideInto(d: vector, p: projectrenderscene.Project, pair: u64, name: string, only: string, want: u64, mut seen: wordMap, mut out: vector) -> Result<bool> {
+    who = "reference"
+    if only != "" { who = "target" }
+    v = projectdoc.get(d, pair, who)
+    field = name + "." + who
+    projectdoccheck.fields(d, v, field, "at", "roi neutral")?
+    at = projectdoc.get(d, v, "at")
+    if !projectdoc.isWhole(d, at) && !projectdoc.isText(d, at) { return failure(projectdoc.invalid(field + ".at", "expected a frame or project time")) }
+    words = projectdoc.textOf(d, at)
+    if projectdoc.isInt(d, at) { words = text(projectdoc.whole(d, at, 0)) }
+    frame = projectdoccheck.frameAt(d, p.doc, words)?
+    projectdoc.require(!hasKey(seen, u64(frame)), field + ".at", "use distinct frames for each pair")?
+    seen[u64(frame)] = 1
+    w = projectdoc.getInt(d, p.summary, "width", 0)
+    h = projectdoc.getInt(d, p.summary, "height", 0)
+    push(mut out, u64(frame))
+    has = projectdoc.has(d, v, "roi")
+    neutral = projectdoc.has(d, v, "neutral")
+    r = projectdoccheck.Region(0, 0, 0, 0)
+    if has { r = projectdoccheck.region(d, projectdoc.get(d, v, "roi"), w, h, field + ".roi")? }
+    n = projectdoccheck.Region(0, 0, 0, 0)
+    if neutral { n = projectdoccheck.region(d, projectdoc.get(d, v, "neutral"), w, h, field + ".neutral")? }
+    if has { push(mut out, 1) } else { push(mut out, 0) }
+    push(mut out, u64(r.x))
+    push(mut out, u64(r.y))
+    push(mut out, u64(r.width))
+    push(mut out, u64(r.height))
+    push(mut out, u64(n.x))
+    push(mut out, u64(n.y))
+    push(mut out, u64(n.width))
+    push(mut out, u64(n.height))
+    projectdoc.require(want == 2 || neutral == (want == 1), field + ".neutral", "provide aligned neutral patches on every pair or none")?
+    alone(d, p, frame, field, only)?
+    return success(neutral)
+}
+
+fn given(s: string) -> Result {
+    if s == "-" { return projecttextargs.typed() }
+    if projecttextargs.isJson(s) { return success(s) }
+    if !host.exists(s) { return failure(projectdoc.broken("[Errno 2] No such file or directory: '" + s + "'")) }
+    data = host.read(s)
+    words = scan.asText(data)
+    if !words.ok { return failure(projectdoc.broken("invalid UTF-8 in file: " + s)) }
+    return words
+}
+
+fn runes(s: string) -> u64 {
+    n = 0
+    for c in s { if c & 0xC0 != 0x80 { n = n + 1 } }
+    return n
+}
+
+// Fills `fit` and `held` with the two sides of each pair. Answers whether they have neutral
+// patches.
+fn pairsInto(mut d: vector, words: string, goal: projectrenderscene.Project, p: projectrenderscene.Project, clip: string, mut fit: vector, mut held: vector) -> Result<bool> {
+    body = given(words)?
+    projectdoc.require(runes(body) <= MOST_INPUT, "pairs", "input exceeds 32768 characters")?
+    list = projectdoc.parse(mut d, body)?
+    count = 0
+    if projectdoc.isList(d, list) { count = projectdoc.count(d, list) }
+    projectdoc.require(count >= 1 && count <= MOST_PAIRS, "pairs", "expected 1..8 pairs")?
+    seenGoal = wordMap()
+    seen = wordMap()
+    neutral = false
+    for i in 0..count {
+        pair = projectdoc.item(d, list, i)
+        field = "pairs[" + text(i) + "]"
+        projectdoccheck.fields(d, pair, field, "reference target", "holdout")?
+        hold = projectdoc.get(d, pair, "holdout")
+        projectdoc.require(hold == projectdoc.NONE || projectdoc.isBool(d, hold), field + ".holdout", "expected true or false")?
+        want = 2
+        if i > 0 {
+            want = 0
+            if neutral { want = 1 }
+        }
+        both = vector()
+        has = sideInto(d, goal, pair, field, "", want, mut seenGoal, mut both)?
+        if i == 0 { neutral = has }
+        want = 0
+        if neutral { want = 1 }
+        sideInto(d, p, pair, field, clip, want, mut seen, mut both)?
+        if hold == projectdoc.TRUE { for x in both { push(mut held, x) } } else { for x in both { push(mut fit, x) } }
+    }
+    projectdoc.require(fit.len > 0, "pairs", "need at least one non-holdout pair")?
+    return success(neutral)
+}
+
+// ---- what a patch says ----
+
+fn tint(d: vector, s: u64, i: u64) -> f64 { return projectdoc.number(d, projectdoc.item(d, projectdoc.get(d, s, "tint"), i), 0.0) }
+
+fn trusted(d: vector, s: u64, label: string, neutral: bool) -> Result<bool> {
+    y = projectdoc.get(d, s, "y")
+    clip = projectdoc.get(d, s, "clip")
+    roi = projectdoc.get(d, s, "roi")
+    w = projectdoc.number(d, projectdoc.item(d, roi, 2), 0.0)
+    h = projectdoc.number(d, projectdoc.item(d, roi, 3), 0.0)
+    if projectdoc.getNumber(d, s, "n", 0.0) < num.max(2048.0, 0.8 * w * h) { return failure(unreliable(label + ": insufficient opaque pixels")) }
+    names = stringVector()
+    projectdoccheck.eachName("any_low any_high dark light", mut names)
+    for name in names { if projectdoc.getNumber(d, clip, name, 0.0) > 0.01 { return failure(unreliable(label + ": clipped patch")) } }
+    middle = projectdoc.getInt(d, y, "p50", 0)
+    range = projectdoc.getInt(d, y, "p90", 0) - projectdoc.getInt(d, y, "p10", 0)
+    if neutral {
+        if middle < 64 || middle > 235 || num.max(num.abs(tint(d, s, 0)), num.abs(tint(d, s, 1))) > 24.0 || range > 55 {
+            return failure(unreliable(label + ": unreliable neutral patch"))
+        }
+    } else if range < 16 {
+        return failure(unreliable(label + ": flat exposure patch"))
+    }
+    return success(true)
+}
+
+fn boxed(mut d: vector, pairs: vector, at: u64) -> u64 {
+    list = vector()
+    for k in 0..4 { push(mut list, projectdoc.int(mut d, i64(pairs[at + k]))) }
+    e = vector()
+    projectdoc.add(mut d, mut e, "roi", projectdoc.listed(mut d, list))
+    return projectdoc.made(mut d, e)
+}
+
+fn drawn(mut d: vector, s: vector, player: u64, mut reel: vector, banks: vectors, whole: projectrenderpreview.Crop, pairs: vector, target: bool, neutral: bool, mut raw: u8[], mut rows: f64[]) -> Result<bool> {
+    for i in 0..pairs.len / (2 * SIDE) {
+        at = 2 * SIDE * i
+        label = "reference f"
+        if target {
+            at = at + SIDE
+            label = "target f"
+        }
+        label = label + text(pairs[at])
+        projectrenderpreview.plate(d, s, player, mut reel, banks, i64(pairs[at]), u64(whole.w), u64(whole.h), whole, mut raw)?
+        full = projectrenderscopes.analyze(mut d, raw, whole.w, whole.h, projectdoc.NONE)?
+        part = full
+        if pairs[at + 1] == 1 { part = projectrenderscopes.analyze(mut d, raw, whole.w, whole.h, boxed(mut d, pairs, at + 2))? }
+        trusted(d, part, label, false)?
+        o = ROW * i
+        if neutral {
+            patch = projectrenderscopes.analyze(mut d, raw, whole.w, whole.h, boxed(mut d, pairs, at + 6))?
+            trusted(d, patch, label + " neutral", true)?
+            rows[o + NEUTRAL] = tint(d, patch, 0)
+            rows[o + NEUTRAL + 1] = tint(d, patch, 1)
+        }
+        y = projectdoc.get(d, part, "y")
+        rows[o + MEAN] = projectdoc.getNumber(d, y, "mean", 0.0)
+        rows[o + LEVEL] = projectdoc.getNumber(d, y, "p50", 0.0)
+        rows[o + RANGE] = projectdoc.getNumber(d, projectdoc.get(d, part, "contrast"), "p90_p10", 0.0)
+        rows[o + TINT] = tint(d, part, 0)
+        rows[o + TINT + 1] = tint(d, part, 1)
+        clip = projectdoc.get(d, full, "clip")
+        rows[o + CLIP] = projectdoc.getNumber(d, clip, "any_low", 0.0)
+        rows[o + CLIP + 1] = projectdoc.getNumber(d, clip, "any_high", 0.0)
+    }
+    return success(true)
+}
+
+// Measures one side of every pair, a ROW of numbers each.
+fn measure(mut d: vector, p: projectrenderscene.Project, pairs: vector, target: bool, neutral: bool, mut rows: f64[]) -> Result<bool> {
+    whole = projectrenderpreview.whole(d, p)
+    raw = heap(u64(whole.w * whole.h) * 4)
+    s = vector()
+    reel = vector()
+    banks = vectors(projecthostplayer.BANKS)
+    player = projectrenderpreview.open(mut d, p, false, -1, mut s, mut reel, mut banks)?
+    done = drawn(mut d, s, player, mut reel, banks, whole, pairs, target, neutral, mut raw, mut rows)
+    projecthostplayer.close(mut reel)
+    return done
+}
+
+// ---- arithmetic ----
+
+fn hypot4(a: f64, b: f64, c: f64, e: f64) -> f64 {
+    m = num.max(num.max(num.abs(a), num.abs(b)), num.max(num.abs(c), num.abs(e)))
+    if m == 0.0 { return 0.0 }
+    x = a / m
+    y = b / m
+    z = c / m
+    w = e / m
+    return m * sqrt(x * x + y * y + z * z + w * w)
+}
+
+fn median(v: f64[]) -> f64 {
+    n = v.len
+    if n == 0 { return 0.0 }
+    s = floats(n)
+    for i in 0..n {
+        k = i
+        while k > 0 && s[k - 1] > v[i] {
+            s[k] = s[k - 1]
+            k = k - 1
+        }
+        s[k] = v[i]
+    }
+    if n % 2 == 1 { return s[n / 2] }
+    return (s[n / 2 - 1] + s[n / 2]) / 2.0
+}
+
+fn linear(y: f64) -> f64 {
+    if y <= 10.31475 { return y / (255.0 * 12.92) }
+    return num.pow((y / 255.0 + 0.055) / 1.055, 2.4)
+}
+
+fn stopsOf(x: f64) -> f64 { return num.log(x) / num.log(2.0) }
+
+fn light(rows: f64[]) -> f64 {
+    m = floats(rows.len / ROW)
+    for i in 0..m.len { m[i] = rows[ROW * i + MEAN] }
+    return linear(median(m))
+}
+
+fn meanNode(mut d: vector, sum: f64, n: f64) -> u64 {
+    x = sum / n
+    if num.floor(x) == x { return projectdoc.int(mut d, i64(x)) }
+    return projectdoc.real(mut d, projecttrackround.near(x, 3))
+}
+
+// {y, span, neutral, color, error}: how far two sides are apart. `each` gets the error of
+// every pair.
+fn errors(mut d: vector, goal: f64[], rows: f64[], neutral: bool, mut each: f64[]) -> u64 {
+    n = goal.len / ROW
+    level = 0.0
+    range = 0.0
+    patch = 0.0
+    color = 0.0
+    all = 0.0
+    for i in 0..n {
+        o = ROW * i
+        dy = num.abs(goal[o + LEVEL] - rows[o + LEVEL])
+        ds = num.abs(goal[o + RANGE] - rows[o + RANGE])
+        dn = 0.0
+        dc = 0.0
+        if neutral {
+            dn = projectdocgen.hypot(goal[o + NEUTRAL] - rows[o + NEUTRAL], goal[o + NEUTRAL + 1] - rows[o + NEUTRAL + 1])
+            dc = projectdocgen.hypot(goal[o + TINT] - rows[o + TINT], goal[o + TINT + 1] - rows[o + TINT + 1])
+        }
+        each[i] = hypot4(dy, ds, dn, dc / 2.0)
+        level = level + dy
+        range = range + ds
+        patch = patch + dn
+        color = color + dc
+        all = all + each[i]
+    }
+    count = f64(n)
+    e = vector()
+    projectdoc.add(mut d, mut e, "y", meanNode(mut d, level, count))
+    projectdoc.add(mut d, mut e, "span", meanNode(mut d, range, count))
+    if neutral {
+        projectdoc.add(mut d, mut e, "neutral", projectdoc.real(mut d, projecttrackround.near(patch / count, 3)))
+        projectdoc.add(mut d, mut e, "color", projectdoc.real(mut d, projecttrackround.near(color / count, 3)))
+    }
+    projectdoc.add(mut d, mut e, "error", projectdoc.real(mut d, projecttrackround.near(all / count, 3)))
+    return projectdoc.made(mut d, e)
+}
+
+fn verify(before: f64[], after: f64[]) -> Result<bool> {
+    for i in 0..before.len / ROW {
+        for k in 0..2 {
+            if after[ROW * i + CLIP + k] - before[ROW * i + CLIP + k] > 0.0015 {
+                return failure(unreliable("full-frame channel clipping grew by more than 0.15 percentage points"))
+            }
+        }
+    }
+    return success(true)
+}
+
+// ---- the grade ----
+
+fn edits(mut d: vector, base: string, clip: string, stack: u64, grade: u64) -> u64 {
+    items = vector()
+    if projectdoc.isList(d, stack) { projectdoc.itemsOf(d, stack, mut items) }
+    push(mut items, grade)
+    fields = vector()
+    projectdoc.add(mut d, mut fields, "effects", projectdoc.listed(mut d, items))
+    guard = vector()
+    projectdoc.addText(mut d, mut guard, "op", "guard")
+    projectdoc.addText(mut d, mut guard, "revision", base)
+    set = vector()
+    projectdoc.addText(mut d, mut set, "op", "set")
+    projectdoc.addText(mut d, mut set, "id", clip)
+    projectdoc.add(mut d, mut set, "fields", projectdoc.made(mut d, fields))
+    ops = vector()
+    push(mut ops, projectdoc.made(mut d, guard))
+    push(mut ops, projectdoc.made(mut d, set))
+    return projectdoc.listed(mut d, ops)
+}
+
+// The project and the shot that gets the grade.
+struct Job {
+    p: projectrenderscene.Project
+    base: string
+    clip: string
+    stack: u64
+    neutral: bool
+}
+
+fn graded(mut d: vector, j: Job, grade: u64) -> Result<projectrenderscene.Project> {
+    p = j.p
+    doc = projectops.apply(mut d, p.doc, edits(mut d, j.base, j.clip, j.stack, grade), false)?
+    return success(projectrenderscene.Project(doc, p.summary, p.length))
+}
+
+fn gradeWith(mut d: vector, key: string, x: f64, whole: bool) -> u64 {
+    e = vector()
+    projectdoc.addText(mut d, mut e, "type", "grade")
+    if whole { projectdoc.addInt(mut d, mut e, key, i64(x)) } else { projectdoc.add(mut d, mut e, key, projectdoc.real(mut d, x)) }
+    return projectdoc.made(mut d, e)
+}
+
+// How the neutral patch of one pair answers to a grade.
+fn probe(mut d: vector, j: Job, grade: u64, pairs: vector, at: u64, rows: f64[], row: u64, mut out: f64[]) -> Result<bool> {
+    p = graded(mut d, j, grade)?
+    s = projectrenderpreview.measure(mut d, p, i64(pairs[at]), boxed(mut d, pairs, at + 6))?
+    trusted(d, s, "white balance probe", true)?
+    out[0] = tint(d, s, 0) - rows[row + NEUTRAL]
+    out[1] = tint(d, s, 1) - rows[row + NEUTRAL + 1]
+    return success(true)
+}
+
+fn estimate(mut d: vector, j: Job, fit: vector, goal: f64[], rows: f64[]) -> Result<u64> {
+    n = rows.len / ROW
+    stops = stopsOf(light(goal) / light(rows))
+    if num.abs(stops) > 0.5 { return failure(unreliable("exposure difference exceeds half a stop")) }
+    for i in 0..n {
+        ratio = linear(goal[ROW * i + MEAN]) / linear(rows[ROW * i + MEAN])
+        if num.abs(stopsOf(ratio) - stops) > 0.25 { return failure(unreliable("fit pairs disagree on exposure by more than a quarter stop")) }
+    }
+    grade = gradeWith(mut d, "stops", projecttrackround.near(stops, 2), false)
+    if !j.neutral { return success(grade) }
+    middle = n / 2
+    at = 2 * SIDE * middle + SIDE
+    warm = floats(2)
+    green = floats(2)
+    probe(mut d, j, gradeWith(mut d, "kelvin", 6000.0, true), fit, at, rows, ROW * middle, mut warm)?
+    probe(mut d, j, gradeWith(mut d, "tint", -0.2, false), fit, at, rows, ROW * middle, mut green)?
+    det = warm[0] * green[1] - warm[1] * green[0]
+    if num.abs(det) < 1.0 { return failure(unreliable("weak neutral response")) }
+    reds = floats(n)
+    blues = floats(n)
+    for i in 0..n {
+        reds[i] = goal[ROW * i + NEUTRAL] - rows[ROW * i + NEUTRAL]
+        blues[i] = goal[ROW * i + NEUTRAL + 1] - rows[ROW * i + NEUTRAL + 1]
+    }
+    dr = median(reds)
+    db = median(blues)
+    for i in 0..n {
+        if projectdocgen.hypot(reds[i] - dr, blues[i] - db) > 6.0 { return failure(unreliable("fit pairs disagree on white balance")) }
+    }
+    kelvin = 6500.0 - 500.0 * (dr * green[1] - db * green[0]) / det
+    tone = -0.2 * (warm[0] * db - warm[1] * dr) / det
+    if kelvin < 5200.0 || kelvin > 7800.0 || num.abs(tone) > 0.35 { return failure(unreliable("white balance outside correction limits")) }
+    grade = projectdoc.with(mut d, grade, "kelvin", projectdoc.int(mut d, i64(projecttrackround.even(kelvin / 10.0)) * 10))
+    return success(projectdoc.with(mut d, grade, "tint", projectdoc.real(mut d, projecttrackround.near(tone, 2))))
+}
+
+// The grade itself, and one with a touch of contrast or less color when the pairs ask for it.
+fn candidates(mut d: vector, seed: u64, goal: f64[], rows: f64[], mut out: vector) {
+    push(mut out, seed)
+    if !projectdoc.has(d, seed, "kelvin") { return }
+    scale = num.pow(2.0, projectdoc.getNumber(d, seed, "stops", 0.0) / 2.4)
+    n = goal.len / ROW
+    gaps = floats(n)
+    color = floats(n)
+    for i in 0..n {
+        o = ROW * i
+        gaps[i] = goal[o + RANGE] - scale * rows[o + RANGE]
+        color[i] = projectdocgen.hypot(rows[o + TINT], rows[o + TINT + 1]) - projectdocgen.hypot(goal[o + TINT], goal[o + TINT + 1])
+    }
+    gap = median(gaps)
+    grade = seed
+    if num.abs(gap) >= 4.0 {
+        contrast = 0.99
+        if gap > 0.0 { contrast = 1.01 }
+        grade = projectdoc.with(mut d, grade, "contrast", projectdoc.real(mut d, contrast))
+    }
+    if median(color) > 2.0 { grade = projectdoc.with(mut d, grade, "saturation", projectdoc.real(mut d, 0.95)) }
+    if grade != seed { push(mut out, grade) }
+}
+
+// ---- the command (match_cli.blood) ----
+
+// Where `solve` leaves what it measured, also when it gives up: {fit, holdout} before and
+// after, and the word for how sure it is.
+const BEFORE_FIT = 0
+const BEFORE_HELD = 1
+const AFTER_FIT = 2
+const AFTER_HELD = 3
+const SURE = 4
+
+fn isUnreliable(error: string) -> bool {
+    p = projectdoc.problem(error)
+    return p.code == UNRELIABLE
+}
+
+fn solve(mut d: vector, goalProject: projectrenderscene.Project, j: Job, fit: vector, held: vector, mut found: vector) -> Result<u64> {
+    n = fit.len / (2 * SIDE)
+    each = floats(n)
+    goal = floats(n * ROW)
+    rows = floats(n * ROW)
+    measure(mut d, goalProject, fit, false, j.neutral, mut goal)?
+    measure(mut d, j.p, fit, true, j.neutral, mut rows)?
+    found[BEFORE_FIT] = errors(mut d, goal, rows, j.neutral, mut each)
+    was = projectdoc.getNumber(d, found[BEFORE_FIT], "error", 0.0)
+    seed = estimate(mut d, j, fit, goal, rows)?
+    tries = vector()
+    candidates(mut d, seed, goal, rows, mut tries)
+    best = projectdoc.NONE
+    least = 0.0
+    reason = ""
+    for grade in tries {
+        p = graded(mut d, j, grade)?
+        after = floats(n * ROW)
+        done = measure(mut d, p, fit, true, j.neutral, mut after)
+        if done.ok { done = verify(rows, after) }
+        if !done.ok {
+            if !isUnreliable(done.error) { return failure(done.error) }
+            reason = done.error
+            continue
+        }
+        loss = errors(mut d, goal, after, j.neutral, mut each)
+        error = projectdoc.getNumber(d, loss, "error", 0.0)
+        if best == projectdoc.NONE || error < least {
+            least = error
+            best = grade
+            found[AFTER_FIT] = loss
+        }
+    }
+    if best == projectdoc.NONE { return failure(reason) }
+    if was - least < 0.5 { return failure(unreliable("no meaningful improvement on fit pairs")) }
+    m = held.len / (2 * SIDE)
+    found[SURE] = 0
+    if m == 0 { return success(best) }
+
+    aim = floats(m * ROW)
+    old = floats(m * ROW)
+    new = floats(m * ROW)
+    measure(mut d, goalProject, held, false, j.neutral, mut aim)?
+    measure(mut d, j.p, held, true, j.neutral, mut old)?
+    p = graded(mut d, j, best)?
+    measure(mut d, p, held, true, j.neutral, mut new)?
+    verify(old, new)?
+    first = floats(m)
+    second = floats(m)
+    found[BEFORE_HELD] = errors(mut d, aim, old, j.neutral, mut first)
+    found[AFTER_HELD] = errors(mut d, aim, new, j.neutral, mut second)
+    sumOld = 0.0
+    sumNew = 0.0
+    for i in 0..m {
+        if second[i] > first[i] { return failure(unreliable("held-out error increased at target f" + text(held[2 * SIDE * i + SIDE]))) }
+        sumOld = sumOld + first[i]
+        sumNew = sumNew + second[i]
+    }
+    found[SURE] = 1
+    if n >= 3 && m >= 2 && sumNew < 0.75 * sumOld { found[SURE] = 2 }
+    return success(best)
+}
+
+fn both(mut d: vector, fit: u64, held: u64) -> u64 {
+    e = vector()
+    if fit != projectdoc.NONE { projectdoc.add(mut d, mut e, "fit", fit) }
+    if held != projectdoc.NONE { projectdoc.add(mut d, mut e, "holdout", held) }
+    return projectdoc.made(mut d, e)
+}
+
+fn opened(mut d: vector, path: string, look: scoped fn(mut vector, projectdocvalid.Ask, u64, string, string, string) -> Result<u64>) -> Result<projectrenderscene.Project> {
+    full = projectdocpath.realOr(path)
+    words = given(full)?
+    doc = projectdoc.parse(mut d, words)?
+    summary = projectdocvalid.check(mut d, doc, projectdocpath.parent(full), look)?
+    return success(projectrenderscene.Project(doc, summary, projectdoccheck.extent(d, doc)))
+}
+
+fn pixels(d: vector, p: projectrenderscene.Project) -> i64 {
+    return projectdoc.getInt(d, p.summary, "width", 0) * projectdoc.getInt(d, p.summary, "height", 0)
+}
+
+// The verb `match PROJECT --reference FILE --clip ID --pairs JSON|FILE|- [--emit-ops]`.
+fn verb(mut d: vector, args: stringVector, look: scoped fn(mut vector, projectdocvalid.Ask, u64, string, string, string) -> Result<u64>) -> Result {
+    names = stringVector()
+    values = stringVector()
+    rest = stringVector()
+    projecttextargs.parse(args, PLAN, mut names, mut values, mut rest)?
+    if rest.len != 1 || !projecttextargs.has(names, "reference") || !projecttextargs.has(names, "clip") || !projecttextargs.has(names, "pairs") {
+        return failure(projectdoc.usage("missing or invalid required arguments for match"))
+    }
+    clip = projecttextargs.value(names, values, "clip", "")
+    emit = projecttextargs.has(names, "emit-ops")
+    p = opened(mut d, rest[0], look)?
+    goal = opened(mut d, projecttextargs.value(names, values, "reference", ""), look)?
+    projectdoc.require(pixels(d, p) <= 16777216 && pixels(d, goal) <= 16777216, "size", "canvas exceeds 4096² pixels")?
+    clips = projectdoc.get(d, p.doc, "clips")
+    row = projectdoc.rowWith(d, clips, "id", clip)
+    projectdoc.require(row < projectdoc.count(d, clips), "clip", "unknown target clip")?
+    stack = projectdoc.get(d, projectdoc.item(d, clips, row), "effects")
+    if projectdoc.isList(d, stack) { projectdoc.require(projectdoc.count(d, stack) < MOST_EFFECTS, "clip", "no free slot for a grade")? }
+    fit = vector()
+    held = vector()
+    neutral = pairsInto(mut d, projecttextargs.value(names, values, "pairs", ""), goal, p, clip, mut fit, mut held)?
+    base = projectdoc.revision(d, p.doc)?
+    reference = projectdoc.revision(d, goal.doc)?
+    found = vector()
+    for i in 0..5 { push(mut found, projectdoc.NONE) }
+    grade = solve(mut d, goal, Job(p, base, clip, stack, neutral), fit, held, mut found)
+    reason = ""
+    if !grade.ok {
+        why = projectdoc.problem(grade.error)
+        if why.code != UNRELIABLE && why.field != "scopes.roi" { return failure(grade.error) }
+        if emit { return failure(projectdoc.trouble("no_match", "pairs", why.message, "")) }
+        reason = why.message
+    }
+    ops = projectdoc.NONE
+    if grade.ok {
+        ops = edits(mut d, base, clip, stack, grade.value)
+        if emit { return projectdoc.encode(d, ops) }
+    }
+    out = vector()
+    projectdoc.add(mut d, mut out, "ok", projectdoc.TRUE)
+    projectdoc.addText(mut d, mut out, "base", base)
+    projectdoc.addText(mut d, mut out, "reference", reference)
+    projectdoc.addText(mut d, mut out, "clip", clip)
+    projectdoc.addInt(mut d, mut out, "fit", i64(fit.len / (2 * SIDE)))
+    projectdoc.addInt(mut d, mut out, "holdout", i64(held.len / (2 * SIDE)))
+    projectdoc.add(mut d, mut out, "before", both(mut d, found[BEFORE_FIT], found[BEFORE_HELD]))
+    projectdoc.add(mut d, mut out, "after", both(mut d, found[AFTER_FIT], found[AFTER_HELD]))
+    reasons = vector()
+    if grade.ok {
+        projectdoc.add(mut d, mut out, "grade", grade.value)
+        sure = "low"
+        if found[SURE] == 1 { sure = "medium" }
+        if found[SURE] == 2 { sure = "high" }
+        projectdoc.addText(mut d, mut out, "confidence", sure)
+        if held.len == 0 { push(mut reasons, projectdoc.words(mut d, "fit only; no holdout")) }
+        projectdoc.add(mut d, mut out, "reasons", projectdoc.listed(mut d, reasons))
+        projectdoc.add(mut d, mut out, "ops", ops)
+    } else {
+        projectdoc.addText(mut d, mut out, "confidence", "none")
+        push(mut reasons, projectdoc.words(mut d, reason))
+        projectdoc.add(mut d, mut out, "reasons", projectdoc.listed(mut d, reasons))
+    }
+    return projectdoc.encode(d, projectdoc.made(mut d, out))
+}

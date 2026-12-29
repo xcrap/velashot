@@ -1,0 +1,822 @@
+import linalg
+import mediafolder
+import plateexr
+import projectdoc
+import projectdoccheck
+import projectdocpath
+import projectdocvalid
+import projectmediapictures
+
+// Live plates: sources that a running Blender renders on demand,
+//
+//     { "type": "stream_plate", "blend": "set.blend", "session": "set", "passes": [...] }
+//
+// From Bloodshot's src/project/plate/plate_ipc.blood and the provider in plate_freeze.blood.
+//
+//     resolve(mut d, id, spec, base, field, canvas)   the media record. Nothing is asked of
+//                                                     Blender yet
+//     bindings(mut d, media)                          one entry for each pass that is drawn
+//     layers(mut d, v, field)                         projectdocscene.Need.Plates
+//     needed(mut d, doc, media, start, end)           {id: [frame, ...]} of the source
+//
+// The provider gets the frames. Its memory is a tree of its own and a dict:
+//
+//     own = vector()
+//     live = dict()
+//     platelive.begin(mut own, mut live, exporting)
+//     platelive.update(d, mut own, mut live, media)?          again when the project changes
+//     platelive.prefetch(mut d, mut own, mut live, doc, media, start, end, ask)?
+//     p = platelive.fetch(mut own, mut live, index, picture, 0, ask)?     p.path is an EXR file
+//     platelive.stats(mut d, own, live)
+//
+// `index` is the live_index of a layer and `picture` counts from 0. Give the `generation` of
+// the plate that is on screen in place of the 0: when nothing changed the answer has `same`.
+// With `exporting` a session that changes is an error, because a film may not mix versions.
+//
+// `ask` talks to Blender. It gets a tree to answer in, what to do, the name of the session,
+// a map with the arguments and how many seconds it may take.
+
+const MOST_PASSES = 16
+const LAST_FRAME = 1048575
+const WRONG = "wrong session, blend, scene or producer generation"
+
+enum Call { Info, Frame, Sequence }
+
+// The picture size and rate of the project.
+struct Canvas {
+    width: i64
+    height: i64
+    top: i64
+    bottom: i64
+}
+
+// ---- resolve ----
+
+fn hasBreak(s: string) -> bool {
+    for c in s { if c == 0 || c == 10 || c == 13 { return true } }
+    return false
+}
+
+fn isLetterOrDigit(c: u64) -> bool {
+    return c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z' || c >= '0' && c <= '9'
+}
+
+fn sessionOk(s: string) -> bool {
+    if s.len < 1 || s.len > 64 { return false }
+    if !isLetterOrDigit(s[0]) { return false }
+    for c in s { if !isLetterOrDigit(c) && c != '.' && c != '_' && c != '-' { return false } }
+    return true
+}
+
+fn roleOk(role: string) -> bool {
+    return role == "shadow_mult" || role == "indirect_add" || role == "beauty" || role == "matte"
+}
+
+fn layerName(d: vector, v: u64, field: string) -> Result<bool> {
+    s = projectdoc.textOf(d, v)
+    ok = projectdoc.isText(d, v) && s.len >= 1 && s.len <= 128 && !hasBreak(s)
+    return projectdoc.require(ok, field, "expected a 1..128 byte EXR layer name")
+}
+
+fn hasName(d: vector, list: u64, name: string) -> bool {
+    for i in 0..projectdoc.count(d, list) { if projectdoc.is(d, projectdoc.item(d, list, i), name) { return true } }
+    return false
+}
+
+fn passNames(d: vector, v: u64, field: string) -> Result<bool> {
+    ok = projectdoc.isList(d, v)
+    if ok { ok = projectdoc.count(d, v) > 0 }
+    if ok {
+        seen = dict()
+        for i in 0..projectdoc.count(d, v) {
+            name = projectdoc.textOf(d, projectdoc.item(d, v, i))
+            if !projectdoc.isText(d, projectdoc.item(d, v, i)) || name == "" || hasBreak(name) || hasKey(seen, name) { ok = false }
+            seen[name] = 1
+        }
+    }
+    return projectdoc.require(ok, field, "expected distinct non-empty stream-plate pass names")
+}
+
+fn or(d: vector, spec: u64, key: string, other: u64) -> u64 {
+    v = projectdoc.get(d, spec, key)
+    if v == projectdoc.NONE { return other }
+    return v
+}
+
+fn choice(d: vector, spec: u64, key: string, names: string, field: string, message: string) -> Result<bool> {
+    if !projectdoc.has(d, spec, key) { return success(true) }
+    return projectdoc.require(projectdoc.among(d, projectdoc.get(d, spec, key), names), field + "." + key, message)
+}
+
+fn resolve(mut d: vector, id: string, spec: u64, base: string, field: string, canvas: Canvas) -> Result<u64> {
+    if projectdoc.has(d, spec, "lights") { return failure(projectdoc.invalid(field + ".lights", "inline lights overrides were removed; edit lights in a scene script")) }
+    projectdoccheck.fields(d, spec, field, "type blend session", "scene camera frames frame_origin passes layer layers file_format engine device samples percentage film_transparent")?
+    keys = stringVector()
+    projectdoccheck.eachName("blend session scene camera", mut keys)
+    for key in keys {
+        if projectdoc.has(d, spec, key) {
+            name = projectdoc.getText(d, spec, key)
+            projectdoc.require(name != "" && !hasBreak(name), field + "." + key, "expected a non-empty name")?
+        }
+    }
+    session = projectdoc.getText(d, spec, "session")
+    projectdoc.require(sessionOk(session), field + ".session", "invalid stream-plate session name")?
+    path = plateexr.placed(base, projectdoc.getText(d, spec, "blend"))
+    projectdoc.require(projectdocvalid.lower(projectdocpath.suffix(path)) == ".blend" && projectdocpath.isFile(path), field + ".blend", "expected a .blend file")?
+    origin = i64(1)
+    if projectdoc.has(d, spec, "frame_origin") { origin = projectdoccheck.integerAt(d, spec, field, "frame_origin", -1048574, 1048574)? }
+    most = i64(LAST_FRAME) - origin
+    count = most
+    if projectdoc.has(d, spec, "frames") { count = projectdoccheck.integerAt(d, spec, field, "frames", 1, most)? }
+    empty = projectdoc.words(mut d, "")
+    layer = or(d, spec, "layer", empty)
+    layers = or(d, spec, "layers", projectdoc.NULL)
+    mapped = layers != projectdoc.NULL
+    custom = projectdoc.truthy(d, layer)
+    projectdoc.require(!(custom && mapped), field + ".layer", "use either layer (single slot) or layers (per-role map), not both")?
+    if projectdoc.has(d, spec, "layer") && !projectdoc.is(d, layer, "") { layerName(d, layer, field + ".layer")? }
+    if mapped {
+        ok = projectdoc.isMap(d, layers)
+        if ok { ok = projectdoc.count(d, layers) > 0 }
+        projectdoc.require(ok, field + ".layers", "expected a non-empty map of pass role to EXR layer name")?
+        for i in 0..projectdoc.count(d, layers) {
+            role = projectdoc.keyOf(d, layers, i)
+            projectdoc.require(roleOk(role), field + ".layers", "unknown pass role " + projectmediapictures.represented(role))?
+            layerName(d, projectdoc.valueOf(d, layers, i), field + ".layers." + role)?
+        }
+    }
+    passes = projectdoc.get(d, spec, "passes")
+    if passes == projectdoc.NONE {
+        one = vector()
+        push(mut one, projectdoc.words(mut d, "beauty"))
+        passes = projectdoc.listed(mut d, one)
+    }
+    passNames(d, passes, field + ".passes")?
+    if !custom {
+        for i in 0..projectdoc.count(d, passes) {
+            projectdoc.require(roleOk(projectdoc.textOf(d, projectdoc.item(d, passes, i))), field + ".passes", "expected distinct named stream-plate passes (or set layer to select a custom EXR pass)")?
+        }
+    }
+    if mapped {
+        for i in 0..projectdoc.count(d, layers) { projectdoc.require(hasName(d, passes, projectdoc.keyOf(d, layers, i)), field + ".layers", "layers keys must be listed in passes")? }
+    }
+    choice(d, spec, "engine", "CYCLES EEVEE BLENDER_EEVEE", field, "expected CYCLES or EEVEE")?
+    choice(d, spec, "device", "AUTO CPU GPU OPTIX METAL", field, "expected AUTO, CPU, GPU, OPTIX or METAL")?
+    if projectdoc.has(d, spec, "samples") { projectdoccheck.integerAt(d, spec, field, "samples", 1, 16777216)? }
+    hundred = projectdoc.int(mut d, 100)
+    percentage = or(d, spec, "percentage", hundred)
+    projectdoccheck.integer(d, percentage, field + ".percentage", 1, 100)?
+    clear = or(d, spec, "film_transparent", projectdoc.FALSE)
+    projectdoc.require(projectdoc.isBool(d, clear), field + ".film_transparent", "expected boolean")?
+    choice(d, spec, "file_format", "OPEN_EXR OPEN_EXR_MULTILAYER", field, "expected OPEN_EXR or OPEN_EXR_MULTILAYER")?
+    plain = !custom && !mapped && projectdoc.count(d, passes) == 1 && hasName(d, passes, "beauty")
+    usual = "OPEN_EXR_MULTILAYER"
+    if plain { usual = "OPEN_EXR" }
+    scene = projectdoc.textOr(d, spec, "scene", "Scene")
+    r = vector()
+    projectdoc.addInt(mut d, mut r, "width", canvas.width)
+    projectdoc.addInt(mut d, mut r, "height", canvas.height)
+    projectdoc.add(mut d, mut r, "percentage", percentage)
+    none = projectdoc.int(mut d, 0)
+    projectdoc.add(mut d, mut r, "samples", or(d, spec, "samples", none))
+    projectdoc.addText(mut d, mut r, "engine", projectdoc.textOr(d, spec, "engine", "CYCLES"))
+    projectdoc.addText(mut d, mut r, "device", projectdoc.textOr(d, spec, "device", "AUTO"))
+    projectdoc.addText(mut d, mut r, "file_format", projectdoc.textOr(d, spec, "file_format", usual))
+    projectdoc.add(mut d, mut r, "film_transparent", clear)
+    projectdoc.add(mut d, mut r, "camera", or(d, spec, "camera", projectdoc.NULL))
+    projectdoc.addText(mut d, mut r, "scene", scene)
+    projectdoc.add(mut d, mut r, "passes", passes)
+    s = vector()
+    projectdoc.addText(mut d, mut s, "session", session)
+    projectdoc.addText(mut d, mut s, "blend", path)
+    projectdoc.addText(mut d, mut s, "scene", scene)
+    projectdoc.add(mut d, mut s, "render", projectdoc.made(mut d, r))
+    projectdoc.add(mut d, mut s, "passes", passes)
+    projectdoc.add(mut d, mut s, "layer", layer)
+    if !mapped { layers = projectdoc.emptyMap(mut d) }
+    projectdoc.add(mut d, mut s, "layers", layers)
+    long = linalg.ratioQuotient(projectdoccheck.whole(count), linalg.Ratio(canvas.top, canvas.bottom))
+    if !long.ok { return failure(projectdoc.broken("stream-plate duration overflow")) }
+    rate = linalg.ratioText(linalg.Ratio(canvas.top, canvas.bottom))
+    e = vector()
+    projectdoc.addText(mut d, mut e, "type", "stream_plate")
+    projectdoc.addText(mut d, mut e, "path", path)
+    projectdoc.add(mut d, mut e, "video", projectdoc.TRUE)
+    projectdoc.add(mut d, mut e, "audio", projectdoc.FALSE)
+    projectdoc.add(mut d, mut e, "still", projectdoc.FALSE)
+    projectdoc.add(mut d, mut e, "exr_sequence", projectdoc.TRUE)
+    projectdoc.addText(mut d, mut e, "video_codec", "exr")
+    projectdoc.addText(mut d, mut e, "pixel_format", "rgba16f")
+    projectdoc.add(mut d, mut e, "alpha_capable", projectdoc.TRUE)
+    projectdoc.addInt(mut d, mut e, "rotation", 0)
+    projectdoc.addInt(mut d, mut e, "orientation", 1)
+    projectdoc.addInt(mut d, mut e, "width", canvas.width)
+    projectdoc.addInt(mut d, mut e, "height", canvas.height)
+    projectdoc.addText(mut d, mut e, "rate", rate)
+    projectdoc.addText(mut d, mut e, "nominal_rate", rate)
+    projectdoc.addText(mut d, mut e, "seconds", linalg.ratioText(long.value))
+    projectdoc.addInt(mut d, mut e, "frames", count)
+    projectdoc.addInt(mut d, mut e, "frame_origin", origin)
+    projectdoc.add(mut d, mut e, "layer", layer)
+    projectdoc.add(mut d, mut e, "stream_plate", projectdoc.made(mut d, s))
+    json = projectdoc.made(mut d, e)
+    return success(projectdocvalid.record(mut d, id, json, path))
+}
+
+// ---- passes ----
+
+fn isLive(d: vector, record: u64) -> bool {
+    return projectdoc.has(d, projectdoc.get(d, record, "json"), "stream_plate")
+}
+
+fn bindingOf(mut d: vector, record: u64, role: string, layer: u64) -> u64 {
+    json = projectdoc.get(d, record, "json")
+    pairs = vector()
+    projectdoc.pairsOf(d, projectdoc.get(d, json, "stream_plate"), mut pairs)
+    projectdoc.add(mut d, mut pairs, "name", projectdoc.get(d, record, "id"))
+    projectdoc.addText(mut d, mut pairs, "role", role)
+    projectdoc.add(mut d, mut pairs, "layer", layer)
+    projectdoc.addInt(mut d, mut pairs, "origin", projectdoc.getInt(d, json, "frame_origin", 0))
+    projectdoc.addInt(mut d, mut pairs, "count", projectdoc.getInt(d, json, "frames", 0))
+    return projectdoc.made(mut d, pairs)
+}
+
+// Every pass of every live source, by the names of the sources, so that the numbers do not
+// depend on the timeline. A matte is only drawn when it is the single pass.
+fn bindings(mut d: vector, media: u64) -> Result<u64> {
+    order = vector()
+    for i in 0..projectdoc.count(d, media) {
+        record = projectdoc.item(d, media, i)
+        if isLive(d, record) {
+            push(mut order, record)
+            j = order.len - 1
+            while j > 0 && projectdoc.compareText(d, projectdoc.get(d, order[j - 1], "id"), projectdoc.get(d, record, "id")) > 0 {
+                order[j] = order[j - 1]
+                j = j - 1
+            }
+            order[j] = record
+        }
+    }
+    roles = stringVector()
+    projectdoccheck.eachName("shadow_mult indirect_add beauty matte", mut roles)
+    empty = projectdoc.words(mut d, "")
+    out = vector()
+    for record in order {
+        live = projectdoc.get(d, projectdoc.get(d, record, "json"), "stream_plate")
+        layer = projectdoc.get(d, live, "layer")
+        if projectdoc.truthy(d, layer) {
+            push(mut out, bindingOf(mut d, record, "beauty", layer))
+            continue
+        }
+        passes = projectdoc.get(d, live, "passes")
+        for role in roles {
+            if !hasName(d, passes, role) || role == "matte" && projectdoc.count(d, passes) != 1 { continue }
+            push(mut out, bindingOf(mut d, record, role, or(d, projectdoc.get(d, live, "layers"), role, empty)))
+        }
+    }
+    projectdoc.require(out.len <= MOST_PASSES, "media", "at most 16 live passes")?
+    return success(projectdoc.listed(mut d, out))
+}
+
+fn modeOf(role: string) -> string {
+    if role == "shadow_mult" { return "multiply" }
+    if role == "indirect_add" { return "add" }
+    return "matte"
+}
+
+fn recordOf(d: vector, media: u64, clip: u64) -> Result<u64> {
+    name = projectdoc.getText(d, clip, "src")
+    at = projectdoc.rowWith(d, media, "id", name)
+    if at >= projectdoc.count(d, media) { return failure(projectdoc.broken("'" + name + "'")) }
+    return success(projectdoc.item(d, media, at))
+}
+
+fn layers(mut d: vector, v: u64, field: string) -> Result<u64> {
+    clips = projectdoc.get(d, v, "clips")
+    media = projectdoc.get(d, v, "media")
+    bound = bindings(mut d, media)?
+    tracks = vector()
+    for i in 0..projectdoc.count(d, clips) { push(mut tracks, u64(projectdoc.getInt(d, projectdoc.item(d, clips, i), "track", 0))) }
+    order = vector()
+    projectdocvalid.ranked(tracks, mut order)
+    out = vector()
+    for i in order {
+        clip = projectdoc.item(d, clips, i)
+        record = recordOf(d, media, clip)?
+        source = projectdoc.get(d, record, "json")
+        if !isLive(d, record) {
+            push(mut out, layerRow(mut d, i, clip, source))
+            continue
+        }
+        for b in 0..projectdoc.count(d, bound) {
+            pass = projectdoc.item(d, bound, b)
+            if !projectdoc.sameText(d, projectdoc.get(d, pass, "name"), projectdoc.get(d, record, "id")) { continue }
+            role = projectdoc.getText(d, pass, "role")
+            blend = projectdoc.get(d, clip, "blend")
+            if role != "beauty" { blend = projectdoc.words(mut d, modeOf(role)) }
+            if blend == projectdoc.NONE { blend = projectdoc.words(mut d, "normal") }
+            shown = projectdoc.with(mut d, clip, "blend", blend)
+            place = projectdoc.int(mut d, i64(b))
+            from = projectdoc.with(mut d, source, "live_index", place)
+            layer = projectdoc.get(d, pass, "layer")
+            from = projectdoc.with(mut d, from, "layer", layer)
+            push(mut out, layerRow(mut d, i, shown, from))
+        }
+    }
+    return success(projectdoc.listed(mut d, out))
+}
+
+fn layerRow(mut d: vector, index: u64, clip: u64, source: u64) -> u64 {
+    row = vector()
+    projectdoc.addInt(mut d, mut row, "index", i64(index))
+    projectdoc.add(mut d, mut row, "clip", clip)
+    projectdoc.add(mut d, mut row, "source", source)
+    return projectdoc.made(mut d, row)
+}
+
+// ---- frames ----
+
+// Numbers that sort by their sign, in place and once each.
+fn distinct(mut frames: vector) {
+    top = 0x8000000000000000
+    for i in 0..frames.len { frames[i] = frames[i] ^ top }
+    sort(mut frames)
+    n = 0
+    for i in 0..frames.len {
+        fresh = n == 0
+        if !fresh { fresh = frames[n - 1] != frames[i] ^ top }
+        if fresh {
+            frames[n] = frames[i] ^ top
+            n = n + 1
+        }
+    }
+    while frames.len > n { gone = pop(mut frames) }
+}
+
+fn numbers(mut d: vector, values: vector) -> u64 {
+    out = vector()
+    for x in values { push(mut out, projectdoc.int(mut d, i64(x))) }
+    return projectdoc.listed(mut d, out)
+}
+
+// The frames of each live source that the project frames [start, end) show.
+fn needed(mut d: vector, doc: u64, media: u64, start: i64, end: i64) -> Result<u64> {
+    rate = projectdoccheck.rateOf(d, doc)?
+    clips = projectdoc.get(d, doc, "clips")
+    out = projectdoc.emptyMap(mut d)
+    for i in 0..projectdoc.count(d, clips) {
+        clip = projectdoc.item(d, clips, i)
+        record = recordOf(d, media, clip)?
+        if !isLive(d, record) { continue }
+        if !projectdoc.truthy(d, or(d, clip, "video", projectdoc.TRUE)) { continue }
+        if projectdoc.has(d, clip, "opacity") && !projectdoc.truthy(d, projectdoc.get(d, clip, "opacity")) { continue }
+        lo = projectdoc.getInt(d, clip, "at", 0)
+        hi = lo + projectdoc.getInt(d, clip, "duration", 0)
+        if lo < start { lo = start }
+        if hi > end { hi = end }
+        if lo >= hi { continue }
+        json = projectdoc.get(d, record, "json")
+        origin = projectdoc.getInt(d, json, "frame_origin", 0)
+        count = projectdoc.getInt(d, json, "frames", 0)
+        asked = vector()
+        for f in 0..u64(hi - lo) { push(mut asked, u64(lo + i64(f))) }
+        shown = vector()
+        projectmediapictures.sourceFrames(d, clip, rate, asked, "clips[" + text(i) + "]", mut shown)?
+        name = projectdoc.getText(d, clip, "src")
+        frames = vector()
+        before = projectdoc.get(d, out, name)
+        for k in 0..projectdoc.count(d, before) { push(mut frames, u64(projectdoc.whole(d, projectdoc.item(d, before, k), 0))) }
+        for x in shown { if i64(x) >= 0 && i64(x) < count { push(mut frames, u64(origin + i64(x))) } }
+        distinct(mut frames)
+        if frames.len > 0 { out = projectdoc.with(mut d, out, name, numbers(mut d, frames)) }
+    }
+    return success(out)
+}
+
+// ---- what is asked of Blender, from project/plate/plate_freeze.blood ----
+
+fn infoBody(mut t: vector, digest: bool, camera: u64) -> u64 {
+    e = vector()
+    projectdoc.add(mut t, mut e, "want_digest", projectdoc.flag(digest))
+    projectdoc.add(mut t, mut e, "camera", camera)
+    return projectdoc.made(mut t, e)
+}
+
+// How a frame is drawn, the part that both render calls share.
+fn drawing(mut t: vector, render: u64, mut e: vector) {
+    projectdoc.addInt(mut t, mut e, "width", projectdoc.getInt(t, render, "width", 0))
+    projectdoc.addInt(mut t, mut e, "height", projectdoc.getInt(t, render, "height", 0))
+    projectdoc.addInt(mut t, mut e, "percentage", projectdoc.getInt(t, render, "percentage", 100))
+    projectdoc.addInt(mut t, mut e, "samples", projectdoc.getInt(t, render, "samples", 0))
+    projectdoc.addText(mut t, mut e, "engine", projectdoc.textOr(t, render, "engine", "CYCLES"))
+    projectdoc.addText(mut t, mut e, "device", projectdoc.textOr(t, render, "device", "AUTO"))
+    projectdoc.addText(mut t, mut e, "file_format", projectdoc.textOr(t, render, "file_format", "OPEN_EXR"))
+    projectdoc.add(mut t, mut e, "film_transparent", projectdoc.flag(projectdoc.getFlag(t, render, "film_transparent", false)))
+    projectdoc.add(mut t, mut e, "camera", or(t, render, "camera", projectdoc.NULL))
+    projectdoc.add(mut t, mut e, "scene", or(t, render, "scene", projectdoc.NULL))
+    projectdoc.add(mut t, mut e, "passes", projectdoc.get(t, render, "passes"))
+    projectdoc.add(mut t, mut e, "use_cache", projectdoc.TRUE)
+}
+
+fn frameBody(mut t: vector, render: u64, frame: i64) -> u64 {
+    e = vector()
+    projectdoc.addInt(mut t, mut e, "frame", frame)
+    drawing(mut t, render, mut e)
+    return projectdoc.made(mut t, e)
+}
+
+fn sequenceBody(mut t: vector, render: u64, frames: vector) -> u64 {
+    e = vector()
+    projectdoc.add(mut t, mut e, "frames", numbers(mut t, frames))
+    drawing(mut t, render, mut e)
+    return projectdoc.made(mut t, e)
+}
+
+// A whole number of 0 or more as text, or "".
+fn count(t: vector, v: u64) -> string {
+    if v == projectdoc.NONE { return "" }
+    if !projectdoc.isWhole(t, v) { return "" }
+    r = projectdoc.encode(t, v)
+    if !r.ok { return "" }
+    s = r.value
+    for c in s { if c < '0' || c > '9' { return "" } }
+    return s
+}
+
+fn sameBlend(opened: string, blend: string) -> bool {
+    if opened == blend { return true }
+    if opened == "" || hasBreak(opened) || !projectdocpath.isAbsolute(opened) { return false }
+    path = projectdocpath.realOr(opened)
+    return path == blend || projectdocpath.sameFile(path, blend)
+}
+
+// Checks that the session is the one of the project and gives "pid,generation".
+fn fenceOf(t: vector, info: u64, session: string, blend: string, scene: string) -> Result {
+    pid = count(t, projectdoc.get(t, info, "pid"))
+    generation = count(t, projectdoc.get(t, info, "producer_generation"))
+    ok = pid != "" && generation != ""
+    if ok {
+        ok = false
+        for c in pid { if c != '0' { ok = true } }
+    }
+    ok = ok && projectdoc.is(t, projectdoc.get(t, info, "session_id"), session)
+    ok = ok && projectdoc.is(t, projectdoc.get(t, info, "scene"), scene)
+    ok = ok && sameBlend(projectdoc.getText(t, info, "filepath"), blend)
+    projectdoc.require(ok, "stream_plate", WRONG)?
+    return success(pid + "," + generation)
+}
+
+// The part of a fence after the comma.
+fn generationOf(fence: string) -> string {
+    for i in 0..fence.len { if fence[i] == ',' { return projectdocpath.cut(fence, i + 1, fence.len) } }
+    return ""
+}
+
+// Checks a rendered file. Without `sized` it only may not be empty.
+fn platePath(t: vector, v: u64, sized: bool, bytes: u64) -> Result {
+    path = projectdoc.textOf(t, v)
+    ok = projectdoc.isText(t, v) && path != ""
+    if ok { ok = path[0] == '/' }
+    for c in path { if c < 32 || c == 127 { ok = false } }
+    projectdoc.require(ok, "stream_plate", "stream-plate daemon returned an invalid EXR plate path")?
+    about = projectdocpath.info(path)
+    if !about.ok { return failure(projectdoc.invalid("stream_plate", "missing stream EXR plate " + path + ": " + projectdocpath.systemError(about.error, path))) }
+    entry = about.value
+    projectdoc.require(entry.kind == mediafolder.Kind.File, "stream_plate", "stream EXR plate is not a regular file: " + path)?
+    if sized {
+        projectdoc.require(entry.size == bytes, "stream_plate", "unexpected stream-plate render receipt size")?
+    } else {
+        projectdoc.require(entry.size > 0, "stream_plate", "empty stream EXR plate: " + path)?
+    }
+    return success(path)
+}
+
+// Tells whether a file is still the one that was rendered, or "" when it is gone.
+fn stampOf(path: string) -> string {
+    about = projectdocpath.info(path)
+    if !about.ok { return "" }
+    entry = about.value
+    if entry.kind != mediafolder.Kind.File { return "" }
+    return text(entry.device) + " " + text(entry.number) + " " + text(entry.size) + " " + text(entry.written) + " " + text(entry.changed)
+}
+
+// ---- the provider ----
+//
+// The keys of `live`: "sources" and "sessions" are lists in `own`, "exporting" and "serial"
+// numbers. For a pass: "v 3" its generation, "c 3" the fence it was checked under, "d 3" its
+// digest and "k 3" its render key. "m ..." is a digest by session, camera and fence, "g ..."
+// a generation by render key and digest, "p ..." a plate, "f ..." the fence of a session.
+// "r ..." and "h ..." count rendered and cached frames of a session, "sr ..." and "sh ..."
+// those of a source, and "sd ..." is the digest of a source.
+
+struct Plate {
+    same: bool
+    generation: u64
+    path: string
+}
+
+struct Synced {
+    generation: u64
+    digest: string
+}
+
+fn begin(mut own: vector, mut live: dict, exporting: bool) {
+    projectdoc.begin(mut own)
+    live["sources"] = projectdoc.emptyList(mut own)
+    live["sessions"] = projectdoc.emptyList(mut own)
+    live["names"] = projectdoc.emptyList(mut own)
+    live["exporting"] = 0
+    if exporting { live["exporting"] = 1 }
+    live["serial"] = 0
+}
+
+fn hasSources(own: vector, live: dict) -> bool {
+    return projectdoc.count(own, live["sources"]) > 0
+}
+
+fn kept(own: vector, live: dict, key: string) -> string {
+    return projectdoc.textOf(own, live[key])
+}
+
+fn keep(mut own: vector, mut live: dict, key: string, s: string) {
+    if hasKey(live, key) { if projectdoc.is(own, live[key], s) { return } }
+    live[key] = projectdoc.words(mut own, s)
+}
+
+fn exporting(live: dict) -> bool {
+    return live["exporting"] == 1
+}
+
+fn next(mut live: dict) -> u64 {
+    live["serial"] = live["serial"] + 1
+    return live["serial"]
+}
+
+// What two passes need to be the same render.
+fn renderKey(mut own: vector, source: u64) -> Result {
+    r = projectdoc.get(own, source, "render")
+    parts = vector()
+    push(mut parts, projectdoc.get(own, source, "session"))
+    push(mut parts, projectdoc.get(own, source, "blend"))
+    push(mut parts, projectdoc.get(own, source, "scene"))
+    names = stringVector()
+    projectdoccheck.eachName("camera width height percentage samples engine device file_format film_transparent passes", mut names)
+    for name in names {
+        v = projectdoc.get(own, r, name)
+        if name == "engine" && projectdoc.is(own, v, "BLENDER_EEVEE") { v = projectdoc.words(mut own, "EEVEE") }
+        push(mut parts, v)
+    }
+    return projectdoc.canonical(own, projectdoc.listed(mut own, parts))
+}
+
+// Takes the sources of a project. What is known about a pass that stayed is kept.
+fn update(mut d: vector, mut own: vector, mut live: dict, media: u64) -> Result<bool> {
+    bound = bindings(mut d, media)?
+    old = live["sources"]
+    copy = projectdoc.graft(d, bound, mut own)
+    for i in 0..projectdoc.count(own, copy) {
+        same = i < projectdoc.count(own, old)
+        if same { same = projectdoc.equal(own, projectdoc.item(own, old, i), projectdoc.item(own, copy, i)) }
+        if !same {
+            live["v " + text(i)] = 0
+            live["c " + text(i)] = 0
+            live["d " + text(i)] = 0
+            keep(mut own, mut live, "k " + text(i), renderKey(mut own, projectdoc.item(own, copy, i))?)
+        }
+    }
+    for i in 0..projectdoc.count(own, old) {
+        session = projectdoc.getText(own, projectdoc.item(own, old, i), "session")
+        if projectdoc.rowWith(own, copy, "session", session) == projectdoc.count(own, copy) { live["f " + session] = 0 }
+    }
+    live["sources"] = copy
+    return success(true)
+}
+
+// The generation for a digest of a render: the same digest gives the same generation again.
+fn generationFor(mut live: dict, kind: string, render: string, digest: string) -> u64 {
+    if digest == "" { return next(mut live) }
+    key = "g " + kind + digest + " " + render
+    if !hasKey(live, key) { live[key] = next(mut live) }
+    return live[key]
+}
+
+fn sync(mut own: vector, mut live: dict, index: u64, given: string, ask: scoped fn(mut vector, Call, string, u64, f64) -> Result<u64>) -> Result<Synced> {
+    source = projectdoc.item(own, live["sources"], index)
+    session = projectdoc.getText(own, source, "session")
+    n = text(index)
+    known = live["v " + n] != 0
+    checked = kept(own, live, "c " + n)
+    if checked == given && known { return success(Synced(live["v " + n], kept(own, live, "d " + n))) }
+    fence = given
+    camera = projectdoc.get(own, projectdoc.get(own, source, "render"), "camera")
+    about = session + "\n" + projectdoc.textOf(own, camera) + "\n"
+    if camera == projectdoc.NULL { about = session + "\n\n" }
+    digest = ""
+    if hasKey(live, "m " + about + fence) {
+        digest = kept(own, live, "m " + about + fence)
+    } else {
+        t = vector()
+        projectdoc.begin(mut t)
+        body = infoBody(mut t, true, projectdoc.graft(own, camera, mut t))
+        info = ask(mut t, Call.Info, session, body, 30.0)?
+        fence = fenceOf(t, info, session, projectdoc.getText(own, source, "blend"), projectdoc.getText(own, source, "scene"))?
+        projectdoc.require(fence == given || !exporting(live), "stream_plate", "session changed during export")?
+        digest = projectdoc.getText(t, info, "sequence_digest")
+        keep(mut own, mut live, "m " + about + fence, digest)
+    }
+    if !known || checked != fence {
+        if !known || digest == "" || digest != kept(own, live, "d " + n) {
+            if known { projectdoc.require(!exporting(live), "stream_plate", "session changed during export")? }
+            live["v " + n] = generationFor(mut live, "one ", kept(own, live, "k " + n), digest)
+        }
+    }
+    keep(mut own, mut live, "d " + n, digest)
+    keep(mut own, mut live, "c " + n, fence)
+    keep(mut own, mut live, "f " + session, fence)
+    return success(Synced(live["v " + n], digest))
+}
+
+fn plateKey(render: string, generation: u64, frame: i64) -> string {
+    return "p " + text(generation) + " " + text(frame) + " " + render
+}
+
+fn remember(mut own: vector, mut live: dict, list: string, name: string) {
+    if hasName(own, live[list], name) { return }
+    items = vector()
+    projectdoc.itemsOf(own, live[list], mut items)
+    push(mut items, projectdoc.words(mut own, name))
+    live[list] = projectdoc.listed(mut own, items)
+}
+
+fn note(mut own: vector, mut live: dict, session: string, names: stringVector, rendered: u64, cached: u64, digest: string) {
+    remember(mut own, mut live, "sessions", session)
+    live["r " + session] = live["r " + session] + rendered
+    live["h " + session] = live["h " + session] + cached
+    for name in names {
+        remember(mut own, mut live, "names", name)
+        live["sr " + name] = live["sr " + name] + rendered
+        live["sh " + name] = live["sh " + name] + cached
+        if digest != "" { keep(mut own, mut live, "sd " + name, digest) }
+    }
+}
+
+// Blender keeps the frame it rendered in a file. This is the file of one picture.
+fn fetch(mut own: vector, mut live: dict, index: u64, picture: i64, shown: u64, ask: scoped fn(mut vector, Call, string, u64, f64) -> Result<u64>) -> Result<Plate> {
+    projectdoc.require(index < projectdoc.count(own, live["sources"]), "stream_plate", "invalid pass index")?
+    source = projectdoc.item(own, live["sources"], index)
+    projectdoc.require(picture >= 0 && picture < projectdoc.getInt(own, source, "count", 0), "stream_plate", "picture outside live source")?
+    session = projectdoc.getText(own, source, "session")
+    t = vector()
+    projectdoc.begin(mut t)
+    info = ask(mut t, Call.Info, session, infoBody(mut t, false, projectdoc.NULL), 5.0)?
+    fence = fenceOf(t, info, session, projectdoc.getText(own, source, "blend"), projectdoc.getText(own, source, "scene"))?
+    now = sync(mut own, mut live, index, fence, ask)?
+    if shown == now.generation { return success(Plate(true, now.generation, "")) }
+    frame = picture + projectdoc.getInt(own, source, "origin", 0)
+    key = plateKey(kept(own, live, "k " + text(index)), now.generation, frame)
+    if hasKey(live, key) {
+        path = projectdoc.getText(own, live[key], "path")
+        stamp = stampOf(path)
+        if stamp != "" && stamp == projectdoc.getText(own, live[key], "stamp") { return success(Plate(false, now.generation, path)) }
+    }
+    render = projectdoc.graft(own, projectdoc.get(own, source, "render"), mut t)
+    r = ask(mut t, Call.Frame, session, frameBody(mut t, render, frame), 90.0)?
+    fits = projectdoc.isWhole(t, projectdoc.get(t, r, "frame")) && projectdoc.getInt(t, r, "frame", 0) == frame
+    fits = fits && projectdoc.getInt(t, r, "width", -1) == projectdoc.getInt(t, render, "width", 0)
+    fits = fits && projectdoc.getInt(t, r, "height", -1) == projectdoc.getInt(t, render, "height", 0)
+    fits = fits && projectdoc.getText(t, r, "file_format") == projectdoc.getText(t, render, "file_format")
+    projectdoc.require(fits, "stream_plate", "unexpected stream-plate render receipt")?
+    want = generationOf(kept(own, live, "c " + text(index)))
+    projectdoc.require(want != "" && count(t, projectdoc.get(t, r, "producer_generation")) == want, "stream_plate", "session changed while rendering; retry the frame")?
+    bytes = projectdoc.get(t, r, "bytes")
+    sized = projectdoc.isInt(t, bytes) && projectdoc.whole(t, bytes, -1) >= 0
+    path = platePath(t, projectdoc.get(t, r, "path"), sized, u64(projectdoc.whole(t, bytes, 0)))?
+    store(mut own, mut live, key, path)
+    names = stringVector()
+    push(mut names, projectdoc.getText(own, source, "name"))
+    if projectdoc.getFlag(t, r, "cached", false) {
+        note(mut own, mut live, session, names, 0, 1, now.digest)
+    } else {
+        note(mut own, mut live, session, names, 1, 0, now.digest)
+    }
+    return success(Plate(false, now.generation, path))
+}
+
+fn store(mut own: vector, mut live: dict, key: string, path: string) {
+    e = vector()
+    projectdoc.addText(mut own, mut e, "path", path)
+    projectdoc.addText(mut own, mut e, "stamp", stampOf(path))
+    live[key] = projectdoc.made(mut own, e)
+}
+
+// How long a sequence may take: a minute for each frame, and at least five.
+fn patience(frames: u64) -> f64 {
+    if frames < 5 { return 300.0 }
+    return 60.0 * f64(frames)
+}
+
+// The files of a rendered sequence, in the order of `frames`.
+fn filesOf(t: vector, reply: u64, frames: vector, field: string, mut paths: stringVector) -> Result<bool> {
+    rows = projectdoc.get(t, reply, "frames")
+    at = dict()
+    found = stringVector()
+    for i in 0..projectdoc.count(t, rows) {
+        row = projectdoc.item(t, rows, i)
+        push(mut found, platePath(t, projectdoc.get(t, row, "path"), false, 0)?)
+        at[text(projectdoc.getInt(t, row, "frame", 0))] = i + 1
+    }
+    clear(mut paths)
+    for f in frames {
+        i = at[text(i64(f))]
+        projectdoc.require(i > 0, field, "stream-plate RenderSequence omitted requested frames")?
+        push(mut paths, found[i - 1])
+    }
+    return success(true)
+}
+
+fn wholeOf(t: vector, v: u64, key: string) -> u64 {
+    n = projectdoc.getInt(t, v, key, 0)
+    if n < 0 { return 0 }
+    return u64(n)
+}
+
+// Renders all frames that [start, end) shows, each group of passes in one go.
+fn prefetch(mut d: vector, mut own: vector, mut live: dict, doc: u64, media: u64, start: i64, end: i64, ask: scoped fn(mut vector, Call, string, u64, f64) -> Result<u64>) -> Result<bool> {
+    wanted = needed(mut d, doc, media, start, end)?
+    sources = live["sources"]
+    done = dict()
+    for i in 0..projectdoc.count(own, sources) {
+        render = kept(own, live, "k " + text(i))
+        if hasKey(done, render) { continue }
+        done[render] = 1
+        names = stringVector()
+        group = vector()
+        frames = vector()
+        for j in i..projectdoc.count(own, sources) {
+            name = projectdoc.getText(own, projectdoc.item(own, sources, j), "name")
+            list = projectdoc.get(d, wanted, name)
+            if kept(own, live, "k " + text(j)) != render || projectdoc.count(d, list) == 0 { continue }
+            push(mut group, j)
+            known = false
+            for other in names { if other == name { known = true } }
+            if known { continue }
+            push(mut names, name)
+            for k in 0..projectdoc.count(d, list) { push(mut frames, u64(projectdoc.whole(d, projectdoc.item(d, list, k), 0))) }
+        }
+        if group.len == 0 { continue }
+        distinct(mut frames)
+        source = projectdoc.item(own, sources, group[0])
+        session = projectdoc.getText(own, source, "session")
+        t = vector()
+        projectdoc.begin(mut t)
+        info = ask(mut t, Call.Info, session, infoBody(mut t, false, projectdoc.NULL), 5.0)?
+        fence = fenceOf(t, info, session, projectdoc.getText(own, source, "blend"), projectdoc.getText(own, source, "scene"))?
+        before = kept(own, live, "f " + session)
+        projectdoc.require(!exporting(live) || before == "" || before == fence, "stream_plate", "session changed during export")?
+        how = projectdoc.graft(own, projectdoc.get(own, source, "render"), mut t)
+        r = ask(mut t, Call.Sequence, session, sequenceBody(mut t, how, frames), patience(frames.len))?
+        projectdoc.require(count(t, projectdoc.get(t, r, "producer_generation")) == generationOf(fence), "stream_plate", "session changed while rendering; retry the export")?
+        paths = stringVector()
+        filesOf(t, r, frames, "stream_plate", mut paths)?
+        digest = projectdoc.getText(t, r, "sequence_digest")
+        generation = generationFor(mut live, "all ", render, digest)
+        for k in 0..frames.len { store(mut own, mut live, plateKey(render, generation, i64(frames[k])), paths[k]) }
+        for j in group {
+            live["v " + text(j)] = generation
+            live["d " + text(j)] = 0
+            keep(mut own, mut live, "c " + text(j), fence)
+        }
+        keep(mut own, mut live, "f " + session, fence)
+        note(mut own, mut live, session, names, wholeOf(t, r, "rendered_count"), wholeOf(t, r, "cached_count"), digest)
+    }
+    return success(true)
+}
+
+// {stream_renders, stream_cached, stream_sources}: how many frames came fresh or from the
+// cache of Blender, by session and by source.
+fn stats(mut d: vector, own: vector, live: dict) -> u64 {
+    fresh = vector()
+    cached = vector()
+    sessions = live["sessions"]
+    for i in 0..projectdoc.count(own, sessions) {
+        s = projectdoc.textOf(own, projectdoc.item(own, sessions, i))
+        projectdoc.addInt(mut d, mut fresh, s, i64(live["r " + s]))
+        projectdoc.addInt(mut d, mut cached, s, i64(live["h " + s]))
+    }
+    names = stringVector()
+    for i in 0..projectdoc.count(own, live["names"]) { push(mut names, projectdoc.textOf(own, projectdoc.item(own, live["names"], i))) }
+    sort(mut names)
+    rows = vector()
+    for name in names {
+        e = vector()
+        projectdoc.addInt(mut d, mut e, "rendered", i64(live["sr " + name]))
+        projectdoc.addInt(mut d, mut e, "cached", i64(live["sh " + name]))
+        if hasKey(live, "sd " + name) { projectdoc.addText(mut d, mut e, "sequence_digest", kept(own, live, "sd " + name)) }
+        projectdoc.add(mut d, mut rows, name, projectdoc.made(mut d, e))
+    }
+    out = vector()
+    projectdoc.add(mut d, mut out, "stream_renders", projectdoc.made(mut d, fresh))
+    projectdoc.add(mut d, mut out, "stream_cached", projectdoc.made(mut d, cached))
+    projectdoc.add(mut d, mut out, "stream_sources", projectdoc.made(mut d, rows))
+    return projectdoc.made(mut d, out)
+}

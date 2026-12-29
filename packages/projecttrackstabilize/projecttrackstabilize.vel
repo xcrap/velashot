@@ -1,0 +1,780 @@
+import commandstrack
+import host
+import linalg
+import mediafolder
+import num
+import projectdoc
+import projectdoccheck
+import projectdocgen
+import projectdocpath
+import projectdocsave
+import projectdocvalid
+import projectmedia
+import projectmediacache
+import projectops
+import projectopsdiff
+import projectpackfx
+import projecttextargs
+import projecttrackpin
+import projecttrackround
+import projecttracksteady
+
+// The `stabilize` command: takes the shake out of a shot with keys on the clip, never in the
+// source file. From upstream's src/project/tracking/stabilize.blood, stabilize_verify.blood
+// and the tracking half of stabilize_math.blood.
+//
+//     reply = projecttrackstabilize.verb(mut d, args, projectmedia.look)?
+//
+// One landmark gives the correction. A second one, which has no say in it, has to become
+// steadier too, or the command abstains and says why. With --verify it tracks both landmarks
+// again in a rendered movie. An answer with status "abstain" is a normal reply.
+
+const PLAN = "clip roi holdout sigma-ms max-zoom verify verify-mode emit-ops! json!"
+const GRID = "missing pictures, variable frame geometry or timestamps off the project grid"
+
+struct Box {
+    x: i64
+    y: i64
+    w: i64
+    h: i64
+}
+
+struct Shot {
+    path: string
+    w: i64
+    h: i64
+    start: i64
+    end: i64
+}
+
+// What a step found so far, and why it stopped, or "".
+struct Step {
+    result: u64
+    reason: string
+    extra: string
+}
+
+fn put(mut d: vector, v: u64, key: string, x: f64) -> u64 {
+    n = projectdoc.real(mut d, x)
+    return projectdoc.with(mut d, v, key, n)
+}
+
+fn putInt(mut d: vector, v: u64, key: string, x: i64) -> u64 {
+    n = projectdoc.int(mut d, x)
+    return projectdoc.with(mut d, v, key, n)
+}
+
+fn putText(mut d: vector, v: u64, key: string, s: string) -> u64 {
+    n = projectdoc.words(mut d, s)
+    return projectdoc.with(mut d, v, key, n)
+}
+
+fn pairOf(mut d: vector, a: i64, b: i64) -> u64 {
+    list = vector()
+    push(mut list, projectdoc.int(mut d, a))
+    push(mut list, projectdoc.int(mut d, b))
+    return projectdoc.listed(mut d, list)
+}
+
+fn mapIn(mut d: vector, v: u64, key: string) -> u64 {
+    m = projectdoc.get(d, v, key)
+    if m == projectdoc.NONE { return projectdoc.emptyMap(mut d) }
+    return m
+}
+
+fn rendered(mut d: vector, result: u64, key: string, v: u64) -> u64 {
+    m = projectdoc.with(mut d, mapIn(mut d, result, "render"), key, v)
+    return projectdoc.with(mut d, result, "render", m)
+}
+
+fn abstain(mut d: vector, result: u64, reason: string) -> u64 {
+    list = vector()
+    r = putText(mut d, result, "status", "abstain")
+    r = putText(mut d, r, "confidence", "none")
+    push(mut list, projectdoc.words(mut d, reason))
+    r = projectdoc.with(mut d, r, "reasons", projectdoc.listed(mut d, list))
+    return projectdoc.with(mut d, r, "ops", projectdoc.emptyList(mut d))
+}
+
+fn boxNode(mut d: vector, b: Box) -> u64 {
+    list = vector()
+    push(mut list, projectdoc.int(mut d, b.x))
+    push(mut list, projectdoc.int(mut d, b.y))
+    push(mut list, projectdoc.int(mut d, b.w))
+    push(mut list, projectdoc.int(mut d, b.h))
+    return projectdoc.listed(mut d, list)
+}
+
+fn boxText(b: Box) -> string {
+    return text(b.x) + "," + text(b.y) + "," + text(b.w) + "," + text(b.h)
+}
+
+// X,Y,W,H in whole source pixels, inside the picture.
+fn region(mut d: vector, words: string, w: i64, h: i64, field: string) -> Result<Box> {
+    bad = projectdoc.invalid(field, "expected X,Y,W,H")
+    values = vector()
+    acc = i64(0)
+    digits = 0
+    for i in 0..words.len + 1 {
+        c = u64(',')
+        if i < words.len { c = u64(words[i]) }
+        if c == ',' {
+            if digits < 1 || digits > 4 { return failure(bad) }
+            push(mut values, u64(acc))
+            acc = i64(0)
+            digits = 0
+        } else {
+            if c < '0' || c > '9' { return failure(bad) }
+            if digits < 5 { acc = acc * 10 + i64(c) - 48 }
+            digits = digits + 1
+        }
+    }
+    if values.len != 4 { return failure(bad) }
+    b = Box(i64(values[0]), i64(values[1]), i64(values[2]), i64(values[3]))
+    projectdoccheck.region(d, boxNode(mut d, b), w, h, field)?
+    return success(b)
+}
+
+// ---- which shots it takes ----
+
+fn isOne(d: vector, v: u64) -> bool {
+    if v == projectdoc.NONE { return true }
+    return projectdoc.isNumber(d, v) && projectdoc.number(d, v, 0.0) == 1.0
+}
+
+fn sameRatio(raw: string, want: linalg.Ratio) -> bool {
+    r = linalg.parseRatio(raw)
+    if !r.ok { return false }
+    return linalg.ratioCompare(r.value, want) == 0
+}
+
+// Why a clip cannot be stabilized, or "".
+fn unfit(d: vector, doc: u64, clip: u64, media: u64, rate: linalg.Ratio) -> string {
+    json = projectdoc.get(d, media, "json")
+    ok = true
+    if projectdoc.has(d, clip, "video") { ok = projectdoc.truthy(d, projectdoc.get(d, clip, "video")) }
+    if !projectdoc.getFlag(d, media, "video", false) || !projectdoc.has(d, json, "path") { ok = false }
+    if projectdoc.truthy(d, projectdoc.get(d, json, "still")) || projectdoc.truthy(d, projectdoc.get(d, json, "rotation")) { ok = false }
+    if projectdoc.truthy(d, projectdoc.get(d, json, "alpha_capable")) || !isOne(d, projectdoc.get(d, clip, "opacity")) { ok = false }
+    if projectdoc.textOr(d, clip, "blend", "normal") != "normal" { ok = false }
+    mattes = dict()
+    projectpackfx.producers(d, projectdoc.get(d, doc, "clips"), mut mattes)
+    if hasKey(mattes, projectdoc.getText(d, clip, "id")) { ok = false }
+    names = stringVector()
+    projectdoccheck.eachName("transform effects pin rect fit_align parent matte", mut names)
+    for name in names { if projectdoc.has(d, clip, name) { ok = false } }
+    size = projectdoc.get(d, doc, "size")
+    w = projectdoc.whole(d, projectdoc.item(d, size, 0), 0)
+    h = projectdoc.whole(d, projectdoc.item(d, size, 1), 0)
+    if w * projectdoc.getInt(d, media, "height", 0) != h * projectdoc.getInt(d, media, "width", 0) { ok = false }
+    if !ok { return "use an opaque, unrotated full-canvas video without existing geometry, effects or mattes" }
+
+    own = projectdoc.getText(d, media, "rate")
+    nominal = projectdoc.getText(d, json, "nominal_rate")
+    first = linalg.parseRatio(own)
+    second = linalg.parseRatio(nominal)
+    if !first.ok || !second.ok { return "unknown source frame rate" }
+    ok = sameRatio(own, rate) && sameRatio(nominal, rate) && linalg.ratioCompare(rate, projectdoccheck.whole(12)) >= 0
+    if projectdoc.has(d, clip, "ramp") { ok = false }
+    if projectdoc.has(d, clip, "speed") { if !sameRatio(projectdoc.getText(d, clip, "speed"), projectdoccheck.whole(1)) { ok = false } }
+    if !ok { return "requires 1x video at a constant project frame rate of at least 12 fps" }
+    long = projectdoc.getInt(d, clip, "duration", 0)
+    from = projectdoc.getInt(d, clip, "in", 0)
+    // At least 30 pictures and half a second.
+    if long < 30 || i64(2) * long * rate.bottom < rate.top || long > 3600 || from + long > 24000 {
+        return "clip or source prefix outside stabilization limits; trim the source first"
+    }
+    return ""
+}
+
+// ---- one landmark ----
+
+struct Tracked {
+    frames: u64
+    evidence: u64
+    reason: string
+}
+
+fn trackFailed(reason: string) -> Result<Tracked> {
+    return success(Tracked(projectdoc.NONE, projectdoc.NONE, reason))
+}
+
+// The last 300 bytes of a message.
+fn tail(s: string) -> string {
+    a = 0
+    b = s.len
+    while a < b && s[a] <= ' ' { a = a + 1 }
+    while b > a && s[b - 1] <= ' ' { b = b - 1 }
+    if b - a > 300 { a = b - 300 }
+    part = slice(s, a, b)
+    if !part.ok { return "" }
+    return part.value
+}
+
+// Why one picture cannot be trusted, or "".
+fn doubt(d: vector, f: u64) -> string {
+    reason = projectdoc.get(d, f, "reason")
+    if projectdoc.truthy(d, reason) { return projectdoc.textOr(d, f, "reason", "") }
+    if projectdoc.getNumber(d, f, "confidence", 0.0) < 0.5 { return "low_confidence" }
+    if projectdoc.getInt(d, f, "inliers", 0) < 8 { return "weak_support" }
+    if projectdoc.getNumber(d, f, "rms_px", 0.0) > 1.0 { return "high_rms" }
+    return ""
+}
+
+// Follows a landmark with the `track` command. `space` is "source" or "rendered".
+fn follow(mut d: vector, shot: Shot, box: Box, label: string, space: string) -> Result<Tracked> {
+    args = stringVector()
+    push(mut args, "--input")
+    push(mut args, shot.path)
+    push(mut args, "--from")
+    push(mut args, text(shot.start))
+    push(mut args, "--to")
+    push(mut args, text(shot.end))
+    push(mut args, "--roi")
+    push(mut args, boxText(box))
+    push(mut args, "--model")
+    push(mut args, "similarity")
+    ran = commandstrack.answer(args)
+    if ran.code != 0 { return trackFailed(label + " tracking failed: " + tail(ran.line)) }
+    track = projectdoc.parse(mut d, ran.line)?
+    projecttrackpin.validate(d, track)?
+    roi = projectdoc.get(d, track, "roi")
+    same = projectdoc.getInt(d, track, "from", -1) == shot.start && projectdoc.getInt(d, track, "to", -1) == shot.end && projectdoc.getText(d, track, "model") == "similarity"
+    same = same && projectdoc.getInt(d, track, "width", -1) == shot.w && projectdoc.getInt(d, track, "height", -1) == shot.h
+    same = same && projectdoc.getInt(d, roi, "x", -1) == box.x && projectdoc.getInt(d, roi, "y", -1) == box.y && projectdoc.getInt(d, roi, "w", -1) == box.w && projectdoc.getInt(d, roi, "h", -1) == box.h
+    if !same { return trackFailed(label + " track does not match the requested source range or region") }
+
+    frames = projectdoc.get(d, track, "frames")
+    n = projectdoc.count(d, frames)
+    gaps = vector()
+    reasons = stringVector()
+    lost = 0
+    sure = projectdoc.NONE
+    few = projectdoc.NONE
+    worst = projectdoc.int(mut d, 0)
+    for i in 0..n {
+        f = projectdoc.item(d, frames, i)
+        why = doubt(d, f)
+        if why != "" {
+            at = projectdoc.getInt(d, f, "frame", 0)
+            lost = lost + 1
+            k = gaps.len
+            joined = false
+            if k > 0 { joined = i64(gaps[k - 1]) == at && reasons[reasons.len - 1] == why }
+            if joined {
+                gaps[k - 1] = u64(at + 1)
+            } else {
+                push(mut gaps, u64(at))
+                push(mut gaps, u64(at + 1))
+                push(mut reasons, why)
+            }
+        }
+        c = projectdoc.get(d, f, "confidence")
+        if i == 0 || projectdoc.number(d, c, 0.0) < projectdoc.number(d, sure, 0.0) { sure = c }
+        c = projectdoc.get(d, f, "inliers")
+        if i == 0 || projectdoc.whole(d, c, 0) < projectdoc.whole(d, few, 0) { few = c }
+        c = projectdoc.get(d, f, "rms_px")
+        if projectdoc.truthy(d, c) && projectdoc.number(d, c, 0.0) > projectdoc.number(d, worst, 0.0) { worst = c }
+    }
+    list = vector()
+    one = vector()
+    for i in 0..reasons.len {
+        clear(mut one)
+        push(mut one, projectdoc.int(mut d, i64(gaps[2 * i])))
+        push(mut one, projectdoc.int(mut d, i64(gaps[2 * i + 1])))
+        push(mut one, projectdoc.words(mut d, reasons[i]))
+        push(mut list, projectdoc.listed(mut d, one))
+    }
+    e = vector()
+    projectdoc.add(mut d, mut e, "roi", boxNode(mut d, box))
+    projectdoc.addText(mut d, mut e, "track_sha256", projectdoc.sha256(ran.line + "\n"))
+    projectdoc.add(mut d, mut e, "min_confidence", sure)
+    projectdoc.add(mut d, mut e, "min_inliers", few)
+    projectdoc.add(mut d, mut e, "max_rms_px", worst)
+    projectdoc.add(mut d, mut e, space + "_gaps", projectdoc.listed(mut d, list))
+    if space == "rendered" { projectdoc.addInt(mut d, mut e, "usable_frames", i64(n - lost)) }
+    why = ""
+    if reasons.len > 0 { why = label + " unreliable at " + space + " frame " + text(i64(gaps[0])) + ": " + reasons[0] }
+    return success(Tracked(frames, projectdoc.made(mut d, e), why))
+}
+
+// The centers of a landmark, `scale` times as large.
+fn centers(d: vector, frames: u64, wide: f64, over: f64) -> f64[] {
+    n = projectdoc.count(d, frames)
+    out = floats(2 * n)
+    for i in 0..n {
+        c = projectdoc.get(d, projectdoc.item(d, frames, i), "center")
+        out[2 * i] = projectdoc.getNumber(d, c, "x", 0.0) * wide / over
+        out[2 * i + 1] = projectdoc.getNumber(d, c, "y", 0.0) * wide / over
+    }
+    return move out
+}
+
+fn sureness(d: vector, frames: u64) -> f64[] {
+    n = projectdoc.count(d, frames)
+    out = floats(n)
+    for i in 0..n { out[i] = projectdoc.getNumber(d, projectdoc.item(d, frames, i), "confidence", 0.0) }
+    return move out
+}
+
+// ---- the clock of a movie ----
+
+// Whether picture i of a movie is shown at i divided by the rate, for all pictures up to
+// `end`. `full` asks for no pictures after that. `extra` of the answer is the time base.
+fn clock(mut d: vector, shot: Shot, rate: linalg.Ratio, result: u64, full: bool) -> Result<Step> {
+    if contains(shot.path, "\n") { return success(Step(result, "could not verify decoded picture timestamps", "")) }
+    // What ffprobe says on standard error spoils the answer, as it should.
+    said = host.ask("/bin/sh\n-c\nexec ffprobe \"$@\" 2>&1\nffprobe\n-v\nerror\n-protocol_whitelist\nfile\n-threads\n0\n-select_streams\nv\n-read_intervals\n%+#" + text(shot.end + 32) + "\n-show_entries\nstream=time_base,sample_aspect_ratio:stream_disposition=attached_pic:frame=pts,width,height\n-of\njson\n" + shot.path)
+    if !said.ok {
+        there = host.ask("ffprobe\n-version")
+        if !there.ok { return success(Step(result, "[Errno 2] No such file or directory: 'ffprobe'", "")) }
+        return success(Step(result, "could not verify decoded picture timestamps", "")) }
+    parsed = projectdoc.parse(mut d, said.value)
+    if !parsed.ok { return success(Step(result, "could not verify decoded picture timestamps", "")) }
+    data = parsed.value
+    streams = projectdoc.get(d, data, "streams")
+    stream = projectdoc.item(d, streams, 0)
+    ok = projectdoc.count(d, streams) == 1
+    if ok {
+        ok = projectdoc.getInt(d, projectdoc.get(d, stream, "disposition"), "attached_pic", 1) == 0
+        square = projectdoc.get(d, stream, "sample_aspect_ratio")
+        if square != projectdoc.NONE && !projectdoc.is(d, square, "1:1") { ok = false }
+    }
+    if !ok { return success(Step(result, "expected a single unambiguous square-pixel video stream", "")) }
+    base = linalg.parseRatio(projectdoc.getText(d, stream, "time_base"))
+    if !base.ok { return success(Step(result, "unknown video time base", "")) }
+    tick = base.value
+    frames = projectdoc.get(d, data, "frames")
+    n = i64(projectdoc.count(d, frames))
+    res = result
+    if full {
+        count = projectdoc.int(mut d, n)
+        res = rendered(mut d, res, "decoded_frames", count)
+        if n != shot.end { return success(Step(res, "decoded picture count differs from the full timeline", "")) }
+    }
+    if n < shot.end { return success(Step(res, GRID, "")) }
+    step = linalg.ratioProduct(tick, rate)
+    if !step.ok { return success(Step(res, GRID, "")) }
+    for i in 0..u64(shot.end) {
+        f = projectdoc.item(d, frames, i)
+        pts = projectdoc.get(d, f, "pts")
+        good = projectdoc.isInt(d, pts) && projectdoc.getInt(d, f, "width", -1) == shot.w && projectdoc.getInt(d, f, "height", -1) == shot.h
+        if good {
+            at = linalg.ratioProduct(projectdoccheck.whole(projectdoc.whole(d, pts, 0)), step.value)
+            good = at.ok
+            if good { good = linalg.ratioCompare(at.value, projectdoccheck.whole(i64(i))) == 0 }
+        }
+        if !good { return success(Step(res, GRID, "")) }
+    }
+    return success(Step(res, "", linalg.ratioText(tick)))
+}
+
+fn infoText(path: string, error: string) -> string {
+    if contains(error, "ermission") { return "[Errno 13] Permission denied: '" + path + "'" }
+    return "[Errno 2] No such file or directory: '" + path + "'"
+}
+
+// ---- the plan ----
+
+struct Paths {
+    result: u64
+    reason: string
+    // How much larger the picture is where the paths were taken.
+    scale: f64
+}
+
+fn stopped(result: u64, reason: string) -> Result<Paths> { return success(Paths(result, reason, 1.0)) }
+
+fn between(path: f64[], a: u64, b: u64) -> f64 {
+    return projectdocgen.hypot(path[2 * b] - path[2 * a], path[2 * b + 1] - path[2 * a + 1])
+}
+
+fn append(path: f64[], mut out: vector) {
+    clear(mut out)
+    for i in 0..path.len { push(mut out, floatBits(path[i])) }
+}
+
+// Measures both landmarks and answers with the edit, or with a reason to leave the shot
+// alone. With a `mode` it gives in `first` and `second` where they should be on the canvas,
+// as they are ("original") or as the edit moves them ("stabilized").
+fn plan(mut d: vector, doc: u64, clip: u64, shot: Shot, roi: string, holdout: string, sigma: i64, rate: linalg.Ratio, result: u64, mode: string, mut first: vector, mut second: vector) -> Result<Paths> {
+    res = result
+    fit = region(mut d, roi, shot.w, shot.h, "roi")?
+    hold = region(mut d, holdout, shot.w, shot.h, "holdout")?
+    if fit.x < hold.x + hold.w && hold.x < fit.x + fit.w && fit.y < hold.y + hold.h && hold.y < fit.y + fit.h { return stopped(res, "overlapping regions are not independent") }
+    original = projectdocpath.info(shot.path)
+    if !original.ok { return stopped(res, infoText(shot.path, original.error)) }
+    whole = shot
+    whole.start = 0
+    c = clock(mut d, whole, rate, res, false)?
+    if c.reason != "" { return stopped(res, c.reason) }
+    res = putText(mut d, res, "time_base", c.extra)
+    before = original.value
+    digest = projectdocpath.fileHash(shot.path, before.size)
+    if !digest.ok { return stopped(res, infoText(shot.path, digest.error)) }
+    res = putText(mut d, res, "source_sha256", digest.value)
+    size = projectdoc.get(d, doc, "size")
+    w = projectdoc.whole(d, projectdoc.item(d, size, 0), 0)
+    h = projectdoc.whole(d, projectdoc.item(d, size, 1), 0)
+    cx = f64(w) / 2.0
+    cy = f64(h) / 2.0
+    spread = f64(sigma) * linalg.ratioValue(rate) / 1000.0
+    tenth = linalg.ratioQuotient(rate, projectdoccheck.whole(10))
+    if !tenth.ok { return failure(projectdoc.broken("time arithmetic overflow")) }
+    radius = linalg.ratioRound(tenth.value)
+    if radius < 1 { radius = i64(1) }
+    res = putInt(mut d, res, "jitter_radius_frames", radius)
+
+    t = follow(mut d, shot, fit, "fit", "source")?
+    if t.evidence != projectdoc.NONE { res = projectdoc.with(mut d, res, "fit", t.evidence) }
+    if t.reason != "" { return stopped(res, t.reason) }
+    a = centers(d, t.frames, f64(w), f64(shot.w))
+    sure = sureness(d, t.frames)
+    shifts = projecttracksteady.correction(a, sure, spread)
+    n = a.len / 2
+    moved = floats(2 * n)
+    bend = projecttracksteady.curves(mut d, w, h, shifts, res, mut moved)?
+    res = bend.result
+    if bend.reason != "" { return stopped(res, bend.reason) }
+
+    t = follow(mut d, shot, hold, "holdout", "source")?
+    if t.evidence != projectdoc.NONE { res = projectdoc.with(mut d, res, "holdout", t.evidence) }
+    if t.reason != "" { return stopped(res, t.reason) }
+    b = centers(d, t.frames, f64(w), f64(shot.w))
+    trust = sureness(d, t.frames)
+    check = projecttracksteady.correction(b, trust, spread)
+    later = projectdocpath.info(shot.path)
+    if !later.ok { return stopped(res, infoText(shot.path, later.error)) }
+    if !projectmediacache.alike(before, later.value) { return stopped(res, "source changed during analysis") }
+
+    // How steady both are, before and after the edit.
+    was = floats(2)
+    will = floats(2)
+    for k in 0..2 {
+        label = "fit"
+        path = floats(2 * n)
+        for i in 0..2 * n { path[i] = a[i] }
+        if k == 1 {
+            label = "holdout"
+            for i in 0..2 * n { path[i] = b[i] }
+        }
+        after = floats(2 * n)
+        for i in 0..n {
+            after[2 * i] = cx + bend.zoom * (path[2 * i] - cx) + moved[2 * i]
+            after[2 * i + 1] = cy + bend.zoom * (path[2 * i + 1] - cy) + moved[2 * i + 1]
+        }
+        if mode == "stabilized" {
+            if k == 0 { append(after, mut first) } else { append(after, mut second) }
+        } else {
+            if k == 0 { append(path, mut first) } else { append(path, mut second) }
+        }
+        was[k] = projecttracksteady.jitter(path, u64(radius))
+        will[k] = projecttracksteady.jitter(after, u64(radius))
+        m = projectdoc.get(d, res, label)
+        m = put(mut d, m, "before_jitter_px", was[k])
+        m = put(mut d, m, "predicted_jitter_px", will[k])
+        m = put(mut d, m, "before_travel_px", between(path, 0, n - 1))
+        m = put(mut d, m, "predicted_travel_px", between(after, 0, n - 1))
+        res = projectdoc.with(mut d, res, label, m)
+        for i in 0..n {
+            inside = after[2 * i] >= 0.0 && after[2 * i] < f64(w) && after[2 * i + 1] >= 0.0 && after[2 * i + 1] < f64(h)
+            if !inside { return stopped(res, label + " landmark would leave the stabilized frame") }
+        }
+    }
+
+    // Whether both see the same movement. The line between them stands for the scene.
+    line = floats(2 * n)
+    off = floats(2 * n)
+    for i in 0..2 * n {
+        line[i] = b[i] - a[i]
+        off[i] = shifts[i] - check[i]
+    }
+    apart = projecttracksteady.length(line, 0)
+    start = apart
+    drift = 0.0
+    for i in 0..n {
+        apart = num.min(apart, projecttracksteady.length(line, i))
+        drift = num.max(drift, between(line, 0, i))
+    }
+    if apart < 0.1 * num.max(f64(w), f64(h)) { return stopped(res, "landmarks too close for an independent holdout") }
+    drift = drift / start
+    mismatch = projecttracksteady.rms(off)
+    res = put(mut d, res, "min_separation_px", apart)
+    res = put(mut d, res, "relative_drift", drift)
+    res = put(mut d, res, "correction_mismatch_px", mismatch)
+    if num.min(was[0], was[1]) < 0.2 { return stopped(res, "weak motion: jitter below 0.2 px on one or both landmarks") }
+    if drift > 0.15 || mismatch > 0.5 * num.min(projecttracksteady.rms(shifts), projecttracksteady.rms(check)) { return stopped(res, "parallax or independent motion: landmarks disagree") }
+    if was[0] - will[0] < 0.05 || will[0] > 0.8 * was[0] { return stopped(res, "fit: insufficient jitter reduction") }
+    if was[1] - will[1] < 0.05 || will[1] > 0.8 * was[1] { return stopped(res, "holdout: insufficient jitter reduction") }
+    if mode == "stabilized" { return success(Paths(res, "", bend.zoom)) }
+    if mode != "" { return success(Paths(res, "", 1.0)) }
+    return success(Paths(finish(mut d, doc, res, clip, bend.props)?, "", 0.0))
+}
+
+fn finish(mut d: vector, doc: u64, result: u64, clip: u64, props: u64) -> Result<u64> {
+    e = vector()
+    ops = vector()
+    projectdoc.addText(mut d, mut e, "op", "guard")
+    projectdoc.addText(mut d, mut e, "revision", projectdoc.getText(d, result, "base"))
+    push(mut ops, projectdoc.made(mut d, e))
+    clear(mut e)
+    for i in 0..projectdoc.count(d, props) { projectdoc.add(mut d, mut e, "transform." + projectdoc.keyOf(d, props, i), projectdoc.valueOf(d, props, i)) }
+    mapped = projectdoc.made(mut d, e)
+    clear(mut e)
+    projectdoc.addText(mut d, mut e, "op", "patch")
+    projectdoc.addText(mut d, mut e, "id", projectdoc.getText(d, clip, "id"))
+    projectdoc.add(mut d, mut e, "props", mapped)
+    push(mut ops, projectdoc.made(mut d, e))
+    batch = projectdoc.listed(mut d, ops)
+    edited = projectops.apply(mut d, doc, batch, false)?
+    revision = projectdoc.revision(d, edited)?
+    changes = projectopsdiff.diff(mut d, doc, edited)?
+    r = putText(mut d, result, "status", "planned")
+    r = putText(mut d, r, "confidence", "medium")
+    r = projectdoc.with(mut d, r, "reasons", projectdoc.emptyList(mut d))
+    r = projectdoc.with(mut d, r, "ops", batch)
+    r = putText(mut d, r, "revision", revision)
+    dirty = projectdoc.get(d, changes, "dirty")
+    if dirty == projectdoc.NONE { dirty = projectdoc.NULL }
+    return success(projectdoc.with(mut d, r, "dirty", dirty))
+}
+
+// ---- a rendered movie ----
+
+// Checks that a movie is the whole timeline at the size and rate of the project. `extra` of
+// the answer is the path of the movie.
+fn export(mut d: vector, doc: u64, given: string, mode: string, rate: linalg.Ratio, result: u64) -> Result<Step> {
+    count = projectdoccheck.extent(d, doc)
+    size = projectdoc.get(d, doc, "size")
+    e = vector()
+    projectdoc.addText(mut d, mut e, "mode", mode)
+    projectdoc.add(mut d, mut e, "expected_size", size)
+    projectdoc.addText(mut d, mut e, "expected_rate", linalg.ratioText(rate))
+    projectdoc.addInt(mut d, mut e, "expected_frames", count)
+    projectdoc.add(mut d, mut e, "timeline_matched", projectdoc.FALSE)
+    projectdoc.addText(mut d, mut e, "limits", "Foreground landmarks only. Matching clocks and paths cannot prove movie identity or background stability.")
+    res = projectdoc.with(mut d, result, "render", projectdoc.made(mut d, e))
+    clips = projectdoc.get(d, doc, "clips")
+    single = projectdoc.count(d, clips) == 1 && !projectdoc.truthy(d, projectdoc.get(d, doc, "groups"))
+    if single { single = projectdoc.getInt(d, projectdoc.item(d, clips, 0), "at", 0) == 0 }
+    if !single { return success(Step(res, "verify requires an original single shot filling the timeline from frame zero", "")) }
+    path = projectdocpath.realOr(projectdocpath.absolute(given))
+    there = projectdocpath.info(path)
+    if !there.ok { return success(Step(res, infoText(path, there.error), "")) }
+    probed = projectmedia.probe(mut d, path, path)
+    if !probed.ok { return success(Step(res, "could not probe the rendered movie", "")) }
+    movie = probed.value
+    json = projectdoc.get(d, movie, "json")
+    if !projectdoc.getFlag(d, movie, "video", false) || projectdoc.getFlag(d, movie, "still", false) { return success(Step(res, "render: expected a rendered movie", "")) }
+    w = projectdoc.getInt(d, movie, "width", 0)
+    h = projectdoc.getInt(d, movie, "height", 0)
+    res = rendered(mut d, res, "size", pairOf(mut d, w, h))
+    names = stringVector()
+    projectdoccheck.eachName("rotation frames rate nominal_rate seconds", mut names)
+    for name in names {
+        v = projectdoc.get(d, json, name)
+        if v == projectdoc.NONE { v = projectdoc.NULL }
+        res = rendered(mut d, res, name, v)
+    }
+    if w != projectdoc.whole(d, projectdoc.item(d, size, 0), 0) || h != projectdoc.whole(d, projectdoc.item(d, size, 1), 0) || projectdoc.truthy(d, projectdoc.get(d, json, "rotation")) {
+        return success(Step(res, "render: expected the unrotated project canvas", ""))
+    }
+    for i in 2..4 {
+        r = linalg.parseRatio(projectdoc.getText(d, json, names[i]))
+        if !r.ok { return success(Step(res, "render: Invalid literal for Fraction: '" + projectdoc.getText(d, json, names[i]) + "'", "")) }
+    }
+    if !sameRatio(projectdoc.getText(d, json, "rate"), rate) || !sameRatio(projectdoc.getText(d, json, "nominal_rate"), rate) { return success(Step(res, "render: frame rate must match the project exactly", "")) }
+    covered = projectdoc.isNothing(projectdoc.get(d, json, "frames"))
+    if !covered { covered = projectdoc.getInt(d, json, "frames", -1) == count }
+    seconds = linalg.parseRatio(projectdoc.getText(d, json, "seconds"))
+    if covered {
+        covered = seconds.ok
+        if covered {
+            long = linalg.ratioProduct(seconds.value, rate)
+            covered = long.ok
+            if covered { covered = linalg.ratioCompare(long.value, projectdoccheck.whole(count)) == 0 }
+        }
+    }
+    if !covered { return success(Step(res, "render: expected exact coverage of the full timeline", "")) }
+    c = clock(mut d, Shot(path, w, h, 0, count), rate, res, true)?
+    res = c.result
+    if c.reason != "" {
+        if projectdoc.starts(c.reason, 0, "[Errno ") { return success(Step(res, c.reason, "")) }
+        return success(Step(res, "render: " + c.reason, ""))
+    }
+    base = projectdoc.words(mut d, c.extra)
+    res = rendered(mut d, res, "time_base", base)
+    now = there.value
+    digest = projectdocpath.fileHash(path, now.size)
+    if !digest.ok { return success(Step(res, infoText(path, digest.error), "")) }
+    hash = projectdoc.words(mut d, digest.value)
+    res = rendered(mut d, res, "sha256", hash)
+    res = rendered(mut d, res, "timeline_matched", projectdoc.TRUE)
+    return success(Step(res, "", path))
+}
+
+fn setTrack(mut d: vector, result: u64, label: string, v: u64) -> u64 {
+    tracks = projectdoc.with(mut d, mapIn(mut d, mapIn(mut d, result, "render"), "tracks"), label, v)
+    return rendered(mut d, result, "tracks", tracks)
+}
+
+// Tracks both landmarks in the rendered movie and compares them with their planned paths.
+fn verify(mut d: vector, shot: Shot, first: vector, second: vector, wide: i64, scale: f64, planned: u64, result: u64, stamp: mediafolder.Info) -> Result<Step> {
+    res = rendered(mut d, result, "tracks", projectdoc.emptyMap(mut d))
+    radius = projectdoc.getInt(d, planned, "jitter_radius_frames", 0)
+    measured = vector()
+    factor = scale * f64(shot.w) / f64(wide)
+    for k in 0..2 {
+        label = "fit"
+        path = floats(first.len)
+        for i in 0..first.len {
+            path[i] = fromBits(first[i])
+            if k == 1 { path[i] = fromBits(second[i]) }
+        }
+        if k == 1 { label = "holdout" }
+        found = projectdoc.get(d, planned, label)
+        roi = projectdoc.get(d, found, "roi")
+        rw = projecttrackround.even(f64(projectdoc.whole(d, projectdoc.item(d, roi, 2), 0)) * factor)
+        rh = projecttrackround.even(f64(projectdoc.whole(d, projectdoc.item(d, roi, 3), 0)) * factor)
+        rx = projecttrackround.even(path[0] - rw / 2.0)
+        ry = projecttrackround.even(path[1] - rh / 2.0)
+        box = Box(i64(rx), i64(ry), i64(rw), i64(rh))
+        good = projectdoccheck.region(d, boxNode(mut d, box), shot.w, shot.h, label)
+        if !good.ok { return success(Step(res, "render: " + messageOf(good.error), "")) }
+        tried = follow(mut d, shot, box, label, "rendered")
+        if !tried.ok { return success(Step(res, "render: " + messageOf(tried.error), "")) }
+        t = tried.value
+        if t.evidence != projectdoc.NONE { res = setTrack(mut d, res, label, t.evidence) }
+        if t.reason != "" { return success(Step(res, "render: " + t.reason, "")) }
+        points = centers(d, t.frames, 1.0, 1.0)
+        n = points.len
+        if path.len < n { n = path.len }
+        off = floats(n)
+        for i in 0..n { off[i] = points[i] - points[i % 2] - (path[i] - path[i % 2]) }
+        error = projecttracksteady.rms(off)
+        res = setTrack(mut d, res, label, put(mut d, t.evidence, "displacement_error_rms_px", error))
+        if error > 1.0 { return success(Step(res, "rendered " + label + " path differs from the declared mode by more than 1 px RMS", "")) }
+        shake = projecttracksteady.jitter(points, u64(radius))
+        e = vector()
+        projectdoc.add(mut d, mut e, "jitter_px", projectdoc.real(mut d, shake))
+        projectdoc.add(mut d, mut e, "reduction_vs_source_pct", projectdoc.real(mut d, 100.0 * (1.0 - shake / projectdoc.getNumber(d, found, "before_jitter_px", 0.0))))
+        projectdoc.add(mut d, mut measured, label, projectdoc.made(mut d, e))
+    }
+    now = projectdocpath.info(shot.path)
+    if !now.ok { return success(Step(res, infoText(shot.path, now.error), "")) }
+    if !projectmediacache.alike(stamp, now.value) { return success(Step(res, "render changed during verification", "")) }
+    window = projectdoc.int(mut d, i64(2) * radius + 1)
+    res = rendered(mut d, res, "window_frames", window)
+    res = rendered(mut d, res, "center_range", pairOf(mut d, radius, shot.end - radius))
+    many = projectdoc.int(mut d, shot.end - i64(2) * radius)
+    res = rendered(mut d, res, "complete_windows", many)
+    res = putText(mut d, res, "status", "measured")
+    res = projectdoc.with(mut d, res, "measured", projectdoc.made(mut d, measured))
+    res = projectdoc.with(mut d, res, "reasons", projectdoc.emptyList(mut d))
+    res = projectdoc.with(mut d, res, "ops", projectdoc.emptyList(mut d))
+    return success(Step(res, "", ""))
+}
+
+fn messageOf(error: string) -> string {
+    p = projectdoc.problem(error)
+    return p.message
+}
+
+// ---- the command ----
+
+struct Options {
+    clip: string
+    roi: string
+    holdout: string
+    sigma: i64
+    zoom: f64
+    movie: string
+    mode: string
+}
+
+fn stabilize(mut d: vector, doc: u64, summary: u64, o: Options) -> Result<u64> {
+    projectdoc.require(o.sigma >= 40 && o.sigma <= 500, "sigma-ms", "expected an integer in 40..500")?
+    projectdoc.require(o.zoom >= 1.0 && o.zoom <= 1.1, "max-zoom", "expected a zoom factor in 1..1.10")?
+    clips = projectdoc.get(d, doc, "clips")
+    row = projectdoc.rowWith(d, clips, "id", o.clip)
+    if row >= projectdoc.count(d, clips) { return failure(projectdoc.invalid("clip", "unknown target clip")) }
+    clip = projectdoc.item(d, clips, row)
+    rate = projectdoccheck.rateOf(d, doc)?
+    media = projectdocvalid.mediaOf(d, summary, projectdoc.getText(d, clip, "src"))
+    if media == projectdoc.NONE { return failure(projectdoc.broken("unknown target media")) }
+    from = projectdoc.getInt(d, clip, "in", 0)
+    to = from + projectdoc.getInt(d, clip, "duration", 0)
+    e = vector()
+    projectdoc.addText(mut d, mut e, "base", projectdoc.revision(d, doc)?)
+    projectdoc.addText(mut d, mut e, "clip", o.clip)
+    projectdoc.addText(mut d, mut e, "rate", linalg.ratioText(rate))
+    projectdoc.add(mut d, mut e, "source_range", pairOf(mut d, from, to))
+    projectdoc.addInt(mut d, mut e, "sigma_ms", o.sigma)
+    projectdoc.add(mut d, mut e, "max_zoom", projectdoc.real(mut d, o.zoom))
+    result = projectdoc.made(mut d, e)
+    why = unfit(d, doc, clip, media, rate)
+    if why != "" { return success(abstain(mut d, result, why)) }
+    shot = Shot(projectdoc.getText(d, media, "path"), projectdoc.getInt(d, media, "width", 0), projectdoc.getInt(d, media, "height", 0), from, to)
+    first = vector()
+    second = vector()
+    if o.mode == "" {
+        p = plan(mut d, doc, clip, shot, o.roi, o.holdout, o.sigma, rate, result, "", mut first, mut second)?
+        if p.reason != "" { return success(abstain(mut d, p.result, p.reason)) }
+        return success(p.result)
+    }
+    clear(mut e)
+    projectdoc.add(mut d, mut e, "source_plan", result)
+    outer = projectdoc.made(mut d, e)
+    movie = projectdocpath.realOr(projectdocpath.absolute(o.movie))
+    stamp = projectdocpath.info(movie)
+    x = export(mut d, doc, o.movie, o.mode, rate, outer)?
+    outer = x.result
+    if x.reason != "" { return success(abstain(mut d, outer, x.reason)) }
+    p = plan(mut d, doc, clip, shot, o.roi, o.holdout, o.sigma, rate, result, o.mode, mut first, mut second)?
+    outer = projectdoc.with(mut d, outer, "source_plan", p.result)
+    if p.reason != "" { return success(abstain(mut d, outer, p.reason)) }
+    if !stamp.ok { return success(abstain(mut d, outer, infoText(movie, stamp.error))) }
+    size = projectdoc.get(d, doc, "size")
+    whole = Shot(x.extra, projectdoc.whole(d, projectdoc.item(d, size, 0), 0), projectdoc.whole(d, projectdoc.item(d, size, 1), 0), 0, projectdoccheck.extent(d, doc))
+    v = verify(mut d, whole, first, second, shot.w, p.scale, p.result, outer, stamp.value)?
+    if v.reason != "" { return success(abstain(mut d, v.result, v.reason)) }
+    return success(v.result)
+}
+
+fn verb(mut d: vector, args: stringVector, look: scoped fn(mut vector, projectdocvalid.Ask, u64, string, string, string) -> Result<u64>) -> Result {
+    names = stringVector()
+    values = stringVector()
+    rest = stringVector()
+    projecttextargs.parse(args, PLAN, mut names, mut values, mut rest)?
+    mode = projecttextargs.value(names, values, "verify-mode", "")
+    asked = projecttextargs.has(names, "verify-mode")
+    if asked && mode != "original" && mode != "stabilized" { return failure(projectdoc.usage("argument --verify-mode: expected original or stabilized, got '" + mode + "'")) }
+    sigma = projecttextargs.integer(names, values, "sigma-ms", 160)?
+    zoom = projecttextargs.number(names, values, "max-zoom", 0, 1.1)?
+    if rest.len != 1 || !projecttextargs.has(names, "clip") || !projecttextargs.has(names, "roi") || !projecttextargs.has(names, "holdout") {
+        return failure(projectdoc.usage("missing or invalid required arguments for stabilize"))
+    }
+    emit = projecttextargs.has(names, "emit-ops")
+    path = projectdocpath.realOr(rest[0])
+    doc = projectdocsave.read(mut d, path)?
+    summary = projectdocvalid.check(mut d, doc, projectdocpath.parent(path), look)?
+    movie = projecttextargs.value(names, values, "verify", "")
+    verifies = projecttextargs.has(names, "verify")
+    projectdoc.require(!verifies || !emit, "emit-ops", "--verify cannot be combined with --emit-ops")?
+    projectdoc.require((!verifies && !asked) || (movie != "" && asked), "verify-mode", "use --verify MOVIE with --verify-mode original or stabilized")?
+    o = Options(projecttextargs.value(names, values, "clip", ""), projecttextargs.value(names, values, "roi", ""), projecttextargs.value(names, values, "holdout", ""), sigma, zoom, movie, mode)
+    answer = stabilize(mut d, doc, summary, o)?
+    if emit {
+        if projectdoc.getText(d, answer, "status") != "planned" {
+            list = projectdoc.get(d, answer, "reasons")
+            reasons = stringVector()
+            for i in 0..projectdoc.count(d, list) { push(mut reasons, projectdoc.textOf(d, projectdoc.item(d, list, i))) }
+            return failure(projectdoc.trouble("stabilization_abstained", "clip", joinText(reasons, "; "), ""))
+        }
+        return projectdoc.encode(d, projectdoc.get(d, answer, "ops"))
+    }
+    e = vector()
+    projectdoc.add(mut d, mut e, "ok", projectdoc.TRUE)
+    for i in 0..projectdoc.count(d, answer) { projectdoc.add(mut d, mut e, projectdoc.keyOf(d, answer, i), projectdoc.valueOf(d, answer, i)) }
+    return projectdoc.encode(d, projectdoc.made(mut d, e))
+}

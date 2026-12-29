@@ -1,0 +1,735 @@
+// A session of Blender that is running with the stream-plate add-on, asked over its local
+// socket. The protocol is plate.bin-rpc/1, called BKU1. Ported from Bloodshot's
+// src/project/plate/plate_wire.blood, plate_wire_codec.blood and plate_wire_decode.blood.
+//
+//     sessionInfo(mut d, session, wantDigest, camera, seconds)?
+//     renderFrame(mut d, session, body, seconds)?
+//     renderSequence(mut d, session, body, seconds)?
+//
+// `d` is a tree of packages/projectdoc, and so are `body` and the answer. A field that is
+// missing or null in `body` has its usual value:
+//
+//     both       width 0, height 0, percentage 100, samples 0, engine CYCLES or EEVEE,
+//                device AUTO, CPU, GPU, OPTIX or METAL, file_format OPEN_EXR,
+//                OPEN_EXR_MULTILAYER or PNG, film_transparent, camera, scene, passes,
+//                use_cache true
+//     a frame    frame 0, path
+//     a run      start, end, step, frames, output_dir
+//
+// The add-on writes ~/.stream-plate/sessions/NAME.json with the path of its socket and a
+// token, and BLOODSHOT_PLATE_RUNTIME_DIR names another folder. Nothing here starts or stops
+// Blender: without a session, or when nobody answers in time, the call is an error with the
+// code of the protocol, such as NOT_FOUND, CONNECTION_ERROR or TIMEOUT. Every call opens
+// its own connection and is never sent twice.
+//
+// A request is the text BKU1, twelve bytes and a body. The twelve bytes are the operation,
+// flags (1: the body starts with the token), two zeros, a number and the length of the body.
+// Answers have no text in front. Empty heartbeats may come before the one that counts.
+// Numbers are little-endian, and a text has its length in four bytes before it.
+import host
+import mediafolder
+import net
+import num
+import projectdoc
+import projectdocpath
+import scan
+
+const PROTOCOL = 6
+const HEAD = 12
+const MOST_BYTES = 4194304
+const MOST_LIST = 65536
+const MOST_ITEMS = 262144
+const MOST_NAME = 64
+const MOST_RECORD = 65536
+const MOST_PATH = 103
+
+const askInfo = 0x0f
+const askFrame = 0x10
+const askSequence = 0x1a
+const gotError = 0x80
+const gotHeartbeat = 0x81
+const gotInfo = 0x8f
+const gotFrame = 0x90
+const gotSequence = 0x9a
+
+// ---- errors ----
+
+fn refused(code: string, message: string) -> string {
+    return projectdoc.trouble(code, "", message, "")
+}
+
+// An error with what else is known. `details` is JSON. Empty ones are left out.
+fn trouble(code: string, message: string, hint: string, details: string, session: string) -> string {
+    t = vector()
+    projectdoc.begin(mut t)
+    pairs = vector()
+    if hint != "" { projectdoc.addText(mut t, mut pairs, "fix_hint", hint) }
+    if details != "" {
+        more = projectdoc.parse(mut t, details)
+        if more.ok { projectdoc.add(mut t, mut pairs, "details", more.value) }
+    }
+    if session != "" { projectdoc.addText(mut t, mut pairs, "session", session) }
+    if pairs.len == 0 { return refused(code, message) }
+    extra = projectdoc.encode(t, projectdoc.made(mut t, pairs))
+    return projectdoc.trouble(code, "", message, extra.value)
+}
+
+fn about(code: string, message: string, session: string) -> string {
+    return trouble(code, message, "", "", session)
+}
+
+fn wrong(message: string, session: string) -> string {
+    return about("PROTOCOL_ERROR", message, session)
+}
+
+fn late(session: string) -> string {
+    return about("TIMEOUT", "stream-plate session " + quoted(session) + " did not answer before the deadline", session)
+}
+
+// What the system said about a line, from a code of the native half.
+fn reason(code: i64) -> string {
+    why = u64(i64(0) - code) - 1000
+    data = host.hostErrorText(why)
+    said = scan.asText(data)
+    return "[Errno " + text(why) + "] " + said.value
+}
+
+fn hex2(x: u64) -> string {
+    b = byteVector()
+    push(mut b, projectdoc.hexDigit(x >> 4 & 15))
+    push(mut b, projectdoc.hexDigit(x & 15))
+    return projectdoc.asString(b)
+}
+
+// A text between quotes, as Python shows it.
+fn quoted(s: string) -> string {
+    mark = u64('\'')
+    if contains(s, "'") && !contains(s, "\"") { mark = '"' }
+    b = byteVector()
+    push(mut b, mark)
+    for c in s {
+        if c == '\\' || c == mark {
+            push(mut b, '\\')
+            push(mut b, c)
+        } else if c == '\t' {
+            push(mut b, "\\t")
+        } else if c == '\n' {
+            push(mut b, "\\n")
+        } else if c == '\r' {
+            push(mut b, "\\r")
+        } else if c < 32 || c == 127 {
+            push(mut b, "\\x")
+            push(mut b, hex2(c))
+        } else {
+            push(mut b, c)
+        }
+    }
+    push(mut b, mark)
+    return projectdoc.asString(b)
+}
+
+// A value of JSON, as Python shows it.
+fn shown(d: vector, v: u64) -> string {
+    if projectdoc.isText(d, v) { return quoted(projectdoc.textOf(d, v)) }
+    if projectdoc.isNothing(v) { return "None" }
+    if projectdoc.isBool(d, v) {
+        if projectdoc.truthy(d, v) { return "True" }
+        return "False"
+    }
+    if projectdoc.isList(d, v) {
+        s = "["
+        for i in 0..projectdoc.count(d, v) {
+            if i > 0 { s = s + ", " }
+            s = s + shown(d, projectdoc.item(d, v, i))
+        }
+        return s + "]"
+    }
+    if projectdoc.isMap(d, v) {
+        s = "{"
+        for i in 0..projectdoc.count(d, v) {
+            if i > 0 { s = s + ", " }
+            s = s + quoted(projectdoc.keyOf(d, v, i)) + ": " + shown(d, projectdoc.valueOf(d, v, i))
+        }
+        return s + "}"
+    }
+    plain = projectdoc.encode(d, v)
+    return plain.value
+}
+
+// Why bytes are not UTF-8, in the words of Python, or "".
+fn utf8Problem(data: u8[]) -> string {
+    i = 0
+    while i < data.len {
+        b = data[i]
+        need = 0
+        if b >= 0xc2 && b <= 0xdf { need = 1 }
+        if b >= 0xe0 && b <= 0xef { need = 2 }
+        if b >= 0xf0 && b <= 0xf4 { need = 3 }
+        if need == 0 && b >= 0x80 { return decoding(data, i, i, "invalid start byte") }
+        for k in 1..need + 1 {
+            if i + k >= data.len { return decoding(data, i, data.len - 1, "unexpected end of data") }
+            c = data[i + k]
+            low = 0x80
+            high = 0xbf
+            if k == 1 {
+                if b == 0xe0 { low = 0xa0 }
+                if b == 0xed { high = 0x9f }
+                if b == 0xf0 { low = 0x90 }
+                if b == 0xf4 { high = 0x8f }
+            }
+            if c < low || c > high { return decoding(data, i, i + k - 1, "invalid continuation byte") }
+        }
+        i = i + need + 1
+    }
+    return ""
+}
+
+fn decoding(data: u8[], from: u64, to: u64, why: string) -> string {
+    if from == to { return "'utf-8' codec can't decode byte 0x" + hex2(data[from]) + " in position " + text(from) + ": " + why }
+    return "'utf-8' codec can't decode bytes in position " + text(from) + "-" + text(to) + ": " + why
+}
+
+// ---- requests ----
+
+fn letterOrDigit(c: u64) -> bool {
+    return c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z' || c >= '0' && c <= '9'
+}
+
+fn checkCall(session: string, seconds: f64) -> Result<bool> {
+    if session == "" { return failure(refused("VALIDATION_ERROR", "invalid session id: expected a non-empty string")) }
+    letters = 0
+    for c in session { if c & 0xc0 != 0x80 { letters = letters + 1 } }
+    name = "invalid session id " + quoted(session)
+    if letters > MOST_NAME { return failure(refused("VALIDATION_ERROR", name + ": longer than " + text(MOST_NAME) + " bytes")) }
+    if !letterOrDigit(session[0]) { return failure(refused("VALIDATION_ERROR", name + ": must start with an ASCII letter or digit")) }
+    for c in session {
+        if !letterOrDigit(c) && c != '.' && c != '_' && c != '-' { return failure(refused("VALIDATION_ERROR", name + ": only ASCII letters, digits, '.', '_' and '-'")) }
+    }
+    if !(seconds > 0.0) || seconds > 1.0e300 { return failure(refused("VALIDATION_ERROR", "invalid timeout: expected a positive finite number of seconds")) }
+    return success(true)
+}
+
+fn put32(mut b: byteVector, x: u64) {
+    for k in 0..4 { push(mut b, x >> k * 8 & 255) }
+}
+
+fn putFlag(mut b: byteVector, on: bool) {
+    if on { push(mut b, 1) } else { push(mut b, 0) }
+}
+
+fn putText(mut b: byteVector, s: string, what: string) -> Result<bool> {
+    if s.len > MOST_BYTES { return failure(refused("VALIDATION_ERROR", "BKU1 " + what + " exceeds " + text(MOST_BYTES) + " bytes")) }
+    put32(mut b, s.len)
+    push(mut b, s)
+    return success(true)
+}
+
+// A field of the body, or NONE for one that is missing or null.
+fn field(d: vector, body: u64, key: string) -> u64 {
+    if !projectdoc.isMap(d, body) { return projectdoc.NONE }
+    v = projectdoc.get(d, body, key)
+    if projectdoc.isNothing(v) { return projectdoc.NONE }
+    return v
+}
+
+fn putWhole(mut b: byteVector, d: vector, v: u64, usual: u64, signed: bool, what: string) -> Result<bool> {
+    n = i64(usual)
+    good = true
+    if v != projectdoc.NONE {
+        good = projectdoc.isInt(d, v)
+        if good { n = projectdoc.whole(d, v, 0) }
+    }
+    if signed { good = good && n >= -2147483648 && n <= 2147483647 } else { good = good && n >= 0 && n <= 4294967295 }
+    if !good { return failure(refused("VALIDATION_ERROR", "invalid BKU1 " + what + ": " + shown(d, v))) }
+    put32(mut b, u64(n) & 0xffffffff)
+    return success(true)
+}
+
+fn putMaybeWhole(mut b: byteVector, d: vector, body: u64, key: string) -> Result<bool> {
+    v = field(d, body, key)
+    putFlag(mut b, v != projectdoc.NONE)
+    if v == projectdoc.NONE { return success(true) }
+    return putWhole(mut b, d, v, 0, true, key)
+}
+
+fn putMaybeText(mut b: byteVector, d: vector, body: u64, key: string) -> Result<bool> {
+    v = field(d, body, key)
+    putFlag(mut b, v != projectdoc.NONE)
+    if v == projectdoc.NONE { return success(true) }
+    if !projectdoc.isText(d, v) { return failure(refused("VALIDATION_ERROR", "invalid BKU1 " + key + ": " + shown(d, v))) }
+    return putText(mut b, projectdoc.textOf(d, v), key)
+}
+
+// How many values a list has, where one that is missing has none.
+fn putCount(mut b: byteVector, d: vector, v: u64, before: u64, what: string) -> Result<u64> {
+    n = 0
+    if v != projectdoc.NONE {
+        if !projectdoc.isList(d, v) { return failure(refused("VALIDATION_ERROR", "invalid BKU1 " + what + ": " + shown(d, v))) }
+        n = projectdoc.count(d, v)
+    }
+    if n > MOST_LIST || before + n > MOST_ITEMS { return failure(refused("VALIDATION_ERROR", "BKU1 " + what + " exceeds array bound (" + text(n) + ")")) }
+    put32(mut b, n)
+    return success(n)
+}
+
+// The place of a word in a list, for the settings that the protocol has as numbers.
+fn putChoice(mut b: byteVector, d: vector, body: u64, key: string, usual: string, words: stringVector) -> Result<bool> {
+    v = field(d, body, key)
+    said = usual
+    if v != projectdoc.NONE { said = projectdoc.textOf(d, v) }
+    if key == "engine" && said == "BLENDER_EEVEE" { said = "EEVEE" }
+    for i in 0..words.len {
+        if words[i] == said {
+            push(mut b, i)
+            return success(true)
+        }
+    }
+    show = quoted(said)
+    if v != projectdoc.NONE { show = shown(d, v) }
+    return failure(refused("VALIDATION_ERROR", "invalid BKU1 " + key + ": " + show))
+}
+
+fn formats(mut words: stringVector) {
+    push(mut words, "PNG")
+    push(mut words, "OPEN_EXR")
+    push(mut words, "OPEN_EXR_MULTILAYER")
+}
+
+// What a frame and a run of frames have in common, from the width to the cache.
+fn putLook(mut b: byteVector, d: vector, body: u64, before: u64, target: string) -> Result<bool> {
+    putWhole(mut b, d, field(d, body, "width"), 0, false, "width")?
+    putWhole(mut b, d, field(d, body, "height"), 0, false, "height")?
+    putWhole(mut b, d, field(d, body, "percentage"), 100, false, "percentage")?
+    putWhole(mut b, d, field(d, body, "samples"), 0, false, "samples")?
+    engines = stringVector()
+    push(mut engines, "CYCLES")
+    push(mut engines, "EEVEE")
+    putChoice(mut b, d, body, "engine", "CYCLES", engines)?
+    devices = stringVector()
+    push(mut devices, "AUTO")
+    push(mut devices, "CPU")
+    push(mut devices, "GPU")
+    push(mut devices, "OPTIX")
+    push(mut devices, "METAL")
+    putChoice(mut b, d, body, "device", "AUTO", devices)?
+    files = stringVector()
+    formats(mut files)
+    putChoice(mut b, d, body, "file_format", "OPEN_EXR", files)?
+    putFlag(mut b, projectdoc.truthy(d, field(d, body, "film_transparent")))
+    putMaybeText(mut b, d, body, "camera")?
+    putMaybeText(mut b, d, body, "scene")?
+    passes = field(d, body, "passes")
+    n = putCount(mut b, d, passes, before, "passes")?
+    for i in 0..n { putText(mut b, projectdoc.textOf(d, projectdoc.item(d, passes, i)), "passes")? }
+    putMaybeText(mut b, d, body, target)?
+    cache = field(d, body, "use_cache")
+    putFlag(mut b, cache == projectdoc.NONE || projectdoc.truthy(d, cache))
+    return success(true)
+}
+
+fn frameBody(mut b: byteVector, d: vector, session: string, body: u64) -> Result<bool> {
+    putText(mut b, session, "session")?
+    putWhole(mut b, d, field(d, body, "frame"), 0, true, "frame")?
+    return putLook(mut b, d, body, 0, "path")
+}
+
+fn sequenceBody(mut b: byteVector, d: vector, session: string, body: u64) -> Result<bool> {
+    putText(mut b, session, "session")?
+    putMaybeWhole(mut b, d, body, "start")?
+    putMaybeWhole(mut b, d, body, "end")?
+    putMaybeWhole(mut b, d, body, "step")?
+    frames = field(d, body, "frames")
+    n = putCount(mut b, d, frames, 0, "frames")?
+    for i in 0..n { putWhole(mut b, d, projectdoc.item(d, frames, i), 0, true, "frame")? }
+    return putLook(mut b, d, body, n, "output_dir")
+}
+
+fn packet(op: u64, id: u64, token: string, body: byteVector) -> Result<Blob> {
+    front = byteVector()
+    if token != "" { putText(mut front, token, "token")? }
+    size = front.len + body.len
+    if size > MOST_BYTES { return failure(refused("VALIDATION_ERROR", "BKU1 request is " + text(size) + " bytes, over the " + text(MOST_BYTES) + " byte limit")) }
+    b = byteVector()
+    push(mut b, "BKU1")
+    push(mut b, op)
+    putFlag(mut b, token != "")
+    push(mut b, 0)
+    push(mut b, 0)
+    put32(mut b, id)
+    put32(mut b, size)
+    out = heap(b.len + size)
+    for i in 0..b.len { out[i] = b[i] }
+    for i in 0..front.len { out[b.len + i] = front[i] }
+    for i in 0..body.len { out[b.len + front.len + i] = body[i] }
+    return snapshot(out, 0, out.len)
+}
+
+// ---- the record of a session ----
+
+struct Record {
+    socket: string
+    token: string
+}
+
+// The folder in which sessions leave their records.
+fn runtimeFolder() -> string {
+    said = host.setting("BLOODSHOT_PLATE_RUNTIME_DIR")
+    if said != "" {
+        names = stringVector()
+        projectdocpath.folded(projectdocpath.absolute(said), mut names)
+        return projectdocpath.spelled(names, "/")
+    }
+    home = host.setting("HOME")
+    if home == "" { home = "/" }
+    return projectdocpath.joined(home, ".stream-plate")
+}
+
+fn readRecord(session: string) -> Result<Record> {
+    path = projectdocpath.joined(projectdocpath.joined(runtimeFolder(), "sessions"), session + ".json")
+    way = host.realPath(path)
+    if !way.ok {
+        there = mediafolder.infoOf(path)
+        t = mediafolder.Trouble.Missing
+        if !there.ok { t = mediafolder.trouble(there.error) }
+        if t == mediafolder.Trouble.Missing { return failure(about("NOT_FOUND", "session " + quoted(session) + " is not running: no record at " + path, session)) }
+        return failure(about("CONNECTION_ERROR", "cannot read session record " + path + ": " + projectdocpath.systemError(there.error, path), session))
+    }
+    folder = mediafolder.open(projectdocpath.parent(way.value))
+    if !folder.ok { return failure(about("CONNECTION_ERROR", "cannot read session record " + path + ": " + projectdocpath.systemError(folder.error, path), session)) }
+    got = mediafolder.read(folder.value, projectdocpath.lastName(way.value), MOST_RECORD)
+    mediafolder.close(folder.value)
+    if !got.ok {
+        if mediafolder.trouble(got.error) == mediafolder.Trouble.TooBig { return failure(wrong("oversized stream-plate session record", session)) }
+        return failure(about("CONNECTION_ERROR", "cannot read session record " + path + ": " + projectdocpath.systemError(got.error, path), session))
+    }
+    data = got.value
+    return checkRecord(path, session, data)
+}
+
+fn listOf(names: stringVector) -> string {
+    s = ""
+    for i in 0..names.len {
+        if i > 0 { s = s + ", " }
+        s = s + names[i]
+    }
+    return s
+}
+
+// Whether a tree has a number that is too large for a double.
+fn endless(d: vector, v: u64) -> bool {
+    if projectdoc.isList(d, v) {
+        for i in 0..projectdoc.count(d, v) { if endless(d, projectdoc.item(d, v, i)) { return true } }
+        return false
+    }
+    if projectdoc.isMap(d, v) {
+        for i in 0..projectdoc.count(d, v) { if endless(d, projectdoc.valueOf(d, v, i)) { return true } }
+        return false
+    }
+    if !projectdoc.isNumber(d, v) || projectdoc.isWhole(d, v) { return false }
+    return num.abs(projectdoc.number(d, v, 0.0)) > 1.7976931348623157e308
+}
+
+fn checkRecord(path: string, session: string, data: u8[]) -> Result<Record> {
+    record = "session record " + path
+    bad = record + " is malformed: "
+    if data.len >= 3 && data[0] == 0xef && data[1] == 0xbb && data[2] == 0xbf {
+        return failure(wrong(bad + "Unexpected UTF-8 BOM (decode using utf-8-sig): line 1 column 1 (char 0)", session))
+    }
+    why = utf8Problem(data)
+    if why != "" { return failure(wrong(bad + why, session)) }
+    words = scan.asText(data)
+    if !words.ok { return failure(wrong(bad + "invalid UTF-8", session)) }
+    d = vector()
+    projectdoc.begin(mut d)
+    parsed = projectdoc.parse(mut d, words.value)
+    if !parsed.ok {
+        p = projectdoc.problem(parsed.error)
+        detail = p.message
+        if p.code == "invalid" && detail == "duplicate JSON field" { detail = "duplicate JSON key " + quoted(p.field) }
+        if projectdoc.starts(detail, 0, "not a JSON number: ") { detail = "non-finite JSON number " + projectdocpath.cut(detail, 19, detail.len) }
+        return failure(wrong(bad + detail, session))
+    }
+    v = parsed.value
+    if endless(d, v) { return failure(wrong(bad + "outside finite float range", session)) }
+    if !projectdoc.isMap(d, v) { return failure(wrong(record + " is not an object", session)) }
+    known = "session_id socket_path token started_at log_file last_snapshot_path protocol"
+    extra = stringVector()
+    for i in 0..projectdoc.count(d, v) { if !projectdoc.among(d, projectdoc.keyNode(d, v, i), known) { push(mut extra, projectdoc.keyOf(d, v, i)) } }
+    sort(mut extra)
+    if extra.len > 0 { return failure(wrong(record + " has unknown keys: " + listOf(extra), session)) }
+    // In the order of their names, as they are told.
+    missing = stringVector()
+    if !projectdoc.has(d, v, "log_file") { push(mut missing, "log_file") }
+    if !projectdoc.has(d, v, "session_id") { push(mut missing, "session_id") }
+    if !projectdoc.has(d, v, "socket_path") { push(mut missing, "socket_path") }
+    if !projectdoc.has(d, v, "started_at") { push(mut missing, "started_at") }
+    if !projectdoc.has(d, v, "token") { push(mut missing, "token") }
+    if missing.len > 0 { return failure(wrong(record + " is missing keys: " + listOf(missing), session)) }
+    id = projectdoc.get(d, v, "session_id")
+    if !projectdoc.isText(d, id) || !projectdoc.is(d, id, session) { return failure(wrong(record + " names " + shown(d, id) + ", not " + quoted(session), session)) }
+    spot = projectdoc.get(d, v, "socket_path")
+    if !projectdoc.isText(d, spot) || projectdoc.textOf(d, spot) == "" { return failure(wrong(record + " has no socket path", session)) }
+    for i in 0..d[spot] >> 8 { if projectdoc.byteAt(d, spot, i) == 0 { return failure(wrong(record + " has a socket path with a NUL", session)) } }
+    if !projectdoc.isText(d, projectdoc.get(d, v, "token")) { return failure(wrong(record + " has a non-string token", session)) }
+    if !projectdoc.isNumber(d, projectdoc.get(d, v, "started_at")) { return failure(wrong(record + " has a non-finite started_at", session)) }
+    if projectdoc.getText(d, v, "log_file") == "" { return failure(wrong(record + " has no log path", session)) }
+    last = projectdoc.get(d, v, "last_snapshot_path")
+    if !projectdoc.isNothing(last) && !projectdoc.isText(d, last) { return failure(wrong(record + " has a non-string last_snapshot_path", session)) }
+    speaks = projectdoc.get(d, v, "protocol")
+    if speaks != projectdoc.NONE {
+        said = shown(d, speaks)
+        if !projectdoc.isWhole(d, speaks) || projectdoc.starts(said, 0, "-") { return failure(wrong(record + " has an invalid protocol", session)) }
+        if said != "0" && said != text(PROTOCOL) {
+            details = "{\"session\":\"" + session + "\",\"daemon_protocol\":" + said + ",\"client_protocol\":" + text(PROTOCOL) + "}"
+            message = "session " + quoted(session) + " runs on wire protocol " + said + ", this client speaks " + text(PROTOCOL) + "; nothing was sent"
+            return failure(trouble("INVALID_STATE", message, "Restart the session's daemon (ba daemon restart --session " + session + ").", details, session))
+        }
+    }
+    socket = projectdocpath.clean(projectdoc.textOf(d, spot))
+    if !projectdocpath.isAbsolute(socket) { return failure(wrong(record + " has a relative socket path " + socket, session)) }
+    return success(Record(socket, projectdoc.getText(d, v, "token")))
+}
+
+// ---- the line ----
+
+fn deadline(started: u64, seconds: f64) -> u64 {
+    if seconds >= 9.0e9 { return started + 9_000_000_000_000 }
+    whole = u64(seconds * 1000.0)
+    if f64(whole) < seconds * 1000.0 { whole = whole + 1 }
+    return started + whole
+}
+
+fn remaining(end: u64, session: string) -> Result<u64> {
+    now = net.now()
+    if now >= end { return failure(late(session)) }
+    return success(end - now)
+}
+
+// Fill `out` from the line.
+fn take(line: i64, mut out: u8[], end: u64, session: string, what: string) -> Result<bool> {
+    at = 0
+    while at < out.len {
+        left = remaining(end, session)?
+        n = host.hostLocalTake(line, left, mut out, at)
+        if n == -1 { return failure(late(session)) }
+        name = "stream-plate session " + quoted(session)
+        if n < 0 { return failure(about("CONNECTION_ERROR", "lost the connection to " + name + " while reading " + what + ": " + reason(n), session)) }
+        if n == 0 && at == 0 { return failure(about("CONNECTION_ERROR", name + " closed the socket without answering", session)) }
+        if n == 0 { return failure(wrong(name + " closed mid-" + what + ": got " + text(at) + " of " + text(out.len) + " bytes", session)) }
+        at = at + u64(n)
+    }
+    return success(true)
+}
+
+fn roundtrip(mut d: vector, session: string, op: u64, want: u64, body: byteVector, started: u64, seconds: f64) -> Result<u64> {
+    end = deadline(started, seconds)
+    id = started & 0xffffffff
+    if id == 0 { id = 1 }
+    // A wrong request is refused before anything looks for the session.
+    unsent = packet(op, id, "", body)?
+    record = readRecord(session)?
+    request = packet(op, id, record.token, body)?
+    socket = record.socket
+    if socket.len > MOST_PATH {
+        return failure(about("CONNECTION_ERROR", "the socket path " + socket + " is " + text(socket.len) + " bytes, over the " + text(MOST_PATH) + "-byte local socket path limit", session))
+    }
+    line = host.hostLocalOpen(socket, remaining(end, session)?)
+    if line == -1 { return failure(late(session)) }
+    if line < 0 { return failure(about("CONNECTION_ERROR", "cannot connect to stream-plate session " + quoted(session) + " at " + socket + ": " + reason(line), session)) }
+    done = talk(mut d, line, session, id, want, request, end)
+    host.hostLocalClose(line)
+    return done
+}
+
+fn little32(data: u8[], at: u64) -> u64 {
+    return data[at] | data[at + 1] << 8 | data[at + 2] << 16 | data[at + 3] << 24
+}
+
+fn talk(mut d: vector, line: i64, session: string, id: u64, want: u64, request: u8[], end: u64) -> Result<u64> {
+    sent = host.hostLocalSend(line, remaining(end, session)?, request)
+    if sent == -1 { return failure(late(session)) }
+    if sent < 0 { return failure(about("CONNECTION_ERROR", "cannot write to stream-plate session " + quoted(session) + ": " + reason(sent), session)) }
+    while true {
+        head = heap(HEAD)
+        take(line, mut head, end, session, "BKU1 envelope")?
+        op = head[0]
+        back = little32(head, 4)
+        size = little32(head, 8)
+        if head[2] != 0 || head[3] != 0 { return failure(wrong("BKU1 reply has non-zero reserved bytes", session)) }
+        if head[1] != 0 { return failure(wrong("BKU1 reply has non-zero flags " + text(head[1]), session)) }
+        if back != id { return failure(wrong("daemon answered request " + text(id) + " as " + text(back), session)) }
+        if size > MOST_BYTES { return failure(wrong("daemon frame declares " + text(size) + " bytes, over the " + text(MOST_BYTES) + " byte limit", session)) }
+        if op == gotHeartbeat {
+            if size != 0 { return failure(wrong("BKU1 heartbeat frame must be empty", session)) }
+            continue
+        }
+        body = heap(size)
+        take(line, mut body, end, session, "BKU1 body")?
+        if op != gotError && op != want { return failure(wrong("unexpected BKU1 reply opcode 0x" + hex2(op) + " (expected 0x" + hex2(want) + ")", session)) }
+        return answer(mut d, op, body, session)
+    }
+    return failure(about("INTERNAL_ERROR", "unreachable", session))
+}
+
+// ---- answers ----
+//
+// `at` has two words: the place in the body, and how many items of lists may still come.
+
+fn need(body: u8[], at: u64[], n: u64, session: string) -> Result<bool> {
+    if body.len - at[0] < n { return failure(wrong("truncated BKU1 reply body", session)) }
+    return success(true)
+}
+
+// A whole number of one, four or eight bytes.
+fn taken(body: u8[], mut at: u64[], size: u64, session: string) -> Result<u64> {
+    need(body, at, size, session)?
+    x = 0
+    for k in 0..size { x = x | body[at[0] + k] << k * 8 }
+    at[0] = at[0] + size
+    return success(x)
+}
+
+fn takenFlag(body: u8[], mut at: u64[], session: string) -> Result<u64> {
+    x = taken(body, mut at, 1, session)?
+    if x > 1 { return failure(wrong("invalid BKU1 bool byte " + text(x), session)) }
+    return success(projectdoc.flag(x == 1))
+}
+
+fn takenText(mut d: vector, body: u8[], mut at: u64[], session: string) -> Result<u64> {
+    n = taken(body, mut at, 4, session)?
+    need(body, at, n, session)?
+    part = heap(n)
+    b = byteVector()
+    for i in 0..n {
+        part[i] = body[at[0] + i]
+        push(mut b, part[i])
+    }
+    why = utf8Problem(part)
+    if why != "" { return failure(wrong("invalid UTF-8 in BKU1 reply: " + why, session)) }
+    at[0] = at[0] + n
+    return success(projectdoc.packed(mut d, projectdoc.Kind.Text, b))
+}
+
+fn takenFrame(mut d: vector, body: u8[], mut at: u64[], session: string) -> Result<u64> {
+    x = taken(body, mut at, 4, session)?
+    n = i64(x)
+    if x >= 0x80000000 { n = n - 4294967296 }
+    return success(projectdoc.int(mut d, n))
+}
+
+// A number of up to 64 bits. JSON keeps one that no i64 holds as its digits.
+fn takenWhole(mut d: vector, body: u8[], mut at: u64[], size: u64, session: string) -> Result<u64> {
+    x = taken(body, mut at, size, session)?
+    return success(projectdoc.wholeNode(mut d, text(x)))
+}
+
+fn finished(body: u8[], at: u64[], session: string) -> Result<bool> {
+    if at[0] != body.len { return failure(wrong("trailing bytes in BKU1 reply (" + text(body.len - at[0]) + " left)", session)) }
+    return success(true)
+}
+
+fn knownCode(code: string) -> bool {
+    known = " AUTH_ERROR PARSE_ERROR UNKNOWN_COMMAND VALIDATION_ERROR NOT_FOUND INVALID_STATE DRIVER_UNSAFE BLENDER_ERROR JOB_CANCELLED SESSION_STOPPING"
+    known = known + " SESSION_CAPACITY TIMEOUT SCRIPT_ERROR INTERNAL_ERROR PERMISSION_DENIED SESSION_ERROR "
+    return !contains(code, " ") && contains(known, " " + code + " ")
+}
+
+// The map in the body of an answer, or the error that it tells.
+fn answer(mut d: vector, op: u64, body: u8[], session: string) -> Result<u64> {
+    at = array(2)
+    at[1] = MOST_ITEMS
+    out = vector()
+    if op == gotError {
+        code = projectdoc.textOf(d, takenText(mut d, body, mut at, session)?)
+        message = projectdoc.textOf(d, takenText(mut d, body, mut at, session)?)
+        hint = projectdoc.textOf(d, takenText(mut d, body, mut at, session)?)
+        finished(body, at, session)?
+        if code == "" && message == "" { return failure(wrong("daemon sent an empty BKU1 error frame", session)) }
+        if code != "" && !knownCode(code) { return failure(wrong("daemon error has an unknown code " + quoted(code) + ": " + message, session)) }
+        if message == "" { message = code }
+        if code == "" { code = "INTERNAL_ERROR" }
+        return failure(trouble(code, message, hint, "", session))
+    }
+    if op == gotInfo {
+        projectdoc.add(mut d, mut out, "session_id", takenText(mut d, body, mut at, session)?)
+        projectdoc.add(mut d, mut out, "pid", takenWhole(mut d, body, mut at, 4, session)?)
+        projectdoc.add(mut d, mut out, "producer_generation", takenWhole(mut d, body, mut at, 8, session)?)
+        projectdoc.add(mut d, mut out, "scene", takenText(mut d, body, mut at, session)?)
+        projectdoc.add(mut d, mut out, "filepath", takenText(mut d, body, mut at, session)?)
+        projectdoc.add(mut d, mut out, "dirty", takenFlag(body, mut at, session)?)
+        digest = projectdoc.NULL
+        if takenFlag(body, mut at, session)? == projectdoc.TRUE { digest = takenText(mut d, body, mut at, session)? }
+        projectdoc.add(mut d, mut out, "sequence_digest", digest)
+    } else if op == gotFrame {
+        projectdoc.add(mut d, mut out, "path", takenText(mut d, body, mut at, session)?)
+        projectdoc.add(mut d, mut out, "frame", takenFrame(mut d, body, mut at, session)?)
+        projectdoc.add(mut d, mut out, "width", takenWhole(mut d, body, mut at, 4, session)?)
+        projectdoc.add(mut d, mut out, "height", takenWhole(mut d, body, mut at, 4, session)?)
+        tag = taken(body, mut at, 1, session)?
+        files = stringVector()
+        formats(mut files)
+        if tag >= files.len { return failure(wrong("invalid BKU1 file_format tag " + text(tag), session)) }
+        projectdoc.addText(mut d, mut out, "file_format", files[tag])
+        projectdoc.add(mut d, mut out, "bytes", takenWhole(mut d, body, mut at, 8, session)?)
+        projectdoc.add(mut d, mut out, "producer_generation", takenWhole(mut d, body, mut at, 8, session)?)
+        projectdoc.add(mut d, mut out, "cached", takenFlag(body, mut at, session)?)
+    } else if op == gotSequence {
+        projectdoc.add(mut d, mut out, "sequence_digest", takenText(mut d, body, mut at, session)?)
+        projectdoc.add(mut d, mut out, "producer_generation", takenWhole(mut d, body, mut at, 8, session)?)
+        projectdoc.add(mut d, mut out, "cached_count", takenWhole(mut d, body, mut at, 4, session)?)
+        projectdoc.add(mut d, mut out, "rendered_count", takenWhole(mut d, body, mut at, 4, session)?)
+        count = taken(body, mut at, 4, session)?
+        if count > MOST_LIST || count > at[1] { return failure(wrong("BKU1 array count " + text(count) + " exceeds limit", session)) }
+        at[1] = at[1] - count
+        if count * 9 > body.len - at[0] { return failure(wrong("truncated BKU1 RenderSequence frames array", session)) }
+        frames = vector()
+        for i in 0..count {
+            one = vector()
+            projectdoc.add(mut d, mut one, "frame", takenFrame(mut d, body, mut at, session)?)
+            projectdoc.add(mut d, mut one, "path", takenText(mut d, body, mut at, session)?)
+            projectdoc.add(mut d, mut one, "cached", takenFlag(body, mut at, session)?)
+            push(mut frames, projectdoc.made(mut d, one))
+        }
+        projectdoc.add(mut d, mut out, "frames", projectdoc.listed(mut d, frames))
+    } else {
+        return failure(wrong("unexpected BKU1 reply opcode 0x" + hex2(op), session))
+    }
+    finished(body, at, session)?
+    return success(projectdoc.made(mut d, out))
+}
+
+// ---- calls ----
+
+// Which file and scene a session has open: session_id, pid, producer_generation, scene,
+// filepath, dirty and sequence_digest, which is null unless it was wanted. `camera` "" is
+// the camera of the scene.
+fn sessionInfo(mut d: vector, session: string, wantDigest: bool, camera: string, seconds: f64) -> Result<u64> {
+    started = net.now()
+    checkCall(session, seconds)?
+    b = byteVector()
+    putText(mut b, session, "session")?
+    putFlag(mut b, wantDigest)
+    putFlag(mut b, camera != "")
+    if camera != "" { putText(mut b, camera, "camera")? }
+    return roundtrip(mut d, session, askInfo, gotInfo, b, started, seconds)
+}
+
+// Renders one frame: path, frame, width, height, file_format, bytes, producer_generation
+// and cached.
+fn renderFrame(mut d: vector, session: string, body: u64, seconds: f64) -> Result<u64> {
+    started = net.now()
+    checkCall(session, seconds)?
+    b = byteVector()
+    frameBody(mut b, d, session, body)?
+    return roundtrip(mut d, session, askFrame, gotFrame, b, started, seconds)
+}
+
+// Renders several: sequence_digest, producer_generation, cached_count, rendered_count and
+// frames, each with frame, path and cached.
+fn renderSequence(mut d: vector, session: string, body: u64, seconds: f64) -> Result<u64> {
+    started = net.now()
+    checkCall(session, seconds)?
+    b = byteVector()
+    sequenceBody(mut b, d, session, body)?
+    return roundtrip(mut d, session, askSequence, gotSequence, b, started, seconds)
+}

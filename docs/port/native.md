@@ -39,7 +39,7 @@ Paths are below `src/`.
 | Upstream file | State |
 | --- | --- |
 | video_plate.blood, video_source.blood | done: `videoin`. `tests/videoincolor` checks the color tags |
-| exr_plate.blood | done: `exr` and `mediaexr`. Upstream refuses PIZ, PXR24, B44, DWA and tiles with mip levels, so there was nothing to port. Live plates from a running Blender are left out, because they need its add-on and a socket |
+| exr_plate.blood | done: `exr` and `mediaexr`. Upstream refuses PIZ, PXR24, B44, DWA and tiles with mip levels, so there was nothing to port. `open_stream`, the picture of a running Blender, is `mediastream`. It speaks the protocol of the add-on with `medialive` |
 | png16.blood | done: `capturepng` |
 | media.blood | done: `picture` |
 | take_source.blood | done: `--take-source` |
@@ -61,7 +61,7 @@ Paths are below `src/`.
 | viewer_glb.blood | done: `viewerglb` |
 | viewer_video.blood, viewer_video_tests.blood | done: `viewerfile`, `mediafile`. Movies play without sound, as upstream |
 | viewer_swizzle.blood | not needed: our pictures have one order of channels |
-| preview_dump.blood, preview_dump_tests.blood | partial: `--preview-shot` and `--strip`. `--dump-layout` is missing, because films draw without a tree of boxes |
+| preview_dump.blood, preview_dump_tests.blood | done: `--preview-shot`, `--strip`, and `--dump-layout` for films that draw with `packages/stage`. A film without a stage ends with a line that says so |
 
 ### host/ffi
 
@@ -82,7 +82,8 @@ Paths are below `src/`.
 | avwriter_*.m | `writer.m`, `frame.c`, `encode`. Pieces are `encode.piece`. The copy without the CPU is left out: workers send finished frames |
 | video_reader*.m, take_reader | `video.m`, `videoin`. The last one plays the frames of another film: `--take-source` |
 | image*.m, media_shared.m | `picture.m`, `picture` |
-| linear_exr*.m, exr_plate, linear_plate, linear_seq_cache | `exr`, `mediaexr` |
+| linear_exr*.m, exr_plate, linear_plate, linear_seq_cache | `exr`, `mediaexr`, `mediastream` |
+| plate_wire*.h and project/plate/plate_wire*.blood | `medialive`. The other files of `project/plate` are `platelive`, `platefreeze` and more of the `media` agent |
 | linear_camera | `videoin` |
 | linear_writer | `encode`, ProRes 4444. Pixels go in as 16 bits, not as Y416 |
 | linear_render, linear_stack | not here: they belong to the renderer of projects, `projectrender*` |
@@ -128,6 +129,7 @@ Not ported anywhere, so far as the code shows:
 | `--describe` | Size, length, beats and parameters as JSON |
 | `--params-json FILE` or `{...}` | Parameters as a JSON object. The order is `BLOODSHOT_PARAMS`, this, `--set` |
 | `--pick X,Y`, `--pick-dist LIST` | What a pixel of the 3D scene shows and which light reaches it. With `--at`, `--size`, `--json`. Needs `./velashot run` |
+| `--dump-layout TIME[,TIME...]` | Where the text and boxes of a stage are at these times. With `--size`, `--set` and `--json`. Needs `./velashot run`, because `capturelayout` prints the report in a program of its own |
 | `--scout` | Where the marks of `film.subject` are, with `--from` and `--to`, as JSON |
 | `--around NAME`, `--pad TIME` | With `--render` or `--strip`: the action of `film.action`, and a margin |
 | `--samples auto`, `--shutter-range A..B:N`, `--shutter-deg`, `--shutter-kernel` | The shutter |
@@ -158,6 +160,7 @@ fn action(mut notes: stringVector, knob: string, ms: f64)
 fn transparent() -> bool
 fn scouting() -> bool
 fn subject(name: string, cam: u64[], c: u64[], points: u64[])
+fn jobs() -> u64
 
 // host: rows of one frame in several processes, and lines from other programs
 fn crew(jobs: u64, top: u64, bottom: u64, span: u64) -> u64
@@ -173,6 +176,10 @@ fn jot(line: string)
 fn jotted() -> string
 fn setting(name: string) -> string
 fn sha256(data: u8[]) -> string
+fn hashFile(path: string) -> Result
+fn realPath(path: string) -> Result
+fn readLink(path: string) -> Result
+fn setMode(path: string, bits: u64) -> bool
 fn rename(from: string, to: string) -> bool
 fn tryWrite(path: string, data: u8[]) -> Result
 
@@ -211,10 +218,22 @@ fn list(paths: string, layer: string) -> Result<Sequence>
 fn plate(s: Sequence, picture: u64) -> u64[]
 fn present(mut c: u64[], s: Sequence, picture: u64, stops: f64)
 
+// mediastream: the same from a Blender that is running with the stream-plate add-on
+fn open(session: string, origin: i64, count: u64, layer: string, settings: string) -> Result<Stream>
+fn present(mut c: u64[], s: Stream, picture: u64, stops: f64)
+fn prepared(s: Stream, width: u64, height: u64) -> Result<mediaexr.Sequence>
+
+// medialive: its protocol, with the trees of projectdoc
+fn sessionInfo(mut d: vector, session: string, wantDigest: bool, camera: string, seconds: f64) -> Result<u64>
+fn renderFrame(mut d: vector, session: string, body: u64, seconds: f64) -> Result<u64>
+fn renderSequence(mut d: vector, session: string, body: u64, seconds: f64) -> Result<u64>
+
 // encode
 fn usual(format: Format) -> Settings
 fn open(path: string, width: u64, height: u64, fps: u64, s: Settings, track: u64[], first: u64, frames: u64) -> Result<Movie>
 fn piece(path: string, width: u64, height: u64, fps: u64, s: Settings) -> Result<Movie>
+fn openRated(path: string, width: u64, height: u64, rateNum: u64, rateDen: u64, s: Settings, track: u64[]) -> Result<Movie>
+fn pieceRated(path: string, width: u64, height: u64, rateNum: u64, rateDen: u64, s: Settings) -> Result<Movie>
 fn frame(c: u64[], layout: u64) -> u8[]
 fn add(m: Movie, data: u8[]) -> Result
 fn close(m: Movie) -> Result
@@ -278,6 +297,9 @@ fn names(f: Folder, mut out: stringVector) -> Result
 fn read(f: Folder, name: string, limit: u64) -> Result<Blob>
 fn write(f: Folder, name: string, data: u8[]) -> Result
 fn place(from: Folder, name: string, to: Folder, other: string) -> Result
+fn lock(f: Folder, hold: Hold) -> Result
+fn tryLock(f: Folder, hold: Hold) -> Result<bool>
+fn unlock(f: Folder)
 fn lineEnds(words: string, mut out: vector) -> Result
 fn characterEnds(words: string, mut out: vector) -> Result
 
@@ -296,6 +318,16 @@ fn advance(mut t: u64[], gray: u8[]) -> track2d.Problem
 A film declares its beats in `controls`. `film.beat` takes a time and `film.beatAt` the name of a parameter in milliseconds, so the beat follows the parameter. `film.action` says how long the thing lasts that a parameter starts. A film that draws a background leaves it out when `film.transparent()` is true.
 
 Load a movie in `setup` with `videoin.load` and draw it in the painter. A film that opened a movie gets workers that start again instead of forked ones, so its decoder works in each of them.
+
+`film.jobs()` tells the `finish` function of a film how many processes it may use on this frame, for passes such as `gradefilm.finishBy`. The painter has the same number in `shot.jobs`. It is 1 when every processor already has a frame of its own.
+
+`host.run`, `host.ask` and the workers take a command of any length that macOS allows. The limit of 127 arguments is gone.
+
+`mediafolder.lock` holds a folder against other programs, shared or alone. Saving a project holds its folder alone and packing holds it shared, so a pack never reads half a save.
+
+A film that draws a live stream opens it without asking anybody. Drawing asks the add-on, which needs `~/.stream-plate/sessions/NAME.json`. Without a session, or with another file or scene open in it, the film ends with the reason. For a whole film, `mediastream.prepared` asks for all frames in one request.
+
+`host.hostNote` and `host.hostNoted` are 128 numbers that packages leave for each other inside one process. The list above `hostNote` in `packages/host/host.vel` says who uses which. Take a free one and add it to that list: two packages with the same number break each other silently.
 
 `host.crew` hands the rows of one frame to several processes and brings the results back. Everything between `crew` and `crewJoin` runs in each of them, so a row must not read what the same loop writes, and nothing but the rows comes back. A crew costs about 15 ms, so it pays for passes above about 30 ms.
 
@@ -318,10 +350,11 @@ Load a movie in `setup` with `videoin.load` and draw it in the painter. A film t
 - **Caches.** Files of `mediacache` hold doubles and carry version 2, so upstream's do not load. `mediamaterial` rounds a tile to the stored bits on the first run too, so the first and second runs of a film agree.
 - **Trackers** work in doubles and agree with upstream to about five digits.
 - **Pieces** are written under a temporary name and then renamed.
+- **Live streams.** A record of a session must have exactly the fields that upstream's project commands accept. Upstream's films also take a record with other fields. A film asks for one frame at a time, and upstream's movies ask for all of them, which is `prepared` here.
 
 ## Tests
 
-`./velashot test host film published`, then `capture capturescout capturegolden capturepick videoin videoincolor mediacopy`, then `mediaexr mediafolder mediacache mediamaterial mediaplane mediasurface mediacylinder mediarecovery`, then `encode exr gpu picture preview previewcamera viewer`. The launcher runs 6 tests at the same time. `VELASHOT_TEST_JOBS` changes that.
+`./velashot test host film published`, then `capture capturescout capturegolden capturepick videoin videoincolor mediacopy`, then `capturelayout filmfinish medialive mediastream`, then `mediaexr mediafolder mediacache mediamaterial mediaplane mediasurface mediacylinder mediarecovery`, then `encode exr picture preview previewcamera viewer`. The launcher runs 6 tests at the same time. `VELASHOT_TEST_JOBS` changes that.
 
 ## Checked
 
@@ -335,11 +368,16 @@ Load a movie in `setup` with `videoin.load` and draw it in the painter. A film t
 - `--scout` on the bowl of Celadon gives the frames that Bloodshot publishes: fastest at 46 and tightest at 92, or 52 and 98 with a later lift.
 - `host.crew` gives the same bits as a plain loop with 1, 4, 10 and 64 workers. A pass of 498 ms at 1080p took 156 ms with 4 workers and about 80 ms with 10.
 - Trackers on moving pictures with known motion: at most 0.10 px off for a plane, 0.38 px for a surface, 0.05 px for a cylinder and 0.06 px after a loss.
+- Celadon, 1080p, one still with `--gpu`: 0.71 s, and 1.17 s before `finish` could use every processor. Its stills and those of Copper Relay and Fur Detail have the same bytes with 1, 4 and 10 jobs.
+- `medialive` and `mediastream` against an add-on that the tests play on a socket of their own: requests byte by byte, good answers, 20 kinds of wrong answers, 25 kinds of wrong records, silence, and nobody there.
+- **Not checked with Blender:** no Blender with the stream-plate add-on has answered yet.
 - **Not checked by ear or hand:** audible sound in the preview, and mouse and keys in a real window. The tests feed the same events into the window code, and a silent track drove the audio clock.
 
 ## Requests
 
 ### Rules for new features in `packages/trace` and `packages/world`
+
+The agent a56f535ef0f150d0e owns `packages/gpu` and the GPU files in `native/mac` now. This is how the first version works.
 
 The GPU draws what the CPU tracer drew on 29 December 2026. It leaves a scene to the CPU when it meets anything else. That works as long as a new feature shows in one of these places:
 
@@ -351,10 +389,7 @@ A feature that shows in none of them, such as a new meaning for the first 12 mat
 
 ### Others
 
-- `celadon.vel`: mark the rim, so that `--scout` works on it. In `paint`, after the camera is known: `film.subject("Rim", cam, c, points)` with (∓1.051, 1.275, 0) and (0, 1.275, ∓1.051).
-- `packages/canvas`: `canvas.fill` on a plate, whose word 4 is 4, writes a wrong pattern. It should paint an opaque color.
-- `packages/meshio`: decode its `encoded` pictures with `picture.decode`. Use `Color` for base color and emission, and `Data` for the rest.
-- `ARCHITECTURE.md`: add these to the package table: `viewer`, `viewerfile`, `viewerglb`, `videoin`, `capture`, `capturepng`, `capturescout`, `capturegolden`, `capturepick`, `mediacopy`, `mediavelvet`, `mediaexr`, `mediafile`, `mediafolder`, `mediacache`, `mediamaterial`, `mediaplane`, `mediasurface`, `mediacylinder`, `mediarecovery`.
+- `ARCHITECTURE.md`: add these to the package table: `viewer`, `viewerfile`, `viewerglb`, `videoin`, `capture`, `capturepng`, `capturescout`, `capturegolden`, `capturepick`, `mediacopy`, `mediavelvet`, `mediaexr`, `mediafile`, `mediafolder`, `mediacache`, `mediamaterial`, `mediaplane`, `mediasurface`, `mediacylinder`, `mediarecovery`, `medialive`, `mediastream`, `capturelayout`.
 - For the agents of `project` and its documents: `mediafolder`, `picture.jpeg`, `picture.profile709` and `encode.piece` are the parts of `project_os_mac.m` and `avwriter_piece_mac.m` that they need.
 
 ## Language gaps

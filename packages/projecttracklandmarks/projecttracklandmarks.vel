@@ -1,0 +1,491 @@
+import linalg
+import num
+import projectdoc
+import projectdoccheck
+import projectdocpath
+import projectmedia
+import projectmediapcm
+import projecttextargs
+import projecttrackround
+
+// The `landmarks` command: where a sound has its hits, silences and beats, as frames to cut
+// on. From upstream's src/project/tracking/landmarks.blood.
+//
+//     reply = projecttracklandmarks.verb(mut d, args)?      landmarks SOUND --rate 24 ...
+//     projecttracklandmarks.analyze(mut d, wave, pcm, span, how, mut out)?
+//
+// The level of each 1/200 of a second is compared with the 16 before it. Of hits that lie
+// close together the strongest stays. The tempo is the gap most hits agree on, and a beat
+// grid is only given when at least four in five hits fall on it.
+
+const BLOCKS = 200
+const MOST_SECONDS = 300
+const PLAN = "rate from to silence-dbfs min-silence-ms min-gap-ms limit json!"
+
+// Frames `start` to `end` at `top/bottom` frames a second; the sound begins at second `begin`.
+struct Span {
+    top: i64
+    bottom: i64
+    begin: i64
+    start: i64
+    end: i64
+}
+
+struct How {
+    silence: f64
+    quiet: i64
+    gap: i64
+    limit: u64
+}
+
+struct Loud {
+    peak: i64
+    at: i64
+    rms: f64
+}
+
+struct Tempo {
+    known: bool
+    bpm: f64
+    confidence: f64
+}
+
+fn overflow() -> string {
+    return projectdoc.broken("time arithmetic overflow")
+}
+
+fn times(a: linalg.Ratio, b: linalg.Ratio) -> Result<linalg.Ratio> {
+    r = linalg.ratioProduct(a, b)
+    if !r.ok { return failure(overflow()) }
+    return r
+}
+
+fn over(a: linalg.Ratio, b: linalg.Ratio) -> Result<linalg.Ratio> {
+    r = linalg.ratioQuotient(a, b)
+    if !r.ok { return failure(overflow()) }
+    return r
+}
+
+fn plus(a: linalg.Ratio, b: linalg.Ratio) -> Result<linalg.Ratio> {
+    r = linalg.ratioSum(a, b)
+    if !r.ok { return failure(overflow()) }
+    return r
+}
+
+fn whole(n: i64) -> linalg.Ratio {
+    return linalg.ratioWhole(n)
+}
+
+// ---- levels ----
+
+struct Block {
+    top: i64
+    energy: i64
+}
+
+fn size(x: i64) -> i64 {
+    if x < 0 { return i64(0) - x }
+    return x
+}
+
+// The largest sample of a stretch and the sum of squares.
+fn block(data: u8[], p: projectmediapcm.Pcm, from: u64, to: u64) -> Block {
+    top = i64(0)
+    energy = i64(0)
+    for i in from..to {
+        v = projectmediapcm.sample(data, p, i)
+        if size(v) > top { top = size(v) }
+        energy = energy + v * v
+    }
+    return Block(top, energy)
+}
+
+// Fills `hits` with pairs of a sample and the bits of its strength, and `quiet` with the first
+// and last sample of each stretch below the gate. All samples count from the start of the
+// source, and so do `first` and `last`.
+fn measure(data: u8[], p: projectmediapcm.Pcm, begin: i64, first: i64, last: i64, gate: f64, mut hits: vector, mut quiet: vector) -> Loud {
+    clear(mut hits)
+    clear(mut quiet)
+    ch = p.channels
+    total = p.samples
+    each = p.rate * ch
+    blocks = (total * BLOCKS + each - 1) / each
+    levels = floats(blocks)
+    power = i64(0)
+    peak = i64(0)
+    peakAt = i64(0)
+    silent = first
+    for i in 0..blocks {
+        a = i * p.rate / BLOCKS
+        b = (i + 1) * p.rate / BLOCKS
+        from = a * ch
+        to = b * ch
+        if from > total { from = total }
+        if to > total { to = total }
+        n = to - from
+        pos = begin * i64(p.rate) + i64(a)
+        if n == 0 { continue }
+        all = block(data, p, from, to)
+        level = sqrt(f64(all.energy) / f64(n)) + 0.25 * f64(all.top)
+        if f64(all.top) > gate && (begin == 0 || i >= 16) {
+            recent = 0.0
+            for k in 1..4 { if k <= i && levels[i - k] > recent { recent = levels[i - k] } }
+            sum = 0.0
+            back = 0
+            if i > 16 { back = i - 16 }
+            for k in back..i { sum = sum + levels[k] }
+            strength = level - num.max(1.3 * recent, 2.0 * (sum / 16.0))
+            if strength > num.max(gate, 0.3 * level) {
+                edge = 0
+                for k in 0..n {
+                    if i64(2) * size(projectmediapcm.sample(data, p, from + k)) >= all.top {
+                        edge = k
+                        break
+                    }
+                }
+                push(mut hits, u64(pos) + edge / ch)
+                push(mut hits, floatBits(strength))
+            }
+        }
+        levels[i] = level
+        // The part of the block inside the asked range.
+        left = pos
+        right = pos + i64(n / ch)
+        if first > left { left = first }
+        if last < right { right = last }
+        if left < right {
+            low = from + u64(left - pos) * ch
+            high = from + u64(right - pos) * ch
+            part = all
+            if low != from || high != to { part = block(data, p, low, high) }
+            power = power + part.energy
+            if part.top > peak {
+                peak = part.top
+                k = low
+                while size(projectmediapcm.sample(data, p, k)) != part.top { k = k + 1 }
+                peakAt = left + i64((k - low) / ch)
+            }
+            if f64(part.top) > gate {
+                k = low
+                while k + 1 < high && f64(size(projectmediapcm.sample(data, p, k))) <= gate { k = k + 1 }
+                m = high - 1
+                while m > low && f64(size(projectmediapcm.sample(data, p, m))) <= gate { m = m - 1 }
+                start = left + i64((k - low) / ch)
+                if start > silent {
+                    push(mut quiet, u64(silent))
+                    push(mut quiet, u64(start))
+                }
+                silent = left + i64((m - low) / ch) + 1
+            }
+        }
+    }
+    if silent < last {
+        push(mut quiet, u64(silent))
+        push(mut quiet, u64(last))
+    }
+    return Loud(peak, peakAt, sqrt(f64(power) / f64((last - first) * i64(ch))))
+}
+
+// ---- hits ----
+
+// The places of the pairs in `hits`, the strongest first and equal ones as they stand.
+fn strongest(hits: vector, mut order: vector) {
+    clear(mut order)
+    n = hits.len / 2
+    keys = vector()
+    head = wordMap()
+    next = array(n)
+    tail = wordMap()
+    for i in 0..n {
+        k = ~hits[2 * i + 1]
+        if hasKey(head, k) {
+            next[tail[k]] = i + 1
+        } else {
+            head[k] = i
+            push(mut keys, k)
+        }
+        tail[k] = i
+    }
+    sort(mut keys)
+    for k in keys {
+        i = head[k]
+        push(mut order, i)
+        while next[i] != 0 {
+            i = next[i] - 1
+            push(mut order, i)
+        }
+    }
+}
+
+// Hits closer than `gap` samples fall together on the strongest of them. The answer is in
+// the order of time and inside first..last.
+fn attacks(hits: vector, first: i64, last: i64, gap: i64, mut out: vector) {
+    clear(mut out)
+    order = vector()
+    strongest(hits, mut order)
+    taken = wordMap()
+    chosen = vector()
+    for h in order {
+        t = hits[2 * h]
+        cell = t / u64(gap) + 1
+        free = true
+        for c in cell - 1..cell + 2 {
+            if hasKey(taken, c) {
+                if size(i64(t) - i64(hits[2 * taken[c]])) < gap { free = false }
+            }
+        }
+        if free {
+            taken[cell] = h
+            push(mut chosen, t)
+        }
+    }
+    sort(mut chosen)
+    for t in chosen {
+        if i64(t) >= first && i64(t) < last {
+            push(mut out, t)
+            push(mut out, hits[2 * taken[t / u64(gap) + 1] + 1])
+        }
+    }
+}
+
+// ---- tempo ----
+
+// The gap between beats from the hits that agree on one, and in `beats` the hits on the grid.
+fn tempo(hits: vector, hz: u64, mut beats: vector) -> Tempo {
+    clear(mut beats)
+    unknown = Tempo(false, 0.0, 0.0)
+    n = hits.len / 2
+    if n < 2 { return unknown }
+    rate = f64(hz)
+    gaps = vector()
+    for i in 0..n - 1 {
+        g = hits[2 * i + 2] - hits[2 * i]
+        if f64(g) >= 60.0 * rate / 200.0 && f64(g) <= rate { push(mut gaps, g) }
+    }
+    if gaps.len < 3 { return unknown }
+    votes = vector()
+    counts = vector()
+    for g in gaps {
+        key = u64(projecttrackround.even(f64(g * 200) / rate))
+        k = 0
+        while k < votes.len && votes[k] != key { k = k + 1 }
+        if k == votes.len {
+            push(mut votes, key)
+            push(mut counts, 0)
+        }
+        counts[k] = counts[k] + 1
+    }
+    best = votes[0]
+    most = 0
+    for v in votes {
+        score = 0
+        for k in 0..votes.len { if votes[k] + 3 >= v && votes[k] <= v + 3 { score = score + counts[k] } }
+        if score > most {
+            most = score
+            best = v
+        }
+    }
+    group = vector()
+    for g in gaps { if num.abs(f64(g * 200) / rate - f64(best)) <= 3.5 { push(mut group, g) } }
+    if group.len < 3 { return unknown }
+    sort(mut group)
+    half = group.len / 2
+    period = f64(group[half])
+    if group.len % 2 == 0 { period = f64(group[half - 1] + group[half]) / 2.0 }
+    zero = f64(hits[0])
+    s = 0.0
+    c = 0.0
+    for i in 0..n {
+        gone = f64(hits[2 * i]) - zero
+        rest = gone - num.floor(gone / period) * period
+        angle = num.tau() * rest / period
+        s = s + num.sin(angle)
+        c = c + num.cos(angle)
+    }
+    anchor = zero + period * num.atan2(s, c) / num.tau()
+    for i in 0..n {
+        x = f64(hits[2 * i]) - anchor
+        off = x - projecttrackround.even(x / period) * period
+        if num.abs(off) <= 0.05 * period { push(mut beats, hits[2 * i]) }
+    }
+    steps = projecttrackround.even((f64(hits[2 * n - 2]) - zero) / period) + 1.0
+    many = 4.0
+    if n > 5 { many = f64(n - 1) }
+    sure = num.min(f64(group.len) / many, f64(beats.len) / num.max(steps, f64(n)))
+    if sure < 0.8 || beats.len < 5 { clear(mut beats) }
+    return Tempo(true, projecttrackround.near(60.0 * rate / period, 3), projecttrackround.near(sure, 3))
+}
+
+// ---- the reply ----
+
+fn seconds(mut d: vector, frame: i64, rate: linalg.Ratio) -> Result<u64> {
+    r = over(whole(frame), rate)?
+    return success(projectdoc.real(mut d, linalg.ratioValue(r)))
+}
+
+// The frame a sample falls into, rounded, with its time.
+fn point(mut d: vector, sample: i64, rate: linalg.Ratio, hz: u64, end: i64, mut e: vector) -> Result<bool> {
+    x = over(times(whole(sample), rate)?, whole(i64(hz)))?
+    frame = linalg.ratioFloor(plus(x, linalg.Ratio(1, 2))?)
+    if frame > end - 1 { frame = end - 1 }
+    projectdoc.addInt(mut d, mut e, "frame", frame)
+    projectdoc.add(mut d, mut e, "seconds", seconds(mut d, frame, rate)?)
+    return success(true)
+}
+
+fn decibels(mut d: vector, x: f64) -> u64 {
+    if x == 0.0 { return projectdoc.NULL }
+    return projectdoc.real(mut d, projecttrackround.near(20.0 * num.log10(x / 32768.0), 2))
+}
+
+// Adds the fields of the reply from `rate` on to `out`.
+fn analyze(mut d: vector, data: u8[], p: projectmediapcm.Pcm, span: Span, spacing: linalg.Ratio, how: How, mut out: vector) -> Result<bool> {
+    rate = linalg.Ratio(span.top, span.bottom)
+    hz = i64(p.rate)
+    first = linalg.ratioRound(over(times(whole(span.start), whole(hz))?, rate)?)
+    last = linalg.ratioRound(over(times(whole(span.end), whole(hz))?, rate)?)
+    gate = 32768.0 * num.pow(10.0, how.silence / 20.0)
+    raw = vector()
+    quiet = vector()
+    loud = measure(data, p, span.begin, first, last, gate, mut raw, mut quiet)
+    hits = vector()
+    attacks(raw, first, last, linalg.ratioCeil(times(spacing, whole(hz))?), mut hits)
+    beats = vector()
+    pace = tempo(hits, p.rate, mut beats)
+    onBeat = wordMap()
+    for b in beats { onBeat[b] = 1 }
+
+    order = vector()
+    strongest(hits, mut order)
+    chosen = vector()
+    for i in 0..order.len { if i < how.limit { push(mut chosen, order[i]) } }
+    best = 1.0
+    if chosen.len > 0 { best = fromBits(hits[2 * order[0] + 1]) }
+    sort(mut chosen)
+    cuts = vector()
+    for i in chosen {
+        e = vector()
+        point(mut d, i64(hits[2 * i]), rate, p.rate, span.end, mut e)?
+        kind = "onset"
+        if hasKey(onBeat, hits[2 * i]) { kind = "beat" }
+        projectdoc.addText(mut d, mut e, "kind", kind)
+        projectdoc.add(mut d, mut e, "strength", projectdoc.real(mut d, projecttrackround.near(fromBits(hits[2 * i + 1]) / best, 3)))
+        push(mut cuts, projectdoc.made(mut d, e))
+    }
+    silences = vector()
+    count = 0
+    for i in 0..quiet.len / 2 {
+        a = i64(quiet[2 * i])
+        b = i64(quiet[2 * i + 1])
+        if (b - a) * 1000 < how.quiet * hz { continue }
+        left = span.start
+        if a != first { left = linalg.ratioCeil(over(times(whole(a), rate)?, whole(hz))?) }
+        right = span.end
+        if b != last { right = linalg.ratioFloor(over(times(whole(b), rate)?, whole(hz))?) }
+        if left >= right { continue }
+        count = count + 1
+        if count > how.limit { continue }
+        e = vector()
+        projectdoc.addInt(mut d, mut e, "start", left)
+        projectdoc.addInt(mut d, mut e, "end", right)
+        projectdoc.add(mut d, mut e, "start_seconds", seconds(mut d, left, rate)?)
+        projectdoc.add(mut d, mut e, "end_seconds", seconds(mut d, right, rate)?)
+        push(mut silences, projectdoc.made(mut d, e))
+    }
+    projectdoc.addText(mut d, mut out, "rate", linalg.ratioText(rate))
+    projectdoc.addInt(mut d, mut out, "start", span.start)
+    projectdoc.addInt(mut d, mut out, "end", span.end)
+    projectdoc.addInt(mut d, mut out, "sample_rate", hz)
+    projectdoc.add(mut d, mut out, "peak", projectdoc.real(mut d, projecttrackround.near(f64(loud.peak) / 32768.0, 8)))
+    projectdoc.add(mut d, mut out, "rms", projectdoc.real(mut d, projecttrackround.near(loud.rms / 32768.0, 8)))
+    projectdoc.add(mut d, mut out, "peak_dbfs", decibels(mut d, f64(loud.peak)))
+    projectdoc.add(mut d, mut out, "rms_dbfs", decibels(mut d, loud.rms))
+    at = projectdoc.NULL
+    if loud.peak != 0 {
+        e = vector()
+        point(mut d, loud.at, rate, p.rate, span.end, mut e)?
+        at = projectdoc.made(mut d, e)
+    }
+    projectdoc.add(mut d, mut out, "peak_at", at)
+    projectdoc.add(mut d, mut out, "cuts", projectdoc.listed(mut d, cuts))
+    projectdoc.add(mut d, mut out, "silences", projectdoc.listed(mut d, silences))
+    e = vector()
+    bpm = projectdoc.NULL
+    if pace.known { bpm = projectdoc.real(mut d, pace.bpm) }
+    projectdoc.add(mut d, mut e, "bpm", bpm)
+    projectdoc.add(mut d, mut e, "confidence", projectdoc.real(mut d, pace.confidence))
+    projectdoc.add(mut d, mut out, "tempo", projectdoc.made(mut d, e))
+    if beats.len > 0 {
+        list = vector()
+        for i in 0..beats.len {
+            if i < how.limit {
+                clear(mut e)
+                point(mut d, i64(beats[i]), rate, p.rate, span.end, mut e)?
+                push(mut list, projectdoc.made(mut d, e))
+            }
+        }
+        projectdoc.add(mut d, mut out, "beat_grid", projectdoc.listed(mut d, list))
+    }
+    if order.len > how.limit || count > how.limit {
+        clear(mut e)
+        projectdoc.addInt(mut d, mut e, "cuts", i64(order.len - chosen.len))
+        projectdoc.addInt(mut d, mut e, "silences", more(count, how.limit))
+        projectdoc.addInt(mut d, mut e, "beats", more(beats.len, how.limit))
+        projectdoc.add(mut d, mut out, "truncated", projectdoc.made(mut d, e))
+    }
+    return success(true)
+}
+
+fn more(n: u64, limit: u64) -> i64 {
+    if n > limit { return i64(n - limit) }
+    return 0
+}
+
+// The verb `landmarks SOUND`.
+fn verb(mut d: vector, args: stringVector) -> Result {
+    names = stringVector()
+    values = stringVector()
+    rest = stringVector()
+    projecttextargs.parse(args, PLAN, mut names, mut values, mut rest)?
+    if rest.len != 1 { return failure(projectdoc.usage("landmarks requires exactly one input path")) }
+    quiet = projecttextargs.number(names, values, "silence-dbfs", 0, -48.0)?
+    long = projecttextargs.integer(names, values, "min-silence-ms", 250)?
+    gap = projecttextargs.integer(names, values, "min-gap-ms", 200)?
+    limit = projecttextargs.integer(names, values, "limit", 128)?
+    path = projectdocpath.realOr(projectdocpath.absolute(rest[0]))
+    record = projectmedia.probe(mut d, path, path)?
+    projectdoc.require(projectdoc.getFlag(d, record, "audio", false), "input", "choose a source with audio")?
+    e = vector()
+    projectdoc.addText(mut d, mut e, "rate", projecttextargs.value(names, values, "rate", "60"))
+    clock = projectdoc.made(mut d, e)
+    rate = projectdoccheck.rateOf(d, clock)?
+    total = projectmedia.fullFrames(d, record, rate)?
+    start = projectdoccheck.frameAt(d, clock, projecttextargs.value(names, values, "from", "0"))?
+    end = total
+    to = projecttextargs.value(names, values, "to", "")
+    if to != "" { end = projectdoccheck.frameAt(d, clock, to)? }
+    projectdoc.require(start >= 0 && start < end && end <= total, "range", "expected a nonempty range within [0," + text(total) + ")")?
+    most = times(rate, whole(i64(MOST_SECONDS)))?
+    projectdoc.require(linalg.ratioCompare(whole(end - start), most) <= 0, "range", "use --from and --to to analyze at most 300 seconds at a time")?
+    projectdoc.require(quiet >= -90.0 && quiet <= -12.0, "silence_dbfs", "expected -90..-12")?
+    projectdoc.require(long >= 50 && long <= 10000, "min_silence_ms", "expected 50..10000")?
+    projectdoc.require(gap >= 80 && gap <= 5000, "min_gap_ms", "expected 80..5000")?
+    projectdoc.require(limit >= 1 && limit <= 512, "limit", "expected 1..512")?
+
+    // Hits need what comes before them, so a little more is read on both sides.
+    ms = linalg.ratio(gap, 1000)?
+    spacing = linalg.ratioMax(ms, over(whole(2), rate)?)
+    context = linalg.ratioCeil(plus(spacing, linalg.Ratio(2, 25))?)
+    begin = linalg.ratioFloor(over(whole(start), rate)?) - context
+    if begin < 0 { begin = i64(0) }
+    finish = linalg.ratioCeil(over(whole(end), rate)?) + context
+    source = projectdoc.getText(d, record, "path")
+    frozen = projectmediapcm.decode(source, begin, finish)?
+    data = thaw(frozen)
+    p = projectmediapcm.about(data, finish - begin)?
+    out = vector()
+    projectdoc.add(mut d, mut out, "ok", projectdoc.TRUE)
+    projectdoc.addText(mut d, mut out, "input", source)
+    analyze(mut d, data, p, Span(rate.top, rate.bottom, begin, start, end), spacing, How(quiet, long, gap, u64(limit)), mut out)?
+    return projectdoc.encode(d, projectdoc.made(mut d, out))
+}

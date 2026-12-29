@@ -1,0 +1,335 @@
+import audio
+import capturepng
+import encode
+import host
+import net
+import projectdoc
+import projectdoccheck
+import projectdocpath
+import projectdocscene
+import projecthostplayer
+import projectmediaout
+import projectrenderaudio
+import projectrenderscene
+import projectrendersound
+
+// ---- project/render/metal_exec.blood, project/render/runner.blood, project_encoder ----
+//
+// Pictures and movies from a project, with Velashot's own painter.
+//
+//     how = projectrender.How(start, end, 17, 0, 0, -1, projectrender.AUDIO)
+//     stats = projectrender.render(mut d, p, staged, "h264_videotoolbox", how, 10)?
+//
+// `staged` must be a private file: a render that fails may leave nothing there, never a
+// broken movie. The caller gives a finished file its name. `stats` is a map with the
+// "frame_hashes", when they are asked for.
+//
+// A movie is drawn by up to 64 processes. Each opens the project for itself, because
+// Apple's readers do not survive a fork: the program starts again with "--worker SHARE"
+// behind its arguments. So a program that calls `render` begins with
+//
+//     if projectrender.helps() { return }
+//
+// The frames are the same for any number of processes, and so is the sound, which is mixed
+// here. Rates such as 30000/1001 are exact.
+
+const AUDIO = 1
+const DRAFT = 2
+const CLEAR = 4
+const HASHES = 8
+const PROGRESS = 16
+
+struct How {
+    start: i64
+    end: i64
+    // 0, the best, to 51.
+    quality: i64
+    // Zero keeps the quality.
+    kbps: i64
+    // The most frames between two key pictures, or zero.
+    keyframes: i64
+    // A color 0xRRGGBB behind everything, or -1.
+    proof: i64
+    flags: u64
+}
+
+fn has(how: How, flag: u64) -> bool { return how.flags & flag != 0 }
+
+fn refused(message: string) -> string { return projectdoc.trouble("metal_render", "render", message, "") }
+
+// The encoder for a codec name of the command line, with upstream's rules.
+fn encoder(codec: string, how: How) -> Result<encode.Settings> {
+    clear = has(how, CLEAR)
+    if clear && codec != "png" && codec != "prores" { return failure(refused("transparent output requires PNG or ProRes 4444")) }
+    if how.quality < 0 || how.quality > 51 { return failure(refused("quality must be a CRF in 0..51")) }
+    if codec == "h264" && how.quality == 0 { return failure(refused("h264 uses x264 High profile, which requires quality 1..51; CRF 0 is lossless")) }
+    format = encode.Format.H264
+    backend = encode.Backend.AVFoundation
+    if codec == "png" {
+        if how.kbps != 0 { return failure(refused("video_bitrate_kbps is invalid for PNG")) }
+        if how.end - how.start != 1 { return failure(refused("png requires exactly one frame: end = start + 1")) }
+    } else if codec == "h264" || codec == "h264_videotoolbox" {
+        if codec == "h264" { backend = encode.Backend.Ffmpeg }
+    } else if codec == "hevc" || codec == "hevc_videotoolbox" {
+        format = encode.Format.Hevc
+        if codec == "hevc" { backend = encode.Backend.Ffmpeg }
+    } else if codec == "prores" {
+        format = encode.Format.ProRes4444
+    } else {
+        return failure(refused("unsupported codec '" + codec + "': use png, h264_videotoolbox, hevc_videotoolbox, prores, h264 or hevc"))
+    }
+    s = encode.Settings(format, backend, u64(how.quality), u64(how.kbps), u64(how.keyframes), 0, has(how, DRAFT), false)
+    ok = encode.check(s)
+    if !ok.ok { return failure(refused(ok.error)) }
+    if !clear || codec == "png" { return success(s) }
+    t = encode.withAlpha(s)
+    if !t.ok { return failure(refused(t.error)) }
+    return t
+}
+
+// The scene for the painter, with the background that `how` asks for.
+fn plan(mut d: vector, p: projectrenderscene.Project, codec: string, how: How) -> Result<u64> {
+    made = projectrenderscene.scene(mut d, p, projectdocscene.Scene(how.start, how.end, codec, how.quality, false))?
+    made = projectdoc.with(mut d, made, "transparent", projectdoc.flag(has(how, CLEAR)))
+    if how.proof >= 0 { made = projectdoc.with(mut d, made, "proof_rgb", projectdoc.int(mut d, how.proof)) }
+    return success(made)
+}
+
+// What the receipt calls a layout.
+fn formatName(layout: u64) -> string {
+    match encode.Layout(layout) {
+        Rgb16 { return "rgb48" }
+        Yuv420 { return "nv12" }
+        Yuv420p10 { return "p010" }
+        Ayuv16 { return "ayuv64" }
+        Bgra8 { return "bgra8" }
+        Rgba16 { return "rgba64" }
+    }
+}
+
+// ---- the processes that draw ----
+
+const FLAG = "--worker"
+const NAME = "project"
+
+// What a process gets on its command line: "project:LANE:JOB", where JOB is a file.
+fn share(lane: u64, job: string) -> string { return NAME + ":" + text(lane) + ":" + job }
+
+// Does the work of a helper and says true when this process is one.
+fn helps() -> bool {
+    n = host.args()
+    if n < 3 { return false }
+    if arg(n - 2) != FLAG { return false }
+    word = arg(n - 1)
+    if !projectdoc.starts(word, 0, NAME + ":") { return false }
+    at = NAME.len + 1
+    lane = 0
+    while at < word.len && word[at] != ':' {
+        lane = lane * 10 + word[at] - '0'
+        at = at + 1
+    }
+    host.workerJoin()
+    done = draws(lane, projectdocpath.cut(word, at + 1, word.len))
+    if !done.ok {
+        // Any message that is not as long as a frame is an error.
+        said = toBytes(" " + done.error)
+        host.send(said)
+    }
+    return true
+}
+
+fn toBytes(s: string) -> u8[] {
+    b = heap(s.len)
+    for i in 0..s.len { b[i] = s[i] }
+    return move b
+}
+
+fn job(d: vector, v: u64, key: string) -> u64 { return u64(projectdoc.getInt(d, v, key, 0)) }
+
+// Frames `lane`, `lane` + jobs, ... of the range, in the layout of the encoder.
+fn draws(lane: u64, path: string) -> Result<bool> {
+    d = vector()
+    projectdoc.begin(mut d)
+    r = readFile(path)
+    if !r.ok { return failure("cannot read " + path) }
+    v = projectdoc.parse(mut d, r.value)?
+    s = vector()
+    reel = vector()
+    banks = vectors(projecthostplayer.BANKS)
+    player = projecthostplayer.open(mut d, projectdoc.get(d, v, "scene"), projectdoc.get(d, v, "summary"), 0, "", mut s, mut reel, mut banks)?
+    layout = job(d, v, "layout")
+    stop = job(d, v, "stop")
+    step = job(d, v, "jobs")
+    size = host.hostFrameSize(s[player + projecthostplayer.WIDTH], s[player + projecthostplayer.HEIGHT], layout)
+    held = heap(size)
+    c = projecthostplayer.frameOf(s, player)
+    last = array(c.len)
+    f = job(d, v, "first") + lane
+    fresh = true
+    while f < stop {
+        projecthostplayer.draw(d, s, player, mut reel, banks, f, mut c)?
+        // A frame that did not change needs no conversion.
+        if fresh || !host.same(c, last) {
+            for i in 0..c.len { last[i] = c[i] }
+            data = encode.frame(c, layout)
+            if !copyBytes(mut held, 0, data, 0, size) { return failure("the frame does not fit the movie") }
+            fresh = false
+        }
+        host.send(held)
+        f = f + step
+    }
+    projecthostplayer.close(mut reel)
+    return success(true)
+}
+
+fn messageOf(data: u8[]) -> string {
+    b = byteVector()
+    for i in 1..data.len { push(mut b, data[i]) }
+    return projectdoc.asString(b)
+}
+
+// ---- a movie ----
+
+// Feeds all frames to an open movie. `marks` gets a hash of each when it is asked for.
+fn fed(m: encode.Movie, how: How, jobs: u64, size: u64, mut marks: stringVector) -> Result<bool> {
+    total = how.end - how.start
+    said = net.now()
+    for i in 0..u64(total) {
+        data = host.receive(i % jobs)
+        if data.len != size {
+            if data.len < 2 { return failure(refused("a render process stopped")) }
+            return failure(refused(messageOf(data)))
+        }
+        if has(how, HASHES) { push(mut marks, host.sha256(data)) }
+        added = encode.add(m, data)
+        if !added.ok { return failure(refused(added.error)) }
+        now = net.now()
+        if has(how, PROGRESS) && i + 1 < u64(total) && now - said >= 500 {
+            projectrenderaudio.say(i64(i) + 1, total)
+            said = now
+        }
+    }
+    return success(true)
+}
+
+fn helpers(asked: u64, total: u64) -> u64 {
+    n = asked
+    if n < 1 { n = 1 }
+    if n > 64 { n = 64 }
+    if n > total { n = total }
+    return n
+}
+
+// Draws the pictures of a movie into `out`, with the sound of `track`, or none when it is empty.
+fn pictures(mut d: vector, p: projectrenderscene.Project, out: string, codec: string, how: How, asked: u64, track: u64[], mut marks: stringVector) -> Result<bool> {
+    s = encoder(codec, how)?
+    rate = projectdoccheck.rateOf(d, p.doc)?
+    width = u64(projectdoc.getInt(d, p.summary, "width", 0))
+    height = u64(projectdoc.getInt(d, p.summary, "height", 0))
+    total = u64(how.end - how.start)
+    jobs = helpers(asked, total)
+    layout = encode.layoutOf(s)
+    size = host.hostFrameSize(width, height, layout)
+    if size == 0 { return failure(refused("this format needs an even width and height")) }
+    pairs = vector()
+    projectdoc.add(mut d, mut pairs, "scene", plan(mut d, p, codec, how)?)
+    projectdoc.add(mut d, mut pairs, "summary", p.summary)
+    projectdoc.addInt(mut d, mut pairs, "layout", i64(layout))
+    projectdoc.addInt(mut d, mut pairs, "first", how.start)
+    projectdoc.addInt(mut d, mut pairs, "stop", how.end)
+    projectdoc.addInt(mut d, mut pairs, "jobs", i64(jobs))
+    words = projectdoc.encode(d, projectdoc.made(mut d, pairs))?
+    stage = projectmediaout.begin(projectdocpath.joined(projectdocpath.parent(out), "scene.json"))?
+    if !projectdocpath.writeText(stage.path, words) {
+        projectmediaout.drop(stage)
+        return failure(projectdoc.broken("cannot write " + stage.path))
+    }
+    opened = encode.openRated(out, width, height, u64(rate.top), u64(rate.bottom), s, track)
+    if !opened.ok {
+        projectmediaout.drop(stage)
+        return failure(refused(opened.error))
+    }
+    pids = array(jobs)
+    for w in 0..jobs { pids[w] = u64(host.worker(w, share(w, stage.path))) }
+    done = fed(opened.value, how, jobs, size, mut marks)
+    good = done.ok
+    // Nobody listens any more, which ends those that still draw.
+    if !good { host.hostWorkersEnd() }
+    for w in 0..jobs { if !host.wait(i64(pids[w])) { good = false } }
+    projectmediaout.drop(stage)
+    if !good {
+        encode.abort(opened.value)
+        if !done.ok { return done }
+        return failure(refused("a render process failed"))
+    }
+    closed = encode.close(opened.value)
+    if !closed.ok { return failure(refused(closed.error)) }
+    return success(true)
+}
+
+fn receipt(mut d: vector, how: How, format: string, marks: stringVector) -> u64 {
+    if !has(how, HASHES) { return projectdoc.emptyMap(mut d) }
+    items = vector()
+    for m in marks { push(mut items, projectdoc.words(mut d, m)) }
+    e = vector()
+    projectdoc.addInt(mut d, mut e, "start", how.start)
+    projectdoc.addText(mut d, mut e, "format", format)
+    if has(how, CLEAR) { projectdoc.addText(mut d, mut e, "alpha", "straight") } else { projectdoc.addText(mut d, mut e, "alpha", "opaque") }
+    projectdoc.add(mut d, mut e, "sha256", projectdoc.listed(mut d, items))
+    top = vector()
+    projectdoc.add(mut d, mut top, "frame_hashes", projectdoc.made(mut d, e))
+    return projectdoc.made(mut d, top)
+}
+
+// One frame as a PNG.
+fn picture(mut d: vector, p: projectrenderscene.Project, out: string, how: How) -> Result<bool> {
+    encoder("png", how)?
+    made = plan(mut d, p, "png", how)?
+    s = vector()
+    reel = vector()
+    banks = vectors(projecthostplayer.BANKS)
+    opened = projecthostplayer.open(mut d, made, p.summary, 0, "", mut s, mut reel, mut banks)
+    if !opened.ok { return failure(refused(opened.error)) }
+    c = projecthostplayer.frameOf(s, opened.value)
+    done = projecthostplayer.draw(d, s, opened.value, mut reel, banks, u64(how.start), mut c)
+    projecthostplayer.close(mut reel)
+    if !done.ok { return failure(refused(done.error)) }
+    file = capturepng.picture(c, false)
+    wrote = host.tryWrite(out, file)
+    if !wrote.ok { return failure(projectdoc.broken("cannot write " + out)) }
+    return success(true)
+}
+
+fn render(mut d: vector, p: projectrenderscene.Project, out: string, codec: string, how: How, jobs: u64) -> Result<u64> {
+    marks = stringVector()
+    if codec == "png" {
+        picture(mut d, p, out, how)?
+        if has(how, PROGRESS) { projectrenderaudio.say(1, 1) }
+        return success(receipt(mut d, how, "bgra8", marks))
+    }
+    s = encoder(codec, how)?
+    if has(how, AUDIO) {
+        track = audio.silent(48000, projectrendersound.count(d, p.doc, how.start, how.end)?)
+        projectrendersound.mix(mut d, p.doc, p.summary, how.start, how.end, "", mut track)?
+        pictures(mut d, p, out, codec, how, jobs, track, mut marks)?
+    } else {
+        none = array(0)
+        pictures(mut d, p, out, codec, how, jobs, none, mut marks)?
+    }
+    if has(how, PROGRESS) { projectrenderaudio.say(how.end - how.start, how.end - how.start) }
+    return success(receipt(mut d, how, formatName(encode.layoutOf(s)), marks))
+}
+
+// Opens everything that a render needs without drawing, so that a plan fails early.
+fn preflight(mut d: vector, p: projectrenderscene.Project) -> Result<u64> {
+    if p.length <= 0 { return failure(projectdoc.trouble("preflight_failed", "clips", "place at least one clip for a render preflight", "")) }
+    how = How(0, p.length, 17, 0, 0, -1, 0)
+    made = plan(mut d, p, "h264_videotoolbox", how)?
+    s = vector()
+    reel = vector()
+    banks = vectors(projecthostplayer.BANKS)
+    opened = projecthostplayer.open(mut d, made, p.summary, 0, "", mut s, mut reel, mut banks)
+    projecthostplayer.close(mut reel)
+    if !opened.ok { return failure(projectdoc.trouble("preflight_failed", "clips", opened.error, "")) }
+    return success(opened.value)
+}

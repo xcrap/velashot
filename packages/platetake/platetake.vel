@@ -1,0 +1,1024 @@
+import host
+import linalg
+import mediafolder
+import plateexr
+import projectdoc
+import projectdoccheck
+import projectdocgen
+import projectdocpath
+import projectdocsave
+import projectdocvalid
+import projectmedia
+import projectmediaout
+import scan
+
+// Shooting manifests, `plate.take/1`: what a renderer or a shoot leaves beside its frames.
+// A take names its passes (plate, shadow, indirect, matte, beauty), the camera, the sound
+// stems and the events of one shot, all with paths relative to its take.json.
+//
+//     take = platetake.check(mut d, path, verify)?      the checked manifest, see below
+//     doc = platetake.compose(mut d, take, out, plate, engine)?
+//                                                       an edit project that lays the passes
+//                                                       over each other, with paths from the
+//                                                       folder of `out`. `plate` is a file that
+//                                                       replaces the background, or ""
+//     platetake.command(args)                           `project import-take`
+//     platetake.start(mut d, inputs, out, how)          projectdocsave.start, which also takes
+//                                                       a take.json as its only input
+//
+// A checked take is a map: schema take dir size rate available count frame_origin passes
+// camera audio events. Its paths are whole and without links. Each pass has id role variant
+// form ("sequence", "movie" or "files") count first_index pattern paths layer manifest
+// manifest_span sha256 clock.
+
+const TAKE_BYTES = 8388608
+const MANIFEST_BYTES = 1048576
+const CAMERA_BYTES = 16777216
+const MOST_FRAMES = 100000
+const MOST_EVENTS = 10000
+const MOST_STEMS = 64
+const FARTHEST = 1000000000
+const SAMPLE_RATE = 48000
+const ROLES = "use one of: plate, background, shadow_mult, shadow, shadow_catcher, indirect_add, indirect, matte, beauty, beauty_linear, beauty_srgb"
+const RATE_RULE = "expected [numerator,denominator] or a 'num/den' string"
+
+// ---- project/media/take.blood: files, hashes and paths ----
+
+fn number(d: vector, v: u64, field: string) -> Result<i64> {
+    return projectdoccheck.integer(d, v, field, i64(0) - i64(FARTHEST), i64(FARTHEST))
+}
+
+fn listOf(d: vector, v: u64, count: u64) -> bool {
+    return projectdoc.isList(d, v) && projectdoc.count(d, v) == count
+}
+
+fn textOrNull(mut d: vector, s: string) -> u64 {
+    if s == "" { return projectdoc.NULL }
+    return projectdoc.words(mut d, s)
+}
+
+// A JSON file with its name in the errors.
+fn readJson(mut d: vector, path: string, field: string, label: string) -> Result<u64> {
+    head = "cannot read " + label + ": "
+    if !host.exists(path) { return failure(projectdoc.trouble("invalid_take", field, head + "[Errno 13] Permission denied: '" + path + "'", "")) }
+    data = host.read(path)
+    words = scan.asText(data)
+    if !words.ok { return failure(projectdoc.trouble("invalid_take", field, head + "invalid UTF-8", "")) }
+    v = projectdoc.parse(mut d, words.value)
+    if v.ok { return v }
+    p = projectdoc.problem(v.error)
+    return failure(projectdoc.trouble("invalid_take", field, head + p.message, ""))
+}
+
+fn declared(d: vector, v: u64, field: string) -> Result {
+    wrong = projectdoc.invalid(field, "expected a 64-digit SHA-256 hex digest")
+    if !projectdoc.isText(d, v) { return failure(wrong) }
+    s = projectdocvalid.lower(projectdoc.textOf(d, v))
+    if !projectdoccheck.isDigest(s) { return failure(wrong) }
+    return success(s)
+}
+
+fn digestOf(d: vector, spec: u64, field: string) -> Result {
+    if !projectdoc.has(d, spec, "sha256") { return success("") }
+    return declared(d, projectdoc.get(d, spec, "sha256"), field + ".sha256")
+}
+
+fn verify(mut d: vector, path: string, expected: string, field: string) -> Result<bool> {
+    actual = projectdoc.fingerprint(path)?
+    if actual == expected { return success(true) }
+    more = "{\"expected\":\"" + expected + "\",\"actual\":\"" + actual + "\"}"
+    return failure(projectdoc.trouble("hash_mismatch", field, "SHA-256 mismatch for " + projectdocpath.lastName(path), more))
+}
+
+fn verifyAny(paths: stringVector, expected: string, field: string) -> Result<bool> {
+    names = ""
+    found = ""
+    for p in paths {
+        actual = projectdoc.fingerprint(p)?
+        if actual == expected { return success(true) }
+        if names != "" {
+            names = names + ", "
+            found = found + ","
+        }
+        names = names + projectdocpath.lastName(p)
+        found = found + "\"" + actual + "\""
+    }
+    return failure(projectdoc.trouble("hash_mismatch", field, "SHA-256 matches none of " + names, "{\"expected\":\"" + expected + "\",\"actual\":[" + found + "]}"))
+}
+
+// Whether `path` is `base` or lies below it, segment for segment.
+fn within(base: string, path: string) -> bool {
+    if path == base || base == "/" { return true }
+    return projectdoc.starts(path, 0, base + "/")
+}
+
+fn segmentsOk(rel: string) -> bool {
+    start = 0
+    for i in 0..rel.len + 1 {
+        ends = i == rel.len
+        if !ends { ends = rel[i] == '/' }
+        if ends {
+            if i == start { return false }
+            if i - start == 2 && rel[start] == '.' && rel[start + 1] == '.' { return false }
+            start = i + 1
+        }
+    }
+    return true
+}
+
+// The whole path of a name in a manifest. It may not leave the folder, also not by a link.
+fn safe(folder: string, rel: string, field: string) -> Result {
+    projectdoc.require(rel.len > 0, field, "expected a nonempty relative POSIX path")?
+    for c in rel {
+        if c == 0 { return failure(projectdoc.invalid(field, "NUL is not allowed in a path")) }
+        if c == '\n' { return failure(projectdoc.invalid(field, "line breaks are not allowed in a path")) }
+    }
+    if contains(rel, "\\") { return failure(projectdoc.invalid(field, "use POSIX '/' separators, not backslashes")) }
+    projectdoc.require(rel[0] != '/', field, "expected a path relative to take.json")?
+    projectdoc.require(segmentsOk(rel), field, "expected a normalized relative path without empty or '..' segments")?
+    path = plateexr.placed(folder, rel)
+    if !within(folder, path) { return failure(projectdoc.trouble("unsafe_path", field, "path escapes the take folder: " + rel, "")) }
+    return success(path)
+}
+
+fn safeNode(d: vector, folder: string, v: u64, field: string) -> Result {
+    if !projectdoc.isText(d, v) { return failure(projectdoc.invalid(field, "expected a nonempty relative POSIX path")) }
+    return safe(folder, projectdoc.textOf(d, v), field)
+}
+
+// The same for a file that has to exist. A `most` of 0 allows every size.
+fn existing(folder: string, rel: string, field: string, most: u64) -> Result {
+    path = safe(folder, rel, field)?
+    about = projectdocpath.info(path)
+    if !about.ok { return failure(projectdoc.trouble("source_missing", field, "missing file: " + rel, "")) }
+    entry = about.value
+    projectdoc.require(entry.kind == mediafolder.Kind.File, field, "expected a regular file: " + rel)?
+    if most > 0 { projectdoc.require(entry.size <= most, field, "file exceeds " + text(most >> 20) + " MiB: " + rel)? }
+    return success(path)
+}
+
+fn fileAt(d: vector, folder: string, v: u64, field: string, most: u64) -> Result {
+    if !projectdoc.isText(d, v) { return failure(projectdoc.invalid(field, "expected a nonempty relative POSIX path")) }
+    return existing(folder, projectdoc.textOf(d, v), field, most)
+}
+
+// ---- project/media/take.blood: the clock and the canvas ----
+
+// Up to nine digits, or -1.
+fn digits(s: string, from: u64, to: u64) -> i64 {
+    if to <= from || to - from > 9 { return i64(0) - 1 }
+    if !projectdoccheck.digitsOnly(s, from, to) { return i64(0) - 1 }
+    return projectdoccheck.plain(s, from, to)
+}
+
+fn rateIn(d: vector, v: u64) -> Result<linalg.Ratio> {
+    top = i64(0)
+    bottom = i64(1)
+    if projectdoc.isList(d, v) {
+        projectdoc.require(projectdoc.count(d, v) == 2, "rate", "expected [numerator,denominator]")?
+        top = projectdoccheck.integer(d, projectdoc.item(d, v, 0), "rate[0]", 1, i64(FARTHEST))?
+        bottom = projectdoccheck.integer(d, projectdoc.item(d, v, 1), "rate[1]", 1, i64(FARTHEST))?
+    } else {
+        projectdoc.require(projectdoc.isText(d, v), "rate", RATE_RULE)?
+        s = projectdoc.textOf(d, v)
+        slash = s.len
+        for i in 0..s.len {
+            if s[i] == '/' {
+                projectdoc.require(slash == s.len, "rate", RATE_RULE)?
+                slash = i
+            }
+        }
+        top = digits(s, 0, slash)
+        if slash < s.len { bottom = digits(s, slash + 1, s.len) }
+        projectdoc.require(top >= 0 && bottom >= 0, "rate", RATE_RULE)?
+        projectdoc.require(top > 0 && bottom > 0, "rate", "expected a positive rational rate")?
+    }
+    projectdoc.require(bottom <= 1000000, "rate", "denominator must be at most 1000000")?
+    r = linalg.ratio(top, bottom)
+    if !r.ok { return failure(projectdoc.invalid("rate", "expected a positive rational rate")) }
+    fits = linalg.ratioCompare(r.value, projectdoccheck.whole(1)) >= 0 && linalg.ratioCompare(r.value, projectdoccheck.whole(240)) <= 0
+    projectdoc.require(fits, "rate", "expected 1..240 frames per second")?
+    return r
+}
+
+struct Shot {
+    width: i64
+    height: i64
+    first: i64
+    last: i64
+    count: i64
+    top: i64
+    bottom: i64
+}
+
+fn shotOf(d: vector, data: u64) -> Result<Shot> {
+    size = projectdoc.get(d, data, "size")
+    projectdoc.require(listOf(d, size, 2), "size", "expected [width,height]")?
+    w = projectdoccheck.integer(d, projectdoc.item(d, size, 0), "size[0]", 16, 7680)?
+    projectdoc.require(w % 2 == 0, "size", "even dimensions required")?
+    h = projectdoccheck.integer(d, projectdoc.item(d, size, 1), "size[1]", 16, 7680)?
+    projectdoc.require(h % 2 == 0, "size", "even dimensions required")?
+    rate = rateIn(d, projectdoc.get(d, data, "rate"))?
+    span = projectdoc.get(d, data, "available")
+    projectdoc.require(listOf(d, span, 2), "available", "expected [first,last)")?
+    first = number(d, projectdoc.item(d, span, 0), "available[0]")?
+    last = number(d, projectdoc.item(d, span, 1), "available[1]")?
+    projectdoc.require(first < last, "available", "expected first < last")?
+    projectdoc.require(last - first <= i64(MOST_FRAMES), "available", "expected 1..100000 frames")?
+    if projectdoc.has(d, data, "frame_origin") {
+        origin = number(d, projectdoc.get(d, data, "frame_origin"), "frame_origin")?
+        projectdoc.require(origin == first, "frame_origin", "must equal available[0]; pictures are the available range, not the handles")?
+    }
+    return success(Shot(w, h, first, last, last - first, rate.top, rate.bottom))
+}
+
+fn rateText(shot: Shot) -> string {
+    return linalg.ratioText(linalg.Ratio(shot.top, shot.bottom))
+}
+
+// ---- project/media/take.blood: passes ----
+
+// "role variant" of a name, or "".
+fn alias(name: string) -> string {
+    if name == "plate" || name == "background" { return "plate any" }
+    if name == "shadow_mult" || name == "shadow" || name == "shadow_catcher" { return "shadow any" }
+    if name == "indirect_add" || name == "indirect" { return "indirect any" }
+    if name == "matte" { return "matte any" }
+    if name == "beauty" { return "beauty any" }
+    if name == "beauty_linear" { return "beauty linear" }
+    if name == "beauty_srgb" { return "beauty srgb" }
+    return ""
+}
+
+struct Pass {
+    id: string
+    role: string
+    variant: string
+    form: string
+}
+
+// What was found of it. `span` says that the manifest stands beside the frames it lists.
+struct Found {
+    pattern: string
+    layer: string
+    manifest: string
+    sha256: string
+    clock: string
+    span: bool
+}
+
+// The record of a pass. A movie has a count of 0, because nothing was opened.
+fn passNode(mut d: vector, p: Pass, f: Found, index: i64, frames: i64, paths: stringVector) -> u64 {
+    first = projectdoc.NULL
+    count = projectdoc.NULL
+    if frames > 0 {
+        first = projectdoc.int(mut d, index)
+        count = projectdoc.int(mut d, frames)
+    }
+    span = projectdoc.NULL
+    if f.span {
+        two = vector()
+        push(mut two, first)
+        push(mut two, count)
+        span = projectdoc.listed(mut d, two)
+    }
+    rows = vector()
+    for path in paths { push(mut rows, projectdoc.words(mut d, path)) }
+    e = vector()
+    projectdoc.addText(mut d, mut e, "id", p.id)
+    projectdoc.add(mut d, mut e, "role", textOrNull(mut d, p.role))
+    projectdoc.add(mut d, mut e, "variant", textOrNull(mut d, p.variant))
+    projectdoc.addText(mut d, mut e, "form", p.form)
+    projectdoc.add(mut d, mut e, "count", count)
+    projectdoc.add(mut d, mut e, "first_index", first)
+    projectdoc.add(mut d, mut e, "pattern", textOrNull(mut d, f.pattern))
+    projectdoc.add(mut d, mut e, "paths", projectdoc.listed(mut d, rows))
+    projectdoc.add(mut d, mut e, "layer", textOrNull(mut d, f.layer))
+    projectdoc.add(mut d, mut e, "manifest", textOrNull(mut d, f.manifest))
+    projectdoc.add(mut d, mut e, "manifest_span", span)
+    projectdoc.add(mut d, mut e, "sha256", textOrNull(mut d, f.sha256))
+    projectdoc.add(mut d, mut e, "clock", textOrNull(mut d, f.clock))
+    return projectdoc.made(mut d, e)
+}
+
+fn patternIn(d: vector, v: u64, field: string) -> Result {
+    ok = projectdoc.isText(d, v)
+    if ok { ok = projectdoc.count(d, v) > 0 && !projectdocgen.hasNul(d, v) }
+    projectdoc.require(ok, field, "expected a frame pattern")?
+    return success(projectdoc.textOf(d, v))
+}
+
+// Checks the manifest of a rendered sequence against its pass. The answer is whether the
+// manifest stands beside the frames it lists, so that a project can point at it.
+fn manifestFits(mut d: vector, path: string, shot: Shot, field: string, wholePattern: string, pattern: string, index: i64, count: i64, hashes: bool) -> Result<bool> {
+    data = readJson(mut d, path, field, projectdocpath.lastName(path))?
+    ok = projectdoc.isMap(d, data)
+    if ok { ok = plateexr.isOne(mut d, projectdoc.get(d, data, "version")) }
+    projectdoc.require(ok, field, "expected a version 1 sequence manifest")?
+    own = patternIn(d, projectdoc.get(d, data, "pattern"), field + ".pattern")?
+    folder = projectdocpath.parent(path)
+    resolved = plateexr.placed(folder, own)
+    projectdoc.require(resolved == wholePattern || own == pattern, field + ".pattern", "conflicts with the pass pattern")?
+    span = projectdoc.get(d, data, "range")
+    projectdoc.require(listOf(d, span, 2), field, "expected a [first,last) frame range")?
+    first = number(d, projectdoc.item(d, span, 0), field + ".range[0]")?
+    last = number(d, projectdoc.item(d, span, 1), field + ".range[1]")?
+    projectdoc.require(first == index && last - first == count, field, "manifest range must match first_index and count")?
+    frames = projectdoccheck.integer(d, projectdoc.get(d, data, "frames"), field + ".frames", 1, i64(MOST_FRAMES))?
+    projectdoc.require(frames == count, field + ".frames", "conflicts with count")?
+    two = vector()
+    push(mut two, projectdoc.int(mut d, shot.width))
+    push(mut two, projectdoc.int(mut d, shot.height))
+    size = projectdoc.listed(mut d, two)
+    given = projectdoc.get(d, data, "size")
+    projectdoc.require(given != projectdoc.NONE && projectdoc.equal(d, given, size), field + ".size", "conflicts with the take size")?
+    rate = projectdoccheck.ratio(d, projectdoc.get(d, data, "rate"), field + ".rate", projectdoccheck.whole(1), projectdoccheck.whole(240))?
+    projectdoc.require(rate.top == shot.top && rate.bottom == shot.bottom, field + ".rate", "conflicts with the take rate")?
+    digests = projectdoc.get(d, data, "sha256")
+    if !projectdoc.isNothing(digests) && hashes {
+        projectdoc.require(projectdoc.isMap(d, digests), field + ".sha256", "expected a map of file names to digests")?
+        for i in 0..projectdoc.count(d, digests) {
+            name = projectdoc.keyOf(d, digests, i)
+            key = field + ".sha256." + name
+            item = safe(folder, name, key)?
+            verify(mut d, item, declared(d, projectdoc.valueOf(d, digests, i), key)?, key)?
+        }
+    }
+    return success(resolved == wholePattern)
+}
+
+fn sequence(mut d: vector, spec: u64, folder: string, shot: Shot, field: string, hashes: bool, who: Pass) -> Result<u64> {
+    projectdoccheck.fields(d, spec, field, "pattern count", "first_index frame_origin layer manifest sha256")?
+    pattern = patternIn(d, projectdoc.get(d, spec, "pattern"), field + ".pattern")?
+    whole = safe(folder, pattern, field + ".pattern")?
+    slot = projectdocsave.slotOf(pattern, field + ".pattern")?
+    count = projectdoccheck.integer(d, projectdoc.get(d, spec, "count"), field + ".count", 1, i64(MOST_FRAMES))?
+    index = shot.first
+    origin = projectdoc.get(d, spec, "frame_origin")
+    if !projectdoc.isNothing(origin) { index = number(d, origin, field + ".frame_origin")? }
+    start = projectdoc.get(d, spec, "first_index")
+    if !projectdoc.isNothing(start) {
+        n = number(d, start, field + ".first_index")?
+        projectdoc.require(projectdoc.isNothing(origin) || n == index, field, "first_index and frame_origin must agree when both are present")?
+        index = n
+    }
+    projectdoc.require(index <= shot.first && index + count >= shot.last, field, "sequence must cover every available frame from frame_origin")?
+    paths = stringVector()
+    for i in 0..u64(count) {
+        push(mut paths, existing(folder, projectdocsave.frameName(pattern, slot, index + i64(i)), field + ".frames[" + text(i) + "]", 0)?)
+    }
+    layer = plateexr.layerOf(d, spec, field + ".layer")?
+    manifest = ""
+    span = false
+    if projectdoc.has(d, spec, "manifest") {
+        manifest = fileAt(d, folder, projectdoc.get(d, spec, "manifest"), field + ".manifest", MANIFEST_BYTES)?
+        span = manifestFits(mut d, manifest, shot, field + ".manifest", whole, pattern, index, count, hashes)?
+    }
+    digest = digestOf(d, spec, field)?
+    if digest != "" && hashes {
+        some = stringVector()
+        if manifest != "" { push(mut some, manifest) }
+        push(mut some, paths[0])
+        verifyAny(some, digest, field + ".sha256")?
+    }
+    return success(passNode(mut d, who, Found(whole, layer, manifest, digest, "", span), index, count, paths))
+}
+
+fn movie(mut d: vector, spec: u64, folder: string, field: string, hashes: bool, who: Pass) -> Result<u64> {
+    projectdoccheck.fields(d, spec, field, "path clock", "sha256")?
+    path = fileAt(d, folder, projectdoc.get(d, spec, "path"), field + ".path", 0)?
+    clock = projectdoc.getText(d, spec, "clock")
+    projectdoc.require(clock == "time" || clock == "pictures", field + ".clock", "expected time or pictures")?
+    digest = digestOf(d, spec, field)?
+    if digest != "" && hashes { verify(mut d, path, digest, field + ".sha256")? }
+    paths = stringVector()
+    push(mut paths, path)
+    return success(passNode(mut d, who, Found("", "", "", digest, clock, false), 0, 0, paths))
+}
+
+fn loose(mut d: vector, spec: u64, folder: string, shot: Shot, field: string, who: Pass) -> Result<u64> {
+    list = projectdoc.get(d, spec, "files")
+    ok = projectdoc.isList(d, list)
+    if ok { ok = projectdoc.count(d, list) >= 1 && projectdoc.count(d, list) <= MOST_FRAMES }
+    projectdoc.require(ok, field + ".files", "expected 1..100000 relative frame paths")?
+    projectdoc.require(i64(projectdoc.count(d, list)) >= shot.count, field + ".files", "expected at least " + text(shot.count) + " frames so the available range is covered")?
+    paths = stringVector()
+    for i in 0..projectdoc.count(d, list) { push(mut paths, fileAt(d, folder, projectdoc.item(d, list, i), field + ".files[" + text(i) + "]", 0)?) }
+    return success(passNode(mut d, who, Found("", "", "", "", "", false), shot.first, i64(paths.len), paths))
+}
+
+fn passOf(mut d: vector, id: string, spec: u64, folder: string, shot: Shot, hashes: bool) -> Result<u64> {
+    field = "passes." + id
+    projectdoccheck.identifierText(id, "passes")?
+    projectdoc.require(projectdoc.isMap(d, spec), field, "expected a pass object")?
+    projectdoccheck.fields(d, spec, field, "", "role sequence movie files")?
+    bySequence = projectdoc.has(d, spec, "sequence")
+    byMovie = projectdoc.has(d, spec, "movie")
+    byFiles = projectdoc.has(d, spec, "files")
+    several = (bySequence && byMovie) || (bySequence && byFiles) || (byMovie && byFiles)
+    projectdoc.require((bySequence || byMovie || byFiles) && !several, field, "use exactly one of sequence, movie or files")?
+    kind = alias(projectdocvalid.lower(id))
+    if projectdoc.has(d, spec, "role") {
+        v = projectdoc.get(d, spec, "role")
+        projectdoc.require(projectdoc.isText(d, v), field + ".role", "expected a role name")?
+        kind = alias(projectdoc.textOf(d, v))
+        projectdoc.require(kind != "", field + ".role", ROLES)?
+    }
+    role = ""
+    variant = ""
+    if kind != "" {
+        words = stringVector()
+        projectdoccheck.eachName(kind, mut words)
+        role = words[0]
+        variant = words[1]
+    }
+    if bySequence { return sequence(mut d, projectdoc.get(d, spec, "sequence"), folder, shot, field + ".sequence", hashes, Pass(id, role, variant, "sequence")) }
+    if byMovie { return movie(mut d, projectdoc.get(d, spec, "movie"), folder, field + ".movie", hashes, Pass(id, role, variant, "movie")) }
+    return loose(mut d, spec, folder, shot, field, Pass(id, role, variant, "files"))
+}
+
+fn passesOf(mut d: vector, all: u64, folder: string, shot: Shot, hashes: bool) -> Result<u64> {
+    ok = projectdoc.isMap(d, all)
+    if ok { ok = projectdoc.count(d, all) > 0 }
+    projectdoc.require(ok, "passes", "expected a nonempty map of pass IDs")?
+    out = vector()
+    keys = stringVector()
+    owners = stringVector()
+    for i in 0..projectdoc.count(d, all) {
+        id = projectdoc.keyOf(d, all, i)
+        pass = passOf(mut d, id, projectdoc.valueOf(d, all, i), folder, shot, hashes)?
+        role = projectdoc.getText(d, pass, "role")
+        if role != "" {
+            key = role
+            if role == "beauty" { key = role + " " + projectdoc.getText(d, pass, "variant") }
+            for j in 0..keys.len {
+                if keys[j] == key { return failure(projectdoc.invalid("passes." + id + ".role", "duplicate " + role + " pass; already provided by " + owners[j])) }
+            }
+            push(mut keys, key)
+            push(mut owners, id)
+        }
+        projectdoc.add(mut d, mut out, id, pass)
+    }
+    return success(projectdoc.made(mut d, out))
+}
+
+// ---- project/media/take_parts.blood: the camera ----
+
+fn matrix(d: vector, v: u64, field: string) -> Result<bool> {
+    projectdoc.require(listOf(d, v, 4), field, "expected a 4x4 matrix")?
+    for r in 0..4 {
+        row = projectdoc.item(d, v, r)
+        key = field + "[" + text(r) + "]"
+        projectdoc.require(listOf(d, row, 4), key, "expected four columns")?
+        for c in 0..4 {
+            cell = projectdoc.item(d, row, c)
+            ok = projectdoc.isNumber(d, cell)
+            if ok {
+                x = projectdoc.number(d, cell, 0.0)
+                ok = x - x == 0.0
+            }
+            projectdoc.require(ok, key + "[" + text(c) + "]", "expected a finite number")?
+        }
+    }
+    return success(true)
+}
+
+fn cameraOf(mut d: vector, spec: u64, folder: string, shot: Shot, hashes: bool) -> Result<u64> {
+    projectdoccheck.fields(d, spec, "camera", "path", "sha256 schema convention")?
+    path = fileAt(d, folder, projectdoc.get(d, spec, "path"), "camera.path", CAMERA_BYTES)?
+    digest = digestOf(d, spec, "camera")?
+    if digest != "" && hashes { verify(mut d, path, digest, "camera.sha256")? }
+    if projectdoc.has(d, spec, "schema") { projectdoc.require(projectdoc.is(d, projectdoc.get(d, spec, "schema"), "bm.camera/1"), "camera.schema", "expected bm.camera/1")? }
+    if projectdoc.has(d, spec, "convention") {
+        n = projectdocgen.letters(projectdoc.getText(d, spec, "convention"))
+        projectdoc.require(n >= 1 && n <= 128, "camera.convention", "expected 1..128 characters")?
+    }
+    data = readJson(mut d, path, "camera", projectdocpath.lastName(path))?
+    frames = projectdoc.get(d, data, "frames")
+    ok = projectdoc.isMap(d, data) && projectdoc.isList(d, frames)
+    if ok { ok = plateexr.isOne(mut d, projectdoc.get(d, data, "version")) }
+    projectdoc.require(ok, "camera", "expected a bm.camera/1 JSON with a frames list")?
+    if projectdoc.has(d, data, "schema") { projectdoc.require(projectdoc.is(d, projectdoc.get(d, data, "schema"), "bm.camera/1"), "camera.schema", "expected bm.camera/1")? }
+    count = projectdoc.count(d, frames)
+    projectdoc.require(i64(count) == shot.count, "camera.frames", "expected " + text(shot.count) + " frames, one per available picture")?
+    if projectdoc.has(d, data, "from") { projectdoc.require(number(d, projectdoc.get(d, data, "from"), "camera.from")? == shot.first, "camera.from", "conflicts with the available range")? }
+    if projectdoc.has(d, data, "to") { projectdoc.require(number(d, projectdoc.get(d, data, "to"), "camera.to")? == shot.last, "camera.to", "conflicts with the available range")? }
+    for i in 0..count {
+        key = "camera.frames[" + text(i) + "]"
+        frame = projectdoc.item(d, frames, i)
+        projectdoc.require(projectdoc.isMap(d, frame), key, "expected a camera frame object")?
+        if projectdoc.has(d, frame, "frame") {
+            n = number(d, projectdoc.get(d, frame, "frame"), key + ".frame")?
+            projectdoc.require(n == shot.first + i64(i), key + ".frame", "expected the available frame number")?
+        }
+        if projectdoc.has(d, frame, "valid") { projectdoc.require(projectdoc.isBool(d, projectdoc.get(d, frame, "valid")), key + ".valid", "expected true or false")? }
+        placed = projectdoc.get(d, frame, "camera_to_world")
+        if projectdoc.getFlag(d, frame, "valid", false) { projectdoc.require(placed != projectdoc.NONE, key + ".camera_to_world", "a valid camera frame needs a matrix")? }
+        if !projectdoc.isNothing(placed) || projectdoc.getFlag(d, frame, "valid", false) { matrix(d, placed, key + ".camera_to_world")? }
+    }
+    e = vector()
+    projectdoc.addText(mut d, mut e, "path", path)
+    projectdoc.add(mut d, mut e, "rel", projectdoc.get(d, spec, "path"))
+    projectdoc.add(mut d, mut e, "sha256", orNull(d, spec, "sha256"))
+    projectdoc.add(mut d, mut e, "schema", orNull(d, spec, "schema"))
+    projectdoc.add(mut d, mut e, "convention", orNull(d, spec, "convention"))
+    projectdoc.addInt(mut d, mut e, "frames", i64(count))
+    return success(projectdoc.made(mut d, e))
+}
+
+// ---- project/media/take_parts.blood: sound ----
+
+fn orNull(d: vector, v: u64, name: string) -> u64 {
+    found = projectdoc.get(d, v, name)
+    if found == projectdoc.NONE { return projectdoc.NULL }
+    return found
+}
+
+fn soundOf(mut d: vector, rows: u64, folder: string, hashes: bool) -> Result<u64> {
+    ok = projectdoc.isList(d, rows)
+    if ok { ok = projectdoc.count(d, rows) <= MOST_STEMS }
+    projectdoc.require(ok, "audio", "expected at most 64 stems")?
+    seen = dict()
+    stems = vector()
+    for i in 0..projectdoc.count(d, rows) {
+        field = "audio[" + text(i) + "]"
+        item = projectdoc.item(d, rows, i)
+        projectdoc.require(projectdoc.isMap(d, item), field, "expected a stem object")?
+        projectdoccheck.fields(d, item, field, "id path sample_rate channels", "role sha256 codec samples start_offset_samples")?
+        id = projectdoccheck.identifierAt(d, item, field, "id")?
+        projectdoc.require(!hasKey(seen, id), field + ".id", "duplicate stem ID: " + id)?
+        projectdoc.require(6 + projectdocgen.letters(id) <= 128, field + ".id", "stem ID is too long once the audio. clip prefix is added")?
+        seen[id] = 1
+        if projectdoc.has(d, item, "role") {
+            role = projectdoc.getText(d, item, "role")
+            n = projectdocgen.letters(role)
+            projectdoc.require(n >= 1 && n <= 64 && projectdocgen.printable(role), field + ".role", "expected 1..64 printable characters")?
+        }
+        path = fileAt(d, folder, projectdoc.get(d, item, "path"), field + ".path", 0)?
+        digest = digestOf(d, item, field)?
+        if digest != "" && hashes { verify(mut d, path, digest, field + ".sha256")? }
+        projectdoccheck.integerAt(d, item, field, "sample_rate", i64(SAMPLE_RATE), i64(SAMPLE_RATE))?
+        channels = projectdoccheck.integerAt(d, item, field, "channels", 1, 2)?
+        if projectdoc.has(d, item, "codec") {
+            n = projectdocgen.letters(projectdoc.getText(d, item, "codec"))
+            projectdoc.require(n >= 1 && n <= 64, field + ".codec", "expected 1..64 characters")?
+        }
+        samples = projectdoc.NULL
+        if projectdoc.has(d, item, "samples") { samples = projectdoc.int(mut d, projectdoccheck.integerAt(d, item, field, "samples", 1, projectdoc.MAX_FRAME)?) }
+        offset = projectdoccheck.integerOr(d, item, field, "start_offset_samples", i64(0) - i64(projectdoc.AUDIO_OFFSET_MAX), projectdoc.AUDIO_OFFSET_MAX, 0)?
+        e = vector()
+        projectdoc.addText(mut d, mut e, "id", id)
+        projectdoc.add(mut d, mut e, "role", orNull(d, item, "role"))
+        projectdoc.addText(mut d, mut e, "path", path)
+        projectdoc.add(mut d, mut e, "sha256", textOrNull(mut d, digest))
+        projectdoc.addInt(mut d, mut e, "sample_rate", i64(SAMPLE_RATE))
+        projectdoc.addInt(mut d, mut e, "channels", channels)
+        projectdoc.add(mut d, mut e, "codec", orNull(d, item, "codec"))
+        projectdoc.add(mut d, mut e, "samples", samples)
+        projectdoc.addInt(mut d, mut e, "start_offset_samples", offset)
+        push(mut stems, projectdoc.made(mut d, e))
+    }
+    return success(projectdoc.listed(mut d, stems))
+}
+
+// ---- project/media/take_parts.blood: events ----
+
+// The metres of an event as whole millimetres.
+fn millimetres(mut d: vector, v: u64, field: string) -> Result<u64> {
+    projectdoc.require(listOf(d, v, 3), field, "expected [x,y,z] in metres")?
+    out = vector()
+    for j in 0..3 {
+        cell = projectdoc.item(d, v, j)
+        x = projectdoc.number(d, cell, 2000000000.0)
+        ok = projectdoc.isNumber(d, cell) && x >= -1000000000.0 && x <= 1000000000.0
+        projectdoc.require(ok, field + "[" + text(j) + "]", "expected a finite number of metres within +/-1e9")?
+        push(mut out, projectdoc.int(mut d, i64(projectdoccheck.roundEven(x * 1000.0))))
+    }
+    return success(projectdoc.listed(mut d, out))
+}
+
+// Counts pictures from the first available frame and sorts the events by time.
+fn eventsOf(mut d: vector, rows: u64, shot: Shot) -> Result<u64> {
+    ok = projectdoc.isList(d, rows)
+    if ok { ok = projectdoc.count(d, rows) <= MOST_EVENTS }
+    projectdoc.require(ok, "events", "expected at most 10000 events")?
+    out = vector()
+    for i in 0..projectdoc.count(d, rows) {
+        field = "events[" + text(i) + "]"
+        event = projectdoc.item(d, rows, i)
+        projectdoc.require(projectdoc.isMap(d, event), field, "expected an event object")?
+        source = projectdoc.get(d, event, "source_frame")
+        if source != projectdoc.NONE {
+            frame = number(d, source, field + ".source_frame")?
+            projectdoc.require(frame >= shot.first && frame < shot.last, field + ".source_frame", "expected an available frame in [" + text(shot.first) + "," + text(shot.last) + ")")?
+            event = projectdoc.without(mut d, event, "source_frame")
+            picture = projectdoc.int(mut d, frame - shot.first)
+            given = projectdoc.get(d, event, "picture")
+            if given != projectdoc.NONE {
+                projectdoc.require(projectdoc.equal(d, given, picture), field + ".picture", "expected source_frame - frame_origin")?
+            } else {
+                event = projectdoc.with(mut d, event, "picture", picture)
+            }
+        }
+        place = projectdoc.get(d, event, "world_pos_m")
+        if place != projectdoc.NONE {
+            mm = millimetres(mut d, place, field + ".world_pos_m")?
+            event = projectdoc.without(mut d, event, "world_pos_m")
+            if !projectdoc.has(d, event, "world_pos_mm") { event = projectdoc.with(mut d, event, "world_pos_mm", mm) }
+        }
+        push(mut out, event)
+    }
+    list = projectdoc.listed(mut d, out)
+    return plateexr.events(mut d, list, "events", shot.count)
+}
+
+// ---- project/media/take.blood: the whole manifest ----
+
+fn check(mut d: vector, given: string, hashes: bool) -> Result<u64> {
+    path = projectdocpath.realOr(given)
+    about = projectdocpath.info(path)
+    if !about.ok { return failure(projectdoc.trouble("source_missing", "take", "missing take manifest: " + given, "")) }
+    entry = about.value
+    projectdoc.require(entry.kind == mediafolder.Kind.File, "take", "expected a regular take.json file")?
+    projectdoc.require(entry.size <= TAKE_BYTES, "take", "take manifest exceeds 8 MiB")?
+    data = readJson(mut d, path, "take", path)?
+    projectdoc.require(projectdoc.isMap(d, data), "take", "expected a JSON object")?
+    projectdoccheck.fields(d, data, "$", "schema size rate available passes", "frame_origin camera audio events")?
+    projectdoc.require(projectdoc.is(d, projectdoc.get(d, data, "schema"), "plate.take/1"), "schema", "expected plate.take/1")?
+    folder = projectdocpath.parent(path)
+    shot = shotOf(d, data)?
+    passes = passesOf(mut d, projectdoc.get(d, data, "passes"), folder, shot, hashes)?
+    camera = projectdoc.NULL
+    if projectdoc.has(d, data, "camera") { camera = cameraOf(mut d, projectdoc.get(d, data, "camera"), folder, shot, hashes)? }
+    sound = projectdoc.emptyList(mut d)
+    if projectdoc.has(d, data, "audio") { sound = soundOf(mut d, projectdoc.get(d, data, "audio"), folder, hashes)? }
+    list = projectdoc.emptyList(mut d)
+    if projectdoc.has(d, data, "events") { list = eventsOf(mut d, projectdoc.get(d, data, "events"), shot)? }
+    e = vector()
+    projectdoc.addText(mut d, mut e, "schema", "plate.take/1")
+    projectdoc.addText(mut d, mut e, "take", path)
+    projectdoc.addText(mut d, mut e, "dir", folder)
+    projectdoc.addFrom(mut d, mut e, data, "size")
+    projectdoc.addText(mut d, mut e, "rate", rateText(shot))
+    projectdoc.addFrom(mut d, mut e, data, "available")
+    projectdoc.addInt(mut d, mut e, "count", shot.count)
+    projectdoc.addInt(mut d, mut e, "frame_origin", shot.first)
+    projectdoc.add(mut d, mut e, "passes", passes)
+    projectdoc.add(mut d, mut e, "camera", camera)
+    projectdoc.add(mut d, mut e, "audio", sound)
+    projectdoc.add(mut d, mut e, "events", list)
+    return success(projectdoc.made(mut d, e))
+}
+
+// ---- project/media/take_compose.blood ----
+
+fn portable(target: string, base: string) -> Result {
+    rel = projectdocpath.relative(target, base)
+    projectdoc.require(!contains(rel, "\\"), "out", "a media file name contains a backslash: " + target)?
+    return success(rel)
+}
+
+fn placeOf(names: string, name: string) -> u64 {
+    all = stringVector()
+    projectdoccheck.eachName(names, mut all)
+    for i in 0..all.len { if all[i] == name { return i } }
+    return all.len
+}
+
+// The pass of a role in one of the forms, by the order of the variants, then of the forms,
+// then by name. NONE when there is none.
+fn pick(d: vector, passes: u64, role: string, variants: string, forms: string) -> u64 {
+    best = projectdoc.NONE
+    bestRank = 0
+    several = stringVector()
+    projectdoccheck.eachName(forms, mut several)
+    for i in 0..projectdoc.count(d, passes) {
+        p = projectdoc.valueOf(d, passes, i)
+        form = placeOf(forms, projectdoc.getText(d, p, "form"))
+        if projectdoc.getText(d, p, "role") != role || form == several.len { continue }
+        rank = placeOf(variants, projectdoc.getText(d, p, "variant")) * 8 + form
+        better = best == projectdoc.NONE || rank < bestRank
+        if !better && rank == bestRank { better = projectdoc.compareText(d, projectdoc.get(d, p, "id"), projectdoc.get(d, best, "id")) < 0 }
+        if better {
+            best = p
+            bestRank = rank
+        }
+    }
+    return best
+}
+
+// How a project names the pass: a path, or an EXR sequence from the first available frame.
+fn mediaEntry(mut d: vector, pass: u64, take: u64, base: string) -> Result<u64> {
+    paths = projectdoc.get(d, pass, "paths")
+    if projectdoc.getText(d, pass, "form") == "movie" { return success(projectdoc.words(mut d, portable(projectdoc.textOf(d, projectdoc.item(d, paths, 0)), base)?)) }
+    first = projectdoc.getInt(d, take, "frame_origin", 0)
+    count = projectdoc.getInt(d, take, "count", 0)
+    span = projectdoc.get(d, pass, "manifest_span")
+    e = vector()
+    projectdoc.addText(mut d, mut e, "type", "exr_sequence")
+    matched = projectdoc.isList(d, span)
+    if matched { matched = projectdoc.getInt(d, pass, "first_index", 0) == first && projectdoc.getInt(d, pass, "count", 0) == count }
+    byName = projectdoc.getText(d, pass, "form") == "files"
+    from = u64(0)
+    stop = projectdoc.count(d, paths)
+    pattern = ""
+    if !byName && !matched {
+        whole = projectdoc.getText(d, pass, "pattern")
+        pattern = portable(whole, base)?
+        // A mark in the name of a folder would be read as part of the pattern.
+        above = portable(projectdoc.getText(d, take, "dir"), base)?
+        byName = contains(above, "%") || contains(above, "#")
+        if byName {
+            from = u64(first - projectdoc.getInt(d, pass, "first_index", 0))
+            stop = from + u64(count)
+        }
+    }
+    if matched {
+        projectdoc.addText(mut d, mut e, "manifest", portable(projectdoc.getText(d, pass, "manifest"), base)?)
+    } else if byName {
+        rows = vector()
+        for i in from..stop { push(mut rows, projectdoc.words(mut d, portable(projectdoc.textOf(d, projectdoc.item(d, paths, i)), base)?)) }
+        projectdoc.add(mut d, mut e, "files", projectdoc.listed(mut d, rows))
+        projectdoc.addInt(mut d, mut e, "frame_origin", first)
+    } else {
+        projectdoc.addText(mut d, mut e, "pattern", pattern)
+        projectdoc.addInt(mut d, mut e, "count", count)
+        projectdoc.addInt(mut d, mut e, "frame_origin", first)
+    }
+    if projectdoc.isText(d, projectdoc.get(d, pass, "layer")) { projectdoc.addFrom(mut d, mut e, pass, "layer") }
+    projectdoc.addFrom(mut d, mut e, take, "rate")
+    return success(projectdoc.made(mut d, e))
+}
+
+fn pictureClip(mut d: vector, id: string, source: string, track: i64, count: i64, clock: string, blend: string) -> u64 {
+    e = vector()
+    projectdoc.addText(mut d, mut e, "id", id)
+    projectdoc.addText(mut d, mut e, "src", source)
+    projectdoc.addInt(mut d, mut e, "track", track)
+    projectdoc.addInt(mut d, mut e, "at", 0)
+    projectdoc.addInt(mut d, mut e, "in", 0)
+    projectdoc.addInt(mut d, mut e, "duration", count)
+    projectdoc.add(mut d, mut e, "video", projectdoc.TRUE)
+    projectdoc.add(mut d, mut e, "audio", projectdoc.FALSE)
+    projectdoc.addText(mut d, mut e, "blend", blend)
+    if clock != "" { projectdoc.addText(mut d, mut e, "clock", clock) }
+    return projectdoc.made(mut d, e)
+}
+
+// The clip of a stem: the part of the take that its samples cover.
+fn soundClip(mut d: vector, stem: u64, index: u64, count: i64, rate: linalg.Ratio) -> Result<u64> {
+    id = projectdoc.getText(d, stem, "id")
+    offset = projectdoc.getInt(d, stem, "start_offset_samples", 0)
+    long = count
+    samples = projectdoc.get(d, stem, "samples")
+    if projectdoc.isInt(d, samples) {
+        left = projectdoc.whole(d, samples, 0) - offset
+        covered = i64(0)
+        if left > 0 {
+            frames = linalg.ratioProduct(projectdoccheck.whole(left), rate)
+            if !frames.ok { return failure(projectdoc.broken("stem duration overflow")) }
+            spread = linalg.ratioQuotient(frames.value, projectdoccheck.whole(i64(SAMPLE_RATE)))
+            if !spread.ok { return failure(projectdoc.broken("stem duration overflow")) }
+            covered = linalg.ratioFloor(spread.value)
+        }
+        projectdoc.require(covered >= 1, "audio." + id, "stem has no samples left in the take")?
+        if covered < long { long = covered }
+    }
+    e = vector()
+    projectdoc.addText(mut d, mut e, "id", "audio." + id)
+    projectdoc.addText(mut d, mut e, "src", id)
+    projectdoc.addInt(mut d, mut e, "track", i64(10 + index))
+    projectdoc.addInt(mut d, mut e, "at", 0)
+    projectdoc.addInt(mut d, mut e, "in", 0)
+    projectdoc.addInt(mut d, mut e, "duration", long)
+    projectdoc.add(mut d, mut e, "video", projectdoc.FALSE)
+    projectdoc.add(mut d, mut e, "audio", projectdoc.TRUE)
+    projectdoc.addInt(mut d, mut e, "audio_offset_samples", offset)
+    return success(projectdoc.made(mut d, e))
+}
+
+fn idOf(d: vector, pass: u64) -> string {
+    return projectdoc.getText(d, pass, "id")
+}
+
+fn compose(mut d: vector, take: u64, out: string, plate: string, engine: string) -> Result<u64> {
+    projectdoc.require(engine == "linear" || engine == "metal", "engine", "expected linear or metal")?
+    linear = engine == "linear"
+    base = projectdocpath.realOr(projectdocpath.parent(out))
+    passes = projectdoc.get(d, take, "passes")
+    count = projectdoc.getInt(d, take, "count", 0)
+    media = projectdoc.emptyMap(mut d)
+    for i in 0..projectdoc.count(d, passes) {
+        entry = mediaEntry(mut d, projectdoc.valueOf(d, passes, i), take, base)?
+        media = projectdoc.with(mut d, media, projectdoc.keyOf(d, passes, i), entry)
+    }
+    forms = "movie"
+    order = "srgb any linear"
+    if linear {
+        forms = "sequence files"
+        order = "linear any srgb"
+    }
+    back = pick(d, passes, "plate", "any", forms)
+    shadow = pick(d, passes, "shadow", "any", forms)
+    indirect = pick(d, passes, "indirect", "any", forms)
+    beauty = pick(d, passes, "beauty", order, forms)
+    source = ""
+    if back != projectdoc.NONE { source = idOf(d, back) }
+    clock = "pictures"
+    if plate != "" {
+        path = projectdocpath.realOr(plate)
+        projectdoc.require(projectdocpath.isFile(path), "plate", "expected a local movie or still")?
+        info = projectmedia.probe(mut d, "plate", path)?
+        still = projectdoc.getFlag(d, info, "still", false)
+        projectdoc.require(projectdoc.getFlag(d, info, "video", false) && !projectdoc.getFlag(d, info, "is_lut", false), "plate", "expected a movie or still image")?
+        exr = projectdoc.getText(d, projectdoc.get(d, info, "json"), "video_codec") == "exr"
+        if linear {
+            projectdoc.require(still && exr, "plate", "linear --plate requires an EXR still (use a take pass for an EXR sequence)")?
+        } else {
+            projectdoc.require(!exr, "plate", "metal --plate does not accept EXR stills")?
+        }
+        source = "plate"
+        own = projectdoc.get(d, passes, "plate")
+        if own != projectdoc.NONE { if projectdoc.getText(d, own, "role") != "plate" { source = "plate.override" } }
+        link = projectdoc.words(mut d, portable(path, base)?)
+        media = projectdoc.with(mut d, media, source, link)
+        if still { clock = "" }
+    }
+    clips = vector()
+    if !linear && beauty != projectdoc.NONE {
+        track = i64(0)
+        if source != "" {
+            push(mut clips, pictureClip(mut d, "plate", source, 0, count, clock, "normal"))
+            track = i64(1)
+        }
+        push(mut clips, pictureClip(mut d, "beauty", idOf(d, beauty), track, count, "pictures", "normal"))
+    } else {
+        missing = "metal compositing needs a movie beauty, movie plate or --plate FILE"
+        if linear { missing = "linear compositing needs a plate/background pass or --plate FILE" }
+        projectdoc.require(source != "", "passes", missing)?
+        push(mut clips, pictureClip(mut d, "plate", source, 0, count, clock, "normal"))
+        if shadow != projectdoc.NONE { push(mut clips, pictureClip(mut d, "shadow", idOf(d, shadow), 1, count, "pictures", "multiply")) }
+        if indirect != projectdoc.NONE { push(mut clips, pictureClip(mut d, "indirect", idOf(d, indirect), 2, count, "pictures", "add")) }
+        if linear && beauty != projectdoc.NONE { push(mut clips, pictureClip(mut d, "beauty", idOf(d, beauty), 3, count, "pictures", "normal")) }
+    }
+    rate = linalg.parseRatio(projectdoc.getText(d, take, "rate"))
+    if !rate.ok { return failure(projectdoc.broken("invalid take rate")) }
+    stems = projectdoc.get(d, take, "audio")
+    for i in 0..projectdoc.count(d, stems) {
+        stem = projectdoc.item(d, stems, i)
+        id = projectdoc.getText(d, stem, "id")
+        projectdoc.require(!projectdoc.has(d, media, id), "audio." + id + ".id", "duplicate media ID")?
+        link = projectdoc.words(mut d, portable(projectdoc.getText(d, stem, "path"), base)?)
+        media = projectdoc.with(mut d, media, id, link)
+        push(mut clips, soundClip(mut d, stem, i, count, rate.value)?)
+    }
+    // The camera and the events belong to the pass with the subject. A movie has no place
+    // for them in its entry.
+    first = source
+    if beauty != projectdoc.NONE { first = idOf(d, beauty) }
+    camera = projectdoc.get(d, take, "camera")
+    list = projectdoc.get(d, take, "events")
+    aside = false
+    owner = first
+    if !projectdoc.isMap(d, projectdoc.get(d, media, first)) {
+        aside = projectdoc.count(d, list) > 0
+        owner = ""
+        for i in 0..projectdoc.count(d, media) {
+            if projectdoc.isMap(d, projectdoc.valueOf(d, media, i)) {
+                owner = projectdoc.keyOf(d, media, i)
+                break
+            }
+        }
+    }
+    if owner != "" {
+        entry = projectdoc.get(d, media, owner)
+        if projectdoc.isMap(d, camera) {
+            link = projectdoc.words(mut d, portable(projectdoc.getText(d, camera, "path"), base)?)
+            entry = projectdoc.with(mut d, entry, "camera", link)
+        }
+        if projectdoc.count(d, list) > 0 && !aside { entry = projectdoc.with(mut d, entry, "events", list) }
+        media = projectdoc.with(mut d, media, owner, entry)
+    }
+    e = vector()
+    projectdoc.addInt(mut d, mut e, "version", 1)
+    projectdoc.addFrom(mut d, mut e, take, "rate")
+    projectdoc.addFrom(mut d, mut e, take, "size")
+    projectdoc.add(mut d, mut e, "media", media)
+    projectdoc.add(mut d, mut e, "clips", projectdoc.listed(mut d, clips))
+    if aside {
+        rows = vector()
+        projectdoc.add(mut d, mut rows, first, list)
+        projectdoc.add(mut d, mut e, "events", projectdoc.made(mut d, rows))
+    }
+    return success(projectdoc.made(mut d, e))
+}
+
+// ---- the commands ----
+
+fn saved(mut d: vector, doc: u64, source: string, out: string, replace: bool) -> Result<bool> {
+    summary = projectdocvalid.check(mut d, doc, projectdocpath.parent(out), projectmedia.look)?
+    inputs = stringVector()
+    push(mut inputs, source)
+    return projectdocsave.save(mut d, doc, out, summary, replace, "", "", inputs)
+}
+
+fn command(args: stringVector) -> Result {
+    names = stringVector()
+    out = ""
+    plate = ""
+    engine = "linear"
+    outGiven = false
+    plateGiven = false
+    hashes = true
+    replace = false
+    i = 0
+    while i < args.len {
+        a = args[i]
+        next = i + 1
+        if a == "--no-verify-hashes" {
+            hashes = false
+        } else if a == "--replace" {
+            replace = true
+        } else if projectmediaout.isFlag(a, "--plate") {
+            v = projectmediaout.value(args, i, "--plate")?
+            plate = v.text
+            plateGiven = true
+            next = v.next
+        } else if projectmediaout.isFlag(a, "--engine") {
+            v = projectmediaout.value(args, i, "--engine")?
+            engine = v.text
+            next = v.next
+            if engine != "linear" && engine != "metal" { return failure(projectdoc.usage("argument --engine: expected linear or metal, got '" + engine + "'")) }
+        } else if projectmediaout.isFlag(a, "-o") || projectmediaout.isFlag(a, "--out") {
+            flag = "--out"
+            if projectmediaout.isFlag(a, "-o") { flag = "-o" }
+            v = projectmediaout.value(args, i, flag)?
+            out = v.text
+            outGiven = true
+            next = v.next
+        } else if a != "--json" {
+            if a.len > 1 && a[0] == '-' { return failure(projectdoc.usage("unrecognized argument: " + a)) }
+            push(mut names, a)
+        }
+        i = next
+    }
+    if names.len == 0 { return failure(projectdoc.usage("the following arguments are required: take")) }
+    if names.len > 1 { return failure(projectdoc.usage("unrecognized extra argument for import-take")) }
+    if !outGiven { return failure(projectdoc.usage("the following arguments are required: -o/--out")) }
+    if plateGiven { projectdoc.require(plate != "", "plate", "expected a local movie or still")? }
+    d = vector()
+    projectdoc.begin(mut d)
+    source = projectdocpath.realOr(names[0])
+    path = projectdocsave.outputPath(out)
+    take = check(mut d, source, hashes)?
+    doc = compose(mut d, take, path, plate, engine)?
+    saved(mut d, doc, source, path, replace)?
+    reply = vector()
+    projectdocsave.state(mut d, doc, mut reply)?
+    projectdoc.addText(mut d, mut reply, "out", path)
+    projectdoc.addText(mut d, mut reply, "take", source)
+    projectdoc.addText(mut d, mut reply, "engine", engine)
+    passes = projectdoc.get(d, take, "passes")
+    roles = vector()
+    for k in 0..projectdoc.count(d, passes) {
+        role = projectdoc.getText(d, projectdoc.valueOf(d, passes, k), "role")
+        if role == "" { role = "other" }
+        projectdoc.addText(mut d, mut roles, projectdoc.keyOf(d, passes, k), role)
+    }
+    projectdoc.add(mut d, mut reply, "passes", projectdoc.made(mut d, roles))
+    projectdoc.addInt(mut d, mut reply, "audio", i64(projectdoc.count(d, projectdoc.get(d, take, "audio"))))
+    projectdoc.addInt(mut d, mut reply, "events", i64(projectdoc.count(d, projectdoc.get(d, take, "events"))))
+    projectdoc.add(mut d, mut reply, "project", doc)
+    return projectdocsave.answer(mut d, projectdoc.made(mut d, reply))
+}
+
+// ---- project/doc/save.blood: init with a take ----
+
+fn isTake(mut d: vector, path: string) -> bool {
+    if projectdocvalid.lower(projectdocpath.suffix(path)) != ".json" || !projectdocpath.isFile(path) { return false }
+    data = projectdocsave.read(mut d, path)
+    if !data.ok { return false }
+    return projectdoc.is(d, projectdoc.get(d, data.value, "schema"), "plate.take/1")
+}
+
+// Answers with the reply of `init`. The options in `how` do not apply to a take, which has
+// its own size, rate and length.
+fn start(mut d: vector, inputs: stringVector, outRaw: string, how: projectdocsave.Start) -> Result<u64> {
+    out = projectdocsave.outputPath(outRaw)
+    if inputs.len == 1 {
+        source = projectdocpath.real(inputs[0])?
+        if source != out && isTake(mut d, source) {
+            take = check(mut d, source, true)?
+            doc = compose(mut d, take, out, "", "linear")?
+            saved(mut d, doc, source, out, how.replace)?
+            reply = vector()
+            projectdocsave.state(mut d, doc, mut reply)?
+            projectdoc.addText(mut d, mut reply, "out", out)
+            projectdoc.addText(mut d, mut reply, "take", source)
+            projectdoc.addText(mut d, mut reply, "engine", "linear")
+            projectdoc.add(mut d, mut reply, "project", doc)
+            return success(projectdoc.made(mut d, reply))
+        }
+    }
+    return projectdocsave.start(mut d, inputs, outRaw, how, projectmedia.look)
+}

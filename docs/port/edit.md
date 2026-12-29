@@ -13,7 +13,7 @@ The timeline, the project file and the operations on it. A project written by Bl
 | project/doc/save.blood | done | `projectdocsave` |
 | project/doc/folders, package_write, package_write_seal .blood | done | `projectdocpack` |
 | project/doc/verify_package, verify_package_links .blood | done | `projectdocverify` |
-| project/doc/os_bridge.blood | partial | What saving and packing need. No folder lock |
+| project/doc/os_bridge.blood | partial | What saving and packing need of files and folders, in `mediafolder` and `host`. Fonts, the colour profile, JPEG, child processes and sockets belong to the packages that use them |
 | project/doc/manifest, manifest_exr, manifest_scene .blood | done | `projectdocscene`. The placement of pictures is in `projectdocpose`. Surfaces, live plates and movie timestamps come from the caller |
 | project/doc, the five test files | partial | Tests of the parts above. The tests of commands that belong to other packages are not here |
 | project/schema/effects, transform, transition, transition_curves, curve_diff .blood | done | `projectdocfx`, `projectopscut`, `projectopsdiff` |
@@ -202,6 +202,8 @@ look(mut d: vector, what: projectdocvalid.Ask, v: u64, id: string, base: string,
 
 `projectdocpack.run` and `projectdocverify.run` are `package` and `verify-package`.
 
+A save locks the output folder while its file appears, so writers take turns. The revision is checked under that lock. A package shares a lock on the folder of the project from its last check until it is in place.
+
 ### Operations
 
 | Function | Use |
@@ -266,10 +268,10 @@ These functions of other packages answer the questions, of the form `fn(mut d, v
 
 | Question | Answered by |
 | --- | --- |
-| `projectdocvalid.Ask` | `projectmedia.look` (live plates are missing) |
+| `projectdocvalid.Ask` | `projectmedia.look` |
 | `projectdocscene.Need.Bias` | `projectmedia.bias` |
 | `projectdocscene.Need.Surface` | `projecttracksurface.bound` |
-| `projectdocscene.Need.Plates` | nothing yet. `platelive.layers` is being written |
+| `projectdocscene.Need.Plates` | `platelive.layers` |
 | `projectdocpose.Need.Starts`, `Select` | `projectmedia.starts`, `projectmedia.select` |
 | `projectdocpose.Need.Mesh` | `projecttracksurface.mesh` |
 | `projectdocpose.Need.Surface` | `projecttrackpin.surface` |
@@ -293,6 +295,8 @@ These functions of other packages answer the questions, of the form `fn(mut d, v
 
 `tests/projects/` has 14 sample projects of upstream, unchanged, with their license. The tests of these packages read only those.
 
+`tests/projectjoin` runs the packages together with the functions in the table under Poses: pins on a plane, a sheet and a clone, a camera from a track file, live plates, and movies with steady, rounded and variable times. It makes its files with `ffmpeg` and compares the pictures with `ffprobe`.
+
 Measured on a Mac that was also busy with other builds, so these are upper bounds:
 
 | Work on a project with 1,000 clips | Time |
@@ -306,7 +310,6 @@ Measured on a Mac that was also busy with other builds, so these are upper bound
 
 - A text that contains the character NUL is shown by `textOf` with U+FFFD in its place. The file keeps it.
 - A path with a line break is refused where another program has to be asked about it.
-- Saving and packing take no lock on the folder. The revision is checked again right before the file appears.
 - A `scale_keys` whose key times overflow is an error here. Upstream stops the program.
 - `projectdocsave.start` answers `not_implemented` for a `plate.take/1`. `platetake.start` takes the same inputs and opens such a take too. A `motion.take/1` is refused by both, as upstream refuses live takes.
 - The scene names the hash of a font only for font collections, as upstream does on a Mac. Upstream does more on other systems.
@@ -318,10 +321,7 @@ Measured on a Mac that was also busy with other builds, so these are upper bound
 
 ## Requests
 
-- **mediafolder:** a shared and an exclusive lock on a folder.
-- **projectmedia:** live plates, for `Ask.Plate` and `projectdocscene.Need.Plates`.
 - **The project command:** call `projecttextsvg.checked` on the plan of `place` before printing it, as upstream does with `proj_cr_check_artwork`.
-- **host:** `realpath`, `readlink` and `fchmod`, which now run small programs, and SHA-256 of a file in parts.
 
 ## Language gaps
 

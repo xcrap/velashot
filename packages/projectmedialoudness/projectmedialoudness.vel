@@ -1,0 +1,715 @@
+import decimal
+import host
+import linalg
+import mediafolder
+import num
+import projectdoc
+import projectdoccheck
+import projectdocnum
+import projectdocpath
+import projectdocsave
+import projectdocvalid
+import projectmedia
+import projectmediacache
+import projectmediadecimal
+import projectmediaout
+import projectmediapcm
+import projectops
+import projectopsundo
+import projectrenderaudio
+
+// `project loudness`: how loud the mix of a project is, the gain that brings it to a target,
+// and a mastered WAV file. From Bloodshot's src/project/media/loudness.blood and the
+// loudness part of src/project/cli/cli_media.blood.
+//
+//     command(args, mix)                       the command, without its verb
+//     loudness(mut d, doc, summary, ask, stage, mix)   the measurement and the plan
+//     master(mut d, path, doc, summary, ask, mix)      the WAV file and the edits that use it
+//
+// The mix belongs to the renderer, so the caller gives it:
+//
+//     mix(mut d, doc, summary, start, end, folder) -> a map {inputs, mix}
+//
+// for the frames [start, end). `inputs` are arguments of ffmpeg, one text each: inputs and
+// "-filter_complex" with a graph as its last argument. `mix` is the pad of the graph that
+// has the sound, or "[silence]". Input 0 is taken: the first one here is number 1. No text
+// may have a line feed in it. `folder` is empty and only for this mix. Files that the graph
+// needs can stand in it, without folders of their own: it goes away once ffmpeg is done.
+//
+// Loudness is EBU R128 and the peak that of four times oversampled sound, both of the mix
+// before it is encoded. A plan adds one gain to every clip, so the balance stays. A master
+// goes further: it is limited, measured again as written, and only named when it meets both
+// numbers.
+
+const HZ = 48000
+const BLOCK = 19200
+
+struct Ask {
+    from: string
+    // "" for the end of the project.
+    to: string
+    target: f64
+    ceiling: f64
+    // The same two numbers as the reply shows them.
+    targetNode: u64
+    ceilingNode: u64
+    out: string
+    ops: bool
+}
+
+// What was measured. Without `heard` there is no loudness, without `loud` no peak.
+struct Level {
+    heard: bool
+    integrated: f64
+    loud: bool
+    peak: f64
+}
+
+// One gain for all clips, in hundredths of a decibel, and what kept it from the wanted one.
+struct Plan {
+    fits: bool
+    gain: i64
+    limit: string
+}
+
+fn sampleOf(rate: linalg.Ratio, frame: i64) -> Result<i64> {
+    unit = linalg.ratioQuotient(projectdoccheck.whole(i64(HZ)), rate)
+    if !unit.ok { return failure(projectdoc.broken("rational overflow")) }
+    q = linalg.ratioProduct(projectdoccheck.whole(frame), unit.value)
+    if !q.ok { return failure(projectdoc.broken("rational overflow")) }
+    return success(linalg.ratioRound(q.value))
+}
+
+// The end of a text, at most `most` bytes, without half a letter in front.
+fn tail(s: string, most: u64) -> string {
+    if s.len <= most { return s }
+    from = s.len - most
+    while from < s.len {
+        if s[from] < 128 || s[from] >= 192 { break }
+        from = from + 1
+    }
+    return projectdocpath.cut(s, from, s.len)
+}
+
+// ---- the meter ----
+
+fn unfinished() -> string {
+    return projectdoc.trouble("meter_failed", "audio", "invalid or incomplete FFmpeg loudness data", "")
+}
+
+fn valueAfter(line: string, key: string) -> string {
+    if !projectdoc.starts(line, 0, key + "=") { return "" }
+    return projectdocpath.cut(line, key.len + 1, line.len)
+}
+
+// Runs a command of ffmpeg and answers with what it printed. `folder` is where a graph
+// waits that is too long for a command line. The caller removes it.
+fn run(args: stringVector, folder: string) -> Result {
+    if !projectrenderaudio.hasLongGraph(args) { return host.ask(projectrenderaudio.joined(args, "\n")) }
+    help = host.ask("ffmpeg\n-hide_banner\n-h\nlong")?
+    out = stringVector()
+    projectrenderaudio.spilled(args, folder, projectrenderaudio.graphFlag(help), mut out)?
+    return host.ask(projectrenderaudio.joined(out, "\n"))
+}
+
+// Runs ffmpeg with `inputs` and a meter behind the pad `mix`. `samples` is how many there
+// have to be, at 48000 a second.
+fn meter(inputs: stringVector, mix: string, samples: i64, folder: string) -> Result<Level> {
+    if mix == "[silence]" { return success(Level(false, 0.0, false, 0.0)) }
+    graph = inputs.len
+    for i in 0..inputs.len {
+        if inputs[i] == "-filter_complex" {
+            graph = i + 1
+            break
+        }
+    }
+    if graph >= inputs.len { return failure(projectdoc.broken("'-filter_complex' is not in list")) }
+    more = ";" + mix + "aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo,ebur128=metadata=1:framelog=quiet,aresample=192000:osf=dbl,astats=metadata=1:reset=0:measure_perchannel=none:measure_overall=Peak_level+Number_of_samples,ametadata=mode=print:file=-[meter]"
+    args = stringVector()
+    projectrenderaudio.words(mut args, "ffmpeg -v error -nostdin -xerror -copyts -start_at_zero -f lavfi -i nullsrc=s=16x16:d=0.04")
+    for i in 0..inputs.len {
+        word = inputs[i]
+        if i == graph { word = word + more }
+        push(mut args, word)
+    }
+    projectrenderaudio.words(mut args, "-map [meter] -f null -")
+    said = run(args, folder)
+    if !said.ok { return failure(projectdoc.trouble("meter_failed", "audio", said.error, "")) }
+    integrated = ""
+    peak = ""
+    count = ""
+    s = said.value
+    from = 0
+    for i in 0..s.len + 1 {
+        ends = i == s.len
+        if !ends { ends = s[i] == '\n' }
+        if ends {
+            // Every block repeats all numbers. The last ones are those of the whole.
+            if i > from + 8 && s[from] == 'l' {
+                line = projectdocpath.cut(s, from, i)
+                x = valueAfter(line, "lavfi.r128.I")
+                if x != "" { integrated = x }
+                x = valueAfter(line, "lavfi.astats.Overall.Peak_level")
+                if x != "" { peak = x }
+                x = valueAfter(line, "lavfi.astats.Overall.Number_of_samples")
+                if x != "" { count = x }
+            }
+            from = i + 1
+        }
+    }
+    n = projectmediadecimal.read(count)
+    if !n.ok || n.value != f64(samples) * 4.0 { return failure(unfinished()) }
+    top = projectmediadecimal.read(peak)
+    level = decimal.Number(-70.0, true)
+    if samples >= i64(BLOCK) { level = projectmediadecimal.read(integrated) }
+    silent = top.value == fromBits(0xFFF0000000000000)
+    if !level.ok || !decimal.finite(level.value) || !top.ok || !(decimal.finite(top.value) || silent) { return failure(unfinished()) }
+    return success(Level(level.value > -70.0, level.value, !silent, top.value))
+}
+
+// The level of the frames [start, end). With `bounce` the mix is written there too, as
+// stereo floats.
+fn measure(mut d: vector, doc: u64, summary: u64, start: i64, end: i64, bounce: string, mix: scoped fn(mut vector, u64, u64, i64, i64, string) -> Result<u64>) -> Result<Level> {
+    stage = projectmediaout.begin(projectdocpath.joined(projectmediapcm.temporary(), "velashot-mix"))?
+    level = measuredIn(mut d, doc, summary, start, end, bounce, projectdocpath.parent(stage.path), mix)
+    projectmediaout.drop(stage)
+    return level
+}
+
+fn measuredIn(mut d: vector, doc: u64, summary: u64, start: i64, end: i64, bounce: string, folder: string, mix: scoped fn(mut vector, u64, u64, i64, i64, string) -> Result<u64>) -> Result<Level> {
+    rate = projectdoccheck.rateOf(d, doc)?
+    samples = sampleOf(rate, end)? - sampleOf(rate, start)?
+    made = mix(mut d, doc, summary, start, end, folder)?
+    list = projectdoc.get(d, made, "inputs")
+    pad = projectdoc.getText(d, made, "mix")
+    inputs = stringVector()
+    n = projectdoc.count(d, list)
+    for i in 0..n {
+        word = projectdoc.textOf(d, projectdoc.item(d, list, i))
+        if bounce != "" && i + 1 == n { word = word + ";" + pad + "asplit[dry][bounce]" }
+        push(mut inputs, word)
+    }
+    if bounce == "" { return meter(inputs, pad, samples, folder) }
+    if n == 0 { return failure(projectdoc.broken("mix has no filter graph")) }
+    push(mut inputs, "-map")
+    push(mut inputs, "[bounce]")
+    push(mut inputs, "-f")
+    push(mut inputs, "f32le")
+    push(mut inputs, bounce)
+    return meter(inputs, "[dry]", samples, folder)
+}
+
+// ---- the plan ----
+
+// One gain for the whole project, in steps of 0.01 dB. No clip may leave -120..36 dB and the
+// peak has to stay under the ceiling. `gains` are nodes of numbers.
+fn plan(d: vector, gains: vector, integrated: f64, peak: f64, target: f64, ceiling: f64) -> Result<Plan> {
+    wanted = projectmediadecimal.hundredths(projectmediadecimal.minus(projectmediadecimal.real(target)?, projectmediadecimal.real(integrated)?), projectmediadecimal.Way.Even)?
+    if wanted >= -5 && wanted <= 5 { wanted = i64(0) }
+    cap = projectmediadecimal.hundredths(projectmediadecimal.minus(projectmediadecimal.real(ceiling)?, projectmediadecimal.real(peak)?), projectmediadecimal.Way.Down)? - 1
+    least = projectmediadecimal.of(d, gains[0])?
+    most = least
+    for g in gains {
+        x = projectmediadecimal.of(d, g)?
+        if projectmediadecimal.compare(x, least) < 0 { least = x }
+        if projectmediadecimal.compare(x, most) > 0 { most = x }
+    }
+    low = projectmediadecimal.hundredths(projectmediadecimal.minus(projectmediadecimal.whole(-120), least), projectmediadecimal.Way.Up)?
+    high = projectmediadecimal.hundredths(projectmediadecimal.minus(projectmediadecimal.whole(36), most), projectmediadecimal.Way.Down)?
+    if cap < low { return success(Plan(false, 0, "clip_gain")) }
+    delta = wanted
+    if cap < delta { delta = cap }
+    if high < delta { delta = high }
+    if delta < low { delta = low }
+    limit = ""
+    if delta != wanted {
+        limit = "clip_gain"
+        if delta == cap { limit = "true_peak" }
+    }
+    return success(Plan(true, delta, limit))
+}
+
+// The fields of a reply up to the gain. These three keep their place when there is nothing
+// to say yet.
+fn facts(mut d: vector, head: vector, loud: u64, peak: u64, gain: u64, mut out: vector) {
+    for x in head { push(mut out, x) }
+    projectdoc.add(mut d, mut out, "integrated_lufs", loud)
+    projectdoc.add(mut d, mut out, "true_peak_dbtp", peak)
+    projectdoc.add(mut d, mut out, "gain_db", gain)
+}
+
+fn unavailable(mut d: vector, head: vector, loud: u64, peak: u64, rest: vector, ask: Ask, status: string, reason: string) -> Result<u64> {
+    if ask.out != "" { return failure(projectdoc.trouble(status, "master-out", reason, "")) }
+    if ask.ops { return failure(projectdoc.trouble(status, "emit-ops", reason, "")) }
+    pairs = vector()
+    facts(mut d, head, loud, peak, projectdoc.NULL, mut pairs)
+    for x in rest { push(mut pairs, x) }
+    projectdoc.addText(mut d, mut pairs, "status", status)
+    return success(projectdoc.made(mut d, pairs))
+}
+
+fn realNode(mut d: vector, x: f64, places: u64) -> u64 {
+    return projectdoc.real(mut d, projectmediadecimal.rounded(x, places))
+}
+
+fn guardOp(mut d: vector, revision: string) -> u64 {
+    e = vector()
+    projectdoc.addText(mut d, mut e, "op", "guard")
+    projectdoc.addText(mut d, mut e, "revision", revision)
+    return projectdoc.made(mut d, e)
+}
+
+fn setOp(mut d: vector, id: string, fields: u64) -> u64 {
+    e = vector()
+    projectdoc.addText(mut d, mut e, "op", "set")
+    projectdoc.addText(mut d, mut e, "id", id)
+    projectdoc.add(mut d, mut e, "fields", fields)
+    return projectdoc.made(mut d, e)
+}
+
+// The record behind a clip that is heard, or NONE.
+fn heardFrom(d: vector, summary: u64, clip: u64) -> Result<u64> {
+    src = projectdoc.getText(d, clip, "src")
+    record = projectdocvalid.mediaOf(d, summary, src)
+    if record == projectdoc.NONE { return failure(projectdoc.broken("unknown media: " + src)) }
+    on = projectdoc.get(d, clip, "audio")
+    if on != projectdoc.NONE && !projectdoc.truthy(d, on) { return success(projectdoc.NONE) }
+    if !projectdoc.getFlag(d, record, "audio", false) { return success(projectdoc.NONE) }
+    return success(record)
+}
+
+// The reply for a project. With `stage` the master is written there; `stage` ends in ".wav".
+fn loudness(mut d: vector, doc: u64, summary: u64, ask: Ask, stage: string, mix: scoped fn(mut vector, u64, u64, i64, i64, string) -> Result<u64>) -> Result<u64> {
+    projectdoc.require(decimal.finite(ask.target) && ask.target >= -70.0 && ask.target <= -5.0, "target", "expected a finite number in -70..-5")?
+    projectdoc.require(decimal.finite(ask.ceiling) && ask.ceiling >= -9.0 && ask.ceiling <= 0.0, "ceiling", "expected a finite number in -9..0")?
+    total = projectdoccheck.extent(d, doc)
+    rate = projectdoccheck.rateOf(d, doc)?
+    start = projectdoccheck.frameAt(d, doc, ask.from)?
+    end = total
+    if ask.to != "" { end = projectdoccheck.frameAt(d, doc, ask.to)? }
+    projectdoc.require((start >= 0 && start < end && end <= total) || (start == total && total == 0 && ask.to == ""), "range", "expected a nonempty range within [0," + text(total) + ")")?
+    projectdoc.require(stage == "" || (start == 0 && end == total), "range", "--master-out requires the whole project; omit --from and --to")?
+    samples = sampleOf(rate, end)? - sampleOf(rate, start)?
+    revision = projectdoc.revision(d, doc)?
+    span = vector()
+    push(mut span, projectdoc.int(mut d, start))
+    push(mut span, projectdoc.int(mut d, end))
+    head = vector()
+    projectdoc.addText(mut d, mut head, "revision", revision)
+    projectdoc.addText(mut d, mut head, "stage", "pre_encode")
+    projectdoc.add(mut d, mut head, "range", projectdoc.listed(mut d, span))
+    projectdoc.addInt(mut d, mut head, "samples", samples)
+    projectdoc.add(mut d, mut head, "target_lufs", ask.targetNode)
+    projectdoc.add(mut d, mut head, "ceiling_dbtp", ask.ceilingNode)
+    rest = vector()
+    loud = projectdoc.NULL
+    peakNode = projectdoc.NULL
+    clips = projectdoc.get(d, doc, "clips")
+    ids = stringVector()
+    gains = vector()
+    for i in 0..projectdoc.count(d, clips) {
+        c = projectdoc.item(d, clips, i)
+        if heardFrom(d, summary, c)? != projectdoc.NONE {
+            push(mut ids, projectdoc.getText(d, c, "id"))
+            push(mut gains, projectdoc.get(d, c, "gain_db"))
+        }
+    }
+    if ids.len == 0 {
+        return unavailable(mut d, head, loud, peakNode, rest, ask, "no_audio", "project has no enabled audio")
+    }
+    bounce = ""
+    if stage != "" { bounce = projectdocpath.cut(stage, 0, stage.len - 4) + ".f32" }
+    found = measure(mut d, doc, summary, start, end, bounce, mix)?
+    if !found.loud {
+        return unavailable(mut d, head, loud, peakNode, rest, ask, "silence", "the selected mix is silent")
+    }
+    peakNode = realNode(mut d, found.peak, 3)
+    if samples < i64(BLOCK) {
+        return unavailable(mut d, head, loud, peakNode, rest, ask, "too_short", "select at least 400 ms to estimate integrated loudness")
+    }
+    if !found.heard {
+        return unavailable(mut d, head, loud, peakNode, rest, ask, "below_gate", "the selected mix is below the R128 loudness gate")
+    }
+    loud = projectdoc.real(mut d, found.integrated)
+    if stage != "" { return masterFile(mut d, head, stage, bounce, ask, found, samples, sampleEnd(rate, end)?) }
+    full = found.peak
+    if start != 0 || end != total {
+        all = measure(mut d, doc, summary, 0, total, "", mix)?
+        if !all.loud {
+            return unavailable(mut d, head, loud, peakNode, rest, ask, "silence", "the whole project mix is silent")
+        }
+        full = all.peak
+    }
+    top = full
+    if found.peak > full { top = found.peak }
+    planned = plan(d, gains, found.integrated, top, ask.target, ask.ceiling)?
+    limit = projectdoc.NULL
+    if planned.limit != "" { limit = projectdoc.words(mut d, planned.limit) }
+    if !planned.fits {
+        projectdoc.add(mut d, mut rest, "project_peak_dbtp", realNode(mut d, full, 3))
+        projectdoc.add(mut d, mut rest, "limited_by", limit)
+        return unavailable(mut d, head, loud, peakNode, rest, ask, "infeasible", "the peak ceiling requires a clip gain below -120 dB")
+    }
+    if ask.ops {
+        ops = vector()
+        push(mut ops, guardOp(mut d, revision))
+        if planned.gain != 0 {
+            for i in 0..ids.len {
+                sum = projectmediadecimal.plus(projectmediadecimal.of(d, gains[i])?, projectmediadecimal.cents(planned.gain))
+                fields = vector()
+                projectdoc.add(mut d, mut fields, "gain_db", projectdoc.real(mut d, projectmediadecimal.value(sum)))
+                push(mut ops, setOp(mut d, ids[i], projectdoc.made(mut d, fields)))
+            }
+        }
+        out = vector()
+        projectdoc.add(mut d, mut out, "ops", projectdoc.listed(mut d, ops))
+        return success(projectdoc.made(mut d, out))
+    }
+    gain = projectmediadecimal.value(projectmediadecimal.cents(planned.gain))
+    reply = vector()
+    facts(mut d, head, loud, peakNode, projectdoc.real(mut d, gain), mut reply)
+    projectdoc.add(mut d, mut reply, "project_peak_dbtp", realNode(mut d, full, 3))
+    projectdoc.add(mut d, mut reply, "limited_by", limit)
+    projectdoc.addText(mut d, mut reply, "status", "ok")
+    projectdoc.addText(mut d, mut reply, "gain_scope", "project")
+    projectdoc.add(mut d, mut reply, "predicted_lufs", realNode(mut d, found.integrated + gain, 3))
+    projectdoc.add(mut d, mut reply, "predicted_project_dbtp", realNode(mut d, full + gain, 3))
+    return success(projectdoc.made(mut d, reply))
+}
+
+// ---- the master ----
+
+// The first sample at or after the end of a frame.
+fn sampleEnd(rate: linalg.Ratio, frame: i64) -> Result<i64> {
+    unit = linalg.ratioQuotient(projectdoccheck.whole(i64(HZ)), rate)
+    if !unit.ok { return failure(projectdoc.broken("rational overflow")) }
+    q = linalg.ratioProduct(projectdoccheck.whole(frame), unit.value)
+    if !q.ok { return failure(projectdoc.broken("rational overflow")) }
+    return success(linalg.ratioCeil(q.value))
+}
+
+fn eightPlaces(x: f64) -> string {
+    n = u64(num.floor(num.abs(x) * 100000000.0 + 0.5))
+    rest = text(100000000 + n % 100000000)
+    sign = ""
+    if x < 0.0 && n > 0 { sign = "-" }
+    return sign + text(n / 100000000) + "." + projectdocpath.cut(rest, 1, rest.len)
+}
+
+// Writes the master to `stage`: a gain, a limiter where the peak needs one, and a search for
+// the gain that meets the target. With much limiting, or a gate that opens, more gain gives
+// less than its worth of loudness, so the search keeps a low and a high end.
+fn masterFile(mut d: vector, head: vector, stage: string, bounce: string, ask: Ask, found: Level, samples: i64, length: i64) -> Result<u64> {
+    about = mediafolder.infoOf(bounce)
+    if !about.ok { return failure(projectdoc.broken("[Errno 2] No such file or directory: '" + bounce + "'")) }
+    raw = about.value
+    projectdoc.require(raw.size == u64(samples) * 8, "audio", "incomplete stereo mix")?
+    target = ask.target
+    ceiling = ask.ceiling
+    gain = target - found.integrated
+    most = gain + 60.0
+    limit = ceiling - 0.03
+    force = false
+    hasLow = false
+    low = 0.0
+    hasHigh = false
+    high = 0.0
+    hasLast = false
+    lastGain = 0.0
+    lastLevel = 0.0
+    level = Level(false, 0.0, false, 0.0)
+    for turn in 0..24 {
+        filters = "volume=" + eightPlaces(gain) + "dB:precision=double"
+        limited = force || found.peak + gain > ceiling
+        if limited { filters = filters + ",alimiter=limit=" + projectdocnum.write(num.pow(10.0, limit / 20.0)) + ":attack=5:release=50:level=0:latency=1" }
+        if length > samples { filters = filters + ",apad=pad_len=1" }
+        made = host.ask("ffmpeg\n-v\nerror\n-nostdin\n-xerror\n-y\n-protocol_whitelist\nfile\n-f\nf32le\n-ar\n48000\n-ac\n2\n-i\n" + bounce + "\n-af\n" + filters + "\n-c:a\npcm_s24le\n-rf64\nauto\n" + stage)
+        if !made.ok { return failure(projectdoc.trouble("master_failed", "audio", made.error, "")) }
+        again = stringVector()
+        push(mut again, "-protocol_whitelist")
+        push(mut again, "file")
+        push(mut again, "-i")
+        push(mut again, stage)
+        push(mut again, "-filter_complex")
+        push(mut again, "[1:a:0]anull[wav]")
+        level = meter(again, "[wav]", length, "")?
+        if !level.heard || !level.loud { break }
+        now = level.integrated
+        peak = level.peak
+        if num.abs(now - target) <= 0.05 && peak <= ceiling {
+            reply = vector()
+            facts(mut d, head, projectdoc.real(mut d, now), projectdoc.real(mut d, peak), realNode(mut d, gain, 6), mut reply)
+            projectdoc.addText(mut d, mut reply, "status", "ok")
+            projectdoc.addInt(mut d, mut reply, "wav_samples", length)
+            limiter = projectdoc.NULL
+            if limited { limiter = realNode(mut d, limit, 6) }
+            projectdoc.add(mut d, mut reply, "limiter_db", limiter)
+            projectdoc.add(mut d, mut reply, "input_lufs", projectdoc.real(mut d, found.integrated))
+            projectdoc.add(mut d, mut reply, "input_dbtp", realNode(mut d, found.peak, 3))
+            return success(projectdoc.made(mut d, reply))
+        }
+        if peak > ceiling {
+            if limited {
+                limit = limit - (peak - ceiling + 0.03)
+                // The limiter of ffmpeg takes nothing below 0.0625, which is -24.08 dB.
+                if limit < -24.0 { break }
+                hasHigh = false
+                if now < target - 0.05 {
+                    if !hasLow || gain > low { low = gain }
+                    hasLow = true
+                    gain = num.min(gain + (target - now), most)
+                }
+            } else {
+                trim = peak - ceiling + 0.001
+                if now - trim >= target - 0.05 {
+                    gain = gain - trim
+                } else {
+                    force = true
+                    gain = gain + (target - now)
+                }
+            }
+            hasLast = false
+            continue
+        }
+        if now < target {
+            if !hasLow || gain > low { low = gain }
+            hasLow = true
+        } else {
+            if !hasHigh || gain < high { high = gain }
+            hasHigh = true
+        }
+        next = gain + (target - now)
+        if hasLow && hasHigh {
+            if high - low < 0.0001 { break }
+            next = 0.5 * (low + high)
+            if hasLast {
+                dg = gain - lastGain
+                di = now - lastLevel
+                if num.abs(dg) > 0.0001 {
+                    if di / dg > 0.05 {
+                        guess = gain + (target - now) * (dg / di)
+                        pad = 0.1 * (high - low)
+                        if guess >= low + pad && guess <= high - pad { next = guess }
+                    }
+                }
+            }
+        } else if limited && now < target {
+            gap = target - now
+            step = gap
+            if hasLast {
+                dg = gain - lastGain
+                if dg > 0.0001 {
+                    slope = (now - lastLevel) / dg
+                    if slope > 0.05 {
+                        step = num.clamp(gap / slope, gap, num.max(gap, 12.0))
+                    } else {
+                        step = num.min(num.max(dg * 2.0, num.max(gap, 1.0)), 12.0)
+                    }
+                }
+            }
+            next = num.min(gain + step, most)
+            if next <= gain + 0.000001 { break }
+        }
+        hasLast = true
+        lastGain = gain
+        lastLevel = now
+        gain = next
+    }
+    extra = "{\"integrated_lufs\":" + shown(level.heard, level.integrated) + ",\"true_peak_dbtp\":" + shown(level.loud, level.peak) + "}"
+    return failure(projectdoc.trouble("infeasible", "master-out", "could not meet both loudness and true peak limits", extra))
+}
+
+fn shown(there: bool, x: f64) -> string {
+    if !there { return "null" }
+    return projectdocnum.write(x)
+}
+
+fn hasName(d: vector, doc: u64, name: string) -> bool {
+    if projectdoc.has(d, projectdoc.get(d, doc, "media"), name) { return true }
+    return projectdoc.rowWith(d, projectdoc.get(d, doc, "clips"), "id", name) < projectdoc.count(d, projectdoc.get(d, doc, "clips"))
+}
+
+// The edits that mute every clip and put the master under the picture. `name` gets the
+// name of the master.
+fn masterOps(mut d: vector, doc: u64, summary: u64, path: string, mut name: stringVector) -> Result<u64> {
+    id = "master"
+    n = 1
+    while hasName(d, doc, id) {
+        n = n + 1
+        id = "master" + text(n)
+    }
+    push(mut name, id)
+    clips = projectdoc.get(d, doc, "clips")
+    taken = dict()
+    for i in 0..projectdoc.count(d, clips) { taken[text(projectdoc.getInt(d, projectdoc.item(d, clips, i), "track", 0))] = 1 }
+    track = 0
+    while hasKey(taken, text(track)) { track = track + 1 }
+    if track >= 65536 { return failure(projectdoc.invalid("clips", "need an unused track for the master")) }
+    ops = vector()
+    push(mut ops, guardOp(mut d, projectdoc.revision(d, doc)?))
+    m = vector()
+    projectdoc.addText(mut d, mut m, "op", "media")
+    projectdoc.addText(mut d, mut m, "id", id)
+    projectdoc.addText(mut d, mut m, "path", path)
+    push(mut ops, projectdoc.made(mut d, m))
+    for i in 0..projectdoc.count(d, clips) {
+        c = projectdoc.item(d, clips, i)
+        record = heardFrom(d, summary, c)?
+        if record == projectdoc.NONE { continue }
+        fields = vector()
+        projectdoc.add(mut d, mut fields, "audio", projectdoc.FALSE)
+        if !projectdoc.getFlag(d, record, "video", false) { projectdoc.add(mut d, mut fields, "video", projectdoc.FALSE) }
+        ramp = projectdoc.get(d, c, "ramp")
+        if ramp != projectdoc.NONE {
+            if projectdoc.isMap(d, ramp) { ramp = projectdoc.without(mut d, ramp, "sound") }
+            projectdoc.add(mut d, mut fields, "ramp", ramp)
+        }
+        push(mut ops, setOp(mut d, projectdoc.getText(d, c, "id"), projectdoc.made(mut d, fields)))
+    }
+    c = vector()
+    projectdoc.addText(mut d, mut c, "id", id)
+    projectdoc.addText(mut d, mut c, "src", id)
+    projectdoc.addInt(mut d, mut c, "track", i64(track))
+    projectdoc.addInt(mut d, mut c, "at", 0)
+    projectdoc.addInt(mut d, mut c, "in", 0)
+    projectdoc.addInt(mut d, mut c, "duration", projectdoccheck.extent(d, doc))
+    projectdoc.add(mut d, mut c, "audio", projectdoc.TRUE)
+    projectdoc.add(mut d, mut c, "video", projectdoc.FALSE)
+    a = vector()
+    projectdoc.addText(mut d, mut a, "op", "add")
+    projectdoc.add(mut d, mut a, "clip", projectdoc.made(mut d, c))
+    push(mut ops, projectdoc.made(mut d, a))
+    return success(projectdoc.listed(mut d, ops))
+}
+
+fn stampOf(path: string) -> string {
+    about = mediafolder.infoOf(path)
+    if !about.ok { return "missing" }
+    i = about.value
+    return text(i.device) + "," + text(i.number) + "," + text(i.size) + "," + text(i.written) + "," + text(i.changed)
+}
+
+// Writes the mastered WAV file `ask.out` for the project file `path`. The reply also has
+// the edits that make the project use it.
+fn master(mut d: vector, path: string, doc: u64, summary: u64, ask: Ask, mix: scoped fn(mut vector, u64, u64, i64, i64, string) -> Result<u64>) -> Result<u64> {
+    out = projectdocsave.outputPath(ask.out)
+    projectdoc.require(projectdocvalid.lower(projectdocpath.suffix(out)) == ".wav", "master-out", "choose a new .wav file")?
+    inputs = stringVector()
+    projectdocsave.dependencies(d, summary, mut inputs)
+    projectdocsave.once(path, mut inputs)
+    before = stringVector()
+    for p in inputs { push(mut before, stampOf(p)) }
+    projectmediaout.check(out, inputs, false)?
+    stage = projectmediaout.begin(out)?
+    made = mastered(mut d, path, doc, summary, ask, stage, out, inputs, before, mix)
+    if !made.ok {
+        projectmediaout.drop(stage)
+        return made
+    }
+    projectmediaout.finish(stage, out, false)?
+    return made
+}
+
+fn mastered(mut d: vector, path: string, doc: u64, summary: u64, ask: Ask, stage: projectmediaout.Stage, out: string, inputs: stringVector, before: stringVector, mix: scoped fn(mut vector, u64, u64, i64, i64, string) -> Result<u64>) -> Result<u64> {
+    folder = projectdocpath.parent(path)
+    result = loudness(mut d, doc, summary, ask, stage.path, mix)?
+    named = projectdocpath.joined(projectdocpath.realOr(projectdocpath.parent(out)), projectdocpath.lastName(out))
+    names = stringVector()
+    ops = masterOps(mut d, doc, summary, projectdocpath.portable(named, path), mut names)?
+    edited = projectops.apply(mut d, doc, ops, false)?
+    undo = projectopsundo.inverse(mut d, doc, edited)?
+    // The project as it will be has to pass every check, with the file where it is now.
+    trial = projectops.setIn(mut d, edited, "media", names[0], projectdoc.words(mut d, stage.path))
+    checked = projectdocvalid.check(mut d, trial, folder, projectmedia.look)?
+    if projectdoc.getInt(d, result, "wav_samples", 0) != projectdoc.getInt(d, result, "samples", 0) {
+        // The project cuts the last sample off, which can change the numbers.
+        level = measure(mut d, trial, checked, 0, projectdoccheck.extent(d, doc), "", mix)?
+        fits = level.heard && level.loud && num.abs(level.integrated - ask.target) <= 0.05 && level.peak <= ask.ceiling
+        projectdoc.require(fits, "audio", "trimmed master misses loudness or true peak limits")?
+    }
+    digest = projectdoc.fingerprint(stage.path)?
+    for i in 0..inputs.len { projectdoc.require(stampOf(inputs[i]) == before[i], "audio", "input changed during mastering")? }
+    projectdocsave.checkBase(d, projectdocsave.read(mut d, path)?, projectdoc.revision(d, doc)?)?
+    reply = vector()
+    projectdoc.pairsOf(d, result, mut reply)
+    projectdoc.add(mut d, mut reply, "ops", ops)
+    projectdoc.addText(mut d, mut reply, "master_id", names[0])
+    projectdoc.addText(mut d, mut reply, "master_out", out)
+    projectdoc.addText(mut d, mut reply, "sha256", digest)
+    return success(projectdoc.made(mut d, reply))
+}
+
+// ---- the command ----
+
+fn numberFlag(flag: string, raw: string) -> Result<f64> {
+    n = projectmediadecimal.read(raw)
+    if !n.ok { return failure(projectdoc.usage("argument " + flag + ": invalid float value: '" + raw + "'")) }
+    return success(n.value)
+}
+
+fn command(args: stringVector, mix: scoped fn(mut vector, u64, u64, i64, i64, string) -> Result<u64>) -> Result {
+    d = vector()
+    projectdoc.begin(mut d)
+    places = stringVector()
+    from = "0"
+    to = ""
+    out = ""
+    target = -16.0
+    ceiling = -1.0
+    targetNode = projectdoc.int(mut d, -16)
+    ceilingNode = projectdoc.int(mut d, -1)
+    ops = false
+    only = false
+    i = 0
+    while i < args.len {
+        a = args[i]
+        next = i + 1
+        if only {
+            push(mut places, a)
+        } else if a == "--" {
+            only = true
+        } else if a == "--emit-ops" {
+            ops = true
+        } else if projectmediaout.isFlag(a, "--from") {
+            v = projectmediaout.value(args, i, "--from")?
+            from = v.text
+            next = v.next
+        } else if projectmediaout.isFlag(a, "--to") {
+            v = projectmediaout.value(args, i, "--to")?
+            to = v.text
+            next = v.next
+        } else if projectmediaout.isFlag(a, "--target") {
+            v = projectmediaout.value(args, i, "--target")?
+            target = numberFlag("--target", v.text)?
+            targetNode = projectdoc.real(mut d, target)
+            next = v.next
+        } else if projectmediaout.isFlag(a, "--ceiling") {
+            v = projectmediaout.value(args, i, "--ceiling")?
+            ceiling = numberFlag("--ceiling", v.text)?
+            ceilingNode = projectdoc.real(mut d, ceiling)
+            next = v.next
+        } else if projectmediaout.isFlag(a, "--master-out") {
+            v = projectmediaout.value(args, i, "--master-out")?
+            out = v.text
+            next = v.next
+        } else if a != "--json" {
+            if a.len > 1 && a[0] == '-' { return failure(projectdoc.usage("unrecognized argument: " + a)) }
+            push(mut places, a)
+        }
+        i = next
+    }
+    if places.len == 0 { return failure(projectdoc.usage("the following arguments are required: project")) }
+    if places.len > 1 {
+        rest = ""
+        for k in 1..places.len { rest = rest + " " + places[k] }
+        return failure(projectdoc.usage("unrecognized arguments:" + rest))
+    }
+    ask = Ask(from, to, target, ceiling, targetNode, ceilingNode, out, ops)
+    path = projectdocpath.realOr(places[0])
+    doc = projectdocsave.read(mut d, path)?
+    summary = projectdocvalid.check(mut d, doc, projectdocpath.parent(path), projectmedia.look)?
+    result = projectdoc.NONE
+    if out == "" { result = loudness(mut d, doc, summary, ask, "", mix)? } else { result = master(mut d, path, doc, summary, ask, mix)? }
+    if ops { return projectdoc.encode(d, projectdoc.get(d, result, "ops")) }
+    return projectdocsave.answer(mut d, result)
+}

@@ -4,14 +4,19 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <poll.h>
 #include <signal.h>
 #include <spawn.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/un.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 extern char **environ;
@@ -350,4 +355,79 @@ void vx_ext_hostSha256(const uint8_t *data, uint64_t len, uint64_t *words, uint6
         CC_SHA256_Update(&state, data + at, (CC_LONG)part);
     }
     digested(&state, words, n);
+}
+
+// ---- A socket in the file system: src/project_posix.h ----
+// Only as a client of a program on this Mac that listens already. Every call takes the
+// most milliseconds it may last. It gives -1 when they are over, and -1000 less the
+// error number for anything else.
+
+static uint64_t milliseconds(void) { return clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) / 1000000; }
+
+static int64_t lost(int why) { return -1000 - (int64_t)why; }
+
+static int64_t awaited(int line, short what, uint64_t end) {
+    for (;;) {
+        uint64_t now = milliseconds();
+        struct pollfd p = {.fd = line, .events = what};
+        int n = poll(&p, 1, now >= end ? 0 : end - now > INT_MAX ? INT_MAX : (int)(end - now));
+        if (n > 0) return 0;
+        if (n < 0 && errno != EINTR) return lost(errno);
+        if (!n && milliseconds() >= end) return -1;
+    }
+}
+
+int64_t vx_ext_hostLocalOpen(const char *path, uint64_t limit) {
+    struct sockaddr_un to = {.sun_family = AF_UNIX};
+    size_t n = strlen(path);
+    if (!n || n >= sizeof to.sun_path) return lost(ENAMETOOLONG);
+    memcpy(to.sun_path, path, n);
+    int line = socket(AF_UNIX, SOCK_STREAM, 0), on = 1, why = 0;
+    if (line < 0) return lost(errno);
+    fcntl(line, F_SETFD, FD_CLOEXEC);
+    fcntl(line, F_SETFL, O_NONBLOCK);
+    setsockopt(line, SOL_SOCKET, SO_NOSIGPIPE, &on, sizeof on);
+    if (!connect(line, (struct sockaddr *)&to, (socklen_t)(offsetof(struct sockaddr_un, sun_path) + n + 1))) return line;
+    int64_t done = errno == EINPROGRESS || errno == EINTR ? awaited(line, POLLOUT, milliseconds() + limit) : lost(errno);
+    socklen_t size = sizeof why;
+    if (!done && getsockopt(line, SOL_SOCKET, SO_ERROR, &why, &size)) why = errno;
+    if (!done && !why) return line;
+    close(line);
+    return done ? done : lost(why);
+}
+
+// All of `data`, or an error.
+int64_t vx_ext_hostLocalSend(int64_t line, uint64_t limit, const uint8_t *data, uint64_t len) {
+    uint64_t end = milliseconds() + limit;
+    for (uint64_t at = 0; at < len;) {
+        int64_t ready = awaited((int)line, POLLOUT, end);
+        if (ready) return ready;
+        ssize_t n = write((int)line, data + at, len - at);
+        if (n > 0) at += (uint64_t)n;
+        else if (!n || (errno != EINTR && errno != EAGAIN)) return lost(n ? errno : EIO);
+    }
+    return (int64_t)len;
+}
+
+// Whatever has come, into `out` from `at` on. Zero is the end.
+int64_t vx_ext_hostLocalTake(int64_t line, uint64_t limit, uint8_t *out, uint64_t len, uint64_t at) {
+    if (at >= len) return lost(EINVAL);
+    uint64_t end = milliseconds() + limit;
+    for (;;) {
+        int64_t ready = awaited((int)line, POLLIN, end);
+        if (ready) return ready;
+        ssize_t n = read((int)line, out + at, len - at);
+        if (n >= 0) return n;
+        if (errno != EINTR && errno != EAGAIN) return lost(errno);
+    }
+}
+
+void vx_ext_hostLocalClose(int64_t line) {
+    if (line >= 0) close((int)line);
+}
+
+// The words of the system for an error number.
+vx_buffer vx_ext_hostErrorText(uint64_t why) {
+    char *words = strdup(strerror((int)why));
+    return (vx_buffer){(uint8_t *)words, words ? strlen(words) : 0};
 }
