@@ -8,13 +8,13 @@ The command-line tools, the worker that keeps a film open, tracking from a movie
 | --- | --- | --- |
 | host/commands/command, cli, cli_parse, cli_tests .blood | done | `commandsfilm`, with `--around`, `--pad` and `--dump-layout` in `packages/film` |
 | host/commands/params, params_json .blood | done | `commandsparams` |
-| host/commands/session, session_proto, session_region .blood | partial | `commandssession`, for films with `--session`. A rectangle or an object renders the whole frame and says why |
+| host/commands/session, session_proto, session_region .blood | done | `commandssession`, for films with `--session`. `packages/film` traces a rectangle or an object alone, see "Parts of a picture in a session" in native.md |
 | host/commands/run_film.blood | done | By `packages/film` |
-| host/worker/viewer_worker.blood | partial | `worker`, for films with `--view-worker`. A frame in work cannot be interrupted, and the light builds up inside one render |
+| host/worker/viewer_worker.blood | done | `worker`, for films with `--view-worker`. Light builds up over several requests with `accum`, and `interruptible` lets the next request or a space stop a picture |
 | host/worker/viewer_child, viewer_child_proto, viewer_child_tests .blood | done | `workerchild` |
 | host/worker/viewer_ipc.blood, host/viewer/viewer_app_input.blood (`viewer_handle_cmd`) | done | `workercontrol` carries the messages and `workersteer` obeys them, see Differences |
 | tools/viewer, viewer_tests .blood, scripts/view | done | `commandsviewer`: `velashot viewer COMMAND`, or `velashot view COMMAND` |
-| host/worker/viewer_interrupt.blood | partial | `workercontrol`. A waiting command ends the wait for a better picture. It does not stop a picture in work |
+| host/worker/viewer_interrupt.blood | done | `worker` and `packages/film` stop a picture in work. In `workercontrol`, a waiting command ends the wait for a better picture |
 | host/tracking/track_cli, track_cli_tests, track_mask .blood | done | `commandstrack`, `velashot track` |
 | host/tracking/track_pin, track_pin_json, track_clone .blood | done | `commandspin` |
 | host/tracking/track_decode.blood | done | Replaced by `videoin`, see Differences |
@@ -94,7 +94,7 @@ A tool is a function `run(args, mut out, mut err) -> u64` that gives the exit st
 - Launcher: `velashot help` groups the commands by task and needs no compiler, and `velashot help COMMAND` explains one. Films and tools are built for macOS 13 or later, or for the version in `MACOSX_DEPLOYMENT_TARGET`, so that the farm can use older Macs. They have only run on macOS 27.2.
 - Tools: `tools/run.sh` compares checksums, so an older file that is moved into place also counts as a change.
 - Score sync: the correlation comes from a transform of its own and can differ in the sixth decimal.
-- Worker: `progressive` and `accum` are accepted and do nothing (`accum_spp` is 0). A draft has 4 samples. `part_count` is known after a pick has hit something, and `trans` is null.
+- Worker: `accum` works for films with a 3D scene, up to 1024 samples. An `add` that does not go on from the picture before begins again, as `reset` does, and `accum_spp` tells. A picture that was stopped keeps none of its light. Films that expose on their own, with `traceaov.render` or `packages/tracetime`, give all samples at once. A draft has 4 samples and cannot be stopped. `part_count` is known after a pick has hit something, and `trans` is null.
 - Layout: `id` is the number that a film gives an item with `stage.name`, as text, and null without one. A frame records where its camera is and not its speed, so `moving` is null, and `cuts` and `tracks` are empty. `flags` and `face` are numbers of `stage`. Clips are not cut to the frame. A tag on an overlay does not follow the camera. Text set with `stage.perform` is outlines and not listed.
 - Performance: `godot-check` writes below `.build/godot`, and a linked folder is followed 32 deep. The studio gives a visitor ten seconds.
 - Tests: `tests/commandsstaged.py` runs `inspect`, `state_diff`, `strip`, `proof_slice` and `rolls` on a real film with a stage, through the real launcher. `tests/commandsreviewproject.py` and `tests/commandspictures.py` do the same for projects. A script stands in for Godot, which is not on this Mac. Other scripts play a film, the launcher or `velashot project` to record the flags they get, or to fail in a way that a real film does not.

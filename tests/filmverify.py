@@ -64,6 +64,27 @@ for gpu in ([], ["--gpu"]):
     got = film("--render", out, "--set", "flat=1", *gpu, code=1)
     assert "frame 7: singular Scene3D transform (object 1: det=" in got.stderr and "pre-render verify failed" in got.stderr, got.stderr
 
+# Nobody paints a scene that is only checked, whichever package draws it. --lint looks at
+# its pixels with a few samples, and says so.
+small = ("--from", "f0", "--to", "f2", "--no-audio")
+for by in "123":
+    got = film("--lint", "--no-pixels", "--set", "by=" + by, *small)
+    assert got.stdout.startswith("CLEAN (2 frames") and "painted" not in got.stderr, (by, got)
+    got = film("--dump-layout", "f0", "--set", "by=" + by, VELASHOT_SCENE=os.path.join(stage, "layout"))
+    assert "painted" not in got.stderr, (by, got)
+    assert not os.path.exists(os.path.join(stage, "own")), by
+for by in "123":
+    got = film("--lint", "--set", "by=" + by, *small)
+    assert "painted" in got.stderr and "3D scenes were checked with 4 samples" in got.stdout, (by, got)
+got = film("--lint", *small)
+assert "4 samples" not in got.stdout, got
+got = film("--lint", "--set", "by=1", "--spp", "2", *small)
+assert "4 samples" not in got.stdout, got
+got = json.loads(film("--lint", "--json", "--set", "by=1", *small).stdout)
+assert got["samples_3d"] == 4 and len(got["warnings"]) == 2, got
+got = json.loads(film("--lint", "--json", *small).stdout)
+assert "samples_3d" not in got and len(got["warnings"]) == 1, got
+
 # Sound that clips, which --no-audio leaves out.
 got = film("--render", out, "--set", "loud=4", code=1)
 assert "pre-render verify failed: FAILED (" in got.stderr and "audio=1" in got.stderr and "dBTP=" in got.stderr, got.stderr

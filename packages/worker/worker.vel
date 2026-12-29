@@ -10,11 +10,16 @@
 //   info          title, fps, frames, size, beats, and whether there is a 3D scene
 //   render        one frame into OUT, as plain rows of blue, green, red and alpha:
 //                 frame, yaw, elevation, distance, lift, pan_x, pan_y, pan_z, free,
-//                 draft, spp, w, h and selected_part
+//                 draft, spp, w, h and selected_part. Light can build up over several
+//                 requests: accum, sample_start, target_spp and interruptible
 //   select        the same frame again with another part marked
 //   pick          what is at u, v of the last frame
 //   export_glb    the scene of a frame as a file
 //   quit          the end
+//
+// While a film draws a picture that is "interruptible", a space on its line, or the next
+// request, stops it. The answer is {"ok":true,"cancelled":true} then, so every request
+// still has one. From src/host/worker/viewer_interrupt.blood.
 //
 // With a fourth word, "pool", the lines come over the pipes of packages/host instead,
 // and a program that started the film with host.hostWorkerRun gets the answers there.
@@ -30,6 +35,7 @@ import json
 import net
 import num
 import scan
+import tracecontrol
 import vec
 
 const LINE = 65536
@@ -65,7 +71,12 @@ const sParts = 6
 // The part of the last pick plus one, and its box.
 const sPicked = 7
 const sBox = 8
-const sWords = 16
+// The samples of the light that builds up, or 0, and the words 0 and 1 to 8 of the request
+// that it belongs to, with the size of the picture.
+const sAccum = 16
+const sPose = 17
+const poseWords = 11
+const sWords = 32
 
 // ---- Requests ----
 
@@ -88,7 +99,15 @@ const aHeight = 12
 const aPart = 13
 const aU = 14
 const aV = 15
-const aWords = 16
+// 0 for a picture at once, 1 for the first light of one that builds up, 2 for more. Then
+// the sample to go on from, the last one that may come, and whether it may be stopped.
+const aAccum = 16
+const aStart = 17
+const aTarget = 18
+const aCalls = 19
+// From `range`: the samples after this request, or 0.
+const aTotal = 20
+const aWords = 24
 
 fn wrong(at: u64, name: string, wants: string) -> string {
     if name == "" { return "invalid request at byte " + text(at) + ": expected " + wants }
@@ -166,10 +185,16 @@ fn render(line: string, s: u64[], mut a: u64[], mut sets: stringVector) -> Resul
     if start > SPP { return failure("render sample_start must be in 0..=" + text(SPP)) }
     target = wholeIn(line, fields, "target_spp", 0)?
     if target > SPP { return failure("render target_spp must be in 0..=" + text(SPP)) }
+    a[aStart] = start
+    a[aTarget] = target
+    a[aCalls] = answerIn(line, fields, "interruptible")?
     accum = commands.textOf(line, 0, "accum", "off")
     if accum != "off" && accum != "reset" && accum != "add" {
         return failure("render accum must be \"off\", \"reset\", or \"add\" (got " + jsonQuote(accum) + ")")
     }
+    a[aAccum] = 0
+    if accum == "reset" { a[aAccum] = 1 }
+    if accum == "add" { a[aAccum] = 2 }
     a[aPart] = wholeIn(line, fields, "selected_part", NOBODY)?
     w = wholeIn(line, fields, "w", 0)?
     h = wholeIn(line, fields, "h", 0)?
@@ -191,6 +216,72 @@ fn render(line: string, s: u64[], mut a: u64[], mut sets: stringVector) -> Resul
         }
     }
     return success(true)
+}
+
+// What light that builds up belongs to.
+fn pose(s: u64[], a: u64[]) -> u64[] {
+    p = array(poseWords)
+    p[0] = s[sFrame]
+    for i in 0..8 { p[1 + i] = a[aYaw + i] }
+    p[9] = a[aWidth]
+    p[10] = a[aHeight]
+    return move p
+}
+
+// The samples that a request ends with, in `aTotal`, or 0 for a picture at once. Call it
+// once the film knows whether it has a 3D scene and the size and frame of the picture stand
+// in both lists. "add" that does not fit what is there begins again, as "reset" does. After
+// it the light is not there until `settle`.
+fn range(mut s: u64[], mut a: u64[]) -> Result<u64> {
+    had = s[sAccum]
+    a[aTotal] = 0
+    if a[aAccum] == 0 || a[aDraft] == 1 || s[sScene] != 2 {
+        s[sAccum] = 0
+        return success(0)
+    }
+    now = pose(s, a)
+    fits = a[aAccum] == 2 && had > 0 && had == a[aStart]
+    for i in 0..poseWords { if s[sPose + i] != now[i] { fits = false } }
+    start = 0
+    if fits { start = had }
+    batch = a[aSpp]
+    if batch == 0 { batch = s[sSpp] }
+    if batch > SPP - start { return failure("viewer sample range exceeds " + text(SPP)) }
+    if a[aTarget] > 0 && start + batch > a[aTarget] { return failure("viewer sample range exceeds target_spp") }
+    s[sAccum] = 0
+    for i in 0..poseWords { s[sPose + i] = now[i] }
+    a[aTotal] = start + batch
+    return success(a[aTotal])
+}
+
+// The samples of the whole picture for a painter, 0 for the film's own.
+fn samples(s: u64[], a: u64[]) -> u64 {
+    if a[aTotal] == 0 { return a[aSpp] }
+    n = a[aTarget]
+    if n == 0 { n = s[sSpp] }
+    if n < a[aTotal] { n = a[aTotal] }
+    return n
+}
+
+// The next painting ends with the samples from `range`, and early when a request waits.
+fn climb(f: Film, a: u64[]) {
+    tracecontrol.steps(a[aTotal])
+    if a[aTotal] == 0 { return }
+    gpu.note(38, 0)
+    line = 1
+    if f.pool { line = 2 }
+    if a[aCalls] == 1 { host.hostCallOn(line) }
+}
+
+// After it. `stopped` tells whether it ended early. Then nothing of it counts.
+fn settle(mut s: u64[], a: u64[], stopped: bool) {
+    host.hostCallOn(0)
+    if stopped { tracecontrol.steps(0) }
+    if a[aTotal] > 0 && !stopped && s[sScene] == 2 { s[sAccum] = a[aTotal] }
+}
+
+fn cancelled() -> string {
+    return "{\"ok\":true,\"cancelled\":true}"
 }
 
 fn side(n: u64) -> bool {
@@ -228,7 +319,7 @@ fn info(f: Film, s: u64[], names: stringVector, times: vector) -> string {
     out = "{\"ok\":true,\"title\":" + jsonQuote(f.title) + ",\"fps\":" + text(f.fps)
     out = out + ",\"total_frames\":" + text(clock.frameCount(f.durationNs, f.fps)) + ",\"duration_ns\":" + text(f.durationNs)
     out = out + ",\"width\":" + text(f.width) + ",\"height\":" + text(f.height) + ",\"has_3d\":" + commands.yes(s[sScene] == 2)
-    out = out + ",\"part_count\":" + text(s[sParts]) + ",\"progressive\":false,\"spp\":" + text(s[sSpp]) + ",\"beats\":["
+    out = out + ",\"part_count\":" + text(s[sParts]) + ",\"progressive\":" + commands.yes(s[sScene] == 2) + ",\"spp\":" + text(s[sSpp]) + ",\"beats\":["
     for i in 0..names.len {
         if i > 0 { out = out + "," }
         out = out + "{\"name\":" + jsonQuote(names[i]) + ",\"frame\":" + text(clock.frameAt(times[i], f.fps)) + ",\"at_ns\":" + text(times[i]) + "}"
@@ -274,7 +365,7 @@ fn lowest(c: u64[], a: u64[]) -> Result<f64> {
 fn rendered(f: Film, s: u64[], a: u64[], sets: stringVector, ms: u64) -> string {
     out = "{\"ok\":true,\"frame\":" + text(s[sFrame]) + ",\"t_ns\":" + text(clock.frameNs(s[sFrame], f.fps))
     out = out + ",\"w\":" + text(a[aWidth]) + ",\"h\":" + text(a[aHeight]) + ",\"bytes\":" + text(a[aWidth] * a[aHeight] * 4)
-    out = out + ",\"accum_spp\":0,\"has_3d\":" + commands.yes(s[sScene] == 2)
+    out = out + ",\"accum_spp\":" + text(s[sAccum]) + ",\"has_3d\":" + commands.yes(s[sScene] == 2)
     boom = 1.0
     c = used()
     if s[sScene] == 2 {
@@ -400,13 +491,21 @@ fn say(f: Film, line: string) {
     } else { host.reply(line) }
 }
 
-// The next line. Fails with "end" after the last one.
+// The next line, without the spaces that stopped a picture before it. Fails with "end"
+// after the last one. Over pipes such a space comes as a line of its own.
 fn hear(f: Film) -> Result {
-    if !f.pool { return host.line(LINE) }
+    if !f.pool {
+        got = host.line(LINE)
+        if !got.ok { return got }
+        return success(commands.trim(got.value))
+    }
     words = array(LINE / 8 + 1)
-    n = host.told(mut words)
-    if n == 0 { return failure("end") }
-    return success(unpacked(words))
+    while host.told(mut words) > 0 {
+        if words[0] == 0 { return success("") }
+        line = commands.trim(unpacked(words))
+        if line != "" { return success(line) }
+    }
+    return failure("end")
 }
 
 // A line as words for host.order: its length and then its bytes.
@@ -450,9 +549,20 @@ fn ask(f: Film, s: u64[], a: u64[], rig: u64[], asset: u8[], picture: fn(u64[], 
     gpu.note(4, 0)
 }
 
+// What the last painting tells: whether it had a 3D scene, and the samples of the film if
+// the request left them alone.
+fn seen(mut s: u64[], a: u64[]) {
+    s[sScene] = 1 + gpu.noted(7)
+    if gpu.noted(7) == 1 && a[aSpp] == 0 && a[aTotal] == 0 { s[sSpp] = gpu.noted(39) }
+}
+
+fn knows(s: u64[]) -> bool {
+    return s[sScene] == 1 || (s[sScene] == 2 && s[sSpp] > 0)
+}
+
 // Learn once whether frame zero has a scene.
 fn learn(f: Film, mut s: u64[], rig: u64[], asset: u8[], picture: fn(u64[], u8[], u64, u64, mut u64[])) {
-    if s[sScene] > 0 { return }
+    if knows(s) { return }
     a = array(aWords)
     a[aDistance] = floatBits(1.0)
     a[aU] = floatBits(0.5)
@@ -461,8 +571,7 @@ fn learn(f: Film, mut s: u64[], rig: u64[], asset: u8[], picture: fn(u64[], u8[]
     s[sFrame] = 0
     ask(f, s, a, rig, asset, picture)
     s[sFrame] = frame
-    s[sScene] = 1 + gpu.noted(7)
-    if gpu.noted(7) == 1 { s[sSpp] = gpu.noted(39) }
+    seen(mut s, a)
     if gpu.noted(8) == 2 { s[sParts] = gpu.noted(47) }
 }
 
@@ -477,11 +586,18 @@ fn paint(f: Film, line: string, mut s: u64[], mut a: u64[], mut held: u8[], rig:
     s[sFrame] = frame
     s[sWidth] = a[aWidth]
     s[sHeight] = a[aHeight]
+    if a[aAccum] > 0 { learn(f, mut s, rig, asset, picture) }
+    range(mut s, mut a)?
     aim(a)
+    own = samples(s, a)
+    climb(f, a)
     c = canvas.make(a[aWidth], a[aHeight], 960.0, 960.0 * f64(a[aHeight]) / f64(a[aWidth]))
-    picture(rig, asset, clock.frameNs(frame, f.fps), a[aSpp], mut c)
-    s[sScene] = 1 + gpu.noted(7)
-    if gpu.noted(7) == 1 { s[sSpp] = gpu.noted(39) }
+    tracecontrol.paint(clock.frameNs(frame, f.fps))
+    picture(rig, asset, clock.frameNs(frame, f.fps), own, mut c)
+    stopped = tracecontrol.stopped()
+    seen(mut s, a)
+    settle(mut s, a, stopped)
+    if stopped { return success(cancelled()) }
     data = encode.frame(c, u64(encode.Layout.Bgra8))
     if !copyBytes(mut held, 0, data, 0, data.len) { fail("frame copy failed") }
     show(f, s, a, a[aPart], held)?

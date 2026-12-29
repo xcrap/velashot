@@ -153,7 +153,7 @@ Not ported anywhere, so far as the code shows:
 | `--frame-hashes` | SHA-256 of every frame that the encoder gets, on standard error |
 | `--audio-copy FILE` | This sound without encoding it again |
 | `--take-source WxH FILE` | For another program: one frame for every line of JSON on standard input |
-| `--session` | Stay open: a line of JSON in and one out, for `params`, `set`, `undo`, `render` and `quit`, as `commandssession` describes. The scene is built again only when a picture needs other parameters |
+| `--session` | Stay open: a line of JSON in and one out, for `params`, `set`, `undo`, `render` and `quit`, as `commandssession` describes. The scene is built again only when a picture needs other parameters. `render` takes `rect` or `object` for a part, see "Parts of a picture in a session" |
 | `--view-worker WxH FILE` | Stay open for a viewer, as `worker` describes: `info`, `render` with a turned camera, `select`, `pick`, `export_glb` and `quit`. `workerchild` starts it |
 
 | Setting | Values | Meaning |
@@ -397,13 +397,20 @@ The launcher builds a film only when something changed: a module that it uses, t
 - A frame with several shutter samples writes the layers of its last one. With `--trace-detail 2` they have twice the size of the picture. Scenes without passes of the denoiser have no `diffuse` and `specular`, as upstream.
 - Not in a window, a viewer or `--lint`, and `--aov` not with `--views`.
 
+**Parts of a picture in a session.** `{"cmd":"render","at":"f12","out":"a.png","rect":[x,y,w,h]}` traces only these pixels, and `"object":2` those that an object covers now or covered in the picture before, with a margin of 8 pixels or `pad`. The number is that of `--pick`: objects of a `worldwide` scene count from 1, and in a plain scene it is the material, from 0. The rest of the picture stays as it was, and the finish gets the light of the picture before around the part.
+
+- The first picture, another time, an EXR file, another camera, a film without a 3D scene and `--temporal-merge` need the whole frame. `fallback_reason` says which it was, in upstream's words. `scene_reveal` is ours.
+- `stale_reasons` says why pixels outside the part may be old. Upstream lists `post_bloom_or_grade` and `overlay_2d` whenever a film has such a thing. Here they stand only when the finish or the 2D really changed a pixel outside.
+- The painter runs twice for each picture with a 3D scene: once to find the part and the 2D, without tracing, and once to draw.
+- `--crop` still traces the whole frame, because the finish needs the light around the part. Upstream traces only the part.
+
 `film.rate()` gives the frame rate of the run, for painters whose motion counts frames, such as `kitcode.show`. With a fixed 60 in its place, a draft at 30 frames a second lets go of the pixel grid too fast, which the rules find.
 
 A film says where it means a hard cut with `film.hardCut(mut notes, ms)` or `film.hardCutAt(mut notes, "parameter")`, and a move too fast to follow with `film.whip(mut notes, from, to)`. Call them in `controls`. Without them, everything that changes at a cut counts as a pop. `--lint` reads them, and so does the shutter: the taps of a frame stay inside its shot, as in upstream's `shot_window.blood`, and the automatic number of taps does not look at frames of another shot. A painter that blurs by itself, with one tap, has to look after its cuts itself.
 
 What a stage leaves for the rules is described in `capturerecord`. `stage.base` and `stagelens.showBy` call it, so films that call `stage.base` and `stage.top` themselves are recorded too. Every worker writes a file of its own below `.build/pick`, and the launcher removes them. When a frame shows several stages, each one is checked as a film of its own, in the order in which they are drawn.
 
-A film that traces paths takes as long to check as to render, because `--lint` paints every frame with all its samples. `--spp 1` is enough for the rules and for the search for broken values: Celadon takes 77 s with it and Fur Detail 57 s.
+The 2D rules and the check before a render never paint a 3D scene, whichever package draws it: they run between `tracecontrol.look(true)` and `look(false)`, as `--scout` and `--dump-layout` do. The two pixel rules of `--lint` need a picture. They give 3D scenes 4 samples, say so in the output, and write `samples_3d` in the JSON. `--spp N` takes another number.
 
 `host.size`, `host.readPart` and `host.hostReadWords` read a part of a file.
 
@@ -445,7 +452,7 @@ A film that draws a live stream opens it without asking anybody. Drawing asks th
 - **Scout.** It paints small pictures without tracing them. Upstream bakes fire, smoke and water when a frame is painted, so its scout never does. Here they are part of `setup`. `pyrofire.advance` and `pyroair.advance` do nothing then, because `host.scouting()` tells them. For anything else that is slow and moves no subject, `film.scouting()` is true in `setup`: `if !film.scouting() { … }`.
 - **Lint.** The report has upstream's names and limits, plus `groups`, `pixels` and, for several stages in a frame, `stages`. The contrast rule knows a look from `stagegrade.set` and of it only the pool of light, as upstream. It does not know which of `display` and `develop` the film calls in `finish`, and sees nothing of a film that calls `gradefilm` itself. What a film paints under its stage is unknown to it too, so a film says it with `stage.ground`.
 - **Golden.** The tiles are packed with zlib, not zstd, so files of upstream do not fit. "In-process" means one run of the film, whose workers are processes too.
-- **Preview.** Drafts use one shutter tap and at most four samples, at half size when full size cannot keep up. A picture at rest gets finer in three renders, with 16, 64 and all samples, and not sample by sample. The camera turns around the point in focus, because our cameras keep no target. Below the ground guard the eye stops at a height of 0.04 while the angle goes on. The right button slides the camera, and with Shift it lifts it. N hides the names, because L is the loop.
+- **Preview.** Drafts use one shutter tap and at most four samples, at half size when full size cannot keep up. A picture at rest gets finer in steps of 4, 8, 16, 32 samples and so on up to all of them, and the line below it says how many there are. Each step goes on from the light of the one before, so all steps together trace as much as one render, and the last one is that render to the bit. With `--gpu`, and in pictures of more than about 870,000 pixels, every step begins again, so each has four times the samples of the last. Another frame, a parameter, the camera, a click without a free worker, playing and closing the window stop a picture in work. Drafts go on. A film without a 3D scene, or one that exposes on its own, comes in one step. The camera turns around the point in focus, because our cameras keep no target. Below the ground guard the eye stops at a height of 0.04 while the angle goes on. The right button slides the camera, and with Shift it lifts it. N hides the names, because L is the loop.
 - **Viewer.** Every film or file runs in a process of its own, so one that fails does not take the window along. The library lists the films in the project root. A GLB gets the exposure and vignette of upstream's studio, without its grain and ambient pool.
 - **EXR.** Relative paths work. Some headers that upstream refuses load here: a wrong line order, a pixel shape that is not square, channels out of order, names that are too long.
 - **Pictures.** They keep 16 bits and the color under transparent pixels, where upstream goes through 8 bits and black. The orientation of a HEIC file is applied too.
@@ -456,7 +463,7 @@ A film that draws a live stream opens it without asking anybody. Drawing asks th
 
 ## Tests
 
-`./velashot test host film filmtyped filmcuts filmscout filmverify filmswitch published`, then `casesresume casesencode casesshutter`, then `capture capturescout capturegolden capturepick videoin videoincolor mediacopy`, then `launcher capturelayout capturelint captureflags captureglb filmfinish filmmerge medialive mediastream`, then `mediaexr mediafolder mediacache mediamaterial mediaplane mediasurface mediacylinder mediarecovery`, then `encode exr picture preview previewcamera viewer`. The launcher runs 6 tests at the same time. `VELASHOT_TEST_JOBS` changes that.
+`./velashot test host film filmtyped filmcuts filmscout filmverify filmswitch filmsession published worker`, then `casesresume casesencode casesshutter`, then `capture capturescout capturegolden capturepick videoin videoincolor mediacopy`, then `launcher capturelayout capturelint captureflags captureglb filmfinish filmmerge medialive mediastream`, then `mediaexr mediafolder mediacache mediamaterial mediaplane mediasurface mediacylinder mediarecovery`, then `encode exr picture preview previewcamera viewer`. The launcher runs 6 tests at the same time. `VELASHOT_TEST_JOBS` changes that.
 
 ## Checked
 
