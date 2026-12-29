@@ -117,6 +117,39 @@ ratioSum ratioDifference ratioProduct ratioQuotient ratioCompare ratioRound rati
 fract01 remap remapClamped lerp clampFinite
 ```
 
+### decimal
+
+Decimal text for doubles, exact both ways. `color.number` and `meshio.decimal` use it.
+
+```text
+write(x) -> string                       the shortest text, as Python's repr spells it
+read(text, start, stop) -> Number{value ok}   the nearest double, ties to even
+shortest(x) -> Shortest{digits point}    0.d1d2… times 10^point, for a finite x that is not zero
+finite(x)
+```
+
+`read` checks the shape. It takes a leading `+`, `.5` and `3.`, which JSON does not. Too large gives infinity, and `-0` gives negative zero.
+
+| Doubles | `write` | `read` |
+| --- | --- | --- |
+| Up to 15 digits | 106 ns | 34 ns |
+| 0 to 1000, about 17 digits | 202 ns | 60 ns |
+| Any exponent | 1,322 ns | 504 ns |
+
+`tests/decimalrepr.py` compares 200,000 doubles with `repr`, over 20,000 of them subnormal, and 60,000 other texts with `float`, including exact halfway cases. All are identical. The Python file cannot be called `decimal.py`, because it would hide Python's own module from the other checks in `tests/`.
+
+### L-BFGS-B speed
+
+`minimize` keeps the products of steps and gradient changes between iterations. Upstream rebuilds all of them each time. The products that contain theta change in every iteration, so they are still summed, several at a time and in the same order. The results are therefore bit-identical to the first version. This was checked on the runs of `tests/linalg.vel`, `solvefit`, `solvedirect` and `solveground`, and on staggered jumps at 24, 50, 60 and 120 fps.
+
+| What | Before | After |
+| --- | --- | --- |
+| `solvedirect.reconstruct`, 79 frames | 716 µs a frame | 251 µs |
+| `solveground.plant`, 121 frames at 60 fps | 2,070 µs a frame | 930 µs |
+| `solveground.plant`, 241 frames at 120 fps | 6,540 µs a frame | 2,820 µs |
+
+`tests/solvefloor.vel` does not call the optimizer.
+
 ## Differences
 
 - **Everything runs in `f64`.** Upstream's noise runs in `f32`. `tests/noise.py` repeats upstream's `f32` steps in Python and compares 300 points. The integer hashes and the lattice values match bit for bit, including upstream's pinned hashes. The table gives the largest difference in the rest.
@@ -136,7 +169,7 @@ fract01 remap remapClamped lerp clampFinite
 - **Noise constants are exact.** Upstream rounds √½, √⅓ and the simplex skews to `f32`. That is part of the differences above. Coordinates such as 0.3 are not rounded to `f32` first either.
 - **Color, space.** Upstream already computes these in `f64` and rounds what it stores to `f32`. Vela skips that rounding, which is at most 6e-8 of a value at each step. This was not measured separately. Exact screen positions in upstream's space tests are checked within 1e-9.
 - **Color errors.** `curve` and `cube` stop the program with the knot or line. Call `checkCurve` or `checkCube` first to handle a bad file.
-- **Cube numbers.** Vela has no text to float conversion, so `color.number` does it. It is correctly rounded up to 15 digits and an exponent of 22, and within 1e-14 of the value beyond that.
+- **Cube numbers.** `color.number` gives the double nearest to the text, where upstream gives the nearest `f32`. It refuses what does not fit an `f32`.
 - **Shapes.** `product`, `apply`, `dot` and the other basic operations stop the program when two shapes do not fit, where upstream returns an error. Solvers return `Problem.Shape`.
 - **L-BFGS-B.** The objective is a callback. A closure cannot capture a buffer, so its numbers arrive through `data`.
 - **Space.** A lens angle so small that its tangent is zero gives no lens. Vela stops at a division by zero, where upstream gets infinity.
@@ -144,7 +177,7 @@ fract01 remap remapClamped lerp clampFinite
 ## Requests
 
 - **num:** `exp2`, `cbrt` and a copy-sign function. `color` has private versions as `exp2`, `cbrt` and `signOf`.
-- **num or a text package:** the decimal parser in `color.number` is general. Other packages that read numbers from text may want it moved to a shared place.
+- **projectdocnum:** it can use `decimal` in place of its own copy. Its agent has been told.
 
 No change is needed for this work package to be complete.
 

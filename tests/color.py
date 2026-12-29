@@ -59,9 +59,8 @@ for row in lines:
             assert abs(got - want) <= 1e-12 * abs(want) + 1e-15, (row[1], x, got, want)
         seen += 1
     if row[0] == "number":
-        want = float(row[1])
-        want = 0.0 if abs(want) < 1e-50 else want
-        assert abs(number(row[2]) - want) <= 2.3e-16 * abs(want), row
+        want = min(float(row[1]), 3.4028234663852886e38)
+        assert number(row[2]) == want, row
         seen += 1
 assert seen == 7 * 40 + 14, seen
 rows = [row for row in lines if row[0].isdigit()]
