@@ -4,9 +4,10 @@
 #   sh tools/check.sh base             Draw 14 frames of the films as `main` draws them. Once, first
 #   sh tools/check.sh NAME [TEST...]   Tests, shaders and the same frames of what is staged. All
 #                                      tests, or only those named. A new NAME for each run
+# Full runs also compare four 2D CPU/GPU pairs at 1080p and qualify the build for timing.
 #
 # It deletes nothing. A run needs about 10 GB and 5 to 15 minutes, `base` one minute.
-# Different GPU pictures need ffmpeg for the pixel comparison.
+# The suite needs ffmpeg and ffprobe. A complete run records the tested Git tree.
 set -eu
 R=$(cd "$(dirname "$0")/.." && pwd)
 H=$R/.build/check
@@ -167,8 +168,9 @@ for name in tests:
     for path in outputs:
         if not path.is_file() or path.stat().st_mtime_ns < manifest.stat().st_mtime_ns:
             raise SystemExit(f"Missing or stale test output: {path}")
-        if name.startswith("gpu") and re.search(r"\b(skipped|not checked)\b", path.read_text(errors="replace"), re.I):
-            raise SystemExit(f"GPU test skipped: {path}")
+        if (name.startswith("gpu") or name == "encode") and re.search(
+                r"\b(skipped|not checked)\b", path.read_text(errors="replace"), re.I):
+            raise SystemExit(f"GPU or movie check skipped: {path}")
 PY
 
 frames "$C"
@@ -184,21 +186,44 @@ def pixels(path):
 same = 0
 for image in sorted(Path("wip").glob("*.png")):
     original = Path(sys.argv[1]) / image.name
-    if original.read_bytes() == image.read_bytes():
+    if image.name not in sizes:
+        if original.read_bytes() != image.read_bytes():
+            raise SystemExit(f"CPU frame changed: {image}")
         same += 1
-    elif image.name in sizes:
-        a, b = pixels(original), pixels(image)
-        if len(a) != len(b) or len(a) != sizes[image.name]:
-            raise SystemExit(f"Wrong GPU frame size: {image}")
-        differences = [abs(x-y) for x, y in zip(a, b) if x != y]
-        if max(differences, default=0) > 1 or sum(differences) * 50 >= len(a):
-            raise SystemExit(f"GPU frame outside tolerance: {image}")
-        print(f"{image.name} differs within tolerance")
-    else:
-        raise SystemExit(f"CPU frame changed: {image}")
-print(f"{same} of 14 frames as on main")
+        continue
+    a, b = pixels(original), pixels(image)
+    if len(a) != len(b) or len(a) != sizes[image.name]:
+        raise SystemExit(f"Wrong GPU frame size: {image}")
+    peak = total = changed = 0
+    for x, y in zip(a, b):
+        if x != y:
+            changed += 1
+            total += abs(x-y)
+            peak = max(peak, abs(x-y))
+    print(f"{image.name}  max {peak}  mean {total/len(a):.8f}  {changed}/{len(a)} channels changed")
+    if peak > 1 or total * 50 >= len(a):
+        raise SystemExit(f"GPU frame outside tolerance: {image}")
+if same != 12:
+    raise SystemExit(f"Expected 12 CPU frames, got {same}")
+print("All 12 CPU frames match main byte for byte. Both GPU frames passed.")
 PY
+if [ "$#" -eq 0 ]; then
+    # Compare the same 2D frames as hosted CI, using the exact staged binaries.
+    python3 -B - "$L" <<'PY'
+from pathlib import Path
+import sys
+sys.path.insert(0, ".github/mac")
+from frames import STILLS, compare_gpu
+for film, frame in STILLS:
+    compare_gpu(Path.cwd(), Path(sys.argv[1]), film, frame)
+print("All four 1080p GPU comparisons passed.")
+PY
+fi
 cd "$R"
 [ "$(git write-tree)" = "$T" ] || { echo "THE STAGED FILES CHANGED DURING THE TEST" >&2; exit 1; }
 [ "$(git rev-parse --verify 'main^{commit}')" = "$main" ] || { echo "main changed during the test" >&2; exit 1; }
+# Only a full run can qualify its binaries for local timing.
+if [ "$#" -eq 0 ]; then
+    printf '%s\n' "$T" > "$C/.build/checked-tree"
+fi
 echo "the staged files are still the tested ones: $T"
