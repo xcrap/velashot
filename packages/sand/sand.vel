@@ -1,0 +1,712 @@
+// Sand that slides down a slope and comes to rest at its angle. Ports
+// src/sim/sand/slope.blood and src/sim/sand/slope_init.blood.
+//
+//   o = sand.options()
+//   o[sand.NX] = 128
+//   ground = vector()                      empty for flat ground
+//   s = sand.slope(o, ground)
+//   sand.pour(mut s, 0.6, 0.6, 0.05, 0.001)
+//   stats = sand.step(mut s, 1.0 / 60.0)
+//   m = sandsheet.surface(s)
+//
+// A grid of columns over x and z holds rock, sand at rest and sand that rolls
+// on top of it (Bouchaud, Cates, Ravi Prakash and Edwards 1994). Rolling sand
+// digs where the slope is steeper than the angle of repose and settles where it
+// is flatter. Slopes come from eight triangles around a column, so cones are
+// round. SI units, y points up, all words are doubles unless a comment says
+// otherwise. The same calls give the same bits.
+import mesh
+import num
+import vec
+
+// ---- Options ----
+
+// Columns along x and z, whole numbers from 2 to 2048.
+const NX = 0
+const NZ = 1
+const CELL = 2
+// The place of the first column.
+const ORIGIN_X = 3
+const ORIGIN_Z = 4
+// Degrees where rolling sand stops, and where sand at rest starts to slide.
+// Patches of the slope start up to 1.5 degrees earlier or later.
+const REPOSE = 5
+const START = 6
+// Metres a second at the angle of repose.
+const SPEED = 7
+// How fast sand at rest and rolling sand trade places, in 1/s. 40 suits heaps
+// and cones, about 7 lets tongues run far down a dune.
+const EXCHANGE = 8
+// The deepest layer that rolls at full speed, 0.01 to 0.02 for a real tongue.
+// Zero holds it to a third of a cell, which is faster to compute.
+const FLOW_DEPTH = 9
+// One when sand falls off the edges of the grid, zero for walls.
+const OPEN = 10
+const SEED = 11
+const OPTIONS = 12
+
+fn options() -> u64[] {
+    o = array(OPTIONS)
+    o[NX] = 64
+    o[NZ] = 64
+    o[CELL] = floatBits(0.02)
+    o[REPOSE] = floatBits(32.0)
+    o[START] = floatBits(35.0)
+    o[SPEED] = floatBits(0.45)
+    o[EXCHANGE] = floatBits(40.0)
+    o[OPEN] = 1
+    o[SEED] = 1
+    return move o
+}
+
+const WIDEST = 2048
+const MOST_STEPS = 512
+const CFL = 0.5
+const FASTEST = 1.5
+const ROOT_HALF = 0.7071067811865476
+const DEGREE = 0.017453292519943295
+const MOVING = 1.0e-6
+
+fn within(x: f64, low: f64, high: f64) -> bool {
+    return mesh.finite(x) && x >= low && x <= high
+}
+
+// The first fault of the options and the ground, or "".
+fn problem(o: u64[], ground: vector) -> string {
+    if o[NX] < 2 || o[NZ] < 2 || o[NX] > WIDEST || o[NZ] > WIDEST { return "sand: a grid has 2 to 2048 columns along each axis" }
+    if !within(fromBits(o[CELL]), 1.0e-4, 100.0) { return "sand: a cell is 0.0001 to 100 metres" }
+    if !mesh.finite(fromBits(o[ORIGIN_X])) || !mesh.finite(fromBits(o[ORIGIN_Z])) { return "sand: the origin must be finite" }
+    repose = fromBits(o[REPOSE])
+    if !within(repose, 0.0, 80.0) || repose <= 0.0 { return "sand: the angle of repose is above 0 and at most 80 degrees" }
+    if !within(fromBits(o[START]), repose, 85.0) { return "sand: sand starts to slide between the angle of repose and 85 degrees" }
+    if !within(fromBits(o[SPEED]), 0.0, 100.0) { return "sand: the speed is 0 to 100" }
+    if !within(fromBits(o[EXCHANGE]), 0.0, 1.0e4) { return "sand: the exchange is 0 to 10000" }
+    if !within(fromBits(o[FLOW_DEPTH]), 0.0, 100.0) { return "sand: the flow depth is 0 to 100 metres" }
+    if ground.len == 0 { return "" }
+    if ground.len != o[NX] * o[NZ] { return "sand: the ground needs a height for every column" }
+    for i in 0..ground.len { if !mesh.finite(fromBits(ground[i])) { return "sand: the ground must be finite" } }
+    return ""
+}
+
+// ---- The slope ----
+
+// The options come first, then these words, then one plane of columns after the
+// other, row by row along x. Callers may read every plane and write ROCK, REST
+// and ROLL between steps. Bad or negative sand becomes none.
+const COLUMNS = 12
+const TAN_REPOSE = 13
+const HEAD = 16
+
+const ROCK = 0
+const REST = 1
+const ROLL = 2
+// The height of the surface.
+const HEIGHT = 3
+// The slope at which this column starts to slide.
+const LIMIT = 4
+// The share of incoming sand that a column takes.
+const TAKE = 5
+// Twelve words of each column: the sand it sends to its eight neighbors from
+// east by north, the sand that rests and rolls after that, the sand lost over
+// the edge, and one if anything moved.
+const SENT = 6
+const SENDS = 12
+const PLANES = 18
+// After the planes come two spans of columns for each row: the ones to sweep and
+// the ones that moved. Then a scratch pad.
+const PAD = 40
+
+struct Stats {
+    substeps: u64
+    // Columns where sand rolls.
+    active: u64
+    deepest: f64
+    // Degrees.
+    steepest: f64
+    // Cubic metres that roll now and that left over the edge in this step.
+    rolling: f64
+    lost: f64
+}
+
+fn real(s: u64[], i: u64) -> f64 {
+    return fromBits(s[i])
+}
+
+// The first word of a plane. Column (x, z) is x + z * s[NX] further.
+fn plane(s: u64[], name: u64) -> u64 {
+    return HEAD + name * s[COLUMNS]
+}
+
+fn at(s: u64[], name: u64, x: u64, z: u64) -> f64 {
+    return fromBits(s[plane(s, name) + z * s[NX] + x])
+}
+
+fn put(mut s: u64[], name: u64, x: u64, z: u64, value: f64) {
+    s[plane(s, name) + z * s[NX] + x] = floatBits(value)
+}
+
+fn clean(x: f64) -> f64 {
+    if mesh.finite(x) && x > 0.0 { return x }
+    return 0.0
+}
+
+fn chance(x: u64, z: u64, seed: u64) -> f64 {
+    h = seed ^ (x * 0x9E3779B97F4A7C15) ^ (z * 0xBF58476D1CE4E5B9)
+    // num.hash adds this constant first and upstream does not.
+    return f64(num.hash(h - 0x9E3779B97F4A7C15) >> 40) * 0.000000059604644775390625
+}
+
+fn ease(x: f64) -> f64 {
+    return x * x * x * (x * (x * 6.0 - 15.0) + 10.0)
+}
+
+fn patches(x: u64, z: u64, scale: f64, seed: u64) -> f64 {
+    fx = f64(x) / scale
+    fz = f64(z) / scale
+    x0 = u64(fx)
+    z0 = u64(fz)
+    u = ease(fx - f64(x0))
+    a = num.mix(chance(x0, z0, seed), chance(x0 + 1, z0, seed), u)
+    b = num.mix(chance(x0, z0 + 1, seed), chance(x0 + 1, z0 + 1, seed), u)
+    return num.mix(a, b, ease(fz - f64(z0))) * 2.0 - 1.0
+}
+
+// Make a slope without sand. `ground` holds the height of the rock for each
+// column, or nothing for flat ground. Fails when `problem` finds a fault.
+fn slope(o: u64[], ground: vector) -> u64[] {
+    fault = problem(o, ground)
+    if fault != "" { fail(fault) }
+    nx = o[NX]
+    n = nx * o[NZ]
+    s = array(HEAD + n * PLANES + o[NZ] * 4 + PAD)
+    for i in 0..OPTIONS { s[i] = o[i] }
+    s[COLUMNS] = n
+    repose = fromBits(o[REPOSE])
+    start = fromBits(o[START])
+    s[TAN_REPOSE] = floatBits(num.tan(repose * DEGREE))
+    rock = plane(s, ROCK)
+    for i in 0..ground.len { s[rock + i] = ground[i] }
+    spread = num.min(1.5, 0.4 * (start - repose))
+    limit = plane(s, LIMIT)
+    even = floatBits(num.tan(start * DEGREE))
+    // Patches that hang together start separate tongues.
+    for i in 0..n {
+        s[limit + i] = even
+        if spread > 1.0e-6 {
+            x = i % nx
+            z = i / nx
+            v = 0.6 * patches(x, z, 9.0, o[SEED]) + 0.25 * patches(x, z, 4.0, o[SEED] ^ 0x94D049BB133111EB) + 0.15 * (chance(x, z, o[SEED] ^ 0x517CC1B727220A95) * 2.0 - 1.0)
+            s[limit + i] = floatBits(num.tan(num.clamp(start + spread * num.clamp(v, -1.0, 1.0), repose, 86.0) * DEGREE))
+        }
+    }
+    return move s
+}
+
+// The volume of all sand in cubic metres.
+fn volume(s: u64[]) -> f64 {
+    sum = 0.0
+    rest = plane(s, REST)
+    for i in 0..s[COLUMNS] * 2 { sum = sum + clean(fromBits(s[rest + i])) }
+    return sum * real(s, CELL) * real(s, CELL)
+}
+
+// ---- Adding and loosening sand ----
+
+// The columns that a circle covers.
+struct Patch {
+    x0: u64
+    x1: u64
+    z0: u64
+    z1: u64
+    // The middle and the radius in cells.
+    x: f64
+    z: f64
+    r: f64
+    hits: bool
+}
+
+fn patch(s: u64[], x: f64, z: f64, radius: f64) -> Patch {
+    cell = real(s, CELL)
+    gx = (x - real(s, ORIGIN_X)) / cell
+    gz = (z - real(s, ORIGIN_Z)) / cell
+    r = num.max(radius, 0.0) / cell
+    mx = f64(s[NX] - 1)
+    mz = f64(s[NZ] - 1)
+    if gx + r < 0.0 || gx - r > mx || gz + r < 0.0 || gz - r > mz { return Patch(0, 0, 0, 0, gx, gz, r, false) }
+    return Patch(u64(num.clamp(gx - r, 0.0, mx)), u64(num.ceil(num.clamp(gx + r, 0.0, mx))), u64(num.clamp(gz - r, 0.0, mz)), u64(num.ceil(num.clamp(gz + r, 0.0, mz))), gx, gz, r, true)
+}
+
+// The smooth weight of a column in a circle, zero outside.
+fn weight(p: Patch, x: u64, z: u64) -> f64 {
+    dx = f64(x) - p.x
+    dz = f64(z) - p.z
+    t = 1.0 - (dx * dx + dz * dz) * (1.0 / (p.r * p.r))
+    if t > 0.0 { return t * t }
+    return 0.0
+}
+
+fn drop(mut s: u64[], i: u64, h: f64) {
+    a = plane(s, ROLL) + i
+    s[a] = floatBits(clean(fromBits(s[a])) + h)
+}
+
+// Pour some cubic metres of rolling sand in a circle. All of it lands on the
+// grid. A circle smaller than a cell pours on the four columns around it.
+fn pour(mut s: u64[], x: f64, z: f64, radius: f64, amount: f64) {
+    if !mesh.finite(x) || !mesh.finite(z) || !mesh.finite(radius) || !mesh.finite(amount) || amount <= 0.0 { return }
+    p = patch(s, x, z, radius)
+    if !p.hits { return }
+    nx = s[NX]
+    high = amount / (real(s, CELL) * real(s, CELL))
+    if p.r >= 0.5 {
+        sum = 0.0
+        for j in p.z0..p.z1 + 1 { for i in p.x0..p.x1 + 1 { sum = sum + weight(p, i, j) } }
+        if sum > 0.0 {
+            for j in p.z0..p.z1 + 1 { for i in p.x0..p.x1 + 1 { drop(mut s, j * nx + i, weight(p, i, j) * (high / sum)) } }
+            return
+        }
+    }
+    if p.x < 0.0 || p.z < 0.0 || p.x > f64(nx - 1) || p.z > f64(s[NZ] - 1) { return }
+    i = u64(num.min(num.floor(p.x), f64(nx - 2)))
+    j = u64(num.min(num.floor(p.z), f64(s[NZ] - 2)))
+    u = p.x - f64(i)
+    v = p.z - f64(j)
+    c = j * nx + i
+    drop(mut s, c, (1.0 - u) * (1.0 - v) * high)
+    drop(mut s, c + 1, u * (1.0 - v) * high)
+    drop(mut s, c + nx, (1.0 - u) * v * high)
+    drop(mut s, c + nx + 1, u * v * high)
+}
+
+// Loosen up to `depth` metres of the sand at rest in a circle, so that a crest
+// slides without swelling first. Adds no sand.
+fn slump(mut s: u64[], x: f64, z: f64, radius: f64, depth: f64) {
+    if !mesh.finite(x) || !mesh.finite(z) || !mesh.finite(radius) || !mesh.finite(depth) || radius <= 0.0 || depth <= 0.0 { return }
+    p = patch(s, x, z, radius)
+    if !p.hits { return }
+    rest = plane(s, REST)
+    roll = plane(s, ROLL)
+    for j in p.z0..p.z1 + 1 {
+        for i in p.x0..p.x1 + 1 {
+            c = j * s[NX] + i
+            a = clean(fromBits(s[rest + c]))
+            b = clean(fromBits(s[roll + c]))
+            most = num.min(a, weight(p, i, j) * depth)
+            if most > 0.0 {
+                // The larger part is rounded, the other one makes up the exact sum.
+                left = a - most
+                loose = b + most
+                if left >= loose { loose = num.max(0.0, a + b - left) } else { left = num.max(0.0, a + b - loose) }
+                s[rest + c] = floatBits(left)
+                s[roll + c] = floatBits(loose)
+            }
+        }
+    }
+}
+
+// ---- A sweep ----
+
+// Neighbors count from 0 east by north: 2 is z - 1, 4 is x - 1, 6 is z + 1.
+fn stepX(k: u64) -> i64 {
+    if k == 0 || k == 1 || k == 7 { return 1 }
+    if k == 2 || k == 6 { return 0 }
+    return -1
+}
+
+fn stepZ(k: u64) -> i64 {
+    if k == 0 || k == 4 { return 0 }
+    if k < 4 { return -1 }
+    return 1
+}
+
+// Neighbor k of a column, or the column itself where the grid ends.
+fn beside(s: u64[], x: u64, z: u64, k: u64) -> u64 {
+    a = i64(x) + stepX(k)
+    b = i64(z) + stepZ(k)
+    if a < 0 || b < 0 || a >= i64(s[NX]) || b >= i64(s[NZ]) { return z * s[NX] + x }
+    return u64(b) * s[NX] + u64(a)
+}
+
+// Words of the scratch pad: the heights around a column, then the slope, the
+// shares of both corners and the inverse length for each of its triangles.
+const RING = 0
+const STEEP = 8
+const NEAR = 16
+const FAR = 24
+const SHORT = 32
+
+// Read the heights around a column. Beyond an open edge the ground falls on as
+// it does before it.
+fn ring(mut s: u64[], pad: u64, x: u64, z: u64, open: bool) {
+    nx = s[NX]
+    nz = s[NZ]
+    c = HEAD + HEIGHT * s[COLUMNS] + z * nx + x
+    if x > 0 && x + 1 < nx && z > 0 && z + 1 < nz {
+        s[pad] = s[c + 1]
+        s[pad + 1] = s[c - nx + 1]
+        s[pad + 2] = s[c - nx]
+        s[pad + 3] = s[c - nx - 1]
+        s[pad + 4] = s[c - 1]
+        s[pad + 5] = s[c + nx - 1]
+        s[pad + 6] = s[c + nx]
+        s[pad + 7] = s[c + nx + 1]
+        return
+    }
+    here = z * nx + x
+    first = c - here
+    for k in 0..8 {
+        q = beside(s, x, z, k)
+        s[pad + k] = s[first + q]
+        if q == here && open {
+            back = beside(s, x, z, (k + 4) & 7)
+            h = fromBits(s[c])
+            behind = fromBits(s[first + back])
+            if back != here && behind > h { s[pad + k] = floatBits(h - (behind - h)) }
+        }
+    }
+}
+
+// The slope down each of the eight triangles. Returns the steepest. Rock on both
+// sides of a diagonal closes it, so sand cannot leak through a thin wall.
+fn facets(mut s: u64[], pad: u64, h: f64, inverse: f64) -> f64 {
+    top = 0.0
+    for k in 0..8 {
+        h1 = fromBits(s[pad + (((k + 1) >> 1) << 1 & 7)])
+        h2 = fromBits(s[pad + (k | 1)])
+        other = (k + 2) & 7
+        if (k & 1) == 1 { other = k - 1 }
+        a = (h - h1) * inverse
+        b = (h1 - h2) * inverse
+        steep = 0.0
+        near = 0.0
+        far = 0.0
+        short = 1.0
+        free = h1 <= h || fromBits(s[pad + other]) <= h
+        if a > 0.0 && b <= 0.0 {
+            steep = a
+            near = 1.0
+        } else if free && b >= a {
+            d = (h - h2) * inverse * ROOT_HALF
+            if d > 0.0 {
+                steep = d
+                far = 1.0
+                short = ROOT_HALF
+            }
+        } else if a > 0.0 && b > 0.0 && free {
+            steep = sqrt(a * a + b * b)
+            far = b / a
+            near = 1.0 - far
+            short = a / steep
+        } else if a > 0.0 {
+            steep = a
+            near = 1.0
+        }
+        s[pad + STEEP + k] = floatBits(steep)
+        s[pad + NEAR + k] = floatBits(near)
+        s[pad + FAR + k] = floatBits(far)
+        s[pad + SHORT + k] = floatBits(short)
+        if steep > top { top = steep }
+    }
+    return top
+}
+
+struct Pass {
+    inverse: f64
+    dt: f64
+    pad: u64
+}
+
+// Decide what one column digs, settles and sends away.
+fn send(mut s: u64[], p: Pass, x: u64, z: u64) {
+    n = s[COLUMNS]
+    c = z * s[NX] + x
+    out = HEAD + SENT * n + c * SENDS
+    for i in 0..SENDS { s[out + i] = 0 }
+    rest = fromBits(s[HEAD + REST * n + c])
+    roll = fromBits(s[HEAD + ROLL * n + c])
+    if rest <= 0.0 && roll <= 0.0 { return }
+    open = s[OPEN] == 1
+    cell = real(s, CELL)
+    speed = real(s, SPEED)
+    exchange = real(s, EXCHANGE)
+    depth = real(s, FLOW_DEPTH)
+    repose = real(s, TAN_REPOSE)
+    h = fromBits(s[HEAD + HEIGHT * n + c])
+    ring(mut s, p.pad, x, z, open)
+    g = facets(mut s, p.pad, h, p.inverse)
+    moved = roll > 0.0
+    if g > repose {
+        over = g - repose
+        // Only the top of a thick layer digs (Boutreux, Raphael and de Gennes
+        // 1998), or a surge would turn the whole bed loose.
+        dig = exchange * num.min(roll, num.max(0.5 * cell, 0.35 * depth)) * over * p.dt
+        limit = fromBits(s[HEAD + LIMIT * n + c])
+        if rest > 0.0 && g > limit {
+            rate = num.min(exchange * p.dt, 1.0e6)
+            dig = dig + (g - limit) * cell * (rate / (1.0 + rate)) * 0.5
+        }
+        room = num.max(0.0, num.max(1.5 * cell, depth) - roll)
+        dig = num.min(dig, num.min(rest, num.min(room, 0.25 * over * cell)))
+        if dig > 0.0 {
+            rest = rest - dig
+            roll = roll + dig
+            moved = true
+        }
+    } else if roll > 0.0 {
+        // The way to a stop keeps its length in cells on every grid.
+        rate = num.max(exchange, exchange * 0.4 * speed / num.max(cell, depth))
+        t = num.min(rate * (repose - g) * p.dt, 1.0e6)
+        settle = roll * (t / (1.0 + t))
+        if roll - settle < 1.0e-7 * cell {
+            rest = rest + roll
+            roll = 0.0
+        } else {
+            rest = rest + settle
+            roll = roll - settle
+        }
+    }
+    s[out + 8] = floatBits(rest)
+    s[out + 9] = floatBits(roll)
+    if moved { s[out + 11] = 1 }
+    if roll <= 0.0 || g <= 1.0e-12 || speed <= 0.0 { return }
+    share = num.min(CFL, speed * num.min(FASTEST, g / num.max(repose, 1.0e-4)) * p.dt * p.inverse)
+    // The steepest triangles share the flow, so ridges and tops split evenly.
+    sum = 0.0
+    for k in 0..8 {
+        a = fromBits(s[p.pad + STEEP + k]) / g - 0.995
+        if a > 0.0 { sum = sum + a * a }
+    }
+    if sum <= 0.0 { return }
+    // A thick layer must not turn the slope around.
+    base = num.min(roll * share, 0.25 * g * cell) / sum
+    total = 0.0
+    for k in 0..8 {
+        a = fromBits(s[p.pad + STEEP + k]) / g - 0.995
+        if a > 0.0 {
+            f = base * (a * a) * fromBits(s[p.pad + SHORT + k])
+            near = out + (((k + 1) >> 1) << 1 & 7)
+            far = out + (k | 1)
+            s[near] = floatBits(fromBits(s[near]) + f * fromBits(s[p.pad + NEAR + k]))
+            s[far] = floatBits(fromBits(s[far]) + f * fromBits(s[p.pad + FAR + k]))
+        }
+    }
+    lost = 0.0
+    if x == 0 || z == 0 || x + 1 == s[NX] || z + 1 == s[NZ] {
+        for k in 0..8 {
+            if beside(s, x, z, k) == c {
+                if open { lost = lost + fromBits(s[out + k]) }
+                s[out + k] = 0
+            }
+        }
+    }
+    for k in 0..8 { total = total + fromBits(s[out + k]) }
+    total = total + lost
+    if total >= roll && total > 0.0 {
+        fit = roll / total
+        for k in 0..8 { s[out + k] = floatBits(fromBits(s[out + k]) * fit) }
+        lost = lost * fit
+        roll = 0.0
+    } else {
+        roll = roll - total
+    }
+    s[out + 9] = floatBits(roll)
+    s[out + 10] = floatBits(lost)
+}
+
+// The share that a column takes of what its neighbors send, so that it does not
+// end up higher than they are. Without it a hollow would turn into a mound.
+fn accept(s: u64[], x: u64, z: u64) -> f64 {
+    n = s[COLUMNS]
+    c = z * s[NX] + x
+    sent = HEAD + SENT * n
+    height = HEAD + HEIGHT * n
+    into = 0.0
+    away = 0.0
+    h = fromBits(s[height + c])
+    for k in 0..8 {
+        q = beside(s, x, z, k)
+        d = fromBits(s[height + q]) - h
+        if d > 0.0 { into = into + fromBits(s[sent + q * SENDS + ((k + 4) & 7)]) / d } else if d < 0.0 { away = away - fromBits(s[sent + c * SENDS + k]) / d }
+    }
+    if into + away > 1.0 { return num.max(1.0 - away, 0.0) / into }
+    return 1.0
+}
+
+fn gather(mut s: u64[], x: u64, z: u64) {
+    n = s[COLUMNS]
+    nx = s[NX]
+    c = z * nx + x
+    sent = HEAD + SENT * n
+    take = HEAD + TAKE * n
+    o = sent + c * SENDS
+    sum = 0.0
+    if x > 0 && x + 1 < nx && z > 0 && z + 1 < s[NZ] {
+        up = o - nx * SENDS
+        down = o + nx * SENDS
+        sum = fromBits(s[o + SENDS + 4]) + fromBits(s[up + SENDS + 5]) + fromBits(s[up + 6]) + fromBits(s[up - SENDS + 7]) + fromBits(s[o - SENDS]) + fromBits(s[down - SENDS + 1]) + fromBits(s[down + 2]) + fromBits(s[down + SENDS + 3])
+    } else {
+        for k in 0..8 {
+            q = beside(s, x, z, k)
+            if q != c { sum = sum + fromBits(s[sent + q * SENDS + ((k + 4) & 7)]) }
+        }
+    }
+    // What comes in, and what the columns below did not take.
+    sum = sum * fromBits(s[take + c])
+    for k in 0..8 {
+        f = fromBits(s[o + k])
+        if f > 0.0 { sum = sum + f * (1.0 - fromBits(s[take + beside(s, x, z, k)])) }
+    }
+    rest = fromBits(s[o + 8])
+    roll = fromBits(s[o + 9]) + sum
+    s[HEAD + REST * n + c] = floatBits(rest)
+    s[HEAD + ROLL * n + c] = floatBits(roll)
+    s[HEAD + HEIGHT * n + c] = floatBits(fromBits(s[HEAD + ROCK * n + c]) + rest + roll)
+}
+
+fn spans(s: u64[]) -> u64 {
+    return HEAD + s[COLUMNS] * PLANES
+}
+
+// One sweep over the columns that can still change. Returns the height that left
+// over the edge.
+fn sweep(mut s: u64[], p: Pass) -> f64 {
+    n = s[COLUMNS]
+    nx = s[NX]
+    nz = s[NZ]
+    rows = spans(s)
+    for z in 0..nz { for x in s[rows + z * 4]..s[rows + z * 4 + 1] { send(mut s, p, x, z) } }
+    lost = 0.0
+    if s[OPEN] == 1 {
+        out = HEAD + SENT * n + 10
+        for x in 0..nx { lost = lost + fromBits(s[out + x * SENDS]) + fromBits(s[out + ((nz - 1) * nx + x) * SENDS]) }
+        for z in 1..nz - 1 { lost = lost + fromBits(s[out + z * nx * SENDS]) + fromBits(s[out + (z * nx + nx - 1) * SENDS]) }
+    }
+    take = HEAD + TAKE * n
+    for z in 0..nz { for x in s[rows + z * 4]..s[rows + z * 4 + 1] { s[take + z * nx + x] = floatBits(accept(s, x, z)) } }
+    for z in 0..nz { for x in s[rows + z * 4]..s[rows + z * 4 + 1] { gather(mut s, x, z) } }
+    return lost
+}
+
+fn moves(s: u64[], c: u64) -> bool {
+    n = s[COLUMNS]
+    return s[HEAD + SENT * n + c * SENDS + 11] == 1 || fromBits(s[HEAD + ROLL * n + c]) > 0.0
+}
+
+// Sand moves one column in a sweep and a column fails only after a neighbor
+// changed. Farther than two columns from any movement nothing can change.
+fn narrow(mut s: u64[]) {
+    nx = s[NX]
+    nz = s[NZ]
+    rows = spans(s)
+    for z in 0..nz {
+        a = s[rows + z * 4]
+        b = s[rows + z * 4 + 1]
+        while a < b && !moves(s, z * nx + a) { a = a + 1 }
+        while b > a && !moves(s, z * nx + b - 1) { b = b - 1 }
+        s[rows + z * 4 + 2] = a
+        s[rows + z * 4 + 3] = b
+    }
+    for z in 0..nz {
+        low = nx
+        high = 0
+        from = 0
+        if z >= 2 { from = z - 2 }
+        to = z + 3
+        if to > nz { to = nz }
+        for k in from..to {
+            a = s[rows + k * 4 + 2]
+            b = s[rows + k * 4 + 3]
+            if a < b {
+                left = 0
+                if a >= 2 { left = a - 2 }
+                if left < low { low = left }
+                if b + 2 > high { high = b + 2 }
+            }
+        }
+        if high > nx { high = nx }
+        if high < low { high = low }
+        s[rows + z * 4] = low
+        s[rows + z * 4 + 1] = high
+    }
+}
+
+// Clean what the caller wrote and look at every column again.
+fn refresh(mut s: u64[]) {
+    n = s[COLUMNS]
+    for i in 0..n {
+        rock = fromBits(s[HEAD + ROCK * n + i])
+        if !mesh.finite(rock) {
+            rock = 0.0
+            s[HEAD + ROCK * n + i] = 0
+        }
+        rest = clean(fromBits(s[HEAD + REST * n + i]))
+        roll = clean(fromBits(s[HEAD + ROLL * n + i]))
+        s[HEAD + REST * n + i] = floatBits(rest)
+        s[HEAD + ROLL * n + i] = floatBits(roll)
+        s[HEAD + HEIGHT * n + i] = floatBits(rock + (rest + roll))
+    }
+    rows = spans(s)
+    for z in 0..s[NZ] {
+        s[rows + z * 4] = 0
+        s[rows + z * 4 + 1] = s[NX]
+    }
+}
+
+fn report(mut s: u64[], substeps: u64, lost: f64) -> Stats {
+    n = s[COLUMNS]
+    nx = s[NX]
+    cell = real(s, CELL)
+    pad = s.len - PAD
+    active = 0
+    deepest = 0.0
+    steepest = 0.0
+    sum = 0.0
+    for i in 0..n {
+        rest = fromBits(s[HEAD + REST * n + i])
+        roll = fromBits(s[HEAD + ROLL * n + i])
+        if roll > MOVING { active = active + 1 }
+        deepest = num.max(deepest, roll)
+        sum = sum + roll
+        if rest > MOVING || roll > MOVING {
+            ring(mut s, pad, i % nx, i / nx, false)
+            steepest = num.max(steepest, facets(mut s, pad, fromBits(s[HEAD + HEIGHT * n + i]), 1.0 / cell))
+        }
+    }
+    return Stats(substeps, active, deepest, num.atan(steepest) / DEGREE, sum * cell * cell, lost * cell * cell)
+}
+
+struct Plan {
+    substeps: u64
+    dt: f64
+}
+
+// How a step of dt seconds is cut so that sand crosses at most half a cell at a
+// time. A step too long for 512 parts moves less than it should.
+fn plan(s: u64[], dt: f64) -> Plan {
+    cell = real(s, CELL)
+    speed = real(s, SPEED)
+    depth = real(s, FLOW_DEPTH)
+    part = dt
+    if speed * FASTEST > 1.0e-9 {
+        part = CFL * cell / (speed * FASTEST)
+        // A layer this deep drains the drop of one column no faster than `send`
+        // lets it.
+        if depth > 0.0 { part = num.min(part, 0.25 * real(s, TAN_REPOSE) * cell * cell / (speed * depth)) }
+    }
+    count = num.clamp(num.ceil(dt / part), 1.0, f64(MOST_STEPS))
+    return Plan(u64(count), num.min(dt / count, part))
+}
+
+// Move the sand on by dt seconds. No time gives only the report.
+fn step(mut s: u64[], dt: f64) -> Stats {
+    refresh(mut s)
+    if !mesh.finite(dt) || dt <= 0.0 { return report(mut s, 0, 0.0) }
+    q = plan(s, dt)
+    p = Pass(1.0 / real(s, CELL), q.dt, s.len - PAD)
+    lost = 0.0
+    for k in 0..q.substeps {
+        if k > 0 { narrow(mut s) }
+        lost = lost + sweep(mut s, p)
+    }
+    return report(mut s, q.substeps, lost)
+}

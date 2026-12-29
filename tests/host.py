@@ -36,3 +36,13 @@ for pieces, want in cases:
     got = said(*pieces)
     assert got == want, (pieces[0][:20], got, want)
 print("lines ok")
+
+for how, why in (("worker", "a worker for the rows of a picture failed"), ("outside", "the rows of a picture do not fit in its data")):
+    p = subprocess.run([run], env=dict(os.environ, VELASHOT_TEST_CREW=how), capture_output=True, text=True, timeout=20)
+    assert p.returncode != 0 and why in p.stderr and "not reached" not in p.stdout, (how, p.returncode, p.stdout, p.stderr)
+print("crews ok")
+
+args = ["", "a b", "", "--x=\"q\"", "last", ""]
+p = subprocess.run([run, *args], env=dict(os.environ, VELASHOT_TEST_ARGS="1"), capture_output=True, text=True, timeout=20)
+assert p.stdout.splitlines() == ["[%s]" % a for a in args], p.stdout
+print("args ok")

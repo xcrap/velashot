@@ -1,0 +1,702 @@
+// Bursts and trails of particles in space, each derived from its seed, index
+// and the time. Ports src/sim/particles/emitter.blood.
+//
+//   e = vector()
+//   s = particleemit.spec(7)
+//   particleemit.burst(mut e, 0, place, s)
+//   particleemit.gravity(mut e, vec.V3(0.0, -9.81, 0.0))
+//   c = particleemit.at(e, f, t)
+//
+// An emitter is a vector of streams. Every call appends a stream or changes
+// the streams already there, so give an emitter its forces before merging in
+// another. Wind is a vector node of a `motionfield` program `f`; pass an empty
+// vector when there is none. Metres, seconds and Y up; times in signed
+// nanoseconds.
+import color
+import motionfield
+import num
+import particlebillow
+import rigidmath
+import rigidshape
+import seqevent
+import seqhash
+import vec
+
+const S_TO_NS = 1000000000.0
+const STEP = 0.016666666666666666
+const MOST_STEPS = 480
+const MOST_CYCLES = 64
+const MOST_TRAIL = 4096
+const LATEST = 9223372036854775807
+
+// What a burst throws --------------------------------------------------------
+
+const COUNT = 0
+// Launch speeds from the first to the second word.
+const SPEED = 1
+// Half angle of the cone around the launch direction.
+const SPREAD = 3
+// Whether DIRECTION counts. Otherwise it is up, or the normal of an event.
+const AIMED = 4
+const DIRECTION = 5
+// Share of the velocity of the source kept at birth.
+const INHERIT = 8
+const SIZE = 9
+const LIFE = 11
+const DENSITY = 13
+const KELVIN = 15
+// Turning speeds in radians per second.
+const SPIN = 16
+const TINT = 18
+// Births spread over this many seconds.
+const JITTER = 21
+// Births spread over a ball of this radius.
+const OFFSET = 22
+const SEED = 23
+const SPEC = 24
+
+// Sixteen white particles of 2 to 6 cm that live 1 to 3 seconds.
+fn spec(seed: u64) -> u64[] {
+    s = array(SPEC)
+    s[COUNT] = 16
+    range(mut s, SPEED, 1.0, 5.0)
+    s[SPREAD] = floatBits(0.8)
+    range(mut s, SIZE, 0.02, 0.06)
+    range(mut s, LIFE, 1.0, 3.0)
+    range(mut s, DENSITY, 0.5, 1.0)
+    range(mut s, SPIN, 0.0, 4.0)
+    for i in 0..3 { s[TINT + i] = floatBits(1.0) }
+    s[SEED] = seed
+    return move s
+}
+
+fn range(mut s: u64[], at: u64, low: f64, high: f64) {
+    s[at] = floatBits(low)
+    s[at + 1] = floatBits(high)
+}
+
+fn aim(mut s: u64[], direction: vec.V3) {
+    s[AIMED] = 1
+    vec.store(mut s, DIRECTION, direction)
+}
+
+// The emitter ----------------------------------------------------------------
+// A stream is its length in words, its loop in nanoseconds or zero, the number
+// of bursts and of forces, and then their rows.
+
+const LONG = 0
+const LOOP = 1
+const BURSTS = 2
+const FORCES = 3
+const STREAM = 4
+// Time, place, velocity of the source, launch direction and SPEC words.
+const PLACE = 1
+const SOURCE = 4
+const AXIS = 7
+const THROWN = 10
+const BURST = 34
+
+enum Force { Gravity, Drag, Wind, Buoyancy, Floor, Solid }
+
+// A force kind and up to 16 words, enough for a `rigidshape`.
+const FORCE = 17
+
+fn finite(v: vec.V3) -> bool {
+    return v.x - v.x == 0.0 && v.y - v.y == 0.0 && v.z - v.z == 0.0
+}
+
+fn up() -> vec.V3 {
+    return vec.V3(0.0, 1.0, 0.0)
+}
+
+fn stream(mut e: vector) -> u64 {
+    at = e.len
+    for i in 0..STREAM { push(mut e, 0) }
+    e[at + LONG] = STREAM
+    return at
+}
+
+fn addBurst(mut e: vector, at: u64, t0: i64, place: vec.V3, velocity: vec.V3, axis: vec.V3, s: u64[]) {
+    push(mut e, u64(t0))
+    vec.append(mut e, place)
+    vec.append(mut e, velocity)
+    vec.append(mut e, axis)
+    for i in 0..SPEC { push(mut e, s[i]) }
+    e[at + LONG] = e[at + LONG] + BURST
+    e[at + BURSTS] = e[at + BURSTS] + 1
+}
+
+// One burst. Nothing for no particles or a bad place.
+fn burst(mut e: vector, t0: i64, place: vec.V3, s: u64[]) {
+    if s[COUNT] == 0 || !finite(place) { return }
+    at = stream(mut e)
+    addBurst(mut e, at, t0, place, vec.V3(0.0, 0.0, 0.0), up(), s)
+}
+
+struct FromEvents {
+    // Leave out weaker events, in joules.
+    least: f64
+    // More launch speed for each joule.
+    faster: f64
+    // More spread of the births for each metre of the event's radius.
+    wider: f64
+    seed: u64
+}
+
+fn anyEvents(seed: u64) -> FromEvents {
+    return FromEvents(0.0, 0.0, 0.0, seed)
+}
+
+// One burst for each event of a `seqevent` list that is strong enough.
+fn events(mut e: vector, list: vector, s: u64[], how: FromEvents) {
+    if s[COUNT] == 0 { return }
+    least = motionfield.clean(how.least)
+    faster = motionfield.positive(how.faster)
+    wider = motionfield.positive(how.wider)
+    at = e.len
+    own = array(SPEC)
+    for i in 0..seqevent.count(list) {
+        ev = seqevent.at(list, i)
+        place = seqevent.position(list, i)
+        energy = motionfield.clean(ev.energy)
+        if finite(place) && energy >= least {
+            scale = 1.0 + faster * num.max(energy, 0.0)
+            for k in 0..SPEC { own[k] = s[k] }
+            range(mut own, SPEED, fromBits(s[SPEED]) * scale, fromBits(s[SPEED + 1]) * scale)
+            own[OFFSET] = floatBits(motionfield.positive(fromBits(s[OFFSET])) + wider * motionfield.positive(ev.radius))
+            own[SEED] = num.mix64(how.seed ^ num.mix64(s[SEED] ^ num.mix64(ev.seed ^ i)))
+            if e.len == at { at = stream(mut e) }
+            addBurst(mut e, at, ev.ns, place, motionfield.cleanVec(seqevent.velocity(list, i)), motionfield.unitOr(seqevent.normal(list, i), up()), own)
+        }
+    }
+}
+
+// Waypoints of a path: time, place and velocity. When both ends of a leg have
+// no velocity the places give it.
+const WAYPOINT = 7
+
+fn waypoint(mut path: vector, t: i64, place: vec.V3, velocity: vec.V3) {
+    push(mut path, u64(t))
+    vec.append(mut path, place)
+    vec.append(mut path, velocity)
+}
+
+fn pathVec(path: vector, at: u64) -> vec.V3 {
+    return vec.V3(fromBits(path[at]), fromBits(path[at + 1]), fromBits(path[at + 2]))
+}
+
+struct Trail {
+    // Bursts per second, at most 4096 in all.
+    rate: f64
+    // Slowest speed that leaves a trail.
+    least: f64
+    seed: u64
+}
+
+fn trailing(seed: u64) -> Trail {
+    return Trail(60.0, 0.5, seed)
+}
+
+// Bursts at an even rate along a path. The default direction is backward.
+fn trail(mut e: vector, path: vector, s: u64[], how: Trail) {
+    rate = motionfield.clean(how.rate)
+    if s[COUNT] == 0 || !(rate > 0.0) { return }
+    // Good waypoints in order of time, equal times as they came.
+    order = vector()
+    for i in 0..path.len / WAYPOINT {
+        if finite(pathVec(path, i * WAYPOINT + 1)) {
+            push(mut order, i)
+            k = order.len - 1
+            while k > 0 && i64(path[order[k - 1] * WAYPOINT]) > i64(path[i * WAYPOINT]) {
+                order[k] = order[k - 1]
+                k = k - 1
+            }
+            order[k] = i
+        }
+    }
+    if order.len < 2 { return }
+    start = i64(path[order[0] * WAYPOINT])
+    end = i64(path[order[order.len - 1] * WAYPOINT])
+    if end <= start { return }
+    raw = num.floor((f64(end) - f64(start)) * 1.0e-9 * rate) + 1.0
+    n = MOST_TRAIL
+    if raw < f64(MOST_TRAIL) { n = u64(raw) }
+    least = motionfield.positive(how.least)
+    own = array(SPEC)
+    for k in 0..SPEC { own[k] = s[k] }
+    at = e.len
+    leg = 0
+    k = 0
+    while k < n {
+        t = addTime(start, toNs(f64(k) / rate))
+        if t > end {
+            k = n
+        } else {
+            while leg + 2 < order.len && i64(path[order[leg + 1] * WAYPOINT]) < t { leg = leg + 1 }
+            a = order[leg] * WAYPOINT
+            b = order[leg + 1] * WAYPOINT
+            dt = (f64(i64(path[b])) - f64(i64(path[a]))) * 1.0e-9
+            u = 0.0
+            if dt > 1.0e-9 { u = num.clamp01((f64(t) - f64(i64(path[a]))) * 1.0e-9 / dt) }
+            pa = pathVec(path, a + 1)
+            pb = pathVec(path, b + 1)
+            va = motionfield.cleanVec(pathVec(path, a + 4))
+            vb = motionfield.cleanVec(pathVec(path, b + 4))
+            v = vec.V3(0.0, 0.0, 0.0)
+            if vec.length(va) > 0.0 || vec.length(vb) > 0.0 {
+                v = vec.mix(va, vb, u)
+            } else if dt > 1.0e-9 {
+                v = vec.mul(vec.sub(pb, pa), 1.0 / dt)
+            }
+            if vec.length(v) >= least {
+                own[SEED] = num.mix64(how.seed ^ num.mix64(s[SEED] ^ k))
+                if e.len == at { at = stream(mut e) }
+                addBurst(mut e, at, t, vec.mix(pa, pb, u), v, motionfield.unitOr(vec.mul(v, -1.0), up()), own)
+            }
+            k = k + 1
+        }
+    }
+}
+
+// Append the streams of another emitter.
+fn merge(mut e: vector, other: vector) {
+    for x in other { push(mut e, x) }
+}
+
+// Repeat with a period: the time t and t plus the period give the same bits,
+// and a particle lives on across the seam. Zero changes nothing.
+fn looped(mut e: vector, period: i64) {
+    if period <= 0 { return }
+    at = 0
+    while at < e.len {
+        e[at + LOOP] = u64(period)
+        at = at + e[at + LONG]
+    }
+}
+
+// Add a force to every stream.
+fn force(mut e: vector, kind: Force, words: u64[]) {
+    old = vector()
+    for x in e { push(mut old, x) }
+    clear(mut e)
+    at = 0
+    while at < old.len {
+        n = old[at + LONG]
+        start = e.len
+        for i in at..at + n { push(mut e, old[i]) }
+        push(mut e, u64(kind))
+        for i in 0..FORCE - 1 {
+            x = 0
+            if i < words.len { x = words[i] }
+            push(mut e, x)
+        }
+        e[start + LONG] = n + FORCE
+        e[start + FORCES] = e[start + FORCES] + 1
+        at = at + n
+    }
+}
+
+fn four(a: f64, b: f64, c: f64, d: f64) -> u64[] {
+    w = array(4)
+    w[0] = floatBits(a)
+    w[1] = floatBits(b)
+    w[2] = floatBits(c)
+    w[3] = floatBits(d)
+    return move w
+}
+
+// A constant acceleration.
+fn gravity(mut e: vector, g: vec.V3) {
+    w = four(g.x, g.y, g.z, 0.0)
+    force(mut e, Force.Gravity, w)
+}
+
+// Slows particles by e every 1/k seconds.
+fn drag(mut e: vector, k: f64) {
+    w = four(k, 0.0, 0.0, 0.0)
+    force(mut e, Force.Drag, w)
+}
+
+// An acceleration that depends on place and time: a vector node of the
+// `motionfield` program given to `at`.
+fn wind(mut e: vector, node: u64) {
+    w = array(1)
+    w[0] = node
+    force(mut e, Force.Wind, w)
+}
+
+fn buoyancy(mut e: vector, a: f64, along: vec.V3) {
+    w = four(a, along.x, along.y, along.z)
+    force(mut e, Force.Buoyancy, w)
+}
+
+// A level floor at y. Bounce and friction go from 0 to 1.
+fn floor(mut e: vector, y: f64, bounce: f64, friction: f64) {
+    w = four(y, bounce, friction, 0.0)
+    force(mut e, Force.Floor, w)
+}
+
+// Keep particles out of a `rigidshape`, with its bounce and friction. Its
+// field node belongs to the same program as the wind.
+fn solid(mut e: vector, shape: u64[]) {
+    force(mut e, Force.Solid, shape)
+}
+
+// Draws ----------------------------------------------------------------------
+
+fn draw(seed: u64, lane: u64) -> f64 {
+    return f64(num.mix64(seed ^ num.mix64(lane ^ 0x9e3779b97f4a7c15)) >> 40) * 0.000000059604644775390625
+}
+
+fn between(seed: u64, lane: u64, a: f64, b: f64) -> f64 {
+    x = motionfield.clean(a)
+    y = x
+    if b - b == 0.0 { y = b }
+    low = num.min(x, y)
+    return low + (num.max(x, y) - low) * draw(seed, lane)
+}
+
+fn drawIn(e: vector, seed: u64, lane: u64, at: u64) -> f64 {
+    return between(seed, lane, fromBits(e[at]), fromBits(e[at + 1]))
+}
+
+fn toNs(s: f64) -> i64 {
+    if !(s > 0.0) || s - s != 0.0 { return i64(0) }
+    x = s * S_TO_NS
+    if x >= 9223372036854775807.0 { return i64(LATEST) }
+    return i64(x + 0.5)
+}
+
+fn addTime(a: i64, b: i64) -> i64 {
+    if b > 0 && a > i64(LATEST) - b { return i64(LATEST) }
+    return a + b
+}
+
+fn onBall(seed: u64, a: u64, b: u64) -> vec.V3 {
+    y = 1.0 - 2.0 * draw(seed, a)
+    phi = num.tau() * draw(seed, b)
+    r = sqrt(num.max(0.0, 1.0 - y * y))
+    return vec.V3(r * num.cos(phi), y, r * num.sin(phi))
+}
+
+fn inCone(axis: vec.V3, spread: f64, seed: u64) -> vec.V3 {
+    w = motionfield.unitOr(axis, up())
+    half = motionfield.limit(spread, 0.0, num.pi())
+    if half <= 1.0e-6 { return w }
+    c = 1.0 - draw(seed, 2) * (1.0 - num.cos(half))
+    s = sqrt(num.max(0.0, 1.0 - c * c))
+    phi = num.tau() * draw(seed, 3)
+    other = vec.V3(1.0, 0.0, 0.0)
+    if num.abs(w.y) < 0.9 { other = up() }
+    u = motionfield.unitOr(vec.cross(other, w), vec.V3(1.0, 0.0, 0.0))
+    v = vec.cross(w, u)
+    sp = s * num.sin(phi)
+    cp = s * num.cos(phi)
+    return motionfield.unitOr(vec.V3(u.x * cp + v.x * sp + w.x * c, u.y * cp + v.y * sp + w.y * c, u.z * cp + v.z * sp + w.z * c), w)
+}
+
+// Motion ----------------------------------------------------------------------
+
+struct Body {
+    x: f64
+    y: f64
+    z: f64
+    vx: f64
+    vy: f64
+    vz: f64
+}
+
+fn meet(b: Body, n: vec.V3, d: f64, bounce: f64, friction: f64) -> Body {
+    if d >= 0.0 { return b }
+    out = Body(b.x - n.x * d, b.y - n.y * d, b.z - n.z * d, b.vx, b.vy, b.vz)
+    toward = b.vx * n.x + b.vy * n.y + b.vz * n.z
+    if toward >= 0.0 { return out }
+    e = motionfield.limit(bounce, 0.0, 1.0)
+    keep = 1.0 - motionfield.limit(friction, 0.0, 1.0)
+    back = 0.0 - toward * e
+    out.vx = (b.vx - n.x * toward) * keep + n.x * back
+    out.vy = (b.vy - n.y * toward) * keep + n.y * back
+    out.vz = (b.vz - n.z * toward) * keep + n.z * back
+    return out
+}
+
+// Constant accelerations alone have an exact answer. Everything else takes
+// steps of a sixtieth, or 480 steps for a long life, always from birth.
+fn integrate(e: vector, forces: u64, n: u64, f: vector, start: Body, birth: i64, age: f64, mut shape: u64[]) -> Body {
+    b = start
+    if !(age > 0.0) { return b }
+    push3 = vec.V3(0.0, 0.0, 0.0)
+    plain = true
+    slow = 0.0
+    for i in 0..n {
+        at = forces + i * FORCE
+        kind = Force(e[at])
+        if kind == Force.Gravity {
+            push3 = vec.add(push3, motionfield.cleanVec(pathVec(e, at + 1)))
+        } else if kind == Force.Buoyancy {
+            push3 = vec.add(push3, vec.mul(motionfield.unitOr(pathVec(e, at + 2), up()), motionfield.clean(fromBits(e[at + 1]))))
+        } else {
+            plain = false
+            if kind == Force.Drag { slow = slow + motionfield.positive(fromBits(e[at + 1])) }
+        }
+    }
+    if plain {
+        h = 0.5 * age * age
+        p = motionfield.cleanVec(vec.V3(b.x + b.vx * age + push3.x * h, b.y + b.vy * age + push3.y * h, b.z + b.vz * age + push3.z * h))
+        v = motionfield.cleanVec(vec.V3(b.vx + push3.x * age, b.vy + push3.y * age, b.vz + push3.z * age))
+        return Body(p.x, p.y, p.z, v.x, v.y, v.z)
+    }
+    most = num.max(STEP, age / f64(MOST_STEPS))
+    done = 0.0
+    steps = 0
+    while done < age && steps < MOST_STEPS + 1 {
+        dt = age - done
+        if dt >= most { dt = most }
+        now = addTime(birth, toNs(done))
+        a = push3
+        for i in 0..n {
+            at = forces + i * FORCE
+            if e[at] == u64(Force.Wind) { a = vec.add(a, motionfield.vecAt(f, e[at + 1], vec.V3(b.x, b.y, b.z), now)) }
+        }
+        keep = 1.0
+        if slow > 0.0 { keep = num.exp(0.0 - slow * dt) }
+        b.vx = (b.vx + a.x * dt) * keep
+        b.vy = (b.vy + a.y * dt) * keep
+        b.vz = (b.vz + a.z * dt) * keep
+        b.x = b.x + b.vx * dt
+        b.y = b.y + b.vy * dt
+        b.z = b.z + b.vz * dt
+        next = addTime(birth, toNs(done + dt))
+        for i in 0..n {
+            at = forces + i * FORCE
+            kind = Force(e[at])
+            if kind == Force.Floor {
+                b = meet(b, up(), b.y - motionfield.clean(fromBits(e[at + 1])), fromBits(e[at + 2]), fromBits(e[at + 3]))
+            } else if kind == Force.Solid {
+                for k in 0..rigidshape.WORDS { shape[k] = e[at + 1 + k] }
+                hit = rigidshape.near(shape, f, vec.V3(b.x, b.y, b.z), next)
+                b = meet(b, vec.V3(hit.x, hit.y, hit.z), hit.d, fromBits(shape[rigidshape.RESTITUTION]), fromBits(shape[rigidshape.FRICTION]))
+            }
+        }
+        done = done + dt
+        steps = steps + 1
+    }
+    p = motionfield.cleanVec(vec.V3(b.x, b.y, b.z))
+    v = motionfield.cleanVec(vec.V3(b.vx, b.vy, b.vz))
+    return Body(p.x, p.y, p.z, v.x, v.y, v.z)
+}
+
+// Items ------------------------------------------------------------------------
+// `at` gives a Cloud: eight words with the count and ITEM, then items with the
+// place, radius and id every Cloud has, and these. The id is the particle's
+// own seed, the same at every time.
+
+const CLOUD_HEAD = 8
+const RADIUS = 3
+const ID = 4
+const VELOCITY = 5
+// A quaternion, and the turning speed as a rotation vector per second.
+const TURN = 8
+const WHIRL = 12
+// Nanoseconds as whole numbers.
+const AGE_NS = 15
+const LIFE_NS = 16
+const THICK = 17
+const HEAT = 18
+const INK = 19
+const ITEM = 22
+
+fn born(e: vector, at: u64, forces: u64, n: u64, f: vector, seed: u64, birth: i64, age: i64, life: i64, mut shape: u64[], mut out: vector) {
+    s = at + THROWN
+    axis = pathVec(e, at + AXIS)
+    if e[s + AIMED] != 0 { axis = pathVec(e, s + DIRECTION) }
+    toward = inCone(axis, fromBits(e[s + SPREAD]), seed)
+    speed = drawIn(e, seed, 4, s + SPEED)
+    kept = motionfield.clean(fromBits(e[s + INHERIT]))
+    source = pathVec(e, at + SOURCE)
+    v = vec.V3(toward.x * speed + source.x * kept, toward.y * speed + source.y * kept, toward.z * speed + source.z * kept)
+    p = pathVec(e, at + PLACE)
+    spread = motionfield.positive(fromBits(e[s + OFFSET]))
+    if spread > 0.0 { p = vec.add(p, vec.mul(onBall(seed, 6, 7), spread * color.cbrt(draw(seed, 5)))) }
+    around = onBall(seed, 10, 11)
+    whirl = drawIn(e, seed, 12, s + SPIN)
+    ageS = f64(age) * 1.0e-9
+    first = rigidmath.turn(onBall(seed, 14, 15), num.tau() * draw(seed, 13))
+    turned = rigidmath.normal(rigidmath.times(rigidmath.turn(around, whirl * ageS), first))
+    b = integrate(e, forces, n, f, Body(p.x, p.y, p.z, v.x, v.y, v.z), birth, ageS, mut shape)
+    push(mut out, floatBits(b.x))
+    push(mut out, floatBits(b.y))
+    push(mut out, floatBits(b.z))
+    push(mut out, floatBits(num.max(drawIn(e, seed, 8, s + SIZE), 0.0)))
+    push(mut out, seed)
+    push(mut out, floatBits(b.vx))
+    push(mut out, floatBits(b.vy))
+    push(mut out, floatBits(b.vz))
+    push(mut out, floatBits(turned.x))
+    push(mut out, floatBits(turned.y))
+    push(mut out, floatBits(turned.z))
+    push(mut out, floatBits(turned.w))
+    vec.append(mut out, vec.mul(around, whirl))
+    push(mut out, u64(age))
+    push(mut out, u64(life))
+    push(mut out, floatBits(num.max(drawIn(e, seed, 9, s + DENSITY), 0.0)))
+    push(mut out, floatBits(motionfield.positive(fromBits(e[s + KELVIN]))))
+    ink = motionfield.cleanRgb(color.Rgb(fromBits(e[s + TINT]), fromBits(e[s + TINT + 1]), fromBits(e[s + TINT + 2])))
+    push(mut out, floatBits(ink.r))
+    push(mut out, floatBits(ink.g))
+    push(mut out, floatBits(ink.b))
+}
+
+fn wrap(t: i64, period: i64) -> i64 {
+    r = t % period
+    if r < 0 { return r + period }
+    return r
+}
+
+fn sampleBurst(e: vector, at: u64, forces: u64, n: u64, period: i64, f: vector, t: i64, mut shape: u64[], mut out: vector) {
+    s = at + THROWN
+    jitter = motionfield.positive(fromBits(e[s + JITTER]))
+    longest = num.max(motionfield.clean(fromBits(e[s + LIFE])), motionfield.clean(fromBits(e[s + LIFE + 1])))
+    if !(longest > 0.0) { return }
+    t0 = i64(e[at])
+    if period == 0 {
+        if t < t0 { return }
+        if t >= addTime(t0, addTime(toNs(jitter), toNs(longest))) { return }
+    }
+    for i in 0..e[s + COUNT] {
+        seed = num.mix64(e[s + SEED] ^ num.mix64(i + 1))
+        late = i64(0)
+        if jitter > 0.0 { late = toNs(jitter * draw(seed, 0)) }
+        life = toNs(drawIn(e, seed, 1, s + LIFE))
+        birth = addTime(t0, late)
+        if life > 0 {
+            if period == 0 {
+                if t >= birth && t - birth < life { born(e, at, forces, n, f, seed, birth, t - birth, life, mut shape, mut out) }
+            } else {
+                first = wrap(birth, period)
+                age = wrap(wrap(t, period) - first, period)
+                cycle = 0
+                while age < life && cycle < MOST_CYCLES {
+                    born(e, at, forces, n, f, seed, first, age, life, mut shape, mut out)
+                    cycle = cycle + 1
+                    if age > i64(LATEST) - period { cycle = MOST_CYCLES } else { age = age + period }
+                }
+            }
+        }
+    }
+}
+
+// Rows of ITEM words for every living particle.
+fn sample(e: vector, f: vector, t: i64, mut out: vector) {
+    shape = array(rigidshape.WORDS)
+    at = 0
+    while at < e.len {
+        n = e[at + BURSTS]
+        forces = at + STREAM + n * BURST
+        for i in 0..n { sampleBurst(e, at + STREAM + i * BURST, forces, e[at + FORCES], i64(e[at + LOOP]), f, t, mut shape, mut out) }
+        at = at + e[at + LONG]
+    }
+}
+
+// Every living particle at the time t as a Cloud.
+fn at(e: vector, f: vector, t: i64) -> u64[] {
+    rows = vector()
+    sample(e, f, t, mut rows)
+    c = array(CLOUD_HEAD + rows.len)
+    c[0] = rows.len / ITEM
+    c[1] = ITEM
+    for i in 0..rows.len { c[CLOUD_HEAD + i] = rows[i] }
+    return move c
+}
+
+// Puffs --------------------------------------------------------------------------
+
+struct Puffing {
+    // Growth of the radius for each second.
+    grow: f64
+    // Length drawn out for each metre per second.
+    stretch: f64
+    // Share of the turning speed that rolls the puff.
+    roll: f64
+    // Shares of the life to fade in and out.
+    fadeIn: f64
+    fadeOut: f64
+}
+
+fn puffing() -> Puffing {
+    return Puffing(0.2, 0.0, 0.5, 0.1, 0.4)
+}
+
+// Append a `particlebillow` puff for every living particle.
+fn puffs(e: vector, f: vector, t: i64, how: Puffing, mut out: vector) {
+    rows = vector()
+    sample(e, f, t, mut rows)
+    grow = motionfield.positive(how.grow)
+    long = motionfield.positive(how.stretch)
+    turn = motionfield.clean(how.roll)
+    fadeIn = motionfield.limit(how.fadeIn, 0.0, 1.0)
+    fadeOut = motionfield.limit(how.fadeOut, 0.0, 1.0)
+    for i in 0..rows.len / ITEM {
+        r = i * ITEM
+        age = f64(rows[r + AGE_NS]) * 1.0e-9
+        u = num.clamp01(age / (f64(rows[r + LIFE_NS]) * 1.0e-9))
+        k = 1.0
+        if fadeIn > 0.0 { k = num.clamp01(u / fadeIn) }
+        if fadeOut > 0.0 { k = k * num.clamp01((1.0 - u) / fadeOut) }
+        d = num.clamp01(fromBits(rows[r + THICK]) * k)
+        size = fromBits(rows[r + RADIUS]) * (1.0 + grow * age)
+        if size > 0.0 && d > 0.0 {
+            j = particlebillow.count(out)
+            particlebillow.puff(mut out, pathVec(rows, r), size, d, motionfield.foldSeed(rows[r + ID]))
+            particlebillow.setVec(mut out, j, particlebillow.ROLL, vec.mul(pathVec(rows, r + WHIRL), age * turn))
+            particlebillow.setVec(mut out, j, particlebillow.STRETCH, vec.mul(pathVec(rows, r + VELOCITY), long))
+            particlebillow.set(mut out, j, particlebillow.AGE, u)
+        }
+    }
+}
+
+// Identity -----------------------------------------------------------------------
+
+fn putReals(mut h: byteVector, e: vector, from: u64, n: u64) {
+    for i in from..from + n { seqhash.putF64(mut h, fromBits(e[i])) }
+}
+
+// Feed an emitter and the fields it uses into a digest.
+fn hash(e: vector, f: vector, mut h: byteVector) {
+    seqhash.putText(mut h, "Emitter")
+    at = 0
+    while at < e.len {
+        seqhash.putU64(mut h, e[at + BURSTS])
+        for i in 0..e[at + BURSTS] {
+            b = at + STREAM + i * BURST
+            s = b + THROWN
+            seqhash.putI64(mut h, i64(e[b]))
+            putReals(mut h, e, b + PLACE, 9)
+            seqhash.putU64(mut h, e[s + COUNT])
+            putReals(mut h, e, s + SPEED, 3)
+            seqhash.putBool(mut h, e[s + AIMED] != 0)
+            putReals(mut h, e, s + DIRECTION, SEED - DIRECTION)
+            seqhash.putU64(mut h, e[s + SEED])
+        }
+        seqhash.putU64(mut h, e[at + FORCES])
+        for i in 0..e[at + FORCES] {
+            r = at + STREAM + e[at + BURSTS] * BURST + i * FORCE
+            seqhash.putU64(mut h, e[r])
+            match Force(e[r]) {
+                Gravity { putReals(mut h, e, r + 1, 3) }
+                Drag { putReals(mut h, e, r + 1, 1) }
+                Wind { motionfield.put(mut h, f, e[r + 1]) }
+                Buoyancy { putReals(mut h, e, r + 1, 4) }
+                Floor { putReals(mut h, e, r + 1, 3) }
+                Solid {
+                    shape = array(rigidshape.WORDS)
+                    for k in 0..rigidshape.WORDS { shape[k] = e[r + 1 + k] }
+                    rigidshape.hash(shape, mut h)
+                    if shape[0] == u64(rigidshape.Solid.Field) { motionfield.put(mut h, f, u64(fromBits(shape[rigidshape.SIZE]))) }
+                }
+            }
+        }
+        seqhash.putU64(mut h, e[at + LOOP])
+        at = at + e[at + LONG]
+    }
+}

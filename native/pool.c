@@ -11,9 +11,11 @@
 #include <poll.h>
 #include <signal.h>
 #include <spawn.h>
+#include <stdatomic.h>
 #include <stdbool.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -41,6 +43,9 @@ vx_buffer vx_ext_hostProgramFile(void) {
     if (_NSGetExecutablePath(path, &size)) return (vx_buffer){calloc(1, 1), 0};
     return vx_ext_hostRead(path);
 }
+
+// Vela gives "" for an empty argument and for one that is missing.
+uint64_t vx_ext_hostArgs(void) { return (uint64_t)*_NSGetArgc(); }
 
 // Two pipes: 0 and 1 carry frames to this process, 2 and 3 carry orders to the
 // worker. All four numbers are clear of those that a started worker gets.
@@ -293,6 +298,103 @@ vx_buffer vx_ext_hostWorkerNext(uint64_t lane) {
 void vx_ext_hostWorkersEnd(void) {
     for (int i = 0; i < used; i++)
         if (lanes[i].fd >= 0) hang_up(&lanes[i]);
+}
+
+// A crew: forks that claim the rows of one picture and leave them in memory that
+// all of them share. A lane above carries whole frames through a pipe instead.
+typedef struct {
+    _Atomic uint64_t next;
+    uint64_t rows, block, span;
+    uint8_t owner[];
+} Board;
+
+typedef struct {
+    Board *board;
+    uint64_t *results;
+    size_t bytes;
+    uint64_t first, stop, at, end;
+    int own, count;
+    pid_t pids[LANES];
+} Crew;
+
+// Rows from `first` up to `stop`, of which each process returns `span` words. Zero
+// when there is no memory. One process alone needs no copy, so it gets no results.
+uint64_t vx_ext_hostCrew(uint64_t jobs, uint64_t first, uint64_t stop, uint64_t span) {
+    uint64_t rows = stop > first ? stop - first : 0;
+    if (jobs > LANES) jobs = LANES;
+    if (jobs > rows) jobs = rows;
+    if (jobs < 1) jobs = 1;
+    size_t page = (size_t)getpagesize(), top = (sizeof(Board) + rows + page - 1) / page * page;
+    uint64_t size = 0;
+    if (jobs > 1 && (__builtin_mul_overflow(rows, span, &size) || size > 1ull << 40)) return 0;
+    Crew *c = calloc(1, sizeof *c);
+    if (!c) return 0;
+    *c = (Crew){.first = first, .stop = stop, .count = 1, .bytes = top + size * 8};
+    c->board = mmap(NULL, c->bytes, PROT_READ | PROT_WRITE, MAP_ANON | MAP_SHARED, -1, 0);
+    if (c->board == MAP_FAILED) {
+        free(c);
+        return 0;
+    }
+    // Small blocks share uneven work well. Neighboring rows also share pages.
+    uint64_t block = rows / (jobs * 8);
+    c->board->rows = rows;
+    c->board->block = jobs == 1 ? rows + 1 : block ? block : 1;
+    c->board->span = span;
+    c->results = (uint64_t *)((uint8_t *)c->board + top);
+    if (jobs > 1) fflush(NULL);
+    for (int i = 1; i < (int)jobs; i++) {
+        pid_t pid = fork();
+        if (pid == 0) {
+            c->own = i;
+            return (uint64_t)(uintptr_t)c;
+        }
+        // Without another process the others do its rows.
+        if (pid > 0) c->pids[c->count++] = pid;
+    }
+    return (uint64_t)(uintptr_t)c;
+}
+
+// The next row for this process, or `stop` when none is left.
+uint64_t vx_ext_hostCrewRow(uint64_t id) {
+    Crew *c = (Crew *)(uintptr_t)id;
+    if (c->at == c->end) {
+        Board *b = c->board;
+        uint64_t k = atomic_fetch_add(&b->next, b->block);
+        if (k >= b->rows) return c->stop;
+        uint64_t n = b->rows - k < b->block ? b->rows - k : b->block;
+        memset(b->owner + k, c->own, n);
+        c->at = c->first + k;
+        c->end = c->at + n;
+    }
+    return c->at++;
+}
+
+// Row y stands at base + y * stride of the data. Workers leave their rows and end
+// here. The first process gets 1 with all rows in place, 0 when a worker failed and
+// 2 when the rows do not fit in the data.
+uint64_t vx_ext_hostCrewJoin(uint64_t id, uint64_t *data, uint64_t len, uint64_t base, uint64_t stride) {
+    Crew *c = (Crew *)(uintptr_t)id;
+    Board *b = c->board;
+    uint64_t end = 0, result = 1;
+    if (b->rows && (__builtin_mul_overflow(c->stop - 1, stride, &end) || __builtin_add_overflow(end, base, &end) ||
+                    __builtin_add_overflow(end, b->span, &end) || end > len)) result = 2;
+    if (c->own) {
+        for (uint64_t k = 0; k < b->rows && result == 1; k++)
+            if (b->owner[k] == c->own) memcpy(c->results + k * b->span, data + base + (c->first + k) * stride, b->span * 8);
+        _exit(result == 1 ? 0 : 1);
+    }
+    bool good = true;
+    for (int i = 1; i < c->count; i++) {
+        int status = 1;
+        while (waitpid(c->pids[i], &status, 0) < 0 && errno == EINTR) {}
+        if (status) good = false;
+    }
+    if (result == 1 && !good) result = 0;
+    for (uint64_t k = 0; k < b->rows && result == 1; k++)
+        if (b->owner[k]) memcpy(data + base + (c->first + k) * stride, c->results + k * b->span, b->span * 8);
+    munmap(b, c->bytes);
+    free(c);
+    return result;
 }
 
 // A few words that one part of this process leaves for another. See gpu.vel.

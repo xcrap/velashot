@@ -1,0 +1,673 @@
+// Stateless particles: every one is a pure function of the seed, its index and
+// the time, so any frame can be drawn first and always comes out the same.
+//
+// A system is a u64[] from `system`, whose words are named below. `window`
+// finds the only indices that could still be alive, in constant time. `fill`
+// writes the living ones into a Cloud (see `cloud`), and pieces of the window
+// give the same bits as the whole.
+//
+// Lengths are points for sprites and metres for solids, times nanoseconds,
+// speeds per second. A bad spatial number counts as zero and a large one stops
+// at 10^12.
+import color
+import num
+import random
+import vec
+
+const SECOND = 1000000000
+const LIMIT = 1000000000000.0
+
+// System words -------------------------------------------------------------
+// Ports src/sim/particles/system.blood.
+
+enum Shape { Point, Line, Box, Shell, Ball }
+
+const SEED = 0
+const START = 1
+// Particles born at once at START. The stream follows one period later.
+const BURST = 2
+// Whole births per second, up to 100 million.
+const RATE = 3
+// The longest life in nanoseconds. Zero turns the system off.
+const LIFE = 4
+// Shortens lives evenly by up to this fraction.
+const LIFE_RANDOM = 5
+const SHAPE = 6
+// The end of a line, the half sizes of a box or the radius of a ball.
+const EXTENT = 7
+const ORIGIN = 10
+// Moves the source. Particles do not inherit this velocity.
+const DRIFT = 13
+const DIRECTION = 16
+// Half angle of an even cone around DIRECTION, 0 to 180 degrees.
+const SPREAD = 19
+const SPEED = 20
+const SPEED_RANDOM = 21
+const GRAVITY = 22
+const DRAG = 25
+// Curves over life: start, middle, end and the place of the middle.
+const SIZE = 26
+const OPACITY = 30
+const ROTATION = 34
+// Three colours of four numbers and the place of the middle one.
+const TINT = 38
+// A trail of the velocity times this many seconds.
+const STREAK = 51
+const COUNT = 52
+const STOPS = 53
+const FLOOR = 69
+const VARIATION = 73
+const FIELDS = 77
+const WORDS = 205
+const MOST_STOPS = 16
+const FIELD_WORDS = 8
+
+// Plan words after the cleaned system.
+const SHORTEN = 205
+const TANGENT = 206
+const BITANGENT = 209
+const CAP = 212
+const PLAN_WORDS = 213
+
+// Item words ---------------------------------------------------------------
+// A cloud from `cloud` starts with eight words: the count, ITEM and zeros.
+// Each item then holds its position, radius and id like every Cloud, and:
+
+const CLOUD_HEAD = 8
+const RADIUS = 3
+const ID = 4
+const VELOCITY = 5
+// Clockwise degrees.
+const TURN = 8
+// Linear colour already multiplied by its alpha.
+const INK = 9
+const AGE_S = 13
+const LIFE_S = 14
+const ITEM = 15
+
+struct Range {
+    first: u64
+    end: u64
+}
+
+fn finite(x: f64) -> bool {
+    return (floatBits(x) >> 52) & 0x7FF != 0x7FF
+}
+
+fn bound(x: f64, low: f64, high: f64) -> f64 {
+    if !finite(x) { return 0.0 }
+    if x < low { return low }
+    if x > high { return high }
+    return x
+}
+
+fn set(mut s: u64[], at: u64, x: f64) {
+    s[at] = floatBits(x)
+}
+
+fn real(s: u64[], at: u64) -> f64 {
+    return fromBits(s[at])
+}
+
+fn curve(mut s: u64[], at: u64, start: f64, mid: f64, end: f64, midAt: f64) {
+    s[at] = floatBits(start)
+    s[at + 1] = floatBits(mid)
+    s[at + 2] = floatBits(end)
+    s[at + 3] = floatBits(midAt)
+}
+
+fn flat(mut s: u64[], at: u64, x: f64) {
+    curve(mut s, at, x, x, x, 0.5)
+}
+
+// One of the three colours over life. The alpha multiplies OPACITY.
+fn tint(mut s: u64[], stop: u64, c: color.Rgb, alpha: f64) {
+    at = TINT + stop * 4
+    s[at] = floatBits(c.r)
+    s[at + 1] = floatBits(c.g)
+    s[at + 2] = floatBits(c.b)
+    s[at + 3] = floatBits(alpha)
+}
+
+fn flatTint(mut s: u64[], c: color.Rgb, alpha: f64) {
+    for i in 0..3 { tint(mut s, i, c, alpha) }
+}
+
+fn shape(mut s: u64[], kind: Shape, extent: vec.V3) {
+    s[SHAPE] = u64(kind)
+    vec.store(mut s, EXTENT, extent)
+}
+
+// White points of size one that live one second, with nothing emitted yet.
+fn system(seed: u64) -> u64[] {
+    s = array(WORDS)
+    s[SEED] = seed
+    s[LIFE] = SECOND
+    vec.store(mut s, DIRECTION, vec.V3(0.0, -1.0, 0.0))
+    flat(mut s, SIZE, 1.0)
+    flat(mut s, OPACITY, 1.0)
+    flat(mut s, ROTATION, 0.0)
+    flatTint(mut s, color.Rgb(1.0, 1.0, 1.0), 1.0)
+    set(mut s, TINT + 12, 0.5)
+    return move s
+}
+
+// Births -------------------------------------------------------------------
+
+fn rateOf(s: u64[]) -> u64 {
+    r = s[RATE]
+    if r > 100000000 { return 100000000 }
+    return r
+}
+
+// Birth n of the stream is at floor(n * 10^9 / rate). This counts the births
+// up to and including t, exactly even at the last nanosecond.
+fn born(t: u64, rate: u64, burst: u64) -> u64 {
+    if rate == 0 { return burst }
+    return burst + (t / SECOND) * rate + ((t % SECOND + 1) * rate - 1) / SECOND
+}
+
+// The indices that can be alive at t, from first up to but without end.
+fn window(s: u64[], t: u64) -> Range {
+    start = s[START]
+    life = s[LIFE]
+    if t < start || life == 0 { return Range(0, 0) }
+    age = t - start
+    rate = rateOf(s)
+    first = 0
+    if age >= life { first = born(age - life, rate, s[BURST]) }
+    return Range(first, born(age, rate, s[BURST]))
+}
+
+// Plan ---------------------------------------------------------------------
+
+fn boundVec(v: vec.V3) -> vec.V3 {
+    return vec.V3(bound(v.x, 0.0 - LIMIT, LIMIT), bound(v.y, 0.0 - LIMIT, LIMIT), bound(v.z, 0.0 - LIMIT, LIMIT))
+}
+
+fn unitOrUp(v: vec.V3) -> vec.V3 {
+    n = vec.length(v)
+    if n > 0.0 { return vec.mul(v, 1.0 / n) }
+    return vec.V3(0.0, -1.0, 0.0)
+}
+
+fn knot(t: f64) -> f64 {
+    if t > 0.0 && t < 1.0 { return t }
+    return 0.5
+}
+
+fn unit01(x: f64) -> f64 {
+    return bound(x, 0.0, 1.0)
+}
+
+fn cleanCurve(mut p: u64[], at: u64, low: f64, high: f64) {
+    for i in at..at + 3 { p[i] = floatBits(bound(fromBits(p[i]), low, high)) }
+    p[at + 3] = floatBits(knot(fromBits(p[at + 3])))
+}
+
+// A checked copy of a system with what every particle shares.
+fn plan(s: u64[]) -> u64[] {
+    p = array(PLAN_WORDS)
+    for i in 0..WORDS { p[i] = s[i] }
+    p[RATE] = rateOf(s)
+    vec.store(mut p, EXTENT, boundVec(vec.load(s, EXTENT)))
+    kind = Shape(s[SHAPE])
+    if kind == Shape.Shell || kind == Shape.Ball { set(mut p, EXTENT, bound(real(s, EXTENT), 0.0, LIMIT)) }
+    vec.store(mut p, ORIGIN, boundVec(vec.load(s, ORIGIN)))
+    vec.store(mut p, DRIFT, boundVec(vec.load(s, DRIFT)))
+    w = unitOrUp(boundVec(vec.load(s, DIRECTION)))
+    vec.store(mut p, DIRECTION, w)
+    set(mut p, SPEED, bound(real(s, SPEED), 0.0, LIMIT))
+    set(mut p, SPEED_RANDOM, unit01(real(s, SPEED_RANDOM)))
+    vec.store(mut p, GRAVITY, boundVec(vec.load(s, GRAVITY)))
+    set(mut p, DRAG, bound(real(s, DRAG), 0.0, LIMIT))
+    cleanCurve(mut p, SIZE, 0.0, LIMIT)
+    cleanCurve(mut p, OPACITY, 0.0, 1.0)
+    cleanCurve(mut p, ROTATION, 0.0 - LIMIT, LIMIT)
+    for i in 0..3 {
+        at = TINT + i * 4
+        for k in at..at + 3 { set(mut p, k, bound(real(s, k), 0.0, 65504.0)) }
+        set(mut p, at + 3, unit01(real(s, at + 3)))
+    }
+    set(mut p, TINT + 12, knot(real(s, TINT + 12)))
+    streak = real(s, STREAK)
+    if !finite(streak) || streak < 0.0 { streak = 0.0 }
+    if streak > 60.0 { streak = 60.0 }
+    set(mut p, STREAK, streak)
+    u = unitOrUp(vec.V3(0.0, 0.0 - w.z, w.y))
+    if num.abs(w.z) < 0.9 { u = unitOrUp(vec.V3(0.0 - w.y, w.x, 0.0)) }
+    vec.store(mut p, TANGENT, u)
+    vec.store(mut p, BITANGENT, vec.cross(w, u))
+    h = num.sin(bound(real(s, SPREAD), 0.0, 180.0) * (num.pi() / 360.0))
+    set(mut p, CAP, 2.0 * h * h)
+    life = s[LIFE]
+    shorten = u64(f64(life) * unit01(real(s, LIFE_RANDOM)))
+    if shorten > life { shorten = life }
+    p[SHORTEN] = shorten
+    return move p
+}
+
+// One particle -------------------------------------------------------------
+// Each property reads its own numbered draw, so a new shape changes no life.
+
+fn high24(w: u64) -> f64 {
+    return f64(w >> 40) * 0.000000059604644775390625
+}
+
+fn low24(w: u64) -> f64 {
+    return f64(w & 0xFFFFFF) * 0.000000059604644775390625
+}
+
+// The upper word of a 128-bit product.
+fn mulHigh(a: u64, b: u64) -> u64 {
+    al = a & 0xFFFFFFFF
+    ah = a >> 32
+    bl = b & 0xFFFFFFFF
+    bh = b >> 32
+    low = al * bl
+    mid = ah * bl + (low >> 32)
+    mid2 = al * bh + (mid & 0xFFFFFFFF)
+    return ah * bh + (mid >> 32) + (mid2 >> 32)
+}
+
+// A point on a cap of the unit ball, even by height. Height 2 is all of it.
+fn cap(w: u64, height: f64) -> vec.V3 {
+    d = height * high24(w)
+    r = sqrt(d * (2.0 - d))
+    a = num.tau() * low24(w)
+    return vec.V3(r * num.cos(a), r * num.sin(a), 1.0 - d)
+}
+
+fn offset(kind: Shape, extent: vec.V3, key: u64) -> vec.V3 {
+    if kind == Shape.Point { return vec.V3(0.0, 0.0, 0.0) }
+    w = random.word(key, 0)
+    if kind == Shape.Line { return vec.mul(extent, high24(w)) }
+    if kind == Shape.Box {
+        z = random.word(key, 1)
+        return vec.V3(extent.x * (2.0 * high24(w) - 1.0), extent.y * (2.0 * low24(w) - 1.0), extent.z * (2.0 * high24(z) - 1.0))
+    }
+    r = extent.x
+    if kind == Shape.Ball { r = r * color.cbrt(high24(random.word(key, 1))) }
+    return vec.mul(cap(w, 2.0), r)
+}
+
+fn launch(p: u64[], key: u64) -> vec.V3 {
+    speed = real(p, SPEED)
+    wide = real(p, SPEED_RANDOM)
+    if wide > 0.0 { speed = speed * (1.0 + wide * (2.0 * high24(random.word(key, 2)) - 1.0)) }
+    w = vec.load(p, DIRECTION)
+    height = real(p, CAP)
+    if height == 0.0 { return vec.mul(w, speed) }
+    d = cap(random.word(key, 3), height)
+    u = vec.load(p, TANGENT)
+    v = vec.load(p, BITANGENT)
+    return vec.V3((w.x * d.z + u.x * d.x + v.x * d.y) * speed, (w.y * d.z + u.y * d.x + v.y * d.y) * speed, (w.z * d.z + u.z * d.x + v.z * d.y) * speed)
+}
+
+struct Motion {
+    a: f64
+    b: f64
+    decay: f64
+}
+
+// Solves v' = g - k v. The position gains a * v0 + b * g and the velocity
+// becomes decay * v0 + a * g. Near k t = 0 a series keeps the free flight.
+fn integrals(t: f64, k: f64) -> Motion {
+    z = k * t
+    if z < 0.001 {
+        near = t * t * (0.5 - z * (1.0 / 6.0 - z / 24.0))
+        first = t - k * near
+        return Motion(first, near, 1.0 - k * first)
+    }
+    decay = num.exp(0.0 - z)
+    a = (1.0 - decay) / k
+    return Motion(a, (t - a) / k, decay)
+}
+
+fn curveAt(p: u64[], at: u64, u: f64) -> f64 {
+    mid = real(p, at + 1)
+    place = real(p, at + 3)
+    if u < place {
+        start = real(p, at)
+        return start + (mid - start) * (u / place)
+    }
+    return mid + (real(p, at + 2) - mid) * ((u - place) / (1.0 - place))
+}
+
+fn at4(p: u64[], a: u64, b: u64, u: f64) -> f64 {
+    x = fromBits(p[a])
+    return x + (fromBits(p[b]) - x) * u
+}
+
+// Write particle `index` at the time t after START as item `slot` of a cloud.
+// Gives false, writing nothing, when it has died.
+fn sample(p: u64[], index: u64, t: u64, slot: u64, mut out: u64[]) -> bool {
+    birth = 0
+    burst = p[BURST]
+    if index >= burst {
+        n = index - burst + 1
+        rate = p[RATE]
+        birth = (n / rate) * SECOND + ((n % rate) * SECOND) / rate
+    }
+    age = t - birth
+    key = random.word(p[SEED], index)
+    life = p[LIFE] - mulHigh(key, p[SHORTEN])
+    if age >= life { return false }
+    u = f64(age) / f64(life)
+    ageS = f64(age) * 1.0e-9
+    birthS = f64(birth) * 1.0e-9
+    o = offset(Shape(p[SHAPE]), vec.load(p, EXTENT), key)
+    ox = fromBits(p[ORIGIN]) + fromBits(p[DRIFT]) * birthS + o.x
+    oy = fromBits(p[ORIGIN + 1]) + fromBits(p[DRIFT + 1]) * birthS + o.y
+    oz = fromBits(p[ORIGIN + 2]) + fromBits(p[DRIFT + 2]) * birthS + o.z
+    v0 = launch(p, key)
+    m = integrals(ageS, real(p, DRAG))
+    g = vec.load(p, GRAVITY)
+    size = curveAt(p, SIZE, u)
+    at = CLOUD_HEAD + slot * ITEM
+    out[at] = floatBits(ox + v0.x * m.a + g.x * m.b)
+    out[at + 1] = floatBits(oy + v0.y * m.a + g.y * m.b)
+    out[at + 2] = floatBits(oz + v0.z * m.a + g.z * m.b)
+    out[at + RADIUS] = floatBits(size * 0.5)
+    out[at + ID] = index
+    out[at + VELOCITY] = floatBits(v0.x * m.decay + g.x * m.a)
+    out[at + VELOCITY + 1] = floatBits(v0.y * m.decay + g.y * m.a)
+    out[at + VELOCITY + 2] = floatBits(v0.z * m.decay + g.z * m.a)
+    if p[COUNT] > 0 { fly(p, p[START] + t, age, key, ox, oy, v0.x, v0.y, size, at, mut out) }
+    out[at + TURN] = floatBits(curveAt(p, ROTATION, u))
+    from = TINT
+    to = TINT + 4
+    place = real(p, TINT + 12)
+    k = 0.0
+    if u < place {
+        k = u / place
+    } else {
+        from = TINT + 4
+        to = TINT + 8
+        k = (u - place) / (1.0 - place)
+    }
+    alpha = at4(p, from + 3, to + 3, k) * curveAt(p, OPACITY, u)
+    for c in 0..3 { out[at + INK + c] = floatBits(at4(p, from + c, to + c, k) * alpha) }
+    out[at + INK + 3] = floatBits(alpha)
+    out[at + AGE_S] = floatBits(ageS)
+    out[at + LIFE_S] = floatBits(f64(life) * 1.0e-9)
+    return true
+}
+
+// Room for n particles, with none in it.
+fn cloud(n: u64) -> u64[] {
+    c = array(CLOUD_HEAD + n * ITEM)
+    c[1] = ITEM
+    return move c
+}
+
+// Put the living particles of a range of indices into a cloud, in order, and
+// give their number. A cloud without room for every candidate stays as it was.
+fn fillRange(s: u64[], t: u64, range: Range, mut out: u64[]) -> Result<u64> {
+    w = window(s, t)
+    first = w.first
+    if range.first > first { first = range.first }
+    end = w.end
+    if range.end < end { end = range.end }
+    if first >= end {
+        out[0] = 0
+        return success(0)
+    }
+    room = (out.len - CLOUD_HEAD) / ITEM
+    if end - first > room {
+        return failure("particle.fill needs room for " + text(end - first) + " particles and has " + text(room))
+    }
+    p = plan(s)
+    n = 0
+    for i in first..end {
+        if sample(p, i, t - s[START], n, mut out) { n = n + 1 }
+    }
+    out[0] = n
+    out[1] = ITEM
+    return success(n)
+}
+
+fn fill(s: u64[], t: u64, mut out: u64[]) -> Result<u64> {
+    return fillRange(s, t, Range(0, 0xFFFFFFFFFFFFFFFF), mut out)
+}
+
+// Every living particle in a new cloud.
+fn at(s: u64[], t: u64) -> u64[] {
+    w = window(s, t)
+    out = cloud(w.end - w.first)
+    r = fill(s, t, mut out)
+    if !r.ok { fail(r.error) }
+    return move out
+}
+
+// One particle as the only item of a cloud, or false when it is not alive.
+fn one(s: u64[], index: u64, t: u64, mut out: u64[]) -> bool {
+    w = window(s, t)
+    out[0] = 0
+    if index < w.first || index >= w.end { return false }
+    p = plan(s)
+    if !sample(p, index, t - s[START], 0, mut out) { return false }
+    out[0] = 1
+    out[1] = ITEM
+    return true
+}
+
+// Forces -------------------------------------------------------------------
+// Ports src/sim/particles/forces.blood and the force program of
+// src/stage/particles_draw.blood. Up to 16 spans of constant gravity, wind and
+// drag at absolute times move particles in the plane of the picture, and a
+// floor line stops them. Each particle runs its own whole path, so nothing
+// carries over from one frame to the next.
+
+struct Force {
+    gravityX: f64
+    gravityY: f64
+    windX: f64
+    windY: f64
+    drag: f64
+    bounceDamping: f64
+    friction: f64
+    frictionRandom: f64
+}
+
+// Add a span of constant force from `start`, which must follow the last one.
+// The first starts at zero.
+fn force(mut s: u64[], start: u64, f: Force) -> Result<bool> {
+    n = s[COUNT]
+    if n >= MOST_STOPS { return failure("a particle system holds at most 16 force spans") }
+    if n == 0 && start != 0 { return failure("the first force span must start at 0") }
+    if n > 0 && start <= s[STOPS + n - 1] { return failure("force spans must come in order of time") }
+    if !(finite(f.gravityX) && finite(f.gravityY) && finite(f.windX) && finite(f.windY)) { return failure("a force must be finite") }
+    if !(finite(f.bounceDamping) && finite(f.friction) && finite(f.frictionRandom)) { return failure("a force must be finite") }
+    if !(f.drag >= 0.0 && f.drag <= 1000.0) { return failure("the drag of a force must be between 0 and 1000") }
+    s[STOPS + n] = start
+    at = FIELDS + n * FIELD_WORDS
+    s[at] = floatBits(f.gravityX)
+    s[at + 1] = floatBits(f.gravityY)
+    s[at + 2] = floatBits(f.windX)
+    s[at + 3] = floatBits(f.windY)
+    s[at + 4] = floatBits(f.drag)
+    s[at + 5] = floatBits(f.bounceDamping)
+    s[at + 6] = floatBits(f.friction)
+    s[at + 7] = floatBits(f.frictionRandom)
+    s[COUNT] = n + 1
+    return success(true)
+}
+
+// A floor line: particles stay where nx * x + ny * y >= d.
+fn floorLine(mut s: u64[], nx: f64, ny: f64, d: f64) -> Result<bool> {
+    size = nx * nx + ny * ny
+    if !finite(size) || !finite(d) || size <= 0.0 { return failure("the normal of a floor line must be finite and not zero") }
+    n = sqrt(size)
+    s[FLOOR] = floatBits(nx / n)
+    s[FLOOR + 1] = floatBits(ny / n)
+    s[FLOOR + 2] = floatBits(d / n)
+    s[FLOOR + 3] = 1
+    return success(true)
+}
+
+fn moveFloor(mut s: u64[], dx: f64, dy: f64) {
+    if s[FLOOR + 3] != 0 {
+        set(mut s, FLOOR + 2, real(s, FLOOR + 2) + dx * real(s, FLOOR) + dy * real(s, FLOOR + 1))
+    }
+}
+
+// How far gravity, wind, drag and bounce damping vary from one particle to
+// the next, each from 0 to 1.
+fn vary(mut s: u64[], gravity: f64, wind: f64, drag: f64, bounce: f64) -> Result<bool> {
+    if !(gravity >= 0.0 && gravity <= 1.0 && wind >= 0.0 && wind <= 1.0) { return failure("a force variation must be between 0 and 1") }
+    if !(drag >= 0.0 && drag <= 1.0 && bounce >= 0.0 && bounce <= 1.0) { return failure("a force variation must be between 0 and 1") }
+    set(mut s, VARIATION, gravity)
+    set(mut s, VARIATION + 1, wind)
+    set(mut s, VARIATION + 2, drag)
+    set(mut s, VARIATION + 3, bounce)
+    return success(true)
+}
+
+// Along the floor and above it.
+struct Flight {
+    x: f64
+    h: f64
+    vx: f64
+    vh: f64
+    hits: u64
+}
+
+fn advance(f: Flight, a: f64, g: f64, drag: f64, dt: f64) -> Flight {
+    m = integrals(dt, drag)
+    return Flight(f.x + f.vx * m.a + a * m.b, f.h + f.vh * m.a + g * m.b, f.vx * m.decay + a * m.a, f.vh * m.decay + g * m.a, f.hits)
+}
+
+// When a flight that turns back stops rising.
+fn turning(speed: f64, g: f64, drag: f64) -> f64 {
+    t = 0.0 - speed / g
+    z = t * drag
+    if z < 1.0e-5 { return t * (1.0 - z * (0.5 - z / 3.0)) }
+    return num.log(1.0 + z) / drag
+}
+
+// The first touch on the way down, or -1. An updraft may lift both ends above
+// the floor even when the path between them went through it.
+fn touch(h: f64, speed: f64, g: f64, drag: f64, dt: f64) -> f64 {
+    if h == 0.0 && speed < 0.0 { return 0.0 }
+    if speed >= 0.0 && g >= 0.0 { return -1.0 }
+    high = dt
+    if g > 0.0 { high = num.min(dt, turning(speed, g, drag)) }
+    m = integrals(high, drag)
+    if h + speed * m.a + g * m.b > 0.0 { return -1.0 }
+    if drag == 0.0 {
+        w = sqrt(num.max(0.0, speed * speed - 2.0 * g * h))
+        a = 2.0 * h / num.max(1.0e-30, w - speed)
+        if speed > 0.0 { a = (speed + w) / (0.0 - g) }
+        return num.min(a, high)
+    }
+    low = 0.0
+    if speed > 0.0 { low = turning(speed, g, drag) }
+    if low >= high { return -1.0 }
+    // Newton inside the bracket, halving it where the slope flattens.
+    t = high
+    for i in 0..36 {
+        n = integrals(t, drag)
+        gap = h + speed * n.a + g * n.b
+        if num.abs(gap) < 1.0e-10 || high - low < 1.0e-11 { return t }
+        if gap > 0.0 { low = t } else { high = t }
+        slope = speed * n.decay + g * n.a
+        next = high
+        if slope < 0.0 { next = t - gap / slope }
+        if next > low && next < high { t = next } else { t = (low + high) * 0.5 }
+    }
+    return t
+}
+
+fn collide(start: Flight, tangent: f64, g: f64, drag: f64, slide: f64, rebound: f64, duration: f64) -> Flight {
+    f = start
+    dt = duration
+    for i in 0..12 {
+        if dt <= 0.0 { return f }
+        if f.h == 0.0 && f.vh == 0.0 && g <= 0.0 { return advance(f, tangent, 0.0, drag, dt) }
+        t = touch(f.h, f.vh, g, drag, dt)
+        if t < 0.0 {
+            f = advance(f, tangent, g, drag, dt)
+            f.h = num.max(0.0, f.h)
+            return f
+        }
+        f = advance(f, tangent, g, drag, t)
+        f.h = 0.0
+        f.vx = f.vx * slide
+        f.vh = num.max(0.0, 0.0 - f.vh) * rebound
+        f.hits = f.hits + 1
+        // Rest after 12 hits or a rise below a thousandth of a point.
+        if f.hits >= 12 || f.vh * f.vh <= 0.0 - 0.002 * g { f.vh = 0.0 }
+        dt = dt - t
+        if f.vh == 0.0 { return advance(f, tangent, num.max(0.0, g), drag, dt) }
+    }
+    return f
+}
+
+fn varied(amount: f64, draw: f64) -> f64 {
+    return 1.0 + amount * (2.0 * draw - 1.0)
+}
+
+// Run the forces on one point and keep it and its trail above the floor. Depth
+// keeps the free motion. `stamp` is the absolute time.
+fn fly(p: u64[], stamp: u64, age: u64, key: u64, ox: f64, oy: f64, vx: f64, vy: f64, size: f64, out0: u64, mut out: u64[]) {
+    solid = p[FLOOR + 3] != 0
+    nx = 0.0
+    ny = 1.0
+    d = 0.0
+    if solid {
+        nx = real(p, FLOOR)
+        ny = real(p, FLOOR + 1)
+        d = real(p, FLOOR + 2)
+    }
+    tx = ny
+    ty = 0.0 - nx
+    if solid {
+        tx = 0.0 - ny
+        ty = nx
+    }
+    f = Flight(ox * tx + oy * ty, ox * nx + oy * ny - d, vx * tx + vy * ty, vx * nx + vy * ny, 0)
+    if solid && f.h < 0.0 { f.h = 0.0 }
+    x = random.word(key, 4)
+    y = random.word(key, 5)
+    gravity = varied(real(p, VARIATION), high24(x))
+    wind = varied(real(p, VARIATION + 1), low24(x))
+    drag = varied(real(p, VARIATION + 2), high24(y))
+    loss = varied(real(p, VARIATION + 3), low24(y))
+    slip = high24(random.word(key, 6))
+    now = stamp - age
+    n = p[COUNT]
+    for i in 0..n {
+        until = stamp
+        if i + 1 < n && p[STOPS + i + 1] < stamp { until = p[STOPS + i + 1] }
+        if now < stamp && until > now {
+            dt = f64(until - now) * 1.0e-9
+            at = FIELDS + i * FIELD_WORDS
+            ax = real(p, at) * gravity + real(p, at + 2) * wind
+            ay = real(p, at + 1) * gravity + real(p, at + 3) * wind
+            k = real(p, at + 4) * drag
+            if solid {
+                friction = num.clamp01(real(p, at + 6) * varied(real(p, at + 7), slip))
+                bounce = 1.0 - num.clamp01(real(p, at + 5) * loss)
+                f = collide(f, tx * ax + ty * ay, nx * ax + ny * ay, k, 1.0 - friction, bounce, dt)
+            } else {
+                f = advance(f, tx * ax + ty * ay, nx * ax + ny * ay, k, dt)
+            }
+            now = until
+        }
+    }
+    if solid {
+        radius = size * 0.5
+        gap = num.max(0.0, f.h - radius)
+        f.h = radius + gap
+        tail = f.vh * real(p, STREAK)
+        if tail > gap {
+            f.vx = f.vx * (gap / tail)
+            f.vh = f.vh * (gap / tail)
+        }
+    }
+    out[out0] = floatBits(tx * f.x + nx * (f.h + d))
+    out[out0 + 1] = floatBits(ty * f.x + ny * (f.h + d))
+    out[out0 + VELOCITY] = floatBits(tx * f.vx + nx * f.vh)
+    out[out0 + VELOCITY + 1] = floatBits(ty * f.vx + ny * f.vh)
+}
