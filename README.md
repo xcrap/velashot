@@ -214,4 +214,4 @@ Without names it runs all tests, which takes long: there are hundreds. Each test
 
 ## License
 
-MIT, as Bloodshot and Blood. Their notices are in [LICENSE.bloodshot](LICENSE.bloodshot) and [LICENSE.blood](LICENSE.blood). The fonts in `fonts/` are under the SIL Open Font License, with the notices beside them. [LICENSE.third-party.md](LICENSE.third-party.md) covers other work that came with Bloodshot, such as a table for the sheen of cloth under the Apache License 2.0.
+Velashot is available under the [MIT License](LICENSE). The original Bloodshot and Blood notices are in [LICENSE.bloodshot](LICENSE.bloodshot) and [LICENSE.blood](LICENSE.blood). The fonts in `fonts/` are under the SIL Open Font License, with the notices beside them. [LICENSE.third-party.md](LICENSE.third-party.md) covers other work that came with Bloodshot, such as a table for the sheen of cloth under the Apache License 2.0.
