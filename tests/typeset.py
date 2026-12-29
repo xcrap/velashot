@@ -54,20 +54,15 @@ for line in (stage / "out.txt").read_text().splitlines():
     orders += 1
 assert orders == 24
 
-source = pathlib.Path(__file__).parent.parent / ".upstream/bloodshot/src/stage/text/metrics.blood"
-if not source.exists():
-    print("no upstream copy to compare with")
-    sys.exit()
-words = source.read_text()
-names = {0: "REGULAR", 1: "MEDIUM", 2: "SEMIBOLD", 3: "BOLD", 5: "LIGHT"}
+widths = {}
+for line in (pathlib.Path(__file__).parent / "typeset_widths.txt").read_text().splitlines():
+    if not line.startswith("#"):
+        slot, *want = line.split()
+        widths[slot] = [float(v) for v in want]
 seen = 0
 for line in (stage / "out.txt").read_text().splitlines():
     if line.startswith("sf "):
         face, *got = line[3:].split()
-        want = []
-        for design in ("TEXT", "DISPLAY"):
-            body = re.search(r"SF_%s_%s: \[u16; 99\] = \[(.*?)\]" % (names[int(face)], design), words, re.S)
-            want += [float(v) for v in re.findall(r"\d+", body.group(1))]
-        assert [float(v) for v in got] == want, names[int(face)]
+        assert [float(v) for v in got] == widths[face], face
         seen += 1
 assert seen == 5

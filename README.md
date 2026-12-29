@@ -72,4 +72,4 @@ Copy [copper_relay.vel](copper_relay.vel) to a new name. A film passes six funct
 
 ## License
 
-MIT, like Bloodshot and Blood. Their notices are in [LICENSE.bloodshot](LICENSE.bloodshot) and [LICENSE.blood](LICENSE.blood). Waka Sans and IBM Plex Mono in `fonts/` are under the SIL Open Font License, with their notices beside them.
+MIT, like Bloodshot and Blood. Their notices are in [LICENSE.bloodshot](LICENSE.bloodshot) and [LICENSE.blood](LICENSE.blood). The fonts in `fonts/` are under the SIL Open Font License, with their notices beside them. [LICENSE.third-party.md](LICENSE.third-party.md) has the notices of other work that Bloodshot includes, such as the Apache-licensed cloth sheen table.
