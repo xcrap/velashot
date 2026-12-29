@@ -1,0 +1,851 @@
+// Gas on a sparse grid: a pool of bricks of 8 cells a side, moved by a staggered
+// solver with a density that varies. Ports src/mac/pathtrace_sparse_mac.m and
+// shaders/pathtrace_sparse_bricks, _mac and _mgpcg.metal.inc. Upstream has this
+// solver only on the GPU; here is the same scheme in doubles.
+//
+//   v = tracesmokebrick.start(128, 32, 32, 256)
+//   tracesmokebrick.activate(mut v, flags)       one flag for each page
+//   tracesmokebrick.put(mut v, tracesmokebrick.SMOKE, x, y, z, 1.0)
+//   r = tracesmokebrick.rules(h, dt)
+//   tracesmokebrick.step(mut v, r)
+//
+// Every page of the domain has a slot in the pool or none. Slots follow the order
+// of the pages. Velocity lives on the faces towards the smaller x, y and z of a
+// cell, and pressure, smoke and heat in its middle. One step moves smoke and heat
+// with a limited flux that loses nothing, moves velocity back along its path, and
+// then finds the pressure that keeps the volume:
+//
+//   the flux of a face = 2 / (density left + density right) * pressure drop
+//
+// by conjugate gradients with a V-cycle of 8, 4, 2 and 1 cells for each side of a
+// brick. A face towards a page without a slot has the pressure of `BACK`. Faces of
+// the domain are walls unless the rules open them.
+//
+// Cells of a brick are stored by color, the 256 even ones first, because a sweep
+// of the solver visits one color at a time.
+import num
+
+const NONE = 0xFFFFFFFF
+const BRICK = 512
+
+// Words of the header.
+const NX = 0
+const NY = 1
+const NZ = 2
+const BX = 3
+const BY = 4
+const BZ = 5
+const PAGES = 6
+const CAP = 7
+// How many slots are in use, the most ever, how often the pool was too small, and
+// the most that anybody asked for.
+const LIVE = 8
+const PEAK = 9
+const OVER = 10
+const WANTED = 11
+// A bit for each open face of the domain: -x, +x, -y, +y, -z, +z.
+const OPEN = 12
+// After a step: the residual against the right side, as a mean and at most, and
+// the sum of the smoke.
+const RESIDUAL = 13
+const WORST = 14
+const MASS = 15
+// Places of the tables: the slot of each page, the page of each slot, the pressure
+// outside each page, and the next brick across six faces of each slot.
+const PAGE = 16
+const HOME = 17
+const BACK = 18
+const NEXT = 19
+// Places for each of the four levels: neighbors (6 a cell), coefficients (4),
+// the unknown, the right side, then the parent of each cell of a brick.
+const NEAR = 20
+const FACES = 24
+const GUESS = 28
+const RIGHT = 32
+const PARENT = 36
+// Where the fields start, and x, y and z of each cell of a brick.
+const FIELDS = 40
+const SPOT = 41
+// Where the words of another solver start, for `startWith`.
+const EXTRA = 42
+const HEAD = 48
+
+// Fields, one number a cell.
+const U = 0
+const V = 1
+const W = 2
+const U1 = 3
+const V1 = 4
+const W1 = 5
+const SMOKE = 6
+const WARM = 7
+const SMOKE1 = 8
+const WARM1 = 9
+const PHI = 10
+const RHS = 11
+const P = 12
+const AP = 13
+const CU = 14
+const CV = 15
+const CW = 16
+const COUNT = 17
+
+fn real(v: u64[], at: u64) -> f64 {
+    return fromBits(v[at])
+}
+
+fn cells(level: u64) -> u64 {
+    return 512 >> (3 * level)
+}
+
+// Where field f starts.
+fn field(v: u64[], f: u64) -> u64 {
+    return v[FIELDS] + f * (v[CAP] * BRICK + 3)
+}
+
+// The place of a cell in its brick with n cells a side.
+fn local(x: u64, y: u64, z: u64, n: u64) -> u64 {
+    if n == 1 { return 0 }
+    return (x + y + z & 1) * (n * n * n / 2) + (z * n + y) * (n / 2) + x / 2
+}
+
+fn start(nx: u64, ny: u64, nz: u64, capIn: u64) -> u64[] {
+    return startWith(nx, ny, nz, capIn, 0)
+}
+
+// The same with room for `extra` words behind the fields.
+fn startWith(nx: u64, ny: u64, nz: u64, capIn: u64, extra: u64) -> u64[] {
+    if nx == 0 || ny == 0 || nz == 0 || (nx | ny | nz) & 7 != 0 || nx > 8192 || ny > 8192 || nz > 8192 || capIn == 0 { fail("AetherVol D3: grid must be positive multiples of 8 (<= 8192) with a pool below 2^32 cells") }
+    pages = nx * ny * nz / BRICK
+    cap = capIn
+    if cap > pages { cap = pages }
+    if cap * BRICK > 0xFFFFFFF0 { fail("AetherVol D3: grid must be positive multiples of 8 (<= 8192) with a pool below 2^32 cells") }
+    h = array(HEAD)
+    h[NX] = nx
+    h[NY] = ny
+    h[NZ] = nz
+    h[BX] = nx / 8
+    h[BY] = ny / 8
+    h[BZ] = nz / 8
+    h[PAGES] = pages
+    h[CAP] = cap
+    at = HEAD
+    h[PAGE] = at
+    at = at + pages
+    h[HOME] = at
+    at = at + cap
+    h[BACK] = at
+    at = at + pages
+    h[NEXT] = at
+    at = at + cap * 6
+    h[SPOT] = at
+    at = at + BRICK * 3
+    for l in 0..4 {
+        m = cells(l)
+        h[NEAR + l] = at
+        at = at + cap * m * 6
+        h[FACES + l] = at
+        at = at + (cap * m + 3) * 4
+        h[GUESS + l] = at
+        at = at + cap * m + 3
+        h[RIGHT + l] = at
+        at = at + cap * m
+        h[PARENT + l] = at
+        at = at + m
+    }
+    h[FIELDS] = at
+    at = at + COUNT * (cap * BRICK + 3)
+    h[EXTRA] = at
+    v = array(at + extra)
+    for i in 0..HEAD { v[i] = h[i] }
+    for i in 0..pages { v[h[PAGE] + i] = NONE }
+    for l in 0..4 {
+        n = 8 >> l
+        for z in 0..n { for y in 0..n { for x in 0..n {
+            i = local(x, y, z, n)
+            v[h[PARENT + l] + i] = local(x / 2, y / 2, z / 2, n / 2)
+            if l == 0 {
+                v[h[SPOT] + i * 3] = x
+                v[h[SPOT] + i * 3 + 1] = y
+                v[h[SPOT] + i * 3 + 2] = z
+            }
+        } } }
+    }
+    return move v
+}
+
+// ---- Pages ----
+
+// Why the pool cannot be used, or "".
+fn problem(v: u64[]) -> string {
+    if v[OVER] > 0 { return "D3: " + text(v[WANTED]) + " active bricks exceed the pool of " + text(v[CAP]) + "; reset required" }
+    if v[LIVE] == 0 { return "D3: no active bricks" }
+    return ""
+}
+
+// The number of a neighbor: a cell, or one of three places behind the last one.
+// They stand for a page without a slot, a wall and an open face.
+fn link(mut v: u64[]) {
+    live = v[LIVE]
+    bx = v[BX]
+    by = v[BY]
+    bz = v[BZ]
+    for s in 0..live {
+        page = v[v[HOME] + s]
+        x = page % bx
+        y = page / bx % by
+        z = page / (bx * by)
+        for d in 0..6 {
+            // Codes count from the end: 0 none, 1 wall, 2 open.
+            code = 1
+            if v[OPEN] >> d & 1 == 1 { code = 2 }
+            to = NONE
+            if d == 0 && x > 0 { to = page - 1 }
+            if d == 1 && x + 1 < bx { to = page + 1 }
+            if d == 2 && y > 0 { to = page - bx }
+            if d == 3 && y + 1 < by { to = page + bx }
+            if d == 4 && z > 0 { to = page - bx * by }
+            if d == 5 && z + 1 < bz { to = page + bx * by }
+            if to != NONE {
+                code = 0
+                to = v[v[PAGE] + to]
+            }
+            if to == NONE { v[v[NEXT] + s * 6 + d] = NONE + 1 + code } else { v[v[NEXT] + s * 6 + d] = to }
+        }
+        for l in 0..4 {
+            n = 8 >> l
+            m = cells(l)
+            last = v[CAP] * m
+            near = v[NEAR + l] + s * m * 6
+            for k in 0..n { for j in 0..n { for i in 0..n {
+                at = near + local(i, j, k, n) * 6
+                for d in 0..6 {
+                    x1 = i
+                    y1 = j
+                    z1 = k
+                    out = false
+                    if d == 0 { if i == 0 { out = true
+                        x1 = n - 1 } else { x1 = i - 1 } }
+                    if d == 1 { if i == n - 1 { out = true
+                        x1 = 0 } else { x1 = i + 1 } }
+                    if d == 2 { if j == 0 { out = true
+                        y1 = n - 1 } else { y1 = j - 1 } }
+                    if d == 3 { if j == n - 1 { out = true
+                        y1 = 0 } else { y1 = j + 1 } }
+                    if d == 4 { if k == 0 { out = true
+                        z1 = n - 1 } else { z1 = k - 1 } }
+                    if d == 5 { if k == n - 1 { out = true
+                        z1 = 0 } else { z1 = k + 1 } }
+                    b = s
+                    if out { b = v[v[NEXT] + s * 6 + d] }
+                    if b > NONE { v[at + d] = last + b - NONE - 1 } else { v[at + d] = b * m + local(x1, y1, z1, n) }
+                }
+            } } }
+        }
+    }
+}
+
+// Give a slot to each page with a flag that is not zero, and carry the fields of
+// pages that had one. New pages hold zeros. False when the pool is too small;
+// then nothing works until `reset`.
+fn activate(mut v: u64[], flags: u64[]) -> bool {
+    pages = v[PAGES]
+    want = 0
+    for i in 0..pages { if flags[i] != 0 { want = want + 1 } }
+    if want > v[WANTED] { v[WANTED] = want }
+    if want > v[CAP] { v[OVER] = v[OVER] + 1 }
+    if v[OVER] > 0 {
+        v[LIVE] = 0
+        return false
+    }
+    old = array(pages)
+    for i in 0..pages { old[i] = v[v[PAGE] + i] }
+    s = 0
+    for i in 0..pages {
+        v[v[PAGE] + i] = NONE
+        if flags[i] != 0 {
+            v[v[PAGE] + i] = s
+            v[v[HOME] + s] = i
+            s = s + 1
+        }
+    }
+    v[LIVE] = s
+    if s > v[PEAK] { v[PEAK] = s }
+    for f in 0..11 { if f < 3 || f == SMOKE || f == WARM || f == PHI { carry(mut v, old, field(v, f)) } }
+    link(mut v)
+    return true
+}
+
+// Move one number a cell from the slots of the table `old` to the new ones.
+fn carry(mut v: u64[], old: u64[], from: u64) {
+    n = v[LIVE] * BRICK
+    keep = array(n)
+    for s in 0..v[LIVE] {
+        o = old[v[v[HOME] + s]]
+        if o != NONE { for i in 0..BRICK { keep[s * BRICK + i] = v[from + o * BRICK + i] } }
+    }
+    for i in 0..n { v[from + i] = keep[i] }
+}
+
+// Forget all fields and that the pool was too small. The slots stay.
+fn reset(mut v: u64[]) {
+    for i in v[FIELDS]..v[EXTRA] { v[i] = 0 }
+    for l in 0..4 { for i in v[GUESS + l]..v[PARENT + l] { v[i] = 0 } }
+    v[PEAK] = 0
+    v[OVER] = 0
+    v[WANTED] = 0
+}
+
+// Flags for all pages that touch one with smoke or heat above `least`.
+fn around(v: u64[], least: f64) -> u64[] {
+    flags = array(v[PAGES])
+    a = field(v, SMOKE)
+    b = field(v, WARM)
+    for s in 0..v[LIVE] {
+        hot = false
+        for i in s * BRICK..(s + 1) * BRICK { if num.abs(real(v, a + i)) > least || num.abs(real(v, b + i)) > least { hot = true } }
+        if hot { spread(v, v[v[HOME] + s], mut flags) }
+    }
+    return move flags
+}
+
+// Flag a page and those around it.
+fn spread(v: u64[], page: u64, mut flags: u64[]) {
+    x = page % v[BX]
+    y = page / v[BX] % v[BY]
+    z = page / (v[BX] * v[BY])
+    for k in 0..27 {
+        i = x + k % 3
+        j = y + k / 3 % 3
+        l = z + k / 9
+        if i > 0 && j > 0 && l > 0 && i <= v[BX] && j <= v[BY] && l <= v[BZ] { flags[((l - 1) * v[BY] + j - 1) * v[BX] + i - 1] = 1 }
+    }
+}
+
+// The number of a cell in the pool, or NONE.
+fn index(v: u64[], x: u64, y: u64, z: u64) -> u64 {
+    s = v[v[PAGE] + (z / 8 * v[BY] + y / 8) * v[BX] + x / 8]
+    if s == NONE { return NONE }
+    return s * BRICK + local(x & 7, y & 7, z & 7, 8)
+}
+
+fn get(v: u64[], f: u64, x: u64, y: u64, z: u64, ambient: f64) -> f64 {
+    i = index(v, x, y, z)
+    if i == NONE { return ambient }
+    return real(v, field(v, f) + i)
+}
+
+// Cells without a slot stay without a value.
+fn put(mut v: u64[], f: u64, x: u64, y: u64, z: u64, value: f64) {
+    i = index(v, x, y, z)
+    if i != NONE { v[field(v, f) + i] = floatBits(value) }
+}
+
+// ---- Pressure ----
+
+// The coarser operators: the sum of the finer one over eight cells, without the
+// faces between them. FACES of a cell are those towards -x, -y and -z when a cell
+// is behind them, then the sum over all faces.
+fn coarsen(mut v: u64[]) {
+    live = v[LIVE]
+    for l in 1..4 {
+        m = cells(l)
+        fine = v[FACES + l - 1]
+        at = v[FACES + l]
+        for i in 0..live * m * 4 { v[at + i] = 0 }
+        map = v[PARENT + l - 1]
+        n = 8 >> (l - 1)
+        for z in 0..n { for y in 0..n { for x in 0..n {
+            i = local(x, y, z, n)
+            to = v[map + i]
+            for s in 0..live {
+                f = fine + (s * m * 8 + i) * 4
+                c = at + (s * m + to) * 4
+                sum = real(v, c + 3) + real(v, f + 3)
+                if x & 1 == 0 { v[c] = floatBits(real(v, c) + real(v, f)) } else { sum = sum - 2.0 * real(v, f) }
+                if y & 1 == 0 { v[c + 1] = floatBits(real(v, c + 1) + real(v, f + 1)) } else { sum = sum - 2.0 * real(v, f + 1) }
+                if z & 1 == 0 { v[c + 2] = floatBits(real(v, c + 2) + real(v, f + 2)) } else { sum = sum - 2.0 * real(v, f + 2) }
+                v[c + 3] = floatBits(sum)
+            }
+        } } }
+    }
+}
+
+// Solve the cells of one color with their neighbors fixed. From zero, no neighbor
+// counts.
+fn sweep(mut v: u64[], l: u64, color: u64, zero: bool) {
+    m = cells(l)
+    near = v[NEAR + l]
+    c = v[FACES + l]
+    x = v[GUESS + l]
+    b = v[RIGHT + l]
+    half = m / 2
+    for s in 0..v[LIVE] {
+        from = s * m + color * half
+        end = from + half
+        if m == 1 {
+            // Whole bricks alternate too.
+            page = v[v[HOME] + s]
+            from = s
+            end = s
+            if page % v[BX] + page / v[BX] % v[BY] + page / (v[BX] * v[BY]) & 1 == color { end = s + 1 }
+        }
+        for i in from..end {
+            whole = fromBits(v[c + i * 4 + 3])
+            value = 0.0
+            if whole > 0.0 {
+                sum = fromBits(v[b + i])
+                if !zero {
+                    n = near + i * 6
+                    x1 = v[n + 1]
+                    y1 = v[n + 3]
+                    z1 = v[n + 5]
+                    sum = sum + fromBits(v[c + i * 4]) * fromBits(v[x + v[n]]) + fromBits(v[c + x1 * 4]) * fromBits(v[x + x1]) + fromBits(v[c + i * 4 + 1]) * fromBits(v[x + v[n + 2]]) + fromBits(v[c + y1 * 4 + 1]) * fromBits(v[x + y1]) + fromBits(v[c + i * 4 + 2]) * fromBits(v[x + v[n + 4]]) + fromBits(v[c + z1 * 4 + 2]) * fromBits(v[x + z1])
+                }
+                value = sum / whole
+            }
+            v[x + i] = floatBits(value)
+        }
+    }
+}
+
+// The operator on level l, applied to the numbers at `x`, for cell i.
+fn row(v: u64[], l: u64, x: u64, i: u64) -> f64 {
+    n = v[NEAR + l] + i * 6
+    c = v[FACES + l]
+    x1 = v[n + 1]
+    y1 = v[n + 3]
+    z1 = v[n + 5]
+    return fromBits(v[c + i * 4 + 3]) * fromBits(v[x + i]) - fromBits(v[c + i * 4]) * fromBits(v[x + v[n]]) - fromBits(v[c + x1 * 4]) * fromBits(v[x + x1]) - fromBits(v[c + i * 4 + 1]) * fromBits(v[x + v[n + 2]]) - fromBits(v[c + y1 * 4 + 1]) * fromBits(v[x + y1]) - fromBits(v[c + i * 4 + 2]) * fromBits(v[x + v[n + 4]]) - fromBits(v[c + z1 * 4 + 2]) * fromBits(v[x + z1])
+}
+
+// One symmetric V-cycle: GUESS of level 0 becomes nearly the answer for RIGHT.
+fn cycle(mut v: u64[], coarse: f64, sweeps: u64) {
+    live = v[LIVE]
+    for l in 0..3 {
+        sweep(mut v, l, 0, true)
+        sweep(mut v, l, 1, false)
+        // The odd cells have no error left, so the even ones stand for all.
+        m = cells(l)
+        to = v[RIGHT + l + 1]
+        for i in 0..live * m / 8 { v[to + i] = 0 }
+        x = v[GUESS + l]
+        for s in 0..live { for i in 0..m / 2 {
+            j = s * m + i
+            error = fromBits(v[v[RIGHT + l] + j]) - row(v, l, x, j)
+            k = to + s * (m / 8) + v[v[PARENT + l] + i]
+            v[k] = floatBits(fromBits(v[k]) + error)
+        } }
+    }
+    for k in 0..sweeps {
+        sweep(mut v, 3, 0, k == 0)
+        sweep(mut v, 3, 1, false)
+        sweep(mut v, 3, 1, false)
+        sweep(mut v, 3, 0, false)
+    }
+    for up in 0..3 {
+        l = 2 - up
+        m = cells(l)
+        x = v[GUESS + l]
+        from = v[GUESS + l + 1]
+        for s in 0..live { for i in 0..m / 2 {
+            j = x + s * m + i
+            v[j] = floatBits(fromBits(v[j]) + coarse * fromBits(v[from + s * (m / 8) + v[v[PARENT + l] + i]]))
+        } }
+        sweep(mut v, l, 1, false)
+        sweep(mut v, l, 0, false)
+    }
+}
+
+fn dot(v: u64[], a: u64, b: u64, n: u64) -> f64 {
+    sum = 0.0
+    for i in 0..n { sum = sum + fromBits(v[a + i]) * fromBits(v[b + i]) }
+    return sum
+}
+
+// Find PHI for RHS with the operator in FACES of level 0, from the PHI of before.
+fn solve(mut v: u64[], iterations: u64, sweeps: u64, coarse: f64) {
+    n = v[LIVE] * BRICK
+    phi = field(v, PHI)
+    rhs = field(v, RHS)
+    p = field(v, P)
+    ap = field(v, AP)
+    r = v[RIGHT]
+    z = v[GUESS]
+    if v[OPEN] == 0 && v[LIVE] == v[PAGES] {
+        // In a closed box only differences of pressure matter.
+        a = 0.0
+        b = 0.0
+        for i in 0..n {
+            a = a + fromBits(v[phi + i])
+            b = b + fromBits(v[rhs + i])
+        }
+        a = a / f64(n)
+        b = b / f64(n)
+        for i in 0..n {
+            v[phi + i] = floatBits(fromBits(v[phi + i]) - a)
+            v[rhs + i] = floatBits(fromBits(v[rhs + i]) - b)
+        }
+    }
+    coarsen(mut v)
+    for i in 0..n { v[r + i] = floatBits(fromBits(v[rhs + i]) - row(v, 0, phi, i)) }
+    cycle(mut v, coarse, sweeps)
+    power = dot(v, r, z, n)
+    beta = 0.0
+    for k in 0..iterations {
+        for i in 0..n { v[p + i] = floatBits(fromBits(v[z + i]) + beta * fromBits(v[p + i])) }
+        sum = 0.0
+        for i in 0..n {
+            a = row(v, 0, p, i)
+            v[ap + i] = floatBits(a)
+            sum = sum + a * fromBits(v[p + i])
+        }
+        alpha = 0.0
+        if sum > 1.0e-30 { alpha = power / sum }
+        for i in 0..n {
+            v[phi + i] = floatBits(fromBits(v[phi + i]) + alpha * fromBits(v[p + i]))
+            v[r + i] = floatBits(fromBits(v[r + i]) - alpha * fromBits(v[ap + i]))
+        }
+        if k + 1 < iterations {
+            cycle(mut v, coarse, sweeps)
+            more = dot(v, r, z, n)
+            beta = 0.0
+            if power > 1.0e-30 { beta = more / power }
+            power = more
+        }
+    }
+}
+
+// How far PHI is from the answer: the true residual, not the running one.
+fn judge(mut v: u64[]) {
+    n = v[LIVE] * BRICK
+    phi = field(v, PHI)
+    rhs = field(v, RHS)
+    rr = 0.0
+    bb = 0.0
+    rm = 0.0
+    bm = 0.0
+    for i in 0..n {
+        b = fromBits(v[rhs + i])
+        e = b - row(v, 0, phi, i)
+        rr = rr + e * e
+        bb = bb + b * b
+        rm = num.max(rm, num.abs(e))
+        bm = num.max(bm, num.abs(b))
+    }
+    v[RESIDUAL] = 0
+    v[WORST] = 0
+    if bb > 0.0 { v[RESIDUAL] = floatBits(sqrt(rr / bb)) }
+    if bm > 0.0 { v[WORST] = floatBits(rm / bm) }
+}
+
+// ---- Gas ----
+
+// Words of the rules of a step, in meters, seconds and kilograms.
+const H = 0
+const DT = 1
+// The density of clean gas and of smoke. Only with VARIES.
+const LIGHT = 2
+const HEAVY = 3
+// The push upwards for each unit of smoke and of heat.
+const LIFT_SMOKE = 4
+const LIFT_WARM = 5
+const GRAVITY = 6
+// How fast a unit of heat makes the gas grow, a second.
+const GROW = 7
+const COARSE = 8
+const OPENS = 9
+const VARIES = 10
+// Gravity acts only on the difference to clean gas.
+const AFLOAT = 11
+const ITERATIONS = 12
+const SWEEPS = 13
+const STATS = 14
+const RULES = 16
+
+fn rules(h: f64, dt: f64) -> u64[] {
+    if !(h > 0.0 && dt > 0.0) { fail("tracesmokebrick: a step needs a size of cells and a time") }
+    r = array(RULES)
+    r[H] = floatBits(h)
+    r[DT] = floatBits(dt)
+    r[LIGHT] = floatBits(1.0)
+    r[HEAVY] = floatBits(1.0)
+    r[COARSE] = floatBits(1.0)
+    r[ITERATIONS] = 24
+    r[SWEEPS] = 1
+    return move r
+}
+
+// Van Leer's slope between two differences.
+fn bend(a: f64, b: f64) -> f64 {
+    if a * b <= 0.0 { return 0.0 }
+    return 2.0 * a * b / (a + b)
+}
+
+// What crosses a face between b and c at `rate` cells a step.
+fn flux(rate: f64, a: f64, b: f64, c: f64, d: f64) -> f64 {
+    if rate >= 0.0 { return rate * (b + 0.5 * (1.0 - rate) * bend(b - a, c - b)) }
+    return rate * (c + 0.5 * (1.0 + rate) * bend(c - d, b - c))
+}
+
+// The value of a neighbor: the cell itself at the end of the domain, and nothing
+// where a page has no slot.
+fn beside(v: u64[], i: u64, d: u64, last: u64) -> u64 {
+    n = v[v[NEAR] + i * 6 + d]
+    if n > last { return i }
+    return n
+}
+
+// Smoke and heat move with the flow. Leaves the velocity of the middle of each
+// cell in CU, CV and CW.
+fn moveSmoke(mut v: u64[], k: f64) {
+    last = v[CAP] * BRICK
+    a = field(v, SMOKE)
+    b = field(v, WARM)
+    for i in 0..v[LIVE] * BRICK {
+        smoke = fromBits(v[a + i])
+        warm = fromBits(v[b + i])
+        s0 = smoke
+        t0 = warm
+        for axis in 0..3 {
+            speed = field(v, axis)
+            m = beside(v, i, axis * 2, last)
+            p = beside(v, i, axis * 2 + 1, last)
+            mm = m
+            pp = p
+            if m < last { mm = beside(v, m, axis * 2, last) }
+            if p < last { pp = beside(v, p, axis * 2 + 1, last) }
+            um = fromBits(v[speed + i])
+            up = um
+            n = v[v[NEAR] + i * 6 + axis * 2 + 1]
+            if n < last { up = fromBits(v[speed + n]) } else if n == last + 1 { up = 0.0 }
+            v[field(v, CU + axis) + i] = floatBits(0.5 * (um + up))
+            if up != 0.0 {
+                smoke = smoke - flux(up * k, fromBits(v[a + m]), s0, fromBits(v[a + p]), fromBits(v[a + pp]))
+                warm = warm - flux(up * k, fromBits(v[b + m]), t0, fromBits(v[b + p]), fromBits(v[b + pp]))
+            }
+            if um != 0.0 {
+                smoke = smoke + flux(um * k, fromBits(v[a + mm]), fromBits(v[a + m]), s0, fromBits(v[a + p]))
+                warm = warm + flux(um * k, fromBits(v[b + mm]), fromBits(v[b + m]), t0, fromBits(v[b + p]))
+            }
+        }
+        v[field(v, SMOKE1) + i] = floatBits(smoke)
+        v[field(v, WARM1) + i] = floatBits(warm)
+    }
+}
+
+fn whole(x: f64, most: u64) -> u64 {
+    if x <= 0.0 { return 0 }
+    if u64(x) >= most { return most - 1 }
+    return u64(x)
+}
+
+// A field between eight cells. Sample i sits at i, and the domain goes on with its
+// last cells.
+fn between(v: u64[], from: u64, x: f64, y: f64, z: f64) -> f64 {
+    fx = num.floor(x)
+    fy = num.floor(y)
+    fz = num.floor(z)
+    tx = x - fx
+    ty = y - fy
+    tz = z - fz
+    x0 = whole(fx, v[NX])
+    y0 = whole(fy, v[NY])
+    z0 = whole(fz, v[NZ])
+    x1 = whole(fx + 1.0, v[NX])
+    y1 = whole(fy + 1.0, v[NY])
+    z1 = whole(fz + 1.0, v[NZ])
+    sum = 0.0
+    for k in 0..8 {
+        i = x0
+        j = y0
+        l = z0
+        w = 1.0 - tx
+        if k & 1 == 1 { i = x1
+            w = tx }
+        if k & 2 == 2 { j = y1
+            w = w * ty } else { w = w * (1.0 - ty) }
+        if k & 4 == 4 { l = z1
+            w = w * tz } else { w = w * (1.0 - tz) }
+        s = v[v[PAGE] + (l / 8 * v[BY] + j / 8) * v[BX] + i / 8]
+        if s != NONE && w != 0.0 {
+            lx = i & 7
+            ly = j & 7
+            lz = l & 7
+            sum = sum + w * fromBits(v[from + s * BRICK + ((lx + ly + lz & 1) << 8 | lz << 5 | ly << 2 | lx >> 1)])
+        }
+    }
+    return sum
+}
+
+// The velocity half a step back from the middle of each cell, over CU, CV, CW.
+fn halfway(mut v: u64[], k: f64) {
+    n = v[LIVE] * BRICK
+    keep = array(n * 3)
+    cu = field(v, CU)
+    cv = field(v, CV)
+    cw = field(v, CW)
+    for i in 0..n {
+        page = v[v[HOME] + i / BRICK]
+        spot = v[SPOT] + i % BRICK * 3
+        x = f64(page % v[BX] * 8 + v[spot]) + 0.5
+        y = f64(page / v[BX] % v[BY] * 8 + v[spot + 1]) + 0.5
+        z = f64(page / (v[BX] * v[BY]) * 8 + v[spot + 2]) + 0.5
+        px = num.clamp(x - 0.5 * k * fromBits(v[cu + i]), 0.0, f64(v[NX])) - 0.5
+        py = num.clamp(y - 0.5 * k * fromBits(v[cv + i]), 0.0, f64(v[NY])) - 0.5
+        pz = num.clamp(z - 0.5 * k * fromBits(v[cw + i]), 0.0, f64(v[NZ])) - 0.5
+        keep[i * 3] = floatBits(between(v, cu, px, py, pz))
+        keep[i * 3 + 1] = floatBits(between(v, cv, px, py, pz))
+        keep[i * 3 + 2] = floatBits(between(v, cw, px, py, pz))
+    }
+    for i in 0..n {
+        v[cu + i] = keep[i * 3]
+        v[cv + i] = keep[i * 3 + 1]
+        v[cw + i] = keep[i * 3 + 2]
+    }
+}
+
+fn density(v: u64[], r: u64[], i: u64) -> f64 {
+    if r[VARIES] == 0 { return 1.0 }
+    return fromBits(r[LIGHT]) + (fromBits(r[HEAVY]) - fromBits(r[LIGHT])) * num.clamp01(fromBits(v[field(v, SMOKE1) + i]))
+}
+
+// Velocity comes from where it was a step ago, then gravity and lift act on it.
+fn moveFlow(mut v: u64[], r: u64[], k: f64) {
+    last = v[CAP] * BRICK
+    dt = fromBits(r[DT])
+    for i in 0..v[LIVE] * BRICK {
+        page = v[v[HOME] + i / BRICK]
+        spot = v[SPOT] + i % BRICK * 3
+        x = f64(page % v[BX] * 8 + v[spot])
+        y = f64(page / v[BX] % v[BY] * 8 + v[spot + 1])
+        z = f64(page / (v[BX] * v[BY]) * 8 + v[spot + 2])
+        for axis in 0..3 {
+            n = v[v[NEAR] + i * 6 + axis * 2]
+            value = 0.0
+            if n != last + 1 {
+                j = n
+                if n >= last { j = i }
+                px = x + 0.5
+                py = y + 0.5
+                pz = z + 0.5
+                if axis == 0 { px = x }
+                if axis == 1 { py = y }
+                if axis == 2 { pz = z }
+                px = num.clamp(px - k * 0.5 * (fromBits(v[field(v, CU) + i]) + fromBits(v[field(v, CU) + j])), 0.0, f64(v[NX]))
+                py = num.clamp(py - k * 0.5 * (fromBits(v[field(v, CV) + i]) + fromBits(v[field(v, CV) + j])), 0.0, f64(v[NY]))
+                pz = num.clamp(pz - k * 0.5 * (fromBits(v[field(v, CW) + i]) + fromBits(v[field(v, CW) + j])), 0.0, f64(v[NZ]))
+                if axis != 0 { px = px - 0.5 }
+                if axis != 1 { py = py - 0.5 }
+                if axis != 2 { pz = pz - 0.5 }
+                value = between(v, field(v, axis), px, py, pz)
+                if axis == 1 {
+                    smoke = 0.5 * (fromBits(v[field(v, SMOKE1) + i]) + fromBits(v[field(v, SMOKE1) + j]))
+                    warm = 0.5 * (fromBits(v[field(v, WARM1) + i]) + fromBits(v[field(v, WARM1) + j]))
+                    g = fromBits(r[GRAVITY])
+                    if r[AFLOAT] != 0 { g = g * (1.0 - 2.0 * fromBits(r[LIGHT]) / (density(v, r, i) + density(v, r, j))) }
+                    value = value + dt * (fromBits(r[LIFT_SMOKE]) * smoke + fromBits(r[LIFT_WARM]) * warm - g)
+                }
+            }
+            v[field(v, U1 + axis) + i] = floatBits(value)
+        }
+    }
+}
+
+// The operator and the right side of the gas.
+fn balance(mut v: u64[], r: u64[]) {
+    last = v[CAP] * BRICK
+    c = v[FACES]
+    for i in 0..v[LIVE] * BRICK {
+        mine = density(v, r, i)
+        sum = 0.0
+        flow = 0.0
+        outside = 0.0
+        page = v[v[HOME] + i / BRICK]
+        for d in 0..6 {
+            n = v[v[NEAR] + i * 6 + d]
+            b = 0.0
+            if n < last {
+                b = 1.0
+                if r[VARIES] != 0 { b = 2.0 / (mine + density(v, r, n)) }
+            } else if n != last + 1 {
+                b = 1.0 / mine
+                if n == last { outside = outside + b * fromBits(v[v[BACK] + across(v, page, d)]) }
+            }
+            sum = sum + b
+            speed = field(v, U1 + d / 2)
+            if d & 1 == 0 {
+                if n < last { v[c + i * 4 + d / 2] = floatBits(b) } else { v[c + i * 4 + d / 2] = 0 }
+                flow = flow - fromBits(v[speed + i])
+            } else if n < last { flow = flow + fromBits(v[speed + n]) } else if n != last + 1 { flow = flow + fromBits(v[speed + i]) }
+        }
+        v[c + i * 4 + 3] = floatBits(sum)
+        v[field(v, RHS) + i] = floatBits(fromBits(r[H]) * fromBits(r[GROW]) * fromBits(v[field(v, WARM1) + i]) - flow + outside)
+    }
+}
+
+// The page beyond face d.
+fn across(v: u64[], page: u64, d: u64) -> u64 {
+    if d == 0 { return page - 1 }
+    if d == 1 { return page + 1 }
+    if d == 2 { return page - v[BX] }
+    if d == 3 { return page + v[BX] }
+    if d == 4 { return page - v[BX] * v[BY] }
+    return page + v[BX] * v[BY]
+}
+
+// Pressure takes away what flows together.
+fn correct(mut v: u64[], r: u64[]) {
+    last = v[CAP] * BRICK
+    phi = field(v, PHI)
+    for i in 0..v[LIVE] * BRICK {
+        page = v[v[HOME] + i / BRICK]
+        for axis in 0..3 {
+            n = v[v[NEAR] + i * 6 + axis * 2]
+            value = 0.0
+            if n != last + 1 {
+                b = 0.0
+                other = 0.0
+                if n < last {
+                    b = fromBits(v[v[FACES] + i * 4 + axis])
+                    other = fromBits(v[phi + n])
+                } else {
+                    b = 1.0 / density(v, r, i)
+                    if n == last { other = fromBits(v[v[BACK] + across(v, page, axis * 2)]) }
+                }
+                value = fromBits(v[field(v, U1 + axis) + i]) - b * (fromBits(v[phi + i]) - other)
+            }
+            v[field(v, axis) + i] = floatBits(value)
+        }
+    }
+}
+
+// One step. The pressure of `BACK` is over the density and in cells: the pressure
+// times the time over the size of a cell.
+fn step(mut v: u64[], r: u64[]) {
+    issue = problem(v)
+    if issue != "" { fail(issue) }
+    if r.len != RULES { fail("tracesmokebrick: these are not `rules`") }
+    if r[OPENS] != v[OPEN] {
+        v[OPEN] = r[OPENS]
+        link(mut v)
+    }
+    k = fromBits(r[DT]) / fromBits(r[H])
+    moveSmoke(mut v, k)
+    halfway(mut v, k)
+    moveFlow(mut v, r, k)
+    balance(mut v, r)
+    solve(mut v, r[ITERATIONS], r[SWEEPS], fromBits(r[COARSE]))
+    correct(mut v, r)
+    mass = 0.0
+    for f in 0..2 {
+        a = field(v, SMOKE + f)
+        b = field(v, SMOKE1 + f)
+        for i in 0..v[LIVE] * BRICK {
+            v[a + i] = v[b + i]
+            if f == 0 { mass = mass + fromBits(v[b + i]) }
+        }
+    }
+    v[MASS] = floatBits(mass)
+    if r[STATS] != 0 { judge(mut v) }
+}

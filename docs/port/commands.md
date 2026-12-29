@@ -48,7 +48,7 @@ The command-line tools, the worker that keeps a film open, tracking from a movie
 | tools/score_sync.blood | done | `commandsscore`, `velashot score_sync` |
 | tools/state_diff, state_diff_cli, state_diff_tests .blood | done | `commandsstate`, `velashot state_diff` |
 | tools/proof_slice, proof_slice_io, proof_slice_tests .blood | partial | `commandsproof`, `velashot proof_slice`. `--trace` needs times that films do not print, and says so |
-| tools/picture_check.blood | partial | `commandspictures`, `velashot pictures`. Ten of 13 pictures are approved. `images`, `strokes` and `text-scaled` differ from Bloodshot's by more than their edges and wait for the renderer. The two path traced scenes are missing |
+| tools/picture_check.blood | partial | `commandspictures`, `velashot pictures`. All 13 pictures are approved. `text-scaled` differs from Bloodshot's on purpose, see Differences. The two path traced scenes are missing |
 | tools/lexicon, lexicon_tests .blood | not started | Rules about Blood's own syntax (`pub`, `priv`, semicolons, test blocks) and Bloodshot's folders. Vela has none of them |
 
 `tools/image.vel` runs `measureimage`, `tools/golden.vel` runs `capturegolden`, and `tools/pick.vel` is the second half of `velashot run FILM --pick`.
@@ -92,7 +92,7 @@ A tool is a function `run(args, mut out, mut err) -> u64` that gives the exit st
 - Tests: `tests/commandsstaged.py` runs `inspect`, `state_diff`, `strip`, `proof_slice` and `rolls` on a real film with a stage, through the real launcher. `tests/commandsreviewproject.py` and `tests/commandspictures.py` do the same for projects. A script stands in for Godot, which is not on this Mac. Other scripts play a film, the launcher or `velashot project` to record the flags they get, or to fail in a way that a real film does not.
 - State diff: it reads what `--dump-layout TIME --json` prints. Runs and boxes match by the number from `stage.name`. Items without one form a group, and the answer only says whether the group is the same.
 - Proof slice: the film can be a name, which gets built. PNG files are read here instead of by ffmpeg, and the page is scaled by `commandssheet`. The compiler's own times (`--profiles`) are left out.
-- Pictures: projects come from `tests/projects`. The approved pictures are in `tests/pictures` and were drawn here, because this port smooths edges in another way than Metal. Each one was compared with Bloodshot's by eye and by numbers first.
+- Pictures: projects come from `tests/projects`. The approved pictures are in `tests/pictures` and were drawn here, because this port smooths edges in another way than Metal. Each one was compared with Bloodshot's by eye and by numbers first. `text-scaled` differs: Bloodshot's picture cuts the large word at x 341, which is where the frame ends for a layer that is not moved first. Its current source moves such a layer inside the frame before scaling it (`project_rest_shift`), and so does this port. The word is no longer cut on the right. The tail of its last letter still is, because a layer is as high as the frame. Everything left of x 341 differs only at edges, by at most 42 of 255.
 - Daylight: numbers are doubles, so they have more digits.
 - Session: control characters in JSON are written as `\u000a`.
 
@@ -100,7 +100,6 @@ A tool is a function `run(args, mut out, mut err) -> u64` that gives the exit st
 
 - `packages/host`: a wait for a worker with a limit in milliseconds.
 - `packages/film`: `--stills DIR --json` with `elapsed_ns` and `pictures` (each with its `frame`), for `proof_slice --trace`. Upstream's `--fail-fast`, `--loop`, `--match-render`, `--no-dither`, `--trace-detail`, `--temporal-merge`, `--export-glb`, `--session` and `--view-worker` are not flags of a film yet. The last two have their other half in `commandssession` and `worker`.
-- Projects: a look at `text-scaled`, `images` and `strokes` in `velashot pictures`. Its owner is on it.
 - `packages/gpu`: the part count and the transmission of a material without a pick.
 
 ## Language gaps
