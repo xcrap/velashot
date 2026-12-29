@@ -1,6 +1,6 @@
 """Plays the stream-plate add-on on a local socket and lets the program freeze and play a live
 source through it. No other socket is opened, and no Blender is needed."""
-import hashlib, json, os, shutil, socket, struct, subprocess, sys, threading
+import atexit, hashlib, json, os, shutil, socket, struct, subprocess, sys, tempfile, threading
 stage = os.path.realpath(sys.argv[1])
 run = os.path.join(stage, "run")
 folder = os.path.join(stage, "wire")
@@ -8,6 +8,11 @@ records = os.path.join(stage, "rt", "sessions")
 shutil.rmtree(os.path.join(stage, "rt"), ignore_errors=True)
 os.makedirs(records)
 where = os.path.join(stage, "s")
+if len(os.fsencode(where)) > 103:
+    # No socket can have a longer path. This stage is in a deep folder.
+    own = tempfile.mkdtemp(prefix="plates-", dir="/tmp")
+    atexit.register(shutil.rmtree, own, True)
+    where = os.path.join(own, "s")
 FRAMES = range(7, 10)
 
 

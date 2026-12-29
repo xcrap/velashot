@@ -1,6 +1,6 @@
 # tracer
 
-The path tracer for scenes with every feature of upstream's CPU renderer. Run `./velashot test world trace bsdf camera light published worldcast worldwide bsdfwide lightdome tracesolid tracesurface tracelens tracewide worldgroom worldrod tracemist tracepane tracefire tracephoton tracereservoir traceprobe tracetime tracestellar traceaov tracereveal tracepick scene scenemodel scenerig camerasupport cameraframe cameracrane tracemap traceweather bsdfcloth tracethin traceball traceskin traceair tracevolume tracelamp tracemask tracefuzz tracefilter tracematte tracescene tracesample tracemirror scenepane scenesurvey tracesteam tracewindow tracemerge`. `run --gpu` on `tests/tracemerge.vel` checks the merge on the graphics chip.
+The path tracer for scenes with every feature of upstream's CPU renderer. Run `./velashot test world trace bsdf camera light published worldcast worldwide bsdfwide lightdome tracesolid tracesurface tracelens tracewide worldgroom worldrod tracemist tracepane tracefire tracephoton tracereservoir traceprobe tracetime tracestellar traceaov tracereveal tracepick scene scenemodel scenerig camerasupport cameraframe cameracrane tracemap traceweather bsdfcloth tracethin traceball traceskin traceair tracevolume tracelamp tracemask tracefuzz tracefilter tracebars tracematte tracescene tracesample tracemirror scenepane scenesurvey tracesteam tracewindow tracemerge`. `run --gpu` on `tests/tracemerge.vel` checks the merge on the graphics chip.
 
 Two renderers live side by side:
 
@@ -14,7 +14,7 @@ Paths are below `src/`. In the first table they start at `linux/trace/`.
 | Upstream file | State | Notes |
 | --- | --- | --- |
 | integrate.c, integrate_medium.h, integrate_plate.h | done | In `tracepath` and `tracewide`. `tracewide.part` renders a crop |
-| surface.c, surface_detail.h | done | In `tracesurface` and `tracegrain` |
+| surface.c, surface_detail.h | done | In `tracesurface` and `tracegrain`. `tests/tracegrain` works out the noise, agate, knit, weaves and grains a second time from upstream's formulas |
 | mat_ext.c, mat_ext.h | done | In `tracesurface`, `tracemap`, `traceweather`, `tracestack`. The flat record of `material` replaces the packing |
 | maps.c, maps.h | done | In `tracemap` |
 | bsdf.c, fuzz.h, cloth_microcyl.h, fiber.c | done | In `bsdfwide`, `bsdffuzz`, `bsdfcloth`, `bsdffiber` |
@@ -31,7 +31,7 @@ Paths are below `src/`. In the first table they start at `linux/trace/`.
 | photon.c | done | In `tracephoton` |
 | probes.c, probes.h | done | In `traceprobe` |
 | reservoir.c, reservoir.h | done | In `tracereservoir` |
-| filter.c | done | In `trace`, which had it. The plan now sets the coverage filter and both spreads |
+| filter.c | done | In `trace`, which had it. The plan now sets the coverage filter and both spreads. Clear glass follows `atrous` of `mac/shaders/pathtrace_resolve.metal.inc`, see Differences |
 | guide.c, history.c, history.h, project.c | done | In `tracetime` |
 | aov.c, aov.h | done | In `traceaov` |
 | fire/rays.c, pt_char of fire/leaf.c, fire.h | done | In `tracefire`. The rest of `fire/` is in the `pyro` packages |
@@ -300,6 +300,11 @@ A scene is a draft, `d = vectors(worldwide.rows)`, that the functions below fill
 
 - All numbers are doubles, and the random numbers differ, so noise differs from upstream. Tests compare means and limits.
 - The coverage filter of the last denoiser pass is on by default with 0.62, as in `packages/trace`. Upstream's default is 0. Set `traceplan.coverage` to 0 for that.
+- Clear glass in the denoiser. Its normal, depth, tint and id are those of the glass, as upstream, so they say nothing about the edges behind it.
+  - Upstream's CPU reference leaves glass alone from the third pass on, but not in the last pass when the coverage filter is on. That pass then smears what is behind a pane, with five passes up to 32 pixels per side. Ours did the same in every film with glass, because the filter is on by default.
+  - Upstream's Metal renderer, which draws its films, uses a footprint of 5 by 5 pixels there. It also gives brightness more weight on glass and weakens the second pass. Ours now does all three, on the CPU also for pictures traced by the GPU. The footprint is our `soften`, not Metal's newer `aperture_filter`.
+  - The sky and lamps have no noise. From the third pass on they are left alone.
+  - `tests/tracebars` holds coloured bars behind a pane: three pixels away from them the background is off by 0.2 levels of 255, before by 5.5.
 - Photons come from spots only. Caustics of the sun exist only in upstream's Metal renderer.
 - Reservoirs use at most four fields, chosen by the number of pixels.
 - The caller keeps the records of earlier frames for `tracetime`. Upstream keeps a cache of its own. A scene with sphere clouds shares no light between frames. As upstream, frames also share none when the sky, dome, fog, air, probes, bounces or a material differ, so air that moves with time ends the shared light.

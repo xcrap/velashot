@@ -27,6 +27,7 @@ Paths are below `src/project/`.
 | ../mac/linear_plate_mac.m | done | Writing and the frame hash in `projectlinearwrite` and `platesequence`, reading in `projecthostlinear` by the renderer |
 | ../mac/linear_seq_cache_mac.m, the pictures that come from Blender | done | `projectlinearlive`. The cache for the preview belongs to the renderer |
 | media/conform_tests.blood, loudness_tests, pictures_tests, probe_media_tests | done | In `tests/` under the names of the packages |
+| ../host/tests/linear_interop_tests.blood | done | `tests/projectlinearinterop` has what [linearview.md](linearview.md) does not name elsewhere |
 
 New here, without a file in upstream:
 
@@ -37,6 +38,7 @@ New here, without a file in upstream:
 | `projectmediareel` | Decoded pictures and sound at a project time |
 | `projectmediarelink` | Finds missing files again |
 | `projectmediapcm`, `projectmediaout` | Sound for analysis; options and output files that the commands share |
+| `tools/blender/plates.py` | Blender's end of the live plates, written for this project. Upstream's add-on is not needed |
 
 ## Functions
 
@@ -73,7 +75,51 @@ Commands of the `project` program, each without its verb:
 
 `relink PROJECT.json [--from FOLDER]... [--cache FOLDER] [--remember] [--emit-ops]` changes nothing. It lists the missing files and answers with guarded edits for `project apply`. A file whose hash is known is only accepted with that hash. A file found by its name alone says `"match":"name"`. When two files fit equally well it takes neither and lists both.
 
-`platewire.ask` is the connection to a running Blender with the stream-plate add-on. The functions of `platelive` that need one take it as their last argument.
+`platewire.ask` is the connection to a running Blender. The functions of `platelive` that need one take it as their last argument.
+
+## Live plates with Blender
+
+Start Blender with the scene and leave it running:
+
+```sh
+Blender --background --factory-startup set.blend --python tools/blender/plates.py -- --session set
+```
+
+A project then names the session: `"set":{"type":"stream_plate","blend":"set.blend","session":"set","frames":24}`. The script installs nothing and changes no settings of Blender. It puts every setting of the scene back after a render. Frames go to `FOLDER/frames`, where `FOLDER` is `BLOODSHOT_PLATE_RUNTIME_DIR` or `--folder`.
+
+macOS allows 103 bytes for the path of a socket. In a folder with a longer path, the script puts the socket into a private folder of its own in `TMPDIR` or `/tmp`, which only the user can open, and removes it at the end. The record of the session names the real place, so programs find it. `tests/platesblender` tries both.
+
+Tried with Blender 5.3.1 without a window, on a scene whose colors are known. `tests/platesblender` does it again, and on a Mac without Blender it says so and tries only the script and the protocol.
+
+| Verb | With a real Blender |
+| --- | --- |
+| `validate`, `inspect`, `scopes` | Work |
+| `still`, `render` | Work with both engines: PNG, EXR, folders of EXR files, ProRes and H.264. Values are exact in linear light |
+| `preview` | Works with both engines and shows edits in Blender. A scene that was loaded again finds its old frames |
+| `freeze` | Works. It refuses unsaved edits unless `--allow-dirty` is there |
+| `import-take` | Works on what `freeze` made, without Blender |
+| `mediastream` in a film | Works |
+
+Also tried: two sessions in one project, cameras by name, `frame_origin`, reversed clips, Cycles on the CPU and the GPU, EEVEE, files with several layers, and a shadow that multiplies the picture below it.
+
+What does not work, all as in upstream unless noted:
+
+- `percentage` below 100 with the linear engine. It is refused after the render, because the size does not fit. The other engine enlarges the picture.
+- A role such as `shadow_mult` without its name in `layers`. The script does not switch passes on either: Blender has to have them.
+- A depth pass with sky behind it. Blender writes 10,000,000,000 there, more than a 16-bit canvas can hold.
+- Any scene but the one that is active in Blender.
+- Not tried: the script in a Blender with a window. It uses a timer there.
+
+Single runs at 1920x1080 with a load of 27 to 34, with a scene of one square:
+
+| | New frames | Frames seen before |
+| --- | --- | --- |
+| `still`, Cycles with 1 sample | 0.30 s | 0.20 s |
+| 8 frames to ProRes, Cycles | 1.1 s | 0.6 s |
+| 8 frames to H.264, Cycles | 1.0 s | |
+| `still`, EEVEE with 4 samples | 0.52 s | 0.26 s |
+| 8 frames to ProRes, EEVEE | 2.1 s | 0.64 s |
+| Jump in the preview, linear engine | 180 ms | 72 ms |
 
 ## Times
 
@@ -101,7 +147,7 @@ The linear engine at 1920x1080 with an EXR sequence as its source (load 55, one 
 ## Differences
 
 - `conform_required` is not the end for an FFV1 recording: with a cache folder a reel converts it and reads the copy.
-- `ffmpeg` and `ffprobe` have no time limits, except in `projectmediapcm`. Their errors show the last 600 bytes; upstream shows up to 1200.
+- Probing and conforming have the time limits of upstream, from 10 seconds to 3 minutes. When one is hit, the message is "ffprobe did not end within 25 s". The conversions that only exist here, small copies and sound for the cache, have none.
 - The texts for a broken EXR file are those of `exr`.
 - Paths with a line break are refused where another program has to read them.
 - A take whose folder has `%` or `#` in its name is imported with `files` instead of a pattern, which could not name it.
@@ -116,12 +162,11 @@ The linear engine at 1920x1080 with an EXR sequence as its source (load 55, one 
 
 ## Requests
 
-- **Native agent:** a time limit for `host.ask`, longer error texts from it, and a call that reads a part of a file.
-- **Renderer:** `projectrender` uses the live plates already. The commands `render` and `still` with `--engine linear` have to call `projectlinearwrite.render` and `platesequence.render`, and the preview `projectlinearlive.rendered` for the frame it shows.
+None are open. Done since the first version of this file: time limits, longer error texts, accents in them and reading a part of a file in `host`, and all commands with `--engine linear`.
 
 ## Not tried
 
-- A real Blender. `tests/platewire` plays the add-on on a real socket; the other tests with live plates use a stand-in inside the program.
+- `tools/blender/plates.py` in a Blender with a window, and upstream's own add-on.
 - A camera recording from a real camera in the linear engine. The tests make small 10-bit HEVC movies.
 
 ## Language gaps
