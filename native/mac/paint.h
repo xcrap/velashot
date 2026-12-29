@@ -20,10 +20,22 @@ typedef struct {
 static inline int paint_add(PaintList *list, PaintRun run) {
     uint32_t lo = run.first / PAINT_TILE, hi = (run.stop - 1) / PAINT_TILE;
     uint32_t n = hi - lo + 1;
-    if (list->count == PAINT_RUNS || n > PAINT_LINKS - list->links) return 0;
+    // Nothing from a completely covered tail reaches the picture. Only
+    // discard runs if the replacement itself fits this batch.
+    uint32_t count = list->count, links = list->links;
+    if (run.keep == 0.f) {
+        while (count) {
+            const PaintRun *prev = &list->runs[count - 1];
+            if (prev->first < run.first || prev->stop > run.stop) break;
+            links -= (prev->stop - 1) / PAINT_TILE - prev->first / PAINT_TILE + 1;
+            count--;
+        }
+    }
+    if (count == PAINT_RUNS || n > PAINT_LINKS - links) return 0;
+    list->count = count;
     if (!list->count || lo < list->firstTile) list->firstTile = lo;
     if (!list->count || hi > list->lastTile) list->lastTile = hi;
-    list->links += n;
+    list->links = links + n;
     list->runs[list->count++] = run;
     return 1;
 }
@@ -40,6 +52,14 @@ static inline size_t paint_bytes(const PaintList *list) {
 // Fill backwards so the prefix sums become the start of each tile's slice.
 static inline void paint_pack(const PaintList *list, uint32_t *out) {
     uint32_t n = paint_tiles(list);
+    // A solid backdrop followed by a different kernel has one run shared
+    // by all tiles. No counting, prefix sum or scatter is needed.
+    if (list->count == 1) {
+        for (uint32_t t = 0; t <= n; t++) out[t] = n + 1 + t;
+        memset(out + n + 1, 0, n * sizeof *out);
+        memcpy(out + out[n], list->runs, sizeof(PaintRun));
+        return;
+    }
     memset(out, 0, (n + 1) * sizeof *out);
     for (uint32_t i = 0; i < list->count; i++) {
         const PaintRun *r = list->runs + i;

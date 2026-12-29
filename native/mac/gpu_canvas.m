@@ -53,6 +53,26 @@ static os_unfair_lock lock = OS_UNFAIR_LOCK_INIT;
 
 uint64_t vx_ext_hostSolveOff(uint64_t leave);
 
+// One snapshot per worker. Its key is the actual drawing list up to an item
+// boundary chosen by stage. The rig stays immutable while the worker owns it.
+enum { STAGE_WORDS = 65536, STAGE_BYTES = 64 << 20 };
+static struct {
+    bool active;
+    const uint64_t *rig;
+    uint64_t rigLen, header[HEAD - 1], count, saved, serial;
+    Record *target;
+} stage;
+static uint64_t stageKey[STAGE_WORDS];
+static id<MTLBuffer> snapshot;
+static uint64_t restores;
+
+static void forget_stage(void) {
+    if (forked) return;
+    if (snapshot) mac_give(snapshot, stage.serial);
+    snapshot = nil;
+    memset(&stage, 0, sizeof stage);
+}
+
 // ---- Pages ----
 
 static void protect(Record *r, int how) {
@@ -327,6 +347,7 @@ static bool release_array(void *p) {
         os_unfair_lock_lock(&lock);
         Record *r = record_of(p);
         if (r && r->words == p) {
+            if (stage.target == r) stage.target = NULL;
             drop_twin(r);
             uint8_t *map = r->pages - PAGE;
             size_t bytes = r->bytes + PAGE;
@@ -356,6 +377,7 @@ void mac_canvas_used(uint64_t slot) { records[slot - MAC_CANVASES].serial = mac_
 // All pixels to the CPU, and no twin stays: the process leaves the GPU.
 void mac_canvas_home(void) {
     os_unfair_lock_lock(&lock);
+    forget_stage();
     for (int i = 0; i < RECORDS; i++) {
         Record *r = records + i;
         home(r);
@@ -433,7 +455,7 @@ static bool send_header(Record *r, const uint32_t *now, NSString **why) {
     return true;
 }
 
-static bool bring(Record *r, NSString **why) {
+static bool bring(Record *r, id<MTLBuffer> start, bool overwrite, NSString **why) {
     r->asked = ++clock_;
     int i = (int)(r - records);
     // The header lies on a page that is never locked, so it may have changed. Word 7 is the
@@ -442,16 +464,24 @@ static bool bring(Record *r, NSString **why) {
     header(r->words, now);
     now[7] = 0;
     if (r->where == BLACK) {
-        // Black comes from the GPU itself, and no page of the array is ever made.
+        // A saved stage or a full opaque run can replace the clear. The header
+        // always comes from this canvas.
         if (!new_twin(r, false, why)) return false;
-        id<MTLBlitCommandEncoder> fill = [mac_work() blitCommandEncoder];
-        if (!fill) {
-            *why = @"cannot clear a canvas on the GPU";
-            return false;
+        if (!overwrite) {
+            id<MTLBlitCommandEncoder> fill = [mac_work() blitCommandEncoder];
+            if (!fill) {
+                *why = @"cannot initialize a canvas on the GPU";
+                return false;
+            }
+            if (start) {
+                [fill copyFromBuffer:start sourceOffset:0 toBuffer:twins[i] destinationOffset:HEAD * 4 size:(r->count - HEAD) * 4];
+                stage.serial = mac_serial();
+            } else {
+                [fill fillBuffer:twins[i] range:NSMakeRange(HEAD * 4, (r->count - HEAD) * 4) value:0];
+            }
+            [fill endEncoding];
+            r->serial = mac_serial();
         }
-        [fill fillBuffer:twins[i] range:NSMakeRange(HEAD * 4, (r->count - HEAD) * 4) value:0];
-        [fill endEncoding];
-        r->serial = mac_serial();
         if (!send_header(r, now, why)) return false;
         r->where = GPU;
     } else if (r->where == CPU) {
@@ -472,6 +502,103 @@ static bool is_canvas(const uint64_t *c, uint64_t len) {
 static Record *find(const uint64_t *c, uint64_t len) {
     Record *r = record_of(c);
     return r && r->words == c && r->count == len ? r : NULL;
+}
+
+// ---- The unchanged beginning of a stage ----
+
+// Each enter starts a new lifetime, even if an allocator reused the address.
+uint64_t vx_ext_hostStageRig(const uint64_t *rig, uint64_t len, uint64_t enter) {
+    if (forked) return 0;
+    os_unfair_lock_lock(&lock);
+    if (enter != 2) {
+        forget_stage();
+        if (enter == 1) {
+            stage.rig = rig;
+            stage.rigLen = len;
+            stage.active = true;
+        }
+    }
+    bool same = stage.active && stage.rig == rig && stage.rigLen == len;
+    os_unfair_lock_unlock(&lock);
+    return same;
+}
+
+static Record *stage_canvas(const uint64_t *c, uint64_t len) {
+    if (!stage.active || !guarded || lost || forked || vx_ext_hostSolveOff(0) ||
+        vx_ext_hostNoted(4) == 4 || len > HEAD + STAGE_BYTES / 4) return NULL;
+    Record *r = find(c, len);
+    if (!r || r->frame != frame_ || !is_canvas(c, len) ||
+        c[0] * c[1] * (c[4] == 4 ? 4 : 3) != len - HEAD) return NULL;
+    return r;
+}
+
+// Word 7 (the look) belongs to this frame's finish, never to its cached pixels.
+uint64_t vx_ext_hostStageMatch(const uint64_t *c, uint64_t len, const uint64_t *key, uint64_t words) {
+    if (words && words <= STAGE_WORDS) mac_wake(key, words);
+    os_unfair_lock_lock(&lock);
+    Record *r = stage_canvas(c, len);
+    uint64_t same = 0;
+    stage.target = NULL;
+    if (r && r->where == BLACK && words && words <= STAGE_WORDS) {
+        if (!memcmp(stage.header, c, sizeof stage.header)) {
+            while (same < stage.count && same < words && stageKey[same] == key[same]) same++;
+        }
+        memcpy(stage.header, c, sizeof stage.header);
+        memcpy(stageKey + same, key + same, (words - same) * sizeof *key);
+        stage.count = words;
+        stage.target = r;
+    } else stage.count = 0;
+    if (same < stage.saved) stage.saved = 0;
+    os_unfair_lock_unlock(&lock);
+    return same;
+}
+
+uint64_t vx_ext_hostStageRestore(uint64_t *c, uint64_t len) {
+    os_unfair_lock_lock(&lock);
+    Record *r = stage_canvas(c, len);
+    uint64_t words = 0;
+    if (r && r == stage.target && r->where == BLACK && stage.saved &&
+        !memcmp(stage.header, c, sizeof stage.header)) @autoreleasepool {
+        NSString *why = nil;
+        if (flush_ink(&why) && bring(r, snapshot, false, &why)) {
+            words = stage.saved;
+            restores++;
+        } else lost = true;
+    }
+    os_unfair_lock_unlock(&lock);
+    return words;
+}
+
+// Only GPU pixels are eligible. Never round a CPU result just to cache it.
+// Both directions use the same command queue as the draws around them.
+uint64_t vx_ext_hostStageSave(const uint64_t *c, uint64_t len, uint64_t words) {
+    os_unfair_lock_lock(&lock);
+    Record *r = stage_canvas(c, len);
+    bool saved = false;
+    if (r && r == stage.target && (r->where == GPU || r->where == BOTH) &&
+        words && words <= stage.count && !memcmp(stage.header, c, sizeof stage.header)) @autoreleasepool {
+        uint64_t bytes = (len - HEAD) * 4;
+        if (snapshot.length < bytes) {
+            if (snapshot) mac_give(snapshot, stage.serial);
+            stage.saved = 0;
+            snapshot = mac_get(bytes, false, NULL);
+        }
+        NSString *why = nil;
+        if (snapshot && flush_ink(&why)) {
+            id<MTLBlitCommandEncoder> copy = [mac_work() blitCommandEncoder];
+            if (copy) {
+                [copy copyFromBuffer:twins[r - records] sourceOffset:HEAD * 4 toBuffer:snapshot destinationOffset:0 size:bytes];
+                [copy endEncoding];
+                stage.serial = r->serial = mac_serial();
+                stage.saved = words;
+                mac_step(1);
+                saved = true;
+            }
+        }
+        stage.target = NULL;
+    }
+    os_unfair_lock_unlock(&lock);
+    return saved;
 }
 
 // A contiguous run of premultiplied ink. Keep is separate from alpha so
@@ -495,7 +622,8 @@ uint64_t vx_ext_hostCanvasInk(uint64_t *c, uint64_t len, uint64_t first, uint64_
     bool drawn = false;
     if (r && r->frame == frame_) @autoreleasepool {
         NSString *why = nil;
-        if (ready_ink(&why) && flush_ink(&why) && bring(r, &why)) {
+        bool overwrite = !first && stop * channels == len - HEAD && run.keep == 0;
+        if (ready_ink(&why) && flush_ink(&why) && bring(r, nil, overwrite, &why)) {
             if (r->where == BOTH) move_to(r, GPU);
             painting = r;
             inkChannels = channels;
@@ -518,7 +646,7 @@ vx_count vx_ext_hostCanvasBring(const uint64_t *c, uint64_t len) {
         os_unfair_lock_lock(&lock);
         Record *r = find(c, len);
         if (!r) r = guest(c, len);
-        bool good = flush_ink(&why) && bring(r, &why);
+        bool good = flush_ink(&why) && bring(r, nil, false, &why);
         if (!good && guarded) lost = true;
         os_unfair_lock_unlock(&lock);
         return good ? (vx_count){slot_of(r), vx_ok("", 0).error} : (vx_count){0, vx_error(why.UTF8String ?: "no reason given").error};
@@ -564,6 +692,7 @@ uint64_t vx_ext_hostCanvasErase(uint64_t *c, uint64_t len) {
         // Pages that the CPU used go back, and new ones are black.
         if (r->used && mmap(r->pages, r->bytes, PROT_NONE, MAP_ANON | MAP_PRIVATE | MAP_FIXED, -1, 0) == MAP_FAILED) r = NULL;
         if (r) {
+            if (stage.target == r) stage.target = NULL;
             r->used = false;
             r->where = BLACK;
             @autoreleasepool { drop_twin(r); }
@@ -606,9 +735,10 @@ uint64_t vx_ext_hostCanvasGuard(uint64_t on) {
     return retry;
 }
 
-// 0 how many canvases there are, 1 the bytes of their twins.
+// 0 how many canvases there are, 1 the bytes of their twins, 2 stage restores.
 uint64_t vx_ext_hostCanvasCount(uint64_t what) {
     if (what == 1) return twinBytes;
+    if (what == 2) return restores;
     // For tests/gpucanvas.py: an access outside of all canvases.
     if (what == 99) return *(volatile uint64_t *)(uintptr_t)16;
     uint64_t n = 0;
