@@ -1,17 +1,20 @@
 # What of Bloodshot is here, and what is not
 
-Checked on 29 December 2026 at commit 863f75d, against Bloodshot c3226e3. Work that was finished up to commit 76981b7 is taken out of the list of missing parts and named [at the end](#finished-since). The totals are those of 863f75d. The reports in `docs/port/` say how each part was ported. This file says what a user of Bloodshot will not find.
+Checked on 29 December 2026 at commit d676db3, against Bloodshot c3226e3. The first check was at 863f75d. What was missing then and is here now stands [at the end](#finished-since-the-first-check). The reports in `docs/port/` say how each part was ported. This file says what a user of Bloodshot will not find.
 
-**In short:** the engine is here. I took 67 files from the rows marked done, and found a counterpart for every public function in them. What is missing lies around the engine: some simulations on the GPU, the pages of `performance` for a browser, and an installer.
+**In short:** the engine is here. I took 67 files from the rows marked done, and found a counterpart for every public function in them. What is missing lies around the engine: fire and plumes of dust on the GPU, the pages of `performance` for a browser, and an installer.
 
 ## How this was checked
 
-- **Files.** A script looked up all 1,958 files of Bloodshot in the tables of the 23 reports. Files without a row, and files with two different answers, were judged by reading.
-- **Names.** Every public function, constant, case and field of about 800 source files was searched for in the 566 packages. Most were renamed, so names without a match were read by hand in the sample below and for the lists that a user sees. Elsewhere they were only spot-checked.
+- **Files.** A script looked up all 1,958 files of Bloodshot in the tables of the 29 reports. Files without a row, and files with two different answers, were judged by reading.
+- **Names.** Every public function, constant, case and field of about 800 source files was searched for in the 605 packages. Most were renamed, so names without a match were read by hand in the sample below and for the lists that a user sees. Elsewhere they were only spot-checked.
 - **Lists.** Flags, project verbs, JSON keys, presets and choices were compared one by one.
-- **Reach.** For every package, a script checked whether a film, a tool or a command gets to it.
+- **Error texts.** Those without a similar text here were read for `audio`, `core`, `shading` and `stage`. The two reports on tests cover the other folders.
+- **Reach.** For every package, a script checked whether a film, a tool or a command gets to it. 457 are reached. The other 148 are for films to import, such as `pyroarc` or `stagepuppet`, or help the tests. So far only tests use them.
 
-Nothing was built or run for this audit, and Bloodshot itself has never run on this Mac. So this file says that code exists and can be reached. That results are right is the business of the tests.
+Files, names, flags, keys of a project, presets, error texts and reach were repeated at d676db3. The sample and the other lists are from 863f75d.
+
+Nothing was built or run for the totals and lists, and Bloodshot itself has never run on this Mac. So this file says that code exists and can be reached. That results are right is the business of the tests.
 
 ## Totals
 
@@ -19,32 +22,33 @@ Files / lines. Lines of pictures and fonts are counted like text and mean little
 
 | Area | Done | Partial | Replaced | Left out | Missing | Cannot work here | Tests without a row |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| src/host | 179 / 59,356 | 23 / 9,914 | 20 / 5,363 | 11 / 3,642 | | 14 / 5,212 | 60 / 17,815 |
-| src/sim | 176 / 68,027 | | 1 / 227 | | | 2 / 349 | 26 / 8,612 |
-| src/mac, gpu, vendor | 244 / 57,107 | 2 / 467 | 78 / 17,499 | | 2 / 606 | 3 / 972 | |
-| src/project | 168 / 66,430 | 11 / 2,466 | 1 / 339 | 1 / 444 | | | 1 / 193 |
-| src/stage | 111 / 31,891 | 1 / 568 | | | | | |
-| src/character | 56 / 23,630 | | | | | | 16 / 4,394 |
-| src/verify | 54 / 19,435 | 6 / 2,514 | | 1 / 123 | | | |
-| src/geometry | 39 / 15,654 | 2 / 1,192 | | | | | 8 / 2,608 |
-| src/core | 42 / 13,446 | 2 / 992 | | | | 1 / 180 | 4 / 1,367 |
+| src/host | 250 / 82,230 | 13 / 5,292 | 20 / 5,363 | 8 / 2,808 | | 14 / 5,212 | 2 / 397 |
+| src/sim | 202 / 76,639 | | 1 / 227 | | | 2 / 349 | |
+| src/mac, gpu, vendor | 248 / 58,440 | 1 / 102 | 77 / 17,137 | | | 3 / 972 | |
+| src/project | 169 / 66,623 | 11 / 2,466 | 1 / 339 | 1 / 444 | | | |
+| src/stage | 112 / 32,459 | | | | | | |
+| src/character | 72 / 28,024 | | | | | | |
+| src/verify | 55 / 20,001 | 5 / 1,948 | | 1 / 123 | | | |
+| src/geometry | 49 / 19,454 | | | | | | |
+| src/core | 46 / 14,813 | 2 / 992 | | | | 1 / 180 | |
 | src/shading | 41 / 14,664 | 1 / 425 | 2 / 194 | | | | |
-| src/scene | 15 / 4,645 | | | 3 / 771 | | | 1 / 325 |
-| src/audio | 10 / 3,558 | 2 / 504 | | | | | |
+| src/scene | 16 / 4,970 | | | 3 / 771 | | | |
+| src/audio | 12 / 4,062 | | | | | | |
 | src/edit | 5 / 1,941 | | | | | | |
-| src/cli | 14 / 1,241 | | | 3 / 986 | 1 / 118 | | |
+| src/cli | 15 / 1,359 | | | 3 / 986 | | | |
 | src/examples | 2 / 316 | | | | | | |
 | src/linux, src/win | | | | | | 202 / 46,890 | |
-| tools | 26 / 9,247 | 1 / 612 | | 28 / 8,673 | 33 / 9,484 | 10 / 2,070 | 11 / 2,551 |
-| scripts | 7 / 1,309 | | | 18 / 3,424 | 14 / 2,347 | 4 / 1,445 | |
-| docs, skills | 3 / 389 | | | 2 / 1,700 | 27 / 2,803 | | |
+| tools | 73 / 22,671 | | | 26 / 7,896 | | 10 / 2,070 | |
+| scripts | 15 / 2,145 | | | 18 / 3,424 | 6 / 1,511 | 4 / 1,445 | |
+| docs, skills | 30 / 3,192 | | | 2 / 1,700 | | | |
 | assets | 40 / 10,357 | | | 9 / 10,096 | | | |
-| Other | 6 / 2,050 | | 6 / 2,522 | 41 / 4,185 | | 3 / 66 | 1 / 659 |
-| **All** | **1,238 / 404,693** | **51 / 19,654** | **108 / 26,144** | **117 / 34,044** | **77 / 15,358** | **239 / 57,184** | **128 / 38,524** |
+| Other | 7 / 2,709 | | 6 / 2,522 | 41 / 4,185 | | 3 / 66 | |
+| **All** | **1,459 / 467,069** | **33 / 11,225** | **107 / 25,782** | **112 / 32,433** | **6 / 1,511** | **239 / 57,184** | **2 / 397** |
 
 - **Replaced:** other code does the job, such as Metal buffers and shader text that Vela callbacks or the translated shader stand in for.
 - **Left out:** nobody who makes films needs it, such as Bloodshot's own releases and its build scripts.
-- **Partial** counts parameters, render layers and control of the viewer, whose reports say done. The table below says why.
+- **Partial** is 21 files of tests and 12 of code. The table below names the code. Two of the 12 belong to `performance --viewer`.
+- **Done** includes the test files that [tests-host.md](port/tests-host.md) and [tests-sim.md](port/tests-sim.md) go through case by case.
 - The packages of Blood that Bloodshot uses (audio, materials, timeline) are ported too. The numbers do not include them.
 
 ## Not done yet
@@ -54,13 +58,13 @@ Everything here could work on this Mac. "Work" is a guess: small changes one pac
 | What | State | Why | What a user notices | Work |
 | --- | --- | --- | --- | --- |
 | `verify` and `--lint` on a 3D film | replaced | They paint every frame at 480 by 270 with 4 samples to look for broken and popping pixels. Upstream checks the numbers of the 3D scene and paints nothing. `--lint --no-pixels` and the check before a render do the same here | `verify` finds more, but takes longer: 3 minutes with 2 jobs for the 120 frames of the example `still_life` | small |
-| Simulations on the GPU: sand, snow, mud, particles, fire and smoke | replaced | These solvers run on the CPU. Liquids, their surfaces and impacts use the GPU with `--gpu`, see [gpusolve.md](port/gpusolve.md) | Same kind of result, longer waits for large fires and explosions | large |
+| Simulations on the GPU: plumes of fire and dust, plain fire, light in coupled steam, sprites | replaced | They run on the CPU. Liquids, their surfaces and impacts use the GPU with `--gpu`, see [gpusolve.md](port/gpusolve.md). Sand, snow, mud, jelly and the dust of a demolition run on the CPU in Bloodshot too | Same kind of result, longer waits for large fires | medium |
 | `performance --viewer`, `performance verify`, the page of `performance studio` | missing | They need Three.js, esbuild and gltf-validator. Node and Bun are here, those three packages are not, and somebody has to agree to download them | A captured performance cannot be looked at in the browser. The commands refuse and say why | medium |
 | `scene3d_plume_lint` warnings | left out | They warn about upstream's other GPU backends | None | |
 | Live takes in projects: `live_take`, `take_player` | partial | Upstream's list of producers is empty, so nobody can use it there either | None | |
 | An installer and updates: `bloodshot_install`, `bloodshot_release`, Homebrew, AUR | left out | They publish Bloodshot's own programs | Velashot needs a checkout with the Vela compiler and Rust. There is no single program to install | medium |
-| Partial in name only: `core/time`, `core/codec`, `measure/probe_cli`, `shader_registry`, `hdr_exposure.metal` | partial | Traits, packed records and Metal text have no use in Vela. `clock`, `seqhash`, `measureprobecli`, `stampink` and `film` do the job | None | |
-| Tests that are partly ported: 23 files in `host`, `project` and `verify` | partial | The rest compares Metal pictures or belongs to another package | None directly | medium |
+| Partial in name only: `core/time`, `core/codec`, `measure/probe_cli`, `shader_registry`, `hdr_exposure.metal`, `scene3d_material`, `scene3d_mat_ext`, `project_capacity` | partial | Traits, packed records, Metal text and the budgets of Metal have no use in Vela. `clock`, `seqhash`, `measureprobecli`, `stampink`, `film`, `verifyscene` and `projecthostplayer` do the job | None | |
+| Tests that are partly ported: 21 files in `host`, `project` and `verify`. Two more have no row: `pathtrace_oidn_medium_tests` and `gpu_print_tests` | partial | The rest compares Metal pictures or belongs to another package. Intel's denoiser and the print look have tests of their own here | None directly | medium |
 
 ## Cannot work here
 
@@ -86,19 +90,19 @@ Bloodshot's releases, continuous integration and package scripts, `tools/transpo
 
 | List | Upstream | Result |
 | --- | --- | --- |
-| Flags | 497 | 141 are not named here. Nearly all belong to the farm, `shot` and `frames`, which came later, or to scripts. `track`, `qa`, `image`, `measure`, `sheet`, `contact`, `flow`, `score_sync` and `state_diff` have all of theirs |
-| Film flags | 61 | All but one are here under their name. `--shutter-samples` is called `--samples` |
+| Flags | 497 | 93 are not named here. Nearly all are words of scripts, of `tools/transport`, `bench_render`, `lexicon` and the installer, or go to other programs such as curl and Godot. `track`, `qa`, `image`, `measure`, `sheet`, `contact`, `flow`, `score_sync` and `state_diff` have all of theirs. `proof_slice --profiles` tells the compiler's own times and is left out |
+| Film flags | 61 | All there. `--shutter-samples` is called `--samples`. The flags that steer an open window belong to `velashot viewer` |
 | Project verbs | 35 | All there |
 | JSON keys and values of a project | 1,493 | 33 are absent, all internal labels or built from parts |
 | Choices: eases, events, noise, blend modes, text reveals, stamps, minerals, trees, joints, liquids, debris, colliders, lint rules | all | All there, some under other names |
-| Presets and constructors | 321 | 76 have another name. Those that I looked up exist |
+| Presets and constructors | 321 | 76 have another name. I looked up each of them, and all exist or need no function of their own |
 | Film looks | 13 | All there: `gradelook` |
 | Transitions, kit parts | 19 / 10 files | All there: `transition`, `kit*` |
 | Material recipes | 20 | All there: `materialcatalog`, `materialrecipe` |
 | Voices, drums, foley, cinema sounds | all | All there: `music`, `sfx`, `audiosynth`, `audioensemble` |
-| Solvers | 15 folders | All there, on the CPU |
-| Passes of a render | 19 | All there, plus position and motion. See the first row above |
-| Error texts | 2,863 | 1,084 share less than a third of their words with ours. Most are about Metal, Linux or Blood's types, or say the same in other words. I read only a part of the list, so some checks of bad input may be missing |
+| Solvers | 15 folders | All there, on the CPU. Liquids, their surfaces and impacts also run on the GPU |
+| Passes of a render | 19 | All there, plus position and motion |
+| Error texts | 2,863 | 1,078 share less than a third of their words with ours. Most are about Metal, Linux or Blood's types, or say the same in other words. In the four folders that I read, no check that a film needs is missing |
 
 ## The sample
 
@@ -133,24 +137,17 @@ Bloodshot's releases, continuous integration and package scripts, `tools/transpo
 | tracer | rig, scene3d |
 | verify | picture_qa, trace_benchmark, sheet_cli, audit_luminance, audio_qa |
 
-## Rows of the reports that need a correction
+## Files with two answers
 
-| File | The tables say | True |
-| --- | --- | --- |
-| `mac/pathtrace_sparse*`, `_impact*`, `_aether_r5` | native: not ported, matter: done | done: `tracesmoke*` |
-| `mac/linear_render`, `linear_stack` | native: not here | done: `projecthostlinear`, `projectrenderlinear` |
-| `stage/draw`, `effects/glow`, `turbulent_displace` | text: partial, stage and vector2d: done | done |
-| `host/tests`: `pathtrace_transport`, `plume`, `sparse`, `multi_plume`, `cryo`, `pyro`, `pyro_stier` | tracer: not here, matter: done or partial | matter is right |
-
-Six more rows were wrong, in look, bodies, mesh, vector2d, audio and edit. They are corrected. In all, 58 files stand in two tables with different answers. The rest differ only in wording: one table names the package, the other says done.
+69 files stand in two tables of the reports with different words, such as the name of a package in one and "done" in the other. None of them contradict each other any more. The wrong rows that the first check found are corrected.
 
 **Files that no table names**
 
-- **Programs a user can miss:** none is left. `tools/farm`, `tools/viewer`, `tools/frames`, `tools/shot`, `docs/`, `skills/` and `scripts/performance/benchmarks` are here since.
-- **Tests:** at 863f75d, 128 files with 38,524 lines had no row. [tests-host.md](port/tests-host.md) and [tests-sim.md](port/tests-sim.md) now go through them case by case.
-- **Internal:** 54 shaders and headers of `src/mac`, the records in `src/gpu` and `src/*.h`.
+- **Programs a user can miss:** only the browser pages of `performance`, see above.
+- **Tests:** two, named in the table of missing parts. At the first check it was 128 files with 38,524 lines.
+- **Internal:** 53 shaders and headers of `src/mac`, the records in `src/gpu` and `src/*.h`.
 
-## Finished since
+## Finished since the first check
 
 | What | Where | Commit |
 | --- | --- | --- |

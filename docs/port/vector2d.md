@@ -12,7 +12,7 @@ Paths, shapes, SVG, layers, effects and transitions, all on the CPU in linear li
 | stage/shape: path, geometry | done | |
 | stage/shape: round, trim, offset, parallel, parametric, sketch | done | |
 | stage/shape: merge, merge_edges | done | |
-| stage/layer/transform | partial | Poses, looks, blends, mattes and adjustment layers. Layer passes and node ranges are `stage.showPart`, `holds`, `layerOf` and `itemsOf`, over the list of a stage. Missing: a group of layers that shares one outer pose and blend. Only project files have those, and `projecthostgroup` reads them |
+| stage/layer/transform | done | Poses, looks, blends, mattes and adjustment layers. Layer passes and node ranges are `stage.showPart`, `holds`, `layerOf` and `itemsOf`, over the list of a stage. A group of layers that shares one outer pose and blend is `stage.groupBegin` or `groupWhole` in a film, and `projecthostgroup` in a project |
 | stage/layer/lens_cards | done | The caller loads the pictures, see Differences |
 | stage/effects: contract | done | The records, their limits and the stack |
 | stage/effects: gaussian_blur, invert, chroma_key, luma_key, grade, hsl_secondary | done | |
