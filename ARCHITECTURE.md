@@ -81,12 +81,14 @@ Later packages document their functions in `docs/port/`:
 | [look](docs/port/look.md) | `grade*`, `stamp*` |
 | [text](docs/port/text.md) | `font`, `lettering`, `typeset`, `reveal`, `caption` |
 | [bodies](docs/port/bodies.md) | `rigid*`, `deform*`, `fracture*` |
-| [tracer](docs/port/tracer.md) | `trace*`, `bsdf*`, `light*`, `world*` |
+| [tracer](docs/port/tracer.md) | `trace*`, `bsdf*`, `light*`, `world*`, `scene*`, `camera*` |
 | [matter](docs/port/matter.md) | `particle*`, `pyro*`, `sand*`, `mpm*`, `organic*` |
 | [fluids](docs/port/fluids.md) | `fluid*`, `liquid*`, `river*`, `wave*` |
 | [character](docs/port/character.md) | `rig*`, `solve*`, `locomotion*`, `skin*` |
 | [cloth](docs/port/cloth.md) | `xpbd*`, `avbd*`. A simulated world is one `vector` |
 | [edit](docs/port/edit.md) | `edit*`, `projectdoc*`, `projectops*`, `projectpack*` |
+| [media](docs/port/media.md) | `projectmedia*`, `plate*` |
+| [verify](docs/port/verify.md) | `verify*`, `measure*`, `qa*` |
 | [commands](docs/port/commands.md) | `commands*`, `worker*`, and the programs in `tools/` |
 | [native](docs/port/native.md) | `film`, `host`, `gpu`, `encode`, `exr`, `picture`, `preview*`, `capture*`, `videoin*`, `viewer*`, `media*` |
 

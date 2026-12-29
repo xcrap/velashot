@@ -78,7 +78,7 @@ All paths are under `src/stage`.
 | performer.blood | done | `stageperformer` |
 | puppet.blood | done | `stagepuppet` over `rigpuppet` |
 | video.blood | done | `stagetrunk.addMovie` and `stage.movie` over `videoin` |
-| exr_plate.blood | not started | It hands a live stream of EXR frames from another process to the GPU. A rendered picture can go into the trunk with `addPlate` |
+| exr_plate.blood | done | `mediaexr` reads the frames and `mediastream` draws the picture of a running Blender, see [native](native.md). A rendered picture can go into the trunk with `addPlate` |
 | plate_ground.blood | done | `stage.ground` records it. Nothing reads it yet |
 | camera/rig2d.blood, rig2d_tests.blood | done | `stagecamera` |
 | camera/lens.blood, lens_shot.blood | done | `stagelens`, with the pixels of `mac/lens_mac.m` |
