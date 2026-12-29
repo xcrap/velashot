@@ -1,0 +1,450 @@
+import cleanupcube
+import cleanupletters
+import cleanupocclude
+import mediafolder
+import num
+import projectclirender
+import projectdoc
+import projectdoccheck
+import projectdocfx
+import projectdocpath
+import projectdocsave
+import projectdocvalid
+import projecthostplayer
+import projectmediaout
+import projectops
+import projectopscore
+import projectpackfx
+import projectrenderpreview
+import projectrenderscene
+import projecttext
+import projecttextargs
+
+// The `holdout` command: lets a subject pass in front of a title by its colors, when
+// `occlude` cannot tell it apart by brightness. From upstream's
+// src/project/cleanup/color_holdout.blood.
+//
+//     reply = cleanupholdout.verb(mut d, args, projectmedia.look)?
+//
+// The user marks regions of the subject and of what is behind it. The command fits a color
+// table to them, checks it on pixels it kept back, and writes it as a new .cube file. The
+// edits it answers with use that file; nothing else is written.
+
+const PLAN = "json! plate target samples lut emit-ops!"
+const MOST_REGIONS = 64
+const MOST_FRAMES = 24
+const MOST_PIXELS = 2048
+
+fn diagnosed(mut d: vector, code: string, field: string, message: string, report: u64) -> string {
+    return cleanupletters.trouble(mut d, code, field, message, report)
+}
+
+// ---- the two clips (proj_ho_clips) ----
+
+fn visible(d: vector, p: projectrenderscene.Project, clip: u64, id: string, field: string, producers: dict) -> Result<bool> {
+    projectdoccheck.identifierText(id, field)?
+    projectdoc.require(clip != projectdoc.NONE, field, "unknown clip " + projectopscore.quote(id))?
+    record = projectdocvalid.mediaOf(d, p.summary, projectdoc.getText(d, clip, "src"))
+    if record == projectdoc.NONE { return failure(projectdoc.broken("missing media")) }
+    video = projectdoc.get(d, clip, "video")
+    opacity = projectdoc.get(d, clip, "opacity")
+    ok = (video == projectdoc.NONE || projectdoc.truthy(d, video)) && projectdoc.getFlag(d, record, "video", false)
+    ok = ok && (opacity == projectdoc.NONE || projectdoc.truthy(d, opacity)) && !projectdoccheck.isAdjustment(d, projectdoc.get(d, p.doc, "media"), clip)
+    projectdoc.require(ok, field, "expected visible video or artwork")?
+    return projectdoc.require(!cleanupocclude.truth(d, clip, "matte") && !hasKey(producers, id), field, "unlink existing matte routes first")
+}
+
+fn inputs(mut d: vector, p: projectrenderscene.Project, plate: string, target: string) -> Result<bool> {
+    producers = dict()
+    projectpackfx.producers(d, projectdoc.get(d, p.doc, "clips"), mut producers)
+    clip = cleanupocclude.clipOf(d, p.doc, plate)
+    art = cleanupocclude.clipOf(d, p.doc, target)
+    visible(d, p, clip, plate, "plate", producers)?
+    visible(d, p, art, target, "target", producers)?
+    projectdoc.require(projectdoc.getInt(d, clip, "track", 0) < projectdoc.getInt(d, art, "track", 0), "target", "place the artwork above the plate")?
+    covers = projectdoc.getInt(d, clip, "at", 0) <= projectdoc.getInt(d, art, "at", 0) && cleanupocclude.endOf(d, art) <= cleanupocclude.endOf(d, clip)
+    projectdoc.require(covers, "plate", "plate must cover the artwork's entire interval")?
+    w = projectdoc.getInt(d, p.summary, "width", 0)
+    h = projectdoc.getInt(d, p.summary, "height", 0)
+    projectdoc.require(w * h <= 8847360, "size", "expected at most 4096 x 2160 total pixels")?
+    projectdoc.require(!projectdoccheck.usesShutter(d, p.doc) && !projectdoc.has(d, p.doc, "optical_glow"), "plate", "use a single-exposure Metal project")?
+    record = projectdocvalid.mediaOf(d, p.summary, projectdoc.getText(d, clip, "src"))
+    json = projectdoc.get(d, record, "json")
+    speed = projectdoccheck.speedOf(d, clip, "plate.speed")?
+    ok = projectdoc.has(d, json, "path") && !projectdoc.getFlag(d, record, "still", false) && !cleanupocclude.truth(d, json, "alpha_capable")
+    ok = ok && projectdoc.getText(d, json, "video_codec") != "exr" && !projectdoc.has(d, clip, "ramp") && projectdoccheck.isOne(speed)
+    projectdoc.require(ok, "plate", "expected an opaque 1x movie")?
+    rotation = projectdoc.getInt(d, record, "rotation", 0)
+    shown = projectdoccheck.turned(projectdoc.getInt(d, record, "width", 0), projectdoc.getInt(d, record, "height", 0), rotation)
+    rect = projectdoc.get(d, clip, "rect")
+    opacity = projectdoc.get(d, clip, "opacity")
+    ok = rotation % 90 == 0 && (shown.a * h == shown.b * w || projectdoc.among(d, projectdoc.get(d, clip, "fit"), "cover stretch"))
+    if rect != projectdoc.NONE { ok = ok && projectdoc.equal(d, rect, cleanupletters.box(mut d, w, h)) }
+    ok = ok && !projectdoccheck.keyedFit(d, clip) && (opacity == projectdoc.NONE || projectdoc.number(d, opacity, -1.0) == 1.0)
+    ok = ok && projectdoc.textOr(d, clip, "blend", "normal") == "normal"
+    names = stringVector()
+    projectdoccheck.eachName("parent pin transform matte_visible", mut names)
+    for name in names { if cleanupocclude.truth(d, clip, name) { ok = false } }
+    projectdoc.require(ok, "plate", "use an untransformed, opaque full-canvas plate")?
+    return cleanupocclude.effectsFit(d, clip, "grade hsl_secondary lut invert glow blur directional_blur film_grain frame")
+}
+
+// ---- the marked regions ----
+
+// One region: 1 for the subject, its field name as a node, its frame, its first entry in the
+// list of pixels, and how many there are. The same words as cleanupcube.PATCH.
+//
+// `claimed` holds the subject's rows of pixels at one frame: first, end, and the one before
+// in the same row; `heads` has the last of every row, plus one.
+fn pixelsOf(d: vector, box: u64, w: i64, h: i64, field: string, subject: bool, mut claimed: vector, mut heads: u64[], mut out: vector) -> Result<bool> {
+    spans = vector()
+    if projectdoc.has(d, box, "rect") {
+        r = projectdoccheck.region(d, projectdoc.get(d, box, "rect"), w, h, field + ".rect")?
+        for y in u64(r.y)..u64(r.y + r.height) {
+            push(mut spans, y)
+            push(mut spans, u64(r.x))
+            push(mut spans, u64(r.x + r.width))
+        }
+    } else {
+        cleanupcube.polygon(d, projectdoc.get(d, box, "polygon"), w, h, field + ".polygon", mut spans)?
+    }
+    area = 0
+    for i in 0..spans.len / 3 {
+        y = spans[3 * i]
+        from = spans[3 * i + 1]
+        to = spans[3 * i + 2]
+        area = area + to - from
+        if subject {
+            push(mut claimed, from)
+            push(mut claimed, to)
+            push(mut claimed, heads[y])
+            heads[y] = claimed.len / 3
+            continue
+        }
+        k = heads[y]
+        while k > 0 {
+            projectdoc.require(!(from < claimed[3 * k - 2] && claimed[3 * k - 3] < to), field, "overlapping foreground and background labels")?
+            k = claimed[3 * k - 1]
+        }
+    }
+    projectdoc.require(area >= 16, field, "label at least 16 pixel centres")?
+    count = area
+    if count > MOST_PIXELS { count = MOST_PIXELS }
+    run = 0
+    before = 0
+    for i in 0..count {
+        shift = f64(i) * 0.61803398875
+        rank = u64(num.floor((f64(i) + (shift - num.floor(shift))) * f64(area) / f64(count)))
+        while run + 1 < spans.len / 3 && before + spans[3 * run + 2] - spans[3 * run + 1] <= rank {
+            before = before + spans[3 * run + 2] - spans[3 * run + 1]
+            run = run + 1
+        }
+        push(mut out, spans[3 * run] * u64(w) + spans[3 * run + 1] + rank - before)
+    }
+    return success(true)
+}
+
+// Reads the marked regions, sorted by frame. `patches` gets PATCH words for each and
+// `pixels` the places of their sampled pixels.
+fn regions(mut d: vector, samples: u64, w: i64, h: i64, plate: u64, mut patches: vector, mut pixels: vector) -> Result<bool> {
+    projectdoccheck.fields(d, samples, "samples", "foreground background", "effects")?
+    names = stringVector()
+    projectdoccheck.eachName("foreground background", mut names)
+    total = 0
+    for name in names {
+        list = projectdoc.get(d, samples, name)
+        some = projectdoc.isList(d, list)
+        if some { some = projectdoc.count(d, list) > 0 }
+        projectdoc.require(some, "samples." + name, "expected a nonempty array")?
+        total = total + projectdoc.count(d, list)
+    }
+    projectdoc.require(total <= MOST_REGIONS, "samples", "at most 64 regions")?
+    first = projectdoc.getInt(d, plate, "at", 0)
+    last = cleanupocclude.endOf(d, plate) - 1
+    boxes = vector()
+    order = vector()
+    distinct = wordMap()
+    different = 0
+    for name in names {
+        list = projectdoc.get(d, samples, name)
+        for i in 0..projectdoc.count(d, list) {
+            box = projectdoc.item(d, list, i)
+            field = "samples." + name + "[" + text(i) + "]"
+            projectdoccheck.fields(d, box, field, "at", "rect polygon")?
+            projectdoc.require(projectdoc.has(d, box, "rect") != projectdoc.has(d, box, "polygon"), field, "provide exactly one rect or polygon")?
+            at = projectdoccheck.integer(d, projectdoc.get(d, box, "at"), field + ".at", first, last)?
+            if !hasKey(distinct, u64(at)) { different = different + 1 }
+            distinct[u64(at)] = 1
+            // Frames first, then the order in which they were given.
+            push(mut order, u64(at) << 8 | boxes.len / 3)
+            push(mut boxes, projectdoc.words(mut d, field))
+            push(mut boxes, box)
+            if name == "foreground" { push(mut boxes, 1) } else { push(mut boxes, 0) }
+        }
+    }
+    projectdoc.require(different <= MOST_FRAMES, "samples", "at most 24 distinct project frames")?
+    sort(mut order)
+    claimed = vector()
+    heads = array(u64(h))
+    for i in 0..order.len {
+        at = order[i] >> 8
+        if i > 0 {
+            if order[i - 1] >> 8 != at {
+                clear(mut claimed)
+                for y in 0..u64(h) { heads[y] = 0 }
+            }
+        }
+        k = 3 * (order[i] & 255)
+        from = pixels.len
+        pixelsOf(d, boxes[k + 1], w, h, projectdoc.textOf(d, boxes[k]), boxes[k + 2] == 1, mut claimed, mut heads, mut pixels)?
+        push(mut patches, boxes[k + 2])
+        push(mut patches, boxes[k])
+        push(mut patches, at)
+        push(mut patches, from)
+        push(mut patches, pixels.len - from)
+    }
+    return success(true)
+}
+
+// ---- the edits (proj_ho_edits) ----
+
+// {ops, name, lut} for a table that will be at `path`, as the project spells it.
+fn edits(mut d: vector, p: projectrenderscene.Project, plate: string, target: string, path: string, controls: u64) -> Result<u64> {
+    zero = false
+    for c in path { if c == 0 { zero = true } }
+    projectdoc.require(!zero && projectdocvalid.lower(projectdocpath.suffix(path)) == ".cube", "lut_path", "expected a .cube file path")?
+    media = projectdoc.get(d, p.doc, "media")
+    if projectdoc.isMap(d, media) {
+        for i in 0..projectdoc.count(d, media) {
+            v = projectdoc.valueOf(d, media, i)
+            if projectdoc.isText(d, v) { projectdoc.require(projectdocvalid.normal(projectdoc.textOf(d, v)) != projectdocvalid.normal(path), "lut_path", "use a new LUT path")? }
+        }
+    }
+    place = cleanupocclude.slot(d, p.doc, target)?
+    lut = cleanupocclude.prefix(target, 116) + "_holdout_lut"
+    projectdoc.require(!projectdoc.has(d, media, lut), "media", "media ID " + projectopscore.quote(lut) + " already exists")?
+    ok = projectdoc.isList(d, controls)
+    if ok { ok = projectdoc.count(d, controls) <= 14 }
+    projectdoc.require(ok, "samples.effects", "expected at most 14 mask or matte_cleanup effects")?
+    list = vector()
+    e = vector()
+    projectdoc.addText(mut d, mut e, "type", "lut")
+    projectdoc.addText(mut d, mut e, "src", lut)
+    projectdoc.addText(mut d, mut e, "space", "srgb")
+    push(mut list, projectdoc.made(mut d, e))
+    clear(mut e)
+    projectdoc.addText(mut d, mut e, "type", "luma_key")
+    projectdoc.addInt(mut d, mut e, "level", 0)
+    projectdoc.add(mut d, mut e, "tolerance", projectdoc.real(mut d, cleanupcube.FLOOR))
+    projectdoc.add(mut d, mut e, "feather", projectdoc.real(mut d, cleanupcube.WIDTH))
+    push(mut list, projectdoc.made(mut d, e))
+    for i in 0..projectdoc.count(d, controls) {
+        x = projectdoc.item(d, controls, i)
+        ok = projectdoc.isMap(d, x)
+        if ok { ok = projectdoc.among(d, projectdoc.get(d, x, "type"), "mask matte_cleanup") }
+        projectdoc.require(ok, "samples.effects[" + text(i) + "]", "expected mask or matte_cleanup")?
+        push(mut list, x)
+    }
+    projectdocfx.effects(d, controls, "samples.effects", false, projectdoccheck.Box(0.0, 0.0, 0.0, 0.0))?
+    cleanupocclude.begun(mut d, mut e, "media")
+    projectdoc.addText(mut d, mut e, "id", lut)
+    projectdoc.addText(mut d, mut e, "path", path)
+    first = projectdoc.made(mut d, e)
+    ops = cleanupocclude.edits(mut d, p.doc, cleanupocclude.clipOf(d, p.doc, plate), cleanupocclude.clipOf(d, p.doc, target), place, projectdoc.listed(mut d, list), first)?
+    edited = projectops.apply(mut d, p.doc, ops, false)
+    if !edited.ok {
+        why = projectdoc.problem(edited.error)
+        if why.code == "not_implemented" { return failure(edited.error) }
+        return failure(projectdoc.invalid("target", why.message))
+    }
+    clear(mut e)
+    projectdoc.add(mut d, mut e, "ops", ops)
+    projectdoc.addText(mut d, mut e, "name", place.name)
+    projectdoc.addText(mut d, mut e, "lut", lut)
+    return success(projectdoc.made(mut d, e))
+}
+
+// ---- reading the plate ----
+
+fn colorsFrom(mut d: vector, s: vector, player: u64, mut reel: vector, banks: vectors, whole: projectrenderpreview.Crop, patches: vector, pixels: vector, report: u64, mut raw: u8[], mut colors: vector) -> Result<bool> {
+    for i in 0..patches.len / cleanupcube.PATCH {
+        o = cleanupcube.PATCH * i
+        new = true
+        if i > 0 { new = patches[o + 2] != patches[o + 2 - cleanupcube.PATCH] }
+        if new {
+            projectrenderpreview.plate(d, s, player, mut reel, banks, i64(patches[o + 2]), u64(whole.w), u64(whole.h), whole, mut raw)?
+            for k in 0..raw.len / 4 {
+                if raw[4 * k + 3] != 255 { return failure(diagnosed(mut d, "occlusion_abstained", "plate", "expected an opaque plate at every sample", report)) }
+            }
+        }
+        for k in patches[o + 3]..patches[o + 3] + patches[o + 4] {
+            at = 4 * pixels[k]
+            push(mut colors, raw[at + 2] << 16 | raw[at + 1] << 8 | raw[at])
+        }
+    }
+    return success(true)
+}
+
+// The colors of the sampled pixels on the plate, without its looks.
+fn read(mut d: vector, p: projectrenderscene.Project, plate: u64, patches: vector, pixels: vector, report: u64, mut colors: vector) -> Result<bool> {
+    source = projectdoc.getText(d, plate, "src")
+    e = vector()
+    projectdoc.addFrom(mut d, mut e, projectdoc.get(d, p.doc, "media"), source)
+    media = projectdoc.made(mut d, e)
+    clips = vector()
+    push(mut clips, projectdoc.with(mut d, plate, "effects", projectdoc.emptyList(mut d)))
+    clear(mut e)
+    projectdoc.addFrom(mut d, mut e, p.doc, "version")
+    projectdoc.addFrom(mut d, mut e, p.doc, "size")
+    projectdoc.addFrom(mut d, mut e, p.doc, "rate")
+    projectdoc.add(mut d, mut e, "clips", projectdoc.listed(mut d, clips))
+    projectdoc.add(mut d, mut e, "media", media)
+    scene = projectrenderscene.Project(projectdoc.made(mut d, e), p.summary, p.length)
+    whole = projectrenderpreview.whole(d, p)
+    raw = heap(u64(whole.w * whole.h) * 4)
+    s = vector()
+    reel = vector()
+    banks = vectors(projecthostplayer.BANKS)
+    player = projectrenderpreview.open(mut d, scene, true, -1, mut s, mut reel, mut banks)?
+    done = colorsFrom(mut d, s, player, mut reel, banks, whole, patches, pixels, report, mut raw, mut colors)
+    projecthostplayer.close(mut reel)
+    return done
+}
+
+// {ops, diagnostics} for these two clips; the text of the table goes into `made`.
+fn plan(mut d: vector, p: projectrenderscene.Project, plate: string, target: string, samples: u64, path: string, mut made: stringVector) -> Result<u64> {
+    inputs(mut d, p, plate, target)?
+    clip = cleanupocclude.clipOf(d, p.doc, plate)
+    w = projectdoc.getInt(d, p.summary, "width", 0)
+    h = projectdoc.getInt(d, p.summary, "height", 0)
+    patches = vector()
+    pixels = vector()
+    regions(mut d, samples, w, h, clip, mut patches, mut pixels)?
+    controls = projectdoc.get(d, samples, "effects")
+    if controls == projectdoc.NONE { controls = projectdoc.emptyList(mut d) }
+    batch = edits(mut d, p, plate, target, path, controls)?
+    frames = vector()
+    for i in 0..patches.len / cleanupcube.PATCH {
+        at = patches[cleanupcube.PATCH * i + 2]
+        new = frames.len == 0
+        if !new { new = frames[frames.len - 1] != at }
+        if new { push(mut frames, at) }
+    }
+    e = vector()
+    projectdoc.addText(mut d, mut e, "plate", plate)
+    projectdoc.addText(mut d, mut e, "target", target)
+    projectdoc.addText(mut d, mut e, "holdout", projectdoc.getText(d, batch, "name"))
+    projectdoc.addText(mut d, mut e, "lut", projectdoc.getText(d, batch, "lut"))
+    projectdoc.add(mut d, mut e, "frames", cleanupocclude.numbers(mut d, frames))
+    projectdoc.add(mut d, mut e, "size", cleanupocclude.ints(mut d, w, h))
+    projectdoc.addInt(mut d, mut e, "lut_edge", i64(cleanupcube.EDGE))
+    report = projectdoc.made(mut d, e)
+    colors = vector()
+    read(mut d, p, clip, patches, pixels, report, mut colors)?
+    report = cleanupcube.fit(mut d, patches, colors, report, mut made)?
+    clear(mut e)
+    projectdoc.add(mut d, mut e, "ops", projectdoc.get(d, batch, "ops"))
+    projectdoc.add(mut d, mut e, "diagnostics", report)
+    return success(projectdoc.made(mut d, e))
+}
+
+// ---- the command ----
+
+// Device, number, size and times of every file, to see a change.
+fn stamps(paths: stringVector, mut out: vector) {
+    clear(mut out)
+    for path in paths {
+        about = mediafolder.infoOf(path)
+        if about.ok {
+            entry = about.value
+            push(mut out, entry.device)
+            push(mut out, entry.number)
+            push(mut out, entry.size)
+            push(mut out, entry.written)
+            push(mut out, entry.changed)
+        } else {
+            for i in 0..5 { push(mut out, 0) }
+        }
+    }
+}
+
+// Tries the edits with the table where it is now, before it has its name.
+fn tried(mut d: vector, doc: u64, base: string, made: u64, table: string, look: scoped fn(mut vector, projectdocvalid.Ask, u64, string, string, string) -> Result<u64>) -> Result<bool> {
+    edited = projectops.apply(mut d, doc, projectdoc.get(d, made, "ops"), false)
+    if !edited.ok {
+        why = projectdoc.problem(edited.error)
+        if why.code == "not_implemented" { return failure(edited.error) }
+        return failure(projectdoc.trouble("edit_failed", "ops", why.message, ""))
+    }
+    lut = projectdoc.getText(d, projectdoc.get(d, made, "diagnostics"), "lut")
+    media = projectdoc.get(d, edited.value, "media")
+    v = projectdoc.words(mut d, table)
+    old = projectdoc.get(d, media, lut)
+    if projectdoc.isMap(d, old) { v = projectdoc.with(mut d, old, "path", v) }
+    next = projectdoc.with(mut d, edited.value, "media", projectdoc.with(mut d, media, lut, v))
+    summary = projectdocvalid.check(mut d, next, base, look)?
+    projecttext.validateLayout(mut d, next, summary, base)?
+    return success(true)
+}
+
+fn write(mut d: vector, doc: u64, path: string, made: u64, out: string, stage: projectmediaout.Stage, table: string, revision: string, inputs: stringVector, before: vector, look: scoped fn(mut vector, projectdocvalid.Ask, u64, string, string, string) -> Result<u64>) -> Result<bool> {
+    if !projectdocpath.writeText(stage.path, table) { return failure(projectdoc.broken("cannot write " + stage.path)) }
+    tried(mut d, doc, projectdocpath.parent(path), made, stage.path, look)?
+    after = vector()
+    stamps(inputs, mut after)
+    same = after.len == before.len
+    if same { for i in 0..after.len { if after[i] != before[i] { same = false } } }
+    projectdoc.require(same, "plate", "input changed during holdout fitting")?
+    return projectclirender.publish(mut d, stage, out, false, path, revision)
+}
+
+// The verb `holdout PROJECT --plate ID --target ID --samples JSON|FILE|- --lut NEW.cube`.
+fn verb(mut d: vector, args: stringVector, look: scoped fn(mut vector, projectdocvalid.Ask, u64, string, string, string) -> Result<u64>) -> Result {
+    names = stringVector()
+    values = stringVector()
+    rest = stringVector()
+    projecttextargs.parse(args, PLAN, mut names, mut values, mut rest)?
+    path = cleanupocclude.opened(mut d, rest)?
+    cleanupocclude.needed(names, "plate target samples lut")?
+    doc = projectdocsave.read(mut d, path)?
+    summary = projectdocvalid.check(mut d, doc, projectdocpath.parent(path), look)?
+    p = projectrenderscene.Project(doc, summary, projectdoccheck.extent(d, doc))
+    out = projectdocsave.outputPath(projecttextargs.value(names, values, "lut", ""))
+    projectdoc.require(projectdocvalid.lower(projectdocpath.suffix(out)) == ".cube", "lut", "choose a new .cube file")?
+    inputs = stringVector()
+    projectdocsave.dependencies(d, summary, mut inputs)
+    projectdocsave.pinFiles(d, projectdoc.get(d, summary, "pins"), mut inputs)
+    projectdocsave.once(path, mut inputs)
+    given = projecttextargs.value(names, values, "samples", "")
+    samples = projectdoc.NONE
+    if given == "-" {
+        words = projecttextargs.typed()?
+        samples = projectdoc.parse(mut d, words)?
+    } else if projecttextargs.isJson(given) {
+        samples = projectdoc.parse(mut d, given)?
+    } else {
+        file = projectdocpath.realOr(given)
+        samples = projectdocsave.read(mut d, file)?
+        projectdocsave.once(file, mut inputs)
+    }
+    before = vector()
+    stamps(inputs, mut before)
+    projectmediaout.check(out, inputs, false)?
+    revision = projectdoc.revision(d, doc)?
+    table = stringVector()
+    made = plan(mut d, p, projecttextargs.value(names, values, "plate", ""), projecttextargs.value(names, values, "target", ""), samples, projectdocpath.portable(projectdocpath.realOr(out), path), mut table)?
+    stage = projectmediaout.begin(out)?
+    done = write(mut d, doc, path, made, out, stage, table[0], revision, inputs, before, look)
+    if !done.ok {
+        projectmediaout.drop(stage)
+        return failure(done.error)
+    }
+    if projecttextargs.has(names, "emit-ops") { return projectdoc.encode(d, projectdoc.get(d, made, "ops")) }
+    e = vector()
+    projectdoc.add(mut d, mut e, "ok", projectdoc.TRUE)
+    projectdoc.addFrom(mut d, mut e, made, "ops")
+    projectdoc.addFrom(mut d, mut e, made, "diagnostics")
+    projectdoc.addText(mut d, mut e, "lut", out)
+    projectdoc.addText(mut d, mut e, "sha256", projectdoc.sha256(table[0]))
+    return projectdoc.encode(d, projectdoc.made(mut d, e))
+}

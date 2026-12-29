@@ -35,7 +35,7 @@ The command-line tools, the worker that keeps a film open, tracking from a movie
 | cli/performance.blood | done | `tools/performance.vel` |
 | cli/sky_meter.blood | done | `commandssky`, `velashot daylight` |
 | cli/viewer.blood | done | `velashot view`, by `packages/viewer` |
-| cli/project, project_render .blood | not started | Wait for the commands of the project packages. `velashot project` says so with status 1 |
+| cli/project, project_render .blood | done | `tools/project.vel` on `projectcli`, which lists what it does not do yet |
 | cli/picture_host.blood | not started | Its two path traced scenes for the picture check |
 | cli/liquid_benchmark.blood | not started | Times liquids on Metal, which the port does not have |
 | cli/trace_benchmark.blood | done | `tools/trace_benchmark.vel` on `measurebench` |
@@ -43,12 +43,12 @@ The command-line tools, the worker that keeps a film open, tracking from a movie
 | tools/flow, flow_strip, flow_png, flow_tests .blood | done | `commandsflow`, `velashot flow` |
 | tools/contact_print, contact_print_tests .blood | done | `commandscontact`, `velashot contact` |
 | tools/review, review_core, review_media, review_modes, review_tests .blood | done | `commandsreview`, `commandsreviewdiff`: `velashot lab`, `diff` and `review --around` for movies |
-| tools/review_project.blood | done | `commandsreviewproject`: `--frames`, `--changes`, `--seam`, `--around` and `--align-marker` for project files. Tested with a script that plays `velashot project`, which does not exist yet |
+| tools/review_project.blood | done | `commandsreviewproject`, all modes of `velashot review` for project files, tested on real ones |
 | tools/rolls, rolls_media, rolls_tests .blood | done | `commandsrolls`, `velashot rolls` |
 | tools/score_sync.blood | done | `commandsscore`, `velashot score_sync` |
 | tools/state_diff, state_diff_cli, state_diff_tests .blood | done | `commandsstate`, `velashot state_diff` |
 | tools/proof_slice, proof_slice_io, proof_slice_tests .blood | partial | `commandsproof`, `velashot proof_slice`. `--trace` needs times that films do not print, and says so |
-| tools/picture_check.blood | partial | `commandspictures`, `velashot pictures`. It draws with `velashot project still`, which does not exist yet, so every picture fails with that message. Tested with a script in place of the launcher |
+| tools/picture_check.blood | partial | `commandspictures`, `velashot pictures`. Ten of 13 pictures are approved. `images`, `strokes` and `text-scaled` differ from Bloodshot's by more than their edges and wait for the renderer. The two path traced scenes are missing |
 | tools/lexicon, lexicon_tests .blood | not started | Rules about Blood's own syntax (`pub`, `priv`, semicolons, test blocks) and Bloodshot's folders. Vela has none of them |
 
 `tools/image.vel` runs `measureimage`, `tools/golden.vel` runs `capturegolden`, and `tools/pick.vel` is the second half of `velashot run FILM --pick`.
@@ -89,10 +89,10 @@ A tool is a function `run(args, mut out, mut err) -> u64` that gives the exit st
 - Worker: `progressive` and `accum` are accepted and do nothing (`accum_spp` is 0). A draft has 4 samples. `part_count` is known after a pick has hit something, and `trans` is null.
 - Layout: `id` is the number that a film gives an item with `stage.name`, as text, and null without one. A frame records where its camera is and not its speed, so `moving` is null, and `cuts` and `tracks` are empty. `flags` and `face` are numbers of `stage`. Clips are not cut to the frame. A tag on an overlay does not follow the camera. Text set with `stage.perform` is outlines and not listed.
 - Performance: `godot-check` writes below `.build/godot`, and a linked folder is followed 32 deep. The studio gives a visitor ten seconds.
-- Tests: `tests/commandsstaged.py` runs `inspect`, `state_diff`, `strip`, `proof_slice` and `rolls` on a real film with a stage, through the real launcher. Scripts stand in for Godot, which is not on this Mac, and for `velashot project`, which does not exist yet. Other scripts play a film or the launcher to record the flags they get, or to fail in a way that a real film does not.
+- Tests: `tests/commandsstaged.py` runs `inspect`, `state_diff`, `strip`, `proof_slice` and `rolls` on a real film with a stage, through the real launcher. `tests/commandsreviewproject.py` and `tests/commandspictures.py` do the same for projects. A script stands in for Godot, which is not on this Mac. Other scripts play a film, the launcher or `velashot project` to record the flags they get, or to fail in a way that a real film does not.
 - State diff: it reads what `--dump-layout TIME --json` prints. Runs and boxes match by the number from `stage.name`. Items without one form a group, and the answer only says whether the group is the same.
 - Proof slice: the film can be a name, which gets built. PNG files are read here instead of by ffmpeg, and the page is scaled by `commandssheet`. The compiler's own times (`--profiles`) are left out.
-- Pictures: projects come from `tests/projects`, and approved pictures are `render-NAME.png` beside them.
+- Pictures: projects come from `tests/projects`. The approved pictures are in `tests/pictures` and were drawn here, because this port smooths edges in another way than Metal. Each one was compared with Bloodshot's by eye and by numbers first.
 - Daylight: numbers are doubles, so they have more digits.
 - Session: control characters in JSON are written as `\u000a`.
 
@@ -100,7 +100,7 @@ A tool is a function `run(args, mut out, mut err) -> u64` that gives the exit st
 
 - `packages/host`: a wait for a worker with a limit in milliseconds.
 - `packages/film`: `--stills DIR --json` with `elapsed_ns` and `pictures` (each with its `frame`), for `proof_slice --trace`. Upstream's `--fail-fast`, `--loop`, `--match-render`, `--no-dither`, `--trace-detail`, `--temporal-merge`, `--export-glb`, `--session` and `--view-worker` are not flags of a film yet. The last two have their other half in `commandssession` and `worker`.
-- Projects: `projectcli.run(args)`, agreed with its owner. `review` calls `project inspect`, `diff`, `render` and `preview`, and `pictures` calls `project still FILE --at @look -o OUT`.
+- Projects: a look at `text-scaled`, `images` and `strokes` in `velashot pictures`. Its owner is on it.
 - `packages/gpu`: the part count and the transmission of a material without a pick.
 
 ## Language gaps

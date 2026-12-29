@@ -1,5 +1,5 @@
 #!/bin/sh
-# Build a tool when one of its sources is newer, then run it.
+# Build a tool when one of its sources changed, then run it.
 # usage: tools/run.sh NAME [ARGS...]
 # The tool is tools/NAME.vel. Its first argument is this checkout, and the ones
 # after it are ARGS. Only the packages that it imports are copied beside it, so a
@@ -51,12 +51,14 @@ sources() {
             while (++next_ <= last) follow(queue[next_])
         }' | sort)
 }
-# Whether the binary is newer than everything it was made of.
+# The checksum of every file named on standard input. Dates would not do, because a file
+# that is moved into place can be older than the tool.
+sums() { (cd "$root" && tr '\n' '\0' | xargs -0 cksum 2>/dev/null) || true; }
+# Whether the files that the tool was made of are the same now. Each line of the list has
+# a checksum, a size and a path.
 fresh() {
     [ -x "$binary" ] && [ -f "$binary.sources" ] || return 1
-    (cd "$root" && while read -r file; do
-        [ -f "$file" ] && [ ! "$file" -nt "$binary" ] || exit 1
-    done < "$binary.sources")
+    cut -d ' ' -f 3- "$binary.sources" | sums | cmp -s - "$binary.sources"
 }
 if ! fresh; then
     mkdir -p "$build"
@@ -70,10 +72,10 @@ if ! fresh; then
         "$root/native/build.sh" "$header"
         stage=$(mktemp -d "$build/stage.XXXXXX")
         trap 'rm -rf "$stage"' EXIT
-        # The date of the binary has to be older than a change during the build.
-        touch "$stage/began"
         sources > "$stage/sources"
         { cat "$stage/sources"; echo host.link; (cd "$root" && ls native/*.c native/mac.a); } > "$stage/all"
+        # From before the copy, so a change since then counts the next time.
+        sums < "$stage/all" > "$stage/sums"
         while read -r file; do
             [ -f "$root/$file" ] || { echo "velashot: $name needs $file, which is missing" >&2; exit 1; }
             mkdir -p "$stage/$(dirname "$file")"
@@ -82,8 +84,7 @@ if ! fresh; then
         # The prefix keeps a tool from shadowing the package it is named after.
         cp "$root/tools/$name.vel" "$stage/tool_$name.vel"
         (cd "$stage" && "$vela" build "tool_$name.vel" --native host.link -o binary) > "$stage/log" 2>&1 || { cat "$stage/log" >&2; exit 1; }
-        touch -r "$stage/began" "$stage/binary"
-        mv -f "$stage/all" "$binary.sources"
+        mv -f "$stage/sums" "$binary.sources"
         mv -f "$stage/binary" "$binary"
         rm -rf "$stage"
         trap - EXIT

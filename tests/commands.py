@@ -46,6 +46,26 @@ for name in ('lab', 'diff', 'review'):
     assert code == 0 and out.startswith('usage: velashot ' + name + ' '), (name, code, out, err)
 code, out, err = run(os.path.join(tools, 'run.sh'), 'state-diff', '--help')
 assert code == 0 and out.startswith('usage: velashot state_diff '), (code, out, err)
+# A tool is built again when one of its files changed, also when the new file is older than
+# the tool, as it is after `mv` or `cp -p`. Otherwise it starts at once.
+with tempfile.TemporaryDirectory() as home:
+    for name in ('native', 'tools'):
+        shutil.copytree(os.path.join(root, name), os.path.join(home, name))
+    shutil.copy2(os.path.join(root, 'host.link'), home)
+    os.makedirs(os.path.join(home, 'packages/word'))
+    word = os.path.join(home, 'packages/word/word.vel')
+    env = dict(os.environ, VELA=os.path.abspath(os.environ.get('VELA') or os.path.join(root, '../vela/vela')))
+    with open(os.path.join(home, 'tools/tiny.vel'), 'w') as f:
+        f.write('import word\n\nfn main() {\n    print(word.said())\n}\n')
+    built = []
+    for said in ('first', 'first', 'other'):
+        with open(word, 'w') as f:
+            f.write('fn said() -> string { return "' + said + '" }\n')
+        os.utime(word, (1000000000, 1000000000))
+        p = subprocess.run([os.path.join(home, 'tools/run.sh'), 'tiny'], capture_output=True, text=True, timeout=120, env=env)
+        assert p.returncode == 0 and p.stdout == said + '\n', (said, p.returncode, p.stdout, p.stderr)
+        built.append(os.stat(os.path.join(home, '.build/tools/tiny')).st_ino)
+    assert built[0] == built[1] != built[2], built
 # The short commands for a film, with a launcher that only says what it was asked for.
 with tempfile.TemporaryDirectory() as home:
     os.mkdir(os.path.join(home, 'tools'))

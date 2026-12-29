@@ -1,0 +1,585 @@
+// The benchmark of the renderer: time, noise, bias and shimmer of ten small scenes, and a
+// comparison of two runs. From host/measure/trace_benchmark.blood.
+//
+//   status = measurebench.run(args, mut out, mut err)
+//
+// The package makes the lines and the files. Printing the lines and ending the program is up
+// to the caller. References are two pictures with other random numbers and many samples, so
+// their own noise can be taken off the error. A folder keeps them as FLOAT EXR files.
+import canvas
+import commands
+import decimal
+import exr
+import host
+import json
+import measureaov
+import measurebenchscenes
+import measurediff
+import measureio
+import measurejson
+import net
+import num
+import qaflicker
+import tracewide
+import worldwide
+
+const TOOL = "trace_benchmark"
+const SCHEMA = 1
+const MOST = 1024
+const REF_A = 0x524546410001
+const REF_B = 0x524546420002
+const WARM = 0x5741524D0003
+const JOBS = 8
+const EPS = 0.000001
+const ENOUGH = 20       // Milliseconds. The clock counts whole ones, so short work repeats.
+
+fn usage() -> string {
+    s = "usage: velashot trace_benchmark [options]\n"
+    s = s + "       velashot trace_benchmark --compare <before.json> <after.json> [--out FILE] [--json]\n\n"
+    s = s + "Options:\n"
+    s = s + "  --scenes all|a,b,...   Scenes to run (default all)\n"
+    s = s + "  --width W              Frame width in px (default 160)\n"
+    s = s + "  --height H             Frame height in px (default 90)\n"
+    s = s + "  --spp N                Fixed samples per pixel, 1..1024 (default 8)\n"
+    s = s + "  --budget-ms MS         Equal-time target ms/frame (mutually exclusive with --spp)\n"
+    s = s + "  --frames K             Frames per scene; >=3 measures shimmer_mean (default 4)\n"
+    s = s + "  --seed S               Deterministic base seed (default 1)\n"
+    s = s + "  --ref-spp R            Render independent A/B reference halves at R/2 spp (even, 2..2048)\n"
+    s = s + "  --ref-dir DIR          Read/write cached A/B FLOAT32 EXR references in DIR\n"
+    s = s + "  --out FILE             Write JSON report (or compare JSON) to FILE\n"
+    s = s + "  --json                 Print JSON instead of a Markdown table\n"
+    s = s + "  --compare A B          Compare two report JSON files with Pareto verdicts\n"
+    s = s + "  -h, --help             Show this help text\n\n"
+    s = s + "Scenes: " + measurebenchscenes.names() + "\n"
+    return s + "Backend: cpu. The GPU renderer refuses scenes of this kind.\n"
+}
+
+// ---- One picture ----
+
+struct Setup {
+    width: u64
+    height: u64
+    samples: u64      // 0 with a budget
+    budget: f64       // Milliseconds for a picture
+    frames: u64
+    seed: u64
+    halves: u64       // Samples of both references together, 0 for none
+}
+
+// Independent numbers for each scene and each use.
+fn seedOf(seed: u64, scene: u64, stream: u64) -> u64 {
+    x = (seed ^ (scene * 0x9e3779b97f4a7c15)) ^ (stream * 0xbf58476d1ce4e5b9)
+    z = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9
+    w = (z ^ (z >> 27)) * 0x94d049bb133111eb
+    return w ^ (w >> 31)
+}
+
+// Everything that one picture of a film takes: the scene, its tree and the light.
+fn draw(mut c: u64[], scene: u64, s: measurebenchscenes.Shot) {
+    which = measurebenchscenes.Scene(scene)
+    d = vectors(worldwide.rows)
+    measurebenchscenes.fill(mut d, which, s)
+    w = worldwide.build(mut d)
+    cam = measurebenchscenes.camera(which)
+    plan = measurebenchscenes.plan(which, s)
+    tracewide.render(mut c, w, cam, cam, plan, JOBS)
+}
+
+// Draws the picture and returns the milliseconds that it takes.
+fn timed(mut c: u64[], scene: u64, s: measurebenchscenes.Shot) -> f64 {
+    start = net.now()
+    gone = 0
+    n = 0
+    while gone < ENOUGH {
+        draw(mut c, scene, s)
+        n = n + 1
+        gone = net.now() - start
+    }
+    return f64(gone) / f64(n)
+}
+
+// The samples that fill the budget, from the time that a few take.
+fn fitting(q: Setup, scene: u64) -> u64 {
+    c = canvas.make(q.width, q.height, f64(q.width), f64(q.height))
+    draw(mut c, scene, measurebenchscenes.Shot(0, q.frames, 1, seedOf(q.seed, scene, WARM)))
+    n = 2
+    ms = 0.0
+    for attempt in 0..3 {
+        ms = timed(mut c, scene, measurebenchscenes.Shot(0, q.frames, n, seedOf(q.seed, scene, WARM + 1 + attempt)))
+        if ms >= 1.0 || ms >= q.budget * 0.5 || n >= 8 { break }
+        n = n * 2
+    }
+    if ms <= 0.000001 { return MOST }
+    guess = q.budget * f64(n) / ms + 0.5
+    if guess >= f64(MOST) { return MOST }
+    if guess < 1.0 { return 1 }
+    return u64(guess)
+}
+
+// ---- References ----
+
+// Numbers as the file keeps them, so that a run with cached references agrees.
+fn narrowed(mut c: u64[]) {
+    for i in 8..c.len { c[i] = floatBits(exr.fromSingle(exr.single(fromBits(c[i])))) }
+}
+
+fn half(q: Setup, scene: u64, tag: u64) -> u64[] {
+    c = canvas.make(q.width, q.height, f64(q.width), f64(q.height))
+    draw(mut c, scene, measurebenchscenes.Shot(0, q.frames, q.halves / 2, seedOf(q.seed, scene, tag)))
+    narrowed(mut c)
+    return move c
+}
+
+// The file as a canvas. Empty after a failure, which `why` explains.
+fn cached(path: string, q: Setup, mut why: stringVector) -> u64[] {
+    p = measureio.plate(path, mut why)
+    if why.len > 0 { return array(0) }
+    if p[0] != q.width || p[1] != q.height {
+        push(mut why, "cached reference '" + path + "' is " + measureio.size(p[0], p[1]) + ", expected " + measureio.size(q.width, q.height))
+        return array(0)
+    }
+    c = canvas.make(q.width, q.height, f64(q.width), f64(q.height))
+    for i in 0..q.width * q.height { for k in 0..3 { c[8 + i * 3 + k] = p[8 + i * 4 + k] } }
+    return move c
+}
+
+fn keep(path: string, c: u64[]) -> Result<bool> {
+    if !exr.fits(c, exr.floatKind) { return failure(measureio.broken("invalid RGBA32F buffer for '" + path + "'")) }
+    data = exr.encode(c, exr.floatKind, exr.Packing.None)
+    done = host.tryWrite(path, data)
+    if !done.ok { return failure(measureio.broken("cannot write reference '" + path + "'")) }
+    return success(true)
+}
+
+fn stem(folder: string, scene: u64, q: Setup) -> string {
+    return measureio.joined(folder, measurebenchscenes.name(measurebenchscenes.Scene(scene)) + "_" + measureio.size(q.width, q.height))
+}
+
+// ---- One scene ----
+
+// A report has these doubles for each scene, one after the other.
+enum Field { Scene, Samples, Frames, Time, Paired, Raw, Corrected, LumaCorrected, RefNoise, Bias, Steady, Shimmer, Broken }
+
+fn get(rows: vector, i: u64, f: Field) -> f64 {
+    return fromBits(rows[i * Field.len + u64(f)])
+}
+
+fn put(mut row: u64[], f: Field, x: f64) {
+    row[u64(f)] = floatBits(x)
+}
+
+// The middle of the finite values. Not a number without any.
+fn median(values: vector) -> f64 {
+    v = vector()
+    for x in values { if fromBits(x) - fromBits(x) == 0.0 { push(mut v, x) } }
+    if v.len == 0 { return fromBits(0x7ff8000000000000) }
+    for i in 1..v.len {
+        key = v[i]
+        j = i
+        while j > 0 && fromBits(key) < fromBits(v[j - 1]) {
+            v[j] = v[j - 1]
+            j = j - 1
+        }
+        v[j] = key
+    }
+    mid = v.len / 2
+    if v.len % 2 == 1 { return fromBits(v[mid]) }
+    return 0.5 * (fromBits(v[mid - 1]) + fromBits(v[mid]))
+}
+
+fn known(x: f64) -> bool {
+    return x == x
+}
+
+fn spoiled(c: u64[]) -> u64 {
+    n = 0
+    for i in 0..c[0] * c[1] { if !measurediff.finite(c, 8 + i * 3, 3) { n = n + 1 } }
+    return n
+}
+
+// What a screen shows of it.
+fn shown(c: u64[]) -> u8[] {
+    n = c[0] * c[1]
+    p = array(8 + n * 4)
+    p[0] = c[0]
+    p[1] = c[1]
+    p[4] = 4
+    for i in 0..n { for k in 0..3 { p[8 + i * 4 + k] = c[8 + i * 3 + k] } }
+    return measureaov.tone(p, measureaov.Tone.Agx)
+}
+
+// Runs a scene and adds its row. `a` and `b` are the references, or empty.
+fn film(q: Setup, scene: u64, a: u64[], b: u64[], mut rows: vector) {
+    row = array(Field.len)
+    c = canvas.make(q.width, q.height, f64(q.width), f64(q.height))
+    n = q.samples
+    if n == 0 { n = fitting(q, scene) } else {
+        // The first picture of a program is slower, so nobody counts it.
+        draw(mut c, scene, measurebenchscenes.Shot(0, q.frames, 1, seedOf(q.seed, scene, WARM)))
+    }
+    put(mut row, Field.Scene, f64(scene))
+    put(mut row, Field.Samples, f64(n))
+    put(mut row, Field.Frames, f64(q.frames))
+    steady = q.frames >= 3
+    scan = qaflicker.start(q.width, q.height, false)
+    ring = qaflicker.room(q.width, q.height)
+    cuts = vector()
+    times = vector()
+    broken = 0
+    for f in 0..q.frames {
+        ms = timed(mut c, scene, measurebenchscenes.Shot(f, q.frames, n, seedOf(q.seed, scene, f)))
+        push(mut times, floatBits(ms))
+        broken = broken + spoiled(c)
+        if f == 0 && a.len > 0 {
+            r = measurediff.against(c, a, b, measurediff.Domain.LinearExr, EPS)
+            put(mut row, Field.Paired, 1.0)
+            put(mut row, Field.Raw, measurediff.get(r, measurediff.Field.Rmse))
+            put(mut row, Field.Bias, measurediff.get(r, measurediff.Field.Bias))
+            put(mut row, Field.Corrected, measurediff.get(r, measurediff.Field.Corrected))
+            put(mut row, Field.LumaCorrected, measurediff.get(r, measurediff.Field.LumaCorrected))
+            put(mut row, Field.RefNoise, measurediff.get(r, measurediff.Field.RefNoise))
+        }
+        if steady {
+            frame = shown(c)
+            qaflicker.look(mut scan, mut ring, cuts, frame)
+        }
+    }
+    if steady {
+        r = qaflicker.report(scan, qaflicker.goal())
+        put(mut row, Field.Steady, 1.0)
+        put(mut row, Field.Shimmer, qaflicker.get(r, qaflicker.Field.Shimmer))
+    }
+    put(mut row, Field.Time, median(times))
+    put(mut row, Field.Broken, f64(broken))
+    for x in row { push(mut rows, x) }
+}
+
+// Finds or draws the references of a scene, then runs it.
+fn scene(q: Setup, i: u64, folder: string, mut rows: vector) -> Result<bool> {
+    none = array(0)
+    base = stem(folder, i, q)
+    if folder != "" {
+        if host.exists(base + "_a.exr") && host.exists(base + "_b.exr") {
+            why = stringVector()
+            a = cached(base + "_a.exr", q, mut why)
+            if why.len > 0 { return failure(why[0]) }
+            b = cached(base + "_b.exr", q, mut why)
+            if why.len > 0 { return failure(why[0]) }
+            film(q, i, a, b, mut rows)
+            return success(true)
+        }
+        if q.halves == 0 {
+            return failure(measureio.broken("missing cached reference '" + base + "_a.exr' / '" + base + "_b.exr' (pass --ref-spp R to render)"))
+        }
+    }
+    if q.halves == 0 {
+        film(q, i, none, none, mut rows)
+        return success(true)
+    }
+    a = half(q, i, REF_A)
+    b = half(q, i, REF_B)
+    if folder != "" {
+        measureio.folderFor(folder, "cannot create output directory '" + folder + "'")?
+        keep(base + "_a.exr", a)?
+        keep(base + "_b.exr", b)?
+    }
+    film(q, i, a, b, mut rows)
+    return success(true)
+}
+
+// ---- The report ----
+
+fn nameOf(rows: vector, i: u64) -> string {
+    return measurebenchscenes.name(measurebenchscenes.Scene(u64(get(rows, i, Field.Scene))))
+}
+
+fn exact(name: string, x: f64, there: bool) -> string {
+    if !there { return ",\"" + name + "\":null" }
+    return ",\"" + name + "\":" + decimal.write(x)
+}
+
+fn asJson(q: Setup, rows: vector) -> string {
+    budget = "null"
+    if q.samples == 0 { budget = decimal.write(q.budget) }
+    halves = "null"
+    if q.halves > 0 { halves = text(q.halves) }
+    s = "{\"schema\":" + text(SCHEMA) + ",\"backend\":\"cpu\",\"width\":" + text(q.width) + ",\"height\":" + text(q.height)
+    s = s + ",\"frames\":" + text(q.frames) + ",\"seed\":" + text(q.seed) + ",\"budget_ms\":" + budget + ",\"ref_spp\":" + halves + ",\"scenes\":["
+    all = stringVector()
+    for i in 0..rows.len / Field.len {
+        paired = get(rows, i, Field.Paired) > 0.0
+        r = "{\"scene\":\"" + nameOf(rows, i) + "\",\"backend\":\"cpu\",\"spp\":" + text(u64(get(rows, i, Field.Samples)))
+        r = r + ",\"frames\":" + text(u64(get(rows, i, Field.Frames))) + exact("ms_per_frame", get(rows, i, Field.Time), true)
+        r = r + exact("rmse_raw", get(rows, i, Field.Raw), paired) + exact("rmse_corrected", get(rows, i, Field.Corrected), paired)
+        r = r + exact("luma_rmse_corrected", get(rows, i, Field.LumaCorrected), paired) + exact("ref_noise_rmse", get(rows, i, Field.RefNoise), paired)
+        r = r + exact("bias_pct", get(rows, i, Field.Bias), paired) + exact("shimmer_mean", get(rows, i, Field.Shimmer), get(rows, i, Field.Steady) > 0.0)
+        push(mut all, r + ",\"nonfinite_pixels\":" + text(u64(get(rows, i, Field.Broken))) + "}")
+    }
+    return s + joinText(all, ",") + "]}\n"
+}
+
+fn cell(x: f64, there: bool, decimals: u64) -> string {
+    if !there { return " | -" }
+    return " | " + measurediff.figure(x, decimals)
+}
+
+fn table(q: Setup, rows: vector) -> string {
+    s = TOOL + ": backend=cpu size=" + measureio.size(q.width, q.height) + " frames=" + text(q.frames) + " seed=" + text(q.seed)
+    if q.samples == 0 { s = s + " budget_ms=" + measurediff.figure(q.budget, 2) }
+    if q.halves > 0 { s = s + " ref_spp=" + text(q.halves) }
+    s = s + "\n\n"
+    s = s + "| scene | spp | ms/frame | rmse_raw | rmse_corrected | luma_rmse_corr | bias_pct | shimmer_mean | nonfinite |\n"
+    s = s + "|---|---:|---:|---:|---:|---:|---:|---:|---:|\n"
+    for i in 0..rows.len / Field.len {
+        paired = get(rows, i, Field.Paired) > 0.0
+        s = s + "| " + nameOf(rows, i) + " | " + text(u64(get(rows, i, Field.Samples))) + cell(get(rows, i, Field.Time), true, 2)
+        s = s + cell(get(rows, i, Field.Raw), paired, 4) + cell(get(rows, i, Field.Corrected), paired, 4)
+        s = s + cell(get(rows, i, Field.LumaCorrected), paired, 4) + cell(get(rows, i, Field.Bias), paired, 2)
+        s = s + cell(get(rows, i, Field.Shimmer), get(rows, i, Field.Steady) > 0.0, 3)
+        s = s + " | " + text(u64(get(rows, i, Field.Broken))) + " |\n"
+    }
+    return s
+}
+
+// ---- Two reports ----
+
+fn isWhole(doc: string, at: u64, name: string) -> bool {
+    v = measurejson.member(doc, at, name)
+    if v == 0 { return false }
+    r = commands.whole(commands.cut(doc, v, json.next(doc, v)))
+    return r.ok
+}
+
+fn isText(doc: string, at: u64, name: string) -> bool {
+    v = measurejson.member(doc, at, name)
+    return v != 0 && doc[v] == '"'
+}
+
+// A number, or nothing where the report may leave it out.
+fn isNumber(doc: string, at: u64, name: string, needed: bool) -> bool {
+    v = measurejson.member(doc, at, name)
+    if v == 0 { return !needed }
+    r = measurejson.number(doc, v)
+    return r.ok
+}
+
+fn isRow(doc: string, at: u64) -> bool {
+    if !isText(doc, at, "scene") || !isText(doc, at, "backend") || !isWhole(doc, at, "spp") || !isWhole(doc, at, "frames") { return false }
+    if !isWhole(doc, at, "nonfinite_pixels") || !isNumber(doc, at, "ms_per_frame", true) { return false }
+    options = stringVector()
+    commands.split("rmse_raw rmse_corrected luma_rmse_corrected ref_noise_rmse bias_pct shimmer_mean", " ", mut options)
+    for name in options { if !isNumber(doc, at, name, false) { return false } }
+    return true
+}
+
+// Whether the text is a report. `found` gets the places of its scenes.
+fn isReport(doc: string, mut found: vector) -> bool {
+    whole = json.parse(doc)
+    if !whole.ok { return false }
+    at = measurejson.body(doc)
+    if doc[at] != '{' || !isText(doc, at, "backend") { return false }
+    needed = stringVector()
+    commands.split("schema width height frames seed", " ", mut needed)
+    for name in needed { if !isWhole(doc, at, name) { return false } }
+    if !isNumber(doc, at, "budget_ms", false) || !isNumber(doc, at, "ref_spp", false) { return false }
+    list = measurejson.member(doc, at, "scenes")
+    if list == 0 || !measurejson.items(doc, list, mut found) { return false }
+    for i in found { if doc[i] != '{' || !isRow(doc, i) { return false } }
+    return true
+}
+
+fn report(path: string, mut found: vector) -> Result {
+    doc = measureio.words(path)?
+    if !isReport(doc, mut found) { return failure("invalid report JSON in '" + path + "'") }
+    return success(doc)
+}
+
+fn textAt(doc: string, at: u64, name: string) -> string {
+    r = measurejson.words(doc, measurejson.member(doc, at, name))
+    if !r.ok { return "" }
+    return r.value
+}
+
+fn wholeAt(doc: string, at: u64, name: string) -> string {
+    v = measurejson.member(doc, at, name)
+    return commands.cut(doc, v, json.next(doc, v))
+}
+
+fn share(c: measurediff.Change, mut all: vector) {
+    if c.known && num.abs(c.before) > 1.0e-12 { push(mut all, floatBits(100.0 * (c.after - c.before) / num.abs(c.before))) }
+}
+
+fn percent(x: f64) -> string {
+    if !known(x) { return "-" }
+    sign = ""
+    if x > 0.0 { sign = "+" }
+    return sign + measurediff.figure(x, 1) + "%"
+}
+
+fn pair(c: measurediff.Change, decimals: u64) -> string {
+    if !c.known { return " | -" }
+    s = " | " + measurediff.figure(c.before, decimals) + " -> " + measurediff.figure(c.after, decimals)
+    if num.abs(c.before) <= 1.0e-12 { return s }
+    return s + " (" + percent(100.0 * (c.after - c.before) / num.abs(c.before)) + ")"
+}
+
+fn middle(name: string, x: f64) -> string {
+    if !known(x) { return "\"" + name + "\":null" }
+    return "\"" + name + "\":" + measurediff.figure(x, 4)
+}
+
+// The scenes that both reports have, as a table or as JSON.
+fn compare(a: string, b: string, first: vector, second: vector, wantsJson: bool) -> Result {
+    speeds = vector()
+    errors = vector()
+    shimmers = vector()
+    biases = vector()
+    rows = stringVector()
+    lines = stringVector()
+    for i in first {
+        name = textAt(a, i, "scene")
+        other = 0
+        for j in second { if other == 0 && textAt(b, j, "scene") == name { other = j } }
+        if other == 0 { continue }
+        x = commands.cut(a, i, json.next(a, i))
+        y = commands.cut(b, other, json.next(b, other))
+        speed = measurediff.change(x, y, "ms_per_frame")?
+        error = measurediff.change(x, y, "rmse_corrected")?
+        before = measurediff.shimmer(x)?
+        after = measurediff.shimmer(y)?
+        shimmer = measurediff.both(before, after)
+        bias = measurediff.change(x, y, "bias_pct")?
+        verdict = measurediff.verdict(speed, error, shimmer, bias)
+        share(speed, mut speeds)
+        share(error, mut errors)
+        share(shimmer, mut shimmers)
+        share(bias, mut biases)
+        old = wholeAt(a, i, "spp")
+        new = wholeAt(b, other, "spp")
+        push(mut lines, "| " + name + " | " + old + "->" + new + pair(speed, 2) + pair(error, 4) + pair(shimmer, 3) + pair(bias, 2) + " | " + verdict + " |\n")
+        r = "{\"scene\":" + json.quote(name) + ",\"before_spp\":" + old + ",\"after_spp\":" + new + ",\"verdict\":\"" + verdict + "\""
+        r = r + ",\"ms_per_frame\":" + measurediff.changeJson(speed) + ",\"rmse_corrected\":" + measurediff.changeJson(error)
+        push(mut rows, r + ",\"shimmer_mean\":" + measurediff.changeJson(shimmer) + ",\"bias_pct\":" + measurediff.changeJson(bias) + "}")
+    }
+    if rows.len == 0 { return failure("--compare: no matching scenes between reports") }
+    old = textAt(a, measurejson.body(a), "backend")
+    new = textAt(b, measurejson.body(b), "backend")
+    if wantsJson {
+        s = "{\"before_backend\":" + json.quote(old) + ",\"after_backend\":" + json.quote(new) + ",\"median_pct_change\":{"
+        s = s + middle("ms_per_frame", median(speeds)) + "," + middle("rmse_corrected", median(errors)) + ","
+        s = s + middle("shimmer_mean", median(shimmers)) + "," + middle("bias_pct", median(biases))
+        return success(s + "},\"scenes\":[" + joinText(rows, ",") + "]}\n")
+    }
+    s = TOOL + " compare: " + old + " -> " + new + " (" + text(rows.len) + " scenes)\n\n"
+    s = s + "| scene | spp | ms/frame | rmse_corrected | shimmer_mean | bias_pct | verdict |\n"
+    s = s + "|---|---:|---:|---:|---:|---:|---|\n" + joinText(lines, "")
+    s = s + "| **median %** | - | " + percent(median(speeds)) + " | " + percent(median(errors))
+    return success(s + " | " + percent(median(shimmers)) + " | " + percent(median(biases)) + " | - |\n")
+}
+
+// ---- The command ----
+
+fn chosen(raw: string, mut list: vector) -> Result<bool> {
+    asked = commands.trim(raw)
+    if asked == "all" {
+        for i in 0..measurebenchscenes.Scene.len { push(mut list, i) }
+        return success(true)
+    }
+    parts = stringVector()
+    commands.split(asked, ",", mut parts)
+    for part in parts {
+        name = commands.trim(part)
+        if name == "" { return failure("empty scene name in --scenes '" + raw + "'") }
+        i = measurebenchscenes.numberOf(name)
+        if i == measurebenchscenes.Scene.len { return failure("unknown scene '" + name + "' (expected all or: " + measurebenchscenes.names() + ")") }
+        push(mut list, i)
+    }
+    if list.len == 0 { return failure("--scenes must name at least one scene") }
+    return success(true)
+}
+
+fn seedFrom(raw: string) -> Result<u64> {
+    r = commands.whole(raw)
+    if r.ok { return r }
+    digits = raw.len > 0
+    for c in raw { if c < '0' || c > '9' { digits = false } }
+    if digits { return failure("--seed '" + raw + "' overflows u64") }
+    return failure("invalid --seed '" + raw + "'")
+}
+
+fn setup(found: dict, texts: stringVector) -> Result<Setup> {
+    width = measureio.wholeOf(found, texts, "--width", 160)?
+    height = measureio.wholeOf(found, texts, "--height", 90)?
+    samples = measureio.wholeOf(found, texts, "--spp", 8)?
+    frames = measureio.wholeOf(found, texts, "--frames", 4)?
+    budget = measureio.numberOf(found, texts, "--budget-ms", 1.0)?
+    halves = measureio.wholeOf(found, texts, "--ref-spp", 0)?
+    seed = 1
+    if measureio.has(found, "--seed") { seed = seedFrom(measureio.value(found, texts, "--seed"))? }
+    if width == 0 || height == 0 { return failure("--width and --height must be > 0") }
+    if width > exr.sideMost || height > exr.sideMost { return failure("--width and --height must be at most " + text(exr.sideMost)) }
+    if frames == 0 { return failure("--frames must be >= 1") }
+    timed = measureio.has(found, "--budget-ms")
+    if timed && measureio.has(found, "--spp") { return failure("--spp and --budget-ms are mutually exclusive") }
+    if timed && budget <= 0.0 { return failure("--budget-ms must be a finite number > 0") }
+    if samples == 0 || samples > MOST { return failure("--spp must be in 1..=" + text(MOST)) }
+    if measureio.has(found, "--ref-spp") && (halves < 2 || halves % 2 != 0 || halves > MOST * 2) {
+        return failure("--ref-spp must be an even integer in 2..=" + text(MOST * 2))
+    }
+    if timed { samples = 0 }
+    return success(Setup(width, height, samples, budget, frames, seed, halves))
+}
+
+fn finish(path: string, doc: string, words: string, wantsJson: bool, mut out: stringVector) -> Result<u64> {
+    if path != "" {
+        measureio.parent(path)?
+        measureio.putText(path, doc)?
+    }
+    if wantsJson { push(mut out, doc) } else { push(mut out, words) }
+    return success(0)
+}
+
+fn told(args: stringVector, mut out: stringVector) -> Result<u64> {
+    found = dict()
+    texts = stringVector()
+    free = stringVector()
+    renders = "--scenes --width --height --spp --budget-ms --frames --seed --ref-spp --ref-dir"
+    going = measureio.options(args, 0, "", renders + " --out", "--compare", "--json", mut found, mut texts, mut free)?
+    if !going {
+        push(mut out, usage())
+        return success(0)
+    }
+    if free.len > 0 { return failure("unknown argument '" + free[0] + "' (run with --help)") }
+    wantsJson = measureio.has(found, "--json")
+    path = measureio.value(found, texts, "--out")
+    if measureio.has(found, "--compare") {
+        names = stringVector()
+        commands.words(renders, mut names)
+        for name in names { if measureio.has(found, name) { return failure("--compare cannot be combined with render options") } }
+        k = found["--compare"]
+        first = vector()
+        second = vector()
+        a = report(texts[k - 1], mut first)?
+        b = report(texts[k], mut second)?
+        doc = compare(a, b, first, second, true)?
+        words = compare(a, b, first, second, false)?
+        return finish(path, doc, words, wantsJson, mut out)
+    }
+    q = setup(found, texts)?
+    folder = measureio.value(found, texts, "--ref-dir")
+    if measureio.has(found, "--ref-dir") && commands.trim(folder) == "" { return failure("--ref-dir must not be empty") }
+    list = vector()
+    asked = "all"
+    if measureio.has(found, "--scenes") { asked = measureio.value(found, texts, "--scenes") }
+    chosen(asked, mut list)?
+    rows = vector()
+    for i in list { scene(q, i, folder, mut rows)? }
+    doc = asJson(q, rows)
+    return finish(path, doc, table(q, rows), wantsJson, mut out)
+}
+
+fn run(args: stringVector, mut out: stringVector, mut err: stringVector) -> u64 {
+    r = told(args, mut out)
+    if r.ok { return r.value }
+    return measureio.stop(TOOL, r.error, mut err)
+}

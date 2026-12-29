@@ -1,0 +1,629 @@
+import host
+import net
+import projecthostplayer
+import projectcliargs
+import projectcliread
+import projectclirender
+import projectdoc
+import projectdoccheck
+import projectdocpath
+import projectdocpose
+import projectdocsave
+import projectdocvalid
+import projectmedia
+import projectmediadecimal
+import projectmediaout
+import projectops
+import projectopscut
+import projectopsdiff
+import projectopsundo
+import projectrender
+import projectrenderpreview
+import projectrenderproof
+import projectrenderscene
+import projectrenderscopes
+import projecttextargs
+
+// ---- project/render/preview_cli.blood, preview_cli_files.blood, preview_render.blood ----
+//
+//     status = projectclipreview.run(mut d, args)?     args[0] is "preview"
+//     line = projectclipreview.scopes(mut d, args)?    args[0] is "scopes"
+//
+// `preview` keeps a project open and answers one request a line until the input ends:
+//
+//     {"at": "@look", "out": "look.png"}
+//     {"at": 12, "ops": [{"op": "set", ...}], "scopes": {}}
+//     {"save": "next.json"}
+//
+// An edit counts for the requests after it, and only when all of its request worked. Files
+// that change on disk are read again before the next answer. Nothing is written but the files
+// that a request names, and never over an input of the project.
+
+const JOBS = 10
+const MOST_LINE = 67108864
+// Words of memory after which a session starts over with a clean one.
+const MOST_WORDS = 8388608
+const PLAN = "json! compact! transparent! histogram! display! max-edge engine proof-bg base at roi"
+
+// ---- the words after the verb ----
+
+fn numeric(s: string) -> bool {
+    if s.len < 2 { return false }
+    if s[0] != '-' { return false }
+    dots = 0
+    digits = 0
+    for i in 1..s.len {
+        if s[i] >= '0' && s[i] <= '9' { digits = digits + 1 } else if s[i] == '.' { dots = dots + 1 } else { return false }
+    }
+    return digits > 0 && dots < 2
+}
+
+fn isFlag(s: string) -> bool {
+    if s.len < 2 { return false }
+    return s[0] == '-' && !numeric(s)
+}
+
+fn stranger(word: string) -> string { return projectdoc.usage("unrecognized arguments: " + word) }
+
+// A flag may be written `--flag VALUE` or `--flag=VALUE`. A value may begin with a dash only
+// when it is a number. `--roi` takes four, which are kept with a space between.
+fn parse(args: stringVector, allowed: string, mut names: stringVector, mut values: stringVector) -> Result {
+    path = ""
+    found = false
+    i = 1
+    while i < args.len {
+        a = args[i]
+        i = i + 1
+        if a.len > 0 && a[0] == '-' {
+            name = ""
+            value = ""
+            joined = false
+            if a.len > 2 && a[1] == '-' {
+                name = projecttextargs.part(a, 2, a.len)
+                for k in 0..name.len {
+                    if name[k] == '=' {
+                        value = projecttextargs.part(name, k + 1, name.len)
+                        name = projecttextargs.part(name, 0, k)
+                        joined = true
+                        break
+                    }
+                }
+            }
+            n = projecttextargs.arity(PLAN, name)
+            if name == "" || n > 1 || !projectclirender.among(name, allowed) || joined && n == 0 { return failure(stranger(a)) }
+            wanted = n
+            if name == "roi" { wanted = 4 }
+            if joined { wanted = wanted - 1 }
+            for k in 0..wanted {
+                if i >= args.len { return failure(short(name)) }
+                if isFlag(args[i]) { return failure(short(name)) }
+                if value != "" { value = value + " " }
+                value = value + args[i]
+                i = i + 1
+            }
+            if name == "max-edge" { projecttextargs.whole(value, name)? }
+            if name == "engine" && !projectclirender.among(value, "metal linear") { return failure(projectdoc.usage("argument --engine: invalid choice: '" + value + "' (choose from 'metal', 'linear')")) }
+            if name == "proof-bg" {
+                if projecttextargs.has(names, "transparent") { return failure(projectdoc.usage("argument --proof-bg: not allowed with argument --transparent")) }
+                color = projectcliargs.proof(value)
+                if !color.ok { return failure(projectdoc.usage("argument --proof-bg: expected #RRGGBB")) }
+            }
+            if name == "transparent" && projecttextargs.has(names, "proof-bg") { return failure(projectdoc.usage("argument --transparent: not allowed with argument --proof-bg")) }
+            push(mut names, name)
+            push(mut values, value)
+        } else {
+            if found { return failure(stranger(a)) }
+            path = a
+            found = true
+        }
+    }
+    if found { return success(path) }
+    return success("")
+}
+
+fn short(name: string) -> string {
+    if name == "roi" { return projectdoc.usage("argument --roi: expected 4 arguments") }
+    return projectdoc.usage("argument --" + name + ": expected one argument")
+}
+
+// ---- what a session knows ----
+
+struct Told {
+    base: string
+    engine: string
+    edge: i64
+    proof: i64
+    clear: bool
+    brief: bool
+}
+
+struct State {
+    doc: u64
+    summary: u64
+    revision: string
+}
+
+fn folderOf(path: string) -> string { return projectdocpath.parent(path) }
+
+fn once(path: string, mut out: stringVector) {
+    for p in out { if p == path { return } }
+    push(mut out, path)
+}
+
+// Every file whose change matters, found or missing.
+fn inputsOf(mut d: vector, doc: u64, summary: u64, folder: string, mut out: stringVector) {
+    projectdocsave.dependencies(d, summary, mut out)
+    projectdocsave.pinFiles(d, projectdoc.get(d, summary, "pins"), mut out)
+    // A document that names a broken child is refused elsewhere.
+    named = projectdocsave.authoredPaths(mut d, doc, folder, false, mut out)
+}
+
+// What the file system says about a file, which is another text after every change.
+fn stamp(path: string) -> string {
+    r = projectdocpath.info(path)
+    if !r.ok { return "missing" }
+    i = r.value
+    return text(i.device) + ":" + text(i.number) + ":" + text(i.size) + ":" + text(i.written) + ":" + text(i.changed)
+}
+
+fn stampsOf(paths: stringVector, mut out: stringVector) {
+    clear(mut out)
+    for p in paths { push(mut out, stamp(p)) }
+}
+
+fn alike(a: stringVector, b: stringVector) -> bool {
+    if a.len != b.len { return false }
+    for i in 0..a.len { if a[i] != b[i] { return false } }
+    return true
+}
+
+// The stamps for `paths`, with those that `known` has from before, so that a file which
+// changes while a request runs is seen by the next one.
+fn stampsFrom(paths: stringVector, known: stringVector, old: stringVector, mut out: stringVector) {
+    clear(mut out)
+    for p in paths {
+        mark = ""
+        for i in 0..known.len { if known[i] == p { mark = old[i] } }
+        if mark == "" { mark = stamp(p) }
+        push(mut out, mark)
+    }
+}
+
+// ---- requests ----
+
+fn textIn(d: vector, req: u64, key: string, message: string) -> Result {
+    v = projectdoc.get(d, req, key)
+    s = ""
+    if projectdoc.isText(d, v) { s = projectdoc.textOf(d, v) }
+    projectdoc.require(s != "", key, message)?
+    return success(s)
+}
+
+fn flagIn(d: vector, req: u64, key: string) -> Result<bool> {
+    v = projectdoc.get(d, req, key)
+    if v == projectdoc.NONE { return success(false) }
+    projectdoc.require(projectdoc.isBool(d, v), key, "expected true or false")?
+    return success(v == projectdoc.TRUE)
+}
+
+fn fields(d: vector, req: u64) -> Result<bool> {
+    if projectdoc.isMap(d, req) {
+        if projectdoc.has(d, req, "save") { return projectdoccheck.fields(d, req, "request", "save", "base replace") }
+        if projectdoc.has(d, req, "ops") && !projectdoc.has(d, req, "at") { return projectdoccheck.fields(d, req, "request", "ops", "base") }
+    }
+    return projectdoccheck.fields(d, req, "request", "at", "base replace ops out crop scopes inspect frames crf")
+}
+
+// The file a request names, with an ending that fits what it asks for.
+fn target(d: vector, req: u64, key: string, engine: string) -> Result {
+    if !projectdoc.has(d, req, key) { return success("") }
+    out = projectdocsave.outputPath(textIn(d, req, key, "expected a path")?)
+    ends = ".jpg, .jpeg, .png, .bgra"
+    if engine == "linear" { ends = ends + ", .exr" }
+    if key == "save" { ends = ".json" }
+    if projectdoc.has(d, req, "frames") { ends = ".mp4" }
+    list = stringVector()
+    projecttextargs.words(withoutCommas(ends), mut list)
+    end = projectdocvalid.lower(projectdocpath.suffix(out))
+    for w in list { if w == end { return success(out) } }
+    return failure(projectdoc.invalid(key, "expected " + ends))
+}
+
+fn withoutCommas(s: string) -> string {
+    b = byteVector()
+    for c in s { if c != ',' { push(mut b, c) } }
+    return projectdoc.asString(b)
+}
+
+// The size a small copy gets, for a JPEG.
+fn smaller(w: i64, h: i64, edge: i64) -> projectrenderpreview.Crop {
+    longest = h
+    if w > h { longest = w }
+    return projectrenderpreview.Crop(0, 0, i64(projectrenderpreview.side(w, edge, longest)), i64(projectrenderpreview.side(h, edge, longest)))
+}
+
+// The scene stays open between requests, until the project or a file of it changes.
+// `shown` holds the revision that is open, and `held` the place of its player.
+fn ready(mut d: vector, p: projectrenderscene.Project, revision: string, a: Told, mut shown: stringVector, mut held: vector, mut s: vector, mut reel: vector, mut banks: vectors) -> Result<u64> {
+    if shown.len > 0 { if shown[0] == revision { return success(held[0]) } }
+    closed(mut shown, mut held, mut reel)
+    player = projectrenderpreview.open(mut d, p, a.clear, a.proof, mut s, mut reel, mut banks)?
+    push(mut shown, revision)
+    push(mut held, player)
+    return success(player)
+}
+
+fn closed(mut shown: stringVector, mut held: vector, mut reel: vector) {
+    clear(mut shown)
+    clear(mut held)
+    projecthostplayer.close(mut reel)
+}
+
+fn saved(path: string, data: u8[]) -> Result<bool> {
+    done = host.tryWrite(path, data)
+    if !done.ok { return failure(projectdoc.broken("cannot write " + path)) }
+    return success(true)
+}
+
+// Writes `raw` as a file of the kind that its name says.
+fn written(raw: u8[], w: u64, h: u64, path: string) -> Result<bool> {
+    end = projectdocvalid.lower(projectdocpath.suffix(path))
+    if end == ".bgra" { return saved(path, raw) }
+    if end == ".png" {
+        file = projectrenderproof.sheet(raw, w, h, 1)?
+        return saved(path, file)
+    }
+    small = host.hostPictureJpeg(raw, w, h, floatBits(0.85))
+    if small.len == 0 { return failure(projectdoc.broken("JPEG encoding failed")) }
+    return saved(path, small)
+}
+
+fn sizeNode(mut d: vector, w: i64, h: i64) -> u64 { return projectclirender.pairOf(mut d, w, h) }
+
+fn boxNode(mut d: vector, x: i64, y: i64, w: i64, h: i64) -> u64 {
+    b = vector()
+    push(mut b, projectdoc.int(mut d, x))
+    push(mut b, projectdoc.int(mut d, y))
+    push(mut b, projectdoc.int(mut d, w))
+    push(mut b, projectdoc.int(mut d, h))
+    return projectdoc.listed(mut d, b)
+}
+
+// Hands a finished file over, or leaves everything as it was.
+fn placed(mut d: vector, stage: projectmediaout.Stage, out: string, replace: bool, made: Result<bool>) -> Result<bool> {
+    done = made
+    if done.ok { done = projectclirender.publish(mut d, stage, out, replace, "", "") }
+    if !done.ok { projectmediaout.drop(stage) }
+    return done
+}
+
+// ---- one picture, a piece of movie or numbers ----
+
+fn draws(mut d: vector, p: projectrenderscene.Project, revision: string, a: Told, frame: i64, box: projectrenderpreview.Crop, w: i64, h: i64, path: string, mut shown: stringVector, mut held: vector, mut s: vector, mut reel: vector, mut banks: vectors) -> Result<bool> {
+    player = ready(mut d, p, revision, a, mut shown, mut held, mut s, mut reel, mut banks)?
+    raw = heap(u64(w * h) * 4)
+    projectrenderpreview.plate(d, s, player, mut reel, banks, frame, u64(w), u64(h), box, mut raw)?
+    return written(raw, u64(w), u64(h), path)
+}
+
+// A piece of the movie as HEVC with ten bits, without sound.
+fn piece(mut d: vector, p: projectrenderscene.Project, a: Told, frame: i64, count: i64, crf: i64, path: string) -> Result<bool> {
+    how = projectrender.How(frame, frame + count, crf, 0, 0, a.proof, 0)
+    stats = projectrender.render(mut d, p, path, "hevc_videotoolbox", how, JOBS)?
+    return success(true)
+}
+
+fn momentOf(d: vector, at: u64) -> Result {
+    if projectdoc.isText(d, at) { return success(projectdoc.textOf(d, at)) }
+    return projectdoc.encode(d, at)
+}
+
+// The part of a request that looks at a frame. `temp` is the file for a picture that the
+// request does not name; it is overwritten by the next one.
+fn looks(mut d: vector, req: u64, p: projectrenderscene.Project, revision: string, a: Told, out: string, replace: bool, protected: stringVector, temp: string, mut shown: stringVector, mut held: vector, mut s: vector, mut reel: vector, mut banks: vectors, mut reply: vector) -> Result<bool> {
+    at = projectdoc.get(d, req, "at")
+    if at == projectdoc.NONE { return success(true) }
+    projectdoc.require(projectdoc.isWhole(d, at) || projectdoc.isText(d, at), "at", "expected a frame, time or marker")?
+    frame = projectdoccheck.frameAt(d, p.doc, momentOf(d, at)?)?
+    projectrenderpreview.inside(p, frame)?
+    projectdoc.addInt(mut d, mut reply, "at", frame)
+    if flagIn(d, req, "inspect")? { projectdoc.add(mut d, mut reply, "active", projectdocpose.active(mut d, p.doc, p.summary, frame, projectcliread.poses)?) }
+    box = projectrenderpreview.whole(d, p)
+    cropped = projectdoc.has(d, req, "crop")
+    if cropped {
+        r = projectdoccheck.region(d, projectdoc.get(d, req, "crop"), box.w, box.h, "crop")?
+        box = projectrenderpreview.Crop(r.x, r.y, r.width, r.height)
+        projectdoc.add(mut d, mut reply, "crop", boxNode(mut d, r.x, r.y, r.width, r.height))
+    }
+    if a.proof >= 0 { projectdoc.addText(mut d, mut reply, "proof_bg", projectcliargs.hex(a.proof)) }
+    measures = projectdoc.has(d, req, "scopes")
+    if projectdoc.has(d, req, "frames") {
+        projectdoc.require(a.engine == "metal" && !a.clear && out != "" && !cropped && !measures, "frames", "a piece of video needs an opaque Metal preview and only an MP4 out")?
+        most = p.length - frame
+        if most > 600 { most = i64(600) }
+        n = projectdoc.get(d, req, "frames")
+        count = projectdoc.whole(d, n, 0)
+        projectdoc.require(projectdoc.isInt(d, n) && count >= 1 && count <= most, "frames", "expected 1.." + text(most))?
+        q = projectdoc.get(d, req, "crf")
+        crf = i64(17)
+        if q != projectdoc.NONE { crf = projectdoc.whole(d, q, -1) }
+        projectdoc.require(crf >= 0 && crf <= 51 && (q == projectdoc.NONE || projectdoc.isInt(d, q)), "crf", "expected 0..51")?
+        projectmediaout.check(out, protected, replace)?
+        stage = projectmediaout.begin(out)?
+        placed(mut d, stage, out, replace, piece(mut d, p, a, frame, count, crf, stage.path))?
+        projectdoc.addText(mut d, mut reply, "format", "hevc")
+        projectdoc.add(mut d, mut reply, "size", sizeNode(mut d, box.w, box.h))
+        projectdoc.addInt(mut d, mut reply, "frames", count)
+        projectdoc.addText(mut d, mut reply, "out", out)
+        return success(true)
+    }
+    projectdoc.require(!projectdoc.has(d, req, "crf"), "crf", "use with frames")?
+    if measures {
+        player = ready(mut d, p, revision, a, mut shown, mut held, mut s, mut reel, mut banks)?
+        projectdoc.add(mut d, mut reply, "scopes", projectrenderpreview.measured(mut d, s, player, mut reel, banks, frame, projectdoc.get(d, req, "scopes"))?)
+    }
+    if out == "" && !cropped && (measures || projectdoc.get(d, req, "inspect") == projectdoc.TRUE) { return success(true) }
+    if out == "" {
+        draws(mut d, p, revision, a, frame, box, box.w, box.h, temp, mut shown, mut held, mut s, mut reel, mut banks)?
+        projectdoc.addText(mut d, mut reply, "format", "bgra")
+        projectdoc.add(mut d, mut reply, "size", sizeNode(mut d, box.w, box.h))
+        projectdoc.addText(mut d, mut reply, "out", temp)
+        projectdoc.add(mut d, mut reply, "temporary", projectdoc.TRUE)
+    } else {
+        end = projectdocvalid.lower(projectdocpath.suffix(out))
+        format = projectdocpath.cut(end, 1, end.len)
+        w = box.w
+        h = box.h
+        if format == "jpg" || format == "jpeg" {
+            projectdoc.require(!a.clear, "out", "JPEG has no alpha; use PNG or BGRA with --transparent")?
+            c = smaller(w, h, a.edge)
+            w = c.w
+            h = c.h
+            format = "jpeg"
+        }
+        projectmediaout.check(out, protected, replace)?
+        stage = projectmediaout.begin(out)?
+        placed(mut d, stage, out, replace, draws(mut d, p, revision, a, frame, box, w, h, stage.path, mut shown, mut held, mut s, mut reel, mut banks))?
+        projectdoc.addText(mut d, mut reply, "format", format)
+        projectdoc.add(mut d, mut reply, "size", sizeNode(mut d, w, h))
+    }
+    if a.clear { projectdoc.addText(mut d, mut reply, "alpha", "straight") }
+    if out != "" { projectdoc.addText(mut d, mut reply, "out", out) }
+    return success(true)
+}
+
+// ---- the session ----
+
+// Saves the project as it stands now. `initial` is the revision that `path` had when the
+// session began, so that a save never drops an edit that somebody else made in between.
+fn keeps(mut d: vector, st: State, path: string, initial: string, out: string, replace: bool, original: stringVector, temp: string, mut reply: vector) -> Result<bool> {
+    folder = folderOf(path)
+    doc = st.doc
+    if projectdocpath.realOr(folderOf(out)) != projectdocpath.realOr(folder) { doc = projectdocsave.relocate(mut d, doc, folder, out)? }
+    inputs = stringVector()
+    for p in original { push(mut inputs, p) }
+    push(mut inputs, temp)
+    projectdocsave.pinFiles(d, projectdoc.get(d, st.summary, "pins"), mut inputs)
+    projectdocsave.save(mut d, doc, out, st.summary, replace, path, initial, inputs)?
+    projectdoc.addText(mut d, mut reply, "saved", out)
+    projectdoc.addText(mut d, mut reply, "saved_revision", projectdoc.revision(d, doc)?)
+    return success(true)
+}
+
+// Answers one request. The state it returns holds from now on; when it fails the old one does.
+fn answer(mut d: vector, words: string, st: State, a: Told, path: string, initial: string, original: stringVector, temp: string, mut files: stringVector, mut stamps: stringVector, mut shown: stringVector, mut held: vector, mut s: vector, mut reel: vector, mut banks: vectors, mut reply: vector) -> Result<State> {
+    req = projectdoc.parse(mut d, words)?
+    fields(d, req)?
+    saving = projectdoc.isMap(d, req) && projectdoc.has(d, req, "save")
+    if projectdoc.has(d, req, "base") { projectdocsave.checkBase(d, st.doc, textIn(d, req, "base", "expected a revision")?)? }
+    replace = flagIn(d, req, "replace")?
+    key = "out"
+    if saving { key = "save" }
+    out = target(d, req, key, a.engine)?
+    now = stringVector()
+    stampsOf(files, mut now)
+    changed = !alike(now, stamps)
+    ops = projectdoc.get(d, req, "ops")
+    next = st
+    folder = folderOf(path)
+    paths = stringVector()
+    for f in files { push(mut paths, f) }
+    marks = stringVector()
+    for m in now { push(mut marks, m) }
+    if changed || ops != projectdoc.NONE {
+        doc = st.doc
+        if ops != projectdoc.NONE { doc = projectops.apply(mut d, doc, ops, false)? }
+        p = projectrenderscene.checked(mut d, doc, folder)?
+        if ops != projectdoc.NONE { projectopscut.checkSources(d, doc, projectdoc.get(d, p.summary, "media"), ops)? }
+        if changed { closed(mut shown, mut held, mut reel) }
+        clear(mut paths)
+        inputsOf(mut d, doc, p.summary, folder, mut paths)
+        stampsFrom(paths, files, now, mut marks)
+        revision = st.revision
+        if ops != projectdoc.NONE { revision = projectdoc.revision(d, doc)? }
+        next = State(doc, p.summary, revision)
+    }
+    if saving { keeps(mut d, next, path, initial, out, replace, original, temp, mut reply)? } else {
+        if ops != projectdoc.NONE {
+            projectdoc.addText(mut d, mut reply, "base", st.revision)
+            delta = projectopsdiff.diff(mut d, st.doc, next.doc)?
+            if a.brief { delta = projectopsdiff.compact(mut d, delta)? }
+            projectdoc.add(mut d, mut reply, "changes", delta)
+            projectdoc.add(mut d, mut reply, "undo", projectopsundo.inverse(mut d, st.doc, next.doc)?)
+        }
+        protected = stringVector()
+        for f in original { push(mut protected, f) }
+        for f in files { once(f, mut protected) }
+        for f in paths { once(f, mut protected) }
+        push(mut protected, temp)
+        p = projectrenderscene.Project(next.doc, next.summary, projectdoccheck.extent(d, next.doc))
+        looks(mut d, req, p, next.revision, a, out, replace, protected, temp, mut shown, mut held, mut s, mut reel, mut banks, mut reply)?
+    }
+    clear(mut files)
+    for f in paths { push(mut files, f) }
+    clear(mut stamps)
+    for m in marks { push(mut stamps, m) }
+    return success(next)
+}
+
+// The line for a request: what it gave, the revision that counts now, and how long it took.
+fn lineOf(mut d: vector, reply: vector, error: string, revision: string, began: u64) -> string {
+    e = vector()
+    if error == "" {
+        projectdoc.add(mut d, mut e, "ok", projectdoc.TRUE)
+        for v in reply { push(mut e, v) }
+    } else {
+        p = projectdoc.problem(error)
+        said = error
+        if p.code == "ops_value_error" { said = projectdoc.broken(p.message) }
+        v = projectdoc.parse(mut d, projectdoc.errorReply(said))
+        projectdoc.pairsOf(d, v.value, mut e)
+    }
+    projectdoc.addText(mut d, mut e, "revision", revision)
+    projectdoc.add(mut d, mut e, "elapsed_ms", projectdoc.real(mut d, f64(net.now() - began)))
+    r = projectdoc.encode(d, projectdoc.made(mut d, e))
+    if !r.ok { return projectdoc.errorReply(r.error) }
+    return r.value
+}
+
+fn told(args: stringVector, names: stringVector, values: stringVector) -> Result<Told> {
+    edge = projecttextargs.integer(names, values, "max-edge", 960)?
+    proof = i64(-1)
+    if projecttextargs.has(names, "proof-bg") { proof = projectcliargs.proof(projecttextargs.value(names, values, "proof-bg", ""))? }
+    engine = projecttextargs.value(names, values, "engine", "metal")
+    return success(Told(projecttextargs.value(names, values, "base", ""), engine, edge, proof, projecttextargs.has(names, "transparent"), projecttextargs.has(names, "compact")))
+}
+
+fn run(mut d: vector, args: stringVector) -> Result<u64> {
+    names = stringVector()
+    values = stringVector()
+    given = parse(args, "json compact transparent max-edge engine proof-bg base", mut names, mut values)?
+    if given == "" { return failure(projectdoc.usage("the following arguments are required: project")) }
+    a = told(args, names, values)?
+    path = projectdocpath.realOr(given)
+    doc = projectdocsave.read(mut d, path)?
+    initial = projectdocsave.checkBase(d, doc, a.base)?
+    projectdoc.require(a.edge >= 16 && a.edge <= 7680, "max-edge", "expected 16..7680")?
+    if a.engine == "linear" { return failure(projectdoc.delegate("preview --engine linear")) }
+    stage = projectmediaout.begin(projectdocpath.joined(temporary(), "frame.bgra"))?
+    done = session(mut d, doc, a, path, initial, stage.path)
+    projectmediaout.drop(stage)
+    return done
+}
+
+fn temporary() -> string {
+    set = host.setting("TMPDIR")
+    if set == "" { return "/tmp" }
+    return set
+}
+
+fn session(mut d: vector, first: u64, a: Told, path: string, initial: string, temp: string) -> Result<u64> {
+    folder = folderOf(path)
+    p = projectrenderscene.checked(mut d, first, folder)?
+    st = State(first, p.summary, initial)
+    original = stringVector()
+    push(mut original, path)
+    projectdocsave.dependencies(d, p.summary, mut original)
+    projectdocsave.pinFiles(d, projectdoc.get(d, p.summary, "pins"), mut original)
+    files = stringVector()
+    inputsOf(mut d, first, p.summary, folder, mut files)
+    stamps = stringVector()
+    stampsOf(files, mut stamps)
+    shown = stringVector()
+    held = vector()
+    s = vector()
+    reel = vector()
+    banks = vectors(projecthostplayer.BANKS)
+    size = d.len
+    status = 0
+    while true {
+        row = host.line(MOST_LINE)
+        if !row.ok && row.error == "end" { break }
+        began = net.now()
+        mark = d.len
+        was = st
+        opened = openings(s)
+        reply = vector()
+        words = ""
+        bad = ""
+        if row.ok { words = row.value } else { bad = projectdoc.broken("cannot read stdin: " + row.error) }
+        if bad == "" {
+            next = answer(mut d, words, st, a, path, initial, original, temp, mut files, mut stamps, mut shown, mut held, mut s, mut reel, mut banks, mut reply)
+            if next.ok { st = next.value } else { bad = next.error }
+        }
+        line = lineOf(mut d, reply, bad, st.revision, began)
+        if host.hostReply(line) == 0 {
+            status = 1
+            break
+        }
+        if st.doc == was.doc && st.summary == was.summary && openings(s) == opened {
+            // Nothing that is still in use was made for this request.
+            while d.len > mark { gone = pop(mut d) }
+        } else if d.len > MOST_WORDS && d.len > 2 * size {
+            closed(mut shown, mut held, mut reel)
+            fresh = afresh(mut d, st, folder)
+            if !fresh.ok { return failure(fresh.error) }
+            st = fresh.value
+            size = d.len
+        }
+    }
+    projecthostplayer.close(mut reel)
+    return success(status)
+}
+
+// How often a scene was opened in `s`.
+fn openings(s: vector) -> u64 {
+    if s.len == 0 { return 0 }
+    return s[0]
+}
+
+// The same project in a memory without the leavings of old edits.
+fn afresh(mut d: vector, st: State, folder: string) -> Result<State> {
+    words = projectdoc.encode(d, st.doc)?
+    clear(mut d)
+    projectdoc.begin(mut d)
+    doc = projectdoc.parse(mut d, words)?
+    p = projectrenderscene.checked(mut d, doc, folder)?
+    return success(State(doc, p.summary, st.revision))
+}
+
+// ---- scopes ----
+
+fn scopes(mut d: vector, args: stringVector) -> Result {
+    names = stringVector()
+    values = stringVector()
+    given = parse(args, "json histogram display transparent at base engine roi", mut names, mut values)?
+    if given == "" && !projecttextargs.has(names, "at") { return failure(projectdoc.usage("the following arguments are required: project, --at")) }
+    if given == "" { return failure(projectdoc.usage("the following arguments are required: project")) }
+    if !projecttextargs.has(names, "at") { return failure(projectdoc.usage("the following arguments are required: --at")) }
+    path = projectdocpath.realOr(given)
+    doc = projectdocsave.read(mut d, path)?
+    p = projectrenderscene.checked(mut d, doc, folderOf(path))?
+    revision = projectdocsave.checkBase(d, doc, projecttextargs.value(names, values, "base", ""))?
+    frame = projectdoccheck.frameAt(d, doc, projecttextargs.value(names, values, "at", ""))?
+    projectrenderpreview.inside(p, frame)?
+    display = projecttextargs.has(names, "display")
+    linear = projecttextargs.value(names, values, "engine", "metal") == "linear"
+    projectdoc.require(!projecttextargs.has(names, "transparent") || display, "transparent", "use --display for transparent proof stats")?
+    projectdoc.require(!display || linear, "display", "use --engine linear for a Rec.709 proof")?
+    if linear { return failure(projectdoc.delegate("scopes --engine linear")) }
+    o = vector()
+    projectdoc.add(mut d, mut o, "histogram", projectdoc.flag(projecttextargs.has(names, "histogram")))
+    if projecttextargs.has(names, "roi") {
+        four = stringVector()
+        projecttextargs.words(projecttextargs.value(names, values, "roi", ""), mut four)
+        box = vector()
+        for w in four {
+            n = projecttextargs.whole(w, "roi")?
+            push(mut box, projectdoc.int(mut d, n))
+        }
+        projectdoc.add(mut d, mut o, "roi", projectdoc.listed(mut d, box))
+    }
+    stats = projectrenderpreview.measure(mut d, p, frame, projectdoc.made(mut d, o))?
+    e = vector()
+    projectdoc.add(mut d, mut e, "ok", projectdoc.TRUE)
+    projectdoc.addInt(mut d, mut e, "at", frame)
+    projectdoc.addText(mut d, mut e, "revision", revision)
+    projectdoc.add(mut d, mut e, "scopes", stats)
+    return projectdoc.encode(d, projectdoc.made(mut d, e))
+}

@@ -1,0 +1,467 @@
+import host
+import linalg
+import mediafolder
+import net
+import projectcliargs
+import projectdoc
+import projectdoccheck
+import projectdocpath
+import projectdocsave
+import projectdocvalid
+import projectmediadecimal
+import projectmediaout
+import projectmediapictures
+import projectmediaprobe
+import projectrender
+import projectrenderdelivery
+import projectrenderffmpeg
+import projectrenderscene
+import projecttextargs
+
+// ---- project/cli/cli_render.blood and cli_render_args.blood: `still` and `render` ----
+//
+//     line = projectclirender.run(mut d, args)?      args[0] is "still" or "render"
+//
+// Checks everything before it draws, writes into a private folder beside the output, reads
+// the finished file back and only then gives it its name. So a render that fails leaves the
+// folder as it was, and an old movie in place.
+//
+// `--engine metal` is Velashot's own painter, which needs no graphics card. `auto` takes
+// ffmpeg for plain cuts, as upstream does, and the painter where ffmpeg is missing.
+
+const PLAN = "json! transparent! proof-bg base hash! replace! progress! out engine quality at from to no-audio! draft! frame-hashes! keyframes video-mbps max-bytes audio-kbps codec"
+const FILM_ONLY = "from to no-audio draft frame-hashes keyframes video-mbps max-bytes audio-kbps codec"
+const CODECS = "h264 hevc prores exr h264_vaapi hevc_vaapi h264_nvenc hevc_nvenc h264_mf hevc_mf h264_videotoolbox hevc_videotoolbox"
+const JOBS = 10
+
+fn among(s: string, list: string) -> bool {
+    words = stringVector()
+    projecttextargs.words(list, mut words)
+    for w in words { if w == s { return true } }
+    return false
+}
+
+fn engineKnown(s: string) -> bool { return among(s, "auto metal vulkan ffmpeg linear") }
+
+// What the words after the verb say, once they were read.
+struct Told {
+    path: string
+    out: string
+    engine: string
+    codec: string
+    quality: i64
+    keyframes: i64
+    proof: i64
+    audioKbps: i64
+}
+
+// The value of a flag that may be missing.
+fn optional(names: stringVector, values: stringVector, name: string) -> Result<i64> {
+    if !projecttextargs.has(names, name) { return success(i64(-1)) }
+    return projecttextargs.integer(names, values, name, -1)
+}
+
+fn told(args: stringVector, mut names: stringVector, mut values: stringVector) -> Result<Told> {
+    verb = args[0]
+    rest = stringVector()
+    projectcliargs.parse(args, 1, PLAN, true, mut names, mut values, mut rest)?
+    for i in 0..names.len {
+        name = names[i]
+        v = values[i]
+        wrong = verb == "render" && name == "at" || verb == "still" && among(name, FILM_ONLY)
+        if wrong {
+            word = "--" + name
+            for a in args { if projectdoc.starts(a, 0, word + "=") { word = a } }
+            return failure(projectdoc.usage("unrecognized argument: " + word))
+        }
+        if name == "engine" && !engineKnown(v) { return failure(projectdoc.usage("argument --engine: invalid value '" + v + "'")) }
+        if name == "codec" && !among(v, CODECS) { return failure(projectdoc.usage("argument --codec: invalid value '" + v + "'")) }
+        if name == "proof-bg" { projectcliargs.proof(v)? }
+        if name == "quality" || name == "keyframes" || name == "max-bytes" || name == "audio-kbps" {
+            n = projecttextargs.whole(v, name)?
+            if name == "quality" && (n < 0 || n > 51) { return failure(projectdoc.usage("argument --quality: expected 0..51, got '" + v + "'")) }
+            if name == "audio-kbps" && n != 96 && n != 128 && n != 256 { return failure(projectdoc.usage("argument --audio-kbps: expected 96, 128 or 256, got '" + v + "'")) }
+        }
+    }
+    if rest.len != 1 { return failure(projectdoc.usage(verb + " requires exactly one project path")) }
+    if !projecttextargs.has(names, "out") { return failure(projectdoc.usage("the following arguments are required: -o/--out")) }
+    proof = i64(-1)
+    if projecttextargs.has(names, "proof-bg") { proof = projectcliargs.proof(projecttextargs.value(names, values, "proof-bg", ""))? }
+    if proof >= 0 && projecttextargs.has(names, "transparent") { return failure(projectdoc.usage("--proof-bg cannot be used with --transparent")) }
+    if projecttextargs.has(names, "video-mbps") && projecttextargs.has(names, "max-bytes") { return failure(projectdoc.usage("--video-mbps cannot be used with --max-bytes")) }
+    out = projecttextargs.value(names, values, "out", "")
+    engine = projecttextargs.value(names, values, "engine", "auto")
+    codec = projecttextargs.value(names, values, "codec", "")
+    return success(Told(rest[0], out, engine, codec, optional(names, values, "quality")?, optional(names, values, "keyframes")?, proof, optional(names, values, "audio-kbps")?))
+}
+
+// ---- which engine a cut needs ----
+
+fn jsonOf(d: vector, record: u64) -> u64 { return projectdoc.get(d, record, "json") }
+
+// Whether a clip needs a painter: anything but a plain movie at one speed.
+fn composites(d: vector, clip: u64, media: u64, rate: linalg.Ratio) -> Result<bool> {
+    if projectdoccheck.needsMetal(d, clip)? { return success(true) }
+    m = projectmediapictures.recordOf(d, media, projectdoc.getText(d, clip, "src"))
+    if m == projectdoc.NONE { return success(false) }
+    j = jsonOf(d, m)
+    if projectdoc.getFlag(d, m, "is_generator", false) || projectdoc.getFlag(d, m, "is_comp", false) || projectdoc.getFlag(d, m, "still", false) { return success(true) }
+    if projectdoc.has(d, j, "generator") || projectdoc.has(d, j, "comp") || projectdoc.has(d, j, "take") || projectdoc.truthy(d, projectdoc.get(d, j, "still")) { return success(true) }
+    if projectdoc.truthy(d, projectdoc.get(d, j, "alpha_capable")) && projectdoc.getFlag(d, clip, "video", true) { return success(true) }
+    return projectmediapictures.partialTail(d, clip, m, rate)
+}
+
+// A movie that lets some of the picture below through. The painter mixes those in linear
+// light, and so does the preview.
+fn translucent(d: vector, clip: u64, media: u64) -> bool {
+    if !projectdoc.getFlag(d, clip, "video", true) { return false }
+    m = projectmediapictures.recordOf(d, media, projectdoc.getText(d, clip, "src"))
+    if m == projectdoc.NONE { return false }
+    if !projectdoc.getFlag(d, m, "video", false) { return false }
+    x = projectdoc.getNumber(d, clip, "opacity", 1.0)
+    return x > 0.0 && x < 1.0
+}
+
+// Whether the system can open a movie by itself. Matroska and WebM need ffmpeg or `conform`.
+fn native(d: vector, m: u64) -> bool {
+    j = jsonOf(d, m)
+    if !projectdoc.getFlag(d, m, "video", false) || projectdoc.getFlag(d, m, "still", false) || projectdoc.getFlag(d, m, "is_generator", false) || projectdoc.getFlag(d, m, "is_comp", false) { return true }
+    if projectdoc.has(d, j, "take") || projectdoc.has(d, j, "stream_plate") || projectdoc.truthy(d, projectdoc.get(d, j, "exr_sequence")) { return true }
+    format = projectdoc.getText(d, m, "format_name")
+    if format != "" {
+        b = byteVector()
+        for c in format { if c == ',' { push(mut b, ' ') } else { push(mut b, c) } }
+        kinds = projectdoc.asString(b)
+        return among("mov", kinds) || among("mp4", kinds)
+    }
+    end = projectdocvalid.lower(projectdocpath.suffix(projectdoc.getText(d, m, "path")))
+    return among(end, ".mov .mp4 .m4v .3gp .3g2 .mj2")
+}
+
+fn allNative(d: vector, clips: u64, media: u64) -> bool {
+    for i in 0..projectdoc.count(d, clips) {
+        c = projectdoc.item(d, clips, i)
+        if !projectdoc.getFlag(d, c, "video", true) { continue }
+        opacity = projectdoc.get(d, c, "opacity")
+        if opacity != projectdoc.NONE && !projectdoc.truthy(d, opacity) { continue }
+        m = projectmediapictures.recordOf(d, media, projectdoc.getText(d, c, "src"))
+        if m != projectdoc.NONE { if !native(d, m) { return false } }
+    }
+    return true
+}
+
+fn streams(d: vector, media: u64) -> bool {
+    for i in 0..projectdoc.count(d, media) { if projectdoc.has(d, jsonOf(d, projectdoc.item(d, media, i)), "stream_plate") { return true } }
+    return false
+}
+
+fn sounds(d: vector, clips: u64, media: u64) -> bool {
+    for i in 0..projectdoc.count(d, clips) {
+        c = projectdoc.item(d, clips, i)
+        if !projectdoc.getFlag(d, c, "audio", true) { continue }
+        m = projectmediapictures.recordOf(d, media, projectdoc.getText(d, c, "src"))
+        if m != projectdoc.NONE { if projectdoc.getFlag(d, m, "audio", false) { return true } }
+    }
+    return false
+}
+
+fn chosen(d: vector, p: projectrenderscene.Project, engine: string, plainly: bool, rate: linalg.Ratio) -> Result {
+    clips = projectdoc.get(d, p.doc, "clips")
+    media = projectdoc.get(d, p.summary, "media")
+    painted = !plainly
+    if plainly {
+        for i in 0..projectdoc.count(d, clips) { if composites(d, projectdoc.item(d, clips, i), media, rate)? { painted = true } }
+    }
+    projectdoc.require(!painted || engine != "ffmpeg", "engine", "use the native engine for picture clocks, images, comps, alpha, generators, partial tails, ramps, freeze, reverse, effects, transforms or blending")?
+    if engine != "auto" { return success(engine) }
+    if painted { return success("metal") }
+    for i in 0..projectdoc.count(d, clips) {
+        if translucent(d, projectdoc.item(d, clips, i), media) && allNative(d, clips, media) { return success("metal") }
+    }
+    if allNative(d, clips, media) && !projectrenderffmpeg.installed() { return success("metal") }
+    return success("ffmpeg")
+}
+
+// ---- the files of a render ----
+
+// Everything a render may not write over: the project, its files and its tracks.
+fn protected(d: vector, path: string, summary: u64, mut out: stringVector) {
+    clear(mut out)
+    push(mut out, path)
+    projectdocsave.dependencies(d, summary, mut out)
+    projectdocsave.pinFiles(d, projectdoc.get(d, summary, "pins"), mut out)
+}
+
+// Gives a finished file its name while no other program changes the folder. With a `project`
+// that project must still have the revision `base`.
+fn publish(mut d: vector, stage: projectmediaout.Stage, out: string, replace: bool, project: string, base: string) -> Result<bool> {
+    way = mediafolder.open(stage.parent)
+    if !way.ok { return failure(projectdoc.broken("cannot lock output directory: " + stage.parent)) }
+    folder = way.value
+    held = mediafolder.lock(folder, mediafolder.Hold.Exclusive)
+    if !held.ok {
+        mediafolder.close(folder)
+        return failure(projectdoc.broken("cannot lock output directory: " + stage.parent))
+    }
+    done = published(mut d, stage, out, replace, project, base)
+    mediafolder.unlock(folder)
+    mediafolder.close(folder)
+    return done
+}
+
+fn published(mut d: vector, stage: projectmediaout.Stage, out: string, replace: bool, project: string, base: string) -> Result<bool> {
+    if project != "" {
+        now = projectdocsave.read(mut d, project)?
+        projectdocsave.checkBase(d, now, base)?
+    }
+    return projectmediaout.finish(stage, out, replace)
+}
+
+// ---- the command ----
+
+fn pairOf(mut d: vector, a: i64, b: i64) -> u64 {
+    list = vector()
+    push(mut list, projectdoc.int(mut d, a))
+    push(mut list, projectdoc.int(mut d, b))
+    return projectdoc.listed(mut d, list)
+}
+
+fn hardware(codec: string) -> bool { return among(codec, "h264_nvenc hevc_nvenc h264_mf hevc_mf h264_videotoolbox hevc_videotoolbox h264_vaapi hevc_vaapi") }
+
+fn ends(s: string, tail: string) -> bool { return projectdocvalid.endsWith(s, tail) }
+
+// What was decided about a render before it starts.
+struct Job {
+    start: i64
+    end: i64
+    codec: string
+    engine: string
+    base: string
+    audio: bool
+    twice: bool
+}
+
+fn run(mut d: vector, args: stringVector) -> Result {
+    names = stringVector()
+    values = stringVector()
+    a = told(args, mut names, mut values)?
+    still = args[0] == "still"
+    path = projectdocpath.realOr(a.path)
+    folder = projectdocpath.parent(path)
+    doc = projectdocsave.read(mut d, path)?
+    p = projectrenderscene.checked(mut d, doc, folder)?
+    job = decide(d, a, p, still, names, values)?
+    if job.codec == "exr" && !still { return failure(projectdoc.delegate("the EXR sequence of --engine linear")) }
+    if job.engine == "linear" { return failure(projectdoc.delegate("--engine linear")) }
+
+    inputs = stringVector()
+    protected(d, path, p.summary, mut inputs)
+    out = projectdocsave.outputPath(a.out)
+    replace = projecttextargs.has(names, "replace")
+    began = net.now()
+    projectmediaout.check(out, inputs, replace)?
+    stage = projectmediaout.begin(out)?
+    reply = made(mut d, p, a, job, still, names, values, stage.path, out, began)
+    if !reply.ok {
+        projectmediaout.drop(stage)
+        return failure(reply.error)
+    }
+    done = publish(mut d, stage, out, replace, "", "")
+    if !done.ok {
+        projectmediaout.drop(stage)
+        return failure(done.error)
+    }
+    return projectdoc.encode(d, reply.value)
+}
+
+// Every check of the command that needs no file but the project, in upstream's order.
+fn decide(d: vector, a: Told, p: projectrenderscene.Project, still: bool, names: stringVector, values: stringVector) -> Result<Job> {
+    draft = projecttextargs.has(names, "draft")
+    hashes = projecttextargs.has(names, "frame-hashes")
+    clear = projecttextargs.has(names, "transparent")
+    capped = projecttextargs.has(names, "max-bytes")
+    delivery = capped || projecttextargs.has(names, "video-mbps")
+    rated = a.quality >= 0
+    linear = a.engine == "linear"
+    projectdoc.require(!hashes || a.engine != "ffmpeg", "frame-hashes", "frame hashes require the native or linear renderer")?
+    projectdoc.require(!projecttextargs.has(names, "keyframes") || a.keyframes >= 1 && a.keyframes <= 14400, "keyframes", "expected 1..14400 frames")?
+    twice = capped && a.codec == "hevc"
+    projectdoc.require(a.audioKbps < 0 || twice, "audio-kbps", "use with --codec hevc --max-bytes")?
+    projectdoc.require(linear || !projectdoc.has(d, p.doc, "optical_glow"), "optical_glow", "optical glow requires --engine linear")?
+    projectdoc.require(!linear || !draft && !delivery && !rated && a.proof < 0, "engine", "linear requires EXR, a PNG proof or ProRes 4444, without draft, quality, bitrate or proof background")?
+    projectdoc.require(!delivery || !draft && !clear && !rated && a.engine != "ffmpeg", "delivery", "use --video-mbps or --max-bytes without --quality, --draft, --transparent or --engine ffmpeg")?
+    projectdoc.require(!(draft && clear), "draft", "transparent masters require ProRes, not a draft codec")?
+    projectdoc.require(a.proof < 0 || a.engine != "ffmpeg", "engine", "--proof-bg requires Metal")?
+    projectdoc.require(!clear || a.engine != "ffmpeg", "engine", "--transparent requires Metal")?
+    projectdoc.require(!draft || a.engine != "ffmpeg", "engine", "--draft uses the native hardware encoder")?
+    rate = projectdoccheck.rateOf(d, p.doc)?
+    shutter = projectdoccheck.usesShutter(d, p.doc)
+    media = projectdoc.get(d, p.summary, "media")
+    projectdoc.require(a.engine != "ffmpeg" || !streams(d, media), "engine", "live stream-plate sources require --engine metal, vulkan or linear")?
+    projectdoc.require(!shutter || a.engine != "ffmpeg", "engine", "shutter sampling requires Metal")?
+    plainly = a.proof < 0 && !shutter && !delivery && !draft && !clear && !hashes
+    engine = chosen(d, p, a.engine, plainly, rate)?
+    projectdoc.require(!ends(a.codec, "_mf"), "codec", "use the native Windows engine")?
+    projectdoc.require(!ends(a.codec, "_nvenc"), "codec", "NVENC requires Linux or Windows")?
+    projectdoc.require(engine != "vulkan", "engine", "vulkan requires Linux")?
+
+    base = projectdocsave.checkBase(d, p.doc, projecttextargs.value(names, values, "base", ""))?
+    if still && !projecttextargs.has(names, "at") { return failure(projectdoc.usage("the following arguments are required: --at")) }
+    from = projecttextargs.value(names, values, "from", "0")
+    if still { from = projecttextargs.value(names, values, "at", "") }
+    start = projectdoccheck.frameAt(d, p.doc, from)?
+    end = p.length
+    if still { end = start + 1 }
+    if projecttextargs.has(names, "to") { end = projectdoccheck.frameAt(d, p.doc, projecttextargs.value(names, values, "to", ""))? }
+    projectdoc.require(start >= 0 && start < end && end <= p.length, "range", "expected nonempty range within [0," + text(p.length) + ")")?
+    projectdoc.require(!hashes || end - start <= 100000, "frame-hashes", "hash at most 100000 frames per range")?
+
+    suffix = projectdocvalid.lower(projectdocpath.suffix(projectdocsave.outputPath(a.out)))
+    codec = a.codec
+    if still {
+        if linear { projectdoc.require(suffix == ".exr" || suffix == ".png", "out", "still output must end in .exr or .png")? } else { projectdoc.require(suffix == ".png", "out", "still output must end in .png")? }
+        codec = projectdocpath.cut(suffix, 1, suffix.len)
+    } else {
+        if codec == "" {
+            codec = "h264_videotoolbox"
+            if draft || delivery { codec = "hevc_videotoolbox" }
+            if clear || linear { codec = "prores" }
+        }
+        projectdoc.require(!linear || codec == "exr" || codec == "prores", "codec", "linear exports require --codec exr for a signed sequence or prores for a display movie")?
+    }
+    projectdoc.require(a.keyframes < 0 || projectdoc.starts(codec, 0, "h264") || projectdoc.starts(codec, 0, "hevc"), "keyframes", "keyframe spacing applies to H.264 and HEVC")?
+    projectdoc.require(codec != "exr" || linear, "codec", "EXR export requires --engine linear")?
+    sequence = !still && codec == "exr"
+    projectdoc.require(!sequence || !projecttextargs.has(names, "replace"), "replace", "EXR sequences require a new output directory")?
+    projectdoc.require(!sequence || !hashes, "frame-hashes", "use --hash for an EXR sequence; frame hashes cover a movie")?
+    projectdoc.require(!clear || codec == "png" || codec == "exr" || codec == "prores", "codec", "--transparent needs PNG, EXR or ProRes 4444")?
+    projectdoc.require(!ends(codec, "_vaapi"), "codec", "VAAPI requires --engine vulkan")?
+    projectdoc.require(!(draft || delivery) || twice || hardware(codec), "codec", "use a hardware encoder for draft or delivery, or --codec hevc with --max-bytes")?
+    projectdoc.require(engine != "metal" || codec != "h264" || a.quality != 0, "quality", "native h264 needs CRF 1..51")?
+    if !still && !sequence {
+        if codec == "prores" { projectdoc.require(suffix == ".mov", "out", "prores output must end in .mov")? } else { projectdoc.require(suffix == ".mp4" || suffix == ".mov", "out", codec + " output must end in .mp4 or .mov")? }
+    }
+    audio = false
+    if !still && !projecttextargs.has(names, "no-audio") { audio = sounds(d, projectdoc.get(d, p.doc, "clips"), media) }
+    projectdoc.require(a.audioKbps < 0 || audio, "audio-kbps", "requires an enabled audio stream")?
+    return success(Job(start, end, codec, engine, base, audio, twice))
+}
+
+fn flagsOf(job: Job, names: stringVector) -> u64 {
+    flags = 0
+    if job.audio { flags = projectrender.AUDIO }
+    if projecttextargs.has(names, "draft") { flags = flags | projectrender.DRAFT }
+    if projecttextargs.has(names, "transparent") { flags = flags | projectrender.CLEAR }
+    if projecttextargs.has(names, "frame-hashes") { flags = flags | projectrender.HASHES }
+    if projecttextargs.has(names, "progress") { flags = flags | projectrender.PROGRESS }
+    return flags
+}
+
+fn isPicture(path: string) -> bool {
+    data = host.read(path)
+    if data.len < 8 { return false }
+    n = 0
+    for i in 0..8 { n = n << 8 | data[i] }
+    return n == 0x89504E470D0A1A0A
+}
+
+// Renders into the private file `staged`, reads it back and answers with the receipt.
+fn made(mut d: vector, p: projectrenderscene.Project, a: Told, job: Job, still: bool, names: stringVector, values: stringVector, staged: string, out: string, began: u64) -> Result<u64> {
+    delivery = projecttextargs.has(names, "video-mbps") || projecttextargs.has(names, "max-bytes")
+    cap = i64(-1)
+    if projecttextargs.has(names, "max-bytes") { cap = projecttextargs.integer(names, values, "max-bytes", 0)? }
+    quality = a.quality
+    if quality < 0 { quality = i64(17) }
+    keyframes = a.keyframes
+    if keyframes < 0 { keyframes = i64(0) }
+    kbps = i64(0)
+    if delivery && !job.twice {
+        seconds = linalg.ratioQuotient(projectdoccheck.whole(job.end - job.start), projectdoccheck.rateOf(d, p.doc)?)
+        if !seconds.ok { return failure(projectdoc.broken("delivery duration overflow")) }
+        kbps = projectrenderdelivery.rateFor(projecttextargs.value(names, values, "video-mbps", ""), cap, seconds.value, job.audio)?
+    }
+    flags = flagsOf(job, names)
+    how = projectrender.How(job.start, job.end, quality, kbps, keyframes, a.proof, flags)
+    stats = projectdoc.emptyMap(mut d)
+    if job.twice {
+        sound = a.audioKbps
+        if sound < 0 { sound = i64(128) }
+        stats = projectrenderdelivery.render(mut d, p, staged, how, projectrenderdelivery.Ask(cap, sound), JOBS)?
+    } else if job.engine == "ffmpeg" {
+        projectrenderffmpeg.render(mut d, p, staged, job.start, job.end, job.codec, job.audio, quality, keyframes, projecttextargs.has(names, "progress"))?
+    } else { stats = projectrender.render(mut d, p, staged, job.codec, how, JOBS)? }
+
+    heard = false
+    speed = projectdoc.NULL
+    if still { projectdoc.require(isPicture(staged), "out", "renderer returned an invalid PNG")? } else {
+        info = projectmediaprobe.probe(mut d, "out", staged)?
+        checkMovie(d, p, info, job)?
+        heard = projectdoc.getFlag(d, info, "audio", false)
+        speed = projectdoc.get(d, jsonOf(d, info), "video_bitrate_bps")
+        if speed == projectdoc.NONE { speed = projectdoc.NULL }
+    }
+    elapsed = net.now() - began
+    size = projectrenderdelivery.sizeOf(staged)?
+    e = vector()
+    projectdoc.add(mut d, mut e, "ok", projectdoc.TRUE)
+    projectdoc.addText(mut d, mut e, "revision", job.base)
+    projectdoc.addText(mut d, mut e, "out", out)
+    projectdoc.add(mut d, mut e, "range", pairOf(mut d, job.start, job.end))
+    projectdoc.addInt(mut d, mut e, "frames", job.end - job.start)
+    projectdoc.add(mut d, mut e, "size", projectdoc.get(d, p.doc, "size"))
+    projectdoc.add(mut d, mut e, "rate", projectdoc.get(d, p.doc, "rate"))
+    projectdoc.addText(mut d, mut e, "codec", job.codec)
+    projectdoc.addText(mut d, mut e, "engine", job.engine)
+    projectdoc.add(mut d, mut e, "transparent", projectdoc.flag(projecttextargs.has(names, "transparent")))
+    projectdoc.addInt(mut d, mut e, "elapsed_ms", i64(elapsed))
+    projectdoc.addInt(mut d, mut e, "bytes", size)
+    if a.proof >= 0 { projectdoc.addText(mut d, mut e, "proof_bg", projectcliargs.hex(a.proof)) }
+    if !still {
+        projectdoc.add(mut d, mut e, "audio", projectdoc.flag(heard))
+        projectdoc.add(mut d, mut e, "draft", projectdoc.flag(projecttextargs.has(names, "draft")))
+        slow = elapsed
+        if slow == 0 { slow = 1 }
+        projectdoc.add(mut d, mut e, "render_fps", projectdoc.real(mut d, projectmediadecimal.rounded(f64(job.end - job.start) * 1000.0 / f64(slow), 2)))
+    }
+    if projecttextargs.has(names, "frame-hashes") { projectdoc.add(mut d, mut e, "frame_hashes", projectdoc.get(d, stats, "frame_hashes")) }
+    if delivery { delivered(mut d, stats, job.twice, kbps, speed, size, cap, mut e)? }
+    if projecttextargs.has(names, "hash") { projectdoc.addText(mut d, mut e, "sha256", projectdoc.fingerprint(staged)?) }
+    return success(projectdoc.made(mut d, e))
+}
+
+fn delivered(mut d: vector, stats: u64, twice: bool, kbps: i64, speed: u64, size: i64, cap: i64, mut e: vector) -> Result<bool> {
+    used = kbps
+    if twice {
+        fields = vector()
+        projectdoc.pairsOf(d, stats, mut fields)
+        for i in 0..fields.len / 2 {
+            key = projectdoc.textOf(d, fields[2 * i])
+            if key != "frame_hashes" { projectdoc.add(mut d, mut e, key, fields[2 * i + 1]) }
+        }
+        used = projectdoc.getInt(d, stats, "video_bitrate_kbps", kbps)
+    } else { projectdoc.addInt(mut d, mut e, "video_bitrate_kbps", kbps) }
+    projectdoc.add(mut d, mut e, "actual_video_bps", speed)
+    if cap < 0 { return success(true) }
+    projectdoc.addInt(mut d, mut e, "max_bytes", cap)
+    if size <= cap { return success(true) }
+    return failure(projectdoc.trouble("size_limit", "max-bytes", "encoded movie exceeds the byte cap; output not replaced", "{\"bytes\":" + text(size) + ",\"max_bytes\":" + text(cap) + ",\"video_bitrate_kbps\":" + text(used) + "}"))
+}
+
+// A finished movie has to be what was asked for, whatever an encoder says about it.
+fn checkMovie(d: vector, p: projectrenderscene.Project, info: u64, job: Job) -> Result<bool> {
+    same = projectdoc.getInt(d, info, "width", 0) == projectdoc.getInt(d, p.summary, "width", 0) && projectdoc.getInt(d, info, "height", 0) == projectdoc.getInt(d, p.summary, "height", 0)
+    projectdoc.require(same, "out", "render dimensions differ")?
+    said = projectdoc.getText(d, info, "rate")
+    got = linalg.parseRatio(said)
+    if !got.ok { return failure(projectdoc.broken("invalid output rate " + said)) }
+    r = got.value
+    rate = projectdoccheck.rateOf(d, p.doc)?
+    projectdoc.require(r.top == rate.top && r.bottom == rate.bottom, "out", "unexpected output rate " + said)?
+    n = projectdoc.get(d, info, "frames")
+    count = "None"
+    if projectdoc.isInt(d, n) { count = text(projectdoc.whole(d, n, 0)) }
+    projectdoc.require(count == text(job.end - job.start), "out", "expected " + text(job.end - job.start) + " frames, got " + count)?
+    if !job.twice && job.engine != "linear" { return success(true) }
+    good = projectdoc.getText(d, jsonOf(d, info), "video_codec") == job.codec && projectdoc.getFlag(d, info, "audio", false) == job.audio
+    return projectdoc.require(good, "out", "unexpected movie streams")
+}
