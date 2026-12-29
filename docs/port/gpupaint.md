@@ -4,9 +4,9 @@ The part "paint" of [gpu2d.md](gpu2d.md). The section below is for whoever goes 
 
 ## State
 
-### Changes awaiting a Mac run
+### Changes since `wip/paint`
 
-The draft builds on `wip/paint`. The older test results below cover that branch alone.
+The [Mac run](gpu2d.md#mac-validation) passed `gpucanvas`, `gpuink` and `gpupaint`. The older measurements below cover `wip/paint` alone.
 
 - With `--gpu`, ordinary stills and movies run inside a guard from the first shutter sample through the finish. The cutoff of 16,384 pixels is provisional. For separate negatives, preview steps and sessions, the guard covers the exposure. It settles before saving the negative or changing the preview cache.
 - `gpupaint.gatherAt` adds the samples in order. It saves each count of invalid channels to buffer 69 and reads them all after the last sample. A nested shutter uses its own immediate counts. The finish sees a plate over black and keeps its alpha. The look mark in word 7 stays on the CPU.

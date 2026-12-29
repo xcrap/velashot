@@ -27,7 +27,7 @@ Run `./velashot test gpueffect layer effect transition stagepaint` on an Apple S
 
 The crop tests cover native resolution, fractional positions, held edges, a grey inset, an offset inset on black and a 16 to 1 reduction. They use both canvas and plate destinations. The pupil test checks every value in all six levels, then compares images projected from both results on the CPU.
 
-Run `./velashot test gpucloth gpulens` for the surface and lens checks. The Linux checks regenerated the effect shader in memory and compared numerical models of the corrections and Lanczos passes. They cannot establish Metal compilation, pixel parity on the Mac or performance. The new GPU tests, `farcalls.py` and the full staged checks are still required.
+Run `./velashot test gpucloth gpulens` for the surface and lens checks. The Linux checks regenerated the effect shader in memory and compared numerical models of the corrections and Lanczos passes. They cannot establish Metal compilation, pixel parity on the Mac or performance. The [Mac run](gpu2d.md#mac-validation) passed `gpueffect`, `gpucloth`, `gpulens` and `farcalls.py`. The full staged check still requires ray tracing.
 
 ## Buffers
 

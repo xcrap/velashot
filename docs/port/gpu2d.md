@@ -1,12 +1,27 @@
 # 2D drawing, effects and the look on the GPU
 
-This branch integrates the four work branches. The code still needs a build, image comparisons and timings on an Apple Silicon Mac. The numbers below are earlier measurements.
+This branch integrates the four work branches. The 2D tests and frame comparisons passed on Apple Silicon. Performance on a physical Mac still needs measuring.
 
 Without `--gpu`, the CPU remains the reference. With it, a film that can draw its frame again shares pixels between the shutter, stage, effects, stamps, looks and movie encoder. The worker waits for completion before releasing a frame. If it loses pixels, it repeats the frame on the CPU. Callers outside a guard keep a CPU copy.
 
 See [paint](gpupaint.md), [look](gpulook.md), [effects](gpueffect.md), [cloth](gpucloth.md), [lens cards](gpulens.md) and [stamps and codec](gpustamp.md) for the paths, exceptions and tests. Run the checks in [HANDOFF.md](../../HANDOFF.md) and inspect the GPU tests for skips.
 
 On Apple Silicon, `./velashot test gpucloth gpulens gpucodec gpu2d` runs the three individual checks and two frames that combine them. The last test shades a cloth, develops and projects the result through a lens, then applies the codec. One frame combines block motion, torn rows, chroma shift, inversion and tube collapse. The other includes crunch and starvation. The test checks that each step ran on the GPU and compares the encoded pixels with a CPU frame. A separate process simulates a GPU failure after the codec and compares the entire replayed frame with the CPU result, bit for bit.
+
+## Mac validation
+
+The [macOS 26 run](https://github.com/xcrap/velashot/actions/runs/52557593199) tested `a092a98` with Vela `b79c94c`. All 22 targeted tests passed, including cloth, lens, codec, their combined frame, CPU replay and font shaping against Core Text. The generated shaders matched the source and the Metal compiler check found no suspect calls.
+
+All 12 CPU PNGs matched `main` at `42de227` byte for byte. Four additional comparisons used 1920 × 1080 RGB, eight shutter samples and one worker. Each GPU frame ran in its own process. The CPU reference had Metal disabled.
+
+| Film | Frame | Changed channels out of 6,220,800 | Largest difference | Mean absolute difference |
+| --- | --- | ---: | ---: | ---: |
+| Write It Plain | 165 | 0 | 0 | 0 |
+| Write It Plain | 630 | 0 | 0 | 0 |
+| Release Day | 41 | 0 | 0 | 0 |
+| Copper Relay | 92 | 53 | 1 | 0.00000852 |
+
+The Apple Paravirtual device supports Metal compute and lacks ray tracing. The two ray-traced frames, `gpu_big.png` and `gpu_fur.png`, and the full staged check still require a ray-capable Mac.
 
 ## Where the time goes
 

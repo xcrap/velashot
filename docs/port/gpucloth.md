@@ -37,7 +37,7 @@ The CPU remains the default. The current GPU threshold is 65,536 pixels unless t
 
 On Apple Silicon run `./velashot test gpucloth effect gpueffect`, check the output for skips and run `python3 native/mac/shaders/farcalls.py`. The cloth test renders each pair in memory, checks for actual GPU work and compares all four encoded channels. It exercises folded cloth, plain sheets, mixed poses, camera motion, print finishes, back faces, shared edges and depths that round to the same float. A separate process forces a GPU failure and checks exact CPU recovery.
 
-On Linux, a portable C++ check compared the shader arithmetic with double precision on 353 × 201, 1920 × 1080 and 4096 × 71 images. The largest encoded difference was 1 and the largest mean was below 0.0013. A separate rasterization check covered 350 randomized overlapping grids and both close depth cases. These checks do not establish Metal compilation, performance or Mac pixel parity.
+On Linux, a portable C++ check compared the shader arithmetic with double precision on 353 × 201, 1920 × 1080 and 4096 × 71 images. The largest encoded difference was 1 and the largest mean was below 0.0013. A separate rasterization check covered 350 randomized overlapping grids and both close depth cases. The [Mac run](gpu2d.md#mac-validation) also passed the Metal comparisons and CPU recovery checks.
 
 ## Requests
 

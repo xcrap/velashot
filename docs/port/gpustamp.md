@@ -5,9 +5,8 @@ Package `gpustamp`, with `native/mac/shaders/solve_stamp_core.metal` and
 
 ## State
 
-The stamp work from `wip/stamp` is integrated here. The generated library still
-needs to be compiled, tested and timed on an Apple Silicon Mac. Earlier M4 Pro
-measurements on the original work branch are included below for comparison.
+The stamp work from `wip/stamp` is integrated here. The [Mac run](gpu2d.md#mac-validation)
+passed `gpustamp` and `gpucodec`. The M4 Pro timings below cover the original work branch.
 
 | Package | GPU path |
 | --- | --- |
@@ -121,7 +120,7 @@ CPU output matched bit for bit. The translated result differed by at most
 one code, with mean error below 0.00007. This check bypasses the Metal
 compiler, transfer of canvas pages and the command queue.
 
-## Checks still needed on a Mac
+## Checks on a Mac
 
 Run `./velashot test gpustamp gpucodec stamp stampgfx stampcloud stampink stampwave stampstorm stampglitch`.
 Read the output for skips. The Python check starts a separate run with

@@ -7,8 +7,7 @@ Part of [gpu2d.md](gpu2d.md). See [PORT.md](../PORT.md) for the rules.
 With `--gpu`, `grade.appleDarkBy`, `grade.cinemaBy`, `gradefilm.developBy` and
 `gradefilm.displayBy` select the GPU from 16384 pixels up. The CPU remains the
 default. The film and display paths now call the 39 kernels from `wip/look`.
-**The new paths still need a Vela build and a run on Apple Silicon.** Shader
-generation alone cannot check the pictures.
+The [Mac run](gpu2d.md#mac-validation) passed `gpulook` and the film frame comparisons.
 
 Each look sends one list of steps. A guarded film uses `gpucanvas.bring` and
 `touched` to share pixels with the shutter. For other callers `gpulook.open`
