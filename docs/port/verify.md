@@ -91,7 +91,7 @@ Paths start at `bloodshot/src`. Test files are listed with what they test.
 | host/image/image_diff_cli.blood, image_diff_pareto, image_diff_tests | done | `measurediff`, `measureimage` |
 | host/image/image_probe.blood | done | `measureprobe` |
 | host/tests/measure_cli_tests.blood | done | `tests/measurecli` |
-| host/tests/measure_exr_tests.blood | partial | `tests/measureexr`. One case is not refused, see "Requests" |
+| host/tests/measure_exr_tests.blood | done | `tests/measureexr`, and `tests/exr` for rows that overlap in the file |
 
 ## Functions
 
@@ -150,6 +150,8 @@ if verify.status(t) != 0 { print(joinText(notes, "\n")) }
 | Function | Use |
 | --- | --- |
 | `verifyscene.check(d, frame)`, `verifyscene.settings(plan, frame)` | what is wrong with a draft or a plan, or an empty text |
+| `verifyscene.world(w, frame)` | the same for a finished World |
+| `verifyscene.guard(w, plan)` | stops the film at the first fault, but only during `--lint` |
 | `verifyclearance.check(a, poseA, b, poseB, least)` | the gap or the depth between two meshes |
 | `verifyfluid.volume` and the other gates, `status`, `detail`, `audit` | measured numbers of a solver |
 
@@ -214,7 +216,7 @@ Left out, because they only describe Metal's buffers or packed records:
 - 32 cold jets, 32 paths of a burst, 4 exhausts and 8 steam boxes: they are baked into a grid here, so their number costs time only once
 - 32,768 triangles of a project or a text mesh, and `peak_triangles` and `peak_strokes` in the report of `project_capacity`
 
-No command calls `verifyscene.check`. Materials, meshes and transforms are checked when they enter a scene; a film that writes into a draft itself can call it.
+`./velashot verify FILM` checks the finished 3D scene and the plan of every frame it paints, and stops at the first fault, such as "frame 7: singular Scene3D transform (object 1: det=0)". A finished scene no longer has the numbers of its stored meshes, so only `verifyscene.check` finds a wrong one, in a draft. Scenes of `packages/world` are not checked. Other renders skip these checks and cost no more. It keeps upstream's rule that a point light needs a softening above 0, although `light.point` also takes 0.
 
 **Commands**
 
@@ -227,7 +229,7 @@ No command calls `verifyscene.check`. Materials, meshes and transforms are check
 
 ## Requests
 
-- **exr (optional):** `exr.decode` accepts a file whose rows overlap in the file, as long as each row comes once. Upstream refuses it as damaged. No memory is at risk.
+None are open.
 
 ## Language gaps
 
