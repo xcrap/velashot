@@ -1,0 +1,537 @@
+// What one pixel shows and which light it gets from where: the surface, the ray
+// that it mirrors, and the share of each light, of the sky and of other
+// surfaces. Ports src/linux/trace/pick.h and the report of
+// src/host/ffi/pick.blood.
+//
+//   p = tracepick.probe(w, open, close, o, 940, 610, 1920, 1080)
+//   print(tracepick.report(p, far))       // far: meters, as a u64[] of doubles
+//
+// A probe is a u64[] of doubles, unless "whole" says otherwise: `head` words,
+// then `span` words for each light, the strongest first.
+import bsdf
+import bsdfwide
+import decimal
+import light
+import lightdome
+import material
+import mesh
+import num
+import trace
+import tracelamp
+import tracelens
+import traceplan
+import traceskin
+import tracestack
+import tracesurface
+import traceveil
+import tracevolume
+import tracewide
+import vec
+import worldcast
+import worldwide
+
+const hitAt = 0          // Whole: 1 when the pixel shows a surface
+const pointAt = 1
+const normalAt = 4
+const facetAt = 7        // Normal of the triangle
+const farAt = 10
+const objectAt = 11      // Whole
+const triangleAt = 12    // Whole
+const materialAt = 13    // Whole
+const uvAt = 14
+const albedoAt = 16
+const roughAt = 19
+const metalAt = 20
+const coatAt = 21
+const coatRoughAt = 22
+const viewAt = 23        // Toward the eye
+const mirrorAt = 26      // The way of the mirrored ray
+const eyeAt = 29
+const lightsAt = 32      // Whole: lights in the scene
+const listedAt = 33      // Whole: lights in this probe
+const seenAt = 34        // Whole: the object or light that the mirrored ray meets
+const seenFlagsAt = 35   // Whole: 1 something, 2 a light, 4 something that shines
+const seenFarAt = 36
+const skyDiffuseAt = 37
+const skyGlossAt = 40
+const othersAt = 43      // Light that other surfaces send on
+const openAt = 46        // Whole: 1 when the mirrored ray leaves the scene
+const exposureAt = 47
+const wideAt = 48        // Whole
+const highAt = 49        // Whole
+const xAt = 50           // Whole
+const yAt = 51           // Whole
+const head = 64
+
+const lampAt = 0         // Whole: number of the light
+const kindAt = 1         // Whole: a light.Kind
+const flagsAt = 2        // Whole: 1 in the mirrored ray, 2 hidden, 4 partly hidden
+const angleAt = 3        // Degrees from the mirrored ray
+const diffuseAt = 4
+const glossAt = 7
+const coatShareAt = 10
+const clearAt = 13       // How bright it would be with nothing in the way
+const passAt = 14        // Share of its light that arrives
+const span = 16
+
+const most = 64          // Lights in a probe
+const grid = 4           // Places on a light, along each edge
+const skyRays = 32
+const ways = 64          // Rays that the surface chooses
+
+fn real(p: u64[], at: u64) -> f64 {
+    return fromBits(p[at])
+}
+
+fn put(mut p: u64[], at: u64, x: f64) {
+    p[at] = floatBits(x)
+}
+
+fn peak(c: vec.V3) -> f64 {
+    return num.max(c.x, num.max(c.y, c.z))
+}
+
+fn luma(c: vec.V3) -> f64 {
+    return trace.lum(c.x, c.y, c.z)
+}
+
+fn fract(x: f64) -> f64 {
+    return x - num.floor(x)
+}
+
+fn chance(seed: u64, k: u64) -> f64 {
+    return num.unit(num.hash2(seed, k))
+}
+
+fn add(mut p: u64[], at: u64, c: vec.V3, k: f64) {
+    x = vec.V3(c.x * k, c.y * k, c.z * k)
+    if !(x.x >= 0.0 && x.y >= 0.0 && x.z >= 0.0) || peak(x) > 1.0e300 { return }
+    vec.store(mut p, at, vec.add(vec.load(p, at), x))
+}
+
+// Diffuse light, gloss and coat apart, times k. `gloss` is the light's share in
+// highlights.
+fn spread(mut p: u64[], at: u64, w: u64[], s: u64[], way: vec.V3, f: bsdf.Value, c: vec.V3, gloss: f64, k: f64) {
+    coat = bsdfwide.evalCoat(s, w, way)
+    coat = vec.V3(num.min(coat.x, f.sr), num.min(coat.y, f.sg), num.min(coat.z, f.sb))
+    add(mut p, at + diffuseAt, vec.scale(c, vec.V3(f.dr, f.dg, f.db)), k)
+    add(mut p, at + glossAt, vec.scale(c, vec.V3(f.sr - coat.x, f.sg - coat.y, f.sb - coat.z)), k * gloss)
+    add(mut p, at + coatShareAt, vec.scale(c, coat), k * gloss)
+}
+
+// Where a ray leaves the surface.
+fn leave(s: u64[], d: vec.V3) -> vec.V3 {
+    x = vec.load(s, bsdfwide.point)
+    g = vec.load(s, bsdfwide.geometric)
+    if s[bsdfwide.hair] != 0 { return tracelamp.offHair(x, g, d) }
+    if vec.dot(g, d) < 0.0 && real(s, bsdfwide.through) > 0.0 { return traceskin.off(x, vec.mul(g, -1.0)) }
+    return traceskin.off(x, g)
+}
+
+fn sum(f: bsdf.Value, gloss: f64) -> vec.V3 {
+    return vec.V3(f.dr + f.sr * gloss, f.dg + f.sg * gloss, f.db + f.sb * gloss)
+}
+
+// ---- Light from each lamp ----
+
+// The slot of a light in the probe, or 0.
+fn slotOf(p: u64[], id: u64) -> u64 {
+    for i in 0..p[listedAt] { if p[head + i * span + lampAt] == id { return head + i * span } }
+    return 0
+}
+
+fn degrees(a: vec.V3, b: vec.V3) -> f64 {
+    return num.acos(num.clamp(vec.dot(a, b), -1.0, 1.0)) * 180.0 / num.pi()
+}
+
+// The middle of the numbers that make `light.sample` pick this light, or -1.
+fn selector(t: u64[], id: u64) -> f64 {
+    before = 0.0
+    share = fromBits(t[light.tableDome])
+    for i in 0..t[light.tablePicked] {
+        here = fromBits(t[t[light.tableList] + i * 2 + 1])
+        if t[t[light.tableList] + i * 2] == id { return share + (1.0 - share) * (before + here) * 0.5 }
+        before = here
+    }
+    return -1.0
+}
+
+fn lamp(mut p: u64[], at: u64, w: u64[], t: u64[], o: u64[], mut s: u64[], mut r: u64[], mut q: u64[], v: u64[], mut l: u64[], seed: u64) {
+    id = p[at + lampAt]
+    rec = light.recordOf(w, id)
+    select = selector(t, id)
+    if select < 0.0 { return }
+    picked = fromBits(t[light.tableHead + id])
+    gloss = fromBits(w[rec + light.glossAt])
+    found = w[rec + light.maskAt] & worldwide.indirect != 0
+    n = grid * grid
+    tested = 0
+    open = 0
+    closed = 0
+    clear = 0.0
+    left = 0.0
+    for i in 0..n {
+        k = f64(i + 1)
+        a = (f64(i % grid) + fract(chance(seed, id * 2 + 1) + k * 0.7548776662)) / f64(grid)
+        b = (f64(i / grid) + fract(chance(seed, id * 2 + 2) + k * 0.5698402909)) / f64(grid)
+        start = leave(s, vec.load(s, bsdfwide.geometric))
+        l[light.lastAt] = 0
+        light.sample(w, t, start, start, vec.V3(0.0, 0.0, 0.0), a, b, select, mut l)
+        d = vec.load(l, light.wayAt)
+        if real(l, light.densityAt) > 0.0 && vec.dot(vec.load(s, bsdfwide.geometric), d) < 0.0 {
+            start = leave(s, d)
+            light.sample(w, t, start, start, vec.V3(0.0, 0.0, 0.0), a, b, select, mut l)
+            d = vec.load(l, light.wayAt)
+        }
+        dense = real(l, light.densityAt) / picked
+        c = vec.load(l, light.lightAt)
+        if !(dense > 0.0) || !(peak(c) > 0.0) { continue }
+        f = bsdfwide.eval(mut s, w, d)
+        if !(peak(sum(f, 1.0)) > 0.0) { continue }
+        clear = clear + luma(vec.scale(sum(f, gloss), c)) / dense / f64(n)
+        far = real(l, light.farAt)
+        if s[bsdfwide.hair] != 0 {
+            e = tracelamp.exit(w, s, start, d, 0.5, far)
+            start = tracelamp.along(start, d, e.a)
+            far = far - e.a
+            c = tracelamp.dyed(s, c, e.b)
+        }
+        e = traceveil.through(w, t, o, mut q, tracestack.size, mut r, v, start, d, far, 0.5, w[rec + light.ignoreAt], num.hash2(seed, i))
+        pass = num.clamp01(trace.lum(e.r, e.g, e.b))
+        tested = tested + 1
+        left = left + pass
+        if pass > 1.0e-4 { open = open + 1 } else { closed = closed + 1 }
+        if pass <= 0.0 { continue }
+        k = 1.0
+        if found && l[light.deltaAt] == 0 && !e.skipped { k = trace.balance(f64(n) * dense, f64(ways) * f.pdf) }
+        spread(mut p, at, w, s, d, f, vec.scale(c, vec.V3(e.r, e.g, e.b)), gloss, k / (dense * f64(n)))
+    }
+    if tested > 0 && open == 0 { p[at + flagsAt] = p[at + flagsAt] | 2 }
+    if open > 0 && closed > 0 { p[at + flagsAt] = p[at + flagsAt] | 4 }
+    put(mut p, at + clearAt, clear)
+    if tested > 0 { put(mut p, at + passAt, left / f64(tested)) }
+}
+
+// ---- The sky and other surfaces ----
+
+fn sky(mut p: u64[], w: u64[], t: u64[], o: u64[], mut s: u64[], mut r: u64[], mut q: u64[], v: u64[], mut l: u64[], seed: u64) {
+    for i in 0..skyRays {
+        k = f64(i + 1)
+        lightdome.sample(w, 1.0, fract(chance(seed, 901) + k * 0.7548776662), fract(chance(seed, 902) + k * 0.5698402909), mut l)
+        d = vec.load(l, light.wayAt)
+        c = vec.load(l, light.lightAt)
+        dense = real(l, light.densityAt)
+        if !(dense > 0.0) || !(peak(c) > 0.0) { continue }
+        f = bsdfwide.eval(mut s, w, d)
+        if !(peak(sum(f, 1.0)) > 0.0) { continue }
+        start = leave(s, d)
+        if s[bsdfwide.hair] != 0 { start = tracelamp.along(start, d, tracelamp.wall(w, s, start, d, 0.5, 1.0e30)) }
+        e = traceveil.through(w, t, o, mut q, tracestack.size, mut r, v, start, d, 1.0e30, 0.5, 0, num.hash2(seed, 1000 + i))
+        k = trace.balance(f64(skyRays) * dense, f64(ways) * f.pdf) / (dense * f64(skyRays))
+        c = vec.scale(c, vec.V3(e.r, e.g, e.b))
+        add(mut p, skyDiffuseAt, vec.scale(c, vec.V3(f.dr, f.dg, f.db)), k)
+        add(mut p, skyGlossAt, vec.scale(c, vec.V3(f.sr, f.sg, f.sb)), k)
+    }
+}
+
+// Follow the ways that the surface likes best, to lamps, the sky and others.
+fn others(mut p: u64[], w: u64[], t: u64[], o: u64[], lut: u64[], mut s: u64[], mut r: u64[], mut q: u64[], mut v: u64[], mut l: u64[], pitch: f64, seed: u64) {
+    z = array(bsdfwide.size)
+    wide = pitch * real(p, farAt)
+    for i in 0..ways {
+        k = f64(i + 1)
+        d = bsdfwide.sample(s, fract(chance(seed, 911) + k * 0.8191725134), fract(chance(seed, 912) + k * 0.6710436067), fract(chance(seed, 913) + k * 0.5497004779))
+        if !(vec.dot(d, d) > 1.0e-12) { continue }
+        d = vec.unit(d)
+        f = bsdfwide.eval(mut s, w, d)
+        if !(f.pdf > 1.0e-12) { continue }
+        each = 1.0 / (f64(ways) * f.pdf)
+        start = leave(s, d)
+        if s[bsdfwide.hair] != 0 { start = tracelamp.along(start, d, tracelamp.wall(w, s, start, d, 0.5, 1.0e30)) }
+        h = worldcast.nearest(w, start, d, 1.0e30, worldwide.indirect, 0.5)
+        m = light.nearest(w, t, start, d, h.t, worldwide.indirect)
+        if m.found {
+            at = slotOf(p, m.light)
+            if at != 0 {
+                rec = light.recordOf(w, m.light)
+                dense = light.density(w, t, m.light, start, d, m.t, start, vec.V3(0.0, 0.0, 0.0)) / num.max(1.0e-300, fromBits(t[light.tableHead + m.light]))
+                c = light.emitted(w, m.light, vec.add(start, vec.mul(d, m.t)), vec.mul(d, -1.0))
+                spread(mut p, at, w, s, d, f, c, fromBits(w[rec + light.glossAt]), each * trace.balance(f64(ways) * f.pdf, f64(grid * grid) * dense))
+            }
+            continue
+        }
+        if !h.found {
+            c = vec.load(o, traceplan.sky)
+            c = vec.add(c, vec.mul(vec.load(o, traceplan.zenith), num.pow(num.clamp01(d.y), real(o, traceplan.skyPower))))
+            if w[24] != 0 {
+                e = lightdome.look(w, 1.0, d)
+                c = vec.add(c, vec.mul(vec.V3(e.r, e.g, e.b), trace.balance(f64(ways) * f.pdf, f64(skyRays) * e.density)))
+            }
+            add(mut p, skyDiffuseAt, vec.scale(c, vec.V3(f.dr, f.dg, f.db)), each)
+            add(mut p, skyGlossAt, vec.scale(c, vec.V3(f.sr, f.sg, f.sb)), each)
+            for j in 0..t[light.tableSunCount] {
+                e = light.disk(w, t, j, d)
+                id = t[t[light.tableSuns] + j]
+                at = slotOf(p, id)
+                if at == 0 || !(e.r + e.g + e.b > 0.0) { continue }
+                dense = e.density / num.max(1.0e-300, fromBits(t[light.tableHead + id]))
+                spread(mut p, at, w, s, d, f, vec.V3(e.r, e.g, e.b), 1.0, each * trace.balance(f64(ways) * f.pdf, f64(grid * grid) * dense))
+            }
+            continue
+        }
+        // One more surface: what it sends out, and one place of light on it.
+        a = tracesurface.across(d)
+        vec.store(mut v, tracesurface.right, a)
+        vec.store(mut v, tracesurface.up, vec.cross(d, a))
+        vec.store(mut v, tracesurface.forward, d)
+        size = wide + h.t * num.max(0.01, real(s, bsdfwide.rough))
+        put(mut v, tracesurface.pixel, size)
+        put(mut v, tracesurface.mapPixel, size)
+        tracesurface.read(mut z, w, h, start, d, 0.5, v, false)
+        glow = vec.load(z, bsdfwide.emission)
+        c = sum(f, 1.0)
+        add(mut p, othersAt, vec.scale(c, glow), each)
+        if tracestack.solid(w, worldcast.lookOf(w, h)) || w[18] == 0 && w[24] == 0 { continue }
+        bsdfwide.setup(mut z, lut, w, vec.mul(d, -1.0))
+        k = tracelamp.offer(w, t, mut z, mut l, tracelamp.room, chance(seed, 2000 + i * 3), chance(seed, 2001 + i * 3), chance(seed, 2002 + i * 3), true)
+        if !(k > 0.0) { continue }
+        if tracelamp.connect(w, t, o, mut z, mut r, mut q, v, mut l, tracelamp.room, 0.5, num.hash2(seed, 3000 + i), 1.0) {
+            at = tracelamp.room
+            got = vec.scale(vec.load(l, at + tracelamp.lightAt), vec.add(vec.load(l, at + tracelamp.diffuseAt), vec.load(l, at + tracelamp.glossyAt)))
+            add(mut p, othersAt, vec.scale(c, got), each)
+        }
+    }
+}
+
+// ---- The probe ----
+
+// All the light that a lamp of the probe sends to the eye.
+fn total(p: u64[], at: u64) -> vec.V3 {
+    return vec.add(vec.load(p, at + diffuseAt), vec.add(vec.load(p, at + glossAt), vec.load(p, at + coatShareAt)))
+}
+
+// The strongest lamp first. Equal ones go by what they could give, then by
+// number.
+fn before(p: u64[], a: u64, b: u64) -> bool {
+    x = luma(total(p, a))
+    y = luma(total(p, b))
+    if x != y { return x > y }
+    if real(p, a + clearAt) != real(p, b + clearAt) { return real(p, a + clearAt) > real(p, b + clearAt) }
+    return p[a + lampAt] < p[b + lampAt]
+}
+
+// Look at pixel (x, y) of a picture of this size, in the middle of the shutter.
+fn probe(w: u64[], open: u64[], close: u64[], settings: u64[], x: u64, y: u64, wide: u64, high: u64) -> u64[] {
+    if x >= wide || y >= high { fail("pixel " + text(x) + ", " + text(y) + " lies outside a picture of " + text(wide) + " by " + text(high)) }
+    o = tracewide.prepare(w, open, close, settings, wide, high)
+    listed = w[18]
+    if listed > most { listed = most }
+    p = array(head + listed * span)
+    p[wideAt] = wide
+    p[highAt] = high
+    p[xAt] = x
+    p[yAt] = y
+    p[exposureAt] = o[traceplan.exposure]
+    p[seenAt] = worldcast.none
+    lens = array(tracelens.size)
+    tracelens.aim(o, 0.5, mut lens)
+    eye = vec.load(lens, tracelens.eye)
+    vec.store(mut p, eyeAt, eye)
+    ray = tracelens.ray(o, lens, f64(x) + 0.5, f64(y) + 0.5, 0.5, 0.0, 0.0)
+    d = vec.unit(vec.V3(ray.dx, ray.dy, ray.dz))
+    vec.store(mut p, viewAt, vec.mul(d, -1.0))
+    h = worldcast.nearest(w, eye, d, 1.0e30, worldwide.primary, 0.5)
+    if !h.found { return move p }
+    target = vec.add(eye, vec.mul(d, real(lens, tracelens.focus)))
+    plain = light.table(w, target, lightdome.share(w), false)
+    t = tracevolume.attach(w, plain)
+    lut = tracewide.shades(w)
+    s = array(bsdfwide.size)
+    r = array(bsdfwide.size)
+    q = array(tracestack.size * 2)
+    v = array(16)
+    l = array(tracelamp.lampSize)
+    pitch = 2.0 * real(lens, tracelens.slope) / f64(high)
+    for i in 0..3 {
+        v[tracesurface.right + i] = lens[tracelens.right + i]
+        v[tracesurface.up + i] = lens[tracelens.up + i]
+        v[tracesurface.forward + i] = lens[tracelens.forward + i]
+    }
+    put(mut v, tracesurface.pixel, pitch * h.t)
+    put(mut v, tracesurface.mapPixel, pitch * h.t)
+    tracesurface.read(mut s, w, h, eye, d, 0.5, v, true)
+    look = worldcast.lookOf(w, h)
+    n = vec.load(s, bsdfwide.frame + 6)
+    p[hitAt] = 1
+    for i in 0..3 {
+        p[pointAt + i] = s[bsdfwide.point + i]
+        p[normalAt + i] = s[bsdfwide.frame + 6 + i]
+        p[facetAt + i] = s[bsdfwide.geometric + i]
+        p[albedoAt + i] = s[bsdfwide.base + i]
+    }
+    put(mut p, farAt, h.t)
+    p[objectAt] = h.object
+    p[triangleAt] = h.triangle
+    p[materialAt] = (look - w[4]) / w[10]
+    if w[w[14] + h.object * worldwide.objectSize + worldwide.objectKind] != 2 && tracesurface.bitsOf(w, h.triangle) & worldwide.hasUv != 0 {
+        e = w[9] + h.triangle * w[16]
+        for i in 0..2 { put(mut p, uvAt + i, real(w, e + i) * (1.0 - h.u - h.v) + real(w, e + 2 + i) * h.u + real(w, e + 4 + i) * h.v) }
+    }
+    p[roughAt] = s[bsdfwide.rough]
+    p[metalAt] = s[bsdfwide.metal]
+    p[coatAt] = s[bsdfwide.coat]
+    p[coatRoughAt] = s[bsdfwide.coatRough]
+    mirror = vec.unit(vec.sub(d, vec.mul(n, 2.0 * vec.dot(d, n))))
+    vec.store(mut p, mirrorAt, mirror)
+    bsdfwide.setup(mut s, lut, w, vec.mul(d, -1.0))
+    // What the pixel mirrors.
+    start = leave(s, mirror)
+    g = worldcast.nearest(w, start, mirror, 1.0e30, worldwide.indirect, 0.5)
+    m = light.nearest(w, t, start, mirror, g.t, worldwide.indirect)
+    if m.found {
+        p[seenAt] = m.light
+        p[seenFlagsAt] = 7
+        put(mut p, seenFarAt, m.t)
+    } else if g.found {
+        p[seenAt] = g.object
+        p[seenFlagsAt] = 1
+        if peak(vec.load(w, worldcast.lookOf(w, g) + material.emission)) > 0.0 { p[seenFlagsAt] = 5 }
+        put(mut p, seenFarAt, g.t)
+    } else { p[openAt] = 1 }
+    p[lightsAt] = w[18]
+    p[listedAt] = listed
+    seed = num.hash2(num.hash2(o[traceplan.seed], y * wide + x), 0x51a7e1d)
+    for i in 0..listed {
+        at = head + i * span
+        rec = light.recordOf(w, i)
+        p[at + lampAt] = i
+        p[at + kindAt] = w[rec + light.kindAt]
+        to = vec.sub(vec.load(w, rec + light.centerAt), vec.load(s, bsdfwide.point))
+        sun = p[at + kindAt] == u64(light.Kind.Sun)
+        if sun { to = vec.mul(vec.load(w, rec + light.axisAt), -1.0) }
+        put(mut p, at + angleAt, 180.0)
+        if vec.dot(to, to) > 1.0e-16 { put(mut p, at + angleAt, degrees(mirror, vec.unit(to))) }
+        if m.found && m.light == i { p[at + flagsAt] = 1 }
+        cosine = fromBits(w[rec + light.innerAt])
+        if sun && p[openAt] != 0 && cosine < 1.0 && vec.dot(mirror, to) >= cosine { p[at + flagsAt] = 1 }
+        lamp(mut p, at, w, t, o, mut s, mut r, mut q, v, mut l, seed)
+    }
+    if w[24] != 0 { sky(mut p, w, t, o, mut s, mut r, mut q, v, mut l, seed) }
+    others(mut p, w, t, o, lut, mut s, mut r, mut q, mut v, mut l, pitch, seed)
+    exposed(mut p)
+    return move p
+}
+
+// Apply the exposure and sort the lights.
+fn exposed(mut p: u64[]) {
+    k = real(p, exposureAt)
+    if !(k > 0.0) { k = 1.0 }
+    for i in skyDiffuseAt..openAt { put(mut p, i, real(p, i) * k) }
+    for i in 0..p[listedAt] { for j in diffuseAt..passAt { put(mut p, head + i * span + j, real(p, head + i * span + j) * k) } }
+    for i in 1..p[listedAt] {
+        j = i
+        while j > 0 {
+            a = head + j * span
+            if !before(p, a, a - span) { break }
+            for c in 0..span {
+                held = p[a + c]
+                p[a + c] = p[a - span + c]
+                p[a - span + c] = held
+            }
+            j = j - 1
+        }
+    }
+}
+
+// The brightness of everything that the pixel gets.
+fn brightness(p: u64[]) -> f64 {
+    all = luma(vec.add(vec.load(p, skyDiffuseAt), vec.add(vec.load(p, skyGlossAt), vec.load(p, othersAt))))
+    for i in 0..p[listedAt] { all = all + luma(total(p, head + i * span)) }
+    return all
+}
+
+// The part of a light that dominates: "coat", "specular", "diffuse" or "none".
+fn dominant(p: u64[], at: u64) -> string {
+    a = luma(vec.load(p, at + diffuseAt))
+    b = luma(vec.load(p, at + glossAt))
+    c = luma(vec.load(p, at + coatShareAt))
+    if a <= 1.0e-12 && b <= 1.0e-12 && c <= 1.0e-12 { return "none" }
+    if c >= b && c >= a { return "coat" }
+    if b >= a { return "specular" }
+    return "diffuse"
+}
+
+fn kindName(kind: u64) -> string {
+    if kind == u64(light.Kind.Softbox) { return "softbox" }
+    if kind == u64(light.Kind.Studio) { return "studio_light" }
+    if kind == u64(light.Kind.Diffuser) { return "diffuser" }
+    if kind == u64(light.Kind.Silk) { return "silk" }
+    if kind == u64(light.Kind.Spot) { return "spot" }
+    if kind == u64(light.Kind.Sun) { return "directional" }
+    if kind == u64(light.Kind.Point) { return "point_light" }
+    if kind == u64(light.Kind.Star) { return "star" }
+    return "unknown"
+}
+
+// Where to put a lamp so that its highlight sits on this pixel.
+fn aim(p: u64[], far: f64) -> vec.V3 {
+    return mesh.aimHighlight(vec.load(p, pointAt), vec.load(p, normalAt), vec.load(p, eyeAt), far)
+}
+
+// ---- The report ----
+
+// Enough digits to read, and no more.
+fn shown(x: f64) -> string {
+    if !(num.abs(x) < 1.0e15) { return "0" }
+    if num.abs(x) < 1.0e-9 { return "0" }
+    k = 1.0
+    a = num.abs(x)
+    while a < 100000.0 {
+        a = a * 10.0
+        k = k * 10.0
+    }
+    return decimal.write(num.round(x * k) / k)
+}
+
+fn triple(c: vec.V3) -> string {
+    return "[" + shown(c.x) + ", " + shown(c.y) + ", " + shown(c.z) + "]"
+}
+
+fn report(p: u64[], distances: u64[]) -> string {
+    s = "pick (" + text(p[xAt]) + ", " + text(p[yAt]) + ") of " + text(p[wideAt]) + "x" + text(p[highAt]) + ": "
+    if p[hitAt] == 0 { return s + "MISS" }
+    s = s + "HIT object=" + text(p[objectAt]) + " triangle=" + text(p[triangleAt]) + " material=" + text(p[materialAt]) + " dist=" + shown(real(p, farAt)) + "\n"
+    s = s + "  pos:         " + triple(vec.load(p, pointAt)) + "\n"
+    s = s + "  normal:      " + triple(vec.load(p, normalAt)) + "\n"
+    s = s + "  geom_normal: " + triple(vec.load(p, facetAt)) + "\n"
+    s = s + "  uv:          [" + shown(real(p, uvAt)) + ", " + shown(real(p, uvAt + 1)) + "]\n"
+    s = s + "  material:    albedo=" + triple(vec.load(p, albedoAt)) + " rough=" + shown(real(p, roughAt)) + " metallic=" + shown(real(p, metalAt))
+    s = s + " coat=" + shown(real(p, coatAt)) + " coat_rough=" + shown(real(p, coatRoughAt)) + "\n"
+    s = s + "  view_dir:    " + triple(vec.load(p, viewAt)) + "\n"
+    s = s + "  reflect_dir: " + triple(vec.load(p, mirrorAt)) + "\n"
+    if p[openAt] != 0 { s = s + "  reflect_hit: miss (env)\n" } else {
+        what = "object="
+        if p[seenFlagsAt] & 2 != 0 { what = "light=" }
+        s = s + "  reflect_hit: " + what + text(p[seenAt]) + " dist=" + shown(real(p, seenFarAt))
+        if p[seenFlagsAt] & 4 != 0 { s = s + " shines" }
+        s = s + "\n"
+    }
+    for far in distances { s = s + "  aim @ " + shown(fromBits(far)) + "m:   " + triple(aim(p, fromBits(far))) + "\n" }
+    all = brightness(p)
+    k = 0.0
+    if all > 1.0e-12 { k = 100.0 / all }
+    s = s + "  lights (" + text(p[listedAt]) + "/" + text(p[lightsAt]) + ", total_luma=" + shown(all) + "):\n"
+    for i in 0..p[listedAt] {
+        at = head + i * span
+        c = total(p, at)
+        s = s + "    #" + text(p[at + lampAt]) + " (" + kindName(p[at + kindAt]) + "): " + shown(luma(c) * k) + "% luma=" + shown(luma(c)) + " [" + dominant(p, at) + "] angle=" + shown(real(p, at + angleAt)) + "deg"
+        if p[at + flagsAt] & 1 != 0 { s = s + " IN_REFL" }
+        if p[at + flagsAt] & 2 != 0 { s = s + " OCCLUDED" }
+        if p[at + flagsAt] & 4 != 0 { s = s + " PARTIAL" }
+        s = s + " rgb=" + triple(c) + "\n"
+    }
+    c = vec.add(vec.load(p, skyDiffuseAt), vec.load(p, skyGlossAt))
+    s = s + "    env: " + shown(luma(c) * k) + "% luma=" + shown(luma(c)) + " rgb=" + triple(c) + "\n"
+    c = vec.load(p, othersAt)
+    return s + "    indirect: " + shown(luma(c) * k) + "% luma=" + shown(luma(c)) + " rgb=" + triple(c)
+}

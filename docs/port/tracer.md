@@ -1,6 +1,6 @@
 # tracer
 
-The path tracer for scenes with every feature of upstream's CPU renderer. Run `./velashot test world trace bsdf camera light published worldcast worldwide bsdfwide lightdome tracesolid tracesurface tracelens tracewide worldgroom worldrod tracemist tracepane tracefire tracephoton tracereservoir traceprobe tracetime tracestellar traceaov`.
+The path tracer for scenes with every feature of upstream's CPU renderer. Run `./velashot test world trace bsdf camera light published worldcast worldwide bsdfwide lightdome tracesolid tracesurface tracelens tracewide worldgroom worldrod tracemist tracepane tracefire tracephoton tracereservoir traceprobe tracetime tracestellar traceaov tracereveal`.
 
 This is a first version of the report. The work goes on, and "not started" below means exactly that.
 
@@ -40,7 +40,7 @@ Paths are below `src/`. In the first table they start at `linux/trace/`.
 | scene.c, bvh.c, world.h | done | In `worldwide` and `worldcast` |
 | sampling.c, sampling.h, math3.h | done | In `trace`, `tracelens`, `vec` |
 | print.h | done | The negative print of a material, in `tracepath` |
-| reveal.h | not started | Next, as `tracereveal`, with `shading/grade/pass_reveal3d.blood` |
+| reveal.h | done | In `tracereveal` |
 | pick.h | not started | The probe of one pixel for `--pick` |
 | scene_validate.h | not started | `material.problems` checks materials. Lights, cameras and plans are checked where they are used |
 | chart.c | not started | A test instrument for the air estimator |
@@ -58,16 +58,16 @@ Paths are below `src/`. In the first table they start at `linux/trace/`.
 | scene/budget.blood, scene/assembly/*, scene/camera/* | not started | |
 | geometry/mesh/point3d.blood | done | In `light.point` |
 | sim/organic/groom3d.blood, sim/xpbd/groom_rod.blood | done | In `worldgroom` and `worldrod` |
-| shading/grade/pass_reveal3d.blood | not started | Next |
+| shading/grade/pass_reveal3d.blood | done | In `tracereveal`. It needs no GPU of its own: it works on the finished canvas and the film |
 | skills/bloodshot/examples/fur_detail.blood | done | `fur_detail.vel` |
 
 Numbers from upstream's tests in `host/tests/`:
 
 | Tests | State |
 | --- | --- |
-| pathtrace_shutter, pupil, telephoto, shadow_group, rough_glass, sss, nested, mist, history, matte, light_group | ported |
+| pathtrace_shutter, pupil, telephoto, shadow_group, rough_glass, sss, nested, mist, history, matte, light_group, reveal | ported |
 | pathtrace_aov, pane, optics, photon, photon_spectral, pyro, restir, groom, hair, fiber, footprint, openpbr, crop_pick, sampling | partly ported |
-| pathtrace_texmaps, pom, paint, weathering, weave, cloth_shader, cloth_sheer, mat_ext, finish, spheres, swatch16, hdr16, thin, vol3d, medium, fog_air, air_box, environment, light_tree, spot_flux, studio, transport, kernel, film, reveal | not ported. The code exists, except for reveal, but only other checks cover it |
+| pathtrace_texmaps, pom, paint, weathering, weave, cloth_shader, cloth_sheer, mat_ext, finish, spheres, swatch16, hdr16, thin, vol3d, medium, fog_air, air_box, environment, light_tree, spot_flux, studio, transport, kernel, film | not ported. The code exists, but only other checks cover it |
 
 ## Layouts
 
@@ -226,6 +226,7 @@ A scene is a draft, `d = vectors(worldwide.rows)`, that the functions below fill
 | `tracewide.shoot(w, open, close, plan, plate, wide, high, jobs)`, `develop(mut c, film, plan, jobs)` | the raw film, and the denoiser |
 | `tracetime.record`, `start`, `add`, `finish` | pictures that share the light of earlier frames |
 | `traceaov.wanted`, `render`, `plate`, `save` | auxiliary outputs |
+| `tracereveal.wave(pass, center, radius)`, `render(mut c, w, open, close, plan, wave, jobs)`, `over(mut c, w, plan, film, wave, jobs)` | a wave that shows wires, clay, normals, albedo, roughness or depth |
 | `tracecrew.open`, `count`, `row`, `close`, `gather` | share rows of any picture between processes |
 | `camera.view(eye, target, degrees, focus, radius)`, `camera.roll(mut cam, degrees)` | a camera from an angle, and its bank |
 
