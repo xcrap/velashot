@@ -12,7 +12,7 @@ It is a port of [Bloodshot](https://github.com/anomalyco/bloodshot) (MIT, © 202
 
 - A Mac with Apple Silicon. Velashot has only run on an M4 Pro with macOS 27.2.
 - Xcode or its command line tools, for `clang`.
-- The Vela compiler, version 0.8.0-dev, in a folder named `vela` beside this one. `VELA=/path/to/vela` names another place. Vela builds itself the first time and needs Rust for that.
+- The Vela compiler, version 0.8.0-dev, in a folder named `vela` beside this one. It is on the branch `dev/0.8`, because `main` still has 0.7, which cannot build Velashot. `VELA=/path/to/vela` names another place. Vela builds itself the first time and needs Rust for that.
 - `ffmpeg` and `ffprobe` for `velashot project`, for tools that read movies, and for GIF, WebM and AV1. Films render to H.264, HEVC and ProRes without them.
 - `python3` for the tests. It comes with the command line tools.
 - Blender is optional. Velashot can use the denoiser that comes with it, and a project can show pictures from a scene that is open in it.

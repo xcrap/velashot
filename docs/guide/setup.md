@@ -8,7 +8,12 @@ Velashot runs from its folder. There is no installer and nothing to download.
 
 - **A Mac with Apple Silicon.** Velashot has only run on an M4 Pro with macOS 27.2. Bloodshot also runs on Linux and Windows, Velashot does not.
 - **Xcode or its command line tools,** for `clang`.
-- **Vela 0.8.0-dev** in a folder named `vela` beside this one. It builds itself the first time, and needs Rust for that.
+- **Vela 0.8.0-dev** in a folder named `vela` beside this one. It builds itself the first time, and needs Rust for that. The branch `main` still has 0.7, which cannot build Velashot. Every test has passed with this version:
+
+  ```sh
+  git clone --branch dev/0.8 https://github.com/xcrap/vela.git
+  cd vela && git checkout b79c94c && git submodule update --init --recursive
+  ```
 
 Some parts need more:
 
