@@ -11,6 +11,7 @@
 //   0 width   1 height   2 samples   3 bounces   4 seed   5 exposure
 //   6 denoise passes   7 environment rgb   10 words per pixel
 //   16 open camera   32 close camera   64 light table: pick chance, running sum
+//   48 to 56 for packages/tracecontrol, as packages/traceplan names them
 // A pixel takes 3 words, or 18 when the denoiser runs:
 //   0 diffuse rgb and variance   4 glossy rgb and variance   8 normal
 //   11 tint   14 depth   15 roughness   16 second hit distance   17 surface id
@@ -19,10 +20,14 @@
 import bsdf
 import gpu
 import host
+import lighttree
 import num
 import oidn
-import scan
+import tracecontrol
+import tracelayers
 import tracemerge
+import traceplan
+import traceregion
 import tracewindow
 import vec
 import world
@@ -293,9 +298,82 @@ fn lamp(w: u64[], o: vec.V3, d: vec.V3) -> Lamp {
 // Density per unit solid angle with which light sampling picks a point on
 // light i at distance t along d.
 fn lampDensity(w: u64[], plan: u64[], i: u64, d: vec.V3, t: f64) -> f64 {
+    return spreadOver(w, i, d, t, fromBits(plan[64 + i * 2]))
+}
+
+// The same when light i is picked with this chance.
+fn spreadOver(w: u64[], i: u64, d: vec.V3, t: f64, chance: f64) -> f64 {
     at = w[6] + i * 16
     slope = num.abs(vec.dot(d, vec.load(w, at + 9)))
-    return fromBits(plan[64 + i * 2]) * t * t / num.max(1.0e-15, slope * fromBits(w[at + 15]))
+    return chance * t * t / num.max(1.0e-15, slope * fromBits(w[at + 15]))
+}
+
+// The chance that the tree of a plan picks light i for a point with this normal.
+fn chanceOf(plan: u64[], i: u64, p: vec.V3, n: vec.V3) -> f64 {
+    tree = plan[traceplan.treeLeast]
+    rank = plan[tree - 1 - i]
+    if rank == 0 { return 0.0 }
+    return lighttree.chanceOf(plan, tree, p, n, rank - 1)
+}
+
+// The plan with a tree over the lights that shine, when there are at least `enough`. Behind
+// the table stand the ranks plus one, the last light first, and then the tree of
+// packages/lighttree. Ports the choice in src/gpu/light_tree.h.
+fn planted(plan: u64[], w: u64[], enough: u64) -> u64[] {
+    lights = w[7]
+    n = 0
+    for i in 0..lights { if fromBits(plan[64 + i * 2]) > 0.0 { n = n + 1 } }
+    base = 64 + lights * 2
+    size = base
+    grows = n > 0 && n >= enough
+    if grows { size = base + lights + (2 * n - 1) * lighttree.size }
+    out = array(size)
+    for i in 0..base { out[i] = plan[i] }
+    if !grows { return move out }
+    bounds = array(n * lighttree.size)
+    ids = array(n)
+    j = 0
+    for i in 0..lights {
+        if fromBits(plan[64 + i * 2]) > 0.0 {
+            at = w[6] + i * 16
+            to = j * lighttree.size
+            c = vec.load(w, at)
+            u = vec.load(w, at + 3)
+            v = vec.load(w, at + 6)
+            h = vec.V3(num.abs(u.x) + num.abs(v.x), num.abs(u.y) + num.abs(v.y), num.abs(u.z) + num.abs(v.z))
+            vec.store(mut bounds, to, vec.sub(c, h))
+            vec.store(mut bounds, to + 3, vec.add(c, h))
+            c = vec.load(w, at + 12)
+            flux = 0.5 * (lum(c.x, c.y, c.z) + num.max(c.x, num.max(c.y, c.z))) * fromBits(w[at + 15])
+            bounds[to + 6] = floatBits(num.clamp(flux, 1.0e-20, 1.0e30))
+            vec.store(mut bounds, to + 7, vec.load(w, at + 9))
+            bounds[to + 11] = floatBits(0.5 * num.pi())
+            bounds[to + 12] = 1
+            bounds[to + 14] = 1
+            ids[j] = i
+            j = j + 1
+        }
+    }
+    tree = base + lights
+    ranks = array(lights)
+    lighttree.build(bounds, ids, n, mut out, tree, base)
+    for i in 0..lights { ranks[i] = out[base + i] }
+    for i in 0..lights {
+        out[tree - 1 - i] = 0
+        if fromBits(plan[64 + i * 2]) > 0.0 { out[tree - 1 - i] = ranks[i] + 1 }
+    }
+    out[traceplan.treeLeast] = tree
+    return move out
+}
+
+// A material that rough light has blurred, for `filterGlossy`.
+fn dull(w: u64[], m: u64, least: f64) -> u64[] {
+    out = array(16)
+    for i in 0..16 { out[i] = w[m + i] }
+    r = sqrt(least)
+    out[4] = floatBits(num.max(fromBits(out[4]), r))
+    out[7] = floatBits(num.max(fromBits(out[7]), r))
+    return move out
 }
 
 // The camera ray through film position (x, y) in pixels at shutter time t.
@@ -375,6 +453,10 @@ fn path(w: u64[], lut: u64[], plan: u64[], digits: u64[], mut s: u64[], mut out:
     fg = 0.0
     fb = 0.0
     pdf = 0.0
+    tree = plan[traceplan.treeLeast]
+    blur = fromBits(plan[traceplan.plainGlossy])
+    least = 0.0
+    was = vec.V3(0.0, 0.0, 0.0)
     for i in 6..15 { out[i] = 0 }
     out[14] = 0
     out[15] = missed()
@@ -394,7 +476,9 @@ fn path(w: u64[], lut: u64[], plan: u64[], digits: u64[], mut s: u64[], mut out:
         }
         if !hit.found {
             if glow.found {
-                k = balance(pdf, lampDensity(w, plan, glow.index, d, glow.t))
+                q = lampDensity(w, plan, glow.index, d, glow.t)
+                if tree != 0 { q = spreadOver(w, glow.index, d, glow.t, chanceOf(plan, glow.index, o, was)) }
+                k = balance(pdf, q)
                 at = w[6] + glow.index * 16
                 lr = lr + wr * fromBits(w[at + 12]) * k
                 lg = lg + wg * fromBits(w[at + 13]) * k
@@ -438,7 +522,10 @@ fn path(w: u64[], lut: u64[], plan: u64[], digits: u64[], mut s: u64[], mut out:
                 lg = lg + wg * eg
                 lb = lb + wb * eb
             } else {
-                bsdf.setup(mut s, lut, w, m, n, v)
+                if least > 0.0 {
+                    soft = dull(w, m, least)
+                    bsdf.setup(mut s, lut, soft, 0, n, v)
+                } else { bsdf.setup(mut s, lut, w, m, n, v) }
                 // Leave the surface by a margin that grows with the scale.
                 e = 1.0e-6 * (1.0 + num.abs(o.x) + num.abs(o.y) + num.abs(o.z) + hit.t)
                 o = vec.V3(o.x + d.x * hit.t + g.x * e, o.y + d.y * hit.t + g.y * e, o.z + d.z * hit.t + g.z * e)
@@ -451,7 +538,12 @@ fn path(w: u64[], lut: u64[], plan: u64[], digits: u64[], mut s: u64[], mut out:
                     place = draw(digits, key, sample, axis)
                     pick = draw(digits, key, sample, axis + 2)
                     i = 0
-                    while i + 1 < lights && pick.a >= fromBits(plan[65 + i * 2]) { i = i + 1 }
+                    chance = 0.0
+                    if tree == 0 { while i + 1 < lights && pick.a >= fromBits(plan[65 + i * 2]) { i = i + 1 } } else {
+                        found = lighttree.sample(plan, tree, o, n, pick.a)
+                        i = found.light
+                        chance = found.chance
+                    }
                     j = w[6] + i * 16
                     q = place.a * 2.0 - 1.0
                     r = place.b * 2.0 - 1.0
@@ -463,6 +555,7 @@ fn path(w: u64[], lut: u64[], plan: u64[], digits: u64[], mut s: u64[], mut out:
                         l = vec.V3(tx / far, ty / far, tz / far)
                         f = bsdf.eval(s, l)
                         p = lampDensity(w, plan, i, l, far)
+                        if tree != 0 { p = spreadOver(w, i, l, far, chance) }
                         if p > 0.0 && f.dr + f.dg + f.db + f.sr + f.sg + f.sb > 0.0 {
                             if !world.blocked(w, o, l, far * 0.999996185302734375) {
                                 k = 1.0 / p
@@ -500,6 +593,13 @@ fn path(w: u64[], lut: u64[], plan: u64[], digits: u64[], mut s: u64[], mut out:
                                 fb = lb
                             }
                             pdf = f.pdf
+                            was = n
+                            if blur > 0.0 {
+                                k = 1.0
+                                if fate.a < glossy { k = fromBits(s[30]) }
+                                if fate.a < fromBits(s[36]) { k = fromBits(s[31]) }
+                                least = num.max(least, num.clamp01(k * blur / (blur + 1.0)))
+                            }
                             wr = wr * r0 / pdf
                             wg = wg * g0 / pdf
                             wb = wb * b0 / pdf
@@ -542,7 +642,27 @@ fn pixel(w: u64[], lut: u64[], plan: u64[], digits: u64[], mut s: u64[], mut one
     far = 0
     guide = array(9)
     id = missed()
-    for n in 0..count {
+    mean = 0.0
+    square = 0.0
+    wobble = fromBits(plan[traceplan.plainAdaptive])
+    // Light that builds up goes on from what the last words of the pixel know.
+    until = plan[traceplan.until]
+    hold = to + plan[10]
+    n = 0
+    if until > 0 { n = film[hold] }
+    if n > 0 {
+        count = film[hold + 1]
+        id = film[hold + 2]
+        seen = film[hold + 3]
+        far = film[hold + 4]
+        third = fromBits(film[hold + 5])
+        mean = fromBits(film[hold + 6])
+        square = fromBits(film[hold + 7])
+        for i in 0..8 { sum[i] = film[hold + 8 + i] }
+        for i in 0..12 { top[i] = film[hold + 16 + i] }
+        for i in 0..9 { guide[i] = film[hold + 28 + i] }
+    }
+    while n < count {
         path(w, lut, plan, digits, mut s, mut one, key, n, x, y)
         most = num.max(fromBits(one[0]), num.max(fromBits(one[1]), fromBits(one[2])))
         if most > third {
@@ -571,6 +691,32 @@ fn pixel(w: u64[], lut: u64[], plan: u64[], digits: u64[], mut s: u64[], mut one
                 }
             }
         }
+        n = n + 1
+        if wobble > 0.0 {
+            c = lum(fromBits(one[0]), fromBits(one[1]), fromBits(one[2]))
+            d = c - mean
+            mean = mean + d / f64(n)
+            square = square + d * (c - mean)
+            if n >= plan[traceplan.plainLeast] && n % 4 == 0 && one[15] != missed() {
+                aim = wobble * num.max(0.004, mean)
+                if square <= f64(n - 1) * f64(n) * aim * aim { count = n }
+            }
+        }
+        if n == until { break }
+    }
+    if until > 0 {
+        film[hold] = n
+        film[hold + 1] = count
+        film[hold + 2] = id
+        film[hold + 3] = seen
+        film[hold + 4] = far
+        film[hold + 5] = floatBits(third)
+        film[hold + 6] = floatBits(mean)
+        film[hold + 7] = floatBits(square)
+        for i in 0..8 { film[hold + 8 + i] = sum[i] }
+        for i in 0..12 { film[hold + 16 + i] = top[i] }
+        for i in 0..9 { film[hold + 28 + i] = guide[i] }
+        count = n
     }
     if count >= 4 {
         knee = num.max(fireflyLimit(), 4.0 * third)
@@ -949,62 +1095,61 @@ fn denoise(film: u64[], plan: u64[], mut out: u64[], to: u64, x: u64, y: u64, pa
     for i in 0..3 { out[to + i] = floatBits(fromBits(both[i]) + fromBits(both[4 + i])) }
 }
 
+fn lesser(a: u64, b: u64) -> u64 {
+    if a < b { return a }
+    return b
+}
+
+// The pixels that a stage has to work out: all, or those of the part that the plan asks
+// for and what later passes still read around it. Ports pt_set_region.
+fn reach(plan: u64[], stage: u64) -> traceregion.Area {
+    if plan[traceplan.areaWide] == 0 { return traceregion.Area(0, 0, plan[0], plan[1]) }
+    halo = 0
+    // The network of packages/oidn looks around too.
+    if plan[10] == 26 { halo = 16 } else if plan[6] > 0 {
+        halo = 2 * ((1 << plan[6]) - (1 << stage))
+        // The last pass looks at 7 x 7 pixels.
+        if halo < 4 && stage < plan[6] { halo = 4 }
+    }
+    left = 0
+    top = 0
+    if plan[traceplan.areaLeft] > halo { left = plan[traceplan.areaLeft] - halo }
+    if plan[traceplan.areaTop] > halo { top = plan[traceplan.areaTop] - halo }
+    right = lesser(plan[traceplan.areaLeft] + plan[traceplan.areaWide] + halo, plan[0])
+    bottom = lesser(plan[traceplan.areaTop] + plan[traceplan.areaHigh] + halo, plan[1])
+    return traceregion.Area(left, top, right - left, bottom - top)
+}
+
 // Compute row y of a stage into `out`: stage 0 traces, stage 1 + n runs pass n
-// of the denoiser on `film`.
+// of the denoiser on `film`. A row with an order waiting stops where it is.
 fn row(stage: u64, w: u64[], lut: u64[], plan: u64[], digits: u64[], film: u64[], mut out: u64[], base: u64, words: u64, y: u64) {
+    a = reach(plan, stage)
     if stage == 0 {
         s = array(bsdf.size())
         one = array(16)
-        for x in 0..plan[0] { pixel(w, lut, plan, digits, mut s, mut one, mut out, base + x * words, x, y) }
+        for x in a.left..a.left + a.wide {
+            if x & 31 == 0 { if host.hostCalled() != 0 { return } }
+            pixel(w, lut, plan, digits, mut s, mut one, mut out, base + x * words, x, y)
+        }
     } else {
-        for x in 0..plan[0] { denoise(film, plan, mut out, base + x * words, x, y, stage - 1) }
+        for x in a.left..a.left + a.wide { denoise(film, plan, mut out, base + x * words, x, y, stage - 1) }
     }
 }
 
-// Run a stage over all rows. Worker n of k computes rows n, n + k, n + 2k, ...
-// in its own process and hands them over in a temporary file, so the split
-// never changes a value. This process is worker 0.
+// Run a stage over all rows, in processes that share them out. The split never changes
+// a value. When a command waits, they stop and leave the other rows as they were.
 fn spread(stage: u64, w: u64[], lut: u64[], plan: u64[], digits: u64[], film: u64[], mut out: u64[], base: u64, words: u64, jobs: u64) {
-    height = plan[1]
     span = plan[0] * words
-    count = num64(jobs, height)
-    name = "/tmp/velashot-trace-" + text(host.process()) + "-"
-    pids = array(count)
-    for job in 1..count {
-        pid = host.fork()
-        if pid == i64(0) {
-            rows = (height - job + count - 1) / count
-            part = array(rows * span)
-            for i in 0..rows { row(stage, w, lut, plan, digits, film, mut part, i * span, words, job + i * count) }
-            data = pack(part)
-            host.write(name + text(job), data)
-            host.exit(0)
-        }
-        pids[job] = u64(pid)
-    }
-    y = 0
-    while y < height {
+    a = reach(plan, stage)
+    bottom = a.top + a.high
+    crew = host.crew(jobs, a.top, bottom, span)
+    y = host.crewRow(crew)
+    while y < bottom {
         row(stage, w, lut, plan, digits, film, mut out, base + y * span, words, y)
-        y = y + count
+        if host.hostCalled() != 0 { break }
+        y = host.crewRow(crew)
     }
-    failed = false
-    for job in 1..count {
-        if !host.wait(i64(pids[job])) { failed = true }
-    }
-    for job in 1..count {
-        if !failed {
-            data = host.read(name + text(job))
-            rows = (height - job + count - 1) / count
-            if data.len != rows * span * 8 { fail("a trace worker wrote a short file") }
-            for i in 0..rows {
-                to = base + (job + i * count) * span
-                from = i * span * 8
-                for k in 0..span { out[to + k] = scan.little64(data, from + k * 8) }
-            }
-        }
-        host.remove(name + text(job))
-    }
-    if failed { fail("a trace worker failed") }
+    host.crewJoin(crew, mut out, base, span)
 }
 
 // At least one worker and no more than there are rows.
@@ -1030,22 +1175,23 @@ fn render(mut c: u64[], w: u64[], open: u64[], close: u64[], o: Options, jobs: u
     if o.spp == 0 { fail("trace.render needs at least one sample per pixel") }
     if w[13] != 0 { fail("trace.render draws plain scenes. This one comes from worldwide and needs the wide tracer") }
     if o.denoise > 8 { fail("trace.render denoises in at most 8 passes") }
+    if tracecontrol.halted() { return }
+    began = host.now()
     lights = w[7]
     plan = array(64 + lights * 2)
     plan[0] = c[0]
     plan[1] = c[1]
     plan[2] = o.spp
-    plan[3] = o.bounces
+    plan[3] = tracecontrol.bouncesOr(o.bounces)
     plan[4] = o.seed
     plan[5] = floatBits(o.exposure)
-    plan[6] = o.denoise
+    plan[6] = tracecontrol.denoiseOr(o.denoise)
     plan[7] = floatBits(o.envR)
     plan[8] = floatBits(o.envG)
     plan[9] = floatBits(o.envB)
     plan[10] = 3
-    if o.denoise > 0 { plan[10] = 18 }
-    library = oidn.wanted()
-    if library { plan[10] = 26 }
+    if plan[6] > 0 { plan[10] = 18 }
+    if oidn.wanted() { plan[10] = 26 }
     for i in 0..16 {
         plan[16 + i] = open[i]
         plan[32 + i] = close[i]
@@ -1066,44 +1212,255 @@ fn render(mut c: u64[], w: u64[], open: u64[], close: u64[], o: Options, jobs: u
         plan[65 + i * 2] = floatBits(after)
         before = after
     }
+    if tracecontrol.adaptiveBits() != 0 {
+        plan[traceplan.plainAdaptive] = tracecontrol.adaptiveBits()
+        plan[traceplan.plainLeast] = 8
+    }
+    plan[traceplan.plainGlossy] = tracecontrol.glossyBits()
+    if tracecontrol.treeLeast() == tracecontrol.any { ready(mut c, w, mut plan, began, jobs) } else {
+        more = planted(plan, w, tracecontrol.treeLeast())
+        ready(mut c, w, mut more, began, jobs)
+    }
+}
+
+// The same with a finished plan. `began` is when the work on it did.
+fn ready(mut c: u64[], w: u64[], mut plan: u64[], began: u64, jobs: u64) {
+    area = traceregion.find(w, plan)
+    if tracecontrol.looking() { return }
     lut = bsdf.table()
-    digits = net(o.spp)
+    digits = net(plan[2])
     // With --gpu, Metal draws the picture. Otherwise this returns false.
     tune = array(4)
     tune[0] = floatBits(fireflyLimit())
     tune[1] = floatBits(normalSpread())
     tune[2] = floatBits(depthSpread())
     tune[3] = floatBits(coverage())
+    tracecontrol.spent(tracecontrol.planTime, began)
     if tracewindow.stage() != 0 {
-        if library { oidn.passes("--temporal-merge keeps our own filter") }
+        tracecontrol.everything(tracecontrol.acrossFrames)
+        alone = array(plan.len)
+        for i in 0..plan.len { alone[i] = plan[i] }
         merged(mut c, w, mut plan, lut, digits, tune, jobs)
+        // The layers are those of the frame itself.
+        if tracewindow.stage() == 2 { exported(w, mut alone, lut, digits, tune, jobs) }
         return
     }
-    n = c[0] * c[1]
-    if library {
+    if area.wide == 0 {
+        if tracecontrol.step() > 0 { climb(mut c, w, mut plan, lut, digits, tune, jobs) } else { finish(mut c, w, mut plan, lut, digits, tune, jobs) }
+        return
+    }
+    // A part goes through a canvas of its own, so that nothing else changes.
+    all = array(c.len)
+    for i in 0..8 { all[i] = c[i] }
+    plan[traceplan.areaLeft] = area.left
+    plan[traceplan.areaTop] = area.top
+    plan[traceplan.areaWide] = area.wide
+    plan[traceplan.areaHigh] = area.high
+    if tracecontrol.step() > 0 { climb(mut all, w, mut plan, lut, digits, tune, jobs) } else { finish(mut all, w, mut plan, lut, digits, tune, jobs) }
+    if tracecontrol.halted() { return }
+    copyPart(mut c, all, area)
+}
+
+fn copyPart(mut c: u64[], from: u64[], a: traceregion.Area) {
+    for y in a.top..a.top + a.high { for i in 8 + (y * c[0] + a.left) * 3..8 + (y * c[0] + a.left + a.wide) * 3 { c[i] = from[i] } }
+}
+
+// Let the GPU draw a picture, or the film for packages/oidn, with --gpu. It knows nothing
+// of parts and draws all of it.
+fn drawn(mut c: u64[], w: u64[], mut plan: u64[], lut: u64[], digits: u64[], tune: u64[], filmed: bool) -> bool {
+    part = array(4)
+    for i in 0..4 {
+        part[i] = plan[traceplan.areaLeft + i]
+        plan[traceplan.areaLeft + i] = 0
+    }
+    now = host.now()
+    done = false
+    if filmed { done = gpu.film(mut c, w, mut plan, lut, digits, tune) } else { done = gpu.render(mut c, w, mut plan, lut, digits, tune) }
+    for i in 0..4 { plan[traceplan.areaLeft + i] = part[i] }
+    if done { tracecontrol.spent(tracecontrol.traceTime, now) }
+    return done
+}
+
+fn finish(mut c: u64[], w: u64[], mut plan: u64[], lut: u64[], digits: u64[], tune: u64[], jobs: u64) {
+    asked = asks(plan)
+    if asked == 0 {
+        paint(mut c, w, mut plan, lut, digits, tune, 0, jobs)
+        return
+    }
+    // The preview's camera moves with the first film, so the second starts from here.
+    alone = array(plan.len)
+    for i in 0..plan.len { alone[i] = plan[i] }
+    // With a denoiser the film of the picture has it all. The graphics processor keeps it
+    // to itself.
+    if plan[10] != 3 && !gpu.chosen() {
+        paint(mut c, w, mut plan, lut, digits, tune, asked, jobs)
+        return
+    }
+    paint(mut c, w, mut plan, lut, digits, tune, 0, jobs)
+    exported(w, mut alone, lut, digits, tune, jobs)
+}
+
+// The layers that the runner wants of this picture. A plain scene has the first seven.
+fn asks(plan: u64[]) -> u64 {
+    asked = tracecontrol.exports()
+    if asked == 0 || plan[traceplan.areaWide] != 0 { return 0 }
+    if plan[6] == 0 && asked & tracelayers.lobes != 0 {
+        tracecontrol.lacks(0, "aov: skipping diffuse/specular at denoise_passes=0")
+        asked = asked & ~tracelayers.lobes
+    }
+    more = asked & ~tracelayers.defaults
+    if more != 0 { tracecontrol.lacks(1, "aov: skipping " + tracelayers.list(more) + " (a plain scene has none)") }
+    return asked & tracelayers.defaults
+}
+
+// Trace a film only for the layers that the runner wants, and write them.
+fn exported(w: u64[], mut plan: u64[], lut: u64[], digits: u64[], tune: u64[], jobs: u64) {
+    asked = asks(plan)
+    if asked == 0 || tracecontrol.halted() { return }
+    plan[10] = 18
+    // The graphics processor wants a plan with a denoiser, and stops before it.
+    if plan[6] == 0 { plan[6] = 1 }
+    film = array(plan[0] * plan[1] * 18)
+    if !gpu.film(mut film, w, mut plan, lut, digits, tune) {
         none = array(0)
-        film = array(n * 26)
-        if !gpu.film(mut film, w, mut plan, lut, digits, tune) { spread(0, w, lut, plan, digits, none, mut film, 0, 26, jobs) }
-        oidn.develop(mut c, film, 26, 18, oidn.flagsOf(w, o.spp), 0, 0)
-        return
+        spread(0, w, lut, plan, digits, none, mut film, 0, 18, jobs)
     }
-    if gpu.render(mut c, w, mut plan, lut, digits, tune) { return }
-    if o.denoise == 0 {
-        none = array(0)
-        spread(0, w, lut, plan, digits, none, mut c, 8, 3, jobs)
-        return
-    }
+    if tracecontrol.halted() { return }
+    save(plan, film, asked)
+}
+
+fn save(plan: u64[], film: u64[], passes: u64) {
+    done = tracelayers.save(tracecontrol.folder(), tracecontrol.frameNumber(), film, plan[0], plan[1], passes)
+    if !done.ok { fail("BLOODSHOT_AOV_DIR: " + done.error) }
+}
+
+// Trace and denoise, and write the layers `asked` in between.
+fn paint(mut c: u64[], w: u64[], mut plan: u64[], lut: u64[], digits: u64[], tune: u64[], asked: u64, jobs: u64) {
     none = array(0)
-    film = array(n * 18)
-    spread(0, w, lut, plan, digits, none, mut film, 0, 18, jobs)
-    smooth(mut c, mut film, plan, jobs)
+    words = plan[10]
+    if words == 3 {
+        if drawn(mut c, w, mut plan, lut, digits, tune, false) { return }
+        now = host.now()
+        spread(0, w, lut, plan, digits, none, mut c, 8, 3, jobs)
+        tracecontrol.halted()
+        tracecontrol.spent(tracecontrol.traceTime, now)
+        return
+    }
+    if words == 18 { if drawn(mut c, w, mut plan, lut, digits, tune, false) { return } }
+    film = array(c[0] * c[1] * words)
+    traced = false
+    if words == 26 { traced = drawn(mut film, w, mut plan, lut, digits, tune, true) }
+    if !traced {
+        now = host.now()
+        spread(0, w, lut, plan, digits, none, mut film, 0, words, jobs)
+        tracecontrol.spent(tracecontrol.traceTime, now)
+    }
+    if tracecontrol.halted() { return }
+    if asked != 0 { save(plan, film, asked) }
+    develop(mut c, w, mut film, plan, jobs)
+    tracecontrol.halted()
+}
+
+// From a film to the canvas, through packages/oidn or our own passes.
+fn develop(mut c: u64[], w: u64[], mut film: u64[], plan: u64[], jobs: u64) {
+    if plan[10] == 3 { for i in 0..film.len { c[8 + i] = film[i] } }
+    if plan[10] == 18 { smooth(mut c, mut film, plan, jobs) }
+    if plan[10] != 26 { return }
+    now = host.now()
+    corner = 0
+    size = 0
+    if plan[traceplan.areaWide] != 0 {
+        a = reach(plan, 0)
+        corner = a.left | a.top << 16
+        size = a.wide | a.high << 16
+    }
+    oidn.develop(mut c, film, 26, 18, oidn.flagsOf(w, plan[2]), corner, size)
+    tracecontrol.spent(tracecontrol.denoiseTime, now)
+}
+
+// Words that a pixel keeps from one step to the next, after those of the film: how many
+// samples it has and wants, then what `pixel` counts.
+const ledger = 37
+
+// Paint with at most `tracecontrol.step` samples for each pixel, going on from the light
+// of the step before. The last step gives the picture of `finish` to the bit. The GPU and
+// a picture that is too large start again each time, with fewer samples. Ports the
+// accumulation of src/mac/pathtrace_strips.h.
+fn climb(mut c: u64[], w: u64[], mut plan: u64[], lut: u64[], digits: u64[], tune: u64[], jobs: u64) {
+    step = tracecontrol.step()
+    wanted = plan[2]
+    // The preview may ask for fewer samples than the film. `gpu.render` tells it how many
+    // that were, and must not count the steps.
+    cap = host.hostNoted(38)
+    if cap > 0 && cap < plan[2] { plan[2] = cap }
+    full = plan[2]
+    n = c[0] * c[1]
+    whole = plan[traceplan.areaWide] == 0
+    if gpu.chosen() || !whole || n * ledger > tracecontrol.mostEach {
+        plan[2] = lesser(step, full)
+        finish(mut c, w, mut plan, lut, digits, tune, jobs)
+        host.hostNote(39, wanted)
+        if step < full { tracecontrol.unfinished() }
+        return
+    }
+    // It only moves the camera of the preview here, or answers a pick.
+    if drawn(mut c, w, mut plan, lut, digits, tune, false) { return }
+    host.hostNote(39, wanted)
+    now = host.now()
+    words = plan[10]
+    sign = tracemerge.digest(tracemerge.digest(1, plan, 0, plan.len), w, 0, w.len)
+    film = array(n * (words + ledger))
+    resume(mut film, n, words, ledger, sign)
+    plan[traceplan.until] = step
+    none = array(0)
+    spread(0, w, lut, plan, digits, none, mut film, 0, words + ledger, jobs)
+    plan[traceplan.until] = 0
+    // Where a command cut a row short, each pixel still knows how far it is.
+    states = statesOf(film, n, words, ledger)
+    tracecontrol.hold(0, sign, states)
+    tracecontrol.spent(tracecontrol.traceTime, now)
+    if tracecontrol.halted() { return }
+    if waits(film, n, words, ledger) { tracecontrol.unfinished() }
+    light = lightOf(film, n, words, ledger)
+    plan[2] = lesser(step, full)
+    develop(mut c, w, mut light, plan, jobs)
+    plan[2] = full
+    tracecontrol.halted()
+}
+
+// Put what the pixels knew after the last step behind their light.
+fn resume(mut film: u64[], n: u64, words: u64, more: u64, sign: u64) {
+    old = tracecontrol.held(0, sign)
+    if old.len != n * more { return }
+    for i in 0..n { for k in 0..more { film[i * (words + more) + words + k] = old[i * more + k] } }
+}
+
+fn statesOf(film: u64[], n: u64, words: u64, more: u64) -> u64[] {
+    out = array(n * more)
+    for i in 0..n { for k in 0..more { out[i * more + k] = film[i * (words + more) + words + k] } }
+    return move out
+}
+
+// The words of the film alone.
+fn lightOf(film: u64[], n: u64, words: u64, more: u64) -> u64[] {
+    out = array(n * words)
+    for i in 0..n { for k in 0..words { out[i * words + k] = film[i * (words + more) + k] } }
+    return move out
+}
+
+// Whether a pixel wants more samples.
+fn waits(film: u64[], n: u64, words: u64, more: u64) -> bool {
+    for i in 0..n { if film[i * (words + more) + words] < film[i * (words + more) + words + 1] { return true } }
+    return false
 }
 
 // All passes of the denoiser, from a film into the canvas.
 fn smooth(mut c: u64[], mut film: u64[], plan: u64[], jobs: u64) {
+    began = host.now()
     n = c[0] * c[1]
     none = array(0)
     for pass in 0..plan[6] {
+        if host.hostCalled() != 0 { return }
         if pass + 1 == plan[6] { spread(1 + pass, none, none, plan, none, film, mut c, 8, 3, jobs) } else {
             next = array(n * 8)
             spread(1 + pass, none, none, plan, none, film, mut next, 0, 8, jobs)
@@ -1113,6 +1470,7 @@ fn smooth(mut c: u64[], mut film: u64[], plan: u64[], jobs: u64) {
         }
     }
     for i in 8..c.len { c[i] = floatBits(num.clamp(fromBits(c[i]), 0.0, 65000.0)) }
+    tracecontrol.spent(tracecontrol.denoiseTime, began)
 }
 
 // ---- Frames that share their light, for packages/tracewindow ----
@@ -1123,30 +1481,47 @@ fn merged(mut c: u64[], w: u64[], mut plan: u64[], lut: u64[], digits: u64[], tu
     i = tracewindow.slot()
     passes = plan[6]
     plan[4] = tracewindow.seed(plan[4], i)
-    plan[10] = 18
+    if plan[10] != 26 { plan[10] = 18 }
+    words = plan[10]
     key = tracemerge.digest(passes, plan, 0, plan.len)
     raw = kept(w, mut plan, lut, digits, tune, key, i, number, jobs)
-    if tracewindow.stage() == 1 { return }
-    film = array(c[0] * c[1] * 18)
-    tracemerge.finish(mut film, 18, raw, number, jobs)
+    if tracewindow.stage() == 1 || tracecontrol.halted() { return }
+    film = array(c[0] * c[1] * words)
+    now = host.now()
+    tracemerge.finish(mut film, words, raw, number, jobs)
+    now = tracecontrol.spent(tracecontrol.mergeTime, now)
+    if tracecontrol.halted() { return }
     plan[6] = passes
+    if words == 26 {
+        // The merge took the place of our passes, and the library runs on what it made.
+        tracemerge.show(mut film, words, 18, raw)
+        oidn.develop(mut c, film, words, 18, oidn.flagsOf(w, plan[2]) | oidn.merged, 0, 0)
+        tracecontrol.spent(tracecontrol.denoiseTime, now)
+        tracecontrol.halted()
+        return
+    }
     if passes > 0 { smooth(mut c, mut film, plan, jobs) } else {
         for p in 0..c[0] * c[1] { for k in 0..3 { c[8 + p * 3 + k] = floatBits(num.clamp(fromBits(film[p * 18 + k]) + fromBits(film[p * 18 + 4 + k]), 0.0, 65000.0)) } }
     }
+    tracecontrol.halted()
 }
 
 // The raw frame of an earlier painting, or a new one.
 fn kept(w: u64[], mut plan: u64[], lut: u64[], digits: u64[], tune: u64[], key: u64, i: u64, number: u64, jobs: u64) -> u64[] {
     held = tracewindow.take(i, number)
     if held.len > 0 { if held[tracemerge.planAt] == key { return move held } }
-    film = array(plan[0] * plan[1] * 18)
+    now = host.now()
+    words = plan[10]
+    film = array(plan[0] * plan[1] * words)
     // The graphics processor wants a plan with a denoiser, and stops before it.
     if plan[6] == 0 { plan[6] = 1 }
     if !gpu.film(mut film, w, mut plan, lut, digits, tune) {
         none = array(0)
-        spread(0, w, lut, plan, digits, none, mut film, 0, 18, jobs)
+        spread(0, w, lut, plan, digits, none, mut film, 0, words, jobs)
     }
+    now = tracecontrol.spent(tracecontrol.traceTime, now)
     raw = tracemerge.plain(w, plan[0], plan[1])
+    if tracecontrol.halted() { return move raw }
     raw[tracemerge.planAt] = key
     raw[tracemerge.rangedAt] = 1
     // Bounces, exposure and sky, as upstream compares them.
@@ -1164,8 +1539,15 @@ fn kept(w: u64[], mut plan: u64[], lut: u64[], digits: u64[], tune: u64[], key: 
     raw[at + tracemerge.slope] = floatBits(num.mix(fromBits(plan[29]), fromBits(plan[45]), 0.5))
     guides = array(plan[0] * plan[1] * tracemerge.guideSize)
     for y in 0..plan[1] { for x in 0..plan[0] { guide(w, plan, raw, mut guides, (y * plan[0] + x) * tracemerge.guideSize, x, y) } }
-    tracemerge.fill(mut raw, film, 18, guides)
+    tracemerge.fill(mut raw, film, words, guides)
+    if words == 26 {
+        more = tracemerge.showing(raw, film, words, 18)
+        tracewindow.keep(i, number, more)
+        tracecontrol.spent(tracecontrol.mergeTime, now)
+        return move more
+    }
     tracewindow.keep(i, number, raw)
+    tracecontrol.spent(tracecontrol.mergeTime, now)
     return move raw
 }
 

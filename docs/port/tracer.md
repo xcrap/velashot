@@ -1,6 +1,6 @@
 # tracer
 
-The path tracer for scenes with every feature of upstream's CPU renderer. Run `./velashot test world trace bsdf camera light published worldcast worldwide bsdfwide lightdome tracesolid tracesurface tracelens tracewide worldgroom worldrod tracemist tracepane tracefire tracephoton tracereservoir traceprobe tracetime tracestellar traceaov tracereveal tracepick scene scenemodel scenerig camerasupport cameraframe cameracrane tracemap traceweather bsdfcloth tracethin traceball traceskin traceair tracevolume tracelamp tracemask tracefuzz tracefilter tracebars tracematte tracescene tracesample tracemirror scenepane scenesurvey tracesteam tracewindow tracemerge`. `run --gpu` on `tests/tracemerge.vel` checks the merge on the graphics chip.
+The path tracer for scenes with every feature of upstream's CPU renderer. Run `./velashot test world trace bsdf camera light published worldcast worldwide bsdfwide lightdome tracesolid tracesurface tracelens tracewide worldgroom worldrod tracemist tracepane tracefire tracephoton tracereservoir traceprobe tracetime tracestellar traceaov tracereveal tracepick scene scenemodel scenerig camerasupport cameraframe cameracrane tracemap traceweather bsdfcloth tracethin traceball traceskin traceair tracevolume tracelamp tracemask tracefuzz tracefilter tracebars tracematte tracescene tracesample tracemirror scenepane scenesurvey tracesteam tracewindow tracemerge tracecontrol tracelayers`. `run --gpu` on `tests/tracemerge.vel` checks the merge on the graphics chip.
 
 Two renderers live side by side:
 
@@ -86,9 +86,10 @@ Numbers from upstream's tests in `host/tests/`:
 | gpu_optics | the printed holdout and the seam of a dome. The rest tests grading and film writing, which other packages own |
 | shot (`scene/assembly`), shot_install | ported, without the files that shot_install reads |
 | pathtrace_blood_card | not ported. It compares gates of the fluid packages. Here, `published` and `tracescene` check that a plain wall returns its albedo |
-| pathtrace_transport, plume, sparse, multi_plume, cryo, pyro_stier | not here. The smoke of Metal belongs to the `matter` package |
+| pathtrace_transport, plume, sparse, multi_plume, cryo, pyro_stier | done or partial in the packages of smoke, see [matter.md](matter.md) |
 | temporal_merge, pathtrace_temporal_merge, pathtrace_temporal_cloth | ported in `tracewindow` and `tracemerge`, with upstream's scenes and limits. Its parts for meshes in banks and captured windows have no counterpart. `film` tests the option |
-| pathtrace_ties, deform, dynmesh, overrides, post, oidn, wgpu, sync, blas | not applicable. They test the buffers, queues and options of Metal, wgpu and OIDN |
+| pathtrace_overrides, linux_light_tree, linux_aov; parts of session | ported in `tracecontrol` and `tracelayers` |
+| pathtrace_ties, deform, dynmesh, post, oidn, wgpu, sync, blas | not applicable. They test the buffers, queues and options of Metal, wgpu and OIDN |
 
 These parts of ported tests are missing, each for a reason:
 
@@ -210,7 +211,7 @@ The layers follow in this order. `tracewide.layerAt(layers, layer)` gives the fi
 | position | 19 | world xyz in the middle of the shutter. Alpha 0 without an object |
 | motion | 20 | pixels to the right and down from the opening to the closing of the shutter |
 
-`traceaov.wanted` takes these names, separated by commas. `light_groups` means all eight groups. No name means the first seven passes. Position and motion are new.
+Any film writes them through `tracecontrol.layers`. `traceaov.wanted` takes these names, separated by commas. `light_groups` means all eight groups. No name means the first seven passes. Position and motion are new.
 
 ### The plan
 
@@ -237,6 +238,43 @@ Measured on the CPU at 64 by 48 (first line) and 96 by 54, without the denoiser.
 | Turning box under a moving camera, 16 samples, error | 0.036 | 0.027 | 0.024 |
 
 Soft shadows that move lag behind a little, because a surface keeps its place while its light changes. In cloth that slides over a wall, the denoised picture was not better with the merge: errors of 0.0026 with five frames and 0.0023 with one, at 8 samples. The merge pays off in still or noisy parts.
+
+The library of packages/oidn filters the average as well, when a film asks for it. The guides are then those of the frame itself.
+
+## What a runner may ask
+
+`tracecontrol` lets the runner of a film ask for more than the film says. A painter calls the renderer by itself, so the wishes wait in host notes 128 to 159 and in the store of `host`. Without them, every picture stays as it is, bit for bit.
+
+| Call | Use |
+| --- | --- |
+| `paint(ns)` | before each call of the painter. It ends an earlier stop |
+| `bounces`, `denoise`, `adaptive`, `glossy`, `tree`, `asIs()` | override the plan of any film, with upstream's limits. `tree` is 0 for never, 1 for always and 2 for 16 lights and more |
+| `resetTimes()`, `times()`, `stopTimes()` | nanoseconds for the plan, the paths, the merge, the denoiser and what lies over it |
+| `rect(x, y, w, h, wide, high)` | trace only these pixels and leave the others alone |
+| `object(id, pad, wide, high)` | the same for all that an object covers, and with `watch(true)` for where it was in the picture before |
+| `look(true)`, `look(false)` | around all paintings of a picture that takes several, to find one part for all |
+| `box()`, `fallback()`, `stale()` | what was traced, why it was the whole picture, and why pixels outside may be old. The reasons are upstream's, and `scene_reveal` is new |
+| `steps(n)`, `finished()` | at most n samples a pixel, going on from the light of the step before. The last step is the normal picture, bit for bit |
+| `stopped()` | a command waited on the line of `host.hostCallOn`, and the painting ended early |
+| `tick(frame)`, `layers(passes)` | write auxiliary outputs of any film into `BLOODSHOT_AOV_DIR` |
+| `whole()` | the next picture is a whole one |
+
+- Rows ask for a waiting command every 32 pixels, and so do all other loops that share work between processes. The GPU asks between its tiles.
+- A part gives the pixels of the whole picture, with the denoiser too. With `--gpu` a plain scene is drawn whole and only the part is taken.
+- Steps start again from the first sample on the GPU, in a part, and where the light of a picture needs more than 40 million words. The pictures are the same.
+- `traceregion` finds the part. It holds the boxes of objects, lights and materials of the picture before.
+- Plain scenes write the first seven auxiliary outputs. The others need a scene of `worldwide`. A line on standard error says what is missing, if `BLOODSHOT_AOV` names it.
+- With `--gpu`, without a denoiser, with `--temporal-merge`, with `tracetime` and under a wave, the outputs take a second film. Otherwise they come from the film of the picture.
+- `tracetime` has no parts and no steps: it draws the whole picture at once. It stops early too. The first `record` of a painting has to be the frame itself, because that one writes the outputs.
+
+Words of the plan, zero without a wish. All are for the renderer to set, not for a film:
+
+| Word | Holds |
+| --- | --- |
+| 48 | the sample at which a pixel stops and keeps what it knows. Its state follows the film: 37 words in a plain one, 46 or, with layers, 86 in a wide one |
+| 49 to 52 | left, top, width and height of the part |
+| 53 to 55 | adaptive error, fewest samples and filter of a plain scene |
+| 56 | how many lights are enough for a tree |
 
 ## Wide scenes on the GPU
 
@@ -277,7 +315,8 @@ A scene is a draft, `d = vectors(worldwide.rows)`, that the functions below fill
 | `tracewide.shoot(w, open, close, plan, plate, wide, high, jobs)`, `develop(mut c, film, plan, jobs)` | the raw film, and the denoiser |
 | `tracetime.record`, `start`, `add`, `finish` | pictures that share the light of earlier frames |
 | `tracewindow.open(radius, loops, frame, ns, fps, durationNs, cuts)`, `wants`, `raw`, `center`, `close`, `forget`, `merged` | frames that share their light, for the runner of a film |
-| `traceaov.wanted`, `render`, `plate`, `save` | auxiliary outputs |
+| `traceaov.wanted`, `render`, `plate`, `save` | auxiliary outputs. `tracelayers` has the names, colors and files without a scene |
+| `tracecontrol` | switches, parts, steps, stops, times and outputs for the runner, see above |
 | `tracereveal.wave(pass, center, radius)`, `render(mut c, w, open, close, plan, wave, jobs)`, `over(mut c, w, plan, film, wave, jobs)` | a wave that shows wires, clay, normals, albedo, roughness or depth |
 | `tracecrew.open`, `count`, `row`, `close`, `gather` | share rows of any picture between processes |
 | `camera.view(eye, target, degrees, focus, radius)`, `camera.roll(mut cam, degrees)` | a camera from an angle, and its bank |

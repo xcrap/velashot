@@ -1,0 +1,168 @@
+// The switches of the renderer that upstream reads from the environment, for finding out why
+// a picture is noisy or slow without a change to the film. Ports the readers of
+// src/gpu/pathtrace_overrides.h and src/gpu/light_tree.h, the choice of layers in
+// src/mac/pathtrace_aov_mac.m, and src/host/capture/render_resume_env.blood.
+//
+//   BLOODSHOT_SPP              1 to 1024   samples of a pixel, the same as --spp
+//   BLOODSHOT_BOUNCES          1 to 32
+//   BLOODSHOT_ADAPTIVE_ERROR   0 to 0.5
+//   BLOODSHOT_FILTER_GLOSSY    0 to 10
+//   BLOODSHOT_LIGHT_TREE       auto, 0 or 1
+//   BLOODSHOT_DENOISE          oidn, or 0 to 6 passes of our own denoiser
+//   BLOODSHOT_AOV_DIR          a folder for the parts of every 3D picture, the same as --aov-dir
+//   BLOODSHOT_AOV              their names, the same as --aov
+//   BLOODSHOT_GPU_INFO         any value: how long each part of a picture took
+//
+// An empty value counts as none, as upstream.
+import decimal
+import exr
+import host
+import tracelayers
+import tracecontrol
+
+// Words of a set of switches. ADAPTIVE and GLOSSY hold the bits of a number plus one, and
+// the others are 0 without a switch.
+const SPP = 0
+const BOUNCES = 1
+const ADAPTIVE = 2
+const GLOSSY = 3
+const TREE = 4      // 1 off, 2 on, 3 as many lights as it takes
+const DENOISE = 5   // The passes plus one
+const LAYERS = 6
+const INFO = 7
+const WORDS = 8
+
+fn whole(name: string, low: u64, high: u64) -> Result<u64> {
+    raw = host.setting(name)
+    if raw == "" { return success(0) }
+    n = 0
+    good = true
+    for i in 0..raw.len {
+        if raw[i] < '0' || raw[i] > '9' { good = false }
+        if good && n <= high { n = n * 10 + raw[i] - '0' }
+    }
+    if !good || n < low || n > high { return failure(name + " must be an integer in " + text(low) + "..=" + text(high)) }
+    return success(n)
+}
+
+// The bits of a number plus one, or 0 without a setting. Upstream reads 32-bit numbers.
+fn real(name: string, high: f64, range: string) -> Result<u64> {
+    raw = host.setting(name)
+    if raw == "" { return success(0) }
+    why = name + " must be a finite number in " + range
+    n = decimal.read(raw, 0, raw.len)
+    if !n.ok || !(n.value > -1.0e38 && n.value < 1.0e38) { return failure(why) }
+    x = exr.fromSingle(exr.single(n.value))
+    if !(x >= 0.0 && x <= high) { return failure(why) }
+    // -0 becomes 0.
+    return success(floatBits(x + 0.0) + 1)
+}
+
+// Read all of them. A wrong value is an error even in a film without a 3D scene, where
+// upstream never looks at it.
+fn read(mut s: u64[]) -> Result {
+    s[SPP] = whole("BLOODSHOT_SPP", 1, 1024)?
+    s[BOUNCES] = whole("BLOODSHOT_BOUNCES", 1, 32)?
+    s[ADAPTIVE] = real("BLOODSHOT_ADAPTIVE_ERROR", 0.5, "0..=0.5")?
+    s[GLOSSY] = real("BLOODSHOT_FILTER_GLOSSY", 10.0, "0..=10")?
+    raw = host.setting("BLOODSHOT_LIGHT_TREE")
+    s[TREE] = 0
+    if raw == "0" { s[TREE] = 1 } else if raw == "1" { s[TREE] = 2 } else if raw == "auto" { s[TREE] = 3 } else if raw != "" { return failure("BLOODSHOT_LIGHT_TREE must be auto, 0, or 1") }
+    raw = host.setting("BLOODSHOT_DENOISE")
+    s[DENOISE] = 0
+    if raw.len == 1 { if raw[0] >= '0' && raw[0] <= '6' { s[DENOISE] = raw[0] - '0' + 1 } }
+    s[INFO] = 0
+    if host.setting("BLOODSHOT_GPU_INFO") != "" { s[INFO] = 1 }
+    return success("")
+}
+
+// Hand them to the renderer.
+fn apply(s: u64[]) {
+    tracecontrol.asIs()
+    if s[BOUNCES] > 0 { tracecontrol.bounces(s[BOUNCES]) }
+    if s[ADAPTIVE] > 0 { tracecontrol.adaptive(fromBits(s[ADAPTIVE] - 1)) }
+    if s[GLOSSY] > 0 { tracecontrol.glossy(fromBits(s[GLOSSY] - 1)) }
+    if s[TREE] > 0 { tracecontrol.tree(s[TREE] - 1) }
+    if s[DENOISE] > 0 { tracecontrol.denoise(s[DENOISE] - 1) }
+}
+
+// The layers that this run writes, or 0. A folder or names from the command line go before
+// the settings. Both end up in the settings, where the renderer and other processes find
+// them. The names of a command line start with a comma.
+fn aov(folder: string, list: string) -> Result<u64> {
+    dir = host.setting("BLOODSHOT_AOV_DIR")
+    who = "BLOODSHOT_AOV_DIR"
+    listed = list != ""
+    if folder != "" {
+        dir = folder
+        who = "--aov-dir"
+    }
+    if dir == "" {
+        if listed { return failure("--aov needs --aov-dir or --stills") }
+        return success(0)
+    }
+    if dir.len >= 4032 { return failure(who + " path is too long") }
+    size = dir.len
+    while size > 1 && dir[size - 1] == '/' { size = size - 1 }
+    cut = slice(dir, 0, size)
+    dir = cut.value
+    names = host.setting("BLOODSHOT_AOV")
+    if listed { names = list }
+    passes = tracelayers.wanted(names)
+    if !passes.ok {
+        // "unknown pass 'x' (expected …)"
+        why = passes.error
+        rest = slice(why, 12, why.len)
+        if listed { return failure("unknown --aov channel" + rest.value) }
+        return failure("unknown BLOODSHOT_AOV channel" + rest.value)
+    }
+    if !host.isFolder(dir) {
+        if host.exists(dir) { return failure(who + " is not a directory") }
+        if host.hostMakeDir(dir) == 0 { return failure("creating " + who + ": cannot create " + dir) }
+    }
+    host.putSetting("BLOODSHOT_AOV_DIR", dir)
+    if listed { host.putSetting("BLOODSHOT_AOV", names) }
+    return passes
+}
+
+// The settings that change a picture and are not among the flags of a film, for the key of
+// --resume: a JSON object in the order of upstream's list, or nothing.
+fn mark() -> string {
+    all = stringVector()
+    push(mut all, "BLOODSHOT_ADAPTIVE_ERROR")
+    push(mut all, "BLOODSHOT_AOV")
+    push(mut all, "BLOODSHOT_BOUNCES")
+    push(mut all, "BLOODSHOT_DENOISE")
+    push(mut all, "BLOODSHOT_DENOISE_AUX")
+    push(mut all, "BLOODSHOT_DENOISE_F32")
+    push(mut all, "BLOODSHOT_DENOISE_QUALITY")
+    push(mut all, "BLOODSHOT_FILTER_GLOSSY")
+    push(mut all, "BLOODSHOT_LIGHT_TREE")
+    s = ""
+    for one in all {
+        value = host.setting(one)
+        if value != "" {
+            if s != "" { s = s + "," }
+            s = s + "\"" + one + "\":" + jsonQuote(value)
+        }
+    }
+    if s == "" { return "" }
+    return "{" + s + "}"
+}
+
+// ---- Times ----
+
+fn tenth(ns: u64) -> string {
+    n = (ns + 50000) / 100000
+    return text(n / 10) + "." + text(n % 10)
+}
+
+// How long the parts of one picture took: those of the renderer, and what else the painter did.
+fn times(frame: u64, painted: u64) -> string {
+    t = tracecontrol.times()
+    inside = t[0] + t[1] + t[2] + t[3] + t[4]
+    rest = 0
+    if painted > inside { rest = painted - inside }
+    s = "stages: f" + text(frame) + " plan_ms=" + tenth(t[0]) + " trace_ms=" + tenth(t[1]) + " merge_ms=" + tenth(t[2])
+    return s + " denoise_ms=" + tenth(t[3]) + " overlay_ms=" + tenth(t[4]) + " paint_ms=" + tenth(rest) + " total_ms=" + tenth(painted)
+}

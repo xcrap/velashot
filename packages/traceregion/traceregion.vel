@@ -1,0 +1,364 @@
+// Which pixels of a picture have to be traced when only a part of it is wanted, and what
+// that leaves out of date. Ports the projection, `resolve_object_rect`,
+// `capture_session_snapshot`, `session_stale_reasons` and the scene's part of
+// `plan_render` of src/host/commands/session_region.blood and session.blood.
+//
+// The renderers ask `find` once for each 3D scene, with the finished plan. What the
+// runner wants waits in packages/tracecontrol.
+import material
+import num
+import tracecontrol
+import tracemerge
+import traceplan
+import vec
+import worldcast
+import worldwide
+
+struct Area {
+    left: u64
+    top: u64
+    wide: u64          // 0 for all of the picture
+    high: u64
+}
+
+fn all() -> Area {
+    return Area(0, 0, 0, 0)
+}
+
+// ---- Boxes on the picture ----
+
+// Words of a box: what is known, then left, top, right and bottom.
+const boxSize = 5
+const absent = 0          // Nothing is known, or there is no such object
+const visible = 1
+const outside = 2
+const crosses = 3
+const unknown = 4
+
+const near = 0.0001       // SESSION_NEAR_Z
+
+fn real(o: u64[], at: u64) -> f64 {
+    return fromBits(o[at])
+}
+
+// The box around eight corners as the camera at word `cam` of the plan sees them, with
+// the blur of its lens. `corners` holds them in the world. Ports ProjectionLens.project_box.
+fn project(o: u64[], cam: u64, corners: u64[], mut out: u64[], to: u64) {
+    wide = f64(o[traceplan.width])
+    high = f64(o[traceplan.height])
+    eye = vec.load(o, cam)
+    slope = real(o, cam + 13)
+    focus = real(o, cam + 12)
+    lens = real(o, cam + 14)
+    x0 = 1.0e300
+    y0 = 1.0e300
+    x1 = -1.0e300
+    y1 = -1.0e300
+    front = 0
+    for i in 0..5 { out[to + i] = 0 }
+    for i in 0..8 {
+        d = vec.sub(vec.load(corners, i * 3), eye)
+        z = vec.dot(d, vec.load(o, cam + 9))
+        if !(z > -1.0e300 && z < 1.0e300) {
+            out[to] = unknown
+            return
+        }
+        if z > near {
+            front = front + 1
+            k = high * 0.5 / (z * slope)
+            x = wide * 0.5 + vec.dot(d, vec.load(o, cam + 3)) * k
+            y = high * 0.5 - vec.dot(d, vec.load(o, cam + 6)) * k
+            blur = 0.0
+            if lens > 0.0 && focus > near { blur = num.min(num.ceil(lens * num.abs(z - focus) / (z * focus * slope) * high * 0.5), num.max(wide, high)) }
+            x0 = num.min(x0, x - blur)
+            y0 = num.min(y0, y - blur)
+            x1 = num.max(x1, x + blur)
+            y1 = num.max(y1, y + blur)
+        }
+    }
+    out[to] = outside
+    if front == 0 { return }
+    if front < 8 {
+        out[to] = crosses
+        return
+    }
+    if x1 <= 0.0 || y1 <= 0.0 || x0 >= wide || y0 >= high { return }
+    left = u64(num.max(0.0, num.floor(x0)))
+    top = u64(num.max(0.0, num.floor(y0)))
+    right = u64(num.min(wide, num.ceil(x1)))
+    bottom = u64(num.min(high, num.ceil(y1)))
+    if right <= left || bottom <= top { return }
+    out[to] = visible
+    out[to + 1] = left
+    out[to + 2] = top
+    out[to + 3] = right
+    out[to + 4] = bottom
+}
+
+// Take the box at `from` of `b` into the one at `to`. Ports ObjectBounds.merge.
+fn merge(mut out: u64[], to: u64, b: u64[], from: u64) {
+    if out[to] == absent || b[from] == absent {
+        if out[to] == absent { for i in 0..boxSize { out[to + i] = b[from + i] } }
+        return
+    }
+    if out[to] == crosses || b[from] == crosses {
+        out[to] = crosses
+        return
+    }
+    if out[to] == unknown || b[from] == unknown {
+        out[to] = unknown
+        return
+    }
+    if b[from] == outside { return }
+    if out[to] == outside {
+        for i in 0..boxSize { out[to + i] = b[from + i] }
+        return
+    }
+    for i in 1..3 { if b[from + i] < out[to + i] { out[to + i] = b[from + i] } }
+    for i in 3..5 { if b[from + i] > out[to + i] { out[to + i] = b[from + i] } }
+}
+
+fn empty(mut b: u64[], at: u64) {
+    for k in 0..3 {
+        b[at + k] = floatBits(1.0e300)
+        b[at + 3 + k] = floatBits(-1.0e300)
+    }
+}
+
+fn stretch(mut b: u64[], at: u64, x: f64, y: f64, z: f64) {
+    b[at] = floatBits(num.min(real(b, at), x))
+    b[at + 1] = floatBits(num.min(real(b, at + 1), y))
+    b[at + 2] = floatBits(num.min(real(b, at + 2), z))
+    b[at + 3] = floatBits(num.max(real(b, at + 3), x))
+    b[at + 4] = floatBits(num.max(real(b, at + 4), y))
+    b[at + 5] = floatBits(num.max(real(b, at + 5), z))
+}
+
+fn corner(b: u64[], at: u64, i: u64) -> vec.V3 {
+    return vec.V3(real(b, at + i % 2 * 3), real(b, at + 1 + i / 2 % 2 * 3), real(b, at + 2 + i / 4 * 3))
+}
+
+// ---- The objects of a scene ----
+
+fn countOf(w: u64[]) -> u64 {
+    if w[13] != 0 { return w[15] }
+    return w[5]
+}
+
+// Boxes of all objects on the picture, `boxSize` words each, while the shutter is open.
+fn boxes(w: u64[], o: u64[]) -> u64[] {
+    n = countOf(w)
+    out = array(n * boxSize)
+    // Bounds of what stands in the world as it is, once when the shutter opens and once
+    // when it closes.
+    still = array(n * 12)
+    for i in 0..n * 2 { empty(mut still, i * 6) }
+    base = 64
+    if w[13] == 0 { base = w[0] }
+    for i in 0..w[1] {
+        at = base + i * 20
+        id = w[at + 18]
+        moving = false
+        if w[13] != 0 {
+            id = w[at + 19]
+            if w[9] != 0 { moving = w[w[9] + i * w[16] + worldwide.extraBits] & worldwide.hasSweep != 0 }
+        }
+        if id < n {
+            for k in 0..3 {
+                p = vec.load(w, at + k * 3)
+                stretch(mut still, id * 12, p.x, p.y, p.z)
+                if moving { p = vec.load(w, w[9] + i * w[16] + worldwide.extraClose + k * 3) }
+                stretch(mut still, id * 12 + 6, p.x, p.y, p.z)
+            }
+        }
+    }
+    corners = array(24)
+    one = array(boxSize)
+    own = array(6)
+    for id in 0..n {
+        kind = 0
+        rec = 0
+        if w[13] != 0 {
+            rec = w[14] + id * worldwide.objectSize
+            kind = w[rec + worldwide.objectKind]
+            // Nothing that the camera sees.
+            if w[rec + worldwide.objectMask] & worldwide.primary == 0 {
+                out[id * boxSize] = outside
+                continue
+            }
+        }
+        if kind == 0 {
+            if real(still, id * 12) > real(still, id * 12 + 3) { continue }
+            for side in 0..2 {
+                for i in 0..8 { vec.store(mut corners, i * 3, corner(still, id * 12 + side * 6, i)) }
+                project(o, traceplan.openCamera + side * 16, corners, mut one, 0)
+                merge(mut out, id * boxSize, one, 0)
+            }
+            continue
+        }
+        // The two halves of its tree hold all of it, also what moves by itself.
+        root = w[rec + worldwide.objectRoot]
+        empty(mut own, 0)
+        for side in 0..2 {
+            at = root + side * 6
+            if real(w, at) <= real(w, at + 1) {
+                stretch(mut own, 0, real(w, at), real(w, at + 2), real(w, at + 4))
+                stretch(mut own, 0, real(w, at + 1), real(w, at + 3), real(w, at + 5))
+            }
+        }
+        if real(own, 0) > real(own, 3) { continue }
+        // Upstream looks at the two ends. A turn has more poses in between, and there the
+        // camera may be anywhere on its way.
+        keys = w[rec + worldwide.objectKeys]
+        if keys < 2 { keys = 2 }
+        for key in 0..keys {
+            for i in 0..8 { vec.store(mut corners, i * 3, worldcast.outward(w, id, corner(own, 0, i), f64(key) / f64(keys - 1))) }
+            for side in 0..2 {
+                if keys > 2 || side == key {
+                    project(o, traceplan.openCamera + side * 16, corners, mut one, 0)
+                    merge(mut out, id * boxSize, one, 0)
+                }
+            }
+        }
+    }
+    return move out
+}
+
+// ---- What a picture was made of ----
+
+// The words kept for each scene, before the boxes.
+const head = 8
+const cameraAt = 0
+const shapeAt = 1
+const lightAt = 2
+const glassAt = 3         // 1 with glass, thin sheets or caustics
+const lensAt = 4          // 1 when a lens tilts, shifts or squeezes
+
+fn shifted(o: u64[]) -> bool {
+    if o[traceplan.marked] == 0 { return false }
+    if real(o, traceplan.squeeze) != 1.0 { return true }
+    for i in 0..4 { if real(o, traceplan.tiltX + i) != 0.0 { return true } }
+    return false
+}
+
+fn witness(w: u64[], o: u64[]) -> u64[] {
+    b = boxes(w, o)
+    s = array(head + b.len)
+    for i in 0..b.len { s[head + i] = b[i] }
+    wideOne = w[13] != 0
+    s[cameraAt] = tracemerge.digest(1, o, traceplan.openCamera, 32)
+    s[lightAt] = tracemerge.digest(3, o, traceplan.sky, 3)
+    if wideOne {
+        s[cameraAt] = tracemerge.digest(s[cameraAt], o, traceplan.blades, 8)
+        s[shapeAt] = tracemerge.digest(2, w, 64, w[4] - 64)
+        s[shapeAt] = tracemerge.digest(s[shapeAt], w, w[27], w[28] * worldwide.paneSize)
+        h = tracemerge.digest(s[lightAt], o, traceplan.zenith, 4)
+        h = tracemerge.digest(h, o, traceplan.fogDensity, 40)
+        h = tracemerge.digest(h, w, w[17], w[11] - w[17])
+        if w[24] != 0 { h = tracemerge.digest(h, w, w[24], w[25] - w[24]) }
+        h = tracemerge.digest(h, w, w[25], w[27] - w[25])
+        if w[29] != 0 { h = tracemerge.digest(h, w, w[29], clearOr(w, w[29])) }
+        if w[31] != 0 { h = tracemerge.digest(h, w, w[30], w[31] * worldwide.clearSize) }
+        s[lightAt] = h
+        if w[13] & (worldwide.hasGlass | worldwide.hasPanes) != 0 || o[traceplan.photons] != 0 || o[traceplan.splitGlass] != 0 { s[glassAt] = 1 }
+        if shifted(o) { s[lensAt] = 1 }
+    } else {
+        s[shapeAt] = tracemerge.digest(2, w, w[0], w[1] * 20)
+        s[lightAt] = tracemerge.digest(s[lightAt], w, w[6], w[7] * 16)
+    }
+    size = w[10]
+    if !wideOne { size = 16 }
+    for i in 0..w[5] { s[lightAt] = tracemerge.digest(s[lightAt], w, w[4] + i * size + material.emission, 3) }
+    return move s
+}
+
+// How many words of a fire at `at` are its own: up to the boxes behind it, or none
+// known, when its first sixteen have to do.
+fn clearOr(w: u64[], at: u64) -> u64 {
+    if w[30] > at { return w[30] - at }
+    return 16
+}
+
+// ---- The part ----
+
+// The pixels that the renderer has to trace in this scene. Call it once for each scene.
+// With `watch` it also remembers the scene for the next picture.
+fn find(w: u64[], o: u64[]) -> Area {
+    scene = tracecontrol.next()
+    mode = tracecontrol.mode()
+    if mode == 0 && !tracecontrol.watching() { return all() }
+    if !tracecontrol.fits(o[traceplan.width], o[traceplan.height]) {
+        // A scene in a corner of the film. It is traced whole.
+        if mode == 1 { asked() }
+        return all()
+    }
+    if mode == 0 {
+        now = witness(w, o)
+        tracecontrol.remember(scene, now)
+        return all()
+    }
+    if o[traceplan.bounces] > 1 { tracecontrol.mark(tracecontrol.indirect) }
+    if o[traceplan.marked] != 0 { if o[traceplan.probeTurns] > 0 { tracecontrol.mark(tracecontrol.indirect) } }
+    if mode == 1 && !tracecontrol.watching() { return asked() }
+    now = witness(w, o)
+    id = tracecontrol.asked(0)
+    b = array(boxSize)
+    if id < countOf(w) { for i in 0..boxSize { b[i] = now[head + id * boxSize + i] } }
+    if now[glassAt] != 0 { tracecontrol.mark(tracecontrol.glassy) }
+    lens = now[lensAt] != 0
+    if tracecontrol.watching() {
+        past = tracecontrol.before(scene)
+        tracecontrol.remember(scene, now)
+        if past.len < head {
+            tracecontrol.everything(tracecontrol.lostFrame)
+            return all()
+        }
+        if past[cameraAt] != now[cameraAt] {
+            tracecontrol.everything(tracecontrol.movedCamera)
+            return all()
+        }
+        if past[shapeAt] != now[shapeAt] { tracecontrol.mark(tracecontrol.moved) }
+        if past[lightAt] != now[lightAt] { tracecontrol.mark(tracecontrol.relit) }
+        if past[glassAt] != 0 { tracecontrol.mark(tracecontrol.glassy) }
+        if past[lensAt] != 0 { lens = true }
+        if head + (id + 1) * boxSize <= past.len { merge(mut b, 0, past, head + id * boxSize) }
+    }
+    if tracecontrol.gaveUp() { return all() }
+    if mode == 1 { return asked() }
+    if lens { return give(tracecontrol.shiftedLens) }
+    if b[0] == absent { return give(tracecontrol.lostObject) }
+    if b[0] == outside { return give(tracecontrol.offscreen) }
+    if b[0] == crosses { return give(tracecontrol.crossesNear) }
+    if b[0] == unknown { return give(tracecontrol.unbound) }
+    pad = tracecontrol.asked(1)
+    left = 0
+    top = 0
+    if b[1] > pad { left = b[1] - pad }
+    if b[2] > pad { top = b[2] - pad }
+    return grown(left, top, b[3] + pad, b[4] + pad)
+}
+
+fn give(reason: u64) -> Area {
+    tracecontrol.everything(reason)
+    return all()
+}
+
+fn asked() -> Area {
+    if tracecontrol.gaveUp() { return all() }
+    return grown(tracecontrol.asked(0), tracecontrol.asked(1), tracecontrol.asked(0) + tracecontrol.asked(2), tracecontrol.asked(1) + tracecontrol.asked(3))
+}
+
+// Take pixels into the part of this picture. All its paintings trace the same, once
+// `look` has seen each of them.
+fn grown(left: u64, top: u64, right: u64, bottom: u64) -> Area {
+    wide = tracecontrol.frame(0)
+    high = tracecontrol.frame(1)
+    r = right
+    if r > wide { r = wide }
+    s = bottom
+    if s > high { s = high }
+    tracecontrol.grow(left, top, r, s)
+    b = tracecontrol.box()
+    if b[2] == wide && b[3] == high { return give(tracecontrol.covers) }
+    return Area(b[0], b[1], b[2], b[3])
+}

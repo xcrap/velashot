@@ -32,7 +32,7 @@ Paths are below `src/`.
 | seq_render.blood | replaced: `seq` holds the sounds, and the `sound` function of a film plays them with `sfx` and `mix.addVoice` |
 | cinema_packet.blood | done by the `look` agent in `gradelook.params` |
 | shot_install.blood | belongs to `scene/assembly`, which the `tracer` agent ports |
-| verify_scene.blood | done: `--lint` with `capturerecord` and `capturelint`, on the rules of `verify` and `verifyaudio` |
+| verify_scene.blood, and the check at the start of render_loop.blood and render_resume.blood | done: `--render` and `--lint` with `capturerecord` and `capturelint`, on the rules of `verify` and `verifyaudio` |
 
 ### host/io
 
@@ -86,7 +86,7 @@ Paths are below `src/`.
 | plate_wire*.h and project/plate/plate_wire*.blood | `medialive`. The other files of `project/plate` are `platelive`, `platefreeze` and more of the `media` agent |
 | linear_camera | `videoin.readScene`, and `projecthostlinear` for the checks |
 | linear_writer | `encode`, ProRes 4444. Pixels go in as 16 bits, not as Y416 |
-| linear_render, linear_stack | not here: they belong to the renderer of projects, `projectrender*` |
+| linear_render, linear_stack | done elsewhere: `projecthostlinear`, `projectrenderlinear` and `projectlineardisplay`, see [linearview.md](linearview.md) |
 | linear_optical | `gradelens.scatter` |
 | plane_track, surface_track, cylinder_track, track_recovery | `mediaplane`, `mediasurface`, `mediacylinder`, `mediarecovery` |
 | project_os | `files.m` with `mediafolder`, `picture.jpeg`, `picture.profile709`, `text.m` with `font` |
@@ -107,16 +107,15 @@ Paths are below `src/`.
 | pathtrace_svgf, _resolve | `trace` and `tracetime`, as in the shared filters |
 | pathtrace_groom, _leaf, _spheres* | `worldgroom`, `organicleaf`, `worldcast` |
 | pathtrace_pyro, _fire*, _fluid, _plume*, _aether, _aether_trace, _cryo | `pyrofire`, `pyroflame`, `pyrobed`, `pyroair`, `pyroflare`, `pyrofield`, `tracefire` |
+| pathtrace_sparse*, pathtrace_impact*, pathtrace_aether_r5, `Plume3D.impact` | `tracesmokebrick`, `tracesmokespray`, `tracesmokeburst`, `tracesmokeshot`, `tracesmokeorder`, see [matter.md](matter.md) |
 
 Not ported anywhere, so far as the code shows:
 
 | Upstream file | Why |
 | --- | --- |
-| mac/pathtrace_oidn_mac.m | loads Intel's denoiser when it is installed. `trace` has its own filter |
+| mac/pathtrace_oidn_mac.m | done: `BLOODSHOT_DENOISE=oidn` on `oidn` and native/mac/gpu_oidn.m, see [oidn.md](oidn.md) |
 | mac/pathtrace_ser_mac.m, the strips | sort rays and cut frames for the GPU. No picture depends on them |
 | mac/pathtrace_chart_mac.m | an instrument for upstream's own tests |
-| mac/pathtrace_sparse*, pathtrace_impact*, `Plume3D.impact` | an experimental solver that also needs recordings from a script outside `src`. `pyroair` refuses such a plume |
-| mac/pathtrace_aether_r5_mac.m | a faster guess at scattered light in smoke. `pyro` only has its name, `NeumannP1` |
 
 ## Command line
 
@@ -134,9 +133,12 @@ Not ported anywhere, so far as the code shows:
 | `--export-glb FILE.glb` | The 3D scene at `--at` for other programs, with `--set` and `--json`. Needs `./velashot run`, because `captureglb` writes the file in a program of its own |
 | `--stills DIR --json` | One line of JSON instead of text: the time to open the film, and for each picture its frame, the time to paint and the time to write it in nanoseconds. `proof_slice --trace` prints them |
 | `--lint` | Check every frame and the mix. Status 0 when clean, 1 with findings. With `--json`, `--fail-fast`, `--no-audio`, `--loop`, `--from`, `--to`, `--beat`, `--chunk`. The same as `./velashot verify FILM` |
+| `--lint --no-pixels` | Only what comes before a render: the 2D rules, the 3D scenes and the sound, at the size and rate of the render, without painting. Status 1 with a finding. For a farm, which checks once and not on every Mac |
+| `--no-verify` | `--render` without that check. The preset `previs` has it too |
 | `--scout` | Where the marks of `film.subject` are, with `--from` and `--to`, as JSON |
 | `--around NAME`, `--pad TIME` | With `--render` or `--strip`: the action of `film.action`, and a margin |
 | `--trace-detail 1` or `2` | 2 paints the picture at twice the size and averages four pixels to one in linear light, before `finish`. It takes about four times as long. Not in the preview or a viewer |
+| `--aov-dir DIR`, `--aov NAMES` | The parts of every 3D picture as linear EXR files, `DIR/f12_albedo.exr` and so on. See "Layers of a 3D picture" |
 | `--no-dither` | Movies without the noise that hides steps in smooth colors. Stills never have it |
 | `--match-render` | `--still` at the time of the frame. Without it, `--still` and `--crop` draw the exact time of `--at`, as in 106ms, also between two frames. `--stills` always takes the frame |
 | `--temporal-merge 0`, `1` or `2` | Adds the samples of one or two frames on each side, moved to where their surfaces are now, before the denoiser. It keeps to the cuts and whips of the film, and `--loop` goes on from the last frame to the first. One process paints all frames with all `--jobs`. A film without a 3D scene gets slower and a note that nothing changed. Not in the preview or a viewer |
@@ -153,6 +155,18 @@ Not ported anywhere, so far as the code shows:
 | `--take-source WxH FILE` | For another program: one frame for every line of JSON on standard input |
 | `--session` | Stay open: a line of JSON in and one out, for `params`, `set`, `undo`, `render` and `quit`, as `commandssession` describes. The scene is built again only when a picture needs other parameters |
 | `--view-worker WxH FILE` | Stay open for a viewer, as `worker` describes: `info`, `render` with a turned camera, `select`, `pick`, `export_glb` and `quit`. `workerchild` starts it |
+
+| Setting | Values | Meaning |
+| --- | --- | --- |
+| `BLOODSHOT_SPP` | 1 to 1024 | Samples of a pixel, unless `--spp` says so |
+| `BLOODSHOT_BOUNCES` | 1 to 32 | Bounces of a path |
+| `BLOODSHOT_ADAPTIVE_ERROR` | 0 to 0.5 | The error at which a pixel gets no more samples. 0 gives all of them |
+| `BLOODSHOT_FILTER_GLOSSY` | 0 to 10 | Blurs reflections of reflections |
+| `BLOODSHOT_LIGHT_TREE` | `auto`, 0, 1 | Chooses lights through a tree |
+| `BLOODSHOT_DENOISE` | 0 to 6, `oidn` | Passes of our own filter, or Intel's. Without its library the film stops before it builds its scene and names the places where it looked |
+| `BLOODSHOT_GPU_INFO` | any | A line on standard error for each picture: "stages: f12 plan_ms=… trace_ms=… merge_ms=… denoise_ms=… overlay_ms=… paint_ms=… total_ms=…", and one for `finish` |
+
+They go before the numbers of the film and hold for every 3D scene in it. The first six are part of the key of `--resume`. A value out of range is an error with upstream's text, also for a film without a 3D scene, except in `BLOODSHOT_DENOISE`, where upstream ignores it. `filmswitch` reads them and hands them to `tracecontrol`.
 
 | Launcher | Meaning |
 | --- | --- |
@@ -374,6 +388,17 @@ The launcher builds a film only when something changed: a module that it uses, t
 
 `--lint` of a film that uses `packages/stage` runs the 2D rules of `verify` on what the stage draws, at the real size, frame rate and shutter of the film. Then it looks at the pixels at 480x270 for broken values and one-frame pops, and checks the sound with upstream's limits: -24 to -12 LUFS, a true peak of at most -1 dBTP and no clipped sample. Each finding is one line with its time, its frames, the rule, the item and the reason. `--json` prints upstream's report on one line. `groups` in it holds the same lines, and `pixels` the second check. Any other film gets the pixel check and a warning when the mix clips, and a line says that the 2D rules did not run.
 
+`--render` starts with the same rules for its own frames, without looking at pixels, and stops with "pre-render verify failed" and the first finding. No movie file is opened before that. 3D scenes of `packages/tracewide` are checked and not painted, so the check of the five root films takes under a second. The film draws in workers that leave records in `TMPDIR`, and `tools/run.sh lint --check` reads them, so a film needs its checkout: `VELASHOT_ROOT`, or the folder above `.build`. A film without `packages/stage`, `packages/tracewide` and sound has nothing to check. The launcher's list beside the film, `.build/.FILM.parts`, says which packages it has, and without the list everything is drawn once.
+
+**Layers of a 3D picture.** `--aov-dir DIR`, or `BLOODSHOT_AOV_DIR`, has `trace`, `tracewide` and `tracetime` write what they know beside the light: `albedo`, `normal`, `roughness`, `depth`, `diffuse`, `specular` and `id`. `--aov NAMES`, or `BLOODSHOT_AOV`, chooses with commas between the names. Scenes of `tracewide` also have `volume`, `sky`, `transmittance`, `matte`, `group0` to `group7`, `position` and `motion`, and `light_groups` means all eight groups. `velashot measure aov-sheet DIR 12 OUT.png` shows them on one page.
+
+- With `--stills DIR --aov NAMES` they go beside the pictures, for the farm. A program that names layers waits for them, so stills with `--aov` end with status 1 when a frame lacks one, and `--resume` paints a frame again that does. Without `--aov`, and in movies, a frame leaves out what it cannot give, because a title card has no 3D scene.
+- The picture is the same to the bit. With `--gpu`, without a denoiser or with `--temporal-merge` the scene is traced a second time for them.
+- A frame with several shutter samples writes the layers of its last one. With `--trace-detail 2` they have twice the size of the picture. Scenes without passes of the denoiser have no `diffuse` and `specular`, as upstream.
+- Not in a window, a viewer or `--lint`, and `--aov` not with `--views`.
+
+`film.rate()` gives the frame rate of the run, for painters whose motion counts frames, such as `kitcode.show`. With a fixed 60 in its place, a draft at 30 frames a second lets go of the pixel grid too fast, which the rules find.
+
 A film says where it means a hard cut with `film.hardCut(mut notes, ms)` or `film.hardCutAt(mut notes, "parameter")`, and a move too fast to follow with `film.whip(mut notes, from, to)`. Call them in `controls`. Without them, everything that changes at a cut counts as a pop. `--lint` reads them, and so does the shutter: the taps of a frame stay inside its shot, as in upstream's `shot_window.blood`, and the automatic number of taps does not look at frames of another shot. A painter that blurs by itself, with one tap, has to look after its cuts itself.
 
 What a stage leaves for the rules is described in `capturerecord`. `stage.base` and `stagelens.showBy` call it, so films that call `stage.base` and `stage.top` themselves are recorded too. Every worker writes a file of its own below `.build/pick`, and the launcher removes them. When a frame shows several stages, each one is checked as a film of its own, in the order in which they are drawn.
@@ -431,7 +456,7 @@ A film that draws a live stream opens it without asking anybody. Drawing asks th
 
 ## Tests
 
-`./velashot test host film filmtyped filmcuts filmscout published`, then `casesresume casesencode casesshutter`, then `capture capturescout capturegolden capturepick videoin videoincolor mediacopy`, then `launcher capturelayout capturelint captureflags captureglb filmfinish filmmerge medialive mediastream`, then `mediaexr mediafolder mediacache mediamaterial mediaplane mediasurface mediacylinder mediarecovery`, then `encode exr picture preview previewcamera viewer`. The launcher runs 6 tests at the same time. `VELASHOT_TEST_JOBS` changes that.
+`./velashot test host film filmtyped filmcuts filmscout filmverify filmswitch published`, then `casesresume casesencode casesshutter`, then `capture capturescout capturegolden capturepick videoin videoincolor mediacopy`, then `launcher capturelayout capturelint captureflags captureglb filmfinish filmmerge medialive mediastream`, then `mediaexr mediafolder mediacache mediamaterial mediaplane mediasurface mediacylinder mediarecovery`, then `encode exr picture preview previewcamera viewer`. The launcher runs 6 tests at the same time. `VELASHOT_TEST_JOBS` changes that.
 
 ## Checked
 
