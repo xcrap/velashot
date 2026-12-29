@@ -1,0 +1,405 @@
+// Keeps thin sheets of liquid whole by splitting and merging particles (Ando
+// and Tsuruno 2011), and keeps the band of particles under the surface full
+// (Ferstl et al. 2016). Ports Bloodshot's sim/liquid/sheets in doubles.
+import liquid
+import liquidgrid
+import num
+import vec
+
+// What a pass did.
+struct Work {
+    added: u64
+    removed: u64
+}
+
+// The eigenvalues of a symmetric matrix, the smallest first.
+struct Three {
+    low: f64
+    mid: f64
+    high: f64
+}
+
+fn ordered(x: f64, y: f64, z: f64) -> Three {
+    return Three(num.min(x, num.min(y, z)), num.max(num.min(x, y), num.min(num.max(x, y), z)), num.max(x, num.max(y, z)))
+}
+
+// Smith's closed form (1961) for the matrix xx xy xz / xy yy yz / xz yz zz.
+fn eigenvalues(xx: f64, xy: f64, xz: f64, yy: f64, yz: f64, zz: f64) -> Three {
+    off = xy * xy + xz * xz + yz * yz
+    if off <= 1.0e-30 { return ordered(xx, yy, zz) }
+    q = (xx + yy + zz) / 3.0
+    a = xx - q
+    b = yy - q
+    c = zz - q
+    p = sqrt((a * a + b * b + c * c + 2.0 * off) / 6.0)
+    if p <= 1.0e-30 { return Three(q, q, q) }
+    a = a / p
+    b = b / p
+    c = c / p
+    d = xy / p
+    e = xz / p
+    f = yz / p
+    r = 0.5 * (a * (b * c - f * f) - d * (d * c - f * e) + e * (d * f - b * e))
+    turn = 0.0
+    if r <= -1.0 {
+        turn = num.pi() / 3.0
+    } else if r < 1.0 {
+        turn = num.acos(r) / 3.0
+    }
+    high = q + 2.0 * p * num.cos(turn)
+    low = q + 2.0 * p * num.cos(turn + 2.0943951023931953)
+    return ordered(low, 3.0 * q - low - high, high)
+}
+
+// The particles of every cell: n + 1 starts, a spare word, the particles in
+// order, then their places in the same order.
+fn buckets(w: vector) -> u64[] {
+    n = w[liquid.cells] * w[liquid.cells + 1] * w[liquid.cells + 2]
+    many = w[liquid.count]
+    out = array(n + 2 + many * 4)
+    for q in 0..many {
+        c = liquid.cellOf(w, liquid.position(w, q))
+        out[c.at + 2] = out[c.at + 2] + 1
+    }
+    // Word c + 1 holds the start of cell c while the list fills, and its end
+    // after that.
+    for c in 1..n + 2 { out[c] = out[c] + out[c - 1] }
+    for q in 0..many {
+        p = liquid.position(w, q)
+        c = liquid.cellOf(w, p)
+        t = out[c.at + 1]
+        out[n + 2 + t] = q
+        vec.store(mut out, n + 2 + many + 3 * t, p)
+        out[c.at + 1] = t + 1
+    }
+    return move out
+}
+
+fn distance2(a: vec.V3, b: vec.V3) -> f64 {
+    return (a.x - b.x) * (a.x - b.x) + (a.y - b.y) * (a.y - b.y) + (a.z - b.z) * (a.z - b.z)
+}
+
+// The box of cells that can hold a point closer than `reach`, at most `steps`
+// cells away.
+struct Around {
+    i0: u64
+    i1: u64
+    j0: u64
+    j1: u64
+    k0: u64
+    k1: u64
+}
+
+fn around(w: vector, p: vec.V3, reach: f64, steps: u64) -> Around {
+    m = liquid.cellOf(w, p)
+    a = liquid.cellOf(w, vec.V3(p.x - reach, p.y - reach, p.z - reach))
+    b = liquid.cellOf(w, vec.V3(p.x + reach, p.y + reach, p.z + reach))
+    out = Around(a.i, b.i, a.j, b.j, a.k, b.k)
+    if a.i + steps < m.i { out.i0 = m.i - steps }
+    if a.j + steps < m.j { out.j0 = m.j - steps }
+    if a.k + steps < m.k { out.k0 = m.k - steps }
+    out.i1 = liquid.least(b.i, m.i + steps) + 1
+    out.j1 = liquid.least(b.j, m.j + steps) + 1
+    out.k1 = liquid.least(b.k, m.k + steps) + 1
+    return out
+}
+
+// Whether a particle, an old one or one of the new ones, is this close.
+fn crowded(w: vector, list: u64[], fresh: vector, p: vec.V3, apart: f64) -> bool {
+    nx = w[liquid.cells]
+    ny = w[liquid.cells + 1]
+    places = nx * ny * w[liquid.cells + 2] + 2 + w[liquid.count]
+    r2 = apart * apart
+    m = around(w, p, apart, 1)
+    for k in m.k0..m.k1 {
+        for j in m.j0..m.j1 {
+            row = (k * ny + j) * nx
+            for t in list[row + m.i0]..list[row + m.i1] {
+                if distance2(vec.load(list, places + 3 * t), p) < r2 { return true }
+            }
+        }
+    }
+    for i in 0..fresh.len / liquid.particleWords {
+        if distance2(liquid.read(fresh, i * liquid.particleWords), p) < r2 { return true }
+    }
+    return false
+}
+
+fn scaleMass(mut w: vector, q: u64, k: f64) {
+    at = liquid.word(w, q) + liquid.particleMass
+    w[at] = floatBits(fromBits(w[at]) * k)
+}
+
+// Fill the gaps of a sheet that stretches, then join pairs that crowd.
+fn preserve(mut w: vector) -> Work {
+    n = w[liquid.count]
+    if n < 2 { return Work(0, 0) }
+    h = fromBits(w[liquid.cellSize])
+    list = buckets(w)
+    fresh = vector()
+    split = num.max(fromBits(w[liquid.splitAt]), 0.3) * h
+    if n < w[liquid.mostParticles] { bridge(mut w, list, mut fresh, split) }
+    joined = 0
+    close = fromBits(w[liquid.mergeAt]) * h
+    if close > 0.0 { joined = join(mut w, list, close) }
+    at = 0
+    while at < fresh.len {
+        to = liquid.append(mut w, liquid.read(fresh, at), liquid.read(fresh, at + liquid.particleSpeed), fromBits(fresh[at + liquid.particleMass]))
+        for i in liquid.particleAffine..liquid.particleMass { w[to + i] = fresh[at + i] }
+        at = at + liquid.particleWords
+    }
+    return Work(fresh.len / liquid.particleWords, joined)
+}
+
+fn bridge(mut w: vector, list: u64[], mut fresh: vector, split: f64) {
+    nx = w[liquid.cells]
+    ny = w[liquid.cells + 1]
+    items = nx * ny * w[liquid.cells + 2] + 2
+    n = w[liquid.count]
+    places = items + n
+    room = w[liquid.mostParticles]
+    h = fromBits(w[liquid.cellSize])
+    reach = num.max(1.6 * h, split * 1.8)
+    r2 = reach * reach
+    steps = liquid.least(u64(num.ceil(reach / h)), 2)
+    near = array(25)
+    for q in 0..n {
+        p = liquid.position(w, q)
+        m = liquid.cellOf(w, p)
+        if n + fresh.len / liquid.particleWords < room && liquid.mass(w, q) >= 0.25 && fromBits(w[w[liquid.levelAt] + m.at]) >= -2.0 * h {
+            found = surrounding(w, list, q, p, reach, steps, mut near)
+            if found >= 3 && found <= 24 {
+                sum = 1.0
+                mx = p.x
+                my = p.y
+                mz = p.z
+                for i in 0..found {
+                    o = vec.load(list, places + 3 * near[i])
+                    weight = 1.0 - distance2(p, o) / r2
+                    sum = sum + weight
+                    mx = mx + weight * o.x
+                    my = my + weight * o.y
+                    mz = mz + weight * o.z
+                }
+                mx = mx / sum
+                my = my / sum
+                mz = mz / sum
+                x = p.x - mx
+                y = p.y - my
+                z = p.z - mz
+                xx = x * x
+                xy = x * y
+                xz = x * z
+                yy = y * y
+                yz = y * z
+                zz = z * z
+                for i in 0..found {
+                    o = vec.load(list, places + 3 * near[i])
+                    weight = 1.0 - distance2(p, o) / r2
+                    x = o.x - mx
+                    y = o.y - my
+                    z = o.z - mz
+                    xx = xx + weight * x * x
+                    xy = xy + weight * x * y
+                    xz = xz + weight * x * z
+                    yy = yy + weight * y * y
+                    yz = yz + weight * y * z
+                    zz = zz + weight * z * z
+                }
+                e = eigenvalues(xx, xy, xz, yy, yz, zz)
+                if e.mid > 1.0e-6 * h * h && e.low < 0.12 * e.mid {
+                    own = 0
+                    for i in 0..found {
+                        if own < 2 && n + fresh.len / liquid.particleWords < room {
+                            if bridgePair(mut w, list, mut fresh, q, list[items + near[i]], split * split, 0.42 * split) { own = own + 1 }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// Collect the entries of the list closer than `reach` to particle q. A sheet
+// has 24 at most, so the search ends at the 25th.
+fn surrounding(w: vector, list: u64[], q: u64, p: vec.V3, reach: f64, steps: u64, mut near: u64[]) -> u64 {
+    nx = w[liquid.cells]
+    ny = w[liquid.cells + 1]
+    items = nx * ny * w[liquid.cells + 2] + 2
+    places = items + w[liquid.count]
+    m = around(w, p, reach, steps)
+    found = 0
+    for k in m.k0..m.k1 {
+        for j in m.j0..m.j1 {
+            row = (k * ny + j) * nx
+            for t in list[row + m.i0]..list[row + m.i1] {
+                x = p.x - fromBits(list[places + 3 * t])
+                y = p.y - fromBits(list[places + 3 * t + 1])
+                z = p.z - fromBits(list[places + 3 * t + 2])
+                if x * x + y * y + z * z < reach * reach && list[items + t] != q {
+                    near[found] = t
+                    found = found + 1
+                    if found == 25 { return found }
+                }
+            }
+        }
+    }
+    return found
+}
+
+// Put a particle in the middle of a pair that is too far apart. It takes a
+// quarter of the mass of both.
+fn bridgePair(mut w: vector, list: u64[], mut fresh: vector, q: u64, other: u64, far2: f64, apart: f64) -> bool {
+    if other <= q || liquid.mass(w, other) < 0.25 { return false }
+    a = liquid.position(w, q)
+    b = liquid.position(w, other)
+    if distance2(a, b) <= far2 { return false }
+    p = vec.mul(vec.add(a, b), 0.5)
+    if liquid.inSolid(w, p) { return false }
+    if liquid.blocker(w, a, b) > 0 || crowded(w, list, fresh, p, apart) { return false }
+    x = liquid.word(w, q)
+    y = liquid.word(w, other)
+    vec.append(mut fresh, p)
+    for i in liquid.particleSpeed..liquid.particleMass { push(mut fresh, floatBits(0.5 * (fromBits(w[x + i]) + fromBits(w[y + i])))) }
+    push(mut fresh, floatBits(0.25 * (liquid.mass(w, q) + liquid.mass(w, other))))
+    scaleMass(mut w, q, 0.75)
+    scaleMass(mut w, other, 0.75)
+    return true
+}
+
+// Join pairs closer than this in cells with more than two particles.
+fn join(mut w: vector, list: u64[], close: f64) -> u64 {
+    n = w[liquid.count]
+    gone = array(n)
+    joined = 0
+    for q in 0..n {
+        if gone[q] == 0 {
+            p = liquid.position(w, q)
+            m = liquid.cellOf(w, p)
+            if list[m.at + 1] - list[m.at] > 2 {
+                other = partner(w, list, gone, q, p, close)
+                if other > q {
+                    x = liquid.word(w, q)
+                    y = liquid.word(w, other)
+                    total = liquid.mass(w, q) + liquid.mass(w, other)
+                    s = liquid.mass(w, q) / total
+                    t = liquid.mass(w, other) / total
+                    for i in 0..liquid.particleMass { w[x + i] = floatBits(fromBits(w[x + i]) * s + fromBits(w[y + i]) * t) }
+                    w[x + liquid.particleMass] = floatBits(total)
+                    gone[other] = 1
+                    joined = joined + 1
+                }
+            }
+        }
+    }
+    if joined > 0 {
+        kept = 0
+        for q in 0..n {
+            if gone[q] == 0 {
+                keep(mut w, q, kept)
+                kept = kept + 1
+            }
+        }
+        w[liquid.count] = kept
+    }
+    return joined
+}
+
+fn keep(mut w: vector, from: u64, to: u64) {
+    if from != to {
+        x = liquid.word(w, from)
+        y = liquid.word(w, to)
+        for i in 0..liquid.particleWords { w[y + i] = w[x + i] }
+    }
+}
+
+// The first later particle that is close enough to q, or zero.
+fn partner(w: vector, list: u64[], gone: u64[], q: u64, p: vec.V3, close: f64) -> u64 {
+    nx = w[liquid.cells]
+    ny = w[liquid.cells + 1]
+    items = nx * ny * w[liquid.cells + 2] + 2
+    places = items + w[liquid.count]
+    m = around(w, p, close, 1)
+    for k in m.k0..m.k1 {
+        for j in m.j0..m.j1 {
+            row = (k * ny + j) * nx
+            for t in list[row + m.i0]..list[row + m.i1] {
+                other = list[items + t]
+                if other > q {
+                    x = p.x - fromBits(list[places + 3 * t])
+                    y = p.y - fromBits(list[places + 3 * t + 1])
+                    z = p.z - fromBits(list[places + 3 * t + 2])
+                    if x * x + y * y + z * z < close * close && gone[other] == 0 && liquid.mass(w, q) + liquid.mass(w, other) <= 2.5 { return other }
+                }
+            }
+        }
+    }
+    return 0
+}
+
+// Remove the particles below the band and fill cells that lost theirs.
+fn maintain(mut w: vector) -> Work {
+    deep = fromBits(w[liquid.band]) * fromBits(w[liquid.cellSize])
+    narrow = deep > 0.0
+    if !narrow && w[liquid.reseed] == 0 { return Work(0, 0) }
+    h = fromBits(w[liquid.cellSize])
+    level = w[liquid.levelAt]
+    solid = w[liquid.solidAt]
+    nx = w[liquid.cells]
+    ny = w[liquid.cells + 1]
+    nz = w[liquid.cells + 2]
+    counts = array(nx * ny * nz)
+    n = w[liquid.count]
+    kept = 0
+    for q in 0..n {
+        c = liquid.cellOf(w, liquid.position(w, q))
+        if !(narrow && fromBits(w[level + c.at]) < 0.0 - deep && fromBits(w[solid + c.at]) > 1.5 * h) {
+            counts[c.at] = counts[c.at] + 1
+            keep(mut w, q, kept)
+            kept = kept + 1
+        }
+    }
+    w[liquid.count] = kept
+    full = w[liquid.perAxis] * w[liquid.perAxis] * w[liquid.perAxis]
+    few = 1
+    want = liquid.most(full / 2, 1)
+    if narrow {
+        few = want
+        want = full
+    }
+    added = 0
+    for k in 0..nz {
+        for j in 0..ny {
+            for i in 0..nx {
+                c = (k * ny + j) * nx + i
+                v = fromBits(w[level + c])
+                ok = v < -0.75 * h && fromBits(w[solid + c]) > 0.0 && counts[c] < few
+                if narrow {
+                    ok = ok && (v >= 0.0 - deep || fromBits(w[solid + c]) <= 1.5 * h)
+                } else {
+                    ok = ok && v < -1.25 * h
+                }
+                if ok {
+                    for s in counts[c]..want {
+                        if w[liquid.count] < w[liquid.mostParticles] { added = added + seedOne(mut w, i, j, k) }
+                    }
+                }
+            }
+        }
+    }
+    return Work(added, n - kept)
+}
+
+// Put one particle at a random place of a cell with the velocity of the grid.
+fn seedOne(mut w: vector, i: u64, j: u64, k: u64) -> u64 {
+    h = fromBits(w[liquid.cellSize])
+    x = 0.1 + 0.8 * liquid.next(mut w)
+    y = 0.1 + 0.8 * liquid.next(mut w)
+    z = 0.1 + 0.8 * liquid.next(mut w)
+    p = vec.V3(fromBits(w[liquid.origin]) + (f64(i) + x) * h, fromBits(w[liquid.origin + 1]) + (f64(j) + y) * h, fromBits(w[liquid.origin + 2]) + (f64(k) + z) * h)
+    if liquid.inSolid(w, p) { return 0 }
+    if liquid.blocker(w, liquid.center(w, i, j, k), p) > 0 { return 0 }
+    at = liquid.append(mut w, p, vec.V3(0.0, 0.0, 0.0), 1.0)
+    liquidgrid.readGrid(mut w, at)
+    return 1
+}

@@ -1,0 +1,680 @@
+// Particles to grid and back (affine particle-in-cell, Jiang et al. 2015), the
+// distance to the surface, the advection of the deep water without particles
+// (Ferstl et al. 2016) and the velocity that reaches into the air. Ports
+// Bloodshot's sim/liquid/grid in doubles, without its step.
+import liquid
+import liquidsolid
+import num
+import vec
+
+// Quadratic weights of a coordinate g, kept for all three axes. Block 2 * axis
+// is for the faces across the axis and block 2 * axis + 1 for the others.
+const kernelFirst = 0   // The first sample, minus one when it is outside.
+const kernelShift = 1   // g minus the first sample.
+const kernelWeights = 2
+const kernelWords = 5
+
+fn kernel(mut t: u64[], at: u64, g: f64) {
+    low = num.floor(g - 0.5)
+    f = g - low
+    a = 1.5 - f
+    b = f - 1.0
+    c = f - 0.5
+    t[at + kernelFirst] = u64(i64(low))
+    t[at + kernelShift] = floatBits(f)
+    t[at + kernelWeights] = floatBits(0.5 * a * a)
+    t[at + kernelWeights + 1] = floatBits(0.75 - b * b)
+    t[at + kernelWeights + 2] = floatBits(0.5 * c * c)
+}
+
+fn kernels(w: vector, p: vec.V3, mut t: u64[]) {
+    g = fromBits(w[liquid.inverseCell])
+    x = (p.x - fromBits(w[liquid.origin])) * g
+    y = (p.y - fromBits(w[liquid.origin + 1])) * g
+    z = (p.z - fromBits(w[liquid.origin + 2])) * g
+    kernel(mut t, 0, x)
+    kernel(mut t, kernelWords, x - 0.5)
+    kernel(mut t, 2 * kernelWords, y)
+    kernel(mut t, 3 * kernelWords, y - 0.5)
+    kernel(mut t, 4 * kernelWords, z)
+    kernel(mut t, 5 * kernelWords, z - 0.5)
+}
+
+// The block of an axis in the table: the faces of `axis` sit on whole numbers
+// along it and on halves along the two others.
+fn blockOf(axis: u64, along: u64) -> u64 {
+    if axis == along { return 2 * along * kernelWords }
+    return (2 * along + 1) * kernelWords
+}
+
+// The first and the last of the three samples that are inside.
+fn startOf(first: u64) -> u64 {
+    b = i64(first)
+    if b >= 0 { return 0 }
+    if b < -2 { return 3 }
+    return u64(i64(0) - b)
+}
+
+fn stopOf(first: u64, n: u64) -> u64 {
+    room = i64(n) - i64(first)
+    if room >= 3 { return 3 }
+    if room <= 0 { return 0 }
+    return u64(room)
+}
+
+// Add one velocity component of the particle at `at` to the faces of an axis.
+fn scatter(mut w: vector, t: u64[], axis: u64, at: u64) {
+    tx = blockOf(axis, 0)
+    ty = blockOf(axis, 1)
+    tz = blockOf(axis, 2)
+    sx = w[liquid.cells]
+    sy = w[liquid.cells + 1]
+    sz = w[liquid.cells + 2]
+    if axis == 0 { sx = sx + 1 }
+    if axis == 1 { sy = sy + 1 }
+    if axis == 2 { sz = sz + 1 }
+    h = fromBits(w[liquid.cellSize])
+    mass = fromBits(w[at + liquid.particleMass])
+    speed = fromBits(w[at + liquid.particleSpeed + axis])
+    gx = 0.0
+    gy = 0.0
+    gz = 0.0
+    if w[liquid.affine] != 0 {
+        gx = fromBits(w[at + liquid.particleAffine + 3 * axis]) * h
+        gy = fromBits(w[at + liquid.particleAffine + 3 * axis + 1]) * h
+        gz = fromBits(w[at + liquid.particleAffine + 3 * axis + 2]) * h
+    }
+    fx = fromBits(t[tx + kernelShift])
+    fy = fromBits(t[ty + kernelShift])
+    fz = fromBits(t[tz + kernelShift])
+    field = w[liquid.faceAt + axis]
+    toWeight = w[liquid.faceCount + axis] * liquid.faceWeight
+    a0 = startOf(t[tx])
+    a1 = stopOf(t[tx], sx)
+    b0 = startOf(t[ty])
+    b1 = stopOf(t[ty], sy)
+    c0 = startOf(t[tz])
+    c1 = stopOf(t[tz], sz)
+    for c in c0..c1 {
+        vz = speed + gz * (f64(c) - fz)
+        wz = fromBits(t[tz + kernelWeights + c]) * mass
+        for b in b0..b1 {
+            vy = vz + gy * (f64(b) - fy)
+            wy = fromBits(t[ty + kernelWeights + b]) * wz
+            row = field + ((t[tz] + c) * sy + t[ty] + b) * sx + t[tx]
+            for a in a0..a1 {
+                m = fromBits(t[tx + kernelWeights + a]) * wy
+                f = row + a
+                w[f] = floatBits(fromBits(w[f]) + m * (vy + gx * (f64(a) - fx)))
+                w[f + toWeight] = floatBits(fromBits(w[f + toWeight]) + m)
+            }
+        }
+    }
+}
+
+// What a point reads from the faces of an axis.
+struct Read {
+    speed: f64
+    change: f64   // Since the particles were spread.
+    x: f64   // The gradient.
+    y: f64
+    z: f64
+}
+
+fn gather(w: vector, t: u64[], axis: u64, wantChange: bool, wantSlope: bool) -> Read {
+    tx = blockOf(axis, 0)
+    ty = blockOf(axis, 1)
+    tz = blockOf(axis, 2)
+    sx = w[liquid.cells]
+    sy = w[liquid.cells + 1]
+    sz = w[liquid.cells + 2]
+    if axis == 0 { sx = sx + 1 }
+    if axis == 1 { sy = sy + 1 }
+    if axis == 2 { sz = sz + 1 }
+    fx = fromBits(t[tx + kernelShift])
+    fy = fromBits(t[ty + kernelShift])
+    fz = fromBits(t[tz + kernelShift])
+    field = w[liquid.faceAt + axis]
+    toBefore = w[liquid.faceCount + axis] * liquid.faceBefore
+    a0 = startOf(t[tx])
+    a1 = stopOf(t[tx], sx)
+    b0 = startOf(t[ty])
+    b1 = stopOf(t[ty], sy)
+    c0 = startOf(t[tz])
+    c1 = stopOf(t[tz], sz)
+    sum = 0.0
+    v = 0.0
+    d = 0.0
+    mx = 0.0
+    my = 0.0
+    mz = 0.0
+    px = 0.0
+    py = 0.0
+    pz = 0.0
+    for c in c0..c1 {
+        wz = fromBits(t[tz + kernelWeights + c])
+        oz = f64(c) - fz
+        for b in b0..b1 {
+            wy = fromBits(t[ty + kernelWeights + b]) * wz
+            oy = f64(b) - fy
+            row = field + ((t[tz] + c) * sy + t[ty] + b) * sx + t[tx]
+            // Sums of a row, so the slopes along y and z need one product each.
+            rs = 0.0
+            rv = 0.0
+            for a in a0..a1 {
+                m = fromBits(t[tx + kernelWeights + a]) * wy
+                q = m * fromBits(w[row + a])
+                ox = f64(a) - fx
+                rs = rs + m
+                rv = rv + q
+                mx = mx + q * ox
+                px = px + m * ox
+                if wantChange { d = d + q - m * fromBits(w[row + a + toBefore]) }
+            }
+            sum = sum + rs
+            v = v + rv
+            my = my + rv * oy
+            mz = mz + rv * oz
+            py = py + rs * oy
+            pz = pz + rs * oz
+        }
+    }
+    if sum <= 1.0e-12 { return Read(0.0, 0.0, 0.0, 0.0, 0.0) }
+    v = v / sum
+    if !wantSlope { return Read(v, d / sum, 0.0, 0.0, 0.0) }
+    // The part of a sample outside the grid would leak the mean into the slope.
+    k = 4.0 * fromBits(w[liquid.inverseCell])
+    return Read(v, d / sum, (mx - v * px) * k, (my - v * py) * k, (mz - v * pz) * k)
+}
+
+// Give the particle at `at` the velocity and the slopes of the grid.
+fn readGrid(mut w: vector, at: u64) {
+    t = array(6 * kernelWords)
+    kernels(w, liquid.read(w, at), mut t)
+    for axis in 0..3 {
+        r = gather(w, t, axis, false, w[liquid.affine] != 0)
+        w[at + liquid.particleSpeed + axis] = floatBits(r.speed)
+        liquid.write(mut w, at + liquid.particleAffine + 3 * axis, vec.V3(r.x, r.y, r.z))
+    }
+}
+
+// ---- Advection without particles ----
+
+// Carry samples back along the flow for dt seconds. The samples start at
+// `from`, and axis 3 stands for the cell centers.
+fn advect(w: vector, from: u64, axis: u64, dt: f64) -> u64[] {
+    sx = w[liquid.cells]
+    sy = w[liquid.cells + 1]
+    sz = w[liquid.cells + 2]
+    if axis == 0 { sx = sx + 1 }
+    if axis == 1 { sy = sy + 1 }
+    if axis == 2 { sz = sz + 1 }
+    o = liquid.read(w, liquid.origin)
+    h = fromBits(w[liquid.cellSize])
+    g = fromBits(w[liquid.inverseCell])
+    shift = vec.V3(0.5, 0.5, 0.5)
+    if axis == 0 { shift.x = 0.0 }
+    if axis == 1 { shift.y = 0.0 }
+    if axis == 2 { shift.z = 0.0 }
+    out = array(sx * sy * sz)
+    at = 0
+    for k in 0..sz {
+        z = o.z + (f64(k) + shift.z) * h
+        for j in 0..sy {
+            y = o.y + (f64(j) + shift.y) * h
+            for i in 0..sx {
+                x = o.x + (f64(i) + shift.x) * h
+                a = liquid.flowAt(w, vec.V3(x, y, z))
+                b = liquid.flowAt(w, vec.V3(x - a.x * 0.5 * dt, y - a.y * 0.5 * dt, z - a.z * 0.5 * dt))
+                out[at] = floatBits(liquid.sample(w, from, sx, sy, sz, (x - b.x * dt - o.x) * g - shift.x, (y - b.y * dt - o.y) * g - shift.y, (z - b.z * dt - o.z) * g - shift.z))
+                at = at + 1
+            }
+        }
+    }
+    return move out
+}
+
+// ---- Particles to grid ----
+
+// Spread the particles over the faces. A face that no particle reaches takes
+// the carried velocity when there is one: the three lists of `advect`.
+fn spread(mut w: vector, carriedX: u64[], carriedY: u64[], carriedZ: u64[]) {
+    for axis in 0..3 {
+        faces = w[liquid.faceCount + axis]
+        at = w[liquid.faceAt + axis]
+        for i in 0..faces {
+            w[at + i] = 0
+            w[at + faces * liquid.faceWeight + i] = 0
+            w[at + faces * liquid.faceValid + i] = 0
+        }
+    }
+    t = array(6 * kernelWords)
+    for p in 0..w[liquid.count] {
+        at = liquid.word(w, p)
+        kernels(w, liquid.read(w, at), mut t)
+        for axis in 0..3 { scatter(mut w, t, axis, at) }
+    }
+    average(mut w, 0, carriedX)
+    average(mut w, 1, carriedY)
+    average(mut w, 2, carriedZ)
+}
+
+fn average(mut w: vector, axis: u64, carried: u64[]) {
+    faces = w[liquid.faceCount + axis]
+    at = w[liquid.faceAt + axis]
+    weight = at + faces * liquid.faceWeight
+    valid = at + faces * liquid.faceValid
+    for i in 0..faces {
+        m = fromBits(w[weight + i])
+        if m > 1.0e-12 {
+            w[at + i] = floatBits(fromBits(w[at + i]) / m)
+            w[valid + i] = 1
+        } else if carried.len > 0 {
+            w[at + i] = carried[i]
+            w[valid + i] = 1
+        }
+    }
+}
+
+// Keep the velocities before the forces.
+fn remember(mut w: vector) {
+    for axis in 0..3 {
+        faces = w[liquid.faceCount + axis]
+        at = w[liquid.faceAt + axis]
+        for i in 0..faces { w[at + faces * liquid.faceBefore + i] = w[at + i] }
+    }
+}
+
+// ---- The surface ----
+
+// The distance at a cell from the smallest distances along x, y and z.
+fn eikonal(x: f64, y: f64, z: f64, h: f64) -> f64 {
+    a = x
+    b = y
+    c = z
+    if a > b {
+        a = y
+        b = x
+    }
+    if b > c {
+        c = b
+        b = z
+    }
+    if a > b {
+        t = a
+        a = b
+        b = t
+    }
+    if a + h <= b { return a + h }
+    disc = 2.0 * h * h - (b - a) * (b - a)
+    d = b + h
+    if disc >= 0.0 { d = 0.5 * (a + b + sqrt(disc)) }
+    if d <= c { return d }
+    s = a + b + c
+    disc = s * s - 3.0 * (a * a + b * b + c * c - h * h)
+    if disc >= 0.0 { return (s + sqrt(disc)) / 3.0 }
+    return d
+}
+
+// The distance to the surface: spheres about the particles, the carried level
+// below the band, one cell into wet solids, then true distances everywhere.
+// The cells beside the surface keep their values, so its place is exact.
+fn surface(mut w: vector, carried: u64[]) {
+    nx = w[liquid.cells]
+    ny = w[liquid.cells + 1]
+    nz = w[liquid.cells + 2]
+    nxy = nx * ny
+    n = nxy * nz
+    h = fromBits(w[liquid.cellSize])
+    far = fromBits(w[liquid.farValue])
+    radius = liquid.particleRadius(w)
+    level = w[liquid.levelAt]
+    o = liquid.read(w, liquid.origin)
+    huge = 1.0e300
+    // The squares of the distances first. One root for each cell at the end.
+    for c in 0..n { w[level + c] = floatBits(huge) }
+    cups = false
+    for s in 0..w[liquid.solids] {
+        if w[liquid.solidWord(s, w) + liquid.solidShape] == u64(liquid.Shape.Cup) { cups = true }
+    }
+    for q in 0..w[liquid.count] {
+        p = liquid.position(w, q)
+        mid = liquid.cellOf(w, p)
+        near = cups
+        if cups { near = cupWithin(w, p, 3.5 * h) }
+        k0 = mid.k - liquid.least(mid.k, 1)
+        j0 = mid.j - liquid.least(mid.j, 1)
+        i0 = mid.i - liquid.least(mid.i, 1)
+        for k in k0..liquid.least(mid.k + 2, nz) {
+            z = o.z + (f64(k) + 0.5) * h
+            for j in j0..liquid.least(mid.j + 2, ny) {
+                y = o.y + (f64(j) + 0.5) * h
+                yz = (p.y - y) * (p.y - y) + (p.z - z) * (p.z - z)
+                at = level + k * nxy + j * nx
+                for i in i0..liquid.least(mid.i + 2, nx) {
+                    x = o.x + (f64(i) + 0.5) * h
+                    d = (p.x - x) * (p.x - x) + yz
+                    if d < fromBits(w[at + i]) {
+                        open = true
+                        if near { open = liquid.blocker(w, p, vec.V3(x, y, z)) == 0 }
+                        if open { w[at + i] = floatBits(d) }
+                    }
+                }
+            }
+        }
+    }
+    for c in 0..n {
+        d = fromBits(w[level + c])
+        if d == huge {
+            w[level + c] = floatBits(far)
+        } else {
+            w[level + c] = floatBits(num.min(far, sqrt(d) - radius))
+        }
+    }
+    if carried.len > 0 && fromBits(w[liquid.band]) > 0.0 {
+        inner = 0.0 - num.max(0.75, fromBits(w[liquid.band]) - 1.0) * h
+        for c in 0..n {
+            d = fromBits(carried[c])
+            if d < inner && d < fromBits(w[level + c]) { w[level + c] = carried[c] }
+        }
+    }
+    if w[liquid.solids] > 0 { soak(mut w) }
+    distances(mut w)
+}
+
+// Whether a cup is closer than `reach`. A segment from here can only cross its
+// wall in that case.
+fn cupWithin(w: vector, p: vec.V3, reach: f64) -> bool {
+    for s in 0..w[liquid.solids] {
+        at = liquid.solidWord(s, w)
+        if w[at + liquid.solidShape] == u64(liquid.Shape.Cup) {
+            d = liquid.distance(w, at, liquid.toLocal(w, at, p))
+            if d < reach { return true }
+        }
+    }
+    return false
+}
+
+// Extend the liquid one cell into the solids it touches, against false air.
+fn soak(mut w: vector) {
+    nx = w[liquid.cells]
+    ny = w[liquid.cells + 1]
+    nz = w[liquid.cells + 2]
+    nxy = nx * ny
+    n = nxy * nz
+    level = w[liquid.levelAt]
+    solid = w[liquid.solidAt]
+    before = array(n)
+    for c in 0..n { before[c] = w[level + c] }
+    ax = w[liquid.faceAt] + w[liquid.faceCount] * liquid.faceArea
+    ay = w[liquid.faceAt + 1] + w[liquid.faceCount + 1] * liquid.faceArea
+    az = w[liquid.faceAt + 2] + w[liquid.faceCount + 2] * liquid.faceArea
+    under = -0.5 * fromBits(w[liquid.cellSize])
+    for k in 0..nz {
+        for j in 0..ny {
+            for i in 0..nx {
+                c = (k * ny + j) * nx + i
+                if fromBits(w[solid + c]) < 0.0 {
+                    best = fromBits(before[c])
+                    u = c + k * ny + j
+                    v = c + k * nx
+                    if i > 0 && fromBits(w[ax + u]) > 0.0 { best = num.min(best, fromBits(before[c - 1])) }
+                    if i + 1 < nx && fromBits(w[ax + u + 1]) > 0.0 { best = num.min(best, fromBits(before[c + 1])) }
+                    if j > 0 && fromBits(w[ay + v]) > 0.0 { best = num.min(best, fromBits(before[c - nx])) }
+                    if j + 1 < ny && fromBits(w[ay + v + nx]) > 0.0 { best = num.min(best, fromBits(before[c + nx])) }
+                    if k > 0 && fromBits(w[az + c]) > 0.0 { best = num.min(best, fromBits(before[c - nxy])) }
+                    if k + 1 < nz && fromBits(w[az + c + nxy]) > 0.0 { best = num.min(best, fromBits(before[c + nxy])) }
+                    if best < 0.0 { w[level + c] = floatBits(num.min(fromBits(w[level + c]), under)) }
+                }
+            }
+        }
+    }
+}
+
+// Four fast sweeps from the cells beside the surface.
+fn distances(mut w: vector) {
+    nx = w[liquid.cells]
+    ny = w[liquid.cells + 1]
+    nz = w[liquid.cells + 2]
+    nxy = nx * ny
+    n = nxy * nz
+    level = w[liquid.levelAt]
+    h = fromBits(w[liquid.cellSize])
+    far = fromBits(w[liquid.farValue])
+    frozen = array(n)
+    d = array(n)
+    for k in 0..nz {
+        for j in 0..ny {
+            for i in 0..nx {
+                c = (k * ny + j) * nx + i
+                at = level + c
+                wet = fromBits(w[at]) < 0.0
+                edge = false
+                if i > 0 && (fromBits(w[at - 1]) < 0.0) != wet { edge = true }
+                if i + 1 < nx && (fromBits(w[at + 1]) < 0.0) != wet { edge = true }
+                if j > 0 && (fromBits(w[at - nx]) < 0.0) != wet { edge = true }
+                if j + 1 < ny && (fromBits(w[at + nx]) < 0.0) != wet { edge = true }
+                if k > 0 && (fromBits(w[at - nxy]) < 0.0) != wet { edge = true }
+                if k + 1 < nz && (fromBits(w[at + nxy]) < 0.0) != wet { edge = true }
+                d[c] = floatBits(far)
+                if edge {
+                    frozen[c] = 1
+                    d[c] = floatBits(num.min(num.abs(fromBits(w[at])), far))
+                }
+            }
+        }
+    }
+    for sweep in 0..4 {
+        for kk in 0..nz {
+            k = kk
+            if (sweep & 1) != 0 { k = nz - 1 - kk }
+            for jj in 0..ny {
+                j = jj
+                if (sweep & 2) != 0 { j = ny - 1 - jj }
+                for ii in 0..nx {
+                    i = ii
+                    if (sweep & 1) != 0 { i = nx - 1 - ii }
+                    c = (k * ny + j) * nx + i
+                    if frozen[c] == 0 {
+                        x = far
+                        y = far
+                        z = far
+                        if i > 0 { x = fromBits(d[c - 1]) }
+                        if i + 1 < nx && fromBits(d[c + 1]) < x { x = fromBits(d[c + 1]) }
+                        if j > 0 { y = fromBits(d[c - nx]) }
+                        if j + 1 < ny && fromBits(d[c + nx]) < y { y = fromBits(d[c + nx]) }
+                        if k > 0 { z = fromBits(d[c - nxy]) }
+                        if k + 1 < nz && fromBits(d[c + nxy]) < z { z = fromBits(d[c + nxy]) }
+                        next = eikonal(x, y, z, h)
+                        if next < fromBits(d[c]) { d[c] = floatBits(next) }
+                    }
+                }
+            }
+        }
+    }
+    for c in 0..n {
+        v = num.min(fromBits(d[c]), far)
+        if fromBits(w[level + c]) < 0.0 { v = 0.0 - v }
+        w[level + c] = floatBits(v)
+    }
+}
+
+// ---- Forces and the air ----
+
+// Whether the liquid touches a face: particles reached it or a cell beside it
+// is wet. n counts along the axis and c is the cell after the face.
+fn wetFace(w: vector, valid: u64, n: u64, last: u64, c: u64, stride: u64) -> bool {
+    if valid != 0 { return true }
+    level = w[liquid.levelAt]
+    if n > 0 && fromBits(w[level + c - stride]) < 0.0 { return true }
+    return n < last && fromBits(w[level + c]) < 0.0
+}
+
+fn pull(mut w: vector, dt: f64) {
+    nx = w[liquid.cells]
+    ny = w[liquid.cells + 1]
+    for axis in 0..3 {
+        g = fromBits(w[liquid.gravity + axis]) * dt
+        if g != 0.0 {
+            size = array(3)
+            for a in 0..3 { size[a] = w[liquid.cells + a] }
+            last = size[axis]
+            size[axis] = last + 1
+            stride = 1
+            if axis == 1 { stride = nx }
+            if axis == 2 { stride = nx * ny }
+            faces = w[liquid.faceCount + axis]
+            at = w[liquid.faceAt + axis]
+            f = at
+            for k in 0..size[2] {
+                for j in 0..size[1] {
+                    for i in 0..size[0] {
+                        if fromBits(w[f + faces * liquid.faceArea]) > 0.0 {
+                            n = i
+                            if axis == 1 { n = j }
+                            if axis == 2 { n = k }
+                            if wetFace(w, w[f + faces * liquid.faceValid], n, last, (k * ny + j) * nx + i, stride) { w[f] = floatBits(fromBits(w[f]) + g) }
+                        }
+                        f = f + 1
+                    }
+                }
+            }
+        }
+    }
+}
+
+// Spread sx * sy * sz values from `at` by a number of cells: a cell without a
+// valid value takes the mean of its valid neighbors. The marks start at `mark`.
+fn reach(mut w: vector, at: u64, mark: u64, sx: u64, sy: u64, sz: u64, steps: u64) {
+    sxy = sx * sy
+    n = sxy * sz
+    // The cells to fill in this round, found before any is filled.
+    for s in 0..steps {
+        todo = vector(64)
+        for k in 0..sz {
+            for j in 0..sy {
+                for i in 0..sx {
+                    c = (k * sy + j) * sx + i
+                    if w[mark + c] == 0 {
+                        sum = 0.0
+                        near = 0
+                        if i > 0 && w[mark + c - 1] != 0 {
+                            sum = sum + fromBits(w[at + c - 1])
+                            near = near + 1
+                        }
+                        if i + 1 < sx && w[mark + c + 1] != 0 {
+                            sum = sum + fromBits(w[at + c + 1])
+                            near = near + 1
+                        }
+                        if j > 0 && w[mark + c - sx] != 0 {
+                            sum = sum + fromBits(w[at + c - sx])
+                            near = near + 1
+                        }
+                        if j + 1 < sy && w[mark + c + sx] != 0 {
+                            sum = sum + fromBits(w[at + c + sx])
+                            near = near + 1
+                        }
+                        if k > 0 && w[mark + c - sxy] != 0 {
+                            sum = sum + fromBits(w[at + c - sxy])
+                            near = near + 1
+                        }
+                        if k + 1 < sz && w[mark + c + sxy] != 0 {
+                            sum = sum + fromBits(w[at + c + sxy])
+                            near = near + 1
+                        }
+                        if near > 0 {
+                            push(mut todo, c)
+                            push(mut todo, floatBits(sum / f64(near)))
+                        }
+                    }
+                }
+            }
+        }
+        for i in 0..todo.len / 2 {
+            w[at + todo[2 * i]] = todo[2 * i + 1]
+            w[mark + todo[2 * i]] = 1
+        }
+    }
+}
+
+// Extend the velocity into the air. With APIC the first cells keep the slope
+// that the particles gave them and take only the change from their neighbors.
+fn extend(mut w: vector) {
+    for axis in 0..3 {
+        sx = w[liquid.cells]
+        sy = w[liquid.cells + 1]
+        sz = w[liquid.cells + 2]
+        if axis == 0 { sx = sx + 1 }
+        if axis == 1 { sy = sy + 1 }
+        if axis == 2 { sz = sz + 1 }
+        faces = w[liquid.faceCount + axis]
+        at = w[liquid.faceAt + axis]
+        before = at + faces * liquid.faceBefore
+        weight = at + faces * liquid.faceWeight
+        area = at + faces * liquid.faceArea
+        solid = at + faces * liquid.faceSolid
+        valid = at + faces * liquid.faceValid
+        if w[liquid.affine] != 0 {
+            change = vector()
+            for i in 0..faces {
+                d = 0.0
+                if w[valid + i] != 0 { d = fromBits(w[at + i]) - fromBits(w[before + i]) }
+                push(mut change, floatBits(d))
+            }
+            for i in 0..faces { push(mut change, w[valid + i]) }
+            reach(mut change, 0, faces, sx, sy, sz, 2)
+            for i in 0..faces {
+                if w[valid + i] == 0 && change[faces + i] != 0 && fromBits(w[weight + i]) > 1.0e-4 && fromBits(w[area + i]) > 0.0 {
+                    w[at + i] = floatBits(fromBits(w[before + i]) + fromBits(change[i]))
+                    w[valid + i] = 1
+                }
+            }
+        }
+        reach(mut w, at, valid, sx, sy, sz, w[liquid.layers])
+        for i in 0..faces {
+            if fromBits(w[area + i]) <= 0.0 { w[at + i] = w[solid + i] }
+        }
+    }
+}
+
+// ---- Grid to particles ----
+
+// Give the particles the velocity of the grid and move them for dt seconds.
+// Particles beyond an open wall are dropped.
+fn carry(mut w: vector, dt: f64) {
+    blend = fromBits(w[liquid.flip])
+    slopes = w[liquid.affine] != 0
+    lo = liquid.read(w, liquid.origin)
+    hi = liquid.corner(w)
+    pad = 0.5 * fromBits(w[liquid.cellSize])
+    t = array(6 * kernelWords)
+    kept = 0
+    n = w[liquid.count]
+    for q in 0..n {
+        at = liquid.word(w, q)
+        p = liquid.read(w, at)
+        old = liquid.read(w, at + liquid.particleSpeed)
+        kernels(w, p, mut t)
+        x = gather(w, t, 0, blend > 0.0, slopes)
+        y = gather(w, t, 1, blend > 0.0, slopes)
+        z = gather(w, t, 2, blend > 0.0, slopes)
+        v = vec.V3(x.speed, y.speed, z.speed)
+        if blend > 0.0 { v = vec.add(vec.mul(v, 1.0 - blend), vec.mul(vec.add(old, vec.V3(x.change, y.change, z.change)), blend)) }
+        a = liquid.flowAt(w, p)
+        b = liquid.flowAt(w, vec.add(p, vec.mul(a, 0.5 * dt)))
+        c = liquid.flowAt(w, vec.add(p, vec.mul(b, 0.75 * dt)))
+        to = vec.V3(p.x + (a.x * 2.0 + b.x * 3.0 + c.x * 4.0) / 9.0 * dt, p.y + (a.y * 2.0 + b.y * 3.0 + c.y * 4.0) / 9.0 * dt, p.z + (a.z * 2.0 + b.z * 3.0 + c.z * 4.0) / 9.0 * dt)
+        hit = liquidsolid.collide(w, p, to, v)
+        if hit.x >= lo.x - pad && hit.x <= hi.x + pad && hit.y >= lo.y - pad && hit.y <= hi.y + pad && hit.z >= lo.z - pad && hit.z <= hi.z + pad {
+            into = liquid.word(w, kept)
+            liquid.write(mut w, into, vec.V3(hit.x, hit.y, hit.z))
+            liquid.write(mut w, into + liquid.particleSpeed, vec.V3(hit.vx, hit.vy, hit.vz))
+            liquid.write(mut w, into + liquid.particleAffine, vec.V3(x.x, x.y, x.z))
+            liquid.write(mut w, into + liquid.particleAffine + 3, vec.V3(y.x, y.y, y.z))
+            liquid.write(mut w, into + liquid.particleAffine + 6, vec.V3(z.x, z.y, z.z))
+            w[into + liquid.particleMass] = w[at + liquid.particleMass]
+            kept = kept + 1
+        }
+    }
+    w[liquid.count] = kept
+}

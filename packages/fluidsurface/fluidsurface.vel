@@ -1,0 +1,1016 @@
+// A closed mesh around liquid particles. Every particle is an ellipsoid that
+// follows its neighbors (Yu and Turk 2013), or a plain ball for drafts (Zhu and
+// Bridson 2005). Ports Bloodshot's sim/fluid/surface_aniso, surface_kernel and
+// surface_filter in doubles, on the marching cubes of `sdf`.
+import fluid
+import host
+import mesh
+import num
+import sdf
+import texture
+import vec
+
+enum Mode { Ellipsoids, Balls }
+
+// Words of fluidsurface.options. Counts and the mode are whole, the rest doubles.
+const voxel = 0
+const reach = 1   // How far a particle feels its neighbors.
+const level = 2   // Density at the surface, for ellipsoids.
+const mode = 3
+const centering = 4   // 0 to 1, how far a particle moves to its neighbors' middle.
+const longest = 5   // Longest axis of an ellipsoid over its shortest, 1 or more.
+const packedScale = 6   // Size of an ellipsoid, in reaches.
+const looseScale = 7   // Size of the ball of a particle with few neighbors.
+const packedAt = 8   // Neighbors that make an ellipsoid.
+const lonelyBelow = 9   // Particles with fewer neighbors become drops.
+const dropScale = 10
+const smoothing = 11   // Passes over the mesh.
+const shrink = 12
+const swell = 13
+const maxBricks = 14
+const maxTris = 15
+const optionWords = 16
+
+// Words of a kernel: center, half size of its box, the six numbers of the
+// symmetric matrix that maps it to the unit ball, weight and radius.
+const kernelWords = 14
+const kernelBox = 3
+const kernelMap = 6
+const kernelWeight = 12
+const kernelRadius = 13
+
+// Words of a prepared surface.
+const originAt = 0
+const kernelCount = 3
+const kernelsAt = 4
+const hashAt = 5
+const hashSize = 6
+const gridAt = 7
+const bricksAt = 8
+const brickCount = 9
+const valuesAt = 10
+const mapAt = 11
+const speedsAt = 12
+const reachAt = 13   // Largest half axis.
+const planMode = 14
+const planLevel = 15
+const planReach = 16
+const lanesAt = 17
+const planHead = 24
+
+// Words of a finished surface.
+const meshAt = 0
+const meshSize = 1
+const speedAt = 2
+const cloudAt = 3
+const cloudSize = 4
+const statBricks = 5
+const statTotal = 6
+const bundleHead = 8
+
+fn options() -> u64[] {
+    o = array(optionWords)
+    o[voxel] = floatBits(0.01)
+    o[reach] = floatBits(0.03)
+    o[level] = floatBits(0.5)
+    o[centering] = floatBits(0.9)
+    o[longest] = floatBits(4.0)
+    o[packedScale] = floatBits(1.0)
+    o[looseScale] = floatBits(0.5)
+    o[packedAt] = 12
+    o[lonelyBelow] = 6
+    o[dropScale] = floatBits(1.0)
+    o[smoothing] = 2
+    o[shrink] = floatBits(0.5)
+    o[swell] = floatBits(-0.53)
+    o[maxBricks] = 262144
+    o[maxTris] = 16777216
+    return move o
+}
+
+fn real(o: u64[], word: u64) -> f64 {
+    return fromBits(o[word])
+}
+
+fn positive(x: f64) -> bool {
+    return fluid.finite(x) && x > 0.0
+}
+
+// The first fault of the particles and options, or "".
+fn problem(c: u64[], o: u64[]) -> string {
+    if o.len < optionWords { return "fluidsurface: take the options from fluidsurface.options" }
+    if !positive(real(o, voxel)) || !positive(real(o, reach)) { return "fluidsurface: voxel and reach must be positive" }
+    if o[mode] >= Mode.len { return "fluidsurface: unknown mode" }
+    if o[mode] == u64(Mode.Ellipsoids) && !positive(real(o, level)) { return "fluidsurface: level must be positive" }
+    if !fluid.finite(real(o, centering)) || real(o, centering) < 0.0 || real(o, centering) > 1.0 { return "fluidsurface: centering must be 0 to 1" }
+    if !fluid.finite(real(o, longest)) || real(o, longest) < 1.0 { return "fluidsurface: longest must be 1 or more" }
+    if !positive(real(o, packedScale)) || !positive(real(o, looseScale)) || !positive(real(o, dropScale)) { return "fluidsurface: scales must be positive" }
+    if !fluid.finite(real(o, shrink)) || !fluid.finite(real(o, swell)) { return "fluidsurface: shrink and swell must be finite" }
+    return fluid.problem(c)
+}
+
+// ---- Kernels, from surface_kernel ----
+
+// Turn columns p and q of a symmetric 3 by 3 matrix so that they no longer mix.
+fn turn(mut a: u64[], mut v: u64[], p: u64, q: u64) {
+    app = fromBits(a[p * 3 + p])
+    aqq = fromBits(a[q * 3 + q])
+    apq = fromBits(a[p * 3 + q])
+    tau = (aqq - app) / (2.0 * apq)
+    t = 0.0
+    if num.abs(tau) > 1.0e150 { t = 0.5 / tau } else if tau >= 0.0 { t = 1.0 / (tau + sqrt(1.0 + tau * tau)) } else { t = -1.0 / (sqrt(1.0 + tau * tau) - tau) }
+    c = 1.0 / sqrt(1.0 + t * t)
+    s = t * c
+    r = 3 - p - q
+    arp = fromBits(a[r * 3 + p])
+    arq = fromBits(a[r * 3 + q])
+    a[p * 3 + p] = floatBits(app - t * apq)
+    a[q * 3 + q] = floatBits(aqq + t * apq)
+    a[p * 3 + q] = 0
+    a[q * 3 + p] = 0
+    a[r * 3 + p] = floatBits(c * arp - s * arq)
+    a[p * 3 + r] = a[r * 3 + p]
+    a[r * 3 + q] = floatBits(s * arp + c * arq)
+    a[q * 3 + r] = a[r * 3 + q]
+    for row in 0..3 {
+        vp = fromBits(v[p * 3 + row])
+        vq = fromBits(v[q * 3 + row])
+        v[p * 3 + row] = floatBits(c * vp - s * vq)
+        v[q * 3 + row] = floatBits(s * vp + c * vq)
+    }
+}
+
+fn trade(mut a: u64[], mut v: u64[], p: u64, q: u64) {
+    if fromBits(a[p * 4]) < fromBits(a[q * 4]) {
+        t = a[p * 4]
+        a[p * 4] = a[q * 4]
+        a[q * 4] = t
+        for r in 0..3 {
+            t = v[p * 3 + r]
+            v[p * 3 + r] = v[q * 3 + r]
+            v[q * 3 + r] = t
+        }
+    }
+}
+
+// Eigenvalues of a symmetric 3 by 3 matrix on its diagonal, from large to
+// small and never negative, and the unit vectors in the rows of v.
+fn eigen(mut a: u64[], mut v: u64[]) {
+    for i in 0..9 { v[i] = 0 }
+    for i in 0..3 { v[i * 4] = floatBits(1.0) }
+    busy = true
+    round = 0
+    while busy && round < 24 {
+        p = 0
+        q = 1
+        off = num.abs(fromBits(a[1]))
+        if num.abs(fromBits(a[2])) > off {
+            q = 2
+            off = num.abs(fromBits(a[2]))
+        }
+        if num.abs(fromBits(a[5])) > off {
+            p = 1
+            q = 2
+            off = num.abs(fromBits(a[5]))
+        }
+        size = num.abs(fromBits(a[0])) + num.abs(fromBits(a[4])) + num.abs(fromBits(a[8]))
+        if off <= 1.0e-30 || off <= 1.0e-15 * size { busy = false } else { turn(mut a, mut v, p, q) }
+        round = round + 1
+    }
+    for i in 0..3 { a[i * 4] = floatBits(num.max(0.0, fromBits(a[i * 4]))) }
+    trade(mut a, mut v, 0, 1)
+    trade(mut a, mut v, 1, 2)
+    trade(mut a, mut v, 0, 1)
+}
+
+// How many other particles are nearer than the size of a cell of the index.
+fn neighbors(c: u64[], h: u64[], i: u64, far: f64) -> u64 {
+    p = fluid.position(c, i)
+    inverse = fromBits(h[fluid.hashInverse])
+    x = fluid.cellOf(p.x, inverse) - 1
+    y = fluid.cellOf(p.y, inverse) - 1
+    z = fluid.cellOf(p.z, inverse) - 1
+    count = 0
+    for s in 0..27 {
+        cx = x + i64(s % 3)
+        cy = y + i64(s / 3 % 3)
+        cz = z + i64(s / 9)
+        one = fluid.first(h, cx, cy, cz)
+        while one != 0 {
+            if one != i + 1 {
+                d = vec.sub(fluid.position(c, one - 1), p)
+                if vec.dot(d, d) < far * far { count = count + 1 }
+            }
+            one = fluid.after(h, one, cx, cy, cz)
+        }
+    }
+    return count
+}
+
+// The kernel of particle i, and its longest half axis. `near` is room for the
+// offsets and weights of neighbors, a and v are 9 words each.
+fn kernel(c: u64[], h: u64[], i: u64, o: u64[], mut near: vector, mut a: u64[], mut v: u64[], mut out: u64[], at: u64) -> f64 {
+    p = fluid.position(c, i)
+    far = real(o, reach)
+    inverse = fromBits(h[fluid.hashInverse])
+    x = fluid.cellOf(p.x, inverse) - 1
+    y = fluid.cellOf(p.y, inverse) - 1
+    z = fluid.cellOf(p.z, inverse) - 1
+    ri = fluid.radius(c, i)
+    clear(mut near)
+    mx = 0.0
+    my = 0.0
+    mz = 0.0
+    sum = 0.0
+    dense = 0.0
+    for s in 0..27 {
+        cx = x + i64(s % 3)
+        cy = y + i64(s / 3 % 3)
+        cz = z + i64(s / 9)
+        one = fluid.first(h, cx, cy, cz)
+        while one != 0 {
+            d = vec.sub(fluid.position(c, one - 1), p)
+            d2 = vec.dot(d, d)
+            if d2 < far * far {
+                q = sqrt(d2) / far
+                w = 1.0 - q * q * q
+                mx = mx + w * d.x
+                my = my + w * d.y
+                mz = mz + w * d.z
+                sum = sum + w
+                u = 1.0 - d2 / (far * far)
+                rr = fluid.radius(c, one - 1) / ri
+                dense = dense + rr * rr * rr * u * u * u
+                vec.append(mut near, d)
+                push(mut near, floatBits(w))
+            }
+            one = fluid.after(h, one, cx, cy, cz)
+        }
+    }
+    bx = mx / sum
+    by = my / sum
+    bz = mz / sum
+    k = real(o, centering)
+    vec.store(mut out, at, vec.V3(p.x + k * bx, p.y + k * by, p.z + k * bz))
+    out[at + kernelRadius] = floatBits(ri)
+    others = near.len / 4 - 1
+    if others >= o[packedAt] {
+        for j in 0..9 { a[j] = 0 }
+        for n in 0..others + 1 {
+            w = fromBits(near[n * 4 + 3]) / sum
+            ux = (fromBits(near[n * 4]) - bx) / far
+            uy = (fromBits(near[n * 4 + 1]) - by) / far
+            uz = (fromBits(near[n * 4 + 2]) - bz) / far
+            a[0] = floatBits(fromBits(a[0]) + w * ux * ux)
+            a[1] = floatBits(fromBits(a[1]) + w * ux * uy)
+            a[2] = floatBits(fromBits(a[2]) + w * ux * uz)
+            a[4] = floatBits(fromBits(a[4]) + w * uy * uy)
+            a[5] = floatBits(fromBits(a[5]) + w * uy * uz)
+            a[8] = floatBits(fromBits(a[8]) + w * uz * uz)
+        }
+        a[3] = a[1]
+        a[6] = a[2]
+        a[7] = a[5]
+        eigen(mut a, mut v)
+        s0 = sqrt(fromBits(a[0]))
+        if s0 > 1.0e-12 {
+            s1 = num.max(sqrt(fromBits(a[4])), s0 / real(o, longest))
+            s2 = num.max(sqrt(fromBits(a[8])), s0 / real(o, longest))
+            scale = real(o, packedScale)
+            size = far * scale / num.pow(s0 * s1 * s2, 1.0 / 3.0)
+            for j in 0..9 { out[at + kernelBox + j] = 0 }
+            for n in 0..3 {
+                axis = s0 * size
+                if n == 1 { axis = s1 * size }
+                if n == 2 { axis = s2 * size }
+                e = vec.load(v, n * 3)
+                addTo(mut out, at + kernelBox, axis * axis * e.x * e.x)
+                addTo(mut out, at + kernelBox + 1, axis * axis * e.y * e.y)
+                addTo(mut out, at + kernelBox + 2, axis * axis * e.z * e.z)
+                addTo(mut out, at + kernelMap, e.x * e.x / axis)
+                addTo(mut out, at + kernelMap + 1, e.x * e.y / axis)
+                addTo(mut out, at + kernelMap + 2, e.x * e.z / axis)
+                addTo(mut out, at + kernelMap + 3, e.y * e.y / axis)
+                addTo(mut out, at + kernelMap + 4, e.y * e.z / axis)
+                addTo(mut out, at + kernelMap + 5, e.z * e.z / axis)
+            }
+            for j in 0..3 { out[at + kernelBox + j] = floatBits(sqrt(fromBits(out[at + kernelBox + j]))) }
+            out[at + kernelWeight] = floatBits(1.0 / (dense * scale * scale * scale))
+            return s0 * size
+        }
+    }
+    scale = real(o, looseScale)
+    ball(mut out, at, far * scale)
+    out[at + kernelWeight] = floatBits(1.0 / (dense * scale * scale * scale))
+    return far * scale
+}
+
+fn addTo(mut out: u64[], at: u64, x: f64) {
+    out[at] = floatBits(fromBits(out[at]) + x)
+}
+
+// The box and the matrix of a round kernel.
+fn ball(mut out: u64[], at: u64, r: f64) {
+    for j in 0..9 { out[at + kernelBox + j] = 0 }
+    for j in 0..3 { out[at + kernelBox + j] = floatBits(r) }
+    out[at + kernelMap] = floatBits(1.0 / r)
+    out[at + kernelMap + 3] = floatBits(1.0 / r)
+    out[at + kernelMap + 5] = floatBits(1.0 / r)
+}
+
+// ---- The field ----
+
+fn brickLow(center: f64, half: f64, step: f64, count: u64) -> u64 {
+    return u64(num.clamp(num.floor((center - half - step) / (step * 8.0)), 0.0, f64(count - 1)))
+}
+
+fn brickHigh(center: f64, half: f64, step: f64, count: u64) -> u64 {
+    return u64(num.clamp(num.floor((center + half + step) / (step * 8.0)), 0.0, f64(count - 1)))
+}
+
+// Kernels, active bricks and the samples in them. Particles that `keep` marks
+// belong to the surface. Everything is measured from their lowest corner.
+fn prepare(c: u64[], keep: u64[], kept: u64, o: u64[]) -> u64[] {
+    origin = vec.V3(1.0e300, 1.0e300, 1.0e300)
+    for i in 0..c[0] {
+        if keep[i] == 1 {
+            p = fluid.position(c, i)
+            origin = vec.V3(num.min(origin.x, p.x), num.min(origin.y, p.y), num.min(origin.z, p.z))
+        }
+    }
+    near = array(fluid.cloudHead + kept * fluid.particleWords)
+    near[0] = kept
+    near[1] = fluid.particleWords
+    to = fluid.cloudHead
+    for i in 0..c[0] {
+        if keep[i] == 1 {
+            vec.store(mut near, to, vec.sub(fluid.position(c, i), origin))
+            near[to + fluid.radiusAt] = floatBits(fluid.radius(c, i))
+            vec.store(mut near, to + fluid.velocityAt, fluid.velocity(c, i))
+            to = to + fluid.particleWords
+        }
+    }
+    kernels = array(kept * kernelWords)
+    far = real(o, reach)
+    ellipsoids = o[mode] == u64(Mode.Ellipsoids)
+    if ellipsoids {
+        far = 0.0
+        h = fluid.index(near, real(o, reach))
+        list = vector()
+        a = array(9)
+        v = array(9)
+        for i in 0..kept { far = num.max(far, kernel(near, h, i, o, mut list, mut a, mut v, mut kernels, i * kernelWords)) }
+    } else {
+        for i in 0..kept {
+            vec.store(mut kernels, i * kernelWords, fluid.position(near, i))
+            ball(mut kernels, i * kernelWords, far)
+            kernels[i * kernelWords + kernelRadius] = floatBits(fluid.radius(near, i))
+        }
+    }
+
+    step = real(o, voxel)
+    low = vec.V3(1.0e300, 1.0e300, 1.0e300)
+    high = vec.V3(-1.0e300, -1.0e300, -1.0e300)
+    for i in 0..kept {
+        m = vec.load(kernels, i * kernelWords)
+        e = vec.load(kernels, i * kernelWords + kernelBox)
+        low = vec.V3(num.min(low.x, m.x - e.x), num.min(low.y, m.y - e.y), num.min(low.z, m.z - e.z))
+        high = vec.V3(num.max(high.x, m.x + e.x), num.max(high.y, m.y + e.y), num.max(high.z, m.z + e.z))
+    }
+    low = vec.V3(low.x - 2.0 * step, low.y - 2.0 * step, low.z - 2.0 * step)
+    fx = num.max(1.0, num.ceil((high.x + 2.0 * step - low.x) / step))
+    fy = num.max(1.0, num.ceil((high.y + 2.0 * step - low.y) / step))
+    fz = num.max(1.0, num.ceil((high.z + 2.0 * step - low.z) / step))
+    if !(fx <= 1024.0 && fy <= 1024.0 && fz <= 1024.0) { fail("fluidsurface: the liquid is more than 1024 voxels wide, take a larger voxel") }
+    g = sdf.grid(low, vec.V3(low.x + fx * step, low.y + fy * step, low.z + fz * step), u64(fx), u64(fy), u64(fz))
+    g[sdf.maxActiveBricks] = o[maxBricks]
+    g[sdf.maxTris] = o[maxTris]
+    nbx = (u64(fx) + 7) / 8
+    nby = (u64(fy) + 7) / 8
+    nbz = (u64(fz) + 7) / 8
+    marks = array(nbx * nby * nbz)
+    for i in 0..kept {
+        m = vec.load(kernels, i * kernelWords)
+        e = vec.load(kernels, i * kernelWords + kernelBox)
+        for bz in brickLow(m.z - low.z, e.z, step, nbz)..brickHigh(m.z - low.z, e.z, step, nbz) + 1 {
+            for by in brickLow(m.y - low.y, e.y, step, nby)..brickHigh(m.y - low.y, e.y, step, nby) + 1 {
+                for bx in brickLow(m.x - low.x, e.x, step, nbx)..brickHigh(m.x - low.x, e.x, step, nbx) + 1 { marks[(bz * nby + by) * nbx + bx] = 1 }
+            }
+        }
+    }
+    active = 0
+    for i in 0..marks.len {
+        if marks[i] == 1 {
+            active = active + 1
+            marks[i] = active
+        }
+    }
+    if active > o[maxBricks] { fail("fluidsurface: more active bricks than maxBricks") }
+
+    // Sample the bricks: each kernel adds itself to the corners that it covers.
+    lanes = 5
+    if ellipsoids { lanes = 1 }
+    centers = array(fluid.cloudHead + kept * 3)
+    centers[0] = kept
+    centers[1] = 3
+    for i in 0..kept { vec.store(mut centers, fluid.cloudHead + i * 3, vec.load(kernels, i * kernelWords)) }
+    h2 = fluid.index(centers, far)
+    s = array(planHead + kept * (kernelWords + 3) + h2.len + 16 + active + marks.len + active * 512 * lanes)
+    vec.store(mut s, originAt, origin)
+    s[kernelCount] = kept
+    s[kernelsAt] = planHead
+    s[speedsAt] = s[kernelsAt] + kept * kernelWords
+    s[hashAt] = s[speedsAt] + kept * 3
+    s[hashSize] = h2.len
+    s[gridAt] = s[hashAt] + h2.len
+    s[bricksAt] = s[gridAt] + 16
+    s[brickCount] = active
+    s[mapAt] = s[bricksAt] + active
+    s[valuesAt] = s[mapAt] + marks.len
+    s[reachAt] = floatBits(far)
+    s[planMode] = o[mode]
+    s[planLevel] = o[level]
+    s[planReach] = o[reach]
+    s[lanesAt] = lanes
+    for i in 0..kernels.len { s[s[kernelsAt] + i] = kernels[i] }
+    for i in 0..kept { vec.store(mut s, s[speedsAt] + i * 3, fluid.velocity(near, i)) }
+    for i in 0..h2.len { s[s[hashAt] + i] = h2[i] }
+    for i in 0..16 { s[s[gridAt] + i] = g[i] }
+    at = s[bricksAt]
+    for i in 0..marks.len {
+        s[s[mapAt] + i] = marks[i]
+        if marks[i] > 0 {
+            s[at] = i % nbx | i / nbx % nby << 16 | i / nbx / nby << 32
+            at = at + 1
+        }
+    }
+    for i in 0..kept { splat(mut s, i) }
+    return move s
+}
+
+// Add kernel i to the samples under it.
+fn splat(mut s: u64[], i: u64) {
+    at = s[kernelsAt] + i * kernelWords
+    g = s[gridAt]
+    low = vec.load(s, g + sdf.low)
+    high = vec.load(s, g + sdf.high)
+    step = (high.x - low.x) / f64(s[g + sdf.nx])
+    nbx = (s[g + sdf.nx] + 7) / 8
+    nby = (s[g + sdf.ny] + 7) / 8
+    m = vec.sub(vec.load(s, at), low)
+    e = vec.load(s, at + kernelBox)
+    g00 = fromBits(s[at + kernelMap])
+    g01 = fromBits(s[at + kernelMap + 1])
+    g02 = fromBits(s[at + kernelMap + 2])
+    g11 = fromBits(s[at + kernelMap + 3])
+    g12 = fromBits(s[at + kernelMap + 4])
+    g22 = fromBits(s[at + kernelMap + 5])
+    weight = fromBits(s[at + kernelWeight])
+    r = fromBits(s[at + kernelRadius])
+    lanes = s[lanesAt]
+    x0 = u64(num.max(0.0, num.ceil((m.x - e.x) / step)))
+    x1 = u64(num.floor((m.x + e.x) / step)) + 1
+    for z in u64(num.max(0.0, num.ceil((m.z - e.z) / step)))..u64(num.floor((m.z + e.z) / step)) + 1 {
+        rz = f64(z) * step - m.z
+        for y in u64(num.max(0.0, num.ceil((m.y - e.y) / step)))..u64(num.floor((m.y + e.y) / step)) + 1 {
+            ry = f64(y) * step - m.y
+            bricks = s[mapAt] + (z / 8 * nby + y / 8) * nbx
+            inside = ((z & 7) * 8 + (y & 7)) * 8
+            for x in x0..x1 {
+                rx = f64(x) * step - m.x
+                qx = g00 * rx + g01 * ry + g02 * rz
+                qy = g01 * rx + g11 * ry + g12 * rz
+                qz = g02 * rx + g12 * ry + g22 * rz
+                u = 1.0 - (qx * qx + qy * qy + qz * qz)
+                if u > 0.0 {
+                    b = s[bricks + x / 8]
+                    if b > 0 {
+                        to = s[valuesAt] + ((b - 1) * 512 + inside + (x & 7)) * lanes
+                        w = u * u * u
+                        if lanes == 1 { s[to] = floatBits(fromBits(s[to]) + weight * w) } else {
+                            s[to] = floatBits(fromBits(s[to]) + w)
+                            s[to + 1] = floatBits(fromBits(s[to + 1]) - w * rx)
+                            s[to + 2] = floatBits(fromBits(s[to + 2]) - w * ry)
+                            s[to + 3] = floatBits(fromBits(s[to + 3]) - w * rz)
+                            s[to + 4] = floatBits(fromBits(s[to + 4]) + w * r)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// The distance that five sums of plain balls give.
+fn balls(w: f64, x: f64, y: f64, z: f64, r: f64, far: f64) -> f64 {
+    if w <= 1.0e-12 { return far }
+    return sqrt(x * x + y * y + z * z) / w - r / w
+}
+
+// The sample at a corner of the grid, as a field for sdf.meshRange.
+fn sampled(s: u64[], p: vec.V3) -> f64 {
+    g = s[gridAt]
+    low = vec.load(s, g + sdf.low)
+    high = vec.load(s, g + sdf.high)
+    step = (high.x - low.x) / f64(s[g + sdf.nx])
+    x = u64((p.x - low.x) / step + 0.5)
+    y = u64((p.y - low.y) / step + 0.5)
+    z = u64((p.z - low.z) / step + 0.5)
+    b = 0
+    if x < s[g + sdf.nx] && y < s[g + sdf.ny] && z < s[g + sdf.nz] { b = s[s[mapAt] + (z / 8 * ((s[g + sdf.ny] + 7) / 8) + y / 8) * ((s[g + sdf.nx] + 7) / 8) + x / 8] }
+    if s[lanesAt] == 1 {
+        if b == 0 { return fromBits(s[planLevel]) }
+        return fromBits(s[planLevel]) - fromBits(s[s[valuesAt] + (b - 1) * 512 + ((z & 7) * 8 + (y & 7)) * 8 + (x & 7)])
+    }
+    if b == 0 { return fromBits(s[planReach]) }
+    at = s[valuesAt] + ((b - 1) * 512 + ((z & 7) * 8 + (y & 7)) * 8 + (x & 7)) * 5
+    return balls(fromBits(s[at]), fromBits(s[at + 1]), fromBits(s[at + 2]), fromBits(s[at + 3]), fromBits(s[at + 4]), fromBits(s[planReach]))
+}
+
+// The first kernel in a cell plus one, in the index inside a prepared surface.
+fn seek(s: u64[], from: u64, x: i64, y: i64, z: i64) -> u64 {
+    h = s[hashAt]
+    one = from
+    while one != 0 {
+        at = h + s[h + fluid.hashCells] + (one - 1) * 3
+        if s[at] == u64(x) && s[at + 1] == u64(y) && s[at + 2] == u64(z) { return one }
+        one = s[h + s[h + fluid.hashNext] + one - 1]
+    }
+    return 0
+}
+
+fn first(s: u64[], x: i64, y: i64, z: i64) -> u64 {
+    h = s[hashAt]
+    return seek(s, s[h + fluid.hashHead + (fluid.slot(x, y, z) & s[h + fluid.hashMask])], x, y, z)
+}
+
+fn after(s: u64[], one: u64, x: i64, y: i64, z: i64) -> u64 {
+    h = s[hashAt]
+    return seek(s, s[h + s[h + fluid.hashNext] + one - 1], x, y, z)
+}
+
+// ---- Filters, from surface_filter ----
+
+// The vertices next to each vertex, sorted: n + 1 offsets and then the list.
+fn rings(m: u64[]) -> u64[] {
+    n = m[0]
+    base = 8 + n * 6
+    start = array(n + 1)
+    for i in 0..m[1] * 3 { start[m[base + i] + 1] = start[m[base + i] + 1] + 2 }
+    for i in 0..n { start[i + 1] = start[i + 1] + start[i] }
+    list = array(m[1] * 6)
+    fill = array(n)
+    for t in 0..m[1] {
+        for k in 0..3 {
+            a = m[base + t * 3 + k]
+            for j in 1..3 {
+                b = m[base + t * 3 + (k + j) % 3]
+                // Insert in order.
+                from = start[a]
+                at = from + fill[a]
+                known = false
+                while at > from && !known && list[at - 1] >= b {
+                    if list[at - 1] == b { known = true } else { at = at - 1 }
+                }
+                if !known && a != b {
+                    last = from + fill[a]
+                    while last > at {
+                        list[last] = list[last - 1]
+                        last = last - 1
+                    }
+                    list[at] = b
+                    fill[a] = fill[a] + 1
+                }
+            }
+        }
+    }
+    total = 0
+    for i in 0..n { total = total + fill[i] }
+    out = array(n + 1 + total)
+    at = n + 1
+    for i in 0..n {
+        out[i] = at
+        for j in 0..fill[i] { out[at + j] = list[start[i] + j] }
+        at = at + fill[i]
+    }
+    out[n] = at
+    return move out
+}
+
+fn laplacian(ring: u64[], source: u64[], from: u64, n: u64, factor: f64, mut out: u64[], to: u64) {
+    for i in 0..n {
+        px = fromBits(source[from + i * 3])
+        py = fromBits(source[from + i * 3 + 1])
+        pz = fromBits(source[from + i * 3 + 2])
+        dx = 0.0
+        dy = 0.0
+        dz = 0.0
+        for k in ring[i]..ring[i + 1] {
+            q = from + ring[k] * 3
+            dx = dx + fromBits(source[q]) - px
+            dy = dy + fromBits(source[q + 1]) - py
+            dz = dz + fromBits(source[q + 2]) - pz
+        }
+        k = 0.0
+        if ring[i + 1] > ring[i] { k = factor / f64(ring[i + 1] - ring[i]) }
+        out[to + i * 3] = floatBits(px + dx * k)
+        out[to + i * 3 + 1] = floatBits(py + dy * k)
+        out[to + i * 3 + 2] = floatBits(pz + dz * k)
+    }
+}
+
+// Smooth a mesh without shrinking it (Taubin). 0.5 and -0.53 are usual.
+fn smooth(mut m: u64[], passes: u64, inward: f64, outward: f64) {
+    if passes > 0 && m[0] > 0 && m[1] > 0 && fluid.finite(inward) && fluid.finite(outward) {
+        ring = rings(m)
+        other = array(m[0] * 3)
+        same = array(m[0] * 3)
+        for i in 0..same.len { same[i] = m[8 + i] }
+        for pass in 0..passes {
+            laplacian(ring, same, 0, m[0], inward, mut other, 0)
+            laplacian(ring, other, 0, m[0], outward, mut same, 0)
+        }
+        for i in 0..same.len { m[8 + i] = same[i] }
+    }
+}
+
+// Normals from the faces around each vertex, three words each.
+fn faceNormals(m: u64[]) -> u64[] {
+    n = m[0]
+    out = array(n * 3)
+    for t in 0..m[1] {
+        a = mesh.corner(m, t, 0)
+        b = mesh.corner(m, t, 1)
+        c = mesh.corner(m, t, 2)
+        p = mesh.position(m, a)
+        f = vec.cross(vec.sub(mesh.position(m, b), p), vec.sub(mesh.position(m, c), p))
+        for k in 0..3 {
+            i = a
+            if k == 1 { i = b }
+            if k == 2 { i = c }
+            vec.store(mut out, i * 3, vec.add(vec.load(out, i * 3), f))
+        }
+    }
+    for i in 0..n {
+        f = vec.load(out, i * 3)
+        size = vec.length(f)
+        if fluid.finite(size) && size > 1.0e-18 { vec.store(mut out, i * 3, vec.mul(f, 1.0 / size)) } else { vec.store(mut out, i * 3, vec.V3(0.0, 1.0, 0.0)) }
+    }
+    return move out
+}
+
+// Normals from the slope of a field over a cube of side `size` around each
+// vertex. Where the field is flat they come from the faces.
+fn gradientNormals(mut m: u64[], data: u64[], field: scoped fn(u64[], vec.V3) -> f64, size: f64) {
+    h = 5.0e-5
+    if fluid.finite(size) && size > 1.0e-7 { h = 0.5 * size }
+    other = faceNormals(m)
+    for i in 0..m[0] {
+        p = mesh.position(m, i)
+        gx = 0.0
+        gy = 0.0
+        gz = 0.0
+        for k in 0..8 {
+            sx = f64(k & 1) * 2.0 - 1.0
+            sy = f64(k >> 1 & 1) * 2.0 - 1.0
+            sz = f64(k >> 2) * 2.0 - 1.0
+            d = field(data, vec.V3(p.x + sx * h, p.y + sy * h, p.z + sz * h)) / (8.0 * h)
+            gx = gx + sx * d
+            gy = gy + sy * d
+            gz = gz + sz * d
+        }
+        size2 = sqrt(gx * gx + gy * gy + gz * gz)
+        n = vec.load(other, i * 3)
+        if fluid.finite(size2) && size2 >= 1.0e-8 { n = vec.V3(gx / size2, gy / size2, gz / size2) }
+        vec.store(mut m, 8 + (m[0] + i) * 3, n)
+    }
+}
+
+// How a wall lifts a liquid. A negative height pushes it down.
+struct Meniscus {
+    height: f64
+    width: f64
+    upX: f64
+    upY: f64
+    upZ: f64
+    leastUp: f64
+}
+
+// The rise at an upright wall for a capillary length and a contact angle.
+fn meniscusOf(capillary: f64, angle: f64) -> Meniscus {
+    if !positive(capillary) || !fluid.finite(angle) { return Meniscus(0.0, 0.0, 0.0, 1.0, 0.0, 0.25) }
+    h = capillary * sqrt(num.max(0.0, 2.0 * (1.0 - num.clamp(num.sin(angle), -1.0, 1.0))))
+    if num.cos(angle) < 0.0 { h = 0.0 - h }
+    return Meniscus(h, capillary, 0.0, 1.0, 0.0, 0.25)
+}
+
+// Bend the free surface next to a wall, a field that is positive in the liquid.
+fn meniscus(mut m: u64[], data: u64[], wall: scoped fn(u64[], vec.V3) -> f64, o: Meniscus) {
+    up = vec.V3(o.upX, o.upY, o.upZ)
+    size = vec.length(up)
+    if m[0] > 0 && fluid.finite(o.height) && positive(o.width) && fluid.finite(o.leastUp) && o.height != 0.0 && fluid.finite(size) && size > 1.0e-8 {
+        up = vec.mul(up, 1.0 / size)
+        moved = array(m[0])
+        for i in 0..m[0] {
+            lean = vec.dot(mesh.normalAt(m, i), up)
+            if lean >= o.leastUp {
+                p = mesh.position(m, i)
+                d = wall(data, p)
+                if fluid.finite(d) && num.max(0.0, d) < 10.0 * o.width {
+                    lift = o.height * num.exp(0.0 - num.max(0.0, d) / o.width) * num.clamp01((lean - o.leastUp) / num.max(1.0e-4, 1.0 - o.leastUp))
+                    if lift != 0.0 {
+                        vec.store(mut m, 8 + i * 3, vec.add(p, vec.mul(up, lift)))
+                        moved[i] = 1
+                    }
+                }
+            }
+        }
+        fresh = faceNormals(m)
+        for i in 0..m[0] {
+            if moved[i] == 1 { vec.store(mut m, 8 + (m[0] + i) * 3, vec.load(fresh, i * 3)) }
+        }
+    }
+}
+
+// Normals of the vertices from `from` to `to` out of the exact field, and their
+// velocities from the particles around them. Six words for each vertex. The
+// eight corners of upstream's cube share one walk over the kernels.
+fn finish(s: u64[], m: u64[], from: u64, to: u64) -> u64[] {
+    out = array((to - from) * 6)
+    g = s[gridAt]
+    h = 0.5 * (fromBits(s[g + sdf.high]) - fromBits(s[g + sdf.low])) / f64(s[g + sdf.nx])
+    far = fromBits(s[reachAt])
+    inverse = fromBits(s[s[hashAt] + fluid.hashInverse])
+    wide = fromBits(s[planReach])
+    lanes = s[lanesAt]
+    sums = array(40)
+    for i in from..to {
+        p = mesh.position(m, i)
+        for j in 0..40 { sums[j] = 0 }
+        vx = 0.0
+        vy = 0.0
+        vz = 0.0
+        total = 0.0
+        best = 1.0e300
+        nearest = 0
+        x0 = fluid.cellOf(p.x - h - far, inverse)
+        y0 = fluid.cellOf(p.y - h - far, inverse)
+        z0 = fluid.cellOf(p.z - h - far, inverse)
+        nx = u64(fluid.cellOf(p.x + h + far, inverse) - x0) + 1
+        ny = u64(fluid.cellOf(p.y + h + far, inverse) - y0) + 1
+        nz = u64(fluid.cellOf(p.z + h + far, inverse) - z0) + 1
+        for c in 0..nx * ny * nz {
+            cx = x0 + i64(c % nx)
+            cy = y0 + i64(c / nx % ny)
+            cz = z0 + i64(c / nx / ny)
+            one = first(s, cx, cy, cz)
+            while one != 0 {
+                at = s[kernelsAt] + (one - 1) * kernelWords
+                rx = p.x - fromBits(s[at])
+                ry = p.y - fromBits(s[at + 1])
+                rz = p.z - fromBits(s[at + 2])
+                d2 = rx * rx + ry * ry + rz * rz
+                if d2 < best {
+                    best = d2
+                    nearest = one - 1
+                }
+                if d2 < far * far {
+                    u = 1.0 - d2 / (far * far)
+                    w = u * u * u
+                    v = s[speedsAt] + (one - 1) * 3
+                    vx = vx + w * fromBits(s[v])
+                    vy = vy + w * fromBits(s[v + 1])
+                    vz = vz + w * fromBits(s[v + 2])
+                    total = total + w
+                }
+                g00 = fromBits(s[at + kernelMap])
+                g01 = fromBits(s[at + kernelMap + 1])
+                g02 = fromBits(s[at + kernelMap + 2])
+                g11 = fromBits(s[at + kernelMap + 3])
+                g12 = fromBits(s[at + kernelMap + 4])
+                g22 = fromBits(s[at + kernelMap + 5])
+                if num.abs(rx) < fromBits(s[at + kernelBox]) + h && num.abs(ry) < fromBits(s[at + kernelBox + 1]) + h && num.abs(rz) < fromBits(s[at + kernelBox + 2]) + h {
+                    for k in 0..8 {
+                        ax = rx + (f64(k & 1) * 2.0 - 1.0) * h
+                        ay = ry + (f64(k >> 1 & 1) * 2.0 - 1.0) * h
+                        az = rz + (f64(k >> 2) * 2.0 - 1.0) * h
+                        qx = g00 * ax + g01 * ay + g02 * az
+                        qy = g01 * ax + g11 * ay + g12 * az
+                        qz = g02 * ax + g12 * ay + g22 * az
+                        e = 1.0 - (qx * qx + qy * qy + qz * qz)
+                        if e > 0.0 {
+                            e = e * e * e
+                            if lanes == 1 { sums[k * 5] = floatBits(fromBits(sums[k * 5]) + fromBits(s[at + kernelWeight]) * e) } else {
+                                sums[k * 5] = floatBits(fromBits(sums[k * 5]) + e)
+                                sums[k * 5 + 1] = floatBits(fromBits(sums[k * 5 + 1]) - e * ax)
+                                sums[k * 5 + 2] = floatBits(fromBits(sums[k * 5 + 2]) - e * ay)
+                                sums[k * 5 + 3] = floatBits(fromBits(sums[k * 5 + 3]) - e * az)
+                                sums[k * 5 + 4] = floatBits(fromBits(sums[k * 5 + 4]) + e * fromBits(s[at + kernelRadius]))
+                            }
+                        }
+                    }
+                }
+                one = after(s, one, cx, cy, cz)
+            }
+        }
+        gx = 0.0
+        gy = 0.0
+        gz = 0.0
+        for k in 0..8 {
+            d = 0.0 - fromBits(sums[k * 5])
+            if lanes == 5 { d = balls(fromBits(sums[k * 5]), fromBits(sums[k * 5 + 1]), fromBits(sums[k * 5 + 2]), fromBits(sums[k * 5 + 3]), fromBits(sums[k * 5 + 4]), wide) }
+            d = d / (8.0 * h)
+            gx = gx + (f64(k & 1) * 2.0 - 1.0) * d
+            gy = gy + (f64(k >> 1 & 1) * 2.0 - 1.0) * d
+            gz = gz + (f64(k >> 2) * 2.0 - 1.0) * d
+        }
+        to3 = (i - from) * 6
+        size = sqrt(gx * gx + gy * gy + gz * gz)
+        if fluid.finite(size) && size >= 1.0e-8 { vec.store(mut out, to3, vec.V3(gx / size, gy / size, gz / size)) }
+        speed = vec.load(s, s[speedsAt] + nearest * 3)
+        if total > 1.0e-15 { speed = vec.V3(vx / total, vy / total, vz / total) } else if best == 1.0e300 {
+            // The vertex drifted away from every particle around it.
+            for j in 0..s[kernelCount] {
+                d = vec.sub(p, vec.load(s, s[kernelsAt] + j * kernelWords))
+                if vec.dot(d, d) < best {
+                    best = vec.dot(d, d)
+                    speed = vec.load(s, s[speedsAt] + j * 3)
+                }
+            }
+        }
+        vec.store(mut out, to3 + 3, speed)
+    }
+    return move out
+}
+
+// ---- The whole surface ----
+
+fn saveRange(path: string, verts: vector, tris: vector) {
+    words = array(2 + verts.len + tris.len)
+    words[0] = verts.len
+    words[1] = tris.len
+    for i in 0..verts.len { words[2 + i] = verts[i] }
+    for i in 0..tris.len { words[2 + verts.len + i] = tris[i] }
+    texture.save(path, words)
+}
+
+// Contour the bricks of a prepared surface. The result does not depend on the
+// number of workers.
+fn contour(s: u64[], workers: u64) -> u64[] {
+    g = array(16)
+    for i in 0..16 { g[i] = s[s[gridAt] + i] }
+    bricks = vector(s[brickCount])
+    for i in 0..s[brickCount] { push(mut bricks, s[s[bricksAt] + i]) }
+    k = workers
+    if k > bricks.len / 16 { k = bricks.len / 16 }
+    if k < 1 { k = 1 }
+    allVerts = vector()
+    allTris = vector()
+    border = wordMap()
+    if k == 1 {
+        verts = vector()
+        tris = vector()
+        r = sdf.meshRange(s, sampled, g, bricks, 0, bricks.len, mut verts, mut tris)
+        if !r.ok { fail(r.error) }
+        w = sdf.weld(mut allVerts, mut allTris, mut border, g, verts, tris)
+        if !w.ok { fail(w.error) }
+        return sdf.pack(allVerts, allTris)
+    }
+    name = "/tmp/velashot-fluidsurface-" + text(host.process()) + "-"
+    pids = array(k)
+    for w in 0..k {
+        pid = host.fork()
+        if pid == 0 {
+            verts = vector()
+            tris = vector()
+            r = sdf.meshRange(s, sampled, g, bricks, bricks.len * w / k, bricks.len * (w + 1) / k, mut verts, mut tris)
+            if !r.ok { host.exit(1) }
+            saveRange(name + text(w), verts, tris)
+            host.exit(0)
+        }
+        pids[w] = u64(pid)
+    }
+    good = true
+    for w in 0..k {
+        if !host.wait(i64(pids[w])) { good = false }
+    }
+    for w in 0..k {
+        if good {
+            words = vector()
+            sdf.loadWords(name + text(w), mut words)
+            verts = vector(words[0])
+            tris = vector(words[1])
+            for i in 0..words[0] { push(mut verts, words[2 + i]) }
+            for i in 0..words[1] { push(mut tris, words[2 + words[0] + i]) }
+            r = sdf.weld(mut allVerts, mut allTris, mut border, g, verts, tris)
+            if !r.ok { good = false }
+        }
+        host.remove(name + text(w))
+    }
+    if !good { fail("fluidsurface: a worker failed") }
+    return sdf.pack(allVerts, allTris)
+}
+
+// Build the surface of a cloud of particles with up to `workers` processes.
+// Read it with mesh, velocities, droplets, bricks and total.
+fn build(c: u64[], o: u64[], workers: u64) -> u64[] {
+    fault = problem(c, o)
+    if fault != "" { fail(fault) }
+    keep = array(c[0])
+    kept = 0
+    drops = vector()
+    lonely = o[lonelyBelow]
+    h = fluid.index(c, real(o, reach))
+    for i in 0..c[0] {
+        if lonely == 0 || neighbors(c, h, i, real(o, reach)) >= lonely {
+            keep[i] = 1
+            kept = kept + 1
+        } else { fluid.add(mut drops, fluid.position(c, i), fluid.velocity(c, i), fluid.radius(c, i) * real(o, dropScale)) }
+    }
+    cloud = fluid.particles(drops)
+    if kept == 0 {
+        none = array(8)
+        still = array(0)
+        return bundle(none, still, cloud, 0, 0)
+    }
+    s = prepare(c, keep, kept, o)
+    m = contour(s, workers)
+    smooth(mut m, o[smoothing], real(o, shrink), real(o, swell))
+    ends = finished(s, m, workers)
+    speeds = array(m[0] * 3)
+    other = faceNormals(m)
+    origin = vec.load(s, originAt)
+    for i in 0..m[0] {
+        n = vec.load(ends, i * 6)
+        if n.x == 0.0 && n.y == 0.0 && n.z == 0.0 { n = vec.load(other, i * 3) }
+        vec.store(mut m, 8 + (m[0] + i) * 3, n)
+        vec.store(mut speeds, i * 3, vec.load(ends, i * 6 + 3))
+    }
+    for i in 0..m[0] { vec.store(mut m, 8 + i * 3, vec.add(mesh.position(m, i), origin)) }
+    g = s[gridAt]
+    return bundle(m, speeds, cloud, s[brickCount], (s[g] + 7) / 8 * ((s[g + 1] + 7) / 8) * ((s[g + 2] + 7) / 8))
+}
+
+// finish for all vertices, spread over the workers.
+fn finished(s: u64[], m: u64[], workers: u64) -> u64[] {
+    k = workers
+    if k > m[0] / 512 { k = m[0] / 512 }
+    if k <= 1 { return finish(s, m, 0, m[0]) }
+    name = "/tmp/velashot-fluidfinish-" + text(host.process()) + "-"
+    pids = array(k)
+    for w in 0..k {
+        pid = host.fork()
+        if pid == 0 {
+            part = finish(s, m, m[0] * w / k, m[0] * (w + 1) / k)
+            texture.save(name + text(w), part)
+            host.exit(0)
+        }
+        pids[w] = u64(pid)
+    }
+    good = true
+    for w in 0..k {
+        if !host.wait(i64(pids[w])) { good = false }
+    }
+    out = array(m[0] * 6)
+    for w in 0..k {
+        if good { texture.restore(name + text(w), mut out, m[0] * w / k * 6) }
+        host.remove(name + text(w))
+    }
+    if !good { fail("fluidsurface: a worker failed") }
+    return move out
+}
+
+fn bundle(m: u64[], speeds: u64[], cloud: u64[], active: u64, all: u64) -> u64[] {
+    b = array(bundleHead + m.len + speeds.len + cloud.len)
+    b[meshAt] = bundleHead
+    b[meshSize] = m.len
+    b[speedAt] = bundleHead + m.len
+    b[cloudAt] = b[speedAt] + speeds.len
+    b[cloudSize] = cloud.len
+    b[statBricks] = active
+    b[statTotal] = all
+    for i in 0..m.len { b[b[meshAt] + i] = m[i] }
+    for i in 0..speeds.len { b[b[speedAt] + i] = speeds[i] }
+    for i in 0..cloud.len { b[b[cloudAt] + i] = cloud[i] }
+    return move b
+}
+
+fn piece(b: u64[], from: u64, n: u64) -> u64[] {
+    out = array(n)
+    for i in 0..n { out[i] = b[from + i] }
+    return move out
+}
+
+fn surface(b: u64[]) -> u64[] {
+    return piece(b, b[meshAt], b[meshSize])
+}
+
+// Three doubles for each vertex, for motion blur.
+fn velocities(b: u64[]) -> u64[] {
+    return piece(b, b[speedAt], b[cloudAt] - b[speedAt])
+}
+
+// Particles too lonely for the mesh, as a Cloud with their velocity.
+fn droplets(b: u64[]) -> u64[] {
+    return piece(b, b[cloudAt], b[cloudSize])
+}

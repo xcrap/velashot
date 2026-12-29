@@ -1,0 +1,913 @@
+// The world of the particle liquid solver: settings, grids, solids, particles,
+// emitters and queries. Ports Bloodshot's sim/liquid/types and the shapes of
+// sim/liquid/boundary in doubles. `liquidsolver.step` advances a world.
+//
+// A world is one vector that the caller owns, so a copy of the vector is a copy
+// of the simulation. SI units, y points up.
+//
+//     o = liquid.options()
+//     o[liquid.cellSize] = floatBits(0.005)
+//     w = vector()
+//     liquid.world(mut w, o)
+//     liquid.addBox(mut w, vec.V3(0.0, 0.0, 0.0), vec.V3(0.16, 0.04, 0.16), still)
+//     for f in 0..60 { liquidsolver.step(mut w, 1.0 / 60.0) }
+//     drops = liquid.cloud(w, 0.0)      // For fluidsurface.build.
+import fluid
+import num
+import vec
+
+enum Flow { Newtonian, CarreauYasuda, Casson }
+
+enum Shape { Ball, Box, Cylinder, Cup, Plane, Field }
+
+// Words of liquid.options. The words marked "whole" are counts or switches,
+// the rest are doubles.
+const origin = 0   // The low corner of the grid.
+const cells = 3   // Whole: cells along x, y and z, at least 2.
+const cellSize = 6
+const gravity = 7
+const density = 10
+const surfaceTension = 11   // Newtons for each meter. Zero turns it off.
+const viscosity = 12   // Pascal seconds, for a Newtonian liquid.
+const flowModel = 13   // Whole: a Flow.
+const flowWords = 14   // Five doubles that `carreau` and `casson` fill.
+const wallGrip = 19   // One sticks to a wall, zero slides.
+const viscosityTolerance = 20
+const viscosityRounds = 21   // Whole.
+const implicitTension = 22   // Whole: stable beyond the capillary step.
+const contactAngle = 23   // Radians. A right angle is neutral.
+const adhesion = 24   // Pull of a wall in m/s2.
+const flip = 25   // Share of the FLIP change, zero is pure APIC.
+const affine = 26   // Whole: zero is plain PIC.
+const band = 27   // Cells of particles under the surface, zero fills the liquid.
+const perAxis = 28   // Whole: 1 to 3 particles along a cell.
+const mostParticles = 29   // Whole.
+const cfl = 30
+const mostSubsteps = 31   // Whole.
+const pressureTolerance = 32   // Divergence in 1/s.
+const pressureRounds = 33   // Whole.
+const layers = 34   // Whole: cells that the velocity reaches into the air.
+const sheets = 35   // Whole: split and merge particles in thin sheets.
+const splitAt = 36   // Gaps in cells.
+const mergeAt = 37
+const reseed = 38   // Whole: fill holes when there is no band.
+const walls = 39   // Whole: a sum of the wall words below.
+const seed = 40   // Whole.
+const optionWords = 41
+
+const wallLeft = 1   // Low x.
+const wallRight = 2
+const wallFloor = 4   // Low y.
+const wallCeiling = 8
+const wallBack = 16   // Low z.
+const wallFront = 32
+const wallAll = 63
+
+// A world: the options, then these words, then the grids.
+const inverseCell = 44
+const time = 45
+const state = 46   // Of the random numbers.
+const gridReady = 47
+const count = 48   // Particles.
+const solids = 49
+const solidsAt = 50
+const fieldsAt = 51
+const particlesAt = 52
+const farValue = 53   // The largest distance that the grids hold.
+
+// What the last step reports.
+const substeps = 54
+const pressureUsed = 55   // Most rounds of a substep.
+const viscosityUsed = 56
+const splits = 57
+const merges = 58
+const seeded = 59
+const pruned = 60
+const jacobi = 61   // One if the better preconditioner failed.
+const wetCells = 62
+const volume = 63   // Cubic meters.
+const divergence = 64   // Most of a wet cell in 1/s.
+const topSpeed = 65
+
+// Where the grids start. The three face grids come one after the other, each
+// with these blocks of w[faceCount + axis] words.
+const faceAt = 66
+const faceCount = 69
+const pressureAt = 72
+const levelAt = 73   // Signed distance to the liquid, negative inside.
+const nodeAt = 74   // Distance to the solids at the corners of the cells.
+const solidAt = 75   // The same at the cell centers.
+const gridHead = 80
+
+const faceSpeed = 0
+const faceBefore = 1
+const faceWeight = 2
+const faceArea = 3   // The open share.
+const faceSolid = 4   // Speed of the solid.
+const faceValid = 5
+const faceOwner = 6   // A solid counted from one.
+const faceBlocks = 7
+
+// Words of a particle.
+const particleSpeed = 3
+const particleAffine = 6   // Rows of the velocity gradient.
+const particleMass = 15
+const particleWords = 16
+
+// Words of a solid. The first ones are for the caller, see `ball` and `place`.
+const solidShape = 0
+const solidId = 1
+const solidSizes = 2
+const solidPlace = 6
+const solidTurn = 9   // A rotation matrix by rows.
+const solidMoving = 18
+const solidSpin = 21
+const friction = 24
+const solidField = 25
+const push3 = 26   // Impulse of the liquid in the last step, in N s.
+const twist3 = 29   // The same about the place, in N m s.
+const solidWords = 32
+
+// The nearest solid, counted from one, or zero.
+struct Near {
+    distance: f64
+    owner: u64
+}
+
+struct Cell {
+    i: u64
+    j: u64
+    k: u64
+    at: u64
+}
+
+// ---- Settings ----
+
+fn options() -> u64[] {
+    o = array(optionWords)
+    for a in 0..3 { o[cells + a] = 32 }
+    o[cellSize] = floatBits(0.01)
+    vec.store(mut o, gravity, vec.V3(0.0, -9.81, 0.0))
+    o[density] = floatBits(1000.0)
+    o[surfaceTension] = floatBits(0.0728)
+    o[wallGrip] = floatBits(1.0)
+    o[viscosityTolerance] = floatBits(1.0e-5)
+    o[viscosityRounds] = 200
+    o[contactAngle] = floatBits(1.5707963267948966)
+    o[affine] = 1
+    o[band] = floatBits(3.0)
+    o[perAxis] = 2
+    o[mostParticles] = 500000
+    o[cfl] = floatBits(1.0)
+    o[mostSubsteps] = 16
+    o[pressureTolerance] = floatBits(1.0e-5)
+    o[pressureRounds] = 200
+    o[layers] = 4
+    o[sheets] = 1
+    o[splitAt] = floatBits(0.75)
+    o[mergeAt] = floatBits(0.2)
+    o[reseed] = 1
+    o[walls] = wallAll - wallCeiling
+    o[seed] = 0x517CC1B727220A95
+    return move o
+}
+
+fn size(mut o: u64[], x: u64, y: u64, z: u64, cell: f64) {
+    o[cells] = x
+    o[cells + 1] = y
+    o[cells + 2] = z
+    o[cellSize] = floatBits(cell)
+}
+
+// Thins from `rest` to `fast` pascal seconds as it shears.
+fn carreau(mut o: u64[], rest: f64, fast: f64, lambda: f64, n: f64, a: f64) {
+    o[flowModel] = u64(Flow.CarreauYasuda)
+    o[flowWords] = floatBits(rest)
+    o[flowWords + 1] = floatBits(fast)
+    o[flowWords + 2] = floatBits(lambda)
+    o[flowWords + 3] = floatBits(n)
+    o[flowWords + 4] = floatBits(a)
+}
+
+// Holds still below a yield stress in pascals.
+fn casson(mut o: u64[], yieldStress: f64, fast: f64, rate: f64) {
+    o[flowModel] = u64(Flow.Casson)
+    o[flowWords] = floatBits(yieldStress)
+    o[flowWords + 1] = floatBits(fast)
+    o[flowWords + 2] = floatBits(rate)
+}
+
+// Whole human blood at 37 C.
+fn blood(mut o: u64[]) {
+    carreau(mut o, 0.056, 0.00345, 3.313, 0.3568, 2.0)
+}
+
+// Take the density, the viscosity, the tension and the contact angle of one of
+// the liquids in `fluid`.
+fn preset(mut o: u64[], kind: fluid.Liquid) {
+    p = fluid.preset(kind)
+    o[density] = p[fluid.density]
+    o[viscosity] = p[fluid.viscosity]
+    o[surfaceTension] = p[fluid.surfaceTension]
+    o[contactAngle] = p[fluid.contactAngle]
+    rest = fromBits(p[fluid.viscosity])
+    fast = fromBits(p[fluid.viscosityThin])
+    if rest > fast * 1.01 && fast >= 0.0 {
+        carreau(mut o, rest, fast, 3.313, 0.3568, 2.0)
+    } else {
+        o[flowModel] = u64(Flow.Newtonian)
+    }
+}
+
+fn least(a: u64, b: u64) -> u64 {
+    if a < b { return a }
+    return b
+}
+
+fn most(a: u64, b: u64) -> u64 {
+    if a > b { return a }
+    return b
+}
+
+fn unitOr(v: vec.V3, other: vec.V3) -> vec.V3 {
+    n = vec.length(v)
+    if n > 1.0e-8 && fluid.finite(n) { return vec.mul(v, 1.0 / n) }
+    return other
+}
+
+// The value of an option, or `other` when it is not finite or below `low`.
+fn atLeast(x: f64, low: f64, other: f64) -> f64 {
+    if fluid.finite(x) && x >= low { return x }
+    return other
+}
+
+// Start an empty world. The vector must be empty. Bad settings fall back to
+// the defaults, as they do upstream.
+fn world(mut w: vector, o: u64[]) {
+    if w.len != 0 { fail("liquid: a world starts from an empty vector") }
+    if o.len != optionWords { fail("liquid: the options come from liquid.options()") }
+    for i in 0..optionWords { push(mut w, o[i]) }
+    for i in optionWords..gridHead { push(mut w, 0) }
+    for a in 0..3 { w[cells + a] = most(o[cells + a], 2) }
+    w[cellSize] = floatBits(atLeast(fromBits(o[cellSize]), 1.0e-5, 0.01))
+    w[density] = floatBits(atLeast(fromBits(o[density]), 1.0e-3, 1000.0))
+    w[surfaceTension] = floatBits(atLeast(fromBits(o[surfaceTension]), 0.0, 0.0))
+    w[viscosity] = floatBits(atLeast(fromBits(o[viscosity]), 0.0, 0.0))
+    w[wallGrip] = floatBits(fluid.clampFinite(fromBits(o[wallGrip]), 0.0, 1.0, 1.0))
+    w[viscosityTolerance] = floatBits(atLeast(fromBits(o[viscosityTolerance]), 1.0e-300, 1.0e-5))
+    w[viscosityRounds] = most(o[viscosityRounds], 1)
+    w[contactAngle] = floatBits(fluid.clampFinite(fromBits(o[contactAngle]), 0.05, 3.0915926535897933, 1.5707963267948966))
+    w[adhesion] = floatBits(atLeast(fromBits(o[adhesion]), 0.0, 0.0))
+    w[flip] = floatBits(fluid.clampFinite(fromBits(o[flip]), 0.0, 1.0, 0.0))
+    w[band] = floatBits(atLeast(fromBits(o[band]), 0.0, 0.0))
+    w[perAxis] = most(1, least(3, o[perAxis]))
+    w[cfl] = floatBits(atLeast(fromBits(o[cfl]), 0.05, 1.0))
+    w[mostSubsteps] = most(o[mostSubsteps], 1)
+    w[pressureTolerance] = floatBits(atLeast(fromBits(o[pressureTolerance]), 1.0e-300, 1.0e-5))
+    w[pressureRounds] = most(o[pressureRounds], 1)
+    w[layers] = most(1, least(16, o[layers]))
+    if o[seed] == 0 { w[seed] = 0x517CC1B727220A95 }
+    w[state] = w[seed]
+    h = fromBits(w[cellSize])
+    w[inverseCell] = floatBits(1.0 / h)
+    far = num.max(4.0, fromBits(w[band]) + 3.0) * h
+    w[farValue] = floatBits(far)
+    nx = w[cells]
+    ny = w[cells + 1]
+    nz = w[cells + 2]
+    at = gridHead
+    for a in 0..3 {
+        faces = nx * ny * nz / w[cells + a] * (w[cells + a] + 1)
+        w[faceAt + a] = at
+        w[faceCount + a] = faces
+        for b in 0..faceBlocks {
+            value = 0
+            if b == faceArea { value = floatBits(1.0) }
+            for i in 0..faces { push(mut w, value) }
+        }
+        at = at + faces * faceBlocks
+    }
+    n = nx * ny * nz
+    w[pressureAt] = at
+    w[levelAt] = at + n
+    w[solidAt] = at + 2 * n
+    w[nodeAt] = at + 3 * n
+    for i in 0..n { push(mut w, 0) }
+    for i in 0..2 * n + (nx + 1) * (ny + 1) * (nz + 1) { push(mut w, floatBits(far)) }
+    w[solidsAt] = w.len
+    w[fieldsAt] = w.len
+    w[particlesAt] = w.len
+}
+
+// The next random number from 0 up to 1, with 24 bits as upstream.
+fn next(mut w: vector) -> f64 {
+    w[state] = w[state] + 0x9E3779B97F4A7C15
+    z = w[state]
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EB
+    z = z ^ (z >> 31)
+    return f64(z >> 40) / 16777216.0
+}
+
+fn read(w: vector, at: u64) -> vec.V3 {
+    return vec.V3(fromBits(w[at]), fromBits(w[at + 1]), fromBits(w[at + 2]))
+}
+
+fn write(mut w: vector, at: u64, v: vec.V3) {
+    w[at] = floatBits(v.x)
+    w[at + 1] = floatBits(v.y)
+    w[at + 2] = floatBits(v.z)
+}
+
+// The high corner of the grid.
+fn corner(w: vector) -> vec.V3 {
+    h = fromBits(w[cellSize])
+    return vec.V3(fromBits(w[origin]) + f64(w[cells]) * h, fromBits(w[origin + 1]) + f64(w[cells + 1]) * h, fromBits(w[origin + 2]) + f64(w[cells + 2]) * h)
+}
+
+fn center(w: vector, i: u64, j: u64, k: u64) -> vec.V3 {
+    h = fromBits(w[cellSize])
+    return vec.V3(fromBits(w[origin]) + (f64(i) + 0.5) * h, fromBits(w[origin + 1]) + (f64(j) + 0.5) * h, fromBits(w[origin + 2]) + (f64(k) + 0.5) * h)
+}
+
+// The cell of a point, the nearest one when it is outside.
+fn cellOf(w: vector, p: vec.V3) -> Cell {
+    g = fromBits(w[inverseCell])
+    i = least(u64(num.max((p.x - fromBits(w[origin])) * g, 0.0)), w[cells] - 1)
+    j = least(u64(num.max((p.y - fromBits(w[origin + 1])) * g, 0.0)), w[cells + 1] - 1)
+    k = least(u64(num.max((p.z - fromBits(w[origin + 2])) * g, 0.0)), w[cells + 2] - 1)
+    return Cell(i, j, k, (k * w[cells + 1] + j) * w[cells] + i)
+}
+
+// Radius of a particle in cells. Two along an axis put the surface of a still
+// liquid in the middle between two cell centers.
+fn radiusCells(across: u64) -> f64 {
+    if across <= 1 { return 0.58 }
+    if across == 2 { return 0.63 }
+    return 0.52
+}
+
+fn particleRadius(w: vector) -> f64 {
+    return radiusCells(w[perAxis]) * fromBits(w[cellSize])
+}
+
+// ---- Solids ----
+
+// A solid is a list of words that one of these makes. The caller then places
+// it, turns it, sets its speed and adds it to a world.
+fn solid(shape: Shape, a: f64, b: f64, c: f64, d: f64) -> u64[] {
+    s = array(solidWords)
+    s[solidShape] = u64(shape)
+    s[solidSizes] = floatBits(a)
+    s[solidSizes + 1] = floatBits(b)
+    s[solidSizes + 2] = floatBits(c)
+    s[solidSizes + 3] = floatBits(d)
+    for i in 0..3 { s[solidTurn + i * 4] = floatBits(1.0) }
+    return move s
+}
+
+fn ball(radius: f64) -> u64[] {
+    s = solid(Shape.Ball, num.max(radius, 1.0e-6), 0.0, 0.0, 0.0)
+    return move s
+}
+
+fn box(half: vec.V3) -> u64[] {
+    s = solid(Shape.Box, num.max(half.x, 1.0e-6), num.max(half.y, 1.0e-6), num.max(half.z, 1.0e-6), 0.0)
+    return move s
+}
+
+// A closed cylinder along y about its middle.
+fn cylinder(radius: f64, half: f64) -> u64[] {
+    s = solid(Shape.Cylinder, num.max(radius, 1.0e-6), num.max(half, 1.0e-6), 0.0, 0.0)
+    return move s
+}
+
+// An open glass along y. It stands on y = 0 and the wall is outside `inner`.
+// The wall and the floor may be thinner than a cell.
+fn cup(inner: f64, wall: f64, height: f64, thick: f64) -> u64[] {
+    h = num.max(height, 1.0e-5)
+    s = solid(Shape.Cup, num.max(inner, 1.0e-5), num.max(wall, 1.0e-5), h, num.clamp(thick, 1.0e-5, h))
+    return move s
+}
+
+// The half space below `offset` along the normal.
+fn plane(normal: vec.V3, offset: f64) -> u64[] {
+    n = unitOr(normal, vec.V3(0.0, 1.0, 0.0))
+    s = solid(Shape.Plane, n.x, n.y, n.z, offset)
+    return move s
+}
+
+// Any shape as a Grid of signed distances, negative inside. `sdf.toGrid` makes
+// one from a function. Leave a cell of room around the shape.
+fn field(g: u64[]) -> u64[] {
+    if g.len < 17 || g[3] != 1 || g.len != 16 + g[0] * g[1] * g[2] { fail("liquid: a field is a Grid with one channel") }
+    s = array(solidWords + g.len)
+    bare = solid(Shape.Field, 0.0, 0.0, 0.0, 0.0)
+    for i in 0..solidWords { s[i] = bare[i] }
+    for i in 0..g.len { s[solidWords + i] = g[i] }
+    return move s
+}
+
+fn place(mut s: u64[], at: vec.V3) {
+    vec.store(mut s, solidPlace, at)
+}
+
+// Turn a solid by a quaternion.
+fn turn(mut s: u64[], x: f64, y: f64, z: f64, w: f64) {
+    n = sqrt(x * x + y * y + z * z + w * w)
+    if n > 1.0e-10 && fluid.finite(n) {
+        a = x / n
+        b = y / n
+        c = z / n
+        d = w / n
+        s[solidTurn] = floatBits(1.0 - 2.0 * (b * b + c * c))
+        s[solidTurn + 1] = floatBits(2.0 * (a * b - c * d))
+        s[solidTurn + 2] = floatBits(2.0 * (a * c + b * d))
+        s[solidTurn + 3] = floatBits(2.0 * (a * b + c * d))
+        s[solidTurn + 4] = floatBits(1.0 - 2.0 * (a * a + c * c))
+        s[solidTurn + 5] = floatBits(2.0 * (b * c - a * d))
+        s[solidTurn + 6] = floatBits(2.0 * (a * c - b * d))
+        s[solidTurn + 7] = floatBits(2.0 * (b * c + a * d))
+        s[solidTurn + 8] = floatBits(1.0 - 2.0 * (a * a + b * b))
+    }
+}
+
+fn moving(mut s: u64[], speed: vec.V3, spin: vec.V3) {
+    vec.store(mut s, solidMoving, speed)
+    vec.store(mut s, solidSpin, spin)
+}
+
+// Make room for `words` more words in front of `at`.
+fn widen(mut w: vector, at: u64, words: u64) {
+    i = w.len
+    for n in 0..words { push(mut w, 0) }
+    while i > at {
+        i = i - 1
+        w[i + words] = w[i]
+    }
+}
+
+// Add a solid and return its slot.
+fn addSolid(mut w: vector, s: u64[]) -> u64 {
+    slot = w[solids]
+    extra = s.len - solidWords
+    widen(mut w, w[fieldsAt], solidWords)
+    at = w[fieldsAt]
+    w[fieldsAt] = at + solidWords
+    w[particlesAt] = w[particlesAt] + solidWords
+    for i in 0..solidWords { w[at + i] = s[i] }
+    if extra > 0 {
+        w[at + solidField] = w[particlesAt] - w[fieldsAt]
+        widen(mut w, w[particlesAt], extra)
+        for i in 0..extra { w[w[particlesAt] + i] = s[solidWords + i] }
+        w[particlesAt] = w[particlesAt] + extra
+    }
+    w[solids] = slot + 1
+    return slot
+}
+
+// Replace the solid of a slot, for one that moves. A field keeps its size.
+fn setSolid(mut w: vector, slot: u64, s: u64[]) {
+    if slot < w[solids] {
+        at = w[solidsAt] + slot * solidWords
+        start = w[at + solidField]
+        grid = u64(Shape.Field)
+        if s[solidShape] == grid {
+            if w[at + solidShape] != grid { fail("liquid: a field cannot take the slot of another shape") }
+            for i in 0..3 {
+                if w[w[fieldsAt] + start + i] != s[solidWords + i] { fail("liquid: a field must keep its size") }
+            }
+            for i in solidWords..s.len { w[w[fieldsAt] + start + i - solidWords] = s[i] }
+        }
+        for i in 0..solidWords { w[at + i] = s[i] }
+        w[at + solidField] = start
+    }
+}
+
+fn solidWord(slot: u64, w: vector) -> u64 {
+    return w[solidsAt] + slot * solidWords
+}
+
+// A world point in the frame of the solid whose words start at `at`.
+fn toLocal(w: vector, at: u64, p: vec.V3) -> vec.V3 {
+    x = p.x - fromBits(w[at + solidPlace])
+    y = p.y - fromBits(w[at + solidPlace + 1])
+    z = p.z - fromBits(w[at + solidPlace + 2])
+    t = at + solidTurn
+    return vec.V3(fromBits(w[t]) * x + fromBits(w[t + 3]) * y + fromBits(w[t + 6]) * z, fromBits(w[t + 1]) * x + fromBits(w[t + 4]) * y + fromBits(w[t + 7]) * z, fromBits(w[t + 2]) * x + fromBits(w[t + 5]) * y + fromBits(w[t + 8]) * z)
+}
+
+fn turned(w: vector, at: u64, v: vec.V3) -> vec.V3 {
+    t = at + solidTurn
+    return vec.V3(fromBits(w[t]) * v.x + fromBits(w[t + 1]) * v.y + fromBits(w[t + 2]) * v.z, fromBits(w[t + 3]) * v.x + fromBits(w[t + 4]) * v.y + fromBits(w[t + 5]) * v.z, fromBits(w[t + 6]) * v.x + fromBits(w[t + 7]) * v.y + fromBits(w[t + 8]) * v.z)
+}
+
+fn toWorld(w: vector, at: u64, p: vec.V3) -> vec.V3 {
+    return vec.add(read(w, at + solidPlace), turned(w, at, p))
+}
+
+fn speedAt(w: vector, at: u64, p: vec.V3) -> vec.V3 {
+    return vec.add(read(w, at + solidMoving), vec.cross(read(w, at + solidSpin), vec.sub(p, read(w, at + solidPlace))))
+}
+
+// A rectangle with rounded outside distances: both sides at once.
+fn corner2(x: f64, y: f64) -> f64 {
+    if x <= 0.0 && y <= 0.0 { return num.max(x, y) }
+    if x <= 0.0 { return y }
+    if y <= 0.0 { return x }
+    return sqrt(x * x + y * y)
+}
+
+fn fieldAt(w: vector, start: u64, p: vec.V3) -> f64 {
+    nx = w[start]
+    ny = w[start + 1]
+    nz = w[start + 2]
+    h = fromBits(w[start + 4])
+    return sample(w, start + 16, nx, ny, nz, (p.x - fromBits(w[start + 5])) / h - 0.5, (p.y - fromBits(w[start + 6])) / h - 0.5, (p.z - fromBits(w[start + 7])) / h - 0.5)
+}
+
+// Signed distance to the solid at `at` from a point in its own frame.
+fn distance(w: vector, at: u64, p: vec.V3) -> f64 {
+    shape = w[at + solidShape]
+    a = fromBits(w[at + solidSizes])
+    b = fromBits(w[at + solidSizes + 1])
+    c = fromBits(w[at + solidSizes + 2])
+    d = fromBits(w[at + solidSizes + 3])
+    if shape == u64(Shape.Ball) { return sqrt(p.x * p.x + p.y * p.y + p.z * p.z) - a }
+    if shape == u64(Shape.Box) {
+        x = num.abs(p.x) - a
+        y = num.abs(p.y) - b
+        z = num.abs(p.z) - c
+        ox = num.max(x, 0.0)
+        oy = num.max(y, 0.0)
+        oz = num.max(z, 0.0)
+        return sqrt(ox * ox + oy * oy + oz * oz) + num.min(num.max(x, num.max(y, z)), 0.0)
+    }
+    if shape == u64(Shape.Cylinder) { return corner2(sqrt(p.x * p.x + p.z * p.z) - a, num.abs(p.y) - b) }
+    if shape == u64(Shape.Cup) {
+        r = sqrt(p.x * p.x + p.z * p.z)
+        outer = corner2(r - (a + b), num.abs(p.y - 0.5 * c) - 0.5 * c)
+        hollow = corner2(r - a, d - p.y)
+        return num.max(outer, 0.0 - hollow)
+    }
+    if shape == u64(Shape.Plane) { return a * p.x + b * p.y + c * p.z - d }
+    v = fieldAt(w, w[fieldsAt] + w[at + solidField], p)
+    if fluid.finite(v) { return v }
+    return 1.0
+}
+
+// The unit normal out of a solid, in its own frame.
+fn normal(w: vector, at: u64, p: vec.V3, eps: f64) -> vec.V3 {
+    up = vec.V3(0.0, 1.0, 0.0)
+    if w[at + solidShape] == u64(Shape.Ball) { return unitOr(p, up) }
+    if w[at + solidShape] == u64(Shape.Plane) { return read(w, at + solidSizes) }
+    e = num.max(eps, 1.0e-5)
+    x = distance(w, at, vec.V3(p.x + e, p.y, p.z)) - distance(w, at, vec.V3(p.x - e, p.y, p.z))
+    y = distance(w, at, vec.V3(p.x, p.y + e, p.z)) - distance(w, at, vec.V3(p.x, p.y - e, p.z))
+    z = distance(w, at, vec.V3(p.x, p.y, p.z + e)) - distance(w, at, vec.V3(p.x, p.y, p.z - e))
+    return unitOr(vec.V3(x, y, z), up)
+}
+
+// Whether a segment crosses the wall or the floor of the cup at `at`. Both ends
+// are in its own frame.
+fn crosses(w: vector, at: u64, a: vec.V3, b: vec.V3) -> bool {
+    inner = fromBits(w[at + solidSizes])
+    outer = inner + fromBits(w[at + solidSizes + 1])
+    h = fromBits(w[at + solidSizes + 2])
+    thick = fromBits(w[at + solidSizes + 3])
+    if (a.y > h && b.y > h) || (a.y < 0.0 && b.y < 0.0) { return false }
+    insideA = a.x * a.x + a.z * a.z < inner * inner && a.y > thick && a.y <= h
+    insideB = b.x * b.x + b.z * b.z < inner * inner && b.y > thick && b.y <= h
+    if insideA != insideB {
+        rise = b.y - a.y
+        if (a.y > h || b.y > h) && num.abs(rise) > 1.0e-9 {
+            t = (h - a.y) / rise
+            if t >= 0.0 && t <= 1.0 {
+                x = a.x + (b.x - a.x) * t
+                z = a.z + (b.z - a.z) * t
+                if x * x + z * z < inner * inner { return false }
+            }
+        }
+        return true
+    }
+    if insideA { return false }
+    if distance(w, at, vec.V3((a.x + b.x) * 0.5, (a.y + b.y) * 0.5, (a.z + b.z) * 0.5)) < 0.0 { return true }
+    if (a.y < 0.0 && b.y >= 0.0) || (b.y < 0.0 && a.y >= 0.0) {
+        t = (0.0 - a.y) / (b.y - a.y)
+        x = a.x + (b.x - a.x) * t
+        z = a.z + (b.z - a.z) * t
+        if x * x + z * z <= outer * outer { return true }
+    }
+    return false
+}
+
+// The nearest solid of a point, counted from one. Zero when all are far.
+fn nearest(w: vector, p: vec.V3) -> Near {
+    best = fromBits(w[farValue])
+    owner = 0
+    for s in 0..w[solids] {
+        at = w[solidsAt] + s * solidWords
+        d = distance(w, at, toLocal(w, at, p))
+        if d < best {
+            best = d
+            owner = s + 1
+        }
+    }
+    return Near(best, owner)
+}
+
+// The first cup that a segment crosses, counted from one, or zero.
+fn blocker(w: vector, a: vec.V3, b: vec.V3) -> u64 {
+    for s in 0..w[solids] {
+        at = w[solidsAt] + s * solidWords
+        if w[at + solidShape] == u64(Shape.Cup) {
+            if crosses(w, at, toLocal(w, at, a), toLocal(w, at, b)) { return s + 1 }
+        }
+    }
+    return 0
+}
+
+// Whether a point is inside a solid or beyond a wall.
+fn inSolid(w: vector, p: vec.V3) -> bool {
+    hi = corner(w)
+    closed = w[walls]
+    if (closed & wallLeft) != 0 && p.x < fromBits(w[origin]) { return true }
+    if (closed & wallRight) != 0 && p.x > hi.x { return true }
+    if (closed & wallFloor) != 0 && p.y < fromBits(w[origin + 1]) { return true }
+    if (closed & wallCeiling) != 0 && p.y > hi.y { return true }
+    if (closed & wallBack) != 0 && p.z < fromBits(w[origin + 2]) { return true }
+    if (closed & wallFront) != 0 && p.z > hi.z { return true }
+    if w[solids] == 0 { return false }
+    near = nearest(w, p)
+    return near.distance < 0.0
+}
+
+// The impulse of the liquid on a solid during the last step, and its moment
+// about the place of the solid.
+fn impulse(w: vector, slot: u64) -> vec.V3 {
+    return read(w, solidWord(slot, w) + push3)
+}
+
+fn angularImpulse(w: vector, slot: u64) -> vec.V3 {
+    return read(w, solidWord(slot, w) + twist3)
+}
+
+// ---- Particles ----
+
+// Where the words of a particle start.
+fn word(w: vector, i: u64) -> u64 {
+    return w[particlesAt] + i * particleWords
+}
+
+fn position(w: vector, i: u64) -> vec.V3 {
+    return read(w, w[particlesAt] + i * particleWords)
+}
+
+fn velocity(w: vector, i: u64) -> vec.V3 {
+    return read(w, w[particlesAt] + i * particleWords + particleSpeed)
+}
+
+fn mass(w: vector, i: u64) -> f64 {
+    return fromBits(w[w[particlesAt] + i * particleWords + particleMass])
+}
+
+// Append a particle at rest in its own frame. Return where its words start.
+fn append(mut w: vector, p: vec.V3, v: vec.V3, m: f64) -> u64 {
+    at = w[particlesAt] + w[count] * particleWords
+    if at + particleWords > w.len {
+        for i in 0..particleWords { push(mut w, 0) }
+    }
+    write(mut w, at, p)
+    write(mut w, at + particleSpeed, v)
+    for i in particleAffine..particleMass { w[at + i] = 0 }
+    w[at + particleMass] = floatBits(m)
+    w[count] = w[count] + 1
+    return at
+}
+
+// Add one particle if it is finite, outside the solids and below the limit.
+// The rows are its velocity gradient. The mass is 1 for a normal particle.
+fn addParticle(mut w: vector, p: vec.V3, v: vec.V3, rowX: vec.V3, rowY: vec.V3, rowZ: vec.V3, m: f64) {
+    if w[count] < w[mostParticles] && fluid.finiteV(p) && fluid.finiteV(v) && !inSolid(w, p) {
+        weight = 1.0
+        if m > 1.0e-4 && fluid.finite(m) { weight = m }
+        at = append(mut w, p, v, weight)
+        write(mut w, at + particleAffine, rowX)
+        write(mut w, at + particleAffine + 3, rowY)
+        write(mut w, at + particleAffine + 6, rowZ)
+    }
+}
+
+// Which particles of the lattice in a box to keep.
+struct Filter {
+    kind: u64   // 0 all, 1 a ball about the middle, 2 a cylinder from the base.
+    x: f64
+    y: f64
+    z: f64
+    radius: f64
+    height: f64
+}
+
+fn seedLattice(mut w: vector, low: vec.V3, high: vec.V3, v: vec.V3, f: Filter) {
+    o = read(w, origin)
+    hi = corner(w)
+    lo = vec.V3(num.max(low.x, o.x), num.max(low.y, o.y), num.max(low.z, o.z))
+    up = vec.V3(num.min(high.x, hi.x), num.min(high.y, hi.y), num.min(high.z, hi.z))
+    if lo.x < up.x && lo.y < up.y && lo.z < up.z {
+        across = w[perAxis]
+        pace = fromBits(w[cellSize]) / f64(across)
+        i0 = u64((lo.x - o.x) / pace)
+        j0 = u64((lo.y - o.y) / pace)
+        k0 = u64((lo.z - o.z) / pace)
+        i1 = least(u64(num.ceil((up.x - o.x) / pace)), w[cells] * across)
+        j1 = least(u64(num.ceil((up.y - o.y) / pace)), w[cells + 1] * across)
+        k1 = least(u64(num.ceil((up.z - o.z) / pace)), w[cells + 2] * across)
+        r2 = f.radius * f.radius
+        for k in k0..k1 {
+            z = o.z + (f64(k) + 0.5) * pace
+            for j in j0..j1 {
+                y = o.y + (f64(j) + 0.5) * pace
+                for i in i0..i1 {
+                    x = o.x + (f64(i) + 0.5) * pace
+                    ok = x >= lo.x && x <= up.x && y >= lo.y && y <= up.y && z >= lo.z && z <= up.z
+                    dx = x - f.x
+                    dz = z - f.z
+                    if f.kind == 1 { ok = dx * dx + (y - f.y) * (y - f.y) + dz * dz <= r2 }
+                    if f.kind == 2 { ok = y >= f.y && y <= f.y + f.height && dx * dx + dz * dz <= r2 }
+                    if ok && w[count] < w[mostParticles] {
+                        p = vec.V3(x, y, z)
+                        if !inSolid(w, p) { at = append(mut w, p, v, 1.0) }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// Fill a box, a ball or an upright cylinder with particles.
+fn addBox(mut w: vector, low: vec.V3, high: vec.V3, v: vec.V3) {
+    seedLattice(mut w, low, high, v, Filter(0, 0.0, 0.0, 0.0, 0.0, 0.0))
+}
+
+fn addBall(mut w: vector, middle: vec.V3, radius: f64, v: vec.V3) {
+    if radius > 0.0 {
+        r = vec.V3(radius, radius, radius)
+        seedLattice(mut w, vec.sub(middle, r), vec.add(middle, r), v, Filter(1, middle.x, middle.y, middle.z, radius, 0.0))
+    }
+}
+
+fn addCylinder(mut w: vector, base: vec.V3, radius: f64, height: f64, v: vec.V3) {
+    if radius > 0.0 && height > 0.0 {
+        low = vec.V3(base.x - radius, base.y, base.z - radius)
+        high = vec.V3(base.x + radius, base.y + height, base.z + radius)
+        seedLattice(mut w, low, high, v, Filter(2, base.x, base.y, base.z, radius, height))
+    }
+}
+
+// Pour a round stream for dt seconds. The jitter is a share of the gap between
+// two particles, 0.15 upstream and 0.45 at most.
+fn pour(mut w: vector, from: vec.V3, direction: vec.V3, radius: f64, speed: f64, jitter: f64, dt: f64) {
+    if radius > 0.0 && speed > 0.0 && dt > 0.0 {
+        d = unitOr(direction, vec.V3(0.0, -1.0, 0.0))
+        side = vec.V3(1.0, 0.0, 0.0)
+        if num.abs(d.x) >= 0.8 { side = vec.V3(0.0, 0.0, 1.0) }
+        a = unitOr(vec.cross(d, side), vec.V3(0.0, 1.0, 0.0))
+        b = vec.cross(d, a)
+        pace = fromBits(w[cellSize]) / f64(w[perAxis])
+        long = speed * dt
+        slices = most(u64(num.ceil(long / pace)), 1)
+        rings = most(u64(num.ceil(radius / pace)), 1)
+        shake = num.clamp(jitter, 0.0, 0.45) * pace
+        v = vec.mul(d, speed)
+        for s in 0..slices {
+            along = (f64(s) + 0.5) / f64(slices) * long
+            for r in 0..2 * rings + 1 {
+                for c in 0..2 * rings + 1 {
+                    if w[count] < w[mostParticles] {
+                        jx = (next(mut w) - 0.5) * 2.0 * shake
+                        jz = (next(mut w) - 0.5) * 2.0 * shake
+                        ja = (next(mut w) - 0.5) * 2.0 * shake
+                        x = (f64(c) - f64(rings)) * pace + jx
+                        z = (f64(r) - f64(rings)) * pace + jz
+                        if x * x + z * z <= radius * radius {
+                            p = vec.add(vec.add(from, vec.mul(d, along + ja)), vec.add(vec.mul(a, x), vec.mul(b, z)))
+                            if !inSolid(w, p) { at = append(mut w, p, v, 1.0) }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ---- Queries ----
+
+// Sample nx * ny * nz doubles from `start`, trilinear, with the coordinates in
+// samples and clamped to the grid.
+fn sample(w: vector, start: u64, nx: u64, ny: u64, nz: u64, gx: f64, gy: f64, gz: f64) -> f64 {
+    x = gx
+    y = gy
+    z = gz
+    if !(x > 0.0) { x = 0.0 }
+    if !(y > 0.0) { y = 0.0 }
+    if !(z > 0.0) { z = 0.0 }
+    if x > f64(nx - 1) { x = f64(nx - 1) }
+    if y > f64(ny - 1) { y = f64(ny - 1) }
+    if z > f64(nz - 1) { z = f64(nz - 1) }
+    i = u64(x)
+    j = u64(y)
+    k = u64(z)
+    dx = 0
+    dy = 0
+    dz = 0
+    if i + 1 < nx { dx = 1 }
+    if j + 1 < ny { dy = nx }
+    if k + 1 < nz { dz = nx * ny }
+    tx = x - f64(i)
+    ty = y - f64(j)
+    tz = z - f64(k)
+    a = start + (k * ny + j) * nx + i
+    b = a + dy
+    c = a + dz
+    d = c + dy
+    va = fromBits(w[a])
+    vb = fromBits(w[b])
+    vc = fromBits(w[c])
+    vd = fromBits(w[d])
+    va = va + (fromBits(w[a + dx]) - va) * tx
+    vb = vb + (fromBits(w[b + dx]) - vb) * tx
+    vc = vc + (fromBits(w[c + dx]) - vc) * tx
+    vd = vd + (fromBits(w[d + dx]) - vd) * tx
+    va = va + (vb - va) * ty
+    vc = vc + (vd - vc) * ty
+    return va + (vc - va) * tz
+}
+
+fn cellValue(w: vector, start: u64, p: vec.V3) -> f64 {
+    g = fromBits(w[inverseCell])
+    return sample(w, start, w[cells], w[cells + 1], w[cells + 2], (p.x - fromBits(w[origin])) * g - 0.5, (p.y - fromBits(w[origin + 1])) * g - 0.5, (p.z - fromBits(w[origin + 2])) * g - 0.5)
+}
+
+// Pressure in pascals.
+fn pressure(w: vector, p: vec.V3) -> f64 {
+    return cellValue(w, w[pressureAt], p)
+}
+
+// Signed distance to the surface in meters, negative in the liquid.
+fn level(w: vector, p: vec.V3) -> f64 {
+    return cellValue(w, w[levelAt], p)
+}
+
+// The velocity of the grid at a point.
+fn flowAt(w: vector, p: vec.V3) -> vec.V3 {
+    g = fromBits(w[inverseCell])
+    x = (p.x - fromBits(w[origin])) * g
+    y = (p.y - fromBits(w[origin + 1])) * g
+    z = (p.z - fromBits(w[origin + 2])) * g
+    nx = w[cells]
+    ny = w[cells + 1]
+    nz = w[cells + 2]
+    u = sample(w, w[faceAt], nx + 1, ny, nz, x, y - 0.5, z - 0.5)
+    v = sample(w, w[faceAt + 1], nx, ny + 1, nz, x - 0.5, y, z - 0.5)
+    s = sample(w, w[faceAt + 2], nx, ny, nz + 1, x - 0.5, y - 0.5, z)
+    return vec.V3(u, v, s)
+}
+
+// The distances to the surface as a shared Grid.
+fn levels(w: vector) -> u64[] {
+    n = w[cells] * w[cells + 1] * w[cells + 2]
+    g = array(16 + n)
+    for a in 0..3 {
+        g[a] = w[cells + a]
+        g[5 + a] = w[origin + a]
+    }
+    g[3] = 1
+    g[4] = w[cellSize]
+    for i in 0..n { g[16 + i] = w[w[levelAt] + i] }
+    return move g
+}
+
+// The particles as a `fluid` Cloud for fluidsurface, fluidwhite and fluidwet.
+// A radius of zero takes the one of the solver. A split or merged particle
+// gets the radius that keeps its volume.
+fn cloud(w: vector, radius: f64) -> u64[] {
+    r = particleRadius(w)
+    if radius > 0.0 && fluid.finite(radius) { r = radius }
+    out = array(fluid.cloudHead + w[count] * fluid.particleWords)
+    out[0] = w[count]
+    out[1] = fluid.particleWords
+    for i in 0..w[count] {
+        at = fluid.cloudHead + i * fluid.particleWords
+        from = w[particlesAt] + i * particleWords
+        for a in 0..3 {
+            out[at + a] = w[from + a]
+            out[at + fluid.velocityAt + a] = w[from + particleSpeed + a]
+        }
+        m = fromBits(w[from + particleMass])
+        own = r
+        if m != 1.0 { own = r * num.pow(m, 1.0 / 3.0) }
+        out[at + fluid.radiusAt] = floatBits(own)
+        out[at + fluid.radiusAt + 1] = i
+    }
+    return move out
+}

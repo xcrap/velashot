@@ -1,0 +1,704 @@
+// The sea as one camera sees it: a grid that fills the frame, fine up close and
+// coarse at the horizon, with maps of normals, roughness, foam and the light
+// inside the water. Ports the projected grid and the bake of Bloodshot's
+// sim/waves/ocean_view, in doubles. Meters, seconds, y up, the sea at y = 0.
+import host
+import mesh
+import num
+import texture
+import vec
+import wave
+import wavecoast
+import wavefoam
+import wavelean
+import waveoptics
+
+// Words of waveview.camera. Counts are whole, the rest are doubles.
+const eyeAt = 0
+const targetAt = 3
+const fov = 6   // Height of the frame in degrees.
+const aspect = 7
+const gridX = 8
+const gridZ = 9
+const mapX = 10
+const mapZ = 11
+const farEdge = 12
+const margin = 13   // Extra width around the frame, as a share of it.
+const lift = 14   // Raises the horizon of the grid. Below zero takes the wave height.
+const shutter = 15   // Seconds that the shutter stays open.
+const cameraWords = 16
+
+const mostVertices = 2097152
+const mostMap = 4096
+const foamThrough = 0.4   // Light that a thick layer of bubbles lets through.
+const historyWide = 640
+
+// Channels of the maps.
+const mapNormal = 0   // Tangent space, with the relief of the foam.
+const mapRough = 3
+const mapFoam = 4   // Opacity of the foam.
+const mapAir = 5   // The same foam before it is laced.
+const mapGlow = 6   // Light from inside the water, towards the eye.
+const mapWords = 9
+const texelWords = 10   // With the height of the foam in the last word.
+
+// Words of a projector, all doubles.
+const eyeX = 0
+const eyeZ = 1
+const aheadX = 2
+const aheadZ = 3
+const rightX = 4
+const rightZ = 5
+const high = 6
+const sinPitch = 7
+const cosPitch = 8
+const topSlope = 9
+const spanSlope = 10
+const halfWide = 11
+const reach = 12
+const level = 13
+const sunk = 14
+const projectorWords = 15
+
+// Words of a vertex while it is baked.
+const vertexNormal = 3
+const vertexUv = 6
+const vertexGlow = 8
+const vertexWords = 11
+
+// How high the sea stands around the lens, and how far it leans.
+struct Near {
+    top: f64
+    lean: f64
+}
+
+struct Row {
+    wide: f64
+    r: f64
+    wider: f64
+    deeper: f64
+}
+
+// A rest point and the footprint of its pixel, longest along ax, az.
+struct Point {
+    x: f64
+    z: f64
+    ax: f64
+    az: f64
+    least: f64
+    most: f64
+}
+
+fn camera() -> u64[] {
+    v = array(cameraWords)
+    vec.store(mut v, targetAt, vec.V3(0.0, 0.0, -1.0))
+    v[fov] = floatBits(35.0)
+    v[aspect] = floatBits(1.7777778)
+    v[gridX] = 1024
+    v[gridZ] = 640
+    v[mapX] = 2048
+    v[mapZ] = 1280
+    v[farEdge] = floatBits(8000.0)
+    v[margin] = floatBits(0.15)
+    v[lift] = floatBits(-1.0)
+    return move v
+}
+
+fn real(o: u64[], word: u64) -> f64 {
+    return fromBits(o[word])
+}
+
+fn finiteAt(v: u64[], word: u64) -> bool {
+    return wave.finite(real(v, word)) && wave.finite(real(v, word + 1)) && wave.finite(real(v, word + 2))
+}
+
+// The first fault of a camera, or "".
+fn problem(v: u64[]) -> string {
+    if v.len < cameraWords { return "waveview: take the camera from waveview.camera" }
+    if !finiteAt(v, eyeAt) || !finiteAt(v, targetAt) { return "waveview: eye and target must be finite" }
+    if vec.length(vec.sub(vec.load(v, targetAt), vec.load(v, eyeAt))) < 1.0e-6 { return "waveview: eye and target must be apart" }
+    if !(real(v, fov) > 0.1 && real(v, fov) < 170.0) || !(real(v, aspect) > 0.01 && real(v, aspect) < 100.0) || !wave.finite(real(v, farEdge)) || real(v, farEdge) <= 1.0 {
+        return "waveview: invalid field of view, aspect or far edge"
+    }
+    if !(real(v, margin) >= 0.0 && real(v, margin) <= 2.0) || !wave.finite(real(v, lift)) || !wave.notNegative(real(v, shutter)) { return "waveview: invalid margin, lift or shutter" }
+    if v[gridX] < 2 || v[gridZ] < 2 || v[gridX] > mostVertices || v[gridZ] > mostVertices || v[gridX] * v[gridZ] > mostVertices { return "waveview: the grid needs 2 points a side and at most 2097152 in all" }
+    if v[mapX] < 1 || v[mapZ] < 1 || v[mapX] > mostMap || v[mapZ] > mostMap { return "waveview: a map has 1 to 4096 texels a side" }
+    return ""
+}
+
+// ---- The projected grid ----
+
+// `height` is the significant height of the sea and p its wavelean.pyramid.
+fn nearSea(p: u64[], v: u64[], height: f64) -> Near {
+    ex = real(v, eyeAt)
+    ey = real(v, eyeAt + 1)
+    ez = real(v, eyeAt + 2)
+    step = num.min(3.0 * (num.abs(ey) + height) + 2.0, 40.0) / 16.0
+    top = -1.0e9
+    lean = 0.0
+    s = array(wavelean.sampleWords)
+    for j in 0..33 {
+        for i in 0..33 {
+            for k in 0..wavelean.sampleWords { s[k] = 0 }
+            for c in 0..p[0] {
+                t = wavelean.tileOf(c)
+                lod = num.max(num.log2(step / fromBits(p[t + wavelean.tileCell])) - 1.0, 0.0)
+                wavelean.addTap(p, t, lod, ex + (f64(i) - 16.0) * step, ez + (f64(j) - 16.0) * step, 1.0, mut s, 0)
+            }
+            dx = fromBits(s[wavelean.moveX])
+            dz = fromBits(s[wavelean.moveZ])
+            top = num.max(top, fromBits(s[wavelean.moveY]))
+            lean = num.max(lean, sqrt(dx * dx + dz * dz))
+        }
+    }
+    return Near(top, lean)
+}
+
+// How far ahead a ray `a` radians under the horizon has come down by `drop`.
+// Below zero is behind.
+fn ahead(drop: f64, a: f64) -> f64 {
+    return drop * num.cos(a) / num.sin(a)
+}
+
+fn projector(v: u64[], height: f64, sea: Near) -> u64[] {
+    eye = vec.load(v, eyeAt)
+    f = vec.unit(vec.sub(vec.load(v, targetAt), eye))
+    flat = sqrt(f.x * f.x + f.z * f.z)
+    p = array(projectorWords)
+    p[eyeX] = floatBits(eye.x)
+    p[eyeZ] = floatBits(eye.z)
+    p[aheadZ] = floatBits(-1.0)
+    p[rightX] = floatBits(1.0)
+    if flat > 1.0e-6 {
+        p[aheadX] = floatBits(f.x / flat)
+        p[aheadZ] = floatBits(f.z / flat)
+        p[rightX] = floatBits(0.0 - f.z / flat)
+        p[rightZ] = floatBits(f.x / flat)
+    }
+    half = 0.5 * real(v, fov) * num.pi() / 180.0
+    rise = real(v, lift)
+    if rise < 0.0 { rise = num.max(height, 0.25) }
+    y = num.max(eye.y + rise, num.max(0.5 * height + 0.25, 0.25))
+    // A positive pitch looks below the horizon. Cameras that only look up get
+    // a finite strip.
+    pitch = num.max(num.atan2(0.0 - f.y, flat), 0.0 - num.min(half * 0.9, 1.2))
+    frame = (1.0 + real(v, margin)) * num.tan(half)
+    around = num.atan(frame)
+    farthest = num.atan2(y, real(v, farEdge))
+    // The top of the frame meets the lowest trough last, and farther out by
+    // however far that leans.
+    upper = farthest
+    if pitch - around > 1.0e-3 {
+        far = ahead(num.max(eye.y + height, 0.0), pitch - around) + sea.lean
+        upper = num.max(num.min(pitch - around, num.atan2(y, far)), farthest)
+    }
+    // The bottom meets the highest wave around the lens first, or the lowest
+    // once it looks back past the lens, again less the lean.
+    lower = pitch + around
+    over = eye.y - sea.top - 0.03 * height
+    if lower > 1.0e-3 || over <= 0.0 {
+        close = 0.0
+        if lower >= 0.5 * num.pi() { close = ahead(num.max(eye.y + height, 0.0), lower) } else {
+            if over > 0.0 { close = ahead(over, lower) }
+        }
+        lower = num.min(num.max(lower, num.atan2(y, close - sea.lean)), num.pi() - 0.08)
+    }
+    if lower <= upper + 1.0e-3 { lower = upper + 0.02 }
+    // Aim at the middle, so that near and far rows stay balanced.
+    middle = 0.5 * (upper + lower)
+    wide = frame * real(v, aspect)
+    p[high] = floatBits(y)
+    p[sinPitch] = floatBits(num.sin(middle))
+    p[cosPitch] = floatBits(num.cos(middle))
+    p[topSlope] = floatBits(num.tan(middle - upper))
+    p[spanSlope] = floatBits(num.tan(middle - lower) - num.tan(middle - upper))
+    p[halfWide] = floatBits(wide)
+    p[reach] = v[farEdge]
+    p[level] = floatBits(flat)
+    p[sunk] = floatBits((num.abs(eye.y) + height) * num.abs(f.y) + sea.lean * sqrt(flat * flat + 1.0 / (wide * wide)))
+    return move p
+}
+
+// The row at sv, 0 at the far edge and 1 at the near one, for steps of dv.
+fn rowAt(p: u64[], sv: f64, dv: f64) -> Row {
+    sy = real(p, topSlope) + real(p, spanSlope) * sv
+    y = real(p, high)
+    below = num.max(real(p, sinPitch) - sy * real(p, cosPitch), y / (real(p, reach) + y))
+    s = y / below
+    r = s * (real(p, cosPitch) + sy * real(p, sinPitch))
+    deeper = s / below * real(p, spanSlope) * dv
+    // Rows are as wide as the lens sees them, so that no texel is spent outside
+    // the frame.
+    wide = r * real(p, level) + real(p, sunk)
+    if wide > 0.25 { return Row(wide, r, real(p, level) * deeper, deeper) }
+    return Row(0.25, r, 0.0, deeper)
+}
+
+fn pointAt(p: u64[], row: Row, su: f64, du: f64) -> Point {
+    sx = (2.0 * su - 1.0) * real(p, halfWide)
+    fx = real(p, aheadX)
+    fz = real(p, aheadZ)
+    rx = real(p, rightX)
+    rz = real(p, rightZ)
+    x = real(p, eyeX) + fx * row.r + rx * (row.wide * sx)
+    z = real(p, eyeZ) + fz * row.r + rz * (row.wide * sx)
+    limit = real(p, reach)
+    lu = num.min(num.abs(row.wide * 2.0 * real(p, halfWide) * du), limit)
+    vx = fx * row.deeper + rx * (row.wider * sx)
+    vz = fz * row.deeper + rz * (row.wider * sx)
+    lv = sqrt(vx * vx + vz * vz)
+    k = 1.0
+    if lv > limit { k = limit / lv }
+    across = num.max(lu, 1.0e-5)
+    along = num.max(lv * k, 1.0e-5)
+    if along >= across { return Point(x, z, vx * k, vz * k, across, along) }
+    return Point(x, z, rx * lu, rz * lu, along, across)
+}
+
+// ---- Tangent space, as the renderer builds it ----
+
+fn uvOf(verts: u64[], i: u64) -> mesh.Uv {
+    return mesh.Uv(fromBits(verts[i * vertexWords + vertexUv]), fromBits(verts[i * vertexWords + vertexUv + 1]))
+}
+
+// The tangent of a triangle at a normal. Its bitangent is cross(n, t), turned
+// over where the UVs are mirrored.
+fn tangent(n: vec.V3, ab: vec.V3, ac: vec.V3, ux: f64, uy: f64, vx: f64, vy: f64) -> vec.V3 {
+    d = ux * vy - uy * vx
+    k = 0.0
+    if d > 0.0 { k = 1.0 }
+    if d < 0.0 { k = -1.0 }
+    raw = vec.mul(vec.sub(vec.mul(ab, vy), vec.mul(ac, uy)), k)
+    t = vec.sub(raw, vec.mul(n, vec.dot(raw, n)))
+    if vec.dot(t, t) > 1.0e-24 { return vec.unit(t) }
+    other = vec.V3(0.0, 1.0, 0.0)
+    if num.abs(n.y) >= 0.999 { other = vec.V3(0.0, 0.0, 1.0) }
+    return vec.unit(vec.cross(other, n))
+}
+
+fn bitangent(n: vec.V3, t: vec.V3, ab: vec.V3, ac: vec.V3, ux: f64, uy: f64, vx: f64, vy: f64) -> vec.V3 {
+    b = vec.cross(n, t)
+    d = ux * vy - uy * vx
+    side = vec.dot(b, vec.sub(vec.mul(ac, ux), vec.mul(ab, vx)))
+    if d > 0.0 && side < 0.0 || d < 0.0 && side > 0.0 { return vec.mul(b, -1.0) }
+    return b
+}
+
+// ---- The bake ----
+
+// The foam that crests left behind, on a coarse map of the frame.
+fn oldFoam(history: u64[], wide: u64, deep: u64, su: f64, sv: f64) -> f64 {
+    if history.len == 0 { return 0.0 }
+    gx = num.clamp(su * f64(wide) - 0.5, 0.0, f64(wide - 1))
+    gz = num.clamp(sv * f64(deep) - 0.5, 0.0, f64(deep - 1))
+    x0 = u64(gx)
+    z0 = u64(gz)
+    x1 = x0
+    z1 = z0
+    if x0 + 1 < wide { x1 = x0 + 1 }
+    if z0 + 1 < deep { z1 = z0 + 1 }
+    fx = gx - f64(x0)
+    a = num.mix(fromBits(history[z0 * wide + x0]), fromBits(history[z0 * wide + x1]), fx)
+    b = num.mix(fromBits(history[z1 * wide + x0]), fromBits(history[z1 * wide + x1]), fx)
+    return num.mix(a, b, gz - f64(z0))
+}
+
+fn historyRow(p: u64[], past: u64[], o: u64[], wide: u64, deep: u64, y: u64, mut out: u64[], at: u64) {
+    row = rowAt(p, (f64(y) + 0.5) / f64(deep), 1.0 / f64(deep))
+    for x in 0..wide {
+        q = pointAt(p, row, (f64(x) + 0.5) / f64(wide), 1.0 / f64(wide))
+        out[at + x] = floatBits(wavefoam.aged(past, o, q.x, q.z, num.max(q.least, q.most * 0.5)))
+    }
+}
+
+// Where the water of every point of one row stands.
+fn closingRow(v: u64[], p: u64[], tiles: u64[], coast: u64[], m: wavecoast.Moment, y: u64, mut out: u64[], at: u64) {
+    dv = 1.0 / f64(v[gridZ] - 1)
+    du = 1.0 / f64(v[gridX] - 1)
+    row = rowAt(p, f64(y) * dv, dv)
+    s = array(wavelean.scratchWords)
+    for x in 0..v[gridX] {
+        q = pointAt(p, row, f64(x) * du, du)
+        wavelean.gather(tiles, q.x, q.z, q.ax, q.az, q.least, q.most, mut s)
+        if coast.len > 0 { wavecoast.modulate(coast, m, q.x, q.z, mut s) }
+        vec.store(mut out, at + x * 3, vec.V3(q.x + fromBits(s[wavelean.moveX]), fromBits(s[wavelean.moveY]), q.z + fromBits(s[wavelean.moveZ])))
+    }
+}
+
+fn vertexRow(v: u64[], p: u64[], tiles: u64[], light: u64[], folds: u64[], o: u64[], history: u64[], coast: u64[], m: wavecoast.Moment, y: u64, mut out: u64[], from: u64) {
+    dv = 1.0 / f64(v[gridZ] - 1)
+    du = 1.0 / f64(v[gridX] - 1)
+    sv = f64(y) * dv
+    row = rowAt(p, sv, dv)
+    eye = vec.load(v, eyeAt)
+    s = array(wavelean.scratchWords)
+    for x in 0..v[gridX] {
+        su = f64(x) * du
+        q = pointAt(p, row, su, du)
+        wavelean.gather(tiles, q.x, q.z, q.ax, q.az, q.least, q.most, mut s)
+        if coast.len > 0 { wavecoast.modulate(coast, m, q.x, q.z, mut s) }
+        pos = vec.V3(q.x + fromBits(s[wavelean.moveX]), fromBits(s[wavelean.moveY]), q.z + fromBits(s[wavelean.moveZ]))
+        n = wavelean.normal(s)
+        air = 0.0
+        if real(light, waveoptics.bubbles) > 0.0 {
+            fresh = wavefoam.breaking(folds, 0, o, q.x, q.z, num.max(q.least, q.most * 0.75))
+            air = num.clamp01(num.max(fresh, oldFoam(history, historySide(v), historyDeep(v), su, sv)))
+            if coast.len > 0 {
+                sf = wavecoast.surf(coast, m, pos.x, pos.y, pos.z)
+                air = num.max(air, sf.air)
+            }
+        }
+        at = from + x * vertexWords
+        vec.store(mut out, at, pos)
+        vec.store(mut out, at + vertexNormal, n)
+        out[at + vertexUv] = floatBits(su)
+        out[at + vertexUv + 1] = floatBits(1.0 - sv)
+        vec.store(mut out, at + vertexGlow, waveoptics.trace(light, pos, n, eye, q.least, air, coast))
+    }
+}
+
+fn historySide(v: u64[]) -> u64 {
+    if v[mapX] < historyWide { return v[mapX] }
+    return historyWide
+}
+
+fn historyDeep(v: u64[]) -> u64 {
+    if v[mapZ] < historyWide * 5 / 8 { return v[mapZ] }
+    return historyWide * 5 / 8
+}
+
+fn texelRow(v: u64[], p: u64[], tiles: u64[], closing: u64[], verts: u64[], folds: u64[], l: u64[], history: u64[], ripples: f64, coast: u64[], m: wavecoast.Moment, later: wavecoast.Moment, y: u64, mut out: u64[], from: u64) {
+    dv = 1.0 / f64(v[mapZ])
+    du = 1.0 / f64(v[mapX])
+    sv = (f64(y) + 0.5) * dv
+    row = rowAt(p, sv, dv)
+    eye = vec.load(v, eyeAt)
+    gx = v[gridX]
+    gz = v[gridZ]
+    s = array(wavelean.scratchWords)
+    c = array(wavelean.scratchWords)
+    for x in 0..v[mapX] {
+        su = (f64(x) + 0.5) * du
+        q = pointAt(p, row, su, du)
+        wavelean.gather(tiles, q.x, q.z, q.ax, q.az, q.least, q.most, mut s)
+        if coast.len > 0 { wavecoast.modulate(coast, m, q.x, q.z, mut s) }
+        // The triangle of the grid that covers this texel.
+        fx = su * f64(gx - 1)
+        fz = sv * f64(gz - 1)
+        cx = u64(fx)
+        cz = u64(fz)
+        if cx > gx - 2 { cx = gx - 2 }
+        if cz > gz - 2 { cz = gz - 2 }
+        lx = fx - f64(cx)
+        lz = fz - f64(cz)
+        i0 = cz * gx + cx
+        i1 = i0 + gx
+        i2 = i0 + 1
+        w0 = 1.0 - lx - lz
+        w1 = lz
+        w2 = lx
+        if lx + lz > 1.0 {
+            i0 = i0 + 1
+            i2 = i1 + 1
+            w0 = 1.0 - lz
+            w1 = 1.0 - lx
+            w2 = lx + lz - 1.0
+        }
+        a0 = i0 * vertexWords
+        a1 = i1 * vertexWords
+        a2 = i2 * vertexWords
+        p0 = vec.load(verts, a0)
+        p1 = vec.load(verts, a1)
+        p2 = vec.load(verts, a2)
+        flat = vec.unit(blend(verts, a0 + vertexNormal, a1 + vertexNormal, a2 + vertexNormal, w0, w1, w2))
+        fine = wavelean.normal(s)
+        ta = uvOf(verts, i0)
+        tb = uvOf(verts, i1)
+        tc = uvOf(verts, i2)
+        ab = vec.sub(p1, p0)
+        ac = vec.sub(p2, p0)
+        t = tangent(flat, ab, ac, tb.u - ta.u, tb.v - ta.v, tc.u - ta.u, tc.v - ta.v)
+        b = bitangent(flat, t, ab, ac, tb.u - ta.u, tb.v - ta.v, tc.u - ta.u, tc.v - ta.v)
+        n = vec.unit(vec.V3(vec.dot(fine, t), vec.dot(fine, b), num.max(vec.dot(fine, flat), 0.1)))
+
+        wide = num.max(q.least, q.most * 0.75)
+        fresh = wavefoam.breaking(folds, 0, l, q.x, q.z, wide)
+        old = oldFoam(history, historySide(v), historyDeep(v), su, sv)
+        washX = 0.0
+        washZ = 0.0
+        air = 0.0
+        if coast.len > 0 {
+            sf = wavecoast.surf(coast, m, q.x + fromBits(s[wavelean.moveX]), fromBits(s[wavelean.moveY]), q.z + fromBits(s[wavelean.moveZ]))
+            fresh = num.clamp01(num.max(fresh, sf.fresh))
+            old = num.clamp01(num.max(old, sf.aged))
+            washX = sf.washX
+            washZ = sf.washZ
+            air = sf.air
+        }
+        foam = wavefoam.laid(l, fresh, old, q.x + washX, q.z + washZ, wide)
+        cover = foam.cover * (0.45 + 0.55 * foam.thick)
+        stand = real(l, wavefoam.relief) * foam.cover * foam.thick * (1.0 - wave.smooth(0.02, 0.12, wide))
+
+        // The light was traced through the normal of the grid. Every wavelet
+        // finer than that lets out more or less of it.
+        toEye = vec.unit(vec.sub(eye, blend(verts, a0, a1, a2, w0, w1, w2)))
+        out1 = num.min(waveoptics.exit(vec.dot(fine, toEye)) / num.max(waveoptics.exit(vec.dot(flat, toEye)), 0.05), 2.0)
+        clear = 1.0 - (1.0 - foamThrough) * wave.smooth(0.0, 0.9, cover)
+        glow = vec.mul(blend(verts, a0 + vertexGlow, a1 + vertexGlow, a2 + vertexGlow, w0, w1, w2), clear * out1)
+
+        // A slope that turns while the shutter is open spreads the highlight.
+        turning = 0.0
+        if closing.len > 0 {
+            wavelean.gather(closing, q.x, q.z, q.ax, q.az, q.least, q.most, mut c)
+            if coast.len > 0 { wavecoast.modulate(coast, later, q.x, q.z, mut c) }
+            tx = fromBits(c[wavelean.slopeX]) - fromBits(s[wavelean.slopeX])
+            tz = fromBits(c[wavelean.slopeZ]) - fromBits(s[wavelean.slopeZ])
+            turning = (tx * tx + tz * tz) / 12.0
+        }
+        at = from + x * texelWords
+        vec.store(mut out, at, n)
+        out[at + mapRough] = floatBits(wavelean.roughness(s, ripples + turning))
+        out[at + mapFoam] = floatBits(cover)
+        out[at + mapAir] = floatBits(num.clamp01(num.max(foam.amount, air)))
+        out[at + mapGlow] = floatBits(num.max(0.0, glow.x))
+        out[at + mapGlow + 1] = floatBits(num.max(0.0, glow.y))
+        out[at + mapGlow + 2] = floatBits(num.max(0.0, glow.z))
+        out[at + texelWords - 1] = floatBits(stand)
+    }
+}
+
+fn blend(d: u64[], a: u64, b: u64, c: u64, wa: f64, wb: f64, wc: f64) -> vec.V3 {
+    return vec.add(vec.add(vec.mul(vec.load(d, a), wa), vec.mul(vec.load(d, b), wb)), vec.mul(vec.load(d, c), wc))
+}
+
+// Tilt every normal by the slope of the foam lying on the water. d holds
+// texelWords for each texel of a map wide x deep.
+fn emboss(mut d: u64[], p: u64[], wide: u64, deep: u64) {
+    dv = 1.0 / f64(deep)
+    for iy in 0..deep {
+        row = rowAt(p, (f64(iy) + 0.5) * dv, dv)
+        width = num.max(2.0 * real(p, halfWide) * row.wide / f64(wide), 1.0e-5)
+        depth = num.max(num.abs(row.deeper), 1.0e-5)
+        // A column of texels fans out with distance, so that a step along it
+        // also goes sideways.
+        fan = real(p, halfWide) * row.wider / depth
+        y0 = iy
+        y1 = iy
+        if iy > 0 { y0 = iy - 1 }
+        if iy + 1 < deep { y1 = iy + 1 }
+        for ix in 0..wide {
+            x0 = ix
+            x1 = ix
+            if ix > 0 { x0 = ix - 1 }
+            if ix + 1 < wide { x1 = ix + 1 }
+            across = 0.0
+            along = 0.0
+            if x1 > x0 { across = (standing(d, iy * wide + x1) - standing(d, iy * wide + x0)) / (width * f64(x1 - x0)) }
+            if y1 > y0 { along = (standing(d, y0 * wide + ix) - standing(d, y1 * wide + ix)) / (depth * f64(y1 - y0)) }
+            away = along + across * fan * (2.0 * (f64(ix) + 0.5) / f64(wide) - 1.0)
+            steep = sqrt(across * across + away * away)
+            if steep > 0.0 {
+                k = num.min(steep, 1.2) / steep
+                at = (iy * wide + ix) * texelWords
+                n = vec.load(d, at)
+                vec.store(mut d, at, vec.unit(vec.V3(n.x - k * across, n.y - k * away, n.z)))
+            }
+        }
+    }
+}
+
+fn standing(d: u64[], i: u64) -> f64 {
+    return fromBits(d[i * texelWords + texelWords - 1])
+}
+
+// Bake the sea at time t for a camera: a mesh, its maps and, with an open
+// shutter, where the vertices stand when it closes. Read them with `surface`,
+// `maps` and `closing`. `coast` is a wavecoast.coast, or empty for the open sea.
+// Any number of workers gives the same bits.
+fn bake(sea: u64[], t: f64, v: u64[], foam: u64[], optics: u64[], coast: u64[], workers: u64) -> u64[] {
+    fault = problem(v)
+    if fault != "" { fail(fault) }
+    fault = wavefoam.problem(foam)
+    if fault != "" { fail(fault) }
+    when = 0.0
+    if wave.finite(t) { when = t }
+    crew = workers
+    if crew > 64 { crew = 64 }
+    now = wave.evaluate(sea, when, 0.0)
+    tiles = wavelean.pyramid(now)
+    height = wave.significantHeight(sea)
+    p = projector(v, height, nearSea(tiles, v, height))
+    light = waveoptics.solver(optics, now, height)
+    folds = wavefoam.present(sea, when, foam)
+    past = wavefoam.past(sea, when, foam)
+    l = wavefoam.lace(foam, fromBits(sea[wave.seaWindAngle]))
+    // Slopes that this wind raises in all (Cox and Munk 1954), less those that
+    // the cascades hold.
+    kept = 0.0
+    for i in 0..tiles[0] { kept = kept + wavelean.slopes(tiles, i) }
+    scale = fromBits(sea[wave.seaAmplitude])
+    ripples = num.max(0.0, (0.003 + 0.00512 * num.max(0.0, fromBits(sea[wave.seaWind]))) * scale * scale - kept)
+    open = real(v, shutter) > 0.0
+    m = wavecoast.Moment(1.0, 0.0, 0.0, 1.0, 0.0, 1.0, height)
+    later = m
+    if coast.len > 0 {
+        m = wavecoast.moment(sea, coast, when, height)
+        later = wavecoast.moment(sea, coast, when + real(v, shutter), height)
+    }
+    pids = array(64)
+    late = closingTiles(sea, when + real(v, shutter), open)
+
+    gx = v[gridX]
+    gz = v[gridZ]
+    mx = v[mapX]
+    mz = v[mapZ]
+    fw = historySide(v)
+    fh = historyDeep(v)
+    old = 0
+    if past[wavefoam.instants] > 0 { old = fw * fh }
+    name = "/tmp/velashot-waveview-" + text(host.process()) + "-"
+
+    history = array(old)
+    k = texture.split(old, fh, crew)
+    if old > 0 {
+        for i in 0..k {
+            pid = lane(k)
+            pids[i] = u64(pid)
+            if pid == 0 {
+                first = fh * i / k
+                part = array((fh * (i + 1) / k - first) * fw)
+                for y in first..fh * (i + 1) / k { historyRow(p, past, foam, fw, fh, y, mut part, (y - first) * fw) }
+                deliver(name, i, k, part, mut history, first * fw)
+            }
+        }
+        collect(name, k, pids, mut history, fh, fw)
+    }
+
+    verts = array(gx * gz * vertexWords)
+    k = texture.split(gx * gz, gz, crew)
+    for i in 0..k {
+        pid = lane(k)
+        pids[i] = u64(pid)
+        if pid == 0 {
+            first = gz * i / k
+            part = array((gz * (i + 1) / k - first) * gx * vertexWords)
+            for y in first..gz * (i + 1) / k { vertexRow(v, p, tiles, light, folds, foam, history, coast, m, y, mut part, (y - first) * gx * vertexWords) }
+            deliver(name, i, k, part, mut verts, first * gx * vertexWords)
+        }
+    }
+    collect(name, k, pids, mut verts, gz, gx * vertexWords)
+
+    texels = array(mx * mz * texelWords)
+    k = texture.split(mx * mz, mz, crew)
+    for i in 0..k {
+        pid = lane(k)
+        pids[i] = u64(pid)
+        if pid == 0 {
+            first = mz * i / k
+            part = array((mz * (i + 1) / k - first) * mx * texelWords)
+            for y in first..mz * (i + 1) / k { texelRow(v, p, tiles, late, verts, folds, l, history, ripples, coast, m, later, y, mut part, (y - first) * mx * texelWords) }
+            deliver(name, i, k, part, mut texels, first * mx * texelWords)
+        }
+    }
+    collect(name, k, pids, mut texels, mz, mx * texelWords)
+    if real(foam, wavefoam.relief) > 0.0 { emboss(mut texels, p, mx, mz) }
+
+    moved = 0
+    if open { moved = gx * gz * 3 }
+    ends = array(moved)
+    if open {
+        for y in 0..gz { closingRow(v, p, late, coast, later, y, mut ends, y * gx * 3) }
+    }
+    return pack(v, verts, texels, ends)
+}
+
+fn closingTiles(sea: u64[], t: f64, open: bool) -> u64[] {
+    if !open {
+        none = array(0)
+        return move none
+    }
+    now = wave.evaluate(sea, t, 0.0)
+    return wavelean.pyramid(now)
+}
+
+// One worker does its rows right here. Each of several is a fork.
+fn lane(k: u64) -> i64 {
+    if k == 1 { return i64(0) }
+    return host.fork()
+}
+
+fn deliver(name: string, i: u64, k: u64, part: u64[], mut out: u64[], from: u64) {
+    if k == 1 {
+        for j in 0..part.len { out[from + j] = part[j] }
+    } else {
+        texture.save(name + text(i), part)
+        host.exit(0)
+    }
+}
+
+fn collect(name: string, k: u64, pids: u64[], mut out: u64[], rows: u64, words: u64) {
+    if k > 1 {
+        good = true
+        for i in 0..k {
+            if !host.wait(i64(pids[i])) { good = false }
+        }
+        for i in 0..k {
+            if good { texture.restore(name + text(i), mut out, rows * i / k * words) }
+            host.remove(name + text(i))
+        }
+        if !good { fail("a waveview worker failed") }
+    }
+}
+
+// A bake holds the words of its mesh, its maps and its closing positions, each
+// after its length.
+fn pack(v: u64[], verts: u64[], texels: u64[], ends: u64[]) -> u64[] {
+    n = v[gridX] * v[gridZ]
+    m = mesh.blank(n, (v[gridX] - 1) * (v[gridZ] - 1) * 2, true, false, false)
+    for i in 0..n {
+        for j in 0..3 {
+            m[8 + i * 3 + j] = verts[i * vertexWords + j]
+            m[8 + (n + i) * 3 + j] = verts[i * vertexWords + vertexNormal + j]
+        }
+        m[m[2] + i * 2] = verts[i * vertexWords + vertexUv]
+        m[m[2] + i * 2 + 1] = verts[i * vertexWords + vertexUv + 1]
+    }
+    wave.sheet(mut m, v[gridX], v[gridZ])
+    count = v[mapX] * v[mapZ]
+    out = array(3 + m.len + 8 + count * mapWords + ends.len)
+    out[0] = m.len
+    out[1] = 8 + count * mapWords
+    out[2] = ends.len
+    for i in 0..m.len { out[3 + i] = m[i] }
+    at = 3 + m.len
+    out[at] = v[mapX]
+    out[at + 1] = v[mapZ]
+    out[at + 2] = mapWords
+    for i in 0..count {
+        for j in 0..mapWords { out[at + 8 + i * mapWords + j] = texels[i * texelWords + j] }
+    }
+    at = at + out[1]
+    for i in 0..ends.len { out[at + i] = ends[i] }
+    return move out
+}
+
+fn cut(b: u64[], from: u64, count: u64) -> u64[] {
+    out = array(count)
+    for i in 0..count { out[i] = b[from + i] }
+    return move out
+}
+
+// The Mesh of a bake.
+fn surface(b: u64[]) -> u64[] {
+    return cut(b, 3, b[0])
+}
+
+// Its maps as a sheet of mapWords channels.
+fn maps(b: u64[]) -> u64[] {
+    return cut(b, 3 + b[0], b[1])
+}
+
+// Three doubles for each vertex, or nothing when the shutter does not open.
+fn closing(b: u64[]) -> u64[] {
+    return cut(b, 3 + b[0] + b[1], b[2])
+}

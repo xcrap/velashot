@@ -1,0 +1,958 @@
+// The open sea as a sum of Fourier waves, after Tessendorf (2001). Ports
+// Bloodshot's sim/waves: ocean_fft, ocean_capillary and ocean_bake, in doubles.
+//
+// Lengths are meters, times are seconds and angles are radians. Y is up and
+// still water lies at y = 0. A sea is a closed-form function of time, so any
+// frame can be drawn alone.
+//
+//   c = wave.config()
+//   c[wave.windSpeed] = floatBits(14.0)
+//   sea = wave.ocean(c)
+//   now = wave.evaluate(sea, 2.5, 0.0)
+//   s = wave.sample(now, 10.0, -4.0)
+import mesh
+import num
+import texture
+import vec
+
+enum Spectrum { Jonswap, Tma, Phillips }
+
+enum Spread { DonelanBanner, CosSquared }
+
+// Words of a configuration from wave.config. Resolution, spectrum, spread and
+// seed are whole numbers and the rest are doubles.
+const resolution = 0   // Waves along each axis of a cascade: a power of two, 16 to 512.
+const spectrum = 1   // A Spectrum.
+const spread = 2   // A Spread.
+const seed = 3
+const windSpeed = 4
+const windAngle = 5   // Where the wind blows to, from +X towards +Z.
+const fetch = 6   // Distance of open water that the wind has crossed.
+const waterDepth = 7
+const peakEnhancement = 8
+const swell = 9   // Share of long parallel swell, 0 to 1.
+const spreadBlend = 10   // 0 sends waves in every direction alike.
+const shortestWave = 11   // Waves near this length fade out.
+const capillaryScale = 12   // Elfouhaily's ripples under 2 cm: 0 off, 1 as measured.
+const amplitudeScale = 13
+const choppiness = 14
+const gravity = 15
+const surfaceTension = 16
+const waterDensity = 17
+const foamBias = 18
+const foamGain = 19
+const loopPeriod = 20   // The sea repeats after this time. Zero never repeats.
+const configWords = 24
+
+// A sea starts with these words. Every cascade is a block of blockHead words
+// and 5 doubles per wave: h0 and the mirrored conjugate, both complex, and the
+// angular frequency.
+const side = 0   // Whole: waves along each axis.
+const cascades = 1   // Whole.
+const seaFoamBias = 2
+const seaFoamGain = 3
+const seaWind = 4
+const seaWindAngle = 5
+const seaAmplitude = 6
+const seaLoop = 7
+const seaHead = 8
+
+// Words at the start of a block, in a sea and in a frame.
+const blockLength = 0
+const blockChop = 1
+const blockLow = 2
+const blockHigh = 3
+const blockHead = 4
+
+// A texel of a frame holds dx dy dz, the slopes sx sz and dxx dzz dxz.
+const texel = 8
+const normalFloor = 0.05
+
+// One point of the water: how far it moved, its normal, how much the surface
+// is squeezed there (below 1 at a crest, below 0 where it folds) and foam.
+struct Sample {
+    x: f64
+    y: f64
+    z: f64
+    nx: f64
+    ny: f64
+    nz: f64
+    jacobian: f64
+    foam: f64
+}
+
+// A rectangle of the sea with points along each side.
+struct Patch {
+    width: f64
+    depth: f64
+    originX: f64
+    originZ: f64
+    gridX: u64
+    gridZ: u64
+}
+
+struct Rate {
+    omega: f64
+    slope: f64
+}
+
+struct Complex {
+    re: f64
+    im: f64
+}
+
+fn finite(x: f64) -> bool {
+    return (floatBits(x) & 0x7FF0000000000000) != 0x7FF0000000000000
+}
+
+fn positive(x: f64) -> bool {
+    return finite(x) && x > 0.0
+}
+
+fn notNegative(x: f64) -> bool {
+    return finite(x) && x >= 0.0
+}
+
+fn tanh(x: f64) -> f64 {
+    if num.abs(x) > 20.0 {
+        if x > 0.0 { return 1.0 }
+        return -1.0
+    }
+    // The short series keeps full precision where the quotient cancels.
+    if num.abs(x) < 0.01 {
+        z = x * x
+        return x * (1.0 - z * (1.0 / 3.0 - z * (2.0 / 15.0 - z * 17.0 / 315.0)))
+    }
+    e = num.exp(-2.0 * x)
+    return (1.0 - e) / (1.0 + e)
+}
+
+fn smooth(low: f64, high: f64, x: f64) -> f64 {
+    if high <= low {
+        if x >= high { return 1.0 }
+        return 0.0
+    }
+    t = num.clamp01((x - low) / (high - low))
+    return t * t * (3.0 - 2.0 * t)
+}
+
+// ---- Fourier transforms, from ocean_fft.blood ----
+
+fn powerOfTwo(n: u64) -> bool {
+    return n >= 1 && n & (n - 1) == 0
+}
+
+// cos and sin of 2 pi k / n for the first half turn.
+fn twiddles(n: u64) -> u64[] {
+    t = array(n + 2)
+    for k in 0..n / 2 {
+        a = num.tau() * f64(k) / f64(n)
+        t[k * 2] = floatBits(num.cos(a))
+        t[k * 2 + 1] = floatBits(num.sin(a))
+    }
+    return move t
+}
+
+fn swap(mut d: u64[], a: u64, b: u64, words: u64) {
+    for i in 0..words {
+        keep = d[a + i]
+        d[a + i] = d[b + i]
+        d[b + i] = keep
+    }
+}
+
+// Inverse transform of n complex numbers from word `at`, without the factor 1/n.
+fn line(mut d: u64[], at: u64, n: u64, turn: u64[]) {
+    j = 0
+    for i in 1..n {
+        bit = n >> 1
+        while j & bit != 0 {
+            j = j ^ bit
+            bit = bit >> 1
+        }
+        j = j ^ bit
+        if i < j { swap(mut d, at + i * 2, at + j * 2, 2) }
+    }
+    half = 1
+    while half < n {
+        stride = n / half
+        start = at
+        while start < at + n * 2 {
+            for k in 0..half {
+                wr = fromBits(turn[k * stride])
+                wi = fromBits(turn[k * stride + 1])
+                a = start + k * 2
+                b = a + half * 2
+                or = fromBits(d[b])
+                oi = fromBits(d[b + 1])
+                tr = wr * or - wi * oi
+                ti = wr * oi + wi * or
+                er = fromBits(d[a])
+                ei = fromBits(d[a + 1])
+                d[a] = floatBits(er + tr)
+                d[a + 1] = floatBits(ei + ti)
+                d[b] = floatBits(er - tr)
+                d[b + 1] = floatBits(ei - ti)
+            }
+            start = start + half * 4
+        }
+        half = half * 2
+    }
+}
+
+// Inverse transform of n by n complex numbers in rows, without a factor.
+// Whole rows take part in every step down the columns, which keeps the cache warm.
+fn plane(mut d: u64[], at: u64, n: u64, turn: u64[]) {
+    words = n * 2
+    for r in 0..n {
+        base = at + r * words
+        any = 0
+        for i in base..base + words { any = any | d[i] }
+        if any != 0 { line(mut d, base, n, turn) }
+    }
+    j = 0
+    for i in 1..n {
+        bit = n >> 1
+        while j & bit != 0 {
+            j = j ^ bit
+            bit = bit >> 1
+        }
+        j = j ^ bit
+        if i < j { swap(mut d, at + i * words, at + j * words, words) }
+    }
+    half = 1
+    while half < n {
+        stride = n / half
+        start = 0
+        while start < n {
+            for k in 0..half {
+                cross(mut d, at + (start + k) * words, half * words, words, fromBits(turn[k * stride]), fromBits(turn[k * stride + 1]))
+            }
+            start = start + half * 2
+        }
+        half = half * 2
+    }
+}
+
+// One step of the transform for a pair of rows that lie `gap` words apart.
+fn cross(mut d: u64[], from: u64, gap: u64, words: u64, wr: f64, wi: f64) {
+    a = from
+    stop = from + words
+    while a < stop {
+        b = a + gap
+        or = fromBits(d[b])
+        oi = fromBits(d[b + 1])
+        tr = wr * or - wi * oi
+        ti = wr * oi + wi * or
+        er = fromBits(d[a])
+        ei = fromBits(d[a + 1])
+        d[a] = floatBits(er + tr)
+        d[a + 1] = floatBits(ei + ti)
+        d[b] = floatBits(er - tr)
+        d[b + 1] = floatBits(ei - ti)
+        a = a + 2
+    }
+}
+
+fn scaleAll(mut d: u64[], k: f64) {
+    for i in 0..d.len { d[i] = floatBits(fromBits(d[i]) * k) }
+}
+
+// x[m] = 1/N sum X[k] exp(2 pi i k m / N) in place, for N complex numbers.
+fn ifft(mut d: u64[]) {
+    n = d.len / 2
+    if d.len % 2 != 0 || !powerOfTwo(n) || n > 4096 { fail("wave.ifft: the length must be a power of two from 1 to 4096") }
+    turn = twiddles(n)
+    line(mut d, 0, n, turn)
+    scaleAll(mut d, 1.0 / f64(n))
+}
+
+// The same over n rows of n complex numbers.
+fn ifft2(mut d: u64[], n: u64) {
+    if !powerOfTwo(n) || n > 4096 { fail("wave.ifft2: n must be a power of two from 1 to 4096") }
+    if d.len != n * n * 2 { fail("wave.ifft2: the data must hold n * n complex numbers") }
+    turn = twiddles(n)
+    plane(mut d, 0, n, turn)
+    scaleAll(mut d, 1.0 / f64(n * n))
+}
+
+// ---- How fast waves travel, from ocean_fft.blood ----
+
+// Angular frequency of a wave k and its slope over k. The tension is divided
+// by the density.
+fn rate(k: f64, g: f64, tension: f64, deep: f64) -> Rate {
+    if k <= 0.0 { return Rate(0.0, 0.0) }
+    a = g * k + tension * k * k * k
+    da = g + 3.0 * tension * k * k
+    kd = k * deep
+    th = 1.0
+    if kd <= 20.0 { th = tanh(kd) }
+    sech = 0.0
+    if kd <= 20.0 { sech = 1.0 - th * th }
+    w2 = a * th
+    if w2 <= 0.0 { return Rate(0.0, 0.0) }
+    w = sqrt(w2)
+    return Rate(w, (da * th + a * deep * sech) / (2.0 * w))
+}
+
+// omega^2 = (g k + (sigma / rho) k^3) tanh(k depth), and zero for bad numbers.
+fn dispersion(k: f64, g: f64, tension: f64, density: f64, deep: f64) -> f64 {
+    if !positive(k) || !positive(g) || !notNegative(tension) || !positive(density) || !positive(deep) { return 0.0 }
+    r = rate(k, g, tension / density, deep)
+    return r.omega
+}
+
+fn half53(h: u64) -> f64 {
+    return (f64(h >> 11) + 0.5) * 1.1102230246251565e-16
+}
+
+fn gaussianPair(key: u64, cascade: u64, ix: u64, iz: u64) -> Complex {
+    h0 = num.hash(key ^ (cascade * 0x517CC1B727220A95))
+    h1 = num.hash(h0 ^ (ix * 0x9E3779B97F4A7C15) ^ (iz * 0xBF58476D1CE4E5B9))
+    h2 = num.hash(h1 + 0x94D049BB133111EB)
+    r = sqrt(-2.0 * num.log(num.max(half53(h1), 1.0e-12)))
+    a = num.tau() * half53(h2)
+    return Complex(r * num.cos(a), r * num.sin(a))
+}
+
+// ---- Spectra, from ocean_fft.blood and ocean_capillary.blood ----
+
+// Kitaigorodskii's factor for water of finite depth.
+fn shallowing(omega: f64, deep: f64, g: f64) -> f64 {
+    wh = omega * sqrt(deep / g)
+    if wh <= 1.0 { return 0.5 * wh * wh }
+    if wh >= 2.0 { return 1.0 }
+    d = 2.0 - wh
+    return 1.0 - 0.5 * d * d
+}
+
+fn jonswap(omega: f64, omegaP: f64, alpha: f64, g: f64, gamma: f64) -> f64 {
+    if omega <= 1.0e-9 || omegaP <= 1.0e-9 { return 0.0 }
+    sigma = 0.09
+    if omega <= omegaP { sigma = 0.07 }
+    r2 = (omegaP / omega) * (omegaP / omega)
+    dw = (omega - omegaP) / (sigma * omegaP)
+    w5 = omega * omega * omega * omega * omega
+    return (alpha * g * g / w5) * num.exp(-1.25 * r2 * r2) * num.pow(gamma, num.exp(-0.5 * dw * dw))
+}
+
+fn donelanBeta(ratio: f64) -> f64 {
+    if ratio < 0.95 { return 2.61 * num.pow(num.max(ratio, 1.0e-4), 1.3) }
+    if ratio < 1.6 { return 2.28 * num.pow(ratio, -1.3) }
+    return num.pow(10.0, -0.4 + 0.8393 * num.exp(-0.567 * num.log(ratio * ratio)))
+}
+
+fn sechSquared(x: f64) -> f64 {
+    ax = num.abs(x)
+    if ax > 20.0 { return 0.0 }
+    e = num.exp(0.0 - ax)
+    s = 2.0 * e / (1.0 + e * e)
+    return s * s
+}
+
+fn lobeNorm(s: f64) -> f64 {
+    if s <= 1.0e-6 { return 1.0 / num.tau() }
+    if s < 0.4 { return 0.5 / num.pi() + s * (0.220636 + s * (-0.0989 + s * 0.045)) }
+    return (sqrt(s + 0.25) / (2.0 * sqrt(num.pi()))) * (1.0 - 0.03125 / (s + 0.5))
+}
+
+fn direction(mode: Spread, omega: f64, omegaP: f64, theta: f64, share: f64, blend: f64) -> f64 {
+    dtheta = theta - num.tau() * num.floor((theta + num.pi()) / num.tau())
+    base = 1.0 / num.tau()
+    match mode {
+        DonelanBanner {
+            ratio = 1.0
+            if omegaP > 1.0e-9 { ratio = omega / omegaP }
+            beta = num.max(donelanBeta(ratio), 1.0e-3)
+            denom = 2.0 * tanh(beta * num.pi())
+            if denom > 1.0e-12 { base = (beta / denom) * sechSquared(beta * dtheta) }
+        }
+        CosSquared {
+            c = num.cos(dtheta)
+            base = 0.0
+            if c > 0.0 { base = (2.0 / num.pi()) * c * c }
+        }
+    }
+    s = 0.0
+    if share > 0.0 && omega > 1.0e-9 && omegaP > 1.0e-9 { s = 16.0 * tanh(omegaP / omega) * share * share }
+    if s > 1.0e-6 {
+        lobe = lobeNorm(s) * num.pow(num.abs(num.cos(0.5 * dtheta)), 2.0 * s)
+        base = base * (1.0 - share) + lobe * share
+    }
+    return (1.0 / num.tau()) * (1.0 - blend) + base * blend
+}
+
+// Elfouhaily et al. (1997), equations 40, 41 and 44, with Wu's drag (1982):
+// the ripples near the slowest wave, 1.7 cm long in sea water. Times k^4 it is
+// the curvature spectrum.
+fn capillary(k: f64, omega: f64, omegaP: f64, wind: f64, g: f64, tension: f64) -> f64 {
+    if k <= 0.0 || omega <= 0.0 || wind <= 1.0e-6 || g <= 0.0 || tension <= 0.0 { return 0.0 }
+    km = sqrt(g / tension)
+    cm = sqrt(2.0 * g / km)
+    friction = wind * sqrt(1.0e-3 * (0.8 + 0.065 * wind))
+    ratio = friction / cm
+    if ratio <= 1.0e-9 { return 0.0 }
+    alpha = 0.01 * (1.0 + 3.0 * num.log(ratio))
+    if friction <= cm { alpha = num.max(0.0, 0.01 * (1.0 + num.log(ratio))) }
+    if alpha <= 0.0 { return 0.0 }
+    long = 1.0
+    if omegaP > 1.0e-9 {
+        r = omegaP * omegaP / g / k
+        long = num.exp(-1.25 * r * r)
+    }
+    dk = k / km - 1.0
+    c = num.max(omega / k, cm)
+    b = 0.5 * alpha * (cm / c) * long * num.exp(-0.25 * dk * dk)
+    return b / (k * k * k * k)
+}
+
+// ---- Building a sea ----
+
+fn config() -> u64[] {
+    c = array(configWords)
+    c[resolution] = 64
+    c[spectrum] = u64(Spectrum.Tma)
+    c[spread] = u64(Spread.DonelanBanner)
+    c[seed] = 1
+    c[windSpeed] = floatBits(10.0)
+    c[fetch] = floatBits(100000.0)
+    c[waterDepth] = floatBits(200.0)
+    c[peakEnhancement] = floatBits(3.3)
+    c[swell] = floatBits(0.2)
+    c[spreadBlend] = floatBits(1.0)
+    c[shortestWave] = floatBits(0.01)
+    c[amplitudeScale] = floatBits(1.0)
+    c[choppiness] = floatBits(1.0)
+    c[gravity] = floatBits(9.80665)
+    c[surfaceTension] = floatBits(0.0728)
+    c[waterDensity] = floatBits(1025.0)
+    c[foamBias] = floatBits(0.5)
+    c[foamGain] = floatBits(2.0)
+    return move c
+}
+
+// Cascades are tiles of the sea of different size: length, lowest and highest
+// wave number and choppiness, four doubles each. With no band of its own a
+// cascade gets the waves between its neighbors, so none counts twice.
+fn cascade(length: f64, low: f64, high: f64, chop: f64) -> u64[] {
+    one = array(4)
+    one[0] = floatBits(length)
+    one[1] = floatBits(low)
+    one[2] = floatBits(high)
+    one[3] = floatBits(chop)
+    return move one
+}
+
+// A list for wave.oceanOf of cascades that share out the waves.
+fn tiles(lengths: u64[]) -> u64[] {
+    list = array(lengths.len * 4)
+    for i in 0..lengths.len {
+        list[i * 4] = lengths[i]
+        list[i * 4 + 3] = floatBits(1.0)
+    }
+    return move list
+}
+
+fn standard() -> u64[] {
+    lengths = array(4)
+    lengths[0] = floatBits(250.0)
+    lengths[1] = floatBits(47.0)
+    lengths[2] = floatBits(9.3)
+    lengths[3] = floatBits(1.7)
+    return tiles(lengths)
+}
+
+fn cf(c: u64[], word: u64) -> f64 {
+    return fromBits(c[word])
+}
+
+// The first fault of a configuration, or "".
+fn problem(c: u64[], list: u64[]) -> string {
+    if c.len != configWords { return "wave.ocean: take the configuration from wave.config" }
+    if c[resolution] < 16 || c[resolution] > 512 || !powerOfTwo(c[resolution]) { return "wave.ocean: the resolution must be a power of two from 16 to 512" }
+    if c[spectrum] >= Spectrum.len || c[spread] >= Spread.len { return "wave.ocean: unknown spectrum or spread" }
+    if !notNegative(cf(c, windSpeed)) || !finite(cf(c, windAngle)) || !positive(cf(c, fetch)) || !positive(cf(c, waterDepth)) {
+        return "wave.ocean: invalid wind, fetch or depth"
+    }
+    if !positive(cf(c, peakEnhancement)) || !notNegative(cf(c, swell)) || cf(c, swell) > 1.0 || !notNegative(cf(c, spreadBlend)) || cf(c, spreadBlend) > 1.0 {
+        return "wave.ocean: invalid peak enhancement, swell or spread blend"
+    }
+    if !notNegative(cf(c, shortestWave)) || !notNegative(cf(c, capillaryScale)) || !notNegative(cf(c, amplitudeScale)) || !notNegative(cf(c, choppiness)) {
+        return "wave.ocean: invalid shortest wave, capillary scale, amplitude or choppiness"
+    }
+    if !positive(cf(c, gravity)) || !notNegative(cf(c, surfaceTension)) || !positive(cf(c, waterDensity)) || !finite(cf(c, foamBias)) || !notNegative(cf(c, foamGain)) {
+        return "wave.ocean: invalid gravity, tension, density or foam"
+    }
+    if !notNegative(cf(c, loopPeriod)) { return "wave.ocean: the loop period must be finite and not negative" }
+    if list.len == 0 || list.len % 4 != 0 { return "wave.ocean: a cascade has four numbers" }
+    for i in 0..list.len / 4 {
+        if !positive(cf(list, i * 4)) || !notNegative(cf(list, i * 4 + 1)) || !notNegative(cf(list, i * 4 + 2)) || !notNegative(cf(list, i * 4 + 3)) {
+            return "wave.ocean: invalid cascade"
+        }
+    }
+    return ""
+}
+
+// The band of wave numbers of cascade i.
+fn band(list: u64[], i: u64, n: f64) -> Rate {
+    low = cf(list, i * 4 + 1)
+    high = cf(list, i * 4 + 2)
+    if high > low { return Rate(low, high) }
+    length = cf(list, i * 4)
+    limit = num.pi() * n / length
+    from = num.pi() / length
+    if i > 0 {
+        before = num.pi() * n / cf(list, i * 4 - 4)
+        from = num.max(from, num.min(before * 0.5, limit * 0.5))
+    }
+    to = limit
+    if (i + 1) * 4 < list.len {
+        next = cf(list, i * 4 + 4)
+        to = num.max(num.pi() / next, num.min(limit * 0.5, num.pi() * n / next * 0.5))
+    }
+    return Rate(num.min(from, limit), num.max(from, to))
+}
+
+// Where cascade i starts in a sea.
+fn blockOf(sea: u64[], i: u64) -> u64 {
+    return seaHead + i * (blockHead + sea[side] * sea[side] * 5)
+}
+
+// The signed wave number of index i.
+fn signedIndex(i: u64, n: u64) -> f64 {
+    if i < n / 2 { return f64(i) }
+    return f64(i) - f64(n)
+}
+
+// A sea from a configuration, with four cascades of 250, 47, 9.3 and 1.7
+// meters. Bad numbers stop the program with wave.problem's text.
+fn ocean(c: u64[]) -> u64[] {
+    four = standard()
+    return oceanOf(c, four)
+}
+
+// The same with cascades from wave.tiles or your own list.
+fn oceanOf(c: u64[], list: u64[]) -> u64[] {
+    trouble = problem(c, list)
+    if trouble != "" { fail(trouble) }
+    n = c[resolution]
+    count = list.len / 4
+    sea = array(seaHead + count * (blockHead + n * n * 5))
+    sea[side] = n
+    sea[cascades] = count
+    sea[seaFoamBias] = c[foamBias]
+    sea[seaFoamGain] = c[foamGain]
+    sea[seaWind] = c[windSpeed]
+    sea[seaWindAngle] = c[windAngle]
+    sea[seaAmplitude] = c[amplitudeScale]
+    sea[seaLoop] = c[loopPeriod]
+    for i in 0..count {
+        limits = band(list, i, f64(n))
+        base = blockOf(sea, i)
+        sea[base + blockLength] = list[i * 4]
+        sea[base + blockChop] = floatBits(cf(c, choppiness) * cf(list, i * 4 + 3))
+        sea[base + blockLow] = floatBits(limits.omega)
+        sea[base + blockHigh] = floatBits(limits.slope)
+        fillCascade(mut sea, c, i)
+    }
+    return move sea
+}
+
+fn fillCascade(mut sea: u64[], c: u64[], cascade: u64) {
+    n = sea[side]
+    base = blockOf(sea, cascade)
+    low = cf(sea, base + blockLow)
+    high = cf(sea, base + blockHigh)
+    h0 = base + blockHead
+    mirror = h0 + n * n * 2
+    omegas = mirror + n * n * 2
+    dk = num.tau() / cf(sea, base + blockLength)
+    g = cf(c, gravity)
+    tension = cf(c, surfaceTension) / cf(c, waterDensity)
+    deep = cf(c, waterDepth)
+    u = cf(c, windSpeed)
+    cut = cf(c, shortestWave)
+    amount = cf(c, amplitudeScale)
+    loop = cf(c, loopPeriod)
+    alpha = 0.0
+    omegaP = 0.0
+    if u > 1.0e-6 {
+        alpha = 0.076 * num.pow(u * u / (cf(c, fetch) * g), 0.22)
+        omegaP = 22.0 * num.pow(g * g / (u * cf(c, fetch)), 1.0 / 3.0)
+    }
+    for iz in 0..n {
+        kz = signedIndex(iz, n) * dk
+        for ix in 0..n {
+            // The mean and the highest waves stay zero, so the symmetry is exact.
+            if ix + iz > 0 && ix != n / 2 && iz != n / 2 {
+                at = iz * n + ix
+                kx = signedIndex(ix, n) * dk
+                k = sqrt(kx * kx + kz * kz)
+                r = rate(k, g, tension, deep)
+                w = r.omega
+                if loop > 0.0 {
+                    w0 = num.tau() / loop
+                    w = num.max(1.0, num.round(r.omega / w0)) * w0
+                }
+                sea[omegas + at] = floatBits(w)
+                if u > 1.0e-6 && amount > 0.0 && k >= low && k < high {
+                    s = density(c, k, r, alpha, omegaP, num.atan2(kz, kx) - cf(c, windAngle)) * num.exp(0.0 - k * k * cut * cut)
+                    if s > 0.0 && finite(s) {
+                        q = 0.5 * amount * sqrt(s) * dk
+                        pair = gaussianPair(c[seed], cascade, ix, iz)
+                        sea[h0 + at * 2] = floatBits(pair.re * q)
+                        sea[h0 + at * 2 + 1] = floatBits(pair.im * q)
+                    }
+                }
+            }
+        }
+    }
+    for iz in 0..n {
+        for ix in 0..n {
+            from = h0 + ((n - iz) % n * n + (n - ix) % n) * 2
+            to = mirror + (iz * n + ix) * 2
+            sea[to] = sea[from]
+            sea[to + 1] = floatBits(0.0 - cf(sea, from + 1))
+        }
+    }
+}
+
+// Energy of the wave k that runs at theta to the wind, before damping.
+fn density(c: u64[], k: f64, r: Rate, alpha: f64, omegaP: f64, theta: f64) -> f64 {
+    g = cf(c, gravity)
+    u = cf(c, windSpeed)
+    dir = direction(Spread(c[spread]), r.omega, omegaP, theta, cf(c, swell), cf(c, spreadBlend))
+    s = 0.0
+    match Spectrum(c[spectrum]) {
+        Jonswap { s = jonswap(r.omega, omegaP, alpha, g, cf(c, peakEnhancement)) * dir * (r.slope / k) }
+        Tma { s = jonswap(r.omega, omegaP, alpha, g, cf(c, peakEnhancement)) * shallowing(r.omega, cf(c, waterDepth), g) * dir * (r.slope / k) }
+        Phillips {
+            kl = k * u * u / g
+            if kl > 1.0e-6 { s = 0.0081 * num.exp(-1.0 / (kl * kl)) / (k * k * k * k) * dir }
+        }
+    }
+    tension = cf(c, surfaceTension) / cf(c, waterDensity)
+    if cf(c, capillaryScale) > 0.0 && tension > 0.0 { s = s + cf(c, capillaryScale) * capillary(k, r.omega, omegaP, u, g, tension) * dir }
+    return s
+}
+
+// Significant wave height, 4 times the standard deviation of the surface.
+fn significantHeight(sea: u64[]) -> f64 {
+    m0 = 0.0
+    for i in 0..sea[cascades] {
+        base = blockOf(sea, i) + blockHead
+        for j in base..base + sea[side] * sea[side] * 2 { m0 = m0 + fromBits(sea[j]) * fromBits(sea[j]) }
+    }
+    return 4.0 * sqrt(2.0 * m0)
+}
+
+// ---- One instant of the sea ----
+
+// The first two words of a frame are those of a sea, then foamBias and
+// foamGain. Every cascade is a block of blockHead words and 8 doubles a texel.
+fn frameBlock(now: u64[], i: u64) -> u64 {
+    return seaHead + i * (blockHead + now[side] * now[side] * texel)
+}
+
+// All cascades at time t. Waves from half of `limit` on fade out towards it, so
+// that a coarse grid can hold what is left. Zero keeps every wave.
+fn evaluate(sea: u64[], t: f64, limit: f64) -> u64[] {
+    n = sea[side]
+    now = array(seaHead + sea[cascades] * (blockHead + n * n * texel))
+    for i in 0..seaHead { now[i] = sea[i] }
+    turn = twiddles(n)
+    grids = array(n * n * 8)
+    when = 0.0
+    if finite(t) { when = t }
+    for i in 0..sea[cascades] {
+        base = blockOf(sea, i)
+        to = frameBlock(now, i)
+        for j in 0..blockHead { now[to + j] = sea[base + j] }
+        evaluateCascade(sea, base, when, limit, turn, mut grids, mut now, to + blockHead)
+    }
+    return move now
+}
+
+// Eight real fields travel in four complex ones: dy + i dxz, dx + i dz,
+// sx + i sz and dxx + i dzz.
+fn evaluateCascade(sea: u64[], base: u64, t: f64, limit: f64, turn: u64[], mut grids: u64[], mut out: u64[], to: u64) {
+    n = sea[side]
+    total = n * n
+    for i in 0..grids.len { grids[i] = 0 }
+    h0 = base + blockHead
+    mirror = h0 + total * 2
+    omegas = mirror + total * 2
+    dk = num.tau() / fromBits(sea[base + blockLength])
+    chop = fromBits(sea[base + blockChop])
+    for iz in 0..n {
+        kz = signedIndex(iz, n) * dk
+        for ix in 0..n {
+            at = iz * n + ix
+            ar = fromBits(sea[h0 + at * 2])
+            ai = fromBits(sea[h0 + at * 2 + 1])
+            br = fromBits(sea[mirror + at * 2])
+            bi = fromBits(sea[mirror + at * 2 + 1])
+            if ar != 0.0 || ai != 0.0 || br != 0.0 || bi != 0.0 {
+                phase = fromBits(sea[omegas + at]) * t
+                cp = num.cos(phase)
+                sp = num.sin(phase)
+                hr = (ar * cp - ai * sp) + (br * cp + bi * sp)
+                hi = (ar * sp + ai * cp) + (bi * cp - br * sp)
+                kx = signedIndex(ix, n) * dk
+                k = sqrt(kx * kx + kz * kz)
+                keep = 1.0
+                if limit > 0.0 && k > 0.5 * limit {
+                    keep = 0.0
+                    if k < limit {
+                        u = k / (0.5 * limit) - 1.0
+                        keep = 1.0 - u * u * (3.0 - 2.0 * u)
+                    }
+                }
+                if keep > 0.0 {
+                    hr = hr * keep
+                    hi = hi * keep
+                    nx = kx / k
+                    nz = kz / k
+                    // A positive choppiness sharpens the crests.
+                    fxx = 0.0 - kx * nx * chop
+                    fzz = 0.0 - kz * nz * chop
+                    fxz = 0.0 - kx * nz * chop
+                    b = at * 2
+                    grids[b] = floatBits(hr - hi * fxz)
+                    grids[b + 1] = floatBits(hi + hr * fxz)
+                    b = b + total * 2
+                    grids[b] = floatBits((0.0 - hi * nx - hr * nz) * chop)
+                    grids[b + 1] = floatBits((hr * nx - hi * nz) * chop)
+                    b = b + total * 2
+                    grids[b] = floatBits(0.0 - hi * kx - hr * kz)
+                    grids[b + 1] = floatBits(hr * kx - hi * kz)
+                    b = b + total * 2
+                    grids[b] = floatBits(hr * fxx - hi * fzz)
+                    grids[b + 1] = floatBits(hi * fxx + hr * fzz)
+                }
+            }
+        }
+    }
+    for f in 0..4 { plane(mut grids, f * total * 2, n, turn) }
+    second = total * 2
+    third = total * 4
+    fourth = total * 6
+    for i in 0..total {
+        o = to + i * texel
+        j = i * 2
+        out[o] = grids[second + j]
+        out[o + 1] = grids[j]
+        out[o + 2] = grids[second + j + 1]
+        out[o + 3] = grids[third + j]
+        out[o + 4] = grids[third + j + 1]
+        out[o + 5] = grids[fourth + j]
+        out[o + 6] = grids[fourth + j + 1]
+        out[o + 7] = grids[j + 1]
+    }
+}
+
+// ---- Reading it, from ocean_bake.blood ----
+
+// The water point that rests at x, z.
+fn sample(now: u64[], x: f64, z: f64) -> Sample {
+    return gather(now, 0, now[cascades], x, z)
+}
+
+// The same for one cascade. One that does not exist is flat water.
+fn sampleCascade(now: u64[], cascade: u64, x: f64, z: f64) -> Sample {
+    if cascade >= now[cascades] { return finish(now, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0) }
+    return gather(now, cascade, cascade + 1, x, z)
+}
+
+fn gather(now: u64[], first: u64, stop: u64, x: f64, z: f64) -> Sample {
+    dx = 0.0
+    dy = 0.0
+    dz = 0.0
+    sx = 0.0
+    sz = 0.0
+    dxx = 0.0
+    dzz = 0.0
+    dxz = 0.0
+    if finite(x) && finite(z) {
+        n = now[side]
+        mask = n - 1
+        nf = f64(n)
+        for i in first..stop {
+            base = frameBlock(now, i)
+            length = fromBits(now[base + blockLength])
+            base = base + blockHead
+            ux = x / length
+            uz = z / length
+            gx = (ux - num.floor(ux)) * nf
+            gz = (uz - num.floor(uz)) * nf
+            // Both are positive, so the conversion rounds down.
+            cx = u64(gx)
+            cz = u64(gz)
+            fx = gx - f64(cx)
+            fz = gz - f64(cz)
+            a = base + ((cz & mask) * n + (cx & mask)) * texel
+            b = base + ((cz & mask) * n + (cx + 1 & mask)) * texel
+            c = base + ((cz + 1 & mask) * n + (cx & mask)) * texel
+            d = base + ((cz + 1 & mask) * n + (cx + 1 & mask)) * texel
+            wb = fx * (1.0 - fz)
+            wa = (1.0 - fx) * (1.0 - fz)
+            wc = (1.0 - fx) * fz
+            wd = fx * fz
+            dx = dx + fromBits(now[a]) * wa + fromBits(now[b]) * wb + fromBits(now[c]) * wc + fromBits(now[d]) * wd
+            dy = dy + fromBits(now[a + 1]) * wa + fromBits(now[b + 1]) * wb + fromBits(now[c + 1]) * wc + fromBits(now[d + 1]) * wd
+            dz = dz + fromBits(now[a + 2]) * wa + fromBits(now[b + 2]) * wb + fromBits(now[c + 2]) * wc + fromBits(now[d + 2]) * wd
+            sx = sx + fromBits(now[a + 3]) * wa + fromBits(now[b + 3]) * wb + fromBits(now[c + 3]) * wc + fromBits(now[d + 3]) * wd
+            sz = sz + fromBits(now[a + 4]) * wa + fromBits(now[b + 4]) * wb + fromBits(now[c + 4]) * wc + fromBits(now[d + 4]) * wd
+            dxx = dxx + fromBits(now[a + 5]) * wa + fromBits(now[b + 5]) * wb + fromBits(now[c + 5]) * wc + fromBits(now[d + 5]) * wd
+            dzz = dzz + fromBits(now[a + 6]) * wa + fromBits(now[b + 6]) * wb + fromBits(now[c + 6]) * wc + fromBits(now[d + 6]) * wd
+            dxz = dxz + fromBits(now[a + 7]) * wa + fromBits(now[b + 7]) * wb + fromBits(now[c + 7]) * wc + fromBits(now[d + 7]) * wd
+        }
+    }
+    return finish(now, dx, dy, dz, sx, sz, dxx, dzz, dxz)
+}
+
+fn finish(now: u64[], dx: f64, dy: f64, dz: f64, sx: f64, sz: f64, dxx: f64, dzz: f64, dxz: f64) -> Sample {
+    jacobian = (1.0 + dxx) * (1.0 + dzz) - dxz * dxz
+    n = normal(sx, sz, dxx, dzz, dxz)
+    return Sample(dx, dy, dz, n.x, n.y, n.z, jacobian, num.clamp01((fromBits(now[seaFoamBias]) - jacobian) * fromBits(now[seaFoamGain])))
+}
+
+// The normal of the moved surface. Where a crest folds over, the sideways
+// stretch is held back so that the normal never turns inside out.
+fn normal(sx: f64, sz: f64, dxx: f64, dzz: f64, dxz: f64) -> vec.V3 {
+    diff = dxx - dzz
+    least = 0.5 * (dxx + dzz - sqrt(diff * diff + 4.0 * dxz * dxz))
+    k = 1.0
+    if 1.0 + least < 0.15 { k = 0.85 / (0.0 - least) }
+    xx = 1.0 + dxx * k
+    zz = 1.0 + dzz * k
+    xz = dxz * k
+    nx = sz * xz - zz * sx
+    ny = num.max(xx * zz - xz * xz, normalFloor)
+    nz = xz * sx - sz * xx
+    return vec.mul(vec.V3(nx, ny, nz), 1.0 / sqrt(nx * nx + ny * ny + nz * nz))
+}
+
+// ---- Meshes and maps ----
+
+fn patch() -> Patch {
+    return Patch(100.0, 100.0, 0.0, 0.0, 64, 64)
+}
+
+fn checkPatch(p: Patch, least: u64) {
+    if !positive(p.width) || !positive(p.depth) || !finite(p.originX) || !finite(p.originZ) { fail("wave: invalid patch size or origin") }
+    if p.gridX < least || p.gridZ < least || p.gridX > 2048 || p.gridZ > 2048 { fail("wave: a patch has " + text(least) + " to 2048 points a side") }
+}
+
+// Two triangles for every cell of a grid whose rows run away from the origin.
+fn sheet(mut m: u64[], nx: u64, nz: u64) {
+    at = 8 + m[0] * 6
+    for iz in 0..nz - 1 {
+        for ix in 0..nx - 1 {
+            a = iz * nx + ix
+            m[at] = a
+            m[at + 1] = a + nx
+            m[at + 2] = a + 1
+            m[at + 3] = a + 1
+            m[at + 4] = a + nx
+            m[at + 5] = a + nx + 1
+            at = at + 6
+        }
+    }
+}
+
+// A Mesh of the sea with UVs (v is 1 along originZ). `foam` receives one double
+// for each vertex, or nothing when it is empty. Waves too short for the grid
+// are left out, and normals stay close to those of the triangles. Put fine
+// ripples in wave.maps instead.
+fn bake(sea: u64[], t: f64, p: Patch, mut foam: u64[]) -> u64[] {
+    checkPatch(p, 2)
+    count = p.gridX * p.gridZ
+    if foam.len != 0 && foam.len != count { fail("wave.bake: foam must be empty or hold a double for each vertex") }
+    stepX = 1.0 / f64(p.gridX - 1)
+    stepZ = 1.0 / f64(p.gridZ - 1)
+    now = evaluate(sea, t, num.pi() / num.max(num.max(p.width * stepX, p.depth * stepZ), 1.0e-6))
+    m = mesh.blank(count, (p.gridX - 1) * (p.gridZ - 1) * 2, true, false, false)
+    normals = 8 + count * 3
+    for i in 0..count {
+        u = f64(i % p.gridX) * stepX
+        v = f64(i / p.gridX) * stepZ
+        x = p.originX + u * p.width
+        z = p.originZ + v * p.depth
+        s = sample(now, x, z)
+        vec.store(mut m, 8 + i * 3, vec.V3(x + s.x, s.y, z + s.z))
+        vec.store(mut m, normals + i * 3, vec.V3(s.nx, s.ny, s.nz))
+        m[m[2] + i * 2] = floatBits(u)
+        m[m[2] + i * 2 + 1] = floatBits(1.0 - v)
+        if foam.len > 0 { foam[i] = floatBits(s.foam) }
+    }
+    sheet(mut m, p.gridX, p.gridZ)
+    align(mut m)
+    return move m
+}
+
+// Hold every normal within 16 degrees of the triangles around its vertex.
+fn align(mut m: u64[]) {
+    count = m[0]
+    sums = array(count * 3)
+    tris = 8 + count * 6
+    for t in 0..m[1] {
+        a = m[tris + t * 3]
+        b = m[tris + t * 3 + 1]
+        c = m[tris + t * 3 + 2]
+        pa = vec.load(m, 8 + a * 3)
+        n = vec.cross(vec.sub(vec.load(m, 8 + b * 3), pa), vec.sub(vec.load(m, 8 + c * 3), pa))
+        if n.y > 0.0 {
+            vec.store(mut sums, a * 3, vec.add(vec.load(sums, a * 3), n))
+            vec.store(mut sums, b * 3, vec.add(vec.load(sums, b * 3), n))
+            vec.store(mut sums, c * 3, vec.add(vec.load(sums, c * 3), n))
+        }
+    }
+    least = 0.96
+    most = sqrt(1.0 - least * least)
+    for i in 0..count {
+        g = vec.load(sums, i * 3)
+        length = vec.length(g)
+        flat = vec.V3(0.0, 1.0, 0.0)
+        if length > 1.0e-9 { flat = vec.mul(g, 1.0 / length) }
+        if flat.y < normalFloor { flat = vec.unit(vec.V3(flat.x, normalFloor, flat.z)) }
+        at = 8 + (count + i) * 3
+        n = vec.load(m, at)
+        d = vec.dot(n, flat)
+        if d < least {
+            away = vec.sub(n, vec.mul(flat, d))
+            reach = vec.length(away)
+            n = flat
+            if reach > 1.0e-6 { n = vec.unit(vec.add(vec.mul(flat, least), vec.mul(away, most / reach))) }
+        }
+        if n.y < normalFloor { n = vec.unit(vec.V3(n.x, normalFloor, n.z)) }
+        vec.store(mut m, at, n)
+    }
+}
+
+// Channels of the sheet that wave.maps returns.
+const mapMove = 0   // xyz in meters.
+const mapNormal = 3   // xyz in tangent space, -1 to 1.
+const mapFoam = 6
+const mapJacobian = 7
+
+// A Texture of eight channels over a patch, one texel for each point of its
+// grid. Take one map with texture.part(sheet, wave.mapNormal, 3).
+fn maps(sea: u64[], t: f64, p: Patch) -> u64[] {
+    checkPatch(p, 1)
+    now = evaluate(sea, t, 0.0)
+    out = texture.make(p.gridX, p.gridZ, 8)
+    at = 8
+    for iz in 0..p.gridZ {
+        z = p.originZ + (f64(iz) + 0.5) / f64(p.gridZ) * p.depth
+        for ix in 0..p.gridX {
+            s = sample(now, p.originX + (f64(ix) + 0.5) / f64(p.gridX) * p.width, z)
+            vec.store(mut out, at, vec.V3(s.x, s.y, s.z))
+            vec.store(mut out, at + 3, vec.V3(s.nx, 0.0 - s.nz, s.ny))
+            out[at + 6] = floatBits(s.foam)
+            out[at + 7] = floatBits(s.jacobian)
+            at = at + 8
+        }
+    }
+    return move out
+}

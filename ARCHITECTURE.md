@@ -79,6 +79,7 @@ Later packages document their functions in `docs/port/`:
 | [vector2d](docs/port/vector2d.md) | `draw`, `shape`, `svg`, `layer`, `effect`, `transition` |
 | [text](docs/port/text.md) | `font`, `lettering`, `typeset`, `reveal`, `caption` |
 | [bodies](docs/port/bodies.md) | `rigid*`, `deform*`, `fracture*` |
+| [fluids](docs/port/fluids.md) | `fluid*`, `liquid*`, `river*`, `wave*` |
 | [character](docs/port/character.md) | `rig*`, `solve*`, `locomotion*`, `skin*` |
 | [cloth](docs/port/cloth.md) | `xpbd*`, `avbd*`. A simulated world is one `vector` |
 | [native](docs/port/native.md) | `film`, `host`, `gpu`, `encode`, `exr`, `picture`, `preview` |

@@ -1,0 +1,516 @@
+// A flood that runs down the channels of a chart, recorded once. Ports
+// Bloodshot's sim/river/hydraulics and river_transport. Upstream runs the
+// solver only in Metal. This is the same scheme in doubles on one core, and
+// the recording keeps the same 16-bit floats.
+//
+// The state of a cell is its depth, the flow along x and y (depth x speed) and
+// the height of its bed. Lengths are in map units, or meters at the default
+// gravity, and times in seconds.
+import num
+import river
+
+const cellWords = 4
+
+// ---- Settings ----
+
+// Upstream's inlet, a column 0.4 deep that runs at 2, and nine seconds at 24
+// samples a second. The words are those of a chart, from river.gate to
+// river.surgeHold, with river.cells and river.seconds.
+fn options() -> u64[] {
+    o = array(river.headWords)
+    o[river.level] = floatBits(0.4)
+    o[river.speed] = floatBits(2.0)
+    o[river.gravity] = floatBits(9.80665)
+    o[river.drag] = floatBits(0.034)
+    o[river.rate] = floatBits(24.0)
+    o[river.surgeWidth] = floatBits(1.0)
+    o[river.plainTo] = floatBits(1.0)
+    o[river.plainGrade] = floatBits(1.0)
+    o[river.cells] = 768
+    o[river.seconds] = 9
+    return move o
+}
+
+fn problem(o: u64[], size: f64) -> string {
+    for i in river.gate..river.surgeHold + 1 {
+        if !river.finite(fromBits(o[i])) { return "riverflood: the inlet is not finite" }
+    }
+    if !(fromBits(o[river.speed]) > 0.0) || !(fromBits(o[river.gravity]) > 0.0) || !(fromBits(o[river.drag]) > 0.0) { return "riverflood: speed, gravity and drag must be positive" }
+    if !(fromBits(o[river.surgeWidth]) > 0.0) || fromBits(o[river.surgeHead]) < 0.0 || fromBits(o[river.surgeHold]) < 0.0 { return "riverflood: the surge is not valid" }
+    from = fromBits(o[river.plainFrom])
+    if from < 0.0 || !(fromBits(o[river.plainTo]) > from) || fromBits(o[river.plainGrade]) < 0.0 { return "riverflood: the plain is not valid" }
+    rate = fromBits(o[river.rate])
+    if o[river.cells] < 2 || o[river.cells] > 8192 || o[river.seconds] < 1 || o[river.seconds] > 2047 || !(rate >= 1.0) || rate != num.floor(rate) { return "riverflood: the recording is not valid" }
+    n = steps(o, size)
+    if n < 1 || n > 4096 { return "riverflood: more than 4096 steps for a sample" }
+    return ""
+}
+
+// Steps between two samples. They keep the flow and its waves under 0.26 cells
+// a step, for twice the inlet speed and water 16 deep.
+fn steps(o: u64[], size: f64) -> u64 {
+    dx = size / f64(o[river.cells])
+    fastest = 2.0 * fromBits(o[river.speed]) + sqrt(fromBits(o[river.gravity]) * 16.0)
+    return u64(num.ceil(fastest / (0.26 * dx * fromBits(o[river.rate]))))
+}
+
+// ---- One step ----
+
+struct Flux {
+    mass: f64
+    ahead: f64
+    side: f64
+}
+
+// The flux out of a cell through one face, after Harten, Lax and van Leer.
+// `u` points out of the cell. Both columns stand on the higher bed, and the
+// pressure of the cell itself is left out, so water at rest gives zero.
+fn flux(h: f64, u: f64, t: f64, z: f64, h2: f64, u2: f64, t2: f64, z2: f64, g: f64) -> Flux {
+    sill = z
+    if z2 > z { sill = z2 }
+    l = h + (z - sill)
+    if !(l > 0.0) { l = 0.0 }
+    r = h2 + (z2 - sill)
+    if !(r > 0.0) { r = 0.0 }
+    if l + r <= 0.0 {
+        // A dry bank turns the flow back and keeps the water.
+        return Flux(0.0, h * u * (u + num.abs(u) + sqrt(g * h)), 0.0)
+    }
+    c = sqrt(g * l)
+    d = sqrt(g * r)
+    plus = num.max(0.0, num.max(u + c, u2 + d))
+    minus = num.max(0.0, num.max(c - u, d - u2))
+    if r == 0.0 { plus = num.max(plus, u + 2.0 * c) }
+    if l == 0.0 { minus = num.max(minus, 2.0 * d - u2) }
+    inv = 1.0 / num.max(0.00001, plus + minus)
+    p = plus * (u + minus) * l * inv
+    q = minus * (u2 - plus) * r * inv
+    return Flux(p + q, p * u + q * u2 + 0.5 * g * minus * inv * (r - l) * (r + l), p * t + q * t2)
+}
+
+struct Water {
+    depth: f64
+    x: f64
+    y: f64
+}
+
+// The next depth and flow of a cell of an nx by ny grid. The rim reflects.
+// `scale` is the step over the cell size.
+fn advance(s: u64[], nx: u64, ny: u64, x: u64, y: u64, g: f64, scale: f64) -> Water {
+    at = (y * nx + x) * cellWords
+    h = fromBits(s[at])
+    qx = fromBits(s[at + 1])
+    qy = fromBits(s[at + 2])
+    z = fromBits(s[at + 3])
+    l = at
+    r = at
+    t = at
+    b = at
+    if x > 0 { l = at - cellWords }
+    if x + 1 < nx { r = at + cellWords }
+    if y > 0 { t = at - nx * cellWords }
+    if y + 1 < ny { b = at + nx * cellWords }
+    if h + fromBits(s[l]) + fromBits(s[r]) + fromBits(s[t]) + fromBits(s[b]) <= 0.0 { return Water(0.0, 0.0, 0.0) }
+    n = 1.0 / num.max(h, 0.018)
+    u = qx * n
+    v = qy * n
+    n = 1.0 / num.max(fromBits(s[l]), 0.018)
+    m = 0.0 - fromBits(s[l + 1]) * n
+    if l == at { m = 0.0 - m }
+    f = flux(h, 0.0 - u, v, z, fromBits(s[l]), m, fromBits(s[l + 2]) * n, fromBits(s[l + 3]), g)
+    mass = f.mass
+    outX = 0.0 - f.ahead
+    outY = f.side
+    n = 1.0 / num.max(fromBits(s[r]), 0.018)
+    m = fromBits(s[r + 1]) * n
+    if r == at { m = 0.0 - m }
+    f = flux(h, u, v, z, fromBits(s[r]), m, fromBits(s[r + 2]) * n, fromBits(s[r + 3]), g)
+    mass = mass + f.mass
+    outX = outX + f.ahead
+    outY = outY + f.side
+    n = 1.0 / num.max(fromBits(s[t]), 0.018)
+    m = 0.0 - fromBits(s[t + 2]) * n
+    if t == at { m = 0.0 - m }
+    f = flux(h, 0.0 - v, u, z, fromBits(s[t]), m, fromBits(s[t + 1]) * n, fromBits(s[t + 3]), g)
+    mass = mass + f.mass
+    outX = outX + f.side
+    outY = outY - f.ahead
+    n = 1.0 / num.max(fromBits(s[b]), 0.018)
+    m = fromBits(s[b + 2]) * n
+    if b == at { m = 0.0 - m }
+    f = flux(h, v, u, z, fromBits(s[b]), m, fromBits(s[b + 1]) * n, fromBits(s[b + 3]), g)
+    mass = mass + f.mass
+    outX = outX + f.side
+    outY = outY + f.ahead
+    return Water(h - scale * mass, qx - scale * outX, qy - scale * outY)
+}
+
+// ---- The recording ----
+
+// Words that a recording of nx by ny cells takes.
+fn tapeWords(nx: u64, ny: u64, many: u64) -> u64 {
+    return nx * ny * many
+}
+
+fn airWords(nx: u64, ny: u64, many: u64) -> u64 {
+    return nx * ny * ((many + 3) / 4)
+}
+
+// Keep a cell as sample k. Height and flow are weighted by the depth, so a dry
+// neighbor does not pull on them.
+fn keep(mut a: u64[], cell: u64, k: u64, h: f64, x: f64, y: f64, z: f64) {
+    n = a[river.cells] * a[river.lines]
+    a[a[river.tapeAt] + k * n + cell] = river.toHalf(h) + (river.toHalf(h * (z + h)) << 16) + (river.toHalf(x) << 32) + (river.toHalf(y) << 48)
+}
+
+fn keepAir(mut a: u64[], cell: u64, k: u64, air: f64) {
+    at = a[river.airAt] + k / 4 * a[river.cells] * a[river.lines] + cell
+    shift = k % 4 * 16
+    a[at] = (a[at] & (0xffffffffffffffff ^ (0xffff << shift))) + (river.toHalf(air) << shift)
+}
+
+fn airOf(a: u64[], cell: u64, k: u64) -> f64 {
+    w = a[a[river.airAt] + k / 4 * a[river.cells] * a[river.lines] + cell]
+    return river.ofHalf(w >> k % 4 * 16 & 0xffff)
+}
+
+// The air of a sample between cells. x and y count cells, from the middle of
+// the first one.
+fn airNear(a: u64[], k: u64, x: f64, y: f64) -> f64 {
+    nx = a[river.cells]
+    ny = a[river.lines]
+    px = num.clamp(x, 0.0, f64(nx - 1))
+    py = num.clamp(y, 0.0, f64(ny - 1))
+    i = u64(px)
+    j = u64(py)
+    right = i + 1
+    if right >= nx { right = i }
+    down = j + 1
+    if down >= ny { down = j }
+    fx = px - f64(i)
+    p = river.mix(airOf(a, j * nx + i, k), airOf(a, j * nx + right, k), fx)
+    q = river.mix(airOf(a, down * nx + i, k), airOf(a, down * nx + right, k), fx)
+    return river.mix(p, q, py - f64(j))
+}
+
+fn column(s: u64[], nx: u64, ny: u64, x: f64, y: f64) -> river.Four {
+    px = num.clamp(x, 0.0, f64(nx - 1))
+    py = num.clamp(y, 0.0, f64(ny - 1))
+    i = u64(px)
+    j = u64(py)
+    right = cellWords
+    if i + 1 >= nx { right = 0 }
+    down = nx * cellWords
+    if j + 1 >= ny { down = 0 }
+    at = (j * nx + i) * cellWords
+    p = river.mix4(cellAt(s, at), cellAt(s, at + right), px - f64(i))
+    q = river.mix4(cellAt(s, at + down), cellAt(s, at + down + right), px - f64(i))
+    return river.mix4(p, q, py - f64(j))
+}
+
+fn cellAt(s: u64[], at: u64) -> river.Four {
+    return river.Four(fromBits(s[at]), fromBits(s[at + 1]), fromBits(s[at + 2]), fromBits(s[at + 3]))
+}
+
+struct Speed {
+    x: f64
+    y: f64
+}
+
+fn speedOf(s: u64[], cell: u64) -> Speed {
+    n = 1.0 / num.max(fromBits(s[cell * cellWords]), 0.018)
+    return Speed(fromBits(s[cell * cellWords + 1]) * n, fromBits(s[cell * cellWords + 2]) * n)
+}
+
+// The air that the flow carried here since the last sample, in steps of about
+// one cell. A long step would jump over a bar.
+fn carry(a: u64[], s: u64[], x: f64, y: f64, vx: f64, vy: f64, scale: f64, k: u64) -> f64 {
+    nx = a[river.cells]
+    ny = a[river.lines]
+    count = num.clamp(num.ceil(sqrt(vx * vx + vy * vy) * scale), 1.0, 10.0)
+    step = scale / count
+    px = x
+    py = y
+    ux = vx
+    uy = vy
+    for i in 0..u64(count) {
+        mid = column(s, nx, ny, px - ux * (0.5 * step), py - uy * (0.5 * step))
+        if mid.x < 0.019 { return 0.0 }
+        n = 1.0 / num.max(mid.x, 0.018)
+        ux = mid.y * n
+        uy = mid.z * n
+        px = px - step * ux
+        py = py - step * uy
+    }
+    return airNear(a, k - 1, px, py)
+}
+
+// Air in the water at sample k. Fast flow that is squeezed, sheared or breaking
+// takes air in, and time lets it out. `s` is the state before this step and
+// `h, qx, qy, z` the new one.
+fn aerate(mut a: u64[], s: u64[], x: u64, y: u64, h: f64, qx: f64, qy: f64, z: f64, k: u64, dt: f64, dx: f64, g: f64) {
+    nx = a[river.cells]
+    ny = a[river.lines]
+    cell = y * nx + x
+    air = 0.0
+    if k > 0 && h > 0.017 {
+        vx = qx / num.max(h, 0.018)
+        vy = qy / num.max(h, 0.018)
+        l = cell
+        r = cell
+        t = cell
+        b = cell
+        if x > 0 { l = cell - 1 }
+        if x + 1 < nx { r = cell + 1 }
+        if y > 0 { t = cell - nx }
+        if y + 1 < ny { b = cell + nx }
+        vl = speedOf(s, l)
+        vr = speedOf(s, r)
+        vt = speedOf(s, t)
+        vb = speedOf(s, b)
+        wave = sqrt(num.max(0.001, g * h))
+        squeeze = (vl.x - vr.x + vt.y - vb.y) / wave
+        eddy = num.abs(vl.y - vr.y - vt.x + vb.x) / wave
+        fast = sqrt(vx * vx + vy * vy)
+        froude = fast / wave
+        jump = river.smooth(0.153, 0.81, squeeze + 0.143 * eddy)
+        turn = 0.21 * river.smooth(0.47, 1.25, eddy)
+        jet = river.smooth(0.47, 1.37, froude)
+        reach = 1.26 / num.max(fast, 1.0)
+        down = column(s, nx, ny, f64(x) + reach * vx, f64(y) + reach * vy)
+        nose = (1.0 - river.smooth(0.022, 0.18, down.x)) * river.smooth(0.02, 0.58, z + h - down.w)
+        burst = nose * (1.0 - river.smooth(0.27, 1.33, h)) * river.smooth(0.75, 1.99, froude)
+        born = river.sat((jump + turn) * jet + 0.29 * burst)
+        old = carry(a, s, f64(x), f64(y), vx, vy, dt / dx, k) * num.exp(0.0 - dt * (1.84 + 1.13 * (1.0 - jet)))
+        air = river.mix(old, 1.0, 1.0 - num.exp(0.0 - dt * 13.8 * born)) * river.smooth(0.021, 0.29, h)
+    }
+    keepAir(mut a, cell, k, air)
+}
+
+// ---- The flood ----
+
+// Places in the recording from 0 to 1 and in the chart. They share a middle and
+// the chart can be larger.
+fn chartOf(a: u64[], x: f64) -> f64 {
+    return (x - 0.5) * (river.real(a, river.wetSize) / river.real(a, river.mapSize)) + 0.5
+}
+
+fn cellOf(a: u64[], x: f64) -> f64 {
+    return (x - 0.5) * (river.real(a, river.mapSize) / river.real(a, river.wetSize)) + 0.5
+}
+
+const fixedWords = 4   // Route, direction and the height of the bed.
+
+// What stays the same for each cell. A route of a million is off the channels.
+fn fixed(a: u64[]) -> u64[] {
+    n = a[river.cells]
+    out = array(n * n * fixedWords)
+    ground = a[river.bedAt]
+    dx = river.real(a, river.wetSize) / f64(n)
+    lod = num.max(0.0, num.log2(0.69 * dx / river.texel(a, ground)))
+    for y in 0..n {
+        for x in 0..n {
+            u = chartOf(a, (f64(x) + 0.5) / f64(n))
+            v = chartOf(a, (f64(y) + 0.5) / f64(n))
+            at = (y * n + x) * fixedWords
+            rock = river.sample(a, ground, u, v, lod)
+            z = 12.0
+            // Stones that lie on the bank stand in the way too.
+            if rock.y < 3.7 { z = num.max(rock.x, river.height(a, a[river.coverAt], u, v, lod)) }
+            stone = river.sample(a, ground, u, v, 0.0)
+            route = 1000000.0
+            if stone.y < 1.0 { route = stone.w }
+            way = river.sample(a, a[river.lightAt], u, v, 2.0)
+            out[at] = floatBits(route)
+            out[at + 1] = floatBits(way.z)
+            out[at + 2] = floatBits(way.w)
+            out[at + 3] = floatBits(z)
+        }
+    }
+    return move out
+}
+
+// Step k of the flood, from `s` into `next`. Step 0 fills the reservoir.
+fn step(mut a: u64[], still: u64[], s: u64[], mut next: u64[], k: u64) {
+    n = a[river.cells]
+    dt = 1.0 / (river.real(a, river.rate) * f64(a[river.substeps]))
+    dx = river.real(a, river.wetSize) / f64(n)
+    inlet = river.real(a, river.gate)
+    top = river.real(a, river.level)
+    pace = river.real(a, river.speed)
+    g = river.real(a, river.gravity)
+    rough = river.real(a, river.drag)
+    now = f64(k) * dt - river.real(a, river.surgeAt)
+    phase = (now - num.clamp(now, 0.0, river.real(a, river.surgeHold))) / river.real(a, river.surgeWidth)
+    crest = river.real(a, river.surgeHead) * river.bell(phase)
+    from = river.real(a, river.plainFrom)
+    to = river.real(a, river.plainTo)
+    level = river.real(a, river.plainGrade)
+    record = k % a[river.substeps] == 0
+    for y in 0..n {
+        for x in 0..n {
+            cell = y * n + x
+            at = cell * cellWords
+            z = fromBits(still[cell * fixedWords + 3])
+            h = 0.0
+            qx = 0.0
+            qy = 0.0
+            if z < 6.8 {
+                route = fromBits(still[cell * fixedWords])
+                wayX = fromBits(still[cell * fixedWords + 1])
+                wayY = fromBits(still[cell * fixedWords + 2])
+                if k == 0 || route < inlet - 52.0 {
+                    // Only the open boundary is driven. A wave that comes in
+                    // adds twice the change of the wave speed.
+                    if route < inlet { h = num.max(0.0, top + crest - z) }
+                    kick = 2.0 * (sqrt(g * h) - sqrt(g * num.max(0.0, top - z)))
+                    qx = h * (pace + kick) * wayX
+                    qy = h * (pace + kick) * wayY
+                } else {
+                    w = advance(s, n, n, x, y, g, dt / dx)
+                    if w.depth > 0.00001 {
+                        h = w.depth
+                        // Slope and drag. The drag is implicit, so it cannot
+                        // turn a thin film around.
+                        run = num.max(0.0, route - inlet)
+                        pull = dt * h * (rough * pace * pace / 6.0) * river.mix(1.0, level, river.smooth(from, to, run))
+                        qx = w.x + pull * wayX
+                        qy = w.y + pull * wayY
+                        slow = 1.0 / (1.0 + dt * rough * sqrt(qx * qx + qy * qy) / num.max(h, 0.018) / num.max(0.038, h))
+                        qx = qx * slow
+                        qy = qy * slow
+                        // The plain beside the river drains.
+                        spill = num.max(0.0, z + h - 3.83)
+                        left = 1.0 - num.min(0.08, dt * 2.1 * spill / h)
+                        h = h * left
+                        qx = qx * left
+                        qy = qy * left
+                    }
+                }
+            }
+            next[at] = floatBits(h)
+            next[at + 1] = floatBits(qx)
+            next[at + 2] = floatBits(qy)
+            next[at + 3] = floatBits(z)
+            if record {
+                keep(mut a, cell, k / a[river.substeps], h, qx, qy, z)
+                aerate(mut a, s, x, y, h, qx, qy, z, k / a[river.substeps], 1.0 / river.real(a, river.rate), dx, g)
+            }
+        }
+    }
+}
+
+// Run and record the whole flood of a chart with its planes in place.
+fn record(mut a: u64[]) {
+    n = a[river.cells]
+    still = fixed(a)
+    p = array(n * n * cellWords)
+    q = array(n * n * cellWords)
+    for k in 0..(a[river.samples] - 1) * a[river.substeps] + 1 {
+        if k % 2 == 0 { step(mut a, still, q, mut p, k) } else { step(mut a, still, p, mut q, k) }
+    }
+}
+
+// ---- Reading the recording ----
+
+// Depth, height of the surface and speed at a place from 0 to 1 and a time in
+// samples. Weighted sums blend first, so a bank does not slow its water.
+fn observe(a: u64[], u: f64, v: f64, slot: f64) -> river.Four {
+    nx = a[river.cells]
+    ny = a[river.lines]
+    x = num.clamp(u * f64(nx) - 0.5, 0.0, f64(nx - 1))
+    y = num.clamp(v * f64(ny) - 0.5, 0.0, f64(ny - 1))
+    i = u64(x)
+    j = u64(y)
+    fx = x - f64(i)
+    fy = y - f64(j)
+    right = 1
+    if i + 1 >= nx { right = 0 }
+    down = nx
+    if j + 1 >= ny { down = 0 }
+    k = u64(slot)
+    last = a[river.samples] - 1
+    if k > last { k = last }
+    at = a[river.tapeAt] + k * nx * ny + j * nx + i
+    later = nx * ny
+    if k == last { later = 0 }
+    f = 0.0
+    if slot > 0.0 { f = slot - num.floor(slot) }
+    h = 0.0
+    m = 0.0
+    qx = 0.0
+    qy = 0.0
+    for t in 0..8 {
+        w = at
+        share = 1.0 - fx
+        if t & 1 == 1 {
+            w = w + right
+            share = fx
+        }
+        if t & 2 == 2 {
+            w = w + down
+            share = share * fy
+        } else { share = share * (1.0 - fy) }
+        if t & 4 == 4 {
+            w = w + later
+            share = share * f
+        } else { share = share * (1.0 - f) }
+        c = a[w]
+        if c != 0 && share > 0.0 {
+            // Depth and depth x height are at hand without a call.
+            h = h + share * (fromBits((c & 0x7fff) << 42) * fromBits(0x7ef0000000000000))
+            m = m + share * river.ofHalf(c >> 16 & 0xffff)
+            qx = qx + share * river.ofHalf(c >> 32 & 0xffff)
+            qy = qy + share * river.ofHalf(c >> 48)
+        }
+    }
+    n = 1.0 / num.max(0.001, h)
+    return river.Four(h, m * n, qx * n, qy * n)
+}
+
+// The speed that carries things, which fades out in very thin water.
+fn carrier(a: u64[], u: f64, v: f64, slot: f64) -> river.Two {
+    q = observe(a, u, v, num.clamp(slot, 0.0, f64(a[river.samples] - 1)))
+    f = river.smooth(0.016, 0.38, q.x)
+    return river.Two(q.z * f, q.w * f)
+}
+
+// Where the water of a place is `count` samples later, or earlier. `inv` turns
+// speed into places for each sample. The speed at the start is given.
+fn passage(a: u64[], u: f64, v: f64, sx: f64, sy: f64, slot: f64, count: f64, inv: f64) -> river.Two {
+    ds = count / 10.0
+    dx = ds * inv
+    px = u
+    py = v
+    s = slot
+    for i in 0..10 {
+        q = river.Two(sx, sy)
+        if i > 0 { q = carrier(a, px, py, s) }
+        m = carrier(a, px + 0.5 * dx * q.x, py + 0.5 * dx * q.y, s + 0.5 * ds)
+        px = px + dx * m.x
+        py = py + dx * m.y
+        s = s + ds
+    }
+    return river.Two(px, py)
+}
+
+fn foam(a: u64[], u: f64, v: f64, slot: f64) -> f64 {
+    x = u * f64(a[river.cells]) - 0.5
+    y = v * f64(a[river.lines]) - 0.5
+    last = a[river.samples] - 1
+    k = u64(slot)
+    if k >= last { return airNear(a, last, x, y) }
+    f = 0.0
+    if slot > 0.0 { f = slot - f64(k) }
+    p = airNear(a, k, x, y)
+    if f == 0.0 { return p }
+    return river.mix(p, airNear(a, k + 1, x, y), f)
+}
+
+// The recording at a place on the chart. Outside of it is dry.
+fn water(a: u64[], u: f64, v: f64, slot: f64) -> river.Four {
+    x = cellOf(a, u)
+    y = cellOf(a, v)
+    if x < 0.0 || y < 0.0 || x >= 1.0 || y >= 1.0 { return river.Four(0.0, 0.0, 0.0, 0.0) }
+    return observe(a, x, y, slot)
+}

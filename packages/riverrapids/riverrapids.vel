@@ -1,0 +1,315 @@
+// Waves that run across a recorded flood, on a finer grid of their own. Ports
+// Bloodshot's sim/river/rapids. Upstream runs it only in Metal, so this is the
+// same scheme in doubles on one core. The waves never change the flood.
+//
+// The state of a cell is the height above the mean surface, its change in one
+// step, the squared wave speed in cells a step, and the foam.
+import num
+import river
+import riverflood
+import riverrock
+
+const cellWords = 4
+
+// ---- Settings ----
+
+// Ask for a patch of waves: its corner on the map, its cells, their size, the
+// wavelength and the samples in a second. `o` is riverflood.options.
+fn patch(mut o: u64[], x: f64, y: f64, columns: u64, rows: u64, spacing: f64, wavelength: f64, rate: f64) {
+    if !river.finite(x + y + spacing + wavelength) || columns < 8 || rows < 8 || !(spacing > 0.0) || wavelength < 6.0 * spacing { fail("riverrapids: a patch needs 8 cells a side and six cells for each wavelength") }
+    if !(rate >= 1.0) || rate != num.floor(rate) { fail("riverrapids: the rate must be a whole number") }
+    o[river.patchX] = floatBits(x)
+    o[river.patchY] = floatBits(y)
+    o[river.patchStep] = floatBits(spacing)
+    o[river.patchRate] = floatBits(rate)
+    o[river.patchWave] = floatBits(num.tau() / wavelength)
+    o[river.patchColumns] = columns
+    o[river.patchRows] = rows
+    n = steps(o)
+    if n < 1 || n > 4096 { fail("riverrapids: more than 4096 steps for a sample") }
+}
+
+// Steps between two samples, so that a wave in deep water runs at most 0.42
+// cells in one.
+fn steps(o: u64[]) -> u64 {
+    pace = sqrt(river.real(o, river.gravity) / river.real(o, river.patchWave))
+    return u64(num.ceil(pace / (0.42 * river.real(o, river.patchStep) * river.real(o, river.patchRate))))
+}
+
+fn waveWords(columns: u64, rows: u64, many: u64) -> u64 {
+    return columns * rows * ((many + 1) / 2)
+}
+
+fn tanh(x: f64) -> f64 {
+    if x > 20.0 { return 1.0 }
+    e = num.exp(2.0 * x)
+    return (e - 1.0) / (e + 1.0)
+}
+
+// ---- One step ----
+
+// The state between cells, held at the rim. x counts from the middle of the
+// first cell.
+fn between(s: u64[], nx: u64, ny: u64, x: f64, y: f64) -> river.Four {
+    return riverflood.column(s, nx, ny, x, y)
+}
+
+// The next state of a cell. `x, y` is where its water was one step ago, `c2`
+// the new squared wave speed, `lift` a push, `absorb` extra damping, `limit`
+// the highest wave and `source` new foam. Foam can come from `rollX, rollY`
+// further back.
+fn ripple(s: u64[], nx: u64, ny: u64, x: f64, y: f64, c2: f64, lift: f64, dt: f64, absorb: f64, limit: f64, source: f64, rollX: f64, rollY: f64) -> river.Four {
+    q = between(s, nx, ny, x, y)
+    l = between(s, nx, ny, x - 1.0, y)
+    r = between(s, nx, ny, x + 1.0, y)
+    t = between(s, nx, ny, x, y - 1.0)
+    b = between(s, nx, ny, x, y + 1.0)
+    // No wave passes a face that has a dry side.
+    kick = num.min(q.z, l.z) * (l.x - q.x) + num.min(q.z, r.z) * (r.x - q.x) + num.min(q.z, t.z) * (t.x - q.x) + num.min(q.z, b.z) * (b.x - q.x)
+    // Blending between cells wears short waves down. Put the first part back.
+    fx = river.fract(x)
+    fy = river.fract(y)
+    full = num.max(0.0001, q.z)
+    wx = 0.47 * fx * (1.0 - fx) * river.sat(num.min(l.z, r.z) / full)
+    wy = 0.47 * fy * (1.0 - fy) * river.sat(num.min(t.z, b.z) / full)
+    ax = q.x - wx * (l.x + r.x - 2.0 * q.x) - wy * (t.x + b.x - 2.0 * q.x)
+    ay = q.y - wx * (l.y + r.y - 2.0 * q.y) - wy * (t.y + b.y - 2.0 * q.y)
+    aw = q.w - wx * (l.w + r.w - 2.0 * q.w) - wy * (t.w + b.w - 2.0 * q.w)
+    heave = (ay + kick + lift) * num.exp(0.0 - dt * (3.88 + absorb))
+    h = (ax + heave) * num.exp(0.0 - dt * (1.372 + absorb))
+    // A crest that would fold over loses its energy and turns white.
+    steep = sqrt(river.sq(r.x - l.x) + river.sq(b.x - t.x))
+    fold = river.smooth(0.36, 0.88, steep) * river.smooth(0.021, 0.27, h)
+    breaking = river.sat(fold + river.smooth(0.41, 0.93, h / limit))
+    h = num.clamp(h, 0.0 - limit, limit)
+    heave = heave * (1.0 - 0.47 * breaking)
+    if rollX * rollX + rollY * rollY > 0.00001 {
+        back = between(s, nx, ny, x - rollX, y - rollY)
+        aw = back.w
+    }
+    air = river.sat(aw) * num.exp(0.0 - dt * (1.51 + absorb))
+    air = river.mix(air, 1.0, 1.0 - num.exp(0.0 - dt * (source + 9.31 * breaking)))
+    return river.Four(h, heave, c2, air)
+}
+
+// A push that comes and goes at its own times in every place and sums to zero.
+fn impulse(x: f64, y: f64, t: f64) -> f64 {
+    r = river.rot(x, y)
+    ux = r.x * 0.154
+    uy = r.y * 0.154
+    i = river.whole(ux)
+    j = river.whole(uy)
+    pace = river.lattice(i + 197, j + 197)
+    start = river.lattice(i + 0xfffffd39, j + 0xfffffd39)
+    n = i + j * 0x9e3779b9
+    a = beat(n, (7.16 + 2.35 * pace.x) * t + start.x)
+    b = beat(n + 1, (7.16 + 2.35 * pace.y) * t + start.y)
+    c = beat(n + 0x9e3779b9, (7.16 + 2.35 * pace.z) * t + start.z)
+    d = beat(n + 0x9e3779ba, (7.16 + 2.35 * pace.w) * t + start.w)
+    zx = river.smooth(0.0, 1.0, river.fract(ux))
+    zy = river.smooth(0.0, 1.0, river.fract(uy))
+    return river.mix(river.mix(a, b, zx), river.mix(c, d, zx), zy)
+}
+
+// The slope of a random walk between two of its values.
+fn beat(n: u64, clock: f64) -> f64 {
+    k = num.floor(clock)
+    f = clock - k
+    seed = n + river.whole(k) * 0xbaa31791
+    l = f64(river.scramble(seed) >> 8) * 0.00000011920928955078125
+    r = f64(river.scramble(seed + 0xbaa31791) >> 8) * 0.00000011920928955078125
+    return (r - l) * 6.0 * f * (1.0 - f)
+}
+
+// Where the flood breaks: energy for waves, air, a push against stone, and the
+// speed of the foam that rolls back.
+struct Breaker {
+    energy: f64
+    air: f64
+    impact: f64
+    backX: f64
+    backY: f64
+}
+
+// `u, v` is a place in the recording and `cu, cv` the same one on the chart.
+fn whitewater(a: u64[], u: f64, v: f64, slot: f64, q: river.Four, h: f64, cu: f64, cv: f64) -> Breaker {
+    cover = a[river.coverAt]
+    span = river.real(a, river.wetSize)
+    size = river.real(a, river.mapSize)
+    g = river.real(a, river.gravity)
+    s = 1.0 / f64(a[river.cells])
+    l = riverflood.carrier(a, u - s, v, slot)
+    r = riverflood.carrier(a, u + s, v, slot)
+    t = riverflood.carrier(a, u, v - s, slot)
+    b = riverflood.carrier(a, u, v + s, slot)
+    fast = sqrt(q.z * q.z + q.w * q.w)
+    inv = 1.0 / sqrt(g * num.max(0.19, q.x))
+    squeeze = (l.x - r.x + t.y - b.y) * inv
+    shear = num.abs(l.y - r.y + b.x - t.x) * inv
+    jet = river.smooth(0.32, 1.18, fast * inv)
+    compression = river.smooth(0.13, 0.79, squeeze)
+    eddy = river.smooth(0.21, 1.08, shear)
+    ax = q.z / num.max(1.0, fast)
+    ay = q.w / num.max(1.0, fast)
+    lookX = ax * (2.31 * river.real(a, river.patchStep))
+    lookY = ay * (2.31 * river.real(a, river.patchStep))
+    up = riverflood.observe(a, u - lookX / span, v - lookY / span, slot)
+    dn = riverflood.observe(a, u + lookX / span, v + lookY / span, slot)
+    u1 = up.z * ax + up.w * ay
+    u2 = dn.z * ax + dn.w * ay
+    c1 = sqrt(g * num.max(0.097, up.x))
+    c2 = sqrt(g * num.max(0.097, dn.x))
+    bore = river.smooth(1.18, 1.88, u1 / c1) * (1.0 - river.smooth(0.89, 1.24, u2 / c2))
+    bore = bore * river.smooth(0.085, 0.47, (dn.y - up.y) / num.max(0.19, up.x)) * river.smooth(0.17, 0.61, (u1 - u2) / c1)
+    bore = bore * river.smooth(0.061, 0.39, num.min(up.x, dn.x)) * river.smooth(0.0, 0.48, dn.x - up.x)
+    // Water spills off a stone only when it flows over it.
+    before = river.height(a, cover, cu - lookX / size, cv - lookY / size, 1.0)
+    after = river.height(a, cover, cu + lookX / size, cv + lookY / size, 1.0)
+    over = river.smooth(0.035, 0.35, num.min(up.x, up.y - before)) * river.smooth(0.0, 40.0, u1)
+    drop = river.smooth(0.34, 2.57, before - q.y + h) * (1.0 - river.smooth(0.51, 2.43, q.y - before)) * over
+    pillow = river.smooth(0.24, 2.41, after - q.y + h) * (1.0 - river.smooth(0.29, 2.1, q.y - after))
+    front = (1.0 - river.smooth(0.032, 0.395, dn.x)) * river.smooth(0.06, 0.67, q.y - after)
+    run = jet * river.smooth(0.08, 0.73, h)
+    // The flow that comes at a rising face pushes on it. A stream beside it
+    // does not.
+    left = river.height(a, cover, cu + lookY / size, cv - lookX / size, 1.41)
+    right = river.height(a, cover, cu - lookY / size, cv + lookX / size, 1.41)
+    rampX = ax * (after - before) - ay * (right - left)
+    rampY = ay * (after - before) + ax * (right - left)
+    approach = num.max(0.0, up.z * rampX + up.w * rampY) / sqrt(rampX * rampX + rampY * rampY + 0.64)
+    impact = pillow * river.smooth(0.082, 1.39, approach * approach / g) * river.smooth(0.12, 0.66, up.x)
+    rim = num.max(0.87 * pillow, drop)
+    energy = run * (0.63 * compression + 0.33 * eddy + 0.79 * rim + 0.45 * front) + 0.93 * bore + 0.89 * impact
+    foam = run * (0.36 * compression + 0.082 * eddy + 0.391 * front) + bore + 0.81 * drop * jet + 1.32 * impact
+    back = 0.0 - (fast + 0.128 * u1) * bore
+    return Breaker(river.sat(energy), river.sat(foam), impact, ax * back, ay * back)
+}
+
+// Step k of the patch of a chart, from `s` into `next`.
+fn step(mut a: u64[], s: u64[], mut next: u64[], k: u64) {
+    nx = a[river.patchColumns]
+    ny = a[river.patchRows]
+    dx = river.real(a, river.patchStep)
+    number = river.real(a, river.patchWave)
+    g = river.real(a, river.gravity)
+    dt = 1.0 / (river.real(a, river.patchRate) * f64(a[river.patchSubsteps]))
+    now = f64(k) * dt
+    rate = river.real(a, river.rate)
+    slot = num.min(now * rate, f64(a[river.samples] - 1))
+    span = river.real(a, river.wetSize)
+    for y in 0..ny {
+        for x in 0..nx {
+            px = river.real(a, river.patchX) + (f64(x) + 0.5) * dx
+            py = river.real(a, river.patchY) + (f64(y) + 0.5) * dx
+            c = river.chartUv(a, px, py)
+            u = riverflood.cellOf(a, c.x)
+            v = riverflood.cellOf(a, c.y)
+            out = river.Four(0.0, 0.0, 0.0, 0.0)
+            if u >= 0.0 && v >= 0.0 && u < 1.0 && v < 1.0 {
+                q = riverflood.observe(a, u, v, slot)
+                if q.x > 0.018 {
+                    h = num.min(q.x, q.y - river.height(a, a[river.coverAt], c.x, c.y, 0.68))
+                    if h > 0.029 {
+                        wet = river.smooth(0.029, 0.41, h)
+                        out.z = wet * g * tanh(number * h) / number * (dt / dx) * (dt / dx)
+                        if k > 0 {
+                            w = riverflood.carrier(a, u - 0.5 * dt * q.z / span, v - 0.5 * dt * q.w / span, slot - 0.5 * dt * rate)
+                            jet = whitewater(a, u, v, slot, q, h, c.x, c.y)
+                            pulse = impulse(px, py, now)
+                            surge = impulse(px * 0.54 + 39.0, py * 0.54 + 39.0, now * 0.367)
+                            force = g * (0.073 * jet.impact * (1.0 + 0.226 * surge) + jet.energy * (0.138 * pulse + 0.047 * surge))
+                            foam = 22.4 * jet.air * num.max(0.0, 0.362 + 0.612 * pulse + 0.585 * surge)
+                            rim = num.min(num.min(f64(x), f64(nx - 1 - x)), num.min(f64(y), f64(ny - 1 - y)))
+                            damp = 92.0 * (1.0 - river.smooth(0.0, 14.0, rim)) + 29.0 * (1.0 - wet)
+                            out = ripple(s, nx, ny, f64(x) - w.x * (dt / dx), f64(y) - w.y * (dt / dx), out.z, force * dt * dt, dt, damp, num.clamp(0.312 * h, 0.01, 0.93), foam, jet.backX * (dt / dx), jet.backY * (dt / dx))
+                            out.w = out.w * wet
+                        }
+                    }
+                }
+            }
+            put(mut next, (y * nx + x) * cellWords, out)
+            if k % a[river.patchSubsteps] == 0 { keep(mut a, y * nx + x, k / a[river.patchSubsteps], out.x, out.w) }
+        }
+    }
+}
+
+fn put(mut s: u64[], at: u64, q: river.Four) {
+    s[at] = floatBits(q.x)
+    s[at + 1] = floatBits(q.y)
+    s[at + 2] = floatBits(q.z)
+    s[at + 3] = floatBits(q.w)
+}
+
+// ---- The recording ----
+
+fn keep(mut a: u64[], cell: u64, k: u64, h: f64, air: f64) {
+    at = a[river.wavesAt] + k / 2 * a[river.patchColumns] * a[river.patchRows] + cell
+    shift = k % 2 * 32
+    a[at] = (a[at] & (0xffffffffffffffff ^ (0xffffffff << shift))) + ((river.toHalf(h) + (river.toHalf(air) << 16)) << shift)
+}
+
+// Run and record the waves of a chart after its flood.
+fn record(mut a: u64[]) {
+    n = a[river.patchColumns] * a[river.patchRows] * cellWords
+    p = array(n)
+    q = array(n)
+    for k in 0..(a[river.patchSamples] - 1) * a[river.patchSubsteps] + 1 {
+        if k % 2 == 0 { step(mut a, q, mut p, k) } else { step(mut a, p, mut q, k) }
+    }
+}
+
+// Height and foam of the waves, and how much they count: they fade at the rim.
+struct Swell {
+    x: f64
+    y: f64
+    z: f64
+}
+
+// The waves at a place on the chart and a time in samples of the flood.
+fn swell(a: u64[], u: f64, v: f64, slot: f64) -> Swell {
+    if a[river.patchColumns] == 0 { return Swell(0.0, 0.0, 0.0) }
+    nx = a[river.patchColumns]
+    ny = a[river.patchRows]
+    p = river.chartPoint(a, u, v)
+    x = (p.x - river.real(a, river.patchX)) / river.real(a, river.patchStep)
+    y = (p.y - river.real(a, river.patchY)) / river.real(a, river.patchStep)
+    use = river.smooth(1.0, 15.0, num.min(num.min(x, f64(nx) - x), num.min(y, f64(ny) - y)))
+    if use <= 0.0 { return Swell(0.0, 0.0, 0.0) }
+    last = a[river.patchSamples] - 1
+    tick = num.min(slot * river.real(a, river.patchRate) / river.real(a, river.rate), f64(last))
+    k = u64(tick)
+    later = k + 1
+    if later > last { later = last }
+    l = layer(a, k, x - 0.5, y - 0.5)
+    r = layer(a, later, x - 0.5, y - 0.5)
+    f = river.fract(tick)
+    return Swell(river.mix(l.x, r.x, f) * use, river.mix(l.y, r.y, f) * use, use)
+}
+
+// Height and foam of one sample at a place inside the patch.
+fn layer(a: u64[], k: u64, x: f64, y: f64) -> river.Two {
+    nx = a[river.patchColumns]
+    i = u64(x)
+    j = u64(y)
+    fx = x - f64(i)
+    fy = y - f64(j)
+    base = a[river.wavesAt] + k / 2 * nx * a[river.patchRows] + j * nx + i
+    shift = k % 2 * 32
+    h = 0.0
+    air = 0.0
+    for t in 0..4 {
+        at = base + (t & 1)
+        share = 1.0 - fx
+        if t & 1 == 1 { share = fx }
+        if t >= 2 {
+            at = at + nx
+            share = share * fy
+        } else { share = share * (1.0 - fy) }
+        if share > 0.0 {
+            w = a[at] >> shift
+            h = h + share * river.ofHalf(w & 0xffff)
+            air = air + share * river.ofHalf(w >> 16 & 0xffff)
+        }
+    }
+    return river.Two(h, air)
+}

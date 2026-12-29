@@ -1,0 +1,501 @@
+// Foam on the open sea: whitecaps where crests fold, trails that age behind
+// them, rows along the wind and a lace of bubble holes. Ports Bloodshot's
+// sim/waves/ocean_foam in doubles.
+//
+// Foam at time t looks back at the sea before t in rest coordinates, so it
+// needs no state between frames and loops with the sea.
+import noise
+import num
+import wave
+
+// Words of wavefoam.options. Steps and seed are whole, the rest are doubles.
+const decay = 0   // Seconds until foam has faded to a third. Zero has no memory.
+const history = 1   // Seconds to look back.
+const steps = 2   // Looks into the past, 0 to 256.
+const bias = 3   // Water squeezed below this breaks.
+const gain = 4
+const breaker = 5   // Shortest wave that traps air, in meters. Zero lets ripples foam.
+const laceSize = 6   // Widest bubble cell, in meters.
+const lasting = 7   // The most that old foam can cover, 0 to 1.
+const relief = 8   // Height of thick foam over the water, in meters.
+const streaks = 9   // Strength of the rows along the wind.
+const streakSpacing = 10
+const seed = 11
+const drift = 12   // Speed of old foam downwind, in meters a second.
+const stretch = 13   // Length of the lace along the wind, 1 or more.
+const optionWords = 14
+
+const maxSteps = 256
+const samples = 1024
+const quantiles = 33
+
+// Words of a prepared lace, after the options.
+const windX = 14
+const windZ = 15
+const means = 16   // One for each of four octaves, then their weighted sum.
+const table = 21
+const laceWords = 54
+
+// The folding of the sea at one or more instants. Then come four words for each
+// cascade (1 / length, side, cell in meters, offset in an instant), a weight for
+// each instant and the instants with three doubles a texel.
+const instants = 0
+const parts = 1
+const pause = 2   // Seconds between two instants.
+const driftX = 3
+const driftZ = 4
+const weights = 5   // Word where the weights start.
+const texels = 6   // Word where the instants start.
+const stride = 7   // Words of one instant.
+const foldHead = 8
+
+// Foam at a point: its amount before it is laced, how much of the texel it
+// covers and how thick it lies there.
+struct Lay {
+    amount: f64
+    cover: f64
+    thick: f64
+}
+
+struct Spot {
+    x: f64
+    z: f64
+}
+
+fn options() -> u64[] {
+    o = array(optionWords)
+    o[decay] = floatBits(3.5)
+    o[history] = floatBits(7.0)
+    o[steps] = 64
+    o[bias] = floatBits(0.55)
+    o[gain] = floatBits(2.2)
+    o[breaker] = floatBits(0.35)
+    o[laceSize] = floatBits(0.55)
+    o[lasting] = floatBits(0.62)
+    o[relief] = floatBits(0.006)
+    o[streaks] = floatBits(0.35)
+    o[streakSpacing] = floatBits(5.0)
+    o[seed] = 1
+    o[stretch] = floatBits(1.0)
+    return move o
+}
+
+fn real(o: u64[], word: u64) -> f64 {
+    return fromBits(o[word])
+}
+
+// The first fault of the options, or "".
+fn problem(o: u64[]) -> string {
+    if o.len < optionWords { return "wavefoam: take the options from wavefoam.options" }
+    if !wave.notNegative(real(o, decay)) || !wave.notNegative(real(o, history)) || o[steps] > maxSteps { return "wavefoam: invalid decay, history or steps" }
+    if !wave.finite(real(o, bias)) || !wave.notNegative(real(o, gain)) || !wave.notNegative(real(o, breaker)) { return "wavefoam: invalid bias, gain or breaker" }
+    if !wave.positive(real(o, laceSize)) || !wave.notNegative(real(o, lasting)) || real(o, lasting) > 1.0 || !wave.notNegative(real(o, relief)) {
+        return "wavefoam: invalid lace size, lasting or relief"
+    }
+    if !wave.notNegative(real(o, streaks)) || !wave.positive(real(o, streakSpacing)) || !wave.notNegative(real(o, drift)) { return "wavefoam: invalid streaks or drift" }
+    if !wave.finite(real(o, stretch)) || real(o, stretch) < 1.0 { return "wavefoam: stretch must be 1 or more" }
+    return ""
+}
+
+// ---- Where the sea folds ----
+
+// Wave number of the shortest breaking wave.
+fn cut(shortest: f64) -> f64 {
+    if shortest > 0.0 { return num.tau() / shortest }
+    return 1.0e12
+}
+
+// The smallest transform with four samples to every wave of a cascade that
+// still breaks. Two samples would lose a crest halfway between them.
+fn transformSize(sea: u64[], cascade: u64, limit: f64) -> u64 {
+    n = sea[wave.side]
+    if n <= 16 { return n }
+    base = wave.blockOf(sea, cascade)
+    reach = u64(num.min(2.0 * limit * fromBits(sea[base + wave.blockLength]) / num.tau(), f64(n)))
+    most = 0
+    h0 = base + wave.blockHead
+    for i in 0..n * n {
+        a = h0 + i * 2
+        b = a + n * n * 2
+        // Adding a word to itself drops the sign, so minus zero counts as zero.
+        if sea[a] + sea[a] | sea[a + 1] + sea[a + 1] | sea[b] + sea[b] | sea[b + 1] + sea[b + 1] != 0 {
+            mx = i % n
+            mz = i / n
+            if mx >= n / 2 { mx = n - mx }
+            if mz >= n / 2 { mz = n - mz }
+            if mx > most { most = mx }
+            if mz > most { most = mz }
+        }
+    }
+    need = 2 * most
+    if reach < need { need = reach }
+    size = 16
+    while size < n && need >= size / 2 { size = size * 2 }
+    return size
+}
+
+// Fold one cascade at time t into three doubles a texel from word `to`. Half of
+// a wave at the limit is kept, nearly all of one twice as long.
+fn fold(sea: u64[], cascade: u64, size: u64, t: f64, limit: f64, turn: u64[], mut grid: u64[], mut out: u64[], to: u64) {
+    n = sea[wave.side]
+    base = wave.blockOf(sea, cascade)
+    h0 = base + wave.blockHead
+    mirror = h0 + n * n * 2
+    omegas = mirror + n * n * 2
+    dk = num.tau() / fromBits(sea[base + wave.blockLength])
+    chop = fromBits(sea[base + wave.blockChop])
+    second = size * size * 2
+    if chop > 0.0 {
+        for i in 0..second * 2 { grid[i] = 0 }
+        for iz in 0..size {
+            kz = wave.signedIndex(iz, size) * dk
+            sz = iz
+            if iz >= size / 2 { sz = n - (size - iz) }
+            for ix in 0..size {
+                sx = ix
+                if ix >= size / 2 { sx = n - (size - ix) }
+                from = sz * n + sx
+                ar = fromBits(sea[h0 + from * 2])
+                ai = fromBits(sea[h0 + from * 2 + 1])
+                br = fromBits(sea[mirror + from * 2])
+                bi = fromBits(sea[mirror + from * 2 + 1])
+                kx = wave.signedIndex(ix, size) * dk
+                k2 = kx * kx + kz * kz
+                q = k2 / (limit * limit)
+                if ix != size / 2 && iz != size / 2 && q <= 4.0 && (ar != 0.0 || ai != 0.0 || br != 0.0 || bi != 0.0) {
+                    keep = num.exp(-0.6931 * q * q)
+                    phase = fromBits(sea[omegas + from]) * t
+                    cp = num.cos(phase) * keep
+                    sp = num.sin(phase) * keep
+                    hr = (ar * cp - ai * sp) + (br * cp + bi * sp)
+                    hi = (ar * sp + ai * cp) + (bi * cp - br * sp)
+                    k = sqrt(k2)
+                    fxx = 0.0 - kx * kx / k * chop
+                    fzz = 0.0 - kz * kz / k * chop
+                    fxz = 0.0 - kx * kz / k * chop
+                    at = (iz * size + ix) * 2
+                    grid[at] = floatBits(hr * fxx - hi * fzz)
+                    grid[at + 1] = floatBits(hi * fxx + hr * fzz)
+                    grid[second + at] = floatBits(hr * fxz)
+                    grid[second + at + 1] = floatBits(hi * fxz)
+                }
+            }
+        }
+        wave.plane(mut grid, 0, size, turn)
+        wave.plane(mut grid, second, size, turn)
+        for i in 0..size * size {
+            out[to + i * 3] = grid[i * 2]
+            out[to + i * 3 + 1] = grid[i * 2 + 1]
+            out[to + i * 3 + 2] = grid[second + i * 2]
+        }
+    }
+}
+
+// The folding of the breaking waves at time t alone.
+fn present(sea: u64[], t: f64, o: u64[]) -> u64[] {
+    return folds(sea, t, o, 0.0, 0)
+}
+
+// The folding at every instant that foam at time t remembers, newest first.
+// `instants` is zero when the options leave no memory.
+fn past(sea: u64[], t: f64, o: u64[]) -> u64[] {
+    count = 0
+    dt = 0.0
+    if o[steps] > 0 && real(o, history) > 0.0 && real(o, decay) > 0.0 && real(o, gain) > 0.0 {
+        dt = real(o, history) / f64(o[steps])
+        while count < o[steps] && num.exp(0.0 - f64(count + 1) * dt / real(o, decay)) >= 1.0e-4 { count = count + 1 }
+    }
+    if count == 0 {
+        none = array(foldHead)
+        return move none
+    }
+    return folds(sea, t, o, dt, count)
+}
+
+// With `count` zero this is the instant t itself, of weight one.
+fn folds(sea: u64[], t: f64, o: u64[], dt: f64, count: u64) -> u64[] {
+    limit = cut(real(o, breaker))
+    nc = sea[wave.cascades]
+    sizes = array(nc)
+    one = 0
+    for c in 0..nc {
+        sizes[c] = transformSize(sea, c, limit)
+        one = one + sizes[c] * sizes[c] * 3
+    }
+    shown = count
+    if count == 0 { shown = 1 }
+    f = array(foldHead + nc * 4 + shown + shown * one)
+    f[instants] = shown
+    f[parts] = nc
+    f[pause] = floatBits(dt)
+    if real(o, drift) > 0.0 {
+        f[driftX] = floatBits(num.cos(fromBits(sea[wave.seaWindAngle])) * real(o, drift))
+        f[driftZ] = floatBits(num.sin(fromBits(sea[wave.seaWindAngle])) * real(o, drift))
+    }
+    f[weights] = foldHead + nc * 4
+    f[texels] = f[weights] + shown
+    f[stride] = one
+    at = 0
+    n = sea[wave.side]
+    grid = array(n * n * 4)
+    for c in 0..nc {
+        length = fromBits(sea[wave.blockOf(sea, c) + wave.blockLength])
+        f[foldHead + c * 4] = floatBits(1.0 / length)
+        f[foldHead + c * 4 + 1] = sizes[c]
+        f[foldHead + c * 4 + 2] = floatBits(length / f64(sizes[c]))
+        f[foldHead + c * 4 + 3] = at
+        turn = wave.twiddles(sizes[c])
+        for k in 0..shown {
+            age = 0.0
+            if count > 0 { age = f64(k + 1) * dt }
+            weight = 1.0
+            if count > 0 { weight = num.exp(0.0 - age / real(o, decay)) }
+            f[foldHead + nc * 4 + k] = floatBits(weight)
+            to = foldHead + nc * 4 + shown + k * one + at
+            fold(sea, c, sizes[c], t - age, limit, turn, mut grid, mut f, to)
+        }
+        at = at + sizes[c] * sizes[c] * 3
+    }
+    return move f
+}
+
+// How hard the waves break at a rest point, for texels `wide` meters across.
+// Cascades much finer than that fade out, so foam far away does not flicker.
+fn breaking(f: u64[], instant: u64, o: u64[], x: f64, z: f64, wide: f64) -> f64 {
+    dxx = 0.0
+    dzz = 0.0
+    dxz = 0.0
+    from = f[texels] + instant * f[stride]
+    for c in 0..f[parts] {
+        info = foldHead + c * 4
+        cell = fromBits(f[info + 2])
+        fade = 1.0
+        if wide > cell * 1.5 { fade = 1.0 - wave.smooth(cell * 1.5, cell * 6.0, wide) }
+        if fade > 0.0 {
+            n = f[info + 1]
+            ux = x * fromBits(f[info])
+            uz = z * fromBits(f[info])
+            gx = (ux - num.floor(ux)) * f64(n)
+            gz = (uz - num.floor(uz)) * f64(n)
+            cx = u64(gx)
+            cz = u64(gz)
+            fx = gx - f64(cx)
+            fz = gz - f64(cz)
+            base = from + f[info + 3]
+            i = base + ((cz & n - 1) * n + (cx & n - 1)) * 3
+            j = base + ((cz & n - 1) * n + (cx + 1 & n - 1)) * 3
+            k = base + ((cz + 1 & n - 1) * n + (cx & n - 1)) * 3
+            l = base + ((cz + 1 & n - 1) * n + (cx + 1 & n - 1)) * 3
+            wi = (1.0 - fx) * (1.0 - fz) * fade
+            wj = fx * (1.0 - fz) * fade
+            wk = (1.0 - fx) * fz * fade
+            wl = fx * fz * fade
+            dxx = dxx + fromBits(f[i]) * wi + fromBits(f[j]) * wj + fromBits(f[k]) * wk + fromBits(f[l]) * wl
+            dzz = dzz + fromBits(f[i + 1]) * wi + fromBits(f[j + 1]) * wj + fromBits(f[k + 1]) * wk + fromBits(f[l + 1]) * wl
+            dxz = dxz + fromBits(f[i + 2]) * wi + fromBits(f[j + 2]) * wj + fromBits(f[k + 2]) * wk + fromBits(f[l + 2]) * wl
+        }
+    }
+    squeeze = (1.0 + dxx) * (1.0 + dzz) - dxz * dxz
+    if !wave.finite(squeeze) { return 0.0 }
+    return num.clamp01((fromBits(o[bias]) - squeeze) * fromBits(o[gain]))
+}
+
+// Foam left at a rest point by the crests that passed it.
+fn aged(f: u64[], o: u64[], x: f64, z: f64, wide: f64) -> f64 {
+    best = 0.0
+    dt = fromBits(f[pause])
+    k = 0
+    while k < f[instants] {
+        weight = fromBits(f[f[weights] + k])
+        // Weights only fall, so nothing further back can win any more.
+        if weight <= best { return best }
+        age = f64(k + 1) * dt
+        here = breaking(f, k, o, x - fromBits(f[driftX]) * age, z - fromBits(f[driftZ]) * age, wide) * weight
+        if here > best { best = here }
+        k = k + 1
+    }
+    return best
+}
+
+// ---- Lace ----
+
+fn mixSeed(base: u64, salt: u64) -> u64 {
+    return ((base ^ salt) & 0xFFFFFFFF) * 0x9E3779B1 + salt & 0xFFFFFFFF
+}
+
+fn octaveScale(i: u64) -> f64 {
+    if i == 0 { return 1.0 }
+    if i == 1 { return 0.33 }
+    if i == 2 { return 0.11 }
+    return 0.036
+}
+
+fn octaveWeight(i: u64) -> f64 {
+    if i == 0 { return 0.44 }
+    if i == 1 { return 0.27 }
+    if i == 2 { return 0.17 }
+    return 0.12
+}
+
+fn octaveSalt(i: u64) -> u64 {
+    if i == 0 { return 0x11111111 }
+    if i == 1 { return 0x22222223 }
+    if i == 2 { return 0x33333335 }
+    return 0x44444447
+}
+
+// One octave of bubble holes: 0 in the middle of a hole, highest where three
+// holes meet.
+fn octave(key: u64, x: f64, z: f64, hole: f64) -> f64 {
+    c = noise.worley2V(key, x, z)
+    return 0.66 * wave.smooth(0.1, 1.05, num.max(0.0, c.a) * hole) + 0.34 * num.exp(num.max(0.0, c.b - c.a) * hole * -3.6)
+}
+
+// Lace coordinates bent at two scales, so that no thread runs straight for long.
+fn bend(key: u64, x: f64, z: f64) -> Spot {
+    bx = x + noise.perlin2V(key, x * 0.55, z * 0.55) * 0.24 + noise.perlin2V(key, x * 2.3 + 3.1, z * 2.3) * 0.045
+    bz = z + noise.perlin2V(key, x * 0.55 + 17.3, z * 0.55 - 9.1) * 0.24 + noise.perlin2V(key, x * 2.3, z * 2.3 + 8.7) * 0.045
+    return Spot(bx, bz)
+}
+
+fn holeSize(key: u64, x: f64, z: f64) -> f64 {
+    return 1.0 + 0.35 * noise.perlin2V(key, x * 0.85 - 4.7, z * 0.85 + 11.2)
+}
+
+// Prepare the lace once for a set of options and a wind. It measures its own
+// heights, so that foam covers the same share of the water near and far.
+fn lace(o: u64[], windAngle: f64) -> u64[] {
+    l = array(laceWords)
+    for i in 0..optionWords { l[i] = o[i] }
+    l[windX] = floatBits(num.cos(windAngle))
+    l[windZ] = floatBits(num.sin(windAngle))
+    warp = mixSeed(o[seed], 0x13579BDF)
+    holes = mixSeed(o[seed], 0x2468ACE1)
+    heights = array(samples)
+    sums = array(4)
+    for i in 0..samples {
+        a = f64(i + 1) * 0.7548776662466927
+        b = f64(i + 1) * 0.5698402909980532
+        x = (a - num.floor(a)) * 24.0
+        z = (b - num.floor(b)) * 24.0
+        at = bend(warp, x, z)
+        hole = holeSize(holes, x, z)
+        h = 0.0
+        for k in 0..4 {
+            up = 1.0 / octaveScale(k)
+            u = octave(mixSeed(o[seed], octaveSalt(k)), at.x * up, at.z * up, hole)
+            sums[k] = floatBits(fromBits(sums[k]) + u)
+            h = h + octaveWeight(k) * u
+        }
+        heights[i] = floatBits(h)
+    }
+    total = 0.0
+    for k in 0..4 {
+        mean = fromBits(sums[k]) / f64(samples)
+        l[means + k] = floatBits(mean)
+        total = total + octaveWeight(k) * mean
+    }
+    l[means + 4] = floatBits(total)
+    // Heights are positive, so their bits sort like the numbers.
+    sort(mut heights)
+    for i in 0..quantiles { l[table + i] = heights[i * (samples - 1) / (quantiles - 1)] }
+    return move l
+}
+
+// The height that a share p of the lace lies below.
+fn quantile(l: u64[], p: f64) -> f64 {
+    g = num.clamp01(p) * f64(quantiles - 1)
+    i = u64(g)
+    if i >= quantiles - 1 { return fromBits(l[table + quantiles - 1]) }
+    return num.mix(fromBits(l[table + i]), fromBits(l[table + i + 1]), g - f64(i))
+}
+
+// Langmuir's rows of foam along the wind, 0 to 1 with a mean of 0.2.
+fn windrow(l: u64[], x: f64, z: f64, wide: f64) -> f64 {
+    gap = num.max(real(l, streakSpacing), 0.25)
+    seen = 1.0 - wave.smooth(gap * 0.18, gap * 0.75, wide)
+    if seen <= 0.0 { return 0.2 }
+    key = mixSeed(l[seed], 0x31415927)
+    along = (x * real(l, windX) + z * real(l, windZ)) / gap
+    across = (z * real(l, windX) - x * real(l, windZ)) / gap
+    meander = noise.perlin2V(key, along * 0.16, across * 0.32) * 0.65
+    a = across + meander
+    da = num.abs(a - num.floor(a + 0.5))
+    b = across * 0.58 - meander * 0.7 + 0.37
+    db = num.abs(b - num.floor(b + 0.5))
+    vary = num.clamp01(0.55 + 0.65 * noise.perlin2V(key, along * 0.08 + 5.3, a * 0.65))
+    // Rows sit halfway between whole numbers.
+    ra = num.exp(-110.0 * da * da)
+    rb = num.exp(-95.0 * db * db)
+    return 0.2 + seen * (num.clamp01((0.72 * ra + 0.45 * rb) * vary) - 0.2)
+}
+
+// Lay an amount of foam at a rest point as lace, for a texel `wide` meters
+// across. On average it covers `amount` of the water at any distance.
+fn lay(l: u64[], amount: f64, x: f64, z: f64, wide: f64) -> Lay {
+    a = num.clamp01(amount)
+    if a <= 1.0e-4 { return Lay(a, 0.0, 0.0) }
+    cell = num.max(real(l, laceSize), 1.0e-3)
+    w = 0.0
+    if wave.finite(wide) && wide > 0.0 { w = wide }
+    seen = 1.0 - wave.smooth(cell * 0.2, cell * 0.6, w)
+    if seen <= 0.0 { return Lay(a, a, 0.5) }
+    px = x
+    pz = z
+    longer = real(l, stretch)
+    if longer > 1.0 {
+        wx = real(l, windX)
+        wz = real(l, windZ)
+        along = (x * wx + z * wz) / longer
+        across = z * wx - x * wz
+        px = along * wx - across * wz
+        pz = along * wz + across * wx
+    }
+    nx = px / cell
+    nz = pz / cell
+    at = bend(mixSeed(l[seed], 0x13579BDF), nx, nz)
+    hole = holeSize(mixSeed(l[seed], 0x2468ACE1), nx, nz)
+    height = 0.0
+    kept = 0.0
+    full = 0.0
+    slope = 0.0
+    for k in 0..4 {
+        s = octaveScale(k)
+        share = octaveWeight(k)
+        full = full + share * share
+        part = seen
+        // A cell with fewer than two samples across smears into threads.
+        if k > 0 { part = 1.0 - wave.smooth(cell * s * 0.2, cell * s * 0.5, w) }
+        if part > 0.0 {
+            u = octave(mixSeed(l[seed], octaveSalt(k)), at.x / s, at.z / s, hole)
+            share = share * part
+            height = height + share * (u - fromBits(l[means + k]))
+            kept = kept + share * share
+            slope = slope + share * (w / (cell * s)) * 1.6
+        }
+    }
+    if kept <= 1.0e-8 { return Lay(a, a, 0.5) }
+    again = sqrt(full / kept)
+    h = fromBits(l[means + 4]) + height * again
+    limit = quantile(l, 1.0 - a)
+    soft = num.max(0.004, num.min(slope * again * 0.5, 0.14))
+    sharp = 1.0
+    if a < 0.9999 { sharp = wave.smooth(limit - soft, limit + soft, h) }
+    thick = wave.smooth(-0.02, 0.24, h - limit)
+    return Lay(a, num.clamp01(a + seen * (sharp - a)), 0.5 + seen * (thick - 0.5))
+}
+
+// Fresh foam, old foam and wind rows together at a rest point.
+fn laid(l: u64[], fresh: f64, old: f64, x: f64, z: f64, wide: f64) -> Lay {
+    residual = old * real(l, lasting)
+    if num.max(fresh, residual) <= 1.0e-4 { return Lay(0.0, 0.0, 0.0) }
+    amount = num.max(fresh, residual)
+    rows = real(l, streaks)
+    if rows > 0.0 && residual > 1.0e-4 {
+        s = windrow(l, x, z, wide)
+        boost = rows * (s - 0.2) * residual * 1.6
+        trail = rows * s * 0.36 * num.clamp01(residual * 4.0)
+        amount = num.max(fresh, residual + boost + trail)
+    }
+    return lay(l, num.clamp01(amount), x, z, wide)
+}
