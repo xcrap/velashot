@@ -180,7 +180,7 @@ Bloodshot's releases, continuous integration and package scripts, `tools/transpo
 | Fine detail and glow of fires on the GPU | `gpuflare`, `pyroflame`, `pyroflare` | 95d3fda |
 | Light in dense smoke and steam on the GPU, and thin steam without broken pictures | `gpusteam`, `tracesmoke*` | d510088 |
 | Sprites on the GPU: their places and the painting | `gpusprite`, `particle`, `stagepaint` | b056439 |
-| Rivers on the GPU: the ground with its stones and light, the flood, rapids and the picture | `gpuriver`, `river`, `riverflood`, `riverrapids`, `riverview` | with this change |
+| Rivers on the GPU: the ground with its stones and light, the flood, rapids and the picture | `gpuriver`, `river`, `riverflood`, `riverrapids`, `riverview` | ae921d1 |
 | `rect` and `object` in a session | `film`, `commandssession`, `tracecontrol` | abfacf8 |
 | Stopping a picture in work, and light that builds up in the preview and in `--view-worker` | `preview`, `worker`, `tracecontrol` | abfacf8 |
 | Render layers of any film with `--aov-dir` and `--aov`, or `BLOODSHOT_AOV_DIR` and `BLOODSHOT_AOV` | `tracecontrol`, `tracelayers`, `tracelayerswide`, `filmswitch` | d9eb1a9 |
