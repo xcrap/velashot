@@ -1,6 +1,6 @@
 # stage
 
-The 2D stage, its camera and lens, the screen kit, compositions and the CPU tracker. Run `VELASHOT_TEST_JOBS=2 ./velashot test stage stagepaint stagetrunk stagesketch stageperformer stageparticle stagepuppet stagerich stagerise stagegrade stagespecs stagecamera stagelens kit kitaudio kitchart kitnote kittoken kitcode comp track2d`, which takes about a minute. `stagespecs` holds tests of upstream that belong to no package of their own. The test of `kit` also covers `kitcursor`, `kitmac`, `kitmenu` and `kitterm`.
+The 2D stage, its camera and lens, the screen kit, compositions and the CPU tracker. Run `VELASHOT_TEST_JOBS=2 ./velashot test stage stagepaint stagetrunk stagesketch stageperformer stageparticle stagepuppet stagerich stagerise stagegrade stagespecs stagecamera stagelens stagelint kit kitaudio kitchart kitnote kittoken kitcode comp track2d`, which takes about a minute. `stagespecs` holds tests of upstream that belong to no package of their own. The test of `kit` also covers `kitcursor`, `kitmac`, `kitmenu` and `kitterm`. `stagelint` runs the film below and [release_day.vel](../../release_day.vel) through `--lint`.
 
 A titled card with a shadow, a picture, a line that rises into place and a camera move:
 
@@ -27,7 +27,7 @@ fn setup(knobs: dict, asset: u8[]) -> u64[] {
     script = vector()
     seq.begin(mut script)
     cam = stagecamera.make(mut script, 960.0, 540.0)
-    stagecamera.pushIn(mut script, cam, clock.ms(1500), 560.0, 220.0, 1.6, clock.ms(900))
+    stagecamera.pushIn(mut script, cam, clock.ms(1500), 480.0, 262.0, 1.3, clock.ms(900))
     stagecamera.reset(mut script, cam, clock.ms(4000), clock.ms(900))
     stagecamera.keep(mut b, cam, script)
     return stagetrunk.pack(b)
@@ -40,6 +40,8 @@ fn draw(rig: u64[], asset: u8[], shot: film.Shot, mut c: u64[]) {
     stagecamera.roll(mut s, rig, CAMERA, 60)
     stage.card(mut s, stage.rect(250.0, 90.0, 460.0, 340.0), 24.0, stage.ink(255, 255, 255, 1.0), 0.4)
     stage.image(mut s, PHOTO, stage.rect(270.0, 110.0, 420.0, 200.0), 1.0)
+    // The camera holds type to whole pixels while it rests. A line that moves lets go.
+    stage.loosen(mut s, 1.0)
     title = stage.style(30.0, stage.SEMIBOLD, stage.ink(24, 26, 36, 1.0))
     stage.rise(mut s, "Harbor at dawn", 270.0, 330.0, title, clock.cubicOut(clock.ramp(shot.ns, clock.ms(300), clock.ms(500))), 26.0)
     stage.show(mut c, s, rig)
@@ -53,6 +55,8 @@ fn main() { film.run("Card", clock.ms(6000), 60, 1, controls, assets, setup, dra
 ```
 
 A frame is a list `s` that is filled in the order of painting and shown at the end. The list knows its time and holds no state from the frame before. `rig` is the trunk: the faces, pictures, drawings, movies and timelines that `setup` packed. Faces take slots 0 to 31, and everything else is numbered from 32 in the order it was added. The `add` functions return the slot.
+
+[release_day.vel](../../release_day.vel) is the film to copy for screens: a code window, a terminal, a dialog with a pointer and a chart, with nothing for `--lint` to report.
 
 ## Coverage
 
@@ -79,7 +83,7 @@ All paths are under `src/stage`.
 | puppet.blood | done | `stagepuppet` over `rigpuppet` |
 | video.blood | done | `stagetrunk.addMovie` and `stage.movie` over `videoin` |
 | exr_plate.blood | done | `mediaexr` reads the frames and `mediastream` draws the picture of a running Blender, see [native](native.md). A rendered picture can go into the trunk with `addPlate` |
-| plate_ground.blood | done | `stage.ground` records it. Nothing reads it yet |
+| plate_ground.blood | done | `stage.ground` records it, and `--lint` reads it |
 | camera/rig2d.blood, rig2d_tests.blood | done | `stagecamera` |
 | camera/lens.blood, lens_shot.blood | done | `stagelens`, with the pixels of `mac/lens_mac.m` |
 | kit/palette.blood | done | `kit` |
@@ -149,7 +153,7 @@ layerOf(s, item) -> item   itemsOf(s, layer) -> Range   holds(s, part, n, item) 
 
 A frame that asks for too much stops the film with a message such as `stage: at 1.5 s the frame has 65 pictures, but a frame holds 64`. The limits are upstream's: 4,096 quads, triangles and strokes each, 96 backdrop shapes, 1,024 lights, 64 pictures, movies, clipped lines and layers each, 256 bled items, 64 emitters with 1,048,576 particles, 65,536 vertices, 131,072 faces and 256 rectangles of stamps.
 
-`name` gives the thing drawn last a number that stays the same from frame to frame, so that checks can follow it. `subject` marks points of a 3D scene for `--scout`, as `film.subject` does. `showPart` paints `Part.Base`, or `Part.Layer` number n as it was declared, without its pose and look. With `--dump-layout`, `show` and `stagelens.show` hand their list to the runner and paint nothing.
+`name` gives the thing drawn last a number that stays the same from frame to frame, so that checks can follow it. `subject` marks points of a 3D scene for `--scout`, as `film.subject` does. `showPart` paints `Part.Base`, or `Part.Layer` number n as it was declared, without its pose and look. With `--dump-layout` or `--lint`, `show` and `stagelens.show` hand their list to the runner and paint nothing.
 
 A look for the whole film, set in the painter and applied after the lens, the layers and the shutter:
 
@@ -171,7 +175,7 @@ stagerich.prose(mut s, trunk, words, x, y, st) -> x   badge(mut s, trunk, words,
 
 stagecamera.make(mut script, wide, high) -> Rig   pan, pushIn, reset, dim, knock   keep(mut b, rig, script) -> slot
 stagecamera.roll(mut s, trunk, slot, fps) -> Pose   rollIn(..., shot)   plane(rig, pose, depth) -> layer.Pose
-stagecamera.sample(rig, timeline, ns, shot, fps) -> Pose   film(mut s, pose)
+stagecamera.sample(rig, timeline, ns, shot, fps) -> Pose   film(mut s, pose)   filmed(mut s, rig, timeline, fps, shot) -> Pose
 
 stagelens.closeUp(u, v, pitch, yaw, roll, zoom, bokeh, aspect)   focusPull(from, to, zoom, roll, progress, aspect)
 stagelens.blend(a, b, u, aspect)   carryZoom   depthOfField   cover   flat()   set   get   project   unproject   blurAt
@@ -185,11 +189,11 @@ For parallax, draw a layer with `stagecamera.plane(cam, pose, 0.35)` behind the 
 ```vela
 kitmac.desktop(mut s, app, menus, clock, alpha)   menuBar   window(mut s, r, title, tabs, look) -> clip   inside(r, tabs, look)
 kitmac.light()   dark()   at(look, activeTab, alpha)   unfocused(look)   tabBar   lights
-kitcursor.show(mut s, x, y, cursor, ring)   arrow()   of(shape)   clicking(cursor, down, ripple)
-kitmenu.menu(mut s, items, x, y, open(hover, pop)) -> Rect   rowRect   dialog(mut s, words, sheet(pop), accent) -> Rect   buttonRect
-kitterm.pane(mut s, r, path, size, alpha) -> Pane   command(mut s, pane, words, u)   output(mut s, pane, lines, ink)   caret
+kitcursor.show(mut s, x, y, cursor, ring)   arrow()   of(shape)   clicking(cursor, down, ripple)   fading(cursor, a)
+kitmenu.menu(mut s, items, x, y, open(hover, pop)) -> Rect   rowRect   dialog(mut s, words, sheet(pop), accent) -> Rect   buttonRect   fading(sheet, a)
+kitterm.pane(mut s, r, path, size, alpha) -> Pane   command(mut s, pane, words, u)   output(mut s, pane, lines, ink)   caret   fading(pane, a)
 kitaudio.addSpectrum(mut b, track, spec)   addWaveform(mut b, track)   spectrum   ring   waveform
-kitchart.bars(mut s, r, title, names, notes, values, rising(start))   sparkline   baseline   price   change
+kitchart.bars(mut s, r, title, names, notes, values, rising(start))   fading(bars, a)   sparkline   baseline   price   change
 kitnote.redact   stamp   slam   comment(mut s, r, note, card, who)   cell   between
 kittoken.begin, word, becomes, badge, leaves, bracket, sweep, when   add(mut b, w) -> slot   show(mut s, rig, slot, x, y, fps)
 kitcode.begin, keep, insert, remove, put, step   add(mut b, w) -> slot   show(mut s, rig, slot, x, y, wide, sized(size), fps)
@@ -197,6 +201,24 @@ kit.clip(mut s, item) -> was   clipRect   typed(s, u)   wrap   rims   plate   re
 ```
 
 Lists are text with one entry a line. `u` runs from 0 to 1.
+
+### The kit under --lint
+
+`--lint` applies upstream's rules, and some of upstream's own kit does not pass them. Type below 24 points needs a contrast of 4.5. The values below are upstream's, so they stay, and a film chooses around them.
+
+| Report | Where it comes from | What a film can do |
+| --- | --- | --- |
+| `contrast_low` in a menu | White on the blue of the row under the pointer has 3.65 and its shortcut 3.28. A red row has 3.72 on light and 3.91 on dark. Shortcuts of a light menu have 3.92 | Use the dark menu on a dark ground, since its plate lets 2 % through. Leave out the row under the pointer and red rows, or accept the report |
+| `contrast_low` in a dialog | White on the accent the film passes: 3.65 on `kit.blue`. On the red of `deleting` 3.91 | Pass a darker accent. `stage.ink(0, 98, 214, 1.0)` has 5.65 |
+| `contrast_low` in a chart | Values above the bars of a light chart have at most 3.97 | Use `kitchart.night`, with 5.10. A value that crosses a line of the grid has 3.78 for a frame or two: another scale or start moves it past |
+| `contrast_low` in a comment | The role stands in the author's color on a tint of the same color: teal (13, 148, 136) has 3.30, `kit.blue` 3.22 | Give a light card a dark color: (29, 78, 216) has 5.80. The dark card passes with either |
+| `text_size_step` | A menu, a dialog and the reaction of a comment open by growing, letters included | Open them at `pop` 1. Fade the dialog with `kitmenu.fading`, the comment with its `alpha`, and scale the menu in a layer |
+| `pop-in` | Bars, the redaction bar, the first typed letter and the output of a terminal are drawn at full ink at once | Let them start while what holds them fades in: `kitchart.fading`, the `alpha` of the pane, or an ink with `stage.fade` |
+| `pop-out`, `jump` | A caret that is left out after the typing, or that moves on to the next row | Fade it with `kitterm.fading` before the output comes |
+
+A slow fade of dark type on a light ground is reported in its last frames, because even black on white has only 5.25 at an alpha of 0.85, from which on the rule counts. Three frames do: `clock.ramp(ns, start, clock.ms(50))`. The bars of a light chart start too late for that, so a light chart is always reported.
+
+Type that moves must not stand on whole pixels. `stagecamera.roll`, `kitcode` and `kittoken` let go of them by themselves, but `stage.rise` and `stage.roll` do not, as upstream without `auto_glide`. Under a camera, call `stage.loosen(mut s, 1.0)` before them. A part of your own that knows its moves passes them to `kit.looseOf` and that to `kit.letGo(mut s, own)`, which heeds the camera too.
 
 ### comp
 
@@ -248,7 +270,8 @@ pyramid   point   points   detector   detect   estimate   mask, polygon, key, co
 - **Puppets.** Folds are judged by relative area, with 1e-7 as the limit.
 - **Lens.** `stagelens` matches the Mac shader to 3e-15. From a blur of 6 pixels on it samples every second pixel, up to 0.0083 off. `gradelens` ports the Linux lens, takes the same poses and suits drafts.
 - **Rising word.** The cuts between its letters come from the font in the trunk instead of upstream's estimate, which is up to 12 points off in twelve letters of 64 points. Its letters fade for 120 ms as upstream, so at 30 frames a second the last step falls from up to 0.28, and at 24 a letter can appear at full ink in one frame. The checks of `verifyrules` then report it. At 60 they find nothing.
-- **Kit.** Themes are light or dark instead of a struct of colors. The dark looks are new. The palette of `kitcode` is new, since upstream reads it from a package that is not in its source.
+- **Letting go of pixels.** There is no `auto_glide`. What it does before a move under an open shutter is in `stagecamera.roll`, `kitcode` and `kittoken`: text lets go in the frame before the move at the latest. `Pose.loose` keeps upstream's fifths.
+- **Kit.** Themes are light or dark instead of a struct of colors. The dark look of charts is new. So is the palette of `kitcode`, since upstream reads it from a package that is not in its source. All its inks have a contrast of 4.5 or more on the grounds of the kit, also while a line turns red or green.
 - **kittoken** computes every pose from the time instead of a compiled timeline, and does not round to 1/256.
 - **comp** uses `f64` but refuses the numbers that overflow upstream's `f32`. Errors are messages. A child of a parent without area stays flat also at rest. Upstream does that only for animated parents.
 - **track2d** uses `f64`, up to 3.4e-7 pixels from upstream's `f32` results. `gray` replaces ffmpeg's conversion.
@@ -277,7 +300,7 @@ The tests write pictures of every kit component, of nine moments of a camera mov
 
 ## Requests
 
-- The auditing packages: read what `stage.ground` and `stage.tag` record, if contrast is to be checked against a 3D picture.
+- README.md: `release_day.vel` for the table of films. 7 s of screens from the kit, silent, an original film.
 
 ## Language gaps
 
