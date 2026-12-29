@@ -10,7 +10,7 @@ On Apple Silicon, `./velashot test gpucloth gpulens gpucodec gpu2d` runs the thr
 
 ## Mac validation
 
-The [macOS 26 run](https://github.com/xcrap/velashot/actions/runs/52557593199) tested `a092a98` with Vela `b79c94c`. All 22 targeted tests passed, including cloth, lens, codec, their combined frame, CPU replay and font shaping against Core Text. The generated shaders matched the source and the Metal compiler check found no suspect calls.
+The [macOS 26 run](https://github.com/xcrap/velashot/actions/runs/52557593199) tested `a092a98`. The [Xcode 27 run](https://github.com/xcrap/velashot/actions/runs/52559948554) tested `1ebd1ad`. Both used Vela `b79c94c` and produced the same differences. All 22 targeted tests passed, including cloth, lens, codec, their combined frame, CPU replay and font shaping against Core Text. The generated shaders matched the source and the Metal compiler check found no suspect calls.
 
 All 12 CPU PNGs matched `main` at `42de227` byte for byte. Four additional comparisons used 1920 × 1080 RGB, eight shutter samples and one worker. Each GPU frame ran in its own process. The CPU reference had Metal disabled.
 
@@ -22,6 +22,8 @@ All 12 CPU PNGs matched `main` at `42de227` byte for byte. Four additional compa
 | Copper Relay | 92 | 53 | 1 | 0.00000852 |
 
 The Apple Paravirtual device supports Metal compute and lacks ray tracing. The two ray-traced frames, `gpu_big.png` and `gpu_fur.png`, and the full staged check still require a ray-capable Mac.
+
+For the physical Mac check and worker timings, see [HANDOFF.md](../../HANDOFF.md#run-on-a-physical-mac).
 
 ## Where the time goes
 

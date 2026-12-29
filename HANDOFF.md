@@ -4,29 +4,36 @@ For the person or agent who goes on with this work. State of 29 December 2026.
 
 Velashot is a full port of [Bloodshot](https://github.com/anomalyco/bloodshot), a film renderer written in Blood, to [Vela](https://github.com/xcrap/vela), for Macs with Apple Silicon. The engine is complete, tested and on `main`. The path tracer and the simulations also run on the GPU with `--gpu`. This branch adds the rest: 2D drawing, layers, effects, stamps and the film look.
 
-## Branches
+## Which branch to use
 
-| Branch | What | State |
-| --- | --- | --- |
-| `main` | The finished port | All 583 tests pass |
-| `gpu2d` | Starts from `main`. The common ground of the work, and the looks `appleDarkBy` and `cinemaBy` on the GPU | All 584 tests pass |
-| `wip/paint` | `gpucanvas`: who has the newest pixels of a canvas, the processor or the GPU. The kernels of the shutter | `gpucanvas` works and is tested, but no film uses it yet |
-| `wip/look` | 39 more kernels for all other looks | They compile. Nothing calls them yet, so they may be wrong |
-| `wip/effect` | Layers, blends, masks, blurs, effects, transitions | Most are right. Glow, matte spread and strong grain are wrong on the GPU |
-| `wip/stamp` | Clouds, flare, comet, orb, shock wave | The shock wave is wrong on the GPU. The others are right at small sizes |
-| `wip/sand` | Sand, snow, mud and jelly on the GPU, in `wip-sand/`. Bloodshot does not have this | Nearly finished, not part of the job unless the owner asks for it |
+Test `gpu2d-mac-ci`. It includes the work from `wip/paint`, `wip/look`, `wip/effect` and `wip/stamp`, including cloth, lens cards and codec effects. No old patches are needed. `gpu2d` at `775f24a` is the earlier integration point. `main` at `42de227` supplies reference frames. Leave `wip/sand` separate.
 
-The four `wip` branches of this job start from `gpu2d`, and each changes its own files. Take them over one after the other, `wip/paint` first. Do not merge the generated `native/mac/shaders/solve_*.metal`: take either side and run `python3 native/mac/shaders/solve.py`, which writes them again.
+The [hosted Mac results](docs/port/gpu2d.md#mac-validation) cover Metal compute and the 2D comparisons. The hosted GPU cannot trace rays. Use a physical Mac for the full check and speed measurements.
 
-## Set up
+## Run on a physical Mac
+
+Use a native Apple Silicon terminal in a logged-in desktop session. Have Git, Python 3, Rust, Xcode with the Metal compiler, FFmpeg and ffprobe available. FFmpeg needs libx264, libx264rgb, libx265 with 10-bit support and libsvtav1. Allow at least 25 GiB free on the project volume at each check, plus room for the Desktop output.
+
+Start in a new directory. Clone the default branch first so the local `main` reference exists.
 
 ```sh
-git clone --branch dev/0.8 https://github.com/xcrap/vela.git
-(cd vela && git checkout b79c94c && git submodule update --init --recursive)
-git clone https://github.com/xcrap/velashot.git
-cd velashot && git switch gpu2d
-sh tools/check.sh base
+parent=$(mktemp -d "$HOME/Velashot-Mac-XXXXXX") &&
+cd "$parent" &&
+git clone https://github.com/xcrap/velashot.git &&
+cd velashot &&
+git switch gpu2d-mac-ci &&
+git config --local user.email 828596+xcrap@users.noreply.github.com &&
+bash tools/check-mac.sh
 ```
+
+The script verifies Metal compute and ray tracing. It clones `https://github.com/xcrap/vela.git` from `dev/0.8` into a new sibling folder, checks out `b79c94c54eda233a4d210d2919b6ad81de41c09b` and initializes the submodules recursively. An existing sibling must already have this revision and all 14 pinned submodules. It installs no system software, changes no branches and publishes nothing.
+
+- `bash tools/check-mac.sh --preflight` checks the machine, setup and generated shaders.
+- The default runs `sh tools/check.sh base`, then a fresh named check of all 593 tests and 14 frames. It rejects missing tests, skipped GPU or movie checks, CPU differences, GPU fallback and changed source trees. It also compares four 1080p 2D frames against CPU output.
+- After those checks, it measures the three films below at 1, 2, 4, 6 and 10 workers. Each run keeps its report, comparison frames, logs, 15 silent benchmark clips and timings in a new `Velashot-check-*` directory on the Desktop. Detailed build logs stay under `.build/check`.
+- `--check-only` leaves out the timings. After a successful full check, use `python3 -B tools/bench2d.py --out "$HOME/Desktop" --repeat 3` for repeated measurements. The tool takes the median time per film and suggests the fewest workers within 2% of the fastest rate. It does not change the default.
+
+If a check fails, keep the first failing log. Report the test name and relevant error without private paths. A failed or partial run cannot qualify new binaries for timing.
 
 Vela needs Rust and builds itself the first time. Newer versions of Vela, up to at least 857cc90, cannot link very small programs that have a C file beside them (`_vx_retain` or `_vx_release` is undefined), and the tests `guide` and `launcher` fail with them. So stay with b79c94c until that is repaired.
 
@@ -40,14 +47,11 @@ For Bloodshot's own shaders, clone it into `.upstream/bloodshot` and check out `
 4. [docs/port/gpusolve.md](docs/port/gpusolve.md) and the head of `native/mac/shaders/solve.py`: how loops of our packages become Metal kernels
 5. `docs/primer.md` of Vela. The language is new, so trust it over habit
 
-## Next steps
+## What remains
 
-1. Take `wip/paint` into `gpu2d`. Let `film` use it for the shutter and for the bytes of a frame. In a 2D film these take more than half of the time.
-2. Decide what happens when the GPU fails in the middle of a frame: the frame has to be drawn again on the CPU. A half-drawn picture must never get out.
-3. Look, effect and stamp now copy whole canvases in and out, in one place of `gpulook`, `gpueffect` and `gpustamp`. Replace that by `gpucanvas`.
-4. Repair the wrong kernels, finish the others, write `tests/gpueffect.vel` and `tests/gpustamp.vel`.
-5. Shapes and text, then the painter of the stage.
-6. Choose how many processes a 2D film gets with `--gpu`.
+1. Confirm the full local run, including `gpu`, `gpuwide`, `filmsession`, `filmswitch`, `gpu_big.png` and `gpu_fur.png`.
+2. Compare the worker measurements against the current four-worker default. Retest any change on the same Mac. Record the machine, frame ranges and measured speeds.
+3. Keep the candidate separate until the exact changes for `gpu2d` pass the full staged check. Preserve `main` and the owner decisions below.
 
 Frames a second at 1920x1080 with 8 samples and ten processes, on an M4 Pro:
 
@@ -57,14 +61,12 @@ Frames a second at 1920x1080 with 8 samples and ten processes, on an M4 Pro:
 | Release Day | 24 | 24 | 100 |
 | Copper Relay | 8 to 9 | 50 | 60 |
 
-When all of it is done, update README.md ("What is missing"), the table of packages in ARCHITECTURE.md, the row "Other parts of Bloodshot's Metal code" in docs/COVERAGE.md, and gpu2d.md, which becomes the overview. Then this file can go.
-
 ## Rules
 
 - The CPU stays the default. Without `--gpu` every byte of a picture stays as it is. With it, no channel is off by more than 1 of 255. Write down each exception with its reason.
-- A test of the GPU that prints `skipped` still counts as passed. Look for that word before you trust it.
+- A GPU test can return success after printing `skipped` or `not checked`. Check the logs before counting passes.
 - Commit a part when it is finished and tested. Name the files, no `git add -A`: Vela's compiler sometimes leaves files in the folder for a moment.
-- Before a commit, stage the files and run `sh tools/check.sh NAME`. It tests exactly what is staged: all tests, the shaders against the packages, and 14 frames of the films. The 12 without `--gpu` must stay the same. `gpu_big.png` and `gpu_fur.png` differ from `main` since their look runs on the GPU: 96 of 6,220,800 and 6 of 921,600 values are off by 1.
+- Before a commit, stage the files and run `sh tools/check.sh NAME`. It tests exactly what is staged: all tests, the shaders against the packages, and 14 frames of the films. The 12 without `--gpu` must stay the same. `gpu_big.png` and `gpu_fur.png` previously differed from `main` by one in 96 of 6,220,800 and 6 of 921,600 values respectively. Measure both again on this candidate.
 - If several agents work at once, no two change the same files.
 
 ## Decisions for the owner
