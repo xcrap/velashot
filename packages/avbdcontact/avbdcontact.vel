@@ -1,0 +1,475 @@
+// Contacts between the cloth of an `avbd` world and its solids, with exact
+// Coulomb friction. Each contact keeps its force from one substep to the next,
+// so cloth at rest stays put. Ports upstream src/sim/avbd/contact.blood.
+import avbd
+import num
+import vec
+import xpbd
+import xpbdcontact
+
+// Distance to a collider and its normal, at a world point.
+struct Gap {
+    d: f64
+    x: f64
+    y: f64
+    z: f64
+}
+
+fn gap(w: vector, c: u64, p: vec.V3) -> Gap {
+    s = xpbdcontact.surface(w, c, xpbdcontact.inside(w, c, p))
+    n = xpbdcontact.outside(w, c, vec.V3(s.x, s.y, s.z))
+    return Gap(s.d, n.x, n.y, n.z)
+}
+
+fn reaches(w: vector, c: u64, p: vec.V3) -> f64 {
+    s = xpbdcontact.surface(w, c, xpbdcontact.inside(w, c, p))
+    return s.d
+}
+
+struct Friction {
+    slide: f64
+    hold: f64
+}
+
+fn friction(w: vector, c: u64, grip: f64) -> Friction {
+    fd = num.max(fromBits(w[c + xpbd.FRICTION]), 0.0)
+    fs = num.max(fromBits(w[c + xpbd.STATIC_FRICTION]), fd)
+    slide = sqrt(fd * grip)
+    return Friction(slide, num.max(sqrt(fs * grip), slide))
+}
+
+fn colliderAt(w: vector, slot: u64) -> u64 {
+    return w[xpbd.COLLIDERS] + slot * xpbd.COLLIDER_WORDS
+}
+
+// ---- one contact
+
+// Add a contact to avbd.SUM: its multipliers, how far apart the surfaces are, the
+// normal, how far they slid this substep, the weight of the vertex, friction and
+// a factor on the penalties. Returns whether it pushes.
+//
+// Friction uses the force of the last iteration, so the depth of a hard impact
+// does not add to the grip.
+fn lean(mut w: vector, dual: u64, apart: f64, n: vec.V3, slid: vec.V3, weight: f64, f: Friction, fade: f64) -> bool {
+    kn = fromBits(w[dual]) * fade
+    before = fromBits(w[dual + avbd.FORCE])
+    push = kn * apart + before
+    if !(push < 0.0) || !xpbd.finite(push) { return false }
+    square = weight * weight
+    avbd.pull(mut w, n, weight * push)
+    avbd.outer(mut w, n, square * kn)
+    if f.hold > 0.0 && before < 0.0 {
+        kt = fromBits(w[dual + avbd.GRIP_PENALTY]) * fade
+        trial = vec.add(avbd.across(xpbd.get(w, dual + avbd.GRIP_FORCE), n), vec.mul(avbd.across(slid, n), kt))
+        size = vec.length(trial)
+        part = 0.0
+        if size <= f.hold * (0.0 - before) { part = 1.0 } else if size > 1.0e-18 && xpbd.finite(size) { part = f.slide * (0.0 - before) / size }
+        if part > 0.0 {
+            avbd.pull(mut w, trial, weight * part)
+            avbd.diagonal(mut w, square * kt * part)
+            avbd.outer(mut w, n, 0.0 - square * kt * part)
+        }
+    }
+    return true
+}
+
+// After an iteration: the contact force becomes what the penalty pushed with, and
+// penalties grow while the surfaces overlap. Returns whether it pushes.
+fn learn(mut w: vector, dual: u64, apart: f64, n: vec.V3, slid: vec.V3, f: Friction, beta: f64, fade: f64) -> bool {
+    inverse = 1.0
+    if fade > 0.0001 { inverse = 1.0 / fade }
+    kn = fromBits(w[dual]) * fade
+    kt = fromBits(w[dual + avbd.GRIP_PENALTY]) * fade
+    push = fromBits(w[dual + avbd.FORCE]) + kn * apart
+    grip = xpbd.zero()
+    touches = push < 0.0 && xpbd.finite(push)
+    if touches {
+        if apart < 0.0 { kn = num.min(avbd.MOST_PENALTY, kn - beta * fade * apart) }
+        if f.hold > 0.0 {
+            side = avbd.across(slid, n)
+            trial = vec.add(avbd.across(xpbd.get(w, dual + avbd.GRIP_FORCE), n), vec.mul(side, kt))
+            size = vec.length(trial)
+            if size > 1.0e-18 && xpbd.finite(size) {
+                if size <= f.hold * (0.0 - push) {
+                    kt = num.min(avbd.MOST_PENALTY, kt + beta * fade * vec.length(side))
+                    grip = trial
+                } else {
+                    grip = vec.mul(trial, f.slide * (0.0 - push) / size)
+                }
+            }
+        }
+    } else {
+        push = 0.0
+    }
+    w[dual] = floatBits(num.min(avbd.MOST_PENALTY, kn * inverse))
+    w[dual + avbd.FORCE] = floatBits(push)
+    w[dual + avbd.GRIP_PENALTY] = floatBits(num.min(avbd.MOST_PENALTY, kt * inverse))
+    xpbd.put(mut w, dual + avbd.GRIP_FORCE, grip)
+    return touches
+}
+
+// Start a substep from the multipliers at `from`: penalties fade but stay above a
+// floor, and the force survives only if the surfaces were touching.
+fn warm(mut w: vector, dual: u64, from: u64, leastNormal: f64, leastGrip: f64, touching: bool, n: vec.V3) -> bool {
+    alpha = fromBits(w[avbd.ALPHA])
+    gamma = fromBits(w[avbd.GAMMA])
+    kn = num.clamp(gamma * fromBits(w[from]), leastNormal, avbd.MOST_PENALTY)
+    kt = num.clamp(gamma * fromBits(w[from + avbd.GRIP_PENALTY]), leastGrip, avbd.MOST_PENALTY)
+    push = 0.0
+    if touching { push = num.min(alpha * fromBits(w[from + avbd.FORCE]), 0.0) }
+    grip = xpbd.zero()
+    if push < 0.0 { grip = avbd.across(vec.mul(xpbd.get(w, from + avbd.GRIP_FORCE), alpha), n) }
+    w[dual] = floatBits(kn)
+    w[dual + avbd.FORCE] = floatBits(push)
+    w[dual + avbd.GRIP_PENALTY] = floatBits(kt)
+    xpbd.put(mut w, dual + avbd.GRIP_FORCE, grip)
+    return push < 0.0
+}
+
+// ---- finding contacts
+
+fn blend(w: vector, at: u64, field: u64, k: vec.V3) -> vec.V3 {
+    base = w[xpbd.PARTICLES] + field
+    a = base + w[at] * xpbd.PARTICLE
+    b = base + w[at + 1] * xpbd.PARTICLE
+    c = base + w[at + 2] * xpbd.PARTICLE
+    return vec.V3(fromBits(w[a]) * k.x + fromBits(w[b]) * k.y + fromBits(w[c]) * k.z, fromBits(w[a + 1]) * k.x + fromBits(w[b + 1]) * k.y + fromBits(w[c + 1]) * k.z, fromBits(w[a + 2]) * k.x + fromBits(w[b + 2]) * k.y + fromBits(w[c + 2]) * k.z)
+}
+
+fn mean(w: vector, at: u64, field: u64, k: vec.V3) -> f64 {
+    base = w[xpbd.PARTICLES] + field
+    return fromBits(w[base + w[at] * xpbd.PARTICLE]) * k.x + fromBits(w[base + w[at + 1] * xpbd.PARTICLE]) * k.y + fromBits(w[base + w[at + 2] * xpbd.PARTICLE]) * k.z
+}
+
+// A face being tried against a solid: face, collider slot, distance of its
+// nearest corner, margin, and the penalty factor 1 / h^2.
+struct Try {
+    face: u64
+    slot: u64
+    corner: f64
+    margin: f64
+    stiff: f64
+}
+
+// Keep the point at the weights if it is nearer than every corner.
+fn attempt(mut w: vector, q: Try, side: u64, k: vec.V3) {
+    if k.x > 0.999 || k.y > 0.999 || k.z > 0.999 { return }
+    f = w[avbd.FACES] + q.face * avbd.FACE
+    c = colliderAt(w, q.slot)
+    radius = mean(w, f, xpbd.RADIUS, k)
+    d = reaches(w, c, blend(w, f, 0, k))
+    if !(d - radius < q.margin) || !(d < q.corner - 1.0e-7) { return }
+    grip = friction(w, c, mean(w, f, xpbd.GRIP, k))
+    mass = 0.0
+    for i in 0..3 { mass = mass + fromBits(w[w[avbd.VERTICES] + w[f + i] * avbd.VERTEX + avbd.REST_MASS]) / 3.0 }
+    penalty = floatBits(num.clamp(20.0 * mass * q.stiff, avbd.LEAST_PENALTY, avbd.MOST_PENALTY))
+    t = xpbd.append(mut w, avbd.TOUCHES, avbd.TOUCH)
+    g = w[avbd.FACES] + q.face * avbd.FACE
+    for j in 0..3 { w[t + j] = w[g + j] }
+    w[t + 3] = q.slot
+    xpbd.put(mut w, t + 4, k)
+    w[t + 7] = floatBits(radius)
+    w[t + 8] = floatBits(grip.slide)
+    w[t + 9] = floatBits(grip.hold)
+    w[t + avbd.TOUCH_KEY] = (q.slot << 36) | (q.face << 4) | side
+    w[t + avbd.TOUCH_DUAL] = penalty
+    w[t + avbd.TOUCH_DUAL + avbd.GRIP_PENALTY] = penalty
+}
+
+fn outOfReach(a: f64, b: f64, c: f64, e: f64) -> bool {
+    return a >= e && b >= e && c >= e || a <= 0.0 - e && b <= 0.0 - e && c <= 0.0 - e
+}
+
+fn low(a: f64, b: f64, c: f64) -> f64 {
+    return num.min(a, num.min(b, c))
+}
+
+fn high(a: f64, b: f64, c: f64) -> f64 {
+    return num.max(a, num.max(b, c))
+}
+
+fn againstBox(mut w: vector, q: Try, a: vec.V3, b: vec.V3, c: vec.V3, e: vec.V3, pad: f64) {
+    wide = vec.V3(e.x + pad, e.y + pad, e.z + pad)
+    ends = array(12)
+    vec.store(mut ends, 0, a)
+    vec.store(mut ends, 3, b)
+    vec.store(mut ends, 6, c)
+    vec.store(mut ends, 9, a)
+    for i in 0..3 {
+        from = vec.load(ends, i * 3)
+        to = vec.load(ends, i * 3 + 3)
+        span = xpbdcontact.clip(from, to, wide)
+        if span.hit { attempt(mut w, q, i, xpbdcontact.alongEdge(i, xpbdcontact.deepest(w, colliderAt(w, q.slot), from, to, span.from, span.to))) }
+    }
+    lowX = low(a.x, b.x, c.x) - pad
+    highX = high(a.x, b.x, c.x) + pad
+    lowY = low(a.y, b.y, c.y) - pad
+    highY = high(a.y, b.y, c.y) + pad
+    lowZ = low(a.z, b.z, c.z) - pad
+    highZ = high(a.z, b.z, c.z) + pad
+    for m in 0..8 {
+        x = e.x
+        if m & 1 == 0 { x = 0.0 - x }
+        y = e.y
+        if m & 2 == 0 { y = 0.0 - y }
+        z = e.z
+        if m & 4 == 0 { z = 0.0 - z }
+        if x >= lowX && x <= highX && y >= lowY && y <= highY && z >= lowZ && z <= highZ { attempt(mut w, q, 3 + m, xpbdcontact.closest(a, b, c, vec.V3(x, y, z))) }
+    }
+}
+
+fn collect(mut w: vector, slot: u64, margin: f64, stiff: f64) {
+    if w[colliderAt(w, slot)] == xpbd.PLANE { return }
+    e = xpbdcontact.extents(w, colliderAt(w, slot))
+    for t in 0..w[avbd.FACES + 1] {
+        c = colliderAt(w, slot)
+        kind = w[c]
+        f = w[avbd.FACES] + t * avbd.FACE
+        base = w[xpbd.PARTICLES]
+        a = xpbdcontact.inside(w, c, xpbd.get(w, base + w[f] * xpbd.PARTICLE))
+        b = xpbdcontact.inside(w, c, xpbd.get(w, base + w[f + 1] * xpbd.PARTICLE))
+        d = xpbdcontact.inside(w, c, xpbd.get(w, base + w[f + 2] * xpbd.PARTICLE))
+        radius = high(fromBits(w[base + w[f] * xpbd.PARTICLE + xpbd.RADIUS]), fromBits(w[base + w[f + 1] * xpbd.PARTICLE + xpbd.RADIUS]), fromBits(w[base + w[f + 2] * xpbd.PARTICLE + xpbd.RADIUS]))
+        pad = radius + margin
+        free = avbd.massOf(w, w[f]) > 0.0 || avbd.massOf(w, w[f + 1]) > 0.0 || avbd.massOf(w, w[f + 2]) > 0.0
+        if free && !outOfReach(a.y, b.y, d.y, e.y + pad) && !outOfReach(a.x, b.x, d.x, e.x + pad) && !outOfReach(a.z, b.z, d.z, e.z + pad) {
+            sa = xpbdcontact.surface(w, c, a)
+            sb = xpbdcontact.surface(w, c, b)
+            sd = xpbdcontact.surface(w, c, d)
+            q = Try(t, slot, low(sa.d, sb.d, sd.d), margin, stiff)
+            if kind == xpbd.SPHERE { attempt(mut w, q, 0, xpbdcontact.closest(a, b, d, xpbd.zero())) }
+            if kind == xpbd.CAPSULE || kind == xpbd.CYLINDER {
+                half = num.max(fromBits(w[c + xpbd.SIZES + 1]), 0.0)
+                attempt(mut w, q, 0, xpbdcontact.closest(a, b, d, vec.V3(0.0, num.clamp((a.y + b.y + d.y) / 3.0, 0.0 - half, half), 0.0)))
+                attempt(mut w, q, 1, xpbdcontact.alongEdge(0, xpbdcontact.toAxis(a, b, half)))
+                attempt(mut w, q, 2, xpbdcontact.alongEdge(1, xpbdcontact.toAxis(b, d, half)))
+                attempt(mut w, q, 3, xpbdcontact.alongEdge(2, xpbdcontact.toAxis(d, a, half)))
+            }
+            if kind == xpbd.BOX { againstBox(mut w, q, a, b, d, e, pad) }
+        }
+    }
+}
+
+fn scratch(w: vector, vertex: u64) -> u64 {
+    return w[xpbd.WORK] + vertex * avbd.SCRATCH
+}
+
+// Find the contacts of a substep and warm them up. `moved` is the longest way a
+// vertex may go.
+fn prepare(mut w: vector, stiff: f64, moved: f64) {
+    n = w[xpbd.PARTICLES + 1]
+    nc = w[xpbd.COLLIDERS + 1]
+    for i in 0..n {
+        s = scratch(w, i)
+        w[s + avbd.TOUCHED] = 0
+        for z in 0..3 { w[s + avbd.WAY_OUT + z] = 0 }
+    }
+    w[avbd.TOUCHES + 1] = 0
+    margin = num.max(0.002, 2.0 * moved + 0.001)
+    for v in 0..n {
+        m = avbd.massOf(w, v)
+        if m > 0.0 {
+            p = w[xpbd.PARTICLES] + v * xpbd.PARTICLE
+            radius = fromBits(w[p + xpbd.RADIUS])
+            leastNormal = num.clamp(400.0 * m * stiff, avbd.LEAST_PENALTY, avbd.MOST_PENALTY)
+            leastGrip = num.clamp(100.0 * m * stiff, avbd.LEAST_PENALTY, avbd.MOST_PENALTY)
+            for c in 0..nc {
+                dual = w[avbd.SOLID_DUALS] + (v * nc + c) * avbd.SOLID_DUAL
+                before = gap(w, colliderAt(w, c), xpbd.get(w, p + xpbd.BEFORE))
+                normal = vec.V3(before.x, before.y, before.z)
+                nearest = num.min(before.d, reaches(w, colliderAt(w, c), xpbd.get(w, p)))
+                if before.d < radius - 1.0e-7 { xpbd.put(mut w, scratch(w, v) + avbd.WAY_OUT, normal) }
+                if nearest - radius < margin {
+                    warm(mut w, dual, dual, leastNormal, leastGrip, before.d - radius < 0.0005, normal)
+                    w[dual + avbd.DUAL] = 1
+                    if nearest - radius < 0.0001 { w[scratch(w, v) + avbd.TOUCHED] = 1 }
+                } else {
+                    avbd.rest(mut w, dual)
+                    w[dual + avbd.DUAL] = 0
+                }
+            }
+        }
+    }
+    for slot in 0..nc { collect(mut w, slot, num.max(0.001, moved + 0.0005), stiff) }
+
+    // Both lists are sorted by key, so one walk matches them.
+    kept = 0
+    for t in 0..w[avbd.TOUCHES + 1] {
+        q = w[avbd.TOUCHES] + t * avbd.TOUCH
+        k = xpbd.get(w, q + 4)
+        old = gap(w, colliderAt(w, w[q + 3]), blend(w, q, xpbd.BEFORE, k))
+        way = vec.V3(old.x, old.y, old.z)
+        if old.d < fromBits(w[q + 7]) - 1.0e-7 {
+            for corner in 0..3 {
+                r = scratch(w, w[q + corner]) + avbd.WAY_OUT
+                out = xpbd.get(w, r)
+                if fromBits(w[q + 4 + corner]) > 0.05 && vec.dot(out, out) < 0.5 { xpbd.put(mut w, r, way) }
+            }
+        }
+        key = w[q + avbd.TOUCH_KEY]
+        while kept < w[avbd.FACE_DUALS + 1] && w[w[avbd.FACE_DUALS] + kept * avbd.KEPT] < key { kept = kept + 1 }
+        if kept < w[avbd.FACE_DUALS + 1] && w[w[avbd.FACE_DUALS] + kept * avbd.KEPT] == key {
+            own = q + avbd.TOUCH_DUAL
+            if warm(mut w, own, w[avbd.FACE_DUALS] + kept * avbd.KEPT + 1, fromBits(w[own]), fromBits(w[own + avbd.GRIP_PENALTY]), old.d - fromBits(w[q + 7]) < 0.0005, way) {
+                for e in 0..3 { w[scratch(w, w[q + e]) + avbd.TOUCHED] = 1 }
+            }
+        }
+    }
+    avbd.incident(mut w, avbd.TOUCH_STARTS, avbd.TOUCH_ITEMS, avbd.TOUCHES, avbd.TOUCH, 3)
+}
+
+// ---- solving
+
+// The weights of a face contact now. On a sphere the nearest point moves as the
+// face tilts, and following it keeps faces from rocking.
+fn weights(w: vector, t: u64) -> vec.V3 {
+    c = colliderAt(w, w[t + 3])
+    if w[c] != xpbd.SPHERE { return xpbd.get(w, t + 4) }
+    base = w[xpbd.PARTICLES]
+    return xpbdcontact.closest(xpbd.get(w, base + w[t] * xpbd.PARTICLE), xpbd.get(w, base + w[t + 1] * xpbd.PARTICLE), xpbd.get(w, base + w[t + 2] * xpbd.PARTICLE), xpbd.get(w, c + xpbd.PLACE))
+}
+
+fn pick(k: vec.V3, slot: u64) -> f64 {
+    if slot == 0 { return k.x }
+    if slot == 1 { return k.y }
+    return k.z
+}
+
+// How many solids push vertex `i` where it is now.
+fn count(w: vector, i: u64) -> u64 {
+    nc = w[xpbd.COLLIDERS + 1]
+    if nc == 0 { return 0 }
+    hits = 0
+    p = w[xpbd.PARTICLES] + i * xpbd.PARTICLE
+    at = xpbd.get(w, p)
+    for c in 0..nc {
+        dual = w[avbd.SOLID_DUALS] + (i * nc + c) * avbd.SOLID_DUAL
+        if w[dual + avbd.DUAL] != 0 {
+            if fromBits(w[dual]) * (reaches(w, colliderAt(w, c), at) - fromBits(w[p + xpbd.RADIUS])) + fromBits(w[dual + avbd.FORCE]) < 0.0 { hits = hits + 1 }
+        }
+    }
+    starts = w[avbd.TOUCH_STARTS] + i
+    for k in w[avbd.TOUCH_ITEMS] + w[starts]..w[avbd.TOUCH_ITEMS] + w[starts + 1] {
+        t = w[avbd.TOUCHES] + w[k] / 4 * avbd.TOUCH
+        b = weights(w, t)
+        if pick(b, w[k] & 3) > 1.0e-6 {
+            d = reaches(w, colliderAt(w, w[t + 3]), blend(w, t, 0, b))
+            if fromBits(w[t + avbd.TOUCH_DUAL]) * (d - fromBits(w[t + 7])) + fromBits(w[t + avbd.TOUCH_DUAL + avbd.FORCE]) < 0.0 { hits = hits + 1 }
+        }
+    }
+    return hits
+}
+
+// Add every solid that pushes vertex `i` to avbd.SUM and count them.
+fn bear(mut w: vector, i: u64, h: f64) -> u64 {
+    nc = w[xpbd.COLLIDERS + 1]
+    if nc == 0 { return 0 }
+    hits = 0
+    p = w[xpbd.PARTICLES] + i * xpbd.PARTICLE
+    at = xpbd.get(w, p)
+    moved = vec.sub(at, xpbd.get(w, p + xpbd.BEFORE))
+    for s in 0..nc {
+        dual = w[avbd.SOLID_DUALS] + (i * nc + s) * avbd.SOLID_DUAL
+        if w[dual + avbd.DUAL] != 0 {
+            c = colliderAt(w, s)
+            g = gap(w, c, at)
+            apart = g.d - fromBits(w[p + xpbd.RADIUS])
+            if fromBits(w[dual]) * apart + fromBits(w[dual + avbd.FORCE]) < 0.0 {
+                slid = vec.sub(moved, vec.mul(xpbdcontact.solidSpeed(w, c, at), h))
+                if lean(mut w, dual, apart, vec.V3(g.x, g.y, g.z), slid, 1.0, friction(w, c, fromBits(w[p + xpbd.GRIP])), 1.0) { hits = hits + 1 }
+            }
+        }
+    }
+    starts = w[avbd.TOUCH_STARTS] + i
+    for k in w[avbd.TOUCH_ITEMS] + w[starts]..w[avbd.TOUCH_ITEMS] + w[starts + 1] {
+        t = w[avbd.TOUCHES] + w[k] / 4 * avbd.TOUCH
+        corner = w[k] & 3
+        b = weights(w, t)
+        weight = pick(b, corner)
+        if weight > 1.0e-6 {
+            e = colliderAt(w, w[t + 3])
+            place = blend(w, t, 0, b)
+            f = gap(w, e, place)
+            n = vec.V3(f.x, f.y, f.z)
+            room = f.d - fromBits(w[t + 7])
+            force = fromBits(w[t + avbd.TOUCH_DUAL]) * room + fromBits(w[t + avbd.TOUCH_DUAL + avbd.FORCE])
+            if force < 0.0 {
+                gone = vec.sub(vec.sub(place, blend(w, t, xpbd.BEFORE, b)), vec.mul(xpbdcontact.solidSpeed(w, e, place), h))
+                if lean(mut w, t + avbd.TOUCH_DUAL, room, n, gone, weight, Friction(fromBits(w[t + 8]), fromBits(w[t + 9])), 1.0) {
+                    hits = hits + 1
+                    if w[e] == xpbd.SPHERE && weight < 0.999 { tilt(mut w, t, corner, n, 0.0 - force, f.d + fromBits(w[e + xpbd.SIZES])) }
+                }
+            }
+        }
+    }
+    return hits
+}
+
+// Curvature of a face that rests on a ball: tilting it moves the point it rests
+// on.
+fn tilt(mut w: vector, t: u64, corner: u64, n: vec.V3, force: f64, away: f64) {
+    base = w[xpbd.PARTICLES]
+    a = xpbd.get(w, base + w[t] * xpbd.PARTICLE)
+    b = xpbd.get(w, base + w[t + 1] * xpbd.PARTICLE)
+    c = xpbd.get(w, base + w[t + 2] * xpbd.PARTICLE)
+    cross = vec.cross(vec.sub(b, a), vec.sub(c, a))
+    square = vec.dot(cross, cross)
+    side = vec.sub(c, b)
+    if corner == 1 { side = vec.sub(a, c) }
+    if corner == 2 { side = vec.sub(b, a) }
+    if !(square > 1.0e-20) { return }
+    k = force * num.max(away, 1.0e-6) * vec.dot(side, side) / square
+    if k > 0.0 && xpbd.finite(k) { avbd.outer(mut w, n, num.min(k, avbd.MOST_PENALTY)) }
+}
+
+// Update the forces of all contacts and count those that push.
+fn learnAll(mut w: vector, h: f64) -> u64 {
+    nc = w[xpbd.COLLIDERS + 1]
+    if nc == 0 { return 0 }
+    beta = fromBits(w[avbd.BETA])
+    hits = 0
+    for i in 0..w[xpbd.PARTICLES + 1] {
+        if avbd.massOf(w, i) > 0.0 {
+            p = w[xpbd.PARTICLES] + i * xpbd.PARTICLE
+            for s in 0..nc {
+                dual = w[avbd.SOLID_DUALS] + (i * nc + s) * avbd.SOLID_DUAL
+                if w[dual + avbd.DUAL] != 0 {
+                    at = xpbd.get(w, p)
+                    c = colliderAt(w, s)
+                    g = gap(w, c, at)
+                    slid = vec.sub(vec.sub(at, xpbd.get(w, p + xpbd.BEFORE)), vec.mul(xpbdcontact.solidSpeed(w, c, at), h))
+                    if learn(mut w, dual, g.d - fromBits(w[p + xpbd.RADIUS]), vec.V3(g.x, g.y, g.z), slid, friction(w, c, fromBits(w[p + xpbd.GRIP])), beta, 1.0) {
+                        hits = hits + 1
+                        w[scratch(w, i) + avbd.TOUCHED] = 1
+                    }
+                }
+            }
+        }
+    }
+    for k in 0..w[avbd.TOUCHES + 1] {
+        t = w[avbd.TOUCHES] + k * avbd.TOUCH
+        e = colliderAt(w, w[t + 3])
+        b = weights(w, t)
+        place = blend(w, t, 0, b)
+        f = gap(w, e, place)
+        gone = vec.sub(vec.sub(place, blend(w, t, xpbd.BEFORE, b)), vec.mul(xpbdcontact.solidSpeed(w, e, place), h))
+        if learn(mut w, t + avbd.TOUCH_DUAL, f.d - fromBits(w[t + 7]), vec.V3(f.x, f.y, f.z), gone, Friction(fromBits(w[t + 8]), fromBits(w[t + 9])), beta, 1.0) {
+            hits = hits + 1
+            for corner in 0..3 { w[scratch(w, w[t + corner]) + avbd.TOUCHED] = 1 }
+        }
+    }
+    return hits
+}
+
+// Keep the contacts of `from` that push for the next substep.
+fn keep(mut w: vector, from: u64, size: u64, key: u64, dual: u64, to: u64) {
+    w[to + 1] = 0
+    for i in 0..w[from + 1] {
+        if fromBits(w[w[from] + i * size + dual + avbd.FORCE]) < 0.0 {
+            k = xpbd.append(mut w, to, avbd.KEPT)
+            t = w[from] + i * size
+            w[k] = w[t + key]
+            for d in 0..avbd.DUAL { w[k + 1 + d] = w[t + dual + d] }
+        }
+    }
+}

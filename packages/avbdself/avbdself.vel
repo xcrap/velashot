@@ -1,0 +1,627 @@
+// Contacts of the cloth of an `avbd` world with itself and with other cloth:
+// vertices against vertices, vertices against faces and edges against edges.
+// Ports upstream src/sim/avbd/self_contact.blood, after Offset Geometric Contact
+// (Chen et al. 2025).
+//
+// Contacts are found once each substep, and no vertex moves further than a share
+// of the distance to its nearest neighbour, so layers never pass each other.
+// Candidates are sorted by number, so results do not depend on hashing.
+import avbd
+import avbdcontact
+import num
+import vec
+import xpbd
+import xpbdcontact
+import xpbdself
+
+// The share of the free distance a vertex may use in a substep.
+const REACH = 0.45
+const ANYWHERE = 1.0e9
+const MASK = 0x3FFFFFFF
+
+const POINTS = 0
+const POINT_FACE = 1
+const EDGES = 2
+
+// What a search needs: padding, the penalty factor 1 / h^2, the friction setting,
+// the greatest radius of a vertex and the longest edge.
+struct Search {
+    pad: f64
+    stiff: f64
+    grip: f64
+    radius: f64
+    longest: f64
+}
+
+fn particleAt(w: vector, i: u64) -> u64 {
+    return w[xpbd.PARTICLES] + i * xpbd.PARTICLE
+}
+
+fn before(w: vector, i: u64) -> vec.V3 {
+    return xpbd.get(w, w[xpbd.PARTICLES] + i * xpbd.PARTICLE + xpbd.BEFORE)
+}
+
+fn radiusOf(w: vector, i: u64) -> f64 {
+    return fromBits(w[w[xpbd.PARTICLES] + i * xpbd.PARTICLE + xpbd.RADIUS])
+}
+
+fn gripOf(w: vector, i: u64) -> f64 {
+    return fromBits(w[w[xpbd.PARTICLES] + i * xpbd.PARTICLE + xpbd.GRIP])
+}
+
+// 0.25 is the default setting and leaves the materials as they are.
+fn combined(a: f64, b: f64, setting: f64) -> f64 {
+    if !(setting > 0.0) { return 0.0 }
+    return num.min(sqrt(num.max(a, 0.0) * num.max(b, 0.0)) * (setting / 0.25), 2.0)
+}
+
+// Reduced mass, so that a heavy sheet does not stiffen its contact with a light
+// one.
+fn reduced(a: f64, b: f64) -> f64 {
+    if a > 0.0 && b > 0.0 { return a * b / (a + b) }
+    if a > 0.0 { return a }
+    return b
+}
+
+// ---- finding contacts
+
+// Collect the items of a cell from number `least` on.
+fn gather(w: vector, key: u64, least: u64, mut found: vector) {
+    b = w[xpbd.HEADS] + xpbdself.bucket(key, w[xpbd.HEADS + 1] - 3)
+    cells = w[xpbd.CELLS]
+    slots = w[xpbd.SLOTS]
+    for e in w[b]..w[b + 1] {
+        i = w[slots + e]
+        if i >= least && w[cells + i] == key { push(mut found, i) }
+    }
+}
+
+// The items of the 27 cells around one, in order.
+fn around(w: vector, key: u64, least: u64, mut found: vector) {
+    for k in 0..27 { gather(w, key - 0x40000200001 + ((k / 9) << 42) + ((k / 3 % 3) << 21) + k % 3, least, mut found) }
+    if found.len > 1 { sort(mut found) }
+}
+
+fn cellOf(x: f64, y: f64, z: f64, per: f64) -> u64 {
+    return xpbdself.packed(xpbdself.cell(x, per), xpbdself.cell(y, per), xpbdself.cell(z, per))
+}
+
+fn filePoints(mut w: vector, size: f64) -> f64 {
+    n = w[xpbd.PARTICLES + 1]
+    per = 1.0 / num.max(size, 1.0e-4)
+    xpbd.zeroed(mut w, xpbd.CELLS, 1, n)
+    for i in 0..n {
+        p = before(w, i)
+        w[w[xpbd.CELLS] + i] = cellOf(p.x, p.y, p.z, per)
+    }
+    xpbdself.fileCells(mut w, n, w[xpbd.CELLS], 1)
+    return per
+}
+
+fn fileEdges(mut w: vector, size: f64) {
+    n = w[xpbd.SPRINGS + 1]
+    per = 1.0 / num.max(size, 1.0e-4)
+    xpbd.zeroed(mut w, xpbd.CELLS, 1, n)
+    for i in 0..n {
+        s = w[xpbd.SPRINGS] + i * xpbd.SPRING
+        p = before(w, w[s])
+        q = before(w, w[s + 1])
+        w[w[xpbd.CELLS] + i] = cellOf((p.x + q.x) * 0.5, (p.y + q.y) * 0.5, (p.z + q.z) * 0.5, per)
+    }
+    xpbdself.fileCells(mut w, n, w[xpbd.CELLS], 1)
+}
+
+fn trust(mut w: vector, i: u64, d: f64) {
+    if d > 1.0e-6 {
+        at = w[xpbd.WORK] + i * avbd.SCRATCH + avbd.TRUST
+        if REACH * d < fromBits(w[at]) { w[at] = floatBits(REACH * d) }
+    }
+}
+
+// Append a contact without its vertices and weights.
+fn meeting(mut w: vector, kind: u64, key: u64, apart: f64, grip: f64, fade: f64, n: vec.V3, mass: f64, stiff: f64) -> u64 {
+    m = xpbd.append(mut w, avbd.MEETINGS, avbd.MEETING)
+    for k in 0..avbd.MEETING { w[m + k] = 0 }
+    w[m + avbd.KIND] = kind
+    w[m + avbd.SEPARATION] = floatBits(apart)
+    w[m + avbd.SEPARATION + 1] = floatBits(grip)
+    w[m + avbd.FADE] = floatBits(fade)
+    xpbd.put(mut w, m + avbd.NORMAL, n)
+    w[m + avbd.MEETING_KEY] = (kind << 60) | key
+    w[m + avbd.MEETING_DUAL] = floatBits(num.clamp(20.0 * mass * stiff, 1.0, avbd.MOST_PENALTY))
+    w[m + avbd.MEETING_DUAL + avbd.GRIP_PENALTY] = floatBits(num.clamp(10.0 * mass * stiff, 1.0, avbd.MOST_PENALTY))
+    return m
+}
+
+fn member(mut w: vector, m: u64, slot: u64, vertex: u64, weight: f64) {
+    w[m + slot] = vertex
+    w[m + avbd.WEIGHTS + slot] = floatBits(weight)
+}
+
+fn points(mut w: vector, i: u64, found: vector, q: Search) {
+    p = before(w, i)
+    radius = radiusOf(w, i)
+    mass = avbd.massOf(w, i)
+    for j in found {
+        apart = radius + radiusOf(w, j)
+        way = vec.sub(p, before(w, j))
+        d2 = vec.dot(way, way)
+        limit = apart + q.pad
+        if d2 < limit * limit {
+            other = avbd.massOf(w, j)
+            if (mass > 0.0 || other > 0.0) && !xpbdself.near(w, i, j) {
+                d = sqrt(d2)
+                trust(mut w, i, d)
+                trust(mut w, j, d)
+                n = avbd.unitOr(way, vec.V3(0.0, 1.0, 0.0))
+                m = meeting(mut w, POINTS, (i << 30) | j, apart, combined(gripOf(w, i), gripOf(w, j), q.grip), 1.0, n, reduced(mass, other), q.stiff)
+                member(mut w, m, 0, i, 1.0)
+                member(mut w, m, 1, j, -1.0)
+            }
+        }
+    }
+}
+
+fn pointsFace(mut w: vector, t: u64, found: vector, q: Search) {
+    f = w[avbd.FACES] + t * avbd.FACE
+    a = w[f]
+    b = w[f + 1]
+    c = w[f + 2]
+    pa = before(w, a)
+    pb = before(w, b)
+    pc = before(w, c)
+    // Nothing further from the box around the face can touch it.
+    room = num.max(radiusOf(w, a), num.max(radiusOf(w, b), radiusOf(w, c))) + q.radius + q.pad
+    lowX = num.min(pa.x, num.min(pb.x, pc.x)) - room
+    highX = num.max(pa.x, num.max(pb.x, pc.x)) + room
+    lowY = num.min(pa.y, num.min(pb.y, pc.y)) - room
+    highY = num.max(pa.y, num.max(pb.y, pc.y)) + room
+    lowZ = num.min(pa.z, num.min(pb.z, pc.z)) - room
+    highZ = num.max(pa.z, num.max(pb.z, pc.z)) + room
+    for v in found {
+        p = before(w, v)
+        if p.x >= lowX && p.x <= highX && p.y >= lowY && p.y <= highY && p.z >= lowZ && p.z <= highZ {
+            k = xpbdcontact.closest(pa, pb, pc, p)
+            if !(k.x > 0.999 || k.y > 0.999 || k.z > 0.999) {
+                way = vec.V3(p.x - pa.x * k.x - pb.x * k.y - pc.x * k.z, p.y - pa.y * k.x - pb.y * k.y - pc.y * k.z, p.z - pa.z * k.x - pb.z * k.y - pc.z * k.z)
+                apart = radiusOf(w, v) + k.x * radiusOf(w, a) + k.y * radiusOf(w, b) + k.z * radiusOf(w, c)
+                d2 = vec.dot(way, way)
+                limit = apart + q.pad
+                own = avbd.massOf(w, v)
+                mass = k.x * avbd.massOf(w, a) + k.y * avbd.massOf(w, b) + k.z * avbd.massOf(w, c)
+                free = own > 0.0 || avbd.massOf(w, a) > 0.0 || avbd.massOf(w, b) > 0.0 || avbd.massOf(w, c) > 0.0
+                if d2 < limit * limit && free && !xpbdself.near(w, v, a) && !xpbdself.near(w, v, b) && !xpbdself.near(w, v, c) {
+                    d = sqrt(d2)
+                    trust(mut w, v, d)
+                    trust(mut w, a, d)
+                    trust(mut w, b, d)
+                    trust(mut w, c, d)
+                    n = vec.mul(way, 1.0 / num.max(d, 1.0e-9))
+                    if !(d > 1.0e-9) { n = avbd.unitOr(vec.cross(vec.sub(pb, pa), vec.sub(pc, pa)), vec.V3(0.0, 1.0, 0.0)) }
+                    grip = combined(gripOf(w, v), k.x * gripOf(w, a) + k.y * gripOf(w, b) + k.z * gripOf(w, c), q.grip)
+                    m = meeting(mut w, POINT_FACE, (t << 30) | v, apart, grip, 1.0, n, reduced(own, mass), q.stiff)
+                    member(mut w, m, 0, v, 1.0)
+                    member(mut w, m, 1, a, 0.0 - k.x)
+                    member(mut w, m, 2, b, 0.0 - k.y)
+                    member(mut w, m, 3, c, 0.0 - k.z)
+                }
+            }
+        }
+    }
+}
+
+fn faces(mut w: vector, per: f64, q: Search, mut found: vector) {
+    scale = per
+    // Cells as large as a face keep the search short when faces lie askew.
+    if q.longest > 2.0 * q.radius + q.pad { scale = filePoints(mut w, q.longest) }
+    n = w[xpbd.PARTICLES + 1]
+    for t in 0..w[avbd.FACES + 1] {
+        f = w[avbd.FACES] + t * avbd.FACE
+        a = before(w, w[f])
+        b = before(w, w[f + 1])
+        c = before(w, w[f + 2])
+        room = q.radius + num.max(radiusOf(w, w[f]), num.max(radiusOf(w, w[f + 1]), radiusOf(w, w[f + 2]))) + q.pad
+        x0 = xpbdself.cell(num.min(a.x, num.min(b.x, c.x)) - room, scale)
+        x1 = xpbdself.cell(num.max(a.x, num.max(b.x, c.x)) + room, scale)
+        y0 = xpbdself.cell(num.min(a.y, num.min(b.y, c.y)) - room, scale)
+        y1 = xpbdself.cell(num.max(a.y, num.max(b.y, c.y)) + room, scale)
+        z0 = xpbdself.cell(num.min(a.z, num.min(b.z, c.z)) - room, scale)
+        z1 = xpbdself.cell(num.max(a.z, num.max(b.z, c.z)) + room, scale)
+        clear(mut found)
+        if (x1 - x0 + 1) * (y1 - y0 + 1) * (z1 - z0 + 1) <= xpbdself.MOST_CELLS {
+            for z in z0..z1 + 1 {
+                for y in y0..y1 + 1 {
+                    for x in x0..x1 + 1 { gather(w, xpbdself.packed(x, y, z), 0, mut found) }
+                }
+            }
+            if found.len > 1 { sort(mut found) }
+        } else {
+            for v in 0..n { push(mut found, v) }
+        }
+        pointsFace(mut w, t, found, q)
+    }
+}
+
+// Closest points of two segments as fractions.
+struct Fractions {
+    s: f64
+    t: f64
+}
+
+fn segments(d1: vec.V3, d2: vec.V3, r: vec.V3) -> Fractions {
+    a = vec.dot(d1, d1)
+    e = vec.dot(d2, d2)
+    f = vec.dot(d2, r)
+    if a <= 1.0e-18 && e <= 1.0e-18 { return Fractions(0.0, 0.0) }
+    if a <= 1.0e-18 { return Fractions(0.0, num.clamp01(f / e)) }
+    c = vec.dot(d1, r)
+    if e <= 1.0e-18 { return Fractions(num.clamp01(0.0 - c / a), 0.0) }
+    b = vec.dot(d1, d2)
+    below = a * e - b * b
+    s = 0.0
+    if below > 1.0e-18 { s = num.clamp01((b * f - c * e) / below) }
+    t = (b * s + f) / e
+    if t < 0.0 { return Fractions(num.clamp01(0.0 - c / a), 0.0) }
+    if t > 1.0 { return Fractions(num.clamp01((b - c) / a), 1.0) }
+    return Fractions(s, t)
+}
+
+// Nearly parallel edges fade out, because their nearest points jump about.
+fn mollified(cross2: f64, lengths: f64) -> f64 {
+    if lengths > 1.0e-24 && cross2 < lengths {
+        u = cross2 / lengths
+        return u * (2.0 - u)
+    }
+    return 1.0
+}
+
+fn edgePairs(mut w: vector, i: u64, found: vector, q: Search) {
+    s = w[xpbd.SPRINGS] + i * xpbd.SPRING
+    a = w[s]
+    b = w[s + 1]
+    pa = before(w, a)
+    pb = before(w, b)
+    d1 = vec.sub(pb, pa)
+    mx = pa.x + pb.x
+    my = pa.y + pb.y
+    mz = pa.z + pb.z
+    // Twice the distance of the middles, against twice the reach.
+    reach = 2.0 * (q.longest + 2.0 * q.radius + q.pad)
+    base = w[xpbd.PARTICLES] + xpbd.BEFORE
+    for j in found {
+        r = w[xpbd.SPRINGS] + j * xpbd.SPRING
+        c = w[r]
+        d = w[r + 1]
+        x = mx - fromBits(w[base + c * xpbd.PARTICLE]) - fromBits(w[base + d * xpbd.PARTICLE])
+        y = my - fromBits(w[base + c * xpbd.PARTICLE + 1]) - fromBits(w[base + d * xpbd.PARTICLE + 1])
+        z = mz - fromBits(w[base + c * xpbd.PARTICLE + 2]) - fromBits(w[base + d * xpbd.PARTICLE + 2])
+        if x * x + y * y + z * z <= reach * reach {
+            pc = before(w, c)
+            d2 = vec.sub(before(w, d), pc)
+            k = segments(d1, d2, vec.sub(pa, pc))
+            if k.s > 0.001 && k.s < 0.999 && k.t > 0.001 && k.t < 0.999 {
+                way = vec.V3(pa.x + d1.x * k.s - pc.x - d2.x * k.t, pa.y + d1.y * k.s - pc.y - d2.y * k.t, pa.z + d1.z * k.s - pc.z - d2.z * k.t)
+                apart = (1.0 - k.s) * radiusOf(w, a) + k.s * radiusOf(w, b) + (1.0 - k.t) * radiusOf(w, c) + k.t * radiusOf(w, d)
+                gap2 = vec.dot(way, way)
+                limit = apart + q.pad
+                free = avbd.massOf(w, a) > 0.0 || avbd.massOf(w, b) > 0.0 || avbd.massOf(w, c) > 0.0 || avbd.massOf(w, d) > 0.0
+                if gap2 < limit * limit && free && !xpbdself.near(w, a, c) && !xpbdself.near(w, a, d) && !xpbdself.near(w, b, c) && !xpbdself.near(w, b, d) {
+                    cross = vec.cross(d1, d2)
+                    l0 = fromBits(w[s + 2])
+                    l1 = fromBits(w[r + 2])
+                    fade = mollified(vec.dot(cross, cross), 0.001 * l0 * l0 * l1 * l1)
+                    gap = sqrt(gap2)
+                    trust(mut w, a, gap)
+                    trust(mut w, b, gap)
+                    trust(mut w, c, gap)
+                    trust(mut w, d, gap)
+                    if fade > 0.0001 {
+                        n = avbd.unitOr(way, avbd.unitOr(cross, vec.V3(0.0, 1.0, 0.0)))
+                        grip = combined((1.0 - k.s) * gripOf(w, a) + k.s * gripOf(w, b), (1.0 - k.t) * gripOf(w, c) + k.t * gripOf(w, d), q.grip)
+                        mass = reduced((1.0 - k.s) * avbd.massOf(w, a) + k.s * avbd.massOf(w, b), (1.0 - k.t) * avbd.massOf(w, c) + k.t * avbd.massOf(w, d))
+                        m = meeting(mut w, EDGES, (i << 30) | j, apart, grip, fade, n, mass, q.stiff)
+                        member(mut w, m, 0, a, 1.0 - k.s)
+                        member(mut w, m, 1, b, k.s)
+                        member(mut w, m, 2, c, k.t - 1.0)
+                        member(mut w, m, 3, d, 0.0 - k.t)
+                    }
+                }
+            }
+        }
+    }
+}
+
+// Vertices of a meeting: two or four.
+fn members(w: vector, m: u64) -> u64 {
+    if w[m + avbd.KIND] == POINTS { return 2 }
+    return 4
+}
+
+// The gap of a contact, for the values of every vertex at `base`.
+fn across(w: vector, m: u64, base: u64, stride: u64) -> vec.V3 {
+    p = base + w[m] * stride
+    q = base + w[m + 1] * stride
+    a = fromBits(w[m + 4])
+    b = fromBits(w[m + 5])
+    x = fromBits(w[p]) * a + fromBits(w[q]) * b
+    y = fromBits(w[p + 1]) * a + fromBits(w[q + 1]) * b
+    z = fromBits(w[p + 2]) * a + fromBits(w[q + 2]) * b
+    if w[m + 8] == 0 { return vec.V3(x, y, z) }
+    r = base + w[m + 2] * stride
+    s = base + w[m + 3] * stride
+    c = fromBits(w[m + 6])
+    d = fromBits(w[m + 7])
+    return vec.V3(x + fromBits(w[r]) * c + fromBits(w[s]) * d, y + fromBits(w[r + 1]) * c + fromBits(w[s + 1]) * d, z + fromBits(w[r + 2]) * c + fromBits(w[s + 2]) * d)
+}
+
+fn along(w: vector, m: u64, v: vec.V3) -> f64 {
+    return v.x * fromBits(w[m + 12]) + v.y * fromBits(w[m + 13]) + v.z * fromBits(w[m + 14])
+}
+
+fn touch(mut w: vector, m: u64) {
+    for k in 0..members(w, m) { w[w[xpbd.WORK] + w[m + k] * avbd.SCRATCH + avbd.TOUCHED] = 1 }
+}
+
+// Find the contacts of a substep, how far each vertex may move, and warm up.
+fn prepare(mut w: vector, stiff: f64, moved: f64) {
+    n = w[xpbd.PARTICLES + 1]
+    widest = 0.0
+    for i in 0..n { widest = num.max(widest, radiusOf(w, i)) }
+    w[avbd.MEETINGS + 1] = 0
+    // Free fall stays below this, because 0.45 * 2.5 is more than one.
+    pad = num.max(widest, 2.5 * moved + 0.001)
+    free = floatBits(REACH * pad)
+    if n < 2 || !(widest > 0.0) { free = floatBits(ANYWHERE) }
+    for j in 0..n { w[w[xpbd.WORK] + j * avbd.SCRATCH + avbd.TRUST] = free }
+    if n >= 2 && widest > 0.0 {
+        longest = 0.0
+        for e in 0..w[xpbd.SPRINGS + 1] {
+            s = w[xpbd.SPRINGS] + e * xpbd.SPRING
+            long = num.max(fromBits(w[s + 2]), vec.length(vec.sub(before(w, w[s + 1]), before(w, w[s]))))
+            if long > longest && xpbd.finite(long) { longest = long }
+        }
+        q = Search(pad, stiff, fromBits(w[xpbd.SELF_FRICTION]), widest, longest)
+        found = vector(256)
+        per = filePoints(mut w, 2.0 * widest + pad)
+        for v in 0..n {
+            clear(mut found)
+            around(w, w[w[xpbd.CELLS] + v], v + 1, mut found)
+            points(mut w, v, found, q)
+        }
+        faces(mut w, per, q, mut found)
+        if w[xpbd.SPRINGS + 1] > 1 {
+            fileEdges(mut w, longest + 2.0 * widest + pad)
+            for g in 0..w[xpbd.SPRINGS + 1] {
+                clear(mut found)
+                around(w, w[w[xpbd.CELLS] + g], g + 1, mut found)
+                edgePairs(mut w, g, found, q)
+            }
+        }
+    }
+
+    // Both lists are sorted by key, so one walk matches them.
+    kept = 0
+    for t in 0..w[avbd.MEETINGS + 1] {
+        m = w[avbd.MEETINGS] + t * avbd.MEETING
+        key = w[m + avbd.MEETING_KEY]
+        while kept < w[avbd.SELF_DUALS + 1] && w[w[avbd.SELF_DUALS] + kept * avbd.KEPT] < key { kept = kept + 1 }
+        if kept < w[avbd.SELF_DUALS + 1] && w[w[avbd.SELF_DUALS] + kept * avbd.KEPT] == key {
+            dual = m + avbd.MEETING_DUAL
+            apart = along(w, m, across(w, m, w[xpbd.PARTICLES] + xpbd.BEFORE, xpbd.PARTICLE)) - fromBits(w[m + avbd.SEPARATION])
+            if avbdcontact.warm(mut w, dual, w[avbd.SELF_DUALS] + kept * avbd.KEPT + 1, fromBits(w[dual]), fromBits(w[dual + avbd.GRIP_PENALTY]), apart < 0.0005, xpbd.get(w, m + avbd.NORMAL)) { touch(mut w, m) }
+        }
+    }
+
+    // Contacts at every vertex: a contact times four plus its place in it.
+    xpbd.zeroed(mut w, avbd.MEETING_STARTS, 1, n + 2)
+    heads = w[avbd.MEETING_STARTS] + 1
+    total = 0
+    for c in 0..w[avbd.MEETINGS + 1] {
+        a = w[avbd.MEETINGS] + c * avbd.MEETING
+        for k in 0..members(w, a) {
+            w[heads + w[a + k]] = w[heads + w[a + k]] + 1
+            total = total + 1
+        }
+    }
+    sum = 0
+    for h in 0..n + 1 {
+        count = w[heads + h]
+        w[heads + h] = sum
+        sum = sum + count
+    }
+    xpbd.zeroed(mut w, avbd.MEETING_ITEMS, 1, total)
+    heads = w[avbd.MEETING_STARTS] + 1
+    for u in 0..w[avbd.MEETINGS + 1] {
+        b = w[avbd.MEETINGS] + u * avbd.MEETING
+        for o in 0..members(w, b) {
+            at = heads + w[b + o]
+            w[w[avbd.MEETING_ITEMS] + w[at]] = u * 4 + o
+            w[at] = w[at] + 1
+        }
+    }
+}
+
+// ---- solving
+
+fn negligible(x: f64) -> bool {
+    return x < 1.0e-6 && x > -1.0e-6
+}
+
+// How many contacts with cloth push vertex `i` where it is now.
+fn count(w: vector, i: u64) -> u64 {
+    hits = 0
+    starts = w[avbd.MEETING_STARTS] + i
+    for k in w[avbd.MEETING_ITEMS] + w[starts]..w[avbd.MEETING_ITEMS] + w[starts + 1] {
+        m = w[avbd.MEETINGS] + w[k] / 4 * avbd.MEETING
+        if !negligible(fromBits(w[m + 4 + (w[k] & 3)])) {
+            room = along(w, m, across(w, m, w[xpbd.PARTICLES], xpbd.PARTICLE)) - fromBits(w[m + 9])
+            if room < 0.0 || fromBits(w[m + 16]) * fromBits(w[m + 11]) * room + fromBits(w[m + 17]) < 0.0 { hits = hits + 1 }
+        }
+    }
+    return hits
+}
+
+// Add every contact with cloth that pushes vertex `i` to avbd.SUM and count
+// them: a barrier that grows as the gap closes, the multiplier and friction.
+fn bear(mut w: vector, i: u64) -> u64 {
+    hits = 0
+    starts = w[avbd.MEETING_STARTS] + i
+    for k in w[avbd.MEETING_ITEMS] + w[starts]..w[avbd.MEETING_ITEMS] + w[starts + 1] {
+        m = w[avbd.MEETINGS] + w[k] / 4 * avbd.MEETING
+        weight = fromBits(w[m + 4 + (w[k] & 3)])
+        if !negligible(weight) {
+            now = across(w, m, w[xpbd.PARTICLES], xpbd.PARTICLE)
+            d = along(w, m, now)
+            apart = fromBits(w[m + avbd.SEPARATION])
+            fade = fromBits(w[m + avbd.FADE])
+            room = d - apart
+            if room < 0.0 || fromBits(w[m + 16]) * fade * room + fromBits(w[m + 17]) < 0.0 {
+                n = xpbd.get(w, m + avbd.NORMAL)
+                slid = vec.sub(now, across(w, m, w[xpbd.PARTICLES] + xpbd.BEFORE, xpbd.PARTICLE))
+                mu = fromBits(w[m + avbd.SEPARATION + 1])
+                hit = avbdcontact.lean(mut w, m + avbd.MEETING_DUAL, room, n, slid, weight, avbdcontact.Friction(mu, mu), fade)
+                if room < 0.0 && apart > 1.0e-9 {
+                    inner = num.max(d, 0.05 * apart)
+                    u = inner - apart
+                    lg = num.log(inner / apart)
+                    kappa = 0.25 * fromBits(w[m + 16]) * fade
+                    slope = kappa * u * (-2.0 * lg - u / inner)
+                    curve = kappa * (-2.0 * lg - 4.0 * u / inner + u * u / (inner * inner))
+                    if xpbd.finite(slope) && xpbd.finite(curve) && curve > 0.0 {
+                        avbd.pull(mut w, n, weight * slope)
+                        avbd.outer(mut w, n, weight * weight * curve)
+                        hit = true
+                    }
+                }
+                if hit { hits = hits + 1 }
+            }
+        }
+    }
+    return hits
+}
+
+// Update the forces of all contacts between cloth and count those that push.
+fn learnAll(mut w: vector) -> u64 {
+    beta = fromBits(w[avbd.BETA])
+    hits = 0
+    for t in 0..w[avbd.MEETINGS + 1] {
+        m = w[avbd.MEETINGS] + t * avbd.MEETING
+        now = across(w, m, w[xpbd.PARTICLES], xpbd.PARTICLE)
+        slid = vec.sub(now, across(w, m, w[xpbd.PARTICLES] + xpbd.BEFORE, xpbd.PARTICLE))
+        mu = fromBits(w[m + avbd.SEPARATION + 1])
+        if avbdcontact.learn(mut w, m + avbd.MEETING_DUAL, along(w, m, now) - fromBits(w[m + avbd.SEPARATION]), xpbd.get(w, m + avbd.NORMAL), slid, avbdcontact.Friction(mu, mu), beta, fromBits(w[m + avbd.FADE])) {
+            hits = hits + 1
+            touch(mut w, m)
+        }
+    }
+    return hits
+}
+
+// Take away the speed that undoing an overlap from the start of the substep
+// gave, without changing the momentum of the pair.
+fn rebound(mut w: vector) {
+    for t in 0..w[avbd.MEETINGS + 1] {
+        m = w[avbd.MEETINGS] + t * avbd.MEETING
+        speeds = w[xpbd.PARTICLES] + xpbd.VELOCITY
+        if along(w, m, across(w, m, w[xpbd.PARTICLES] + xpbd.BEFORE, xpbd.PARTICLE)) < fromBits(w[m + avbd.SEPARATION]) - 1.0e-7 {
+            coming = along(w, m, across(w, m, w[avbd.VERTICES] + avbd.SPEED_BEFORE, avbd.VERTEX))
+            leaving = along(w, m, across(w, m, speeds, xpbd.PARTICLE))
+            if !(coming > 0.0) && leaving > 0.0 {
+                sum = 0.0
+                for k in 0..members(w, m) {
+                    mass = avbd.massOf(w, w[m + k])
+                    if mass > 0.0 { sum = sum + fromBits(w[m + 4 + k]) * fromBits(w[m + 4 + k]) / mass }
+                }
+                if sum > 1.0e-18 && xpbd.finite(sum) {
+                    n = xpbd.get(w, m + avbd.NORMAL)
+                    for c in 0..members(w, m) {
+                        own = avbd.massOf(w, w[m + c])
+                        if own > 0.0 {
+                            at = speeds + w[m + c] * xpbd.PARTICLE
+                            v = vec.add(xpbd.get(w, at), vec.mul(n, 0.0 - leaving / sum * fromBits(w[m + 4 + c]) / own))
+                            if xpbd.finite3(v) { xpbd.put(mut w, at, v) }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// Keep a point within the trust radius of its place before the substep.
+fn held(w: vector, i: u64, p: vec.V3) -> vec.V3 {
+    radius = fromBits(w[w[xpbd.WORK] + i * avbd.SCRATCH + avbd.TRUST])
+    if !(radius < 1.0e8) { return p }
+    from = before(w, i)
+    d = vec.sub(p, from)
+    l2 = vec.dot(d, d)
+    if l2 > radius * radius && l2 > 1.0e-24 { return vec.add(from, vec.mul(d, radius / sqrt(l2))) }
+    return p
+}
+
+// ---- layers that rest on each other
+
+// A vertex of each side of a kept contact, 0 or 1.
+fn sideOf(w: vector, key: u64, side: u64) -> u64 {
+    a = (key >> 30) & MASK
+    b = key & MASK
+    if key >> 60 == EDGES {
+        if side == 0 { return w[w[xpbd.SPRINGS] + a * xpbd.SPRING] }
+        return w[w[xpbd.SPRINGS] + b * xpbd.SPRING]
+    }
+    if side == 1 { return b }
+    if key >> 60 == POINT_FACE { return w[w[avbd.FACES] + a * avbd.FACE] }
+    return a
+}
+
+// Mark the vertices of all kept contacts.
+fn mark(mut w: vector) {
+    for i in 0..w[avbd.SELF_DUALS + 1] {
+        key = w[w[avbd.SELF_DUALS] + i * avbd.KEPT]
+        a = (key >> 30) & MASK
+        b = key & MASK
+        work = w[xpbd.WORK] + avbd.TOUCHED
+        if key >> 60 == EDGES {
+            for k in 0..2 {
+                w[work + w[w[xpbd.SPRINGS] + a * xpbd.SPRING + k] * avbd.SCRATCH] = 1
+                w[work + w[w[xpbd.SPRINGS] + b * xpbd.SPRING + k] * avbd.SCRATCH] = 1
+            }
+        } else {
+            w[work + b * avbd.SCRATCH] = 1
+            if key >> 60 == POINTS { w[work + a * avbd.SCRATCH] = 1 } else {
+                for c in 0..3 { w[work + w[w[avbd.FACES] + a * avbd.FACE + c] * avbd.SCRATCH] = 1 }
+            }
+        }
+    }
+}
+
+// Cloth that lies on grounded cloth is grounded too. With `quiet`, layers in
+// contact rest only together.
+fn spreadIslands(mut w: vector, quiet: bool) {
+    if w[xpbd.BODIES + 1] < 2 { return }
+    for round in 0..w[xpbd.BODIES + 1] {
+        changed = false
+        for i in 0..w[avbd.SELF_DUALS + 1] {
+            key = w[w[avbd.SELF_DUALS] + i * avbd.KEPT]
+            a = w[avbd.ISLANDS] + w[particleAt(w, sideOf(w, key, 0)) + xpbd.OWNER] * avbd.ISLAND
+            b = w[avbd.ISLANDS] + w[particleAt(w, sideOf(w, key, 1)) + xpbd.OWNER] * avbd.ISLAND
+            if a != b {
+                if w[a + avbd.GROUNDED] != w[b + avbd.GROUNDED] {
+                    w[a + avbd.GROUNDED] = 1
+                    w[b + avbd.GROUNDED] = 1
+                    changed = true
+                }
+                if quiet {
+                    for field in avbd.QUIET..avbd.STOPS + 1 {
+                        if w[a + field] != w[b + field] {
+                            w[a + field] = 0
+                            w[b + field] = 0
+                            changed = true
+                        }
+                    }
+                }
+            }
+        }
+        if !changed { return }
+    }
+}

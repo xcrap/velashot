@@ -1,0 +1,612 @@
+// Cloth whose stretch, bending and contacts are solved together: Augmented
+// Vertex Block Descent (Giles, Diaz and Yuksel, SIGGRAPH 2025). Ports upstream
+// src/sim/avbd/types.blood and builders.blood.
+//
+// Threads run along the UVs, so cloth can be stiffer one way than the other,
+// gives on the bias and locks when sheared too far. Units are metres, kilograms,
+// seconds and newtons.
+//
+//     w = vector()
+//     avbd.world(mut w)
+//     ball = xpbd.sphere(0.2)
+//     xpbd.addCollider(mut w, ball, vec.V3(0.0, 0.2, 0.0), 0.5, 0.6)
+//     silk = xpbd.cloth("silk")
+//     sheet = xpbd.Grid(0.0, 0.5, 0.0, 0.8, 0.8, 32, 32)
+//     body = avbd.addGrid(mut w, sheet, silk, avbd.weave())
+//     avbdsolver.step(mut w, 1.0 / 60.0)
+//     surface = xpbd.mesh(w, body)
+//
+// The world is an `xpbd` world with more lists, so `xpbd` places colliders, pins
+// vertices, reads positions and makes meshes, and `xpbdgauge` measures.
+import num
+import vec
+import xpbd
+import xpbdself
+import xpbdtailor
+
+// ---- layout
+
+// Settings after those of `xpbd`.
+const DEFORM_DAMPING = 128
+const FRICTION_SHARE = 129
+const ALPHA = 130
+const BETA = 131
+const GAMMA = 132
+const CHEBYSHEV = 133
+// Progress.
+const SUBSTEP = 134
+const STALE = 135
+const DUAL_VERTICES = 136
+const DUAL_COLLIDERS = 137
+// Slope and curvature of the energy at the vertex being solved: three words and
+// the six of a symmetric matrix, xx xy xz yy yz zz. BASE is the part without
+// contacts.
+const SUM = 144
+const BASE = 153
+
+// Lists: start, count, capacity.
+const MEMBRANES = 164
+const VERTICES = 167
+const FACES = 170
+const FOLDS = 173
+const SOLID_DUALS = 176
+const FACE_DUALS = 179
+const SELF_DUALS = 182
+const FACE_STARTS = 185
+const FACE_ITEMS = 188
+const FOLD_STARTS = 191
+const FOLD_ITEMS = 194
+const TOUCHES = 197
+const TOUCH_STARTS = 200
+const TOUCH_ITEMS = 203
+const MEETINGS = 206
+const MEETING_STARTS = 209
+const MEETING_ITEMS = 212
+const ISLANDS = 215
+const HEADER = 224
+
+// Membranes, one for each body: stiffness along U and V and between them, shear
+// stiffness, locking angle and stiffness, compression factor, two damping times.
+const MEMBRANE = 9
+
+// Vertices: mass, mass when free, speed before the substep.
+const VERTEX = 5
+const MASS = 0
+const REST_MASS = 1
+const SPEED_BEFORE = 2
+
+// Scratch for each vertex, in the WORK list: goal of the substep, trust radius,
+// whether it touches anything, way out of a solid it began in, two earlier
+// iterates, air drag and lift, place at the start of the step.
+const SCRATCH = 21
+const GOAL = 0
+const TRUST = 3
+const TOUCHED = 4
+const WAY_OUT = 5
+const ITERATE_BEFORE = 8
+const ITERATE = 11
+const AIR_DRAG = 14
+const AIR_LIFT = 15
+const STEP_START = 18
+
+// Faces: three corners, body, two rows of the inverse rest shape, area, its
+// root, then penalty and multiplier along U and V and the strains before.
+const FACE = 17
+const SHAPE = 4
+const AREA = 8
+const ROOT_AREA = 9
+const PENALTY = 10
+const STRAIN_BEFORE = 14
+
+// Folds: edge a b, wings c d, stiffness, damping, friction torque, yield angle,
+// creep, rest angle, angle of the friction slider, angle before.
+const FOLD = 12
+const STIFFNESS = 4
+const REST = 9
+const SLIDER = 10
+const ANGLE_BEFORE = 11
+
+// Multipliers of a contact: normal penalty and force, tangent penalty and force.
+const DUAL = 6
+const FORCE = 1
+const GRIP_PENALTY = 2
+const GRIP_FORCE = 3
+// A vertex against a solid adds whether it is near.
+const SOLID_DUAL = 7
+// Kept contacts: key and multipliers.
+const KEPT = 7
+
+// Faces against solids: three corners, collider, three weights, radius, sliding
+// and static friction, key, multipliers.
+const TOUCH = 17
+const TOUCH_KEY = 10
+const TOUCH_DUAL = 11
+
+// Cloth against cloth: four vertices, their weights, kind, separation, friction,
+// fade, normal, key, multipliers.
+const MEETING = 22
+const WEIGHTS = 4
+const KIND = 8
+const SEPARATION = 9
+const FADE = 11
+const NORMAL = 12
+const MEETING_KEY = 15
+const MEETING_DUAL = 16
+
+// Bodies while stepping: grounded, quiet, may stop, speed at the start, share of
+// gravity felt, work of friction in the folds.
+const ISLAND = 6
+const GROUNDED = 0
+const QUIET = 1
+const STOPS = 2
+const START_SPEED = 3
+const FALLING = 4
+const FOLD_WORK = 5
+
+const LEAST_PENALTY = 20.0
+const MOST_PENALTY = 1.0e9
+// Stands for the angle of a fold without one.
+const NO_ANGLE = 9.0
+
+// How a cloth is woven: weft stiffness over warp stiffness, Poisson ratio, the
+// shear angle where threads jam and the stiffness beyond it, the share of
+// stiffness left under compression, and a hem: its width (0 for none), mass
+// factor and bend compliance factor.
+struct Weave {
+    weft: f64
+    poisson: f64
+    lock: f64
+    lockStiffness: f64
+    compression: f64
+    hem: f64
+    hemMass: f64
+    hemBend: f64
+}
+
+fn weave() -> Weave {
+    return Weave(1.0, 0.25, 0.65, 2000.0, 0.25, 0.0, 2.0, 0.25)
+}
+
+// ---- types.blood: settings
+
+// Empty the vector and write upstream's default settings: 8 substeps, 8
+// iterations, no self-collision. Set those with `xpbd.count` and `xpbd.tune`.
+fn world(mut w: vector) {
+    xpbd.world(mut w)
+    for i in w.len..HEADER { push(mut w, 0) }
+    w[xpbd.SUBSTEPS] = 8
+    w[xpbd.ITERATIONS] = 8
+    w[xpbd.SELF_COLLISION] = 0
+    w[xpbd.TETHERS_STALE] = 1
+    w[ALPHA] = floatBits(0.95)
+    w[BETA] = floatBits(300000.0)
+    w[GAMMA] = floatBits(0.99)
+}
+
+// Set DEFORM_DAMPING (1/s, on top of DAMPING and without slowing drift or spin),
+// FRICTION_SHARE (how much of the bending friction is dry), ALPHA and GAMMA (how
+// much of a contact force and its penalty the next substep keeps), BETA (growth
+// of penalties) or CHEBYSHEV (0 to 0.99, faster convergence).
+fn tune(mut w: vector, field: u64, value: f64) {
+    if field < DEFORM_DAMPING || field > CHEBYSHEV { fail("avbd.tune sets DEFORM_DAMPING, FRICTION_SHARE, ALPHA, BETA, GAMMA or CHEBYSHEV") }
+    x = num.max(value, 0.0)
+    if field == FRICTION_SHARE || field == ALPHA || field == GAMMA { x = num.min(x, 1.0) }
+    if field == CHEBYSHEV { x = num.min(x, 0.99) }
+    if field == BETA && value < 0.0 { x = 1.0e6 }
+    w[field] = floatBits(x)
+}
+
+// ---- builders.blood
+
+fn addGridAt(mut w: vector, g: xpbd.Grid, turn: xpbd.Quat, speed: vec.V3, material: u64[], woven: Weave) -> xpbd.Body {
+    data = xpbd.sheet(g, turn)
+    cols = g.cols
+    if cols == 0 { cols = 1 }
+    return build(mut w, data, speed, material, woven, cols + 1)
+}
+
+fn addGrid(mut w: vector, g: xpbd.Grid, material: u64[], woven: Weave) -> xpbd.Body {
+    return addGridAt(mut w, g, xpbd.still(), xpbd.zero(), material, woven)
+}
+
+// A sheet of nearly equilateral triangles. For exact 60 degrees take
+// rows = depth / (width / cols * 0.866).
+fn addEvenSheet(mut w: vector, g: xpbd.Grid, turn: xpbd.Quat, speed: vec.V3, material: u64[], woven: Weave) -> xpbd.Body {
+    data = xpbdtailor.evenSheet(g, turn)
+    return build(mut w, data, speed, material, woven, 0)
+}
+
+// Any triangle mesh. Its UVs give the directions of the threads. Without UVs
+// they follow the first edge of each triangle.
+fn addCloth(mut w: vector, data: u64[], speed: vec.V3, material: u64[], woven: Weave) -> xpbd.Body {
+    return build(mut w, data, speed, material, woven, 0)
+}
+
+fn within(x: f64, low: f64, high: f64, other: f64) -> f64 {
+    if !xpbd.finite(x) { return other }
+    return num.clamp(x, low, high)
+}
+
+// `stride` is the vertices in a row of a grid, whose diagonals are not threads.
+fn build(mut w: vector, data: u64[], speed: vec.V3, material: u64[], woven: Weave, stride: u64) -> xpbd.Body {
+    n = data[0]
+    corners = 8 + n * 6
+    first = w[xpbd.PARTICLES + 1]
+    id = w[xpbd.BODIES + 1]
+    density = num.max(fromBits(material[xpbd.DENSITY]), 0.0001)
+    radius = num.max(fromBits(material[xpbd.THICKNESS]) * 0.5, 0.0)
+    grip = num.max(fromBits(material[xpbd.CLOTH_FRICTION]), 0.0)
+    launch = xpbd.zero()
+    if xpbd.finite3(speed) { launch = speed }
+
+    masses = array(n)
+    for t in 0..data[1] {
+        a = data[corners + t * 3]
+        b = data[corners + t * 3 + 1]
+        c = data[corners + t * 3 + 2]
+        if a < n && b < n && c < n && a != b && b != c && c != a {
+            area = 0.5 * vec.length(vec.cross(vec.sub(xpbd.meshPoint(data, b), xpbd.meshPoint(data, a)), vec.sub(xpbd.meshPoint(data, c), xpbd.meshPoint(data, a))))
+            if area > 1.0e-12 && xpbd.finite(area) {
+                for k in 0..3 {
+                    corner = data[corners + t * 3 + k]
+                    masses[corner] = floatBits(fromBits(masses[corner]) + area * density / 3.0)
+                }
+            }
+        }
+    }
+    for i in 0..n {
+        p = xpbd.meshPoint(data, i)
+        if !xpbd.finite3(p) { p = xpbd.zero() }
+        at = xpbd.addParticle(mut w, p, launch, fromBits(masses[i]), radius, grip, id)
+        if data[2] != 0 {
+            w[at + xpbd.U] = data[data[2] + i * 2]
+            w[at + xpbd.V] = data[data[2] + i * 2 + 1]
+        }
+        v = xpbd.append(mut w, VERTICES, VERTEX)
+        if fromBits(masses[i]) > 1.0e-12 {
+            w[v + MASS] = masses[i]
+            w[v + REST_MASS] = masses[i]
+        }
+        xpbd.put(mut w, v + SPEED_BEFORE, launch)
+    }
+
+    membrane(mut w, material, woven)
+    m = w[MEMBRANES] + (w[MEMBRANES + 1] - 1) * MEMBRANE
+    ku = floatBits(num.min(fromBits(w[m]), LEAST_PENALTY))
+    kv = floatBits(num.min(fromBits(w[m + 1]), LEAST_PENALTY))
+    seen = wordMap()
+    // Sides seen so far: two ends, far corner, area of the triangle, paired.
+    sides = vector()
+    for f in 0..data[1] {
+        q = corners + f * 3
+        if data[q] < n && data[q + 1] < n && data[q + 2] < n && data[q] != data[q + 1] && data[q + 1] != data[q + 2] && data[q + 2] != data[q] {
+            if face(mut w, first + data[q], first + data[q + 1], first + data[q + 2], id, ku, kv) {
+                own = w[w[FACES] + (w[FACES + 1] - 1) * FACE + AREA]
+                for s in 0..3 {
+                    from = first + data[q + s]
+                    to = first + data[q + (s + 1) % 3]
+                    far = first + data[q + (s + 2) % 3]
+                    key = xpbd.edgeKey(from, to)
+                    if !hasKey(seen, key) {
+                        rest = vec.length(vec.sub(xpbd.position(w, from), xpbd.position(w, to)))
+                        if rest > 1.0e-9 && xpbd.finite(rest) {
+                            loose = 0.0
+                            x = data[q + s]
+                            y = data[q + (s + 1) % 3]
+                            if stride > 0 && x / stride != y / stride && x % stride != y % stride { loose = 1.0 }
+                            xpbd.addSpring(mut w, from, to, rest, loose, 0.0, 0.0)
+                        }
+                        seen[key] = sides.len
+                        push(mut sides, from)
+                        push(mut sides, to)
+                        push(mut sides, far)
+                        push(mut sides, own)
+                        push(mut sides, 0)
+                    } else {
+                        r = seen[key]
+                        if sides[r + 4] == 0 && sides[r + 2] != far {
+                            sides[r + 4] = 1
+                            hinge(mut w, sides[r], sides[r + 1], sides[r + 2], far, fromBits(sides[r + 3]) + fromBits(own), material)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    body = xpbd.addBody(mut w, xpbd.CLOTH, first, num.max(fromBits(material[xpbd.DRAG]), 0.0), num.max(fromBits(material[xpbd.LIFT]), 0.0), 0.0, 0.0)
+    if woven.hem > 0.0 { weighHem(mut w, body, woven.hem, woven.hemMass, woven.hemBend) }
+    w[STALE] = 1
+    return body
+}
+
+fn membrane(mut w: vector, material: u64[], woven: Weave) {
+    stretch = fromBits(material[xpbd.STRETCH])
+    shear = fromBits(material[xpbd.SHEAR])
+    eu = 1.0e9
+    if stretch > 1.0e-9 { eu = 1.0 / stretch }
+    ratio = 1.0
+    if woven.weft > 0.0001 && xpbd.finite(woven.weft) { ratio = woven.weft }
+    ev = num.clamp(eu * ratio, 0.001, 1.0e9)
+    along = num.min(within(woven.poisson, 0.0, 0.49, 0.25), sqrt(0.85 * eu / ev))
+    below = num.max(1.0 - along * along * ev / eu, 0.1)
+    g = 1.0e6
+    if shear > 1.0e-9 { g = 1.0 / shear }
+    m = xpbd.append(mut w, MEMBRANES, MEMBRANE)
+    w[m] = floatBits(eu / below)
+    w[m + 1] = floatBits(ev / below)
+    w[m + 2] = floatBits(along * ev / below)
+    w[m + 3] = floatBits(g)
+    w[m + 4] = floatBits(within(woven.lock, 0.05, 1.45, 0.65))
+    w[m + 5] = floatBits(num.max(within(woven.lockStiffness, 0.0, 1.0e300, 0.0), 0.0))
+    w[m + 6] = floatBits(within(woven.compression, 0.01, 1.0, 0.25))
+    w[m + 7] = floatBits(num.max(fromBits(material[xpbd.STRETCH_DAMPING]), 0.0))
+    w[m + 8] = floatBits(num.max(fromBits(material[xpbd.SHEAR_DAMPING]), 0.0))
+}
+
+fn unitOr(v: vec.V3, other: vec.V3) -> vec.V3 {
+    l = vec.dot(v, v)
+    if l > 1.0e-24 && xpbd.finite(l) { return vec.mul(v, 1.0 / sqrt(l)) }
+    return other
+}
+
+fn across(v: vec.V3, n: vec.V3) -> vec.V3 {
+    return vec.sub(v, vec.mul(n, vec.dot(v, n)))
+}
+
+// cst.blood: a triangle with its rest shape along the threads. Returns false if
+// it has no area.
+fn face(mut w: vector, a: u64, b: u64, c: u64, id: u64, ku: u64, kv: u64) -> bool {
+    pa = xpbd.particle(w, a)
+    pb = xpbd.particle(w, b)
+    pc = xpbd.particle(w, c)
+    e1 = vec.sub(xpbd.get(w, pb), xpbd.get(w, pa))
+    e2 = vec.sub(xpbd.get(w, pc), xpbd.get(w, pa))
+    cross = vec.cross(e1, e2)
+    twice = vec.length(cross)
+    if !(twice > 2.0e-12) || !xpbd.finite(twice) { return false }
+    n = vec.mul(cross, 1.0 / twice)
+    u1 = fromBits(w[pb + xpbd.U]) - fromBits(w[pa + xpbd.U])
+    v1 = fromBits(w[pb + xpbd.V]) - fromBits(w[pa + xpbd.V])
+    u2 = fromBits(w[pc + xpbd.U]) - fromBits(w[pa + xpbd.U])
+    v2 = fromBits(w[pc + xpbd.V]) - fromBits(w[pa + xpbd.V])
+    turn = u1 * v2 - u2 * v1
+    tu = unitOr(e1, vec.V3(1.0, 0.0, 0.0))
+    if num.abs(turn) > 1.0e-10 && xpbd.finite(turn) { tu = unitOr(across(vec.sub(vec.mul(e1, v2 / turn), vec.mul(e2, v1 / turn)), n), tu) }
+    tv = unitOr(vec.cross(n, tu), unitOr(across(e2, tu), vec.V3(0.0, 0.0, 1.0)))
+    d00 = vec.dot(e1, tu)
+    d10 = vec.dot(e1, tv)
+    d01 = vec.dot(e2, tu)
+    d11 = vec.dot(e2, tv)
+    whole = d00 * d11 - d01 * d10
+    if !(num.abs(whole) > 2.0e-12) || !xpbd.finite(whole) { return false }
+    xpbd.addTriangle(mut w, a, b, c, id, 1)
+    f = xpbd.append(mut w, FACES, FACE)
+    w[f] = a
+    w[f + 1] = b
+    w[f + 2] = c
+    w[f + 3] = id
+    w[f + SHAPE] = floatBits(d11 / whole)
+    w[f + SHAPE + 1] = floatBits(0.0 - d01 / whole)
+    w[f + SHAPE + 2] = floatBits(0.0 - d10 / whole)
+    w[f + SHAPE + 3] = floatBits(d00 / whole)
+    w[f + AREA] = floatBits(0.5 * num.abs(whole))
+    w[f + ROOT_AREA] = floatBits(sqrt(0.5 * num.abs(whole)))
+    w[f + PENALTY] = ku
+    w[f + PENALTY + 2] = kv
+    return true
+}
+
+fn hinge(mut w: vector, a: u64, b: u64, c: u64, d: u64, area: f64, material: u64[]) {
+    edge = vec.sub(xpbd.position(w, b), xpbd.position(w, a))
+    e2 = vec.dot(edge, edge)
+    if !(e2 > 1.0e-14) { return }
+    rest = angle(w, a, b, c, d)
+    if rest == NO_ANGLE { rest = 0.0 }
+    compliance = num.max(fromBits(material[xpbd.BEND]), 0.0)
+    f = xpbd.append(mut w, FOLDS, FOLD)
+    w[f] = a
+    w[f + 1] = b
+    w[f + 2] = c
+    w[f + 3] = d
+    if compliance > 1.0e-12 && area > 1.0e-14 { w[f + STIFFNESS] = floatBits(3.0 * e2 / (compliance * area)) }
+    w[f + STIFFNESS + 1] = floatBits(num.max(fromBits(material[xpbd.BEND_DAMPING]), 0.0))
+    w[f + STIFFNESS + 2] = floatBits(0.5 * num.max(fromBits(material[xpbd.HYSTERESIS]), 0.0) * sqrt(e2))
+    w[f + STIFFNESS + 3] = floatBits(num.max(fromBits(material[xpbd.YIELD]), 0.0))
+    w[f + STIFFNESS + 4] = floatBits(num.max(fromBits(material[xpbd.CREEP]), 0.0))
+    w[f + REST] = floatBits(rest)
+    w[f + SLIDER] = floatBits(rest)
+}
+
+// Signed angle of a fold from -pi to pi, or NO_ANGLE if a side has no area.
+fn angle(w: vector, a: u64, b: u64, c: u64, d: u64) -> f64 {
+    base = w[xpbd.PARTICLES]
+    p = xpbd.get(w, base + a * xpbd.PARTICLE)
+    e = vec.sub(xpbd.get(w, base + b * xpbd.PARTICLE), p)
+    e2 = vec.dot(e, e)
+    if !(e2 > 1.0e-18) || !xpbd.finite(e2) { return NO_ANGLE }
+    ec = vec.sub(xpbd.get(w, base + c * xpbd.PARTICLE), p)
+    ed = vec.sub(xpbd.get(w, base + d * xpbd.PARTICLE), p)
+    n0 = vec.cross(e, ec)
+    n1 = vec.cross(ed, e)
+    l0 = vec.dot(n0, n0)
+    l1 = vec.dot(n1, n1)
+    if !(l0 > 1.0e-32) || !(l1 > 1.0e-32) { return NO_ANGLE }
+    inverse = 1.0 / sqrt(l0 * l1)
+    phi = bent(vec.dot(n1, ec) * sqrt(e2) * inverse, vec.dot(n0, n1) * inverse)
+    if !xpbd.finite(phi) { return NO_ANGLE }
+    return phi
+}
+
+// The angle with this sine and cosine. Small ones come from a series, which is
+// off by less than 2e-7.
+fn bent(sine: f64, cosine: f64) -> f64 {
+    if cosine > 0.0 && sine > -0.25 && sine < 0.25 {
+        q = sine * sine
+        return sine * (1.0 + q * (0.16666666666666666 + q * (0.075 + q * 0.044642857142857144)))
+    }
+    return num.atan2(sine, cosine)
+}
+
+// Make the border of a cloth heavier and its folds stiffer.
+fn weighHem(mut w: vector, body: xpbd.Body, width: f64, mass: f64, bend: f64) {
+    if !(width > 0.0) || !xpbd.finite(width) { return }
+    points = vector()
+    for i in 0..body.count { vec.append(mut points, xpbd.position(w, body.first + i)) }
+    corners = vector()
+    for t in 0..w[FACES + 1] {
+        f = w[FACES] + t * FACE
+        if w[f + 3] == body.id {
+            for k in 0..3 { push(mut corners, w[f + k] - body.first) }
+        }
+    }
+    edge = xpbdtailor.border(body.count, corners)
+    away = xpbdtailor.reach(body.count, points, corners, edge, width)
+    if mass > 0.0 && xpbd.finite(mass) {
+        for v in 0..body.count {
+            if fromBits(away[v]) <= width {
+                p = xpbd.particle(w, body.first + v)
+                m = w[VERTICES] + (body.first + v) * VERTEX
+                w[m + MASS] = floatBits(fromBits(w[m + MASS]) * mass)
+                w[m + REST_MASS] = floatBits(fromBits(w[m + REST_MASS]) * mass)
+                w[p + xpbd.INVERSE_MASS] = floatBits(fromBits(w[p + xpbd.INVERSE_MASS]) / mass)
+                w[p + xpbd.REST_INVERSE_MASS] = floatBits(fromBits(w[p + xpbd.REST_INVERSE_MASS]) / mass)
+            }
+        }
+    }
+    if bend > 0.0 && xpbd.finite(bend) {
+        for b in 0..w[FOLDS + 1] {
+            h = w[FOLDS] + b * FOLD
+            if w[h] >= body.first && w[h] < body.first + body.count {
+                if fromBits(away[w[h] - body.first]) <= width && fromBits(away[w[h + 1] - body.first]) <= width { w[h + STIFFNESS] = floatBits(fromBits(w[h + STIFFNESS]) / bend) }
+            }
+        }
+    }
+}
+
+// List the faces and folds at every vertex. An item is the element times four
+// plus the corner.
+fn incident(mut w: vector, starts: u64, items: u64, list: u64, size: u64, corners: u64) {
+    n = w[xpbd.PARTICLES + 1]
+    xpbd.zeroed(mut w, starts, 1, n + 2)
+    xpbd.zeroed(mut w, items, 1, w[list + 1] * corners)
+    heads = w[starts] + 1
+    for i in 0..w[list + 1] {
+        for k in 0..corners {
+            h = heads + w[w[list] + i * size + k]
+            w[h] = w[h] + 1
+        }
+    }
+    sum = 0
+    for v in 0..n + 1 {
+        count = w[heads + v]
+        w[heads + v] = sum
+        sum = sum + count
+    }
+    // Each head ends on the start of the next vertex.
+    for j in 0..w[list + 1] {
+        for c in 0..corners {
+            q = heads + w[w[list] + j * size + c]
+            w[w[items] + w[q]] = j * 4 + c
+            w[q] = w[q] + 1
+        }
+    }
+}
+
+// Bring the lists that depend on the parts of the world up to date.
+fn link(mut w: vector) {
+    n = w[xpbd.PARTICLES + 1]
+    if w[VERTICES + 1] != n || w[FACES + 1] != w[xpbd.TRIANGLES + 1] { fail("an avbd world holds only cloth added with avbd") }
+    nc = w[xpbd.COLLIDERS + 1]
+    if w[DUAL_VERTICES] != n || w[DUAL_COLLIDERS] != nc {
+        old = vector()
+        for k in 0..w[SOLID_DUALS + 1] * SOLID_DUAL { push(mut old, w[w[SOLID_DUALS] + k]) }
+        xpbd.zeroed(mut w, SOLID_DUALS, SOLID_DUAL, n * nc)
+        for i in 0..n * nc {
+            to = w[SOLID_DUALS] + i * SOLID_DUAL
+            if i / nc < w[DUAL_VERTICES] && i % nc < w[DUAL_COLLIDERS] {
+                from = (i / nc * w[DUAL_COLLIDERS] + i % nc) * SOLID_DUAL
+                for q in 0..SOLID_DUAL { w[to + q] = old[from + q] }
+            } else {
+                rest(mut w, to)
+            }
+        }
+        w[DUAL_VERTICES] = n
+        w[DUAL_COLLIDERS] = nc
+    }
+    for v in 0..n {
+        m = w[VERTICES] + v * VERTEX
+        w[m + MASS] = 0
+        if fromBits(w[w[xpbd.PARTICLES] + v * xpbd.PARTICLE + xpbd.INVERSE_MASS]) > 0.0 { w[m + MASS] = w[m + REST_MASS] }
+    }
+    if w[STALE] == 0 && (w[xpbd.SELF_COLLISION] == 0 || w[xpbd.ADJACENCY_STALE] == 0) { return }
+    incident(mut w, FACE_STARTS, FACE_ITEMS, FACES, FACE, 3)
+    incident(mut w, FOLD_STARTS, FOLD_ITEMS, FOLDS, FOLD, 4)
+    if w[xpbd.SELF_COLLISION] != 0 {
+        xpbdself.link(mut w)
+        w[xpbd.ADJACENCY_STALE] = 0
+    }
+    w[STALE] = 0
+}
+
+// Multipliers of a contact that does not touch.
+fn rest(mut w: vector, dual: u64) {
+    for k in 0..DUAL { w[dual + k] = 0 }
+    w[dual] = floatBits(LEAST_PENALTY)
+    w[dual + GRIP_PENALTY] = floatBits(LEAST_PENALTY)
+}
+
+fn massOf(w: vector, vertex: u64) -> f64 {
+    return fromBits(w[w[VERTICES] + vertex * VERTEX + MASS])
+}
+
+// Add `s` times the square of a direction to the curvature.
+fn outer(mut w: vector, n: vec.V3, s: f64) {
+    w[SUM + 3] = floatBits(fromBits(w[SUM + 3]) + s * n.x * n.x)
+    w[SUM + 4] = floatBits(fromBits(w[SUM + 4]) + s * n.x * n.y)
+    w[SUM + 5] = floatBits(fromBits(w[SUM + 5]) + s * n.x * n.z)
+    w[SUM + 6] = floatBits(fromBits(w[SUM + 6]) + s * n.y * n.y)
+    w[SUM + 7] = floatBits(fromBits(w[SUM + 7]) + s * n.y * n.z)
+    w[SUM + 8] = floatBits(fromBits(w[SUM + 8]) + s * n.z * n.z)
+}
+
+fn diagonal(mut w: vector, s: f64) {
+    w[SUM + 3] = floatBits(fromBits(w[SUM + 3]) + s)
+    w[SUM + 6] = floatBits(fromBits(w[SUM + 6]) + s)
+    w[SUM + 8] = floatBits(fromBits(w[SUM + 8]) + s)
+}
+
+fn pull(mut w: vector, n: vec.V3, s: f64) {
+    w[SUM] = floatBits(fromBits(w[SUM]) + n.x * s)
+    w[SUM + 1] = floatBits(fromBits(w[SUM + 1]) + n.y * s)
+    w[SUM + 2] = floatBits(fromBits(w[SUM + 2]) + n.z * s)
+}
+
+fn pivot(x: f64, least: f64) -> f64 {
+    if x > least && xpbd.finite(x) { return x }
+    return least
+}
+
+// Solve curvature * x = right by LDL^T. Never fails: a result that is not finite
+// becomes zero.
+fn solve(w: vector, right: vec.V3) -> vec.V3 {
+    xx = fromBits(w[SUM + 3])
+    xy = fromBits(w[SUM + 4])
+    xz = fromBits(w[SUM + 5])
+    yy = fromBits(w[SUM + 6])
+    yz = fromBits(w[SUM + 7])
+    zz = fromBits(w[SUM + 8])
+    least = num.max(1.0e-18, 1.0e-12 * num.max(num.abs(xx), num.max(num.abs(yy), num.abs(zz))))
+    if !xpbd.finite(least) { return xpbd.zero() }
+    d0 = pivot(xx, least)
+    l10 = xy / d0
+    l20 = xz / d0
+    d1 = pivot(yy - l10 * l10 * d0, least)
+    l21 = (yz - l20 * l10 * d0) / d1
+    d2 = pivot(zz - l20 * l20 * d0 - l21 * l21 * d1, least)
+    y1 = right.y - l10 * right.x
+    z = (right.z - l20 * right.x - l21 * y1) / d2
+    y = y1 / d1 - l21 * z
+    x = right.x / d0 - l10 * y - l20 * z
+    if xpbd.finite3(vec.V3(x, y, z)) { return vec.V3(x, y, z) }
+    return xpbd.zero()
+}

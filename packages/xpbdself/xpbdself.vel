@@ -1,0 +1,1021 @@
+// Self-collision of an `xpbd` world: vertices against vertices, then for cloth
+// vertices against triangles and edges against edges. Every pass walks a
+// counting-sort grid in a fixed order, so results do not depend on hashing.
+// Ports upstream src/sim/xpbd/self_collision.blood and
+// self_collision_edge.blood.
+//
+// Vertices that share an edge or a neighbour never collide, so cloth at rest
+// does not push itself apart.
+import num
+import vec
+import xpbd
+import xpbdcontact
+
+const MOST_CELLS = 256
+const MOST_SCANNED = 2048
+
+const EDGE = 9
+const BOX = 2
+const PLACE = 8
+const FAR = 0xFFFFFFFFFFFFFFFF
+
+// ---- self_collision.blood: grid
+
+// Cell numbers start at 2^20 below zero, so they are never negative.
+fn cell(v: f64, perCell: f64) -> u64 {
+    x = v * perCell
+    if !(x > -1000000.0) { x = -1000000.0 }
+    if x > 1000000.0 { x = 1000000.0 }
+    return u64(x + 1048576.0)
+}
+
+fn packed(x: u64, y: u64, z: u64) -> u64 {
+    return (x << 42) | (y << 21) | z
+}
+
+fn bucket(key: u64, mask: u64) -> u64 {
+    return (((key >> 42) * 92837111) ^ (((key >> 21) & 0x1FFFFF) * 689287499) ^ ((key & 0x1FFFFF) * 283923481)) & mask
+}
+
+fn tableSize(n: u64) -> u64 {
+    size = 64
+    while size < n * 2 && size < 65536 { size = size * 2 }
+    return size
+}
+
+// Sort the items whose cell is known into buckets. HEADS holds one more entry
+// than there are buckets.
+fn fileCells(mut w: vector, n: u64, first: u64, stride: u64) {
+    size = tableSize(n)
+    xpbd.zeroed(mut w, xpbd.HEADS, 1, size + 2)
+    heads = w[xpbd.HEADS] + 1
+    items = 0
+    for i in 0..n {
+        key = w[first + i * stride]
+        if key != FAR {
+            b = heads + bucket(key, size - 1)
+            w[b] = w[b] + 1
+            items = items + 1
+        }
+    }
+    sum = 0
+    for h in 0..size + 1 {
+        count = w[heads + h]
+        w[heads + h] = sum
+        sum = sum + count
+    }
+    w[xpbd.SLOTS + 1] = 0
+    xpbd.reserve(mut w, xpbd.SLOTS, 1, items)
+    w[xpbd.SLOTS + 1] = items
+    slots = w[xpbd.SLOTS]
+    // Filling a bucket moves its head to the next one, which is why the heads
+    // are read one entry earlier afterwards.
+    for j in 0..n {
+        own = w[first + j * stride]
+        if own != FAR {
+            c = heads + bucket(own, size - 1)
+            w[slots + w[c]] = j
+            w[c] = w[c] + 1
+        }
+    }
+}
+
+fn isCloth(w: vector, p: u64) -> bool {
+    return w[w[xpbd.BODIES] + w[p + xpbd.OWNER] * xpbd.BODY] == xpbd.CLOTH
+}
+
+fn fileParticles(mut w: vector, size: f64, clothOnly: bool) {
+    n = w[xpbd.PARTICLES + 1]
+    w[xpbd.CELLS + 1] = 0
+    xpbd.reserve(mut w, xpbd.CELLS, 1, n)
+    w[xpbd.CELLS + 1] = n
+    cells = w[xpbd.CELLS]
+    per = 1.0 / size
+    for i in 0..n {
+        p = w[xpbd.PARTICLES] + i * xpbd.PARTICLE
+        w[cells + i] = FAR
+        if fromBits(w[p + xpbd.RADIUS]) > 0.0 && (!clothOnly || isCloth(w, p)) {
+            w[cells + i] = packed(cell(fromBits(w[p]), per), cell(fromBits(w[p + 1]), per), cell(fromBits(w[p + 2]), per))
+        }
+    }
+    fileCells(mut w, n, cells, 1)
+}
+
+// ---- self_collision.blood: neighbours
+
+// Sorted neighbours of every vertex, and the edges of all cloth triangles.
+fn link(mut w: vector) {
+    n = w[xpbd.PARTICLES + 1]
+    xpbd.zeroed(mut w, xpbd.RING_STARTS, 1, n + 2)
+    starts = w[xpbd.RING_STARTS] + 1
+    total = 0
+    for i in 0..w[xpbd.SPRINGS + 1] {
+        s = w[xpbd.SPRINGS] + i * xpbd.SPRING
+        if w[s + 6] != 0 {
+            w[starts + w[s]] = w[starts + w[s]] + 1
+            w[starts + w[s + 1]] = w[starts + w[s + 1]] + 1
+            total = total + 2
+        }
+    }
+    sum = 0
+    for h in 0..n + 1 {
+        count = w[starts + h]
+        w[starts + h] = sum
+        sum = sum + count
+    }
+    xpbd.zeroed(mut w, xpbd.RING, 1, total)
+    starts = w[xpbd.RING_STARTS] + 1
+    ring = w[xpbd.RING]
+    for j in 0..w[xpbd.SPRINGS + 1] {
+        t = w[xpbd.SPRINGS] + j * xpbd.SPRING
+        if w[t + 6] != 0 {
+            for side in 0..2 {
+                here = starts + w[t + side]
+                w[ring + w[here]] = w[t + 1 - side]
+                w[here] = w[here] + 1
+            }
+        }
+    }
+    for v in 0..n {
+        low = w[starts + v - 1]
+        for k in low + 1..w[starts + v] {
+            value = w[ring + k]
+            at = k
+            while at > low && w[ring + at - 1] > value {
+                w[ring + at] = w[ring + at - 1]
+                at = at - 1
+            }
+            w[ring + at] = value
+        }
+    }
+
+    keys = vector(w[xpbd.TRIANGLES + 1] * 3)
+    for f in 0..w[xpbd.TRIANGLES + 1] {
+        r = w[xpbd.TRIANGLES] + f * xpbd.TRIANGLE
+        if w[w[xpbd.BODIES] + w[r + 3] * xpbd.BODY] == xpbd.CLOTH {
+            push(mut keys, xpbd.edgeKey(w[r], w[r + 1]))
+            push(mut keys, xpbd.edgeKey(w[r + 1], w[r + 2]))
+            push(mut keys, xpbd.edgeKey(w[r + 2], w[r]))
+        }
+    }
+    sort(mut keys)
+    w[xpbd.EDGES + 1] = 0
+    last = FAR
+    for key in keys {
+        if key != last {
+            e = xpbd.append(mut w, xpbd.EDGES, EDGE)
+            w[e] = key >> 32
+            w[e + 1] = key & 0xFFFFFFFF
+        }
+        last = key
+    }
+    w[xpbd.ADJACENCY_STALE] = 0
+}
+
+// Whether two vertices of one body share an edge or a neighbour.
+fn near(w: vector, i: u64, j: u64) -> bool {
+    base = w[xpbd.PARTICLES] + xpbd.OWNER
+    if w[base + i * xpbd.PARTICLE] != w[base + j * xpbd.PARTICLE] { return false }
+    starts = w[xpbd.RING_STARTS]
+    ring = w[xpbd.RING]
+    a = ring + w[starts + i]
+    aEnd = ring + w[starts + i + 1]
+    b = ring + w[starts + j]
+    bEnd = ring + w[starts + j + 1]
+    while a < aEnd {
+        x = w[a]
+        if x == j { return true }
+        while b < bEnd && w[b] < x { b = b + 1 }
+        if b < bEnd && w[b] == x { return true }
+        a = a + 1
+    }
+    return false
+}
+
+// ---- self_collision.blood: response
+
+// Whether a push would drive a point into a solid it nearly touches.
+fn blocked(w: vector, p: vec.V3, radius: f64, margin: f64, way: vec.V3) -> bool {
+    for i in 0..w[xpbd.COLLIDERS + 1] {
+        c = w[xpbd.COLLIDERS] + i * xpbd.COLLIDER_WORDS
+        f = xpbdcontact.surface(w, c, xpbdcontact.inside(w, c, p))
+        if f.d <= radius + margin {
+            n = xpbd.rotate(xpbdcontact.turnOf(w, c), vec.V3(f.ex, f.ey, f.ez))
+            if vec.dot(n, way) < -0.25 { return true }
+        }
+    }
+    return false
+}
+
+// Inverse mass against a push, zero for a vertex that rests on a solid in its way.
+fn answer(w: vector, p: u64, margin: f64, way: vec.V3) -> f64 {
+    inverse = fromBits(w[p + xpbd.INVERSE_MASS])
+    if inverse > 0.0 {
+        i = (p - w[xpbd.PARTICLES]) / xpbd.PARTICLE
+        if vec.dot(xpbd.get(w, w[xpbd.WORK] + i * xpbd.SCRATCH + xpbd.SUPPORT), way) < -0.25 { return 0.0 }
+        if w[xpbd.COLLIDERS + 1] > 0 {
+            if blocked(w, xpbd.get(w, p), fromBits(w[p + xpbd.RADIUS]), margin, way) { return 0.0 }
+        }
+    }
+    return inverse
+}
+
+fn meet(mut w: vector, slot: u64, p: u64, weight: f64) {
+    w[xpbd.MEETING + slot] = p
+    w[xpbd.MEETING + 4 + slot] = floatBits(weight)
+}
+
+fn weighted(w: vector, field: u64, from: u64, to: u64) -> vec.V3 {
+    sum = xpbd.zero()
+    for i in from..to { sum = vec.add(sum, vec.mul(xpbd.get(w, w[xpbd.MEETING + i] + field), fromBits(w[xpbd.MEETING + 4 + i]))) }
+    return sum
+}
+
+fn average(w: vector, field: u64, from: u64, to: u64) -> f64 {
+    sum = 0.0
+    for i in from..to { sum = sum + num.max(fromBits(w[w[xpbd.MEETING + i] + field]), 0.0) * fromBits(w[xpbd.MEETING + 4 + i]) }
+    return sum
+}
+
+const FREE = 0
+const COUNTED = 1
+const CAPPED = 2
+
+// Push the first `split` particles of the meeting back along the normal and the
+// rest forward, stop their approach and rub them. COUNTED notes how far each
+// vertex was pushed; CAPPED lets the last vertex move no further than `most` in
+// one substep, so that a fan of triangles cannot puff it out.
+fn part(mut w: vector, split: u64, count: u64, n: vec.V3, pen: f64, h: f64, kind: u64, most: f64) -> bool {
+    m = xpbd.MEETING
+    margin = pen + 1.0e-4
+    sum = 0.0
+    for side in 0..2 {
+        from = 0
+        to = split
+        way = vec.V3(0.0 - n.x, 0.0 - n.y, 0.0 - n.z)
+        if side == 1 {
+            from = split
+            to = count
+            way = n
+        }
+        stuck = false
+        if to - from > 1 && w[xpbd.COLLIDERS + 1] > 0 {
+            stuck = blocked(w, weighted(w, 0, from, to), average(w, xpbd.RADIUS, from, to), margin, way)
+            if !stuck {
+                middle = xpbd.zero()
+                radius = 0.0
+                share = 1.0 / f64(to - from)
+                for i in from..to {
+                    middle = vec.add(middle, vec.mul(xpbd.get(w, w[m + i]), share))
+                    radius = radius + fromBits(w[w[m + i] + xpbd.RADIUS]) * share
+                }
+                stuck = blocked(w, middle, radius, margin, way)
+            }
+        }
+        for j in from..to {
+            inverse = 0.0
+            if !stuck { inverse = answer(w, w[m + j], margin, way) }
+            w[m + 8 + j] = floatBits(inverse)
+            sum = sum + inverse * fromBits(w[m + 4 + j]) * fromBits(w[m + 4 + j])
+        }
+    }
+    if !(sum > 1.0e-18) {
+        sum = 0.0
+        for k in 0..count {
+            w[m + 8 + k] = w[w[m + k] + xpbd.INVERSE_MASS]
+            sum = sum + fromBits(w[m + 8 + k]) * fromBits(w[m + 4 + k]) * fromBits(w[m + 4 + k])
+        }
+    }
+    if !(sum > 1.0e-18) || !xpbd.finite(sum) { return false }
+    strongest = 0.0
+    for q in 0..count {
+        gain = fromBits(w[m + 8 + q]) * fromBits(w[m + 4 + q]) / sum
+        w[m + 8 + q] = floatBits(gain)
+        strongest = num.max(strongest, gain)
+    }
+    if strongest > xpbdcontact.MOST_GAIN {
+        for r in 0..count { w[m + 8 + r] = floatBits(fromBits(w[m + 8 + r]) * xpbdcontact.MOST_GAIN / strongest) }
+    }
+
+    deep = pen
+    last = (w[m + count - 1] - w[xpbd.PARTICLES]) / xpbd.PARTICLE
+    if kind == CAPPED && fromBits(w[m + 7 + count]) > 1.0e-4 {
+        left = num.max(most - fromBits(w[w[xpbd.WORK] + last * xpbd.SCRATCH + xpbd.PUSHED]), 0.0)
+        deep = num.min(pen, left / fromBits(w[m + 7 + count]))
+    }
+    shift = vec.mul(n, deep)
+    change = xpbd.zero()
+    v = vec.sub(weighted(w, xpbd.VELOCITY, split, count), weighted(w, xpbd.VELOCITY, 0, split))
+    vn = vec.dot(v, n)
+    if vn < 0.0 {
+        change = vec.mul(n, 0.0 - vn)
+        setting = fromBits(w[xpbd.SELF_FRICTION])
+        if setting > 0.0 {
+            grip = sqrt(average(w, xpbd.GRIP, 0, split) * average(w, xpbd.GRIP, split, count))
+            // 0.25 is the default setting and leaves the materials as they are.
+            mu = num.min(grip * (setting / 0.25), 2.0)
+            t = vec.sub(v, vec.mul(n, vn))
+            l = vec.length(t)
+            if mu > 0.0 && l > 1.0e-9 {
+                if l > 0.0 - mu * vn { t = vec.mul(t, 0.0 - mu * vn / l) }
+                change = vec.sub(change, t)
+                shift = vec.sub(shift, vec.mul(t, h))
+            }
+        }
+    }
+    if !(deep > 0.0) && !(vn < 0.0) { return false }
+    if !xpbd.finite3(shift) || !xpbd.finite3(change) { return false }
+    for u in 0..count {
+        scale = fromBits(w[m + 8 + u])
+        p = w[m + u]
+        if scale > 0.0 {
+            if kind == COUNTED || kind == CAPPED && u + 1 == count {
+                used = w[xpbd.WORK] + (p - w[xpbd.PARTICLES]) / xpbd.PARTICLE * xpbd.SCRATCH + xpbd.PUSHED
+                w[used] = floatBits(fromBits(w[used]) + deep * scale)
+            }
+            if u < split { scale = 0.0 - scale }
+            xpbd.put(mut w, p, vec.add(xpbd.get(w, p), vec.mul(shift, scale)))
+            xpbd.put(mut w, p + xpbd.VELOCITY, vec.add(xpbd.get(w, p + xpbd.VELOCITY), vec.mul(change, scale)))
+        }
+    }
+    return true
+}
+
+// ---- self_collision.blood: vertices against vertices
+
+fn vertices(mut w: vector, widest: f64, h: f64) -> u64 {
+    fileParticles(mut w, num.max(2.0 * widest, 1.0e-4), false)
+    hits = 0
+    heads = w[xpbd.HEADS]
+    mask = w[xpbd.HEADS + 1] - 3
+    slots = w[xpbd.SLOTS]
+    cells = w[xpbd.CELLS]
+    base = w[xpbd.PARTICLES]
+    for i in 0..w[xpbd.PARTICLES + 1] {
+        own = w[cells + i]
+        if own != FAR {
+            p = base + i * xpbd.PARTICLE
+            for k in 0..27 {
+                key = own - 0x40000200001 + ((k / 9) << 42) + ((k / 3 % 3) << 21) + k % 3
+                b = heads + bucket(key, mask)
+                for e in w[b]..w[b + 1] {
+                    j = w[slots + e]
+                    if j > i && w[cells + j] == key {
+                        if pair(mut w, i, j, p, base + j * xpbd.PARTICLE, h) { hits = hits + 1 }
+                    }
+                }
+            }
+        }
+    }
+    return hits
+}
+
+fn pair(mut w: vector, i: u64, j: u64, p: u64, q: u64, h: f64) -> bool {
+    x = fromBits(w[q]) - fromBits(w[p])
+    y = fromBits(w[q + 1]) - fromBits(w[p + 1])
+    z = fromBits(w[q + 2]) - fromBits(w[p + 2])
+    d2 = x * x + y * y + z * z
+    reach = fromBits(w[p + xpbd.RADIUS]) + fromBits(w[q + xpbd.RADIUS])
+    if !(d2 < reach * reach) { return false }
+    if !(fromBits(w[p + xpbd.INVERSE_MASS]) + fromBits(w[q + xpbd.INVERSE_MASS]) > 0.0) { return false }
+    if near(w, i, j) { return false }
+    now = vec.V3(x, y, z)
+    before = vec.sub(xpbd.get(w, q + xpbd.BEFORE), xpbd.get(w, p + xpbd.BEFORE))
+    b2 = vec.dot(before, before)
+    n = vec.V3(0.0, 1.0, 0.0)
+    pen = reach - sqrt(d2)
+    if vec.dot(now, before) < 0.0 && b2 > 1.0e-14 {
+        // They passed each other within the substep: go back.
+        n = vec.mul(before, 1.0 / sqrt(b2))
+        pen = reach - vec.dot(now, n)
+    } else if d2 > 1.0e-14 {
+        n = vec.mul(now, 1.0 / sqrt(d2))
+    }
+    meet(mut w, 0, p, 1.0)
+    meet(mut w, 1, q, 1.0)
+    return part(mut w, 1, 2, n, pen, h, COUNTED, 0.0)
+}
+
+// ---- self_collision.blood: vertices against triangles
+
+struct Query {
+    pad: f64
+    swept: f64
+    base: f64
+    perCell: f64
+    reach: f64
+    h: f64
+}
+
+fn vertexTriangles(mut w: vector, widest: f64, h: f64) -> u64 {
+    base = w[xpbd.PARTICLES]
+    total = 0.0
+    sides = 0
+    for t in 0..w[xpbd.TRIANGLES + 1] {
+        s = w[xpbd.TRIANGLES] + t * xpbd.TRIANGLE
+        if w[w[xpbd.BODIES] + w[s + 3] * xpbd.BODY] == xpbd.CLOTH {
+            a = xpbd.get(w, base + w[s] * xpbd.PARTICLE)
+            b = xpbd.get(w, base + w[s + 1] * xpbd.PARTICLE)
+            c = xpbd.get(w, base + w[s + 2] * xpbd.PARTICLE)
+            total = total + vec.length(vec.sub(b, a)) + vec.length(vec.sub(c, b)) + vec.length(vec.sub(a, c))
+            sides = sides + 3
+        }
+    }
+    if sides == 0 { return 0 }
+    furthest = 0.0
+    for i in 0..w[xpbd.PARTICLES + 1] {
+        p = base + i * xpbd.PARTICLE
+        if fromBits(w[p + xpbd.RADIUS]) > 0.0 {
+            if isCloth(w, p) { furthest = num.max(furthest, travelled(w, p)) }
+        }
+    }
+    smallest = num.max(num.max(total / f64(sides) * 1.25, 2.0 * widest), 1.0e-4)
+    size = num.max(smallest, num.min(furthest, smallest * 4.0))
+    least = num.max(2.0 * widest, num.min(4.0 * widest, size * 0.5))
+    fileParticles(mut w, size, true)
+    filed = w[xpbd.SLOTS + 1]
+    if filed == 0 { return 0 }
+    swept = furthest + 2.0 * widest
+    pad = num.max(least, num.min(swept, size * 2.0))
+    if filed <= MOST_SCANNED { pad = num.max(least, swept) }
+    // On large meshes the grid query is clipped, so vertices that outrun it are
+    // tested against every triangle.
+    w[xpbd.FAST + 1] = 0
+    if swept > pad {
+        for e in 0..filed {
+            v = w[w[xpbd.SLOTS] + e]
+            if travelled(w, base + v * xpbd.PARTICLE) > pad - 2.0 * widest {
+                f = xpbd.append(mut w, xpbd.FAST, 1)
+                w[f] = v
+            }
+        }
+    }
+    q = Query(pad, swept, least, 1.0 / size, 2.0 * furthest + 6.0 * widest, h)
+    hits = 0
+    for r in 0..w[xpbd.TRIANGLES + 1] {
+        at = w[xpbd.TRIANGLES] + r * xpbd.TRIANGLE
+        if w[w[xpbd.BODIES] + w[at + 3] * xpbd.BODY] == xpbd.CLOTH { hits = hits + aroundTriangle(mut w, at, q) }
+    }
+    return hits
+}
+
+fn travelled(w: vector, p: u64) -> f64 {
+    x = fromBits(w[p]) - fromBits(w[p + 3])
+    y = fromBits(w[p + 1]) - fromBits(w[p + 4])
+    z = fromBits(w[p + 2]) - fromBits(w[p + 5])
+    return sqrt(x * x + y * y + z * z)
+}
+
+fn aroundTriangle(mut w: vector, s: u64, q: Query) -> u64 {
+    base = w[xpbd.PARTICLES]
+    a = base + w[s] * xpbd.PARTICLE
+    b = base + w[s + 1] * xpbd.PARTICLE
+    c = base + w[s + 2] * xpbd.PARTICLE
+    now0 = lowest(w, a, b, c, 0)
+    now1 = highest(w, a, b, c, 0)
+    was0 = lowest(w, a, b, c, 3)
+    was1 = highest(w, a, b, c, 3)
+    low = vec.V3(num.min(now0.x, was0.x), num.min(now0.y, was0.y), num.min(now0.z, was0.z))
+    high = vec.V3(num.max(now1.x, was1.x), num.max(now1.y, was1.y), num.max(now1.z, was1.z))
+    x0 = cell(low.x - q.pad, q.perCell)
+    x1 = cell(high.x + q.pad, q.perCell)
+    y0 = cell(low.y - q.pad, q.perCell)
+    y1 = cell(high.y + q.pad, q.perCell)
+    z0 = cell(low.z - q.pad, q.perCell)
+    z1 = cell(high.z + q.pad, q.perCell)
+    cells = (x1 - x0 + 1) * (y1 - y0 + 1) * (z1 - z0 + 1)
+    filed = w[xpbd.SLOTS + 1]
+    if cells > MOST_CELLS && (filed <= MOST_SCANNED || filed <= cells) {
+        return scan(mut w, xpbd.SLOTS, s, low, high, q)
+    }
+    if cells > MOST_CELLS {
+        // A huge mesh with a long sweep: look around the current pose only.
+        x0 = cell(now0.x - q.base, q.perCell)
+        x1 = cell(now1.x + q.base, q.perCell)
+        y0 = cell(now0.y - q.base, q.perCell)
+        y1 = cell(now1.y + q.base, q.perCell)
+        z0 = cell(now0.z - q.base, q.perCell)
+        z1 = cell(now1.z + q.base, q.perCell)
+        if (x1 - x0 + 1) * (y1 - y0 + 1) * (z1 - z0 + 1) > MOST_SCANNED { return scan(mut w, xpbd.SLOTS, s, low, high, q) }
+    }
+    heads = w[xpbd.HEADS]
+    mask = w[xpbd.HEADS + 1] - 3
+    slots = w[xpbd.SLOTS]
+    keys = w[xpbd.CELLS]
+    // No contact is further than this from the triangle.
+    near0 = vec.V3(now0.x - q.reach, now0.y - q.reach, now0.z - q.reach)
+    near1 = vec.V3(now1.x + q.reach, now1.y + q.reach, now1.z + q.reach)
+    hits = 0
+    for x in x0..x1 + 1 {
+        for y in y0..y1 + 1 {
+            for z in z0..z1 + 1 {
+                key = packed(x, y, z)
+                h = heads + bucket(key, mask)
+                for e in w[h]..w[h + 1] {
+                    i = w[slots + e]
+                    if w[keys + i] == key {
+                        p = base + i * xpbd.PARTICLE
+                        px = fromBits(w[p])
+                        py = fromBits(w[p + 1])
+                        pz = fromBits(w[p + 2])
+                        if px > near0.x && px < near1.x && py > near0.y && py < near1.y && pz > near0.z && pz < near1.z {
+                            if vertexTriangle(mut w, i, s, q.h) { hits = hits + 1 }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if w[xpbd.FAST + 1] > 0 { hits = hits + scan(mut w, xpbd.FAST, s, low, high, q) }
+    return hits
+}
+
+fn lowest(w: vector, a: u64, b: u64, c: u64, field: u64) -> vec.V3 {
+    p = xpbd.get(w, a + field)
+    q = xpbd.get(w, b + field)
+    r = xpbd.get(w, c + field)
+    return vec.V3(num.min(p.x, num.min(q.x, r.x)), num.min(p.y, num.min(q.y, r.y)), num.min(p.z, num.min(q.z, r.z)))
+}
+
+fn highest(w: vector, a: u64, b: u64, c: u64, field: u64) -> vec.V3 {
+    p = xpbd.get(w, a + field)
+    q = xpbd.get(w, b + field)
+    r = xpbd.get(w, c + field)
+    return vec.V3(num.max(p.x, num.max(q.x, r.x)), num.max(p.y, num.max(q.y, r.y)), num.max(p.z, num.max(q.z, r.z)))
+}
+
+fn scan(mut w: vector, list: u64, s: u64, low: vec.V3, high: vec.V3, q: Query) -> u64 {
+    hits = 0
+    for e in 0..w[list + 1] {
+        i = w[w[list] + e]
+        p = xpbd.get(w, w[xpbd.PARTICLES] + i * xpbd.PARTICLE)
+        inX = p.x >= low.x - q.swept && p.x <= high.x + q.swept
+        inY = p.y >= low.y - q.swept && p.y <= high.y + q.swept
+        if inX && inY && p.z >= low.z - q.swept && p.z <= high.z + q.swept {
+            if vertexTriangle(mut w, i, s, q.h) { hits = hits + 1 }
+        }
+    }
+    return hits
+}
+
+fn weigh(a: vec.V3, b: vec.V3, c: vec.V3, k: vec.V3) -> vec.V3 {
+    return vec.V3(a.x * k.x + b.x * k.y + c.x * k.z, a.y * k.x + b.y * k.y + c.y * k.z, a.z * k.x + b.z * k.y + c.z * k.z)
+}
+
+fn vertexTriangle(mut w: vector, i: u64, s: u64, h: f64) -> bool {
+    ia = w[s]
+    ib = w[s + 1]
+    ic = w[s + 2]
+    if i == ia || i == ib || i == ic { return false }
+    base = w[xpbd.PARTICLES]
+    p = base + i * xpbd.PARTICLE
+    a = base + ia * xpbd.PARTICLE
+    b = base + ib * xpbd.PARTICLE
+    c = base + ic * xpbd.PARTICLE
+    masses = fromBits(w[p + 9]) + fromBits(w[a + 9]) + fromBits(w[b + 9]) + fromBits(w[c + 9])
+    if !(masses > 0.0) { return false }
+    pp = xpbd.get(w, p)
+    pa = xpbd.get(w, a)
+    pb = xpbd.get(w, b)
+    pc = xpbd.get(w, c)
+    k = xpbdcontact.closest(pa, pb, pc, pp)
+    radii = vec.V3(fromBits(w[a + 11]), fromBits(w[b + 11]), fromBits(w[c + 11]))
+    reach = fromBits(w[p + 11]) + vec.dot(radii, k)
+    gap = vec.sub(pp, weigh(pa, pb, pc, k))
+    d2 = vec.dot(gap, gap)
+    if !xpbd.finite(d2) { return false }
+    qp = xpbd.get(w, p + 3)
+    qa = xpbd.get(w, a + 3)
+    qb = xpbd.get(w, b + 3)
+    qc = xpbd.get(w, c + 3)
+    was = weigh(qa, qb, qc, k)
+    if d2 >= 4.0 * reach * reach {
+        // A vertex that crossed cannot be further away than it travelled.
+        r = vec.sub(gap, vec.sub(qp, was))
+        r2 = vec.dot(r, r)
+        if !xpbd.finite(r2) || !(r2 > reach * reach) { return false }
+        if !(d2 < (sqrt(r2) + reach) * (sqrt(r2) + reach)) { return false }
+    }
+    if near(w, i, ia) || near(w, i, ib) || near(w, i, ic) { return false }
+
+    cross = vec.cross(vec.sub(pb, pa), vec.sub(pc, pa))
+    size = vec.length(cross)
+    crossWas = vec.cross(vec.sub(qb, qa), vec.sub(qc, qa))
+    sizeWas = vec.length(crossWas)
+    fallback = vec.V3(0.0, 1.0, 0.0)
+    if sizeWas > 1.0e-10 { fallback = vec.mul(crossWas, 1.0 / sizeWas) }
+    up = fallback
+    if size > 1.0e-10 { up = vec.mul(cross, 1.0 / size) }
+    upWas = up
+    if sizeWas > 1.0e-10 { upWas = fallback }
+    sideWas = vec.dot(vec.sub(qp, was), upWas)
+    side = vec.dot(gap, up)
+    crossed = false
+    if size > 1.0e-10 && (sideWas > 1.0e-6 && side < 0.0 || sideWas < -1.0e-6 && side > 0.0) {
+        // Check that the path really met the thick triangle at that moment.
+        t = num.clamp01(sideWas / (sideWas - side))
+        ta = vec.mix(qa, pa, t)
+        tb = vec.mix(qb, pb, t)
+        tc = vec.mix(qc, pc, t)
+        tp = vec.mix(qp, pp, t)
+        kt = xpbdcontact.closest(ta, tb, tc, tp)
+        there = vec.sub(tp, weigh(ta, tb, tc, kt))
+        reachThere = fromBits(w[p + 11]) + vec.dot(radii, kt)
+        if vec.dot(there, there) <= reachThere * reachThere {
+            crossed = true
+            k = kt
+            reach = reachThere
+            gap = vec.sub(pp, weigh(pa, pb, pc, k))
+        }
+    }
+    if !crossed && !(d2 < reach * reach) { return false }
+    // The vertex pass already solved contacts at a corner.
+    if !crossed && (k.x > 0.9999 || k.y > 0.9999 || k.z > 0.9999) { return false }
+    n = up
+    if sideWas < 0.0 { n = vec.mul(up, -1.0) }
+    pen = reach - vec.dot(gap, n)
+    if !crossed {
+        d = sqrt(d2)
+        pen = reach - d
+        if d > 1.0e-7 { n = vec.mul(gap, 1.0 / d) }
+    }
+    if !(pen > 0.0) || !xpbd.finite(pen) { return false }
+    meet(mut w, 0, a, k.x)
+    meet(mut w, 1, b, k.y)
+    meet(mut w, 2, c, k.z)
+    meet(mut w, 3, p, 1.0)
+    if crossed { return part(mut w, 3, 4, n, pen, h, FREE, 0.0) }
+    return part(mut w, 3, 4, n, pen, h, CAPPED, reach)
+}
+
+// ---- self_collision_edge.blood
+
+const PARALLEL = 1.0e-6
+const NEARLY_PARALLEL = 1.0e-3
+const INTERIOR = 1.0e-4
+const CROSSING = 1.0e-5
+const ONE_SIDE = 1.0e-7
+
+// Closest points of two segments as fractions, and their squared distance.
+struct Closest {
+    s: f64
+    t: f64
+    d2: f64
+}
+
+fn segments(p0: vec.V3, p1: vec.V3, q0: vec.V3, q1: vec.V3) -> Closest {
+    d1 = vec.sub(p1, p0)
+    d2 = vec.sub(q1, q0)
+    r = vec.sub(p0, q0)
+    a = vec.dot(d1, d1)
+    e = vec.dot(d2, d2)
+    f = vec.dot(d2, r)
+    s = 0.0
+    t = 0.0
+    if a > 1.0e-20 || e > 1.0e-20 {
+        if a <= 1.0e-20 {
+            t = num.clamp01(f / e)
+        } else {
+            c = vec.dot(d1, r)
+            if e <= 1.0e-20 {
+                s = num.clamp01(0.0 - c / a)
+            } else {
+                b = vec.dot(d1, d2)
+                below = a * e - b * b
+                if below > 1.0e-12 * a * e { s = num.clamp01((b * f - c * e) / below) }
+                t = (b * s + f) / e
+                if t < 0.0 {
+                    t = 0.0
+                    s = num.clamp01(0.0 - c / a)
+                } else if t > 1.0 {
+                    t = 1.0
+                    s = num.clamp01((b - c) / a)
+                }
+            }
+        }
+    }
+    x = r.x + d1.x * s - d2.x * t
+    y = r.y + d1.y * s - d2.y * t
+    z = r.z + d1.z * s - d2.z * t
+    return Closest(s, t, x * x + y * y + z * z)
+}
+
+// The volume two segments span, partway between the last pose and this one.
+fn spanned(w: vector, a0: u64, a1: u64, b0: u64, b1: u64, t: f64) -> f64 {
+    p = vec.mix(xpbd.get(w, a0 + 3), xpbd.get(w, a0), t)
+    q = vec.mix(xpbd.get(w, b0 + 3), xpbd.get(w, b0), t)
+    e1 = vec.sub(vec.mix(xpbd.get(w, a1 + 3), xpbd.get(w, a1), t), p)
+    e2 = vec.sub(vec.mix(xpbd.get(w, b1 + 3), xpbd.get(w, b1), t), q)
+    return vec.dot(vec.cross(e1, e2), vec.sub(q, p))
+}
+
+// When two moving segments lie in one plane, given spans of opposite sign.
+fn coplanar(w: vector, a0: u64, a1: u64, b0: u64, b1: u64, f0: f64, f1: f64) -> f64 {
+    low = 0.0
+    high = 1.0
+    fl = f0
+    fh = f1
+    t = num.clamp01(fl / (fl - fh))
+    scale = num.abs(f0) + num.abs(f1)
+    looking = true
+    step = 0
+    while looking {
+        f = spanned(w, a0, a1, b0, b1, t)
+        looking = num.abs(f) > 1.0e-9 * scale
+        if looking {
+            if fl > 0.0 && f > 0.0 || fl < 0.0 && f < 0.0 {
+                low = t
+                fl = f
+            } else {
+                high = t
+                fh = f
+            }
+            looking = high - low >= 1.0e-6
+        }
+        if looking {
+            t = 0.5 * (low + high)
+            if step % 2 == 0 && num.abs(fl - fh) > 1.0e-30 {
+                guess = low + (high - low) * (fl / (fl - fh))
+                if guess > low + 0.05 * (high - low) && guess < high - 0.05 * (high - low) { t = guess }
+            }
+            step = step + 1
+            looking = step < 8
+        }
+    }
+    return t
+}
+
+// Fade out nearly parallel edges, whose normal could snap.
+fn faded(cross2: f64, lengths: f64) -> f64 {
+    limit = NEARLY_PARALLEL * lengths
+    if !(limit > 1.0e-30) { return 0.0 }
+    if cross2 >= limit { return 1.0 }
+    u = cross2 / limit
+    return u * (2.0 - u)
+}
+
+// Boxes around every edge's path and the grid of their centers. Edges much
+// longer than a cell go to a list of their own. Returns the widest half box in
+// the grid, or a negative number if there is nothing to test.
+fn boxes(mut w: vector, widest: f64) -> vec.V3 {
+    n = w[xpbd.EDGES + 1]
+    if n < 2 { return vec.V3(-1.0, 0.0, 0.0) }
+    base = w[xpbd.PARTICLES]
+    edges = w[xpbd.EDGES]
+    spans = 0.0
+    for i in 0..n {
+        e = edges + i * EDGE
+        a = base + w[e] * xpbd.PARTICLE
+        b = base + w[e + 1] * xpbd.PARTICLE
+        pad = num.max(fromBits(w[a + 11]), fromBits(w[b + 11]))
+        span = 0.0
+        for k in 0..3 {
+            low = fromBits(w[a + k])
+            high = low
+            x = fromBits(w[b + k])
+            if x < low { low = x }
+            if x > high { high = x }
+            x = fromBits(w[a + 3 + k])
+            if x < low { low = x }
+            if x > high { high = x }
+            x = fromBits(w[b + 3 + k])
+            if x < low { low = x }
+            if x > high { high = x }
+            w[e + BOX + k] = floatBits(low - pad)
+            w[e + BOX + 3 + k] = floatBits(high + pad)
+            if high - low + 2.0 * pad > span { span = high - low + 2.0 * pad }
+        }
+        spans = spans + span
+    }
+    size = num.max(num.max(spans / f64(n) * 1.25, 2.0 * widest), 1.0e-4)
+    per = 1.0 / size
+    w[xpbd.LONG + 1] = 0
+    most = xpbd.zero()
+    for j in 0..n {
+        f = w[xpbd.EDGES] + j * EDGE
+        low3 = xpbd.get(w, f + BOX)
+        high3 = xpbd.get(w, f + BOX + 3)
+        half = vec.mul(vec.sub(high3, low3), 0.5)
+        if half.x > size * 0.75 || half.y > size * 0.75 || half.z > size * 0.75 {
+            w[f + PLACE] = FAR
+            l = xpbd.append(mut w, xpbd.LONG, 1)
+            w[l] = j
+        } else {
+            most = vec.V3(num.max(most.x, half.x), num.max(most.y, half.y), num.max(most.z, half.z))
+            w[f + PLACE] = packed(cell(0.5 * (low3.x + high3.x), per), cell(0.5 * (low3.y + high3.y), per), cell(0.5 * (low3.z + high3.z), per))
+        }
+    }
+    fileCells(mut w, n, w[xpbd.EDGES] + PLACE, EDGE)
+    w[xpbd.MEETING + 12] = floatBits(per)
+    return most
+}
+
+fn overlap(w: vector, e: u64, f: u64) -> bool {
+    if fromBits(w[e + 2]) > fromBits(w[f + 5]) || fromBits(w[e + 5]) < fromBits(w[f + 2]) { return false }
+    if fromBits(w[e + 3]) > fromBits(w[f + 6]) || fromBits(w[e + 6]) < fromBits(w[f + 3]) { return false }
+    return fromBits(w[e + 4]) <= fromBits(w[f + 7]) && fromBits(w[e + 7]) >= fromBits(w[f + 4])
+}
+
+fn edgeCell(mut w: vector, i: u64, key: u64, own: bool, h: f64) -> u64 {
+    b = w[xpbd.HEADS] + bucket(key, w[xpbd.HEADS + 1] - 3)
+    edges = w[xpbd.EDGES]
+    hits = 0
+    for s in w[b]..w[b + 1] {
+        j = w[w[xpbd.SLOTS] + s]
+        if w[edges + j * EDGE + PLACE] == key && (!own || j > i) {
+            if overlap(w, edges + i * EDGE, edges + j * EDGE) {
+                if edgePair(mut w, lesser(i, j), greater(i, j), h) { hits = hits + 1 }
+            }
+        }
+    }
+    return hits
+}
+
+fn lesser(a: u64, b: u64) -> u64 {
+    if a < b { return a }
+    return b
+}
+
+fn greater(a: u64, b: u64) -> u64 {
+    if a < b { return b }
+    return a
+}
+
+fn edgeEdges(mut w: vector, widest: f64, h: f64) -> u64 {
+    most = boxes(mut w, widest)
+    if most.x < 0.0 { return 0 }
+    per = fromBits(w[xpbd.MEETING + 12])
+    n = w[xpbd.EDGES + 1]
+    edges = w[xpbd.EDGES]
+    hits = 0
+    // Each edge looks only at its own cell and later ones, so a pair meets once.
+    for i in 0..n {
+        e = edges + i * EDGE
+        key = w[e + PLACE]
+        if key != FAR {
+            x0 = key >> 42
+            y0 = (key >> 21) & 0x1FFFFF
+            z0 = key & 0x1FFFFF
+            x1 = cell(fromBits(w[e + 5]) + most.x, per)
+            low1 = cell(fromBits(w[e + 3]) - most.y, per)
+            y1 = cell(fromBits(w[e + 6]) + most.y, per)
+            low2 = cell(fromBits(w[e + 4]) - most.z, per)
+            z1 = cell(fromBits(w[e + 7]) + most.z, per)
+            for x in x0..x1 + 1 {
+                from = low1
+                if x == x0 { from = y0 }
+                for y in from..y1 + 1 {
+                    start = low2
+                    if x == x0 && y == y0 { start = z0 }
+                    for z in start..z1 + 1 { hits = hits + edgeCell(mut w, i, packed(x, y, z), packed(x, y, z) == key, h) }
+                }
+            }
+        }
+    }
+    for l in 0..w[xpbd.LONG + 1] {
+        long = w[w[xpbd.LONG] + l]
+        f = edges + long * EDGE
+        u0 = cell(fromBits(w[f + 2]) - most.x, per)
+        u1 = cell(fromBits(w[f + 5]) + most.x, per)
+        v0 = cell(fromBits(w[f + 3]) - most.y, per)
+        v1 = cell(fromBits(w[f + 6]) + most.y, per)
+        q0 = cell(fromBits(w[f + 4]) - most.z, per)
+        q1 = cell(fromBits(w[f + 7]) + most.z, per)
+        cells = (u1 - u0 + 1) * (v1 - v0 + 1) * (q1 - q0 + 1)
+        if cells <= MOST_CELLS && cells < n {
+            for cx in u0..u1 + 1 {
+                for cy in v0..v1 + 1 {
+                    for cz in q0..q1 + 1 { hits = hits + edgeCell(mut w, long, packed(cx, cy, cz), false, h) }
+                }
+            }
+        } else {
+            for j in 0..n {
+                if w[edges + j * EDGE + PLACE] != FAR && overlap(w, f, edges + j * EDGE) {
+                    if edgePair(mut w, lesser(long, j), greater(long, j), h) { hits = hits + 1 }
+                }
+            }
+        }
+        for r in l + 1..w[xpbd.LONG + 1] {
+            other = w[w[xpbd.LONG] + r]
+            if overlap(w, f, edges + other * EDGE) {
+                if edgePair(mut w, long, other, h) { hits = hits + 1 }
+            }
+        }
+    }
+    return hits
+}
+
+fn edgePair(mut w: vector, i: u64, j: u64, h: f64) -> bool {
+    e = w[xpbd.EDGES] + i * EDGE
+    f = w[xpbd.EDGES] + j * EDGE
+    ia = w[e]
+    ib = w[e + 1]
+    ic = w[f]
+    id = w[f + 1]
+    if ia == ic || ia == id || ib == ic || ib == id { return false }
+    base = w[xpbd.PARTICLES]
+    a = base + ia * xpbd.PARTICLE
+    b = base + ib * xpbd.PARTICLE
+    c = base + ic * xpbd.PARTICLE
+    d = base + id * xpbd.PARTICLE
+    if !(fromBits(w[a + 9]) + fromBits(w[b + 9]) + fromBits(w[c + 9]) + fromBits(w[d + 9]) > 0.0) { return false }
+    ra = fromBits(w[a + 11])
+    rb = fromBits(w[b + 11])
+    rc = fromBits(w[c + 11])
+    rd = fromBits(w[d + 11])
+    if !(ra + rb > 0.0) || !(rc + rd > 0.0) { return false }
+    if near(w, ia, ic) || near(w, ia, id) || near(w, ib, ic) || near(w, ib, id) { return false }
+
+    pa = xpbd.get(w, a)
+    pb = xpbd.get(w, b)
+    pc = xpbd.get(w, c)
+    pd = xpbd.get(w, d)
+    e1 = vec.sub(pb, pa)
+    e2 = vec.sub(pd, pc)
+    cross = vec.cross(e1, e2)
+    cross2 = vec.dot(cross, cross)
+    lengths = vec.dot(e1, e1) * vec.dot(e2, e2)
+    qa = xpbd.get(w, a + 3)
+    qb = xpbd.get(w, b + 3)
+    qc = xpbd.get(w, c + 3)
+    qd = xpbd.get(w, d + 3)
+    g1 = vec.sub(qb, qa)
+    g2 = vec.sub(qd, qc)
+    crossWas = vec.cross(g1, g2)
+    was2 = vec.dot(crossWas, crossWas)
+    lengthsWas = vec.dot(g1, g1) * vec.dot(g2, g2)
+
+    // Edges that changed sides must have met within their thickness when they
+    // lay in one plane.
+    turned = vec.dot(crossWas, cross) > 0.0 && lengths > 1.0e-30 && lengthsWas > 1.0e-30
+    if turned && was2 > PARALLEL * lengthsWas && cross2 > PARALLEL * lengths {
+        f0 = vec.dot(crossWas, vec.sub(qc, qa))
+        f1 = vec.dot(cross, vec.sub(pc, pa))
+        if (f0 > 0.0 && f1 < 0.0 || f0 < 0.0 && f1 > 0.0) && f0 * f0 > ONE_SIDE * ONE_SIDE * was2 {
+            t = coplanar(w, a, b, c, d, f0, f1)
+            m = segments(vec.mix(qa, pa, t), vec.mix(qb, pb, t), vec.mix(qc, pc, t), vec.mix(qd, pd, t))
+            met = (1.0 - m.s) * ra + m.s * rb + (1.0 - m.t) * rc + m.t * rd
+            inner = m.s > CROSSING && m.s < 1.0 - CROSSING && m.t > CROSSING && m.t < 1.0 - CROSSING
+            if inner && m.d2 <= met * met {
+                side = 1.0
+                if f0 < 0.0 { side = -1.0 }
+                return edgePart(mut w, a, b, c, d, m.s, m.t, vec.mul(cross, side / sqrt(cross2)), met - f1 * side / sqrt(cross2), h)
+            }
+        }
+    }
+
+    k = segments(pa, pb, pc, pd)
+    // Contacts at an end belong to the vertex passes.
+    if k.s <= INTERIOR || k.s >= 1.0 - INTERIOR || k.t <= INTERIOR || k.t >= 1.0 - INTERIOR { return false }
+    reach = (1.0 - k.s) * ra + k.s * rb + (1.0 - k.t) * rc + k.t * rd
+    if !(k.d2 < reach * reach) { return false }
+    fade = faded(cross2, lengths)
+    if !(fade > 1.0e-4) { return false }
+    gap = vec.sub(vec.mix(pc, pd, k.t), vec.mix(pa, pb, k.s))
+    l = vec.length(gap)
+    n = xpbd.zero()
+    if l > 1.0e-7 {
+        n = vec.mul(gap, 1.0 / l)
+    } else {
+        if !(cross2 > 1.0e-30) { return false }
+        n = vec.mul(cross, 1.0 / sqrt(cross2))
+        if vec.dot(vec.sub(vec.mix(qc, qd, k.t), vec.mix(qa, qb, k.s)), n) < 0.0 { n = vec.mul(n, -1.0) }
+    }
+    return edgePart(mut w, a, b, c, d, k.s, k.t, n, (reach - sqrt(k.d2)) * fade, h)
+}
+
+fn edgePart(mut w: vector, a: u64, b: u64, c: u64, d: u64, s: f64, t: f64, n: vec.V3, pen: f64, h: f64) -> bool {
+    if !(pen > 0.0) || !xpbd.finite(pen) { return false }
+    meet(mut w, 0, a, 1.0 - s)
+    meet(mut w, 1, b, s)
+    meet(mut w, 2, c, 1.0 - t)
+    meet(mut w, 3, d, t)
+    return part(mut w, 2, 4, n, pen, h, FREE, 0.0)
+}
+
+// ---- self_collision.blood: all passes
+
+// Separate everything that touches itself or another body. Returns the number
+// of contacts.
+fn solve(mut w: vector, h: f64) -> u64 {
+    n = w[xpbd.PARTICLES + 1]
+    widest = 0.0
+    cloth = 0.0
+    for i in 0..n {
+        p = w[xpbd.PARTICLES] + i * xpbd.PARTICLE
+        r = fromBits(w[p + xpbd.RADIUS])
+        w[w[xpbd.WORK] + i * xpbd.SCRATCH + xpbd.PUSHED] = 0
+        if r > widest { widest = r }
+        if r > cloth {
+            if isCloth(w, p) { cloth = r }
+        }
+    }
+    if n < 2 || !(widest > 1.0e-6) { return 0 }
+    if w[xpbd.ADJACENCY_STALE] != 0 { link(mut w) }
+    hits = vertices(mut w, widest, h)
+    if cloth > 1.0e-6 && w[xpbd.TRIANGLES + 1] > 0 {
+        hits = hits + vertexTriangles(mut w, cloth, h)
+        hits = hits + edgeEdges(mut w, cloth, h)
+    }
+    return hits
+}

@@ -1,0 +1,871 @@
+// Air and constraints of an `xpbd` world: drag and lift, springs, hinges,
+// tetrahedra, rods, long-range tethers and pins. Ports upstream
+// src/sim/xpbd/aero.blood, constraints.blood and lra.blood. The tearing half of
+// constraints.blood is in `xpbdtear`.
+//
+// The two inner loops are written out by hand, because a call on doubles is
+// never inlined.
+import num
+import vec
+import xpbd
+
+// ---- constraints.blood
+
+fn pins(mut w: vector) {
+    n = w[xpbd.PARTICLES + 1]
+    for i in 0..w[xpbd.PINS + 1] {
+        p = w[xpbd.PINS] + i * xpbd.PIN
+        if w[p] < n {
+            at = w[xpbd.PARTICLES] + w[p] * xpbd.PARTICLE
+            w[at] = w[p + 1]
+            w[at + 1] = w[p + 2]
+            w[at + 2] = w[p + 3]
+            w[at + xpbd.INVERSE_MASS] = 0
+        }
+    }
+}
+
+// Clear every multiplier before the first pass of a substep.
+fn relax(mut w: vector) {
+    s = w[xpbd.SPRINGS]
+    for i in 0..w[xpbd.SPRINGS + 1] { w[s + i * xpbd.SPRING + 7] = 0 }
+    b = w[xpbd.BENDS]
+    for j in 0..w[xpbd.BENDS + 1] {
+        w[b + j * xpbd.HINGE + 11] = 0
+        w[b + j * xpbd.HINGE + 12] = 0
+    }
+    t = w[xpbd.TETS]
+    for k in 0..w[xpbd.TETS + 1] {
+        w[t + k * xpbd.TET + 16] = 0
+        w[t + k * xpbd.TET + 17] = 0
+    }
+    r = w[xpbd.ROD_BENDS]
+    for l in 0..w[xpbd.ROD_BENDS + 1] { w[r + l * xpbd.ROD_BEND + 5] = 0 }
+    q = w[xpbd.ROD_TWISTS]
+    for m in 0..w[xpbd.ROD_TWISTS + 1] { w[q + m * xpbd.ROD_TWIST + 4] = 0 }
+}
+
+// Compliant springs: two symmetric over-relaxed sweeps, then a plain one. A
+// one-way sweep gains speed on fine sheets; the two-way sweep only loses it.
+fn springs(mut w: vector, h: f64) {
+    for i in 0..2 {
+        springSweep(mut w, h, 1.5, false)
+        springSweep(mut w, h, 1.5, true)
+    }
+    springSweep(mut w, h, 1.0, false)
+    springSweep(mut w, h, 1.0, true)
+}
+
+fn springSweep(mut w: vector, h: f64, omega: f64, back: bool) {
+    base = w[xpbd.PARTICLES]
+    n = w[xpbd.SPRINGS + 1]
+    from = w[xpbd.SPRINGS]
+    stride = xpbd.SPRING
+    if back && n > 0 {
+        from = from + (n - 1) * xpbd.SPRING
+        stride = 0 - xpbd.SPRING
+    }
+    perH = 1.0 / h
+    perH2 = 1.0 / (h * h)
+    for i in 0..n {
+        s = from + i * stride
+        a = base + w[s] * xpbd.PARTICLE
+        b = base + w[s + 1] * xpbd.PARTICLE
+        wa = fromBits(w[a + xpbd.INVERSE_MASS])
+        wb = fromBits(w[b + xpbd.INVERSE_MASS])
+        if w[s + 6] != 0 && wa + wb > 0.0 {
+            ax = fromBits(w[a])
+            ay = fromBits(w[a + 1])
+            az = fromBits(w[a + 2])
+            bx = fromBits(w[b])
+            by = fromBits(w[b + 1])
+            bz = fromBits(w[b + 2])
+            x = bx - ax
+            y = by - ay
+            z = bz - az
+            length = sqrt(x * x + y * y + z * z)
+            if length > 1.0e-8 && length < 1.0e300 {
+                x = x / length
+                y = y / length
+                z = z / length
+                compliance = fromBits(w[s + 3])
+                alpha = compliance * perH2
+                sum = length - fromBits(w[s + 2]) + alpha * fromBits(w[s + 7])
+                below = wa + wb + alpha
+                damping = fromBits(w[s + 4])
+                if damping > 0.0 && compliance > 0.0 {
+                    // Macklin, Muller and Chentanez 2016, equation 26.
+                    gamma = damping * perH
+                    rx = bx - fromBits(w[b + 3]) - ax + fromBits(w[a + 3])
+                    ry = by - fromBits(w[b + 4]) - ay + fromBits(w[a + 4])
+                    rz = bz - fromBits(w[b + 5]) - az + fromBits(w[a + 5])
+                    sum = sum + gamma * (x * rx + y * ry + z * rz)
+                    below = (1.0 + gamma) * (wa + wb) + alpha
+                }
+                change = 0.0 - omega * sum / below
+                if change - change == 0.0 {
+                    w[s + 7] = floatBits(fromBits(w[s + 7]) + change)
+                    ka = wa * change
+                    kb = wb * change
+                    w[a] = floatBits(ax - x * ka)
+                    w[a + 1] = floatBits(ay - y * ka)
+                    w[a + 2] = floatBits(az - z * ka)
+                    w[b] = floatBits(bx + x * kb)
+                    w[b + 1] = floatBits(by + y * kb)
+                    w[b + 2] = floatBits(bz + z * kb)
+                }
+            }
+        }
+    }
+}
+
+fn wrap(angle: f64) -> f64 {
+    if angle <= 3.141592653589793 && angle >= -3.141592653589793 { return angle }
+    return angle - num.tau() * num.floor((angle + num.pi()) / num.tau())
+}
+
+// Signed dihedral hinges with damping, dry friction and plastic creep, swept
+// both ways. Creep happens on the way out.
+fn hinges(mut w: vector, h: f64, plastic: bool) {
+    hingeSweep(mut w, h, plastic, false)
+    hingeSweep(mut w, h, false, true)
+}
+
+fn hingeSweep(mut w: vector, h: f64, plastic: bool, back: bool) {
+    base = w[xpbd.PARTICLES]
+    n = w[xpbd.BENDS + 1]
+    from = w[xpbd.BENDS]
+    stride = xpbd.HINGE
+    if back && n > 0 {
+        from = from + (n - 1) * xpbd.HINGE
+        stride = 0 - xpbd.HINGE
+    }
+    perH = 1.0 / h
+    perH2 = 1.0 / (h * h)
+    for i in 0..n {
+        s = from + i * stride
+        a = base + w[s] * xpbd.PARTICLE
+        b = base + w[s + 1] * xpbd.PARTICLE
+        c = base + w[s + 2] * xpbd.PARTICLE
+        d = base + w[s + 3] * xpbd.PARTICLE
+        wa = fromBits(w[a + xpbd.INVERSE_MASS])
+        wb = fromBits(w[b + xpbd.INVERSE_MASS])
+        wc = fromBits(w[c + xpbd.INVERSE_MASS])
+        wd = fromBits(w[d + xpbd.INVERSE_MASS])
+        free = wa + wb + wc + wd > 0.0
+        creeps = plastic && fromBits(w[s + 9]) > 0.0
+        if w[s + 10] != 0 && (free || creeps) {
+            ax = fromBits(w[a])
+            ay = fromBits(w[a + 1])
+            az = fromBits(w[a + 2])
+            ex = fromBits(w[b]) - ax
+            ey = fromBits(w[b + 1]) - ay
+            ez = fromBits(w[b + 2]) - az
+            cx = fromBits(w[c]) - ax
+            cy = fromBits(w[c + 1]) - ay
+            cz = fromBits(w[c + 2]) - az
+            dx = fromBits(w[d]) - ax
+            dy = fromBits(w[d + 1]) - ay
+            dz = fromBits(w[d + 2]) - az
+            e2 = ex * ex + ey * ey + ez * ez
+            // Unit normals u = e x c and v = d x e.
+            ux = ey * cz - ez * cy
+            uy = ez * cx - ex * cz
+            uz = ex * cy - ey * cx
+            vx = dy * ez - dz * ey
+            vy = dz * ex - dx * ez
+            vz = dx * ey - dy * ex
+            lu = sqrt(ux * ux + uy * uy + uz * uz)
+            lv = sqrt(vx * vx + vy * vy + vz * vz)
+            if e2 > 1.0e-14 && lu > 1.0e-10 && lv > 1.0e-10 && e2 < 1.0e300 {
+                edge = sqrt(e2)
+                ux = ux / lu
+                uy = uy / lu
+                uz = uz / lu
+                vx = vx / lv
+                vy = vy / lv
+                vz = vz / lv
+                sine = ((vy * uz - vz * uy) * ex + (vz * ux - vx * uz) * ey + (vx * uy - vy * ux) * ez) / edge
+                phi = num.atan2(sine, ux * vx + uy * vy + uz * vz)
+                gap = wrap(phi - fromBits(w[s + 4]))
+                if creeps {
+                    size = num.abs(gap)
+                    if size > fromBits(w[s + 8]) {
+                        x = fromBits(w[s + 9]) * h
+                        share = 1.0 - num.exp(0.0 - x)
+                        if x < 1.0e-3 { share = x * (1.0 - 0.5 * x) }
+                        shift = (size - fromBits(w[s + 8])) * num.clamp01(share)
+                        if gap < 0.0 { shift = 0.0 - shift }
+                        rest = num.clamp(fromBits(w[s + 4]) + shift, -3.05, 3.05)
+                        w[s + 4] = floatBits(rest)
+                        gap = wrap(phi - rest)
+                    }
+                }
+                compliance = fromBits(w[s + 5])
+                damping = fromBits(w[s + 6])
+                damped = damping > 0.0 && compliance > 0.0
+                torque = fromBits(w[s + 7])
+                work = free && (damped || torque > 0.0 || gap >= 1.0e-7 || gap <= -1.0e-7)
+                // Fade out slivers lower than 2% of the edge.
+                least = 0.02 * e2
+                fade = 1.0
+                if work && (lu < least || lv < least) {
+                    low = lu
+                    if lv < low { low = lv }
+                    low = low / least
+                    fade = low * low * (3.0 - 2.0 * low)
+                    if lu < least { lu = least }
+                    if lv < least { lv = least }
+                }
+                if work && fade > 1.0e-6 {
+                    ku = edge / lu
+                    kv = edge / lv
+                    t0 = (cx * ex + cy * ey + cz * ez) / e2
+                    t1 = (dx * ex + dy * ey + dz * ez) / e2
+                    // Gradients: gc = u ku, gd = v kv, ga and gb balance them.
+                    ux = ux * ku
+                    uy = uy * ku
+                    uz = uz * ku
+                    vx = vx * kv
+                    vy = vy * kv
+                    vz = vz * kv
+                    r0 = t0 - 1.0
+                    r1 = t1 - 1.0
+                    gx = ux * r0 + vx * r1
+                    gy = uy * r0 + vy * r1
+                    gz = uz * r0 + vz * r1
+                    kx = 0.0 - ux * t0 - vx * t1
+                    ky = 0.0 - uy * t0 - vy * t1
+                    kz = 0.0 - uz * t0 - vz * t1
+                    sum = wa * (gx * gx + gy * gy + gz * gz) + wb * (kx * kx + ky * ky + kz * kz) + wc * (ux * ux + uy * uy + uz * uz) + wd * (vx * vx + vy * vy + vz * vz)
+                    alpha = compliance * perH2
+                    drift = 0.0
+                    if damped || torque > 0.0 {
+                        drift = gx * (ax - fromBits(w[a + 3])) + gy * (ay - fromBits(w[a + 4])) + gz * (az - fromBits(w[a + 5]))
+                        drift = drift + kx * (fromBits(w[b]) - fromBits(w[b + 3])) + ky * (fromBits(w[b + 1]) - fromBits(w[b + 4])) + kz * (fromBits(w[b + 2]) - fromBits(w[b + 5]))
+                        drift = drift + ux * (fromBits(w[c]) - fromBits(w[c + 3])) + uy * (fromBits(w[c + 1]) - fromBits(w[c + 4])) + uz * (fromBits(w[c + 2]) - fromBits(w[c + 5]))
+                        drift = drift + vx * (fromBits(w[d]) - fromBits(w[d + 3])) + vy * (fromBits(w[d + 1]) - fromBits(w[d + 4])) + vz * (fromBits(w[d + 2]) - fromBits(w[d + 5]))
+                    }
+                    gamma = 0.0
+                    if damped { gamma = damping * perH }
+                    below = (1.0 + gamma) * sum + alpha
+                    change = 0.0
+                    if below > 1.0e-20 {
+                        held = fromBits(w[s + 11])
+                        change = 0.0 - fade * (gap + alpha * held + gamma * drift) / below
+                        if change - change == 0.0 {
+                            w[s + 11] = floatBits(held + change)
+                        } else {
+                            change = 0.0
+                        }
+                    }
+                    if torque > 0.0 && sum > 1.0e-20 {
+                        // Dry friction, limited to the coercive torque.
+                        most = torque * h * h
+                        rub = fromBits(w[s + 12])
+                        next = rub - (drift + sum * change) / sum
+                        if next > most { next = most }
+                        if next < 0.0 - most { next = 0.0 - most }
+                        extra = (next - rub) * fade
+                        if extra - extra == 0.0 {
+                            w[s + 12] = floatBits(rub + extra)
+                            change = change + extra
+                        }
+                    }
+                    if change != 0.0 {
+                        ka = wa * change
+                        w[a] = floatBits(ax + gx * ka)
+                        w[a + 1] = floatBits(ay + gy * ka)
+                        w[a + 2] = floatBits(az + gz * ka)
+                        kb = wb * change
+                        w[b] = floatBits(fromBits(w[b]) + kx * kb)
+                        w[b + 1] = floatBits(fromBits(w[b + 1]) + ky * kb)
+                        w[b + 2] = floatBits(fromBits(w[b + 2]) + kz * kb)
+                        kc = wc * change
+                        w[c] = floatBits(fromBits(w[c]) + ux * kc)
+                        w[c + 1] = floatBits(fromBits(w[c + 1]) + uy * kc)
+                        w[c + 2] = floatBits(fromBits(w[c + 2]) + uz * kc)
+                        kd = wd * change
+                        w[d] = floatBits(fromBits(w[d]) + vx * kd)
+                        w[d + 1] = floatBits(fromBits(w[d + 1]) + vy * kd)
+                        w[d + 2] = floatBits(fromBits(w[d + 2]) + vz * kd)
+                    }
+                }
+            }
+        }
+    }
+}
+
+// Move a particle by a gradient times its inverse mass times the multiplier.
+fn nudge(mut w: vector, at: u64, g: vec.V3, change: f64) {
+    k = fromBits(w[at + xpbd.INVERSE_MASS]) * change
+    if k != 0.0 { xpbd.put(mut w, at, vec.add(xpbd.get(w, at), vec.mul(g, k))) }
+}
+
+fn weight(w: vector, at: u64, g: vec.V3) -> f64 {
+    return fromBits(w[at + xpbd.INVERSE_MASS]) * vec.dot(g, g)
+}
+
+fn blend(a: vec.V3, b: vec.V3, c: vec.V3, k: vec.V3) -> vec.V3 {
+    return vec.V3(a.x * k.x + b.x * k.y + c.x * k.z, a.y * k.x + b.y * k.y + c.y * k.z, a.z * k.x + b.z * k.y + c.z * k.z)
+}
+
+fn against(a: vec.V3, b: vec.V3, c: vec.V3) -> vec.V3 {
+    return vec.V3(0.0 - a.x - b.x - c.x, 0.0 - a.y - b.y - c.y, 0.0 - a.z - b.z - c.z)
+}
+
+// Signed volume, which also turns inverted tetrahedra back, and the shape term
+// of Stable Neo-Hookean elasticity where the shear modulus is not zero.
+fn tetrahedra(mut w: vector, h: f64) {
+    perH2 = 1.0 / (h * h)
+    base = w[xpbd.PARTICLES]
+    for i in 0..w[xpbd.TETS + 1] {
+        t = w[xpbd.TETS] + i * xpbd.TET
+        volume = fromBits(w[t + 4])
+        a = base + w[t] * xpbd.PARTICLE
+        b = base + w[t + 1] * xpbd.PARTICLE
+        c = base + w[t + 2] * xpbd.PARTICLE
+        d = base + w[t + 3] * xpbd.PARTICLE
+        masses = fromBits(w[a + xpbd.INVERSE_MASS]) + fromBits(w[b + xpbd.INVERSE_MASS]) + fromBits(w[c + xpbd.INVERSE_MASS]) + fromBits(w[d + xpbd.INVERSE_MASS])
+        if volume > 1.0e-15 && masses > 0.0 {
+            shear = fromBits(w[t + 6])
+            if shear > 0.0 {
+                p = xpbd.get(w, a)
+                e1 = vec.sub(xpbd.get(w, b), p)
+                e2 = vec.sub(xpbd.get(w, c), p)
+                e3 = vec.sub(xpbd.get(w, d), p)
+                q0 = xpbd.get(w, t + 7)
+                q1 = xpbd.get(w, t + 10)
+                q2 = xpbd.get(w, t + 13)
+                f0 = blend(e1, e2, e3, q0)
+                f1 = blend(e1, e2, e3, q1)
+                f2 = blend(e1, e2, e3, q2)
+                r2 = vec.dot(f0, f0) + vec.dot(f1, f1) + vec.dot(f2, f2)
+                if r2 > 1.0e-12 && xpbd.finite(r2) {
+                    r = sqrt(r2)
+                    g1 = vec.mul(blend(f0, f1, f2, vec.V3(q0.x, q1.x, q2.x)), 1.0 / r)
+                    g2 = vec.mul(blend(f0, f1, f2, vec.V3(q0.y, q1.y, q2.y)), 1.0 / r)
+                    g3 = vec.mul(blend(f0, f1, f2, vec.V3(q0.z, q1.z, q2.z)), 1.0 / r)
+                    g0 = against(g1, g2, g3)
+                    alpha = perH2 / (shear * volume)
+                    below = weight(w, a, g0) + weight(w, b, g1) + weight(w, c, g2) + weight(w, d, g3) + alpha
+                    held = fromBits(w[t + 17])
+                    change = 0.0
+                    if below > 1.0e-20 && xpbd.finite(below) { change = 0.0 - (r + alpha * held) / below }
+                    if xpbd.finite(change) {
+                        w[t + 17] = floatBits(held + change)
+                        nudge(mut w, a, g0, change)
+                        nudge(mut w, b, g1, change)
+                        nudge(mut w, c, g2, change)
+                        nudge(mut w, d, g3, change)
+                    }
+                }
+            }
+            o = xpbd.get(w, a)
+            s1 = vec.sub(xpbd.get(w, b), o)
+            s2 = vec.sub(xpbd.get(w, c), o)
+            s3 = vec.sub(xpbd.get(w, d), o)
+            h1 = vec.mul(vec.cross(s2, s3), 1.0 / 6.0)
+            h2 = vec.mul(vec.cross(s3, s1), 1.0 / 6.0)
+            h3 = vec.mul(vec.cross(s1, s2), 1.0 / 6.0)
+            h0 = against(h1, h2, h3)
+            compliance = fromBits(w[t + 5])
+            gamma = 0.0
+            if shear > 0.0 { gamma = num.clamp(shear * compliance, 0.0, 0.5) }
+            error = vec.dot(s1, h1) - volume * (1.0 + gamma)
+            beta = compliance * volume * perH2
+            under = weight(w, a, h0) + weight(w, b, h1) + weight(w, c, h2) + weight(w, d, h3) + beta
+            if under > 1.0e-24 && xpbd.finite(under) {
+                kept = fromBits(w[t + 16])
+                push = 0.0 - (error + beta * kept) / under
+                if xpbd.finite(push) {
+                    w[t + 16] = floatBits(kept + push)
+                    nudge(mut w, a, h0, push)
+                    nudge(mut w, b, h1, push)
+                    nudge(mut w, c, h2, push)
+                    nudge(mut w, d, h3, push)
+                }
+            }
+        }
+    }
+}
+
+// Rod bending at every inner knot, then twist between segments.
+fn rods(mut w: vector, h: f64) {
+    perH2 = 1.0 / (h * h)
+    base = w[xpbd.PARTICLES]
+    for i in 0..w[xpbd.ROD_BENDS + 1] {
+        r = w[xpbd.ROD_BENDS] + i * xpbd.ROD_BEND
+        a = base + w[r] * xpbd.PARTICLE
+        b = base + w[r + 1] * xpbd.PARTICLE
+        c = base + w[r + 2] * xpbd.PARTICLE
+        e0 = vec.sub(xpbd.get(w, b), xpbd.get(w, a))
+        e1 = vec.sub(xpbd.get(w, c), xpbd.get(w, b))
+        l0 = vec.length(e0)
+        l1 = vec.length(e1)
+        masses = fromBits(w[a + xpbd.INVERSE_MASS]) + fromBits(w[b + xpbd.INVERSE_MASS]) + fromBits(w[c + xpbd.INVERSE_MASS])
+        if masses > 0.0 && l0 > 1.0e-7 && l1 > 1.0e-7 {
+            t0 = vec.mul(e0, 1.0 / l0)
+            t1 = vec.mul(e1, 1.0 / l1)
+            axis = vec.cross(t0, t1)
+            s = vec.length(axis)
+            gap = num.atan2(s, vec.dot(t0, t1)) - fromBits(w[r + 3])
+            if s > 1.0e-6 && xpbd.finite(s) && num.abs(gap) >= 1.0e-7 {
+                n = vec.mul(axis, 1.0 / s)
+                ga = vec.mul(vec.cross(n, t0), 1.0 / l0)
+                gc = vec.mul(vec.cross(n, t1), 1.0 / l1)
+                gb = vec.V3(0.0 - ga.x - gc.x, 0.0 - ga.y - gc.y, 0.0 - ga.z - gc.z)
+                alpha = fromBits(w[r + 4]) * perH2
+                below = weight(w, a, ga) + weight(w, b, gb) + weight(w, c, gc) + alpha
+                held = fromBits(w[r + 5])
+                if below > 1.0e-20 && xpbd.finite(below) {
+                    change = 0.0 - (gap + alpha * held) / below
+                    if xpbd.finite(change) {
+                        w[r + 5] = floatBits(held + change)
+                        nudge(mut w, a, ga, change)
+                        nudge(mut w, b, gb, change)
+                        nudge(mut w, c, gc, change)
+                    }
+                }
+            }
+        }
+    }
+    for j in 0..w[xpbd.ROD_TWISTS + 1] {
+        q = w[xpbd.ROD_TWISTS] + j * xpbd.ROD_TWIST
+        x = w[xpbd.SEGMENTS] + w[q] * xpbd.SEGMENT
+        y = w[xpbd.SEGMENTS] + w[q + 1] * xpbd.SEGMENT
+        wx = fromBits(w[x + 6])
+        wy = fromBits(w[y + 6])
+        beta = fromBits(w[q + 3]) * perH2
+        if wx + wy > 0.0 && wx + wy + beta > 1.0e-20 {
+            kept = fromBits(w[q + 4])
+            turn = fromBits(w[y + 3]) - fromBits(w[x + 3]) - fromBits(w[q + 2])
+            step = 0.0 - (turn + beta * kept) / (wx + wy + beta)
+            if xpbd.finite(step) {
+                w[q + 4] = floatBits(kept + step)
+                w[x + 3] = floatBits(fromBits(w[x + 3]) - wx * step)
+                w[y + 3] = floatBits(fromBits(w[y + 3]) + wy * step)
+            }
+        }
+    }
+}
+
+// ---- lra.blood
+// Long-range attachments (Kim, Chentanez and Muller-Fischer 2012) keep pinned
+// cloth from sagging. Each free vertex gets one tether to its nearest pin along
+// the threads for each island of pins, up to four. Rubber, torn-able and
+// unpinned cloth has none.
+
+const STIFF = 1.0e-4
+const SLACK = 0.01
+const ISLANDS = 4
+const NONE = 0xFFFFFFFFFFFFFFFF
+
+fn thread(w: vector, s: u64, eligible: u64[]) -> bool {
+    rest = fromBits(w[s + 2])
+    if w[s + 6] == 0 || !(rest > 1.0e-8) || !xpbd.finite(rest) { return false }
+    if !(fromBits(w[s + 3]) <= STIFF) || fromBits(w[s + 5]) > 0.0 { return false }
+    a = w[w[xpbd.PARTICLES] + w[s] * xpbd.PARTICLE + xpbd.OWNER]
+    b = w[w[xpbd.PARTICLES] + w[s + 1] * xpbd.PARTICLE + xpbd.OWNER]
+    return a == b && eligible[a] != 0
+}
+
+// Heap entries are a distance and an anchor with a vertex. The bits of a
+// distance order like the distance, because none is negative.
+fn sooner(heap: vector, a: u64, b: u64) -> bool {
+    if heap[a * 2] != heap[b * 2] { return heap[a * 2] < heap[b * 2] }
+    return heap[a * 2 + 1] < heap[b * 2 + 1]
+}
+
+fn exchange(mut heap: vector, a: u64, b: u64) {
+    for k in 0..2 {
+        x = heap[a * 2 + k]
+        heap[a * 2 + k] = heap[b * 2 + k]
+        heap[b * 2 + k] = x
+    }
+}
+
+fn enqueue(mut heap: vector, distance: f64, anchor: u64, vertex: u64) {
+    i = heap.len / 2
+    push(mut heap, floatBits(distance))
+    push(mut heap, (anchor << 32) | vertex)
+    rising = i > 0
+    while rising {
+        up = (i - 1) / 2
+        rising = sooner(heap, i, up)
+        if rising {
+            exchange(mut heap, i, up)
+            i = up
+            rising = i > 0
+        }
+    }
+}
+
+// Drop the first entry.
+fn dequeue(mut heap: vector) {
+    key = pop(mut heap)
+    reach = pop(mut heap)
+    n = heap.len / 2
+    if n == 0 { return }
+    heap[0] = reach
+    heap[1] = key
+    i = 0
+    sinking = true
+    while sinking {
+        low = i * 2 + 1
+        sinking = false
+        if low < n {
+            if low + 1 < n && sooner(heap, low + 1, low) { low = low + 1 }
+            if sooner(heap, low, i) {
+                exchange(mut heap, low, i)
+                i = low
+                sinking = true
+            }
+        }
+    }
+}
+
+fn tether(mut w: vector) {
+    w[xpbd.TETHERS + 1] = 0
+    w[xpbd.TETHERS_STALE] = 0
+    n = w[xpbd.PARTICLES + 1]
+    eligible = array(w[xpbd.BODIES + 1])
+    any = false
+    for i in 0..w[xpbd.PINS + 1] {
+        vertex = w[w[xpbd.PINS] + i * xpbd.PIN]
+        if vertex < n {
+            owner = w[w[xpbd.PARTICLES] + vertex * xpbd.PARTICLE + xpbd.OWNER]
+            if w[w[xpbd.BODIES] + owner * xpbd.BODY] == xpbd.CLOTH {
+                eligible[owner] = 1
+                any = true
+            }
+        }
+    }
+    if !any { return }
+    for j in 0..w[xpbd.SPRINGS + 1] {
+        s = w[xpbd.SPRINGS] + j * xpbd.SPRING
+        if w[s + 6] != 0 && fromBits(w[s + 5]) > 0.0 {
+            eligible[w[w[xpbd.PARTICLES] + w[s] * xpbd.PARTICLE + xpbd.OWNER]] = 0
+            eligible[w[w[xpbd.PARTICLES] + w[s + 1] * xpbd.PARTICLE + xpbd.OWNER]] = 0
+        }
+    }
+
+    // Neighbours along the threads, as one row for each vertex.
+    starts = array(n + 1)
+    total = 0
+    for k in 0..w[xpbd.SPRINGS + 1] {
+        t = w[xpbd.SPRINGS] + k * xpbd.SPRING
+        if thread(w, t, eligible) {
+            starts[w[t]] = starts[w[t]] + 1
+            starts[w[t + 1]] = starts[w[t + 1]] + 1
+            total = total + 2
+        }
+    }
+    if total == 0 { return }
+    sum = 0
+    for a in 0..n + 1 {
+        size = starts[a]
+        starts[a] = sum
+        sum = sum + size
+    }
+    fill = array(n)
+    for b in 0..n { fill[b] = starts[b] }
+    to = array(total)
+    lengths = array(total)
+    for c in 0..w[xpbd.SPRINGS + 1] {
+        u = w[xpbd.SPRINGS] + c * xpbd.SPRING
+        if thread(w, u, eligible) {
+            for side in 0..2 {
+                here = w[u + side]
+                to[fill[here]] = w[u + 1 - side]
+                lengths[fill[here]] = w[u + 2]
+                fill[here] = fill[here] + 1
+            }
+        }
+    }
+
+    pinned = array(n)
+    list = vector()
+    for d in 0..w[xpbd.PINS + 1] {
+        held = w[w[xpbd.PINS] + d * xpbd.PIN]
+        if held < n {
+            if eligible[w[w[xpbd.PARTICLES] + held * xpbd.PARTICLE + xpbd.OWNER]] != 0 && pinned[held] == 0 {
+                pinned[held] = 1
+                push(mut list, held)
+            }
+        }
+    }
+    sort(mut list)
+
+    // Connected pins share an island; a fifth island joins the first again.
+    island = array(n)
+    islands = array(w[xpbd.BODIES + 1])
+    stack = vector()
+    most = 0
+    for seed in list {
+        if island[seed] == 0 {
+            body = w[w[xpbd.PARTICLES] + seed * xpbd.PARTICLE + xpbd.OWNER]
+            mark = islands[body] % ISLANDS + 1
+            islands[body] = islands[body] + 1
+            if mark > most { most = mark }
+            island[seed] = mark
+            push(mut stack, seed)
+            while stack.len > 0 {
+                from = pop(mut stack)
+                for e in starts[from]..starts[from + 1] {
+                    if pinned[to[e]] != 0 && island[to[e]] == 0 {
+                        island[to[e]] = mark
+                        push(mut stack, to[e])
+                    }
+                }
+            }
+        }
+    }
+
+    distance = array(n)
+    anchor = array(n)
+    heap = vector()
+    for g in 1..most + 1 {
+        for f in 0..n {
+            distance[f] = floatBits(1.0e300)
+            anchor[f] = NONE
+        }
+        clear(mut heap)
+        for start in list {
+            if island[start] == g {
+                distance[start] = 0
+                anchor[start] = start
+                enqueue(mut heap, 0.0, start, start)
+            }
+        }
+        while heap.len > 0 {
+            reach = heap[0]
+            at = heap[1] & 0xFFFFFFFF
+            source = heap[1] >> 32
+            dequeue(mut heap)
+            if reach == distance[at] && source == anchor[at] {
+                for q in starts[at]..starts[at + 1] {
+                    next = to[q]
+                    far = fromBits(reach) + fromBits(lengths[q])
+                    if far < fromBits(distance[next]) || far == fromBits(distance[next]) && source < anchor[next] {
+                        distance[next] = floatBits(far)
+                        anchor[next] = source
+                        enqueue(mut heap, far, source, next)
+                    }
+                }
+            }
+        }
+        for v in 0..n {
+            reachable = anchor[v] != NONE && pinned[v] == 0
+            if reachable && fromBits(w[w[xpbd.PARTICLES] + v * xpbd.PARTICLE + xpbd.INVERSE_MASS]) > 0.0 && fromBits(distance[v]) > 0.0 {
+                r = xpbd.append(mut w, xpbd.TETHERS, xpbd.TETHER)
+                w[r] = v
+                w[r + 1] = anchor[v]
+                w[r + 2] = floatBits(fromBits(distance[v]) * (1.0 + SLACK))
+            }
+        }
+    }
+}
+
+// Pull every tethered vertex back inside its reach.
+fn tethers(mut w: vector) {
+    base = w[xpbd.PARTICLES]
+    for i in 0..w[xpbd.TETHERS + 1] {
+        t = w[xpbd.TETHERS] + i * xpbd.TETHER
+        v = base + w[t] * xpbd.PARTICLE
+        a = base + w[t + 1] * xpbd.PARTICLE
+        ax = fromBits(w[a])
+        ay = fromBits(w[a + 1])
+        az = fromBits(w[a + 2])
+        x = fromBits(w[v]) - ax
+        y = fromBits(w[v + 1]) - ay
+        z = fromBits(w[v + 2]) - az
+        n = x * x + y * y + z * z
+        most = fromBits(w[t + 2])
+        if n > most * most && n < 1.0e300 && n > 1.0e-16 && fromBits(w[v + xpbd.INVERSE_MASS]) > 0.0 {
+            k = most / sqrt(n)
+            w[v] = floatBits(ax + x * k)
+            w[v + 1] = floatBits(ay + y * k)
+            w[v + 2] = floatBits(az + z * k)
+        }
+    }
+}
+
+// ---- aero.blood
+
+// Wind at a point: the mean plus smooth gusts whose phase follows the seed.
+fn windAt(w: vector, p: vec.V3, t: f64) -> vec.V3 {
+    base = xpbd.get(w, xpbd.WIND)
+    amp = fromBits(w[xpbd.GUST])
+    if !(amp > 1.0e-6) { return base }
+    k = num.max(fromBits(w[xpbd.GUST_SCALE]), 0.01)
+    omega = 6.2831853 * num.max(fromBits(w[xpbd.GUST_HZ]), 0.01)
+    phase = f64(w[xpbd.SEED] & 0xFFFF) * 0.0000958738
+    gx = num.sin(p.x * k * 1.13 + p.z * k * 0.71 - t * omega + phase) * 0.65 + num.cos(p.y * k * 1.79 + t * omega * 1.61 + phase * 1.7) * 0.35
+    gy = num.sin(p.x * k * 0.93 - p.y * k * 1.37 + t * omega * 1.29 + phase * 2.3) * 0.55 + num.cos(p.z * k * 1.91 - t * omega * 0.83 + phase) * 0.45
+    gz = num.cos(p.x * k * 1.41 + p.y * k * 0.89 - t * omega * 1.17 + phase * 3.1) * 0.60 + num.sin(p.z * k * 1.63 + t * omega * 1.93 + phase * 0.7) * 0.40
+    return vec.V3(base.x + gx * amp, base.y + gy * amp, base.z + gz * amp)
+}
+
+// Collect drag and lift on every vertex from the speeds at the start of the
+// substep, then apply them once. Drag cannot push a vertex past the wind and
+// lift only turns its path.
+fn air(mut w: vector, h: f64) {
+    rho = fromBits(w[xpbd.AIR_DENSITY])
+    n = w[xpbd.PARTICLES + 1]
+    if !(rho > 0.0) || !(h > 0.0) || n == 0 || w[xpbd.TRIANGLES + 1] + w[xpbd.SEGMENTS + 1] == 0 { return }
+    base = w[xpbd.PARTICLES]
+    work = w[xpbd.WORK]
+    calm = xpbd.get(w, xpbd.WIND)
+    windy = vec.dot(calm, calm) > 1.0e-10 || fromBits(w[xpbd.GUST]) > 1.0e-6
+    gusty = fromBits(w[xpbd.GUST]) > 1.0e-6
+    now = fromBits(w[xpbd.TIME])
+    for i in 0..n {
+        for k in 0..7 { w[work + i * xpbd.SCRATCH + xpbd.AIR_DRAG + k] = 0 }
+    }
+    active = false
+    for t in 0..w[xpbd.TRIANGLES + 1] {
+        s = w[xpbd.TRIANGLES] + t * xpbd.TRIANGLE
+        body = w[xpbd.BODIES] + w[s + 3] * xpbd.BODY
+        drag = fromBits(w[body + 3])
+        lift = fromBits(w[body + 4])
+        a = base + w[s] * xpbd.PARTICLE
+        b = base + w[s + 1] * xpbd.PARTICLE
+        c = base + w[s + 2] * xpbd.PARTICLE
+        masses = fromBits(w[a + 9]) + fromBits(w[b + 9]) + fromBits(w[c + 9])
+        if w[s + 4] != 0 && (drag > 0.0 || lift > 0.0) && masses > 0.0 {
+            ax = fromBits(w[a])
+            ay = fromBits(w[a + 1])
+            az = fromBits(w[a + 2])
+            ux = fromBits(w[b]) - ax
+            uy = fromBits(w[b + 1]) - ay
+            uz = fromBits(w[b + 2]) - az
+            vx = fromBits(w[c]) - ax
+            vy = fromBits(w[c + 1]) - ay
+            vz = fromBits(w[c + 2]) - az
+            wx = calm.x
+            wy = calm.y
+            wz = calm.z
+            if gusty {
+                gust = windAt(w, vec.V3(ax + (ux + vx) / 3.0, ay + (uy + vy) / 3.0, az + (uz + vz) / 3.0), now)
+                wx = gust.x
+                wy = gust.y
+                wz = gust.z
+            }
+            x = (fromBits(w[a + 6]) + fromBits(w[b + 6]) + fromBits(w[c + 6])) / 3.0 - wx
+            y = (fromBits(w[a + 7]) + fromBits(w[b + 7]) + fromBits(w[c + 7])) / 3.0 - wy
+            z = (fromBits(w[a + 8]) + fromBits(w[b + 8]) + fromBits(w[c + 8])) / 3.0 - wz
+            speed = sqrt(x * x + y * y + z * z)
+            nx = uy * vz - uz * vy
+            ny = uz * vx - ux * vz
+            nz = ux * vy - uy * vx
+            twice = sqrt(nx * nx + ny * ny + nz * nz)
+            if speed > 1.0e-5 && twice > 1.0e-10 && speed < 1.0e150 && twice < 1.0e300 {
+                x = x / speed
+                y = y / speed
+                z = z / speed
+                nx = nx / twice
+                ny = ny / twice
+                nz = nz / twice
+                cosine = nx * x + ny * y + nz * z
+                if cosine < 0.0 {
+                    nx = 0.0 - nx
+                    ny = 0.0 - ny
+                    nz = 0.0 - nz
+                    cosine = 0.0 - cosine
+                }
+                cv = 0.5 * rho * drag * 0.5 * twice * (cosine + 0.05) * speed / 3.0
+                li = 0.0 - 0.5 * rho * speed * speed * lift * 0.5 * twice * cosine * h / 3.0
+                lx = (nx - x * cosine) * li
+                ly = (ny - y * cosine) * li
+                lz = (nz - z * cosine) * li
+                active = true
+                for corner in 0..3 {
+                    index = w[s + corner]
+                    if fromBits(w[base + index * xpbd.PARTICLE + 9]) > 0.0 {
+                        r = work + index * xpbd.SCRATCH + xpbd.AIR_DRAG
+                        w[r] = floatBits(fromBits(w[r]) + cv)
+                        w[r + 1] = floatBits(fromBits(w[r + 1]) + wx * cv)
+                        w[r + 2] = floatBits(fromBits(w[r + 2]) + wy * cv)
+                        w[r + 3] = floatBits(fromBits(w[r + 3]) + wz * cv)
+                        w[r + 4] = floatBits(fromBits(w[r + 4]) + lx)
+                        w[r + 5] = floatBits(fromBits(w[r + 5]) + ly)
+                        w[r + 6] = floatBits(fromBits(w[r + 6]) + lz)
+                    }
+                }
+            }
+        }
+    }
+    for q in 0..w[xpbd.SEGMENTS + 1] {
+        g = w[xpbd.SEGMENTS] + q * xpbd.SEGMENT
+        rod = w[xpbd.BODIES] + w[g + 2] * xpbd.BODY
+        e = base + w[g] * xpbd.PARTICLE
+        f = base + w[g + 1] * xpbd.PARTICLE
+        blow = xpbd.zero()
+        if windy { blow = windAt(w, vec.mul(vec.add(xpbd.get(w, e), xpbd.get(w, f)), 0.5), now) }
+        pace = vec.length(vec.sub(vec.mul(vec.add(xpbd.get(w, e + 6), xpbd.get(w, f + 6)), 0.5), blow))
+        side = 0.25 * rho * fromBits(w[rod + 3]) * 2.0 * fromBits(w[rod + 6]) * fromBits(w[g + 7]) * pace
+        if fromBits(w[rod + 3]) > 0.0 && pace > 1.0e-5 && side > 0.0 && xpbd.finite(side) {
+            active = true
+            for end in 0..2 {
+                if fromBits(w[base + w[g + end] * xpbd.PARTICLE + 9]) > 0.0 {
+                    o = work + w[g + end] * xpbd.SCRATCH + xpbd.AIR_DRAG
+                    w[o] = floatBits(fromBits(w[o]) + side)
+                    xpbd.put(mut w, o + 1, vec.add(xpbd.get(w, o + 1), vec.mul(blow, side)))
+                }
+            }
+        }
+    }
+    if !active { return }
+    for j in 0..n {
+        p = base + j * xpbd.PARTICLE
+        m = work + j * xpbd.SCRATCH + xpbd.AIR_DRAG
+        inverse = fromBits(w[p + 9])
+        total = fromBits(w[m])
+        kx = fromBits(w[m + 4])
+        ky = fromBits(w[m + 5])
+        kz = fromBits(w[m + 6])
+        lifted = kx * kx + ky * ky + kz * kz > 0.0
+        if inverse > 0.0 && (total > 1.0e-30 || lifted) {
+            fx = 0.0
+            fy = 0.0
+            fz = 0.0
+            denominator = 1.0
+            if total > 1.0e-30 {
+                fx = fromBits(w[m + 1]) / total
+                fy = fromBits(w[m + 2]) / total
+                fz = fromBits(w[m + 3]) / total
+                denominator = 1.0 / (1.0 + total * inverse * h)
+            } else if windy {
+                local = windAt(w, xpbd.get(w, p), now)
+                fx = local.x
+                fy = local.y
+                fz = local.z
+            }
+            rx = (fromBits(w[p + 6]) - fx) * denominator
+            ry = (fromBits(w[p + 7]) - fy) * denominator
+            rz = (fromBits(w[p + 8]) - fz) * denominator
+            size = sqrt(rx * rx + ry * ry + rz * rz)
+            if lifted && size > 1.0e-6 {
+                kx = kx * inverse * denominator
+                ky = ky * inverse * denominator
+                kz = kz * inverse * denominator
+                along = (kx * rx + ky * ry + kz * rz) / (size * size)
+                qx = rx + kx - rx * along
+                qy = ry + ky - ry * along
+                qz = rz + kz - rz * along
+                now2 = sqrt(qx * qx + qy * qy + qz * qz)
+                if now2 > size && now2 < 1.0e150 {
+                    rx = qx * (size / now2)
+                    ry = qy * (size / now2)
+                    rz = qz * (size / now2)
+                }
+            }
+            if rx + ry + rz - (rx + ry + rz) == 0.0 {
+                w[p + 6] = floatBits(fx + rx)
+                w[p + 7] = floatBits(fy + ry)
+                w[p + 8] = floatBits(fz + rz)
+            }
+        }
+    }
+}

@@ -1,0 +1,412 @@
+// Advancing an `avbd` world. Every vertex in turn takes a Newton step on all that
+// acts on it, then the multipliers of threads and contacts learn from what is
+// left. Ports upstream src/sim/avbd/solver.blood.
+//
+//     avbdsolver.step(mut w, 1.0 / 60.0)
+//     stretch = xpbd.real(w, xpbd.MAX_STRAIN)
+import avbd
+import avbdcontact
+import avbdforce
+import avbdself
+import num
+import vec
+import xpbd
+
+// What every vertex step needs: substep, its inverse and the square of that, the
+// longest move, and whether cloth meets cloth.
+struct Pace {
+    h: f64
+    perSecond: f64
+    stiff: f64
+    most: f64
+    self: bool
+}
+
+fn particleAt(w: vector, i: u64) -> u64 {
+    return w[xpbd.PARTICLES] + i * xpbd.PARTICLE
+}
+
+fn scratch(w: vector, i: u64) -> u64 {
+    return w[xpbd.WORK] + i * avbd.SCRATCH
+}
+
+fn island(w: vector, b: u64) -> u64 {
+    return w[avbd.ISLANDS] + b * avbd.ISLAND
+}
+
+// ---- one vertex
+
+// Minus the slope over the curvature in avbd.SUM, no longer than the limit.
+fn newton(w: vector, most: f64) -> vec.V3 {
+    d = avbd.solve(w, vec.V3(0.0 - fromBits(w[avbd.SUM]), 0.0 - fromBits(w[avbd.SUM + 1]), 0.0 - fromBits(w[avbd.SUM + 2])))
+    l2 = vec.dot(d, d)
+    if l2 > most * most && l2 > 0.0 { return vec.mul(d, most / sqrt(l2)) }
+    return d
+}
+
+fn vertex(mut w: vector, i: u64, q: Pace) {
+    m = avbd.massOf(w, i)
+    if !(m > 0.0) { return }
+    at = particleAt(w, i)
+    p = xpbd.get(w, at)
+    stiff = m * q.stiff
+    xpbd.put(mut w, avbd.SUM, vec.mul(vec.sub(p, xpbd.get(w, scratch(w, i) + avbd.GOAL)), stiff))
+    for z in 3..9 { w[avbd.SUM + z] = 0 }
+    w[avbd.SUM + 3] = floatBits(stiff)
+    w[avbd.SUM + 6] = floatBits(stiff)
+    w[avbd.SUM + 8] = floatBits(stiff)
+    avbdforce.faces(mut w, i, q.perSecond)
+    avbdforce.folds(mut w, i, q.perSecond)
+    for k in 0..9 { w[avbd.BASE + k] = w[avbd.SUM + k] }
+    solid = avbdcontact.bear(mut w, i, q.h)
+    cloth = 0
+    if q.self { cloth = avbdself.bear(mut w, i) }
+    if solid + cloth > 0 { w[scratch(w, i) + avbd.TOUCHED] = 1 }
+    if !xpbd.finite3(xpbd.get(w, avbd.SUM)) { return }
+    next = vec.add(p, newton(w, q.most))
+    if q.self { next = avbdself.held(w, i, next) }
+    if !xpbd.finite3(next) { return }
+    xpbd.put(mut w, at, next)
+
+    // A step into a new contact is solved again at once with that contact, so
+    // the multipliers never see the jump.
+    fresh = avbdcontact.count(w, i) > solid
+    if !fresh && q.self { fresh = avbdself.count(w, i) > cloth }
+    if !fresh { return }
+    d = vec.sub(next, p)
+    xx = fromBits(w[avbd.BASE + 3])
+    xy = fromBits(w[avbd.BASE + 4])
+    xz = fromBits(w[avbd.BASE + 5])
+    yy = fromBits(w[avbd.BASE + 6])
+    yz = fromBits(w[avbd.BASE + 7])
+    zz = fromBits(w[avbd.BASE + 8])
+    for c in 0..9 { w[avbd.SUM + c] = w[avbd.BASE + c] }
+    xpbd.put(mut w, avbd.SUM, vec.add(xpbd.get(w, avbd.BASE), vec.V3(xx * d.x + xy * d.y + xz * d.z, xy * d.x + yy * d.y + yz * d.z, xz * d.x + yz * d.y + zz * d.z)))
+    hits = avbdcontact.bear(mut w, i, q.h)
+    if q.self { hits = hits + avbdself.bear(mut w, i) }
+    if hits > 0 && xpbd.finite3(xpbd.get(w, avbd.SUM)) {
+        w[scratch(w, i) + avbd.TOUCHED] = 1
+        back = vec.add(next, newton(w, q.most))
+        if q.self { back = avbdself.held(w, i, back) }
+        if xpbd.finite3(back) { xpbd.put(mut w, at, back) }
+    }
+}
+
+// Carry on along the change from the iteration before last.
+fn accelerate(mut w: vector, omega: f64, self: bool) {
+    for i in 0..w[xpbd.PARTICLES + 1] {
+        s = scratch(w, i)
+        if avbd.massOf(w, i) > 0.0 && w[s + avbd.TOUCHED] == 0 {
+            from = xpbd.get(w, s + avbd.ITERATE_BEFORE)
+            p = vec.add(from, vec.mul(vec.sub(xpbd.position(w, i), from), omega))
+            if self { p = avbdself.held(w, i, p) }
+            if xpbd.finite3(p) { xpbd.put(mut w, particleAt(w, i), p) }
+        }
+    }
+}
+
+// ---- resting cloth
+
+// Which bodies lie on a solid, directly or on other cloth. With `pins`, a pinned
+// vertex counts as well.
+fn ground(mut w: vector, pins: bool) {
+    nc = w[xpbd.COLLIDERS + 1]
+    for b in 0..w[xpbd.BODIES + 1] { w[island(w, b) + avbd.GROUNDED] = 0 }
+    for i in 0..w[xpbd.PARTICLES + 1] {
+        g = island(w, w[particleAt(w, i) + xpbd.OWNER]) + avbd.GROUNDED
+        if w[g] == 0 {
+            if pins && !(avbd.massOf(w, i) > 0.0) { w[g] = 1 } else {
+                for c in 0..nc {
+                    if fromBits(w[w[avbd.SOLID_DUALS] + (i * nc + c) * avbd.SOLID_DUAL + avbd.FORCE]) < 0.0 { w[g] = 1 }
+                }
+            }
+        }
+    }
+    for k in 0..w[avbd.FACE_DUALS + 1] {
+        f = w[avbd.FACES] + ((w[w[avbd.FACE_DUALS] + k * avbd.KEPT] >> 4) & 0xFFFFFFFF) * avbd.FACE
+        w[island(w, w[f + 3]) + avbd.GROUNDED] = 1
+    }
+    if w[xpbd.SELF_COLLISION] != 0 { avbdself.spreadIslands(mut w, false) }
+}
+
+// Guess how much of gravity each vertex feels, from how it sped up in the last
+// substep. Supported cloth then starts the solve where it is. The speeds before
+// the air acted are in xpbd.BEFORE.
+fn supported(mut w: vector, g: vec.V3, perSecond: f64) {
+    for i in 0..w[xpbd.PARTICLES + 1] { w[scratch(w, i) + avbd.TOUCHED] = 0 }
+    for b in 0..w[xpbd.BODIES + 1] { w[island(w, b) + avbd.FALLING] = floatBits(1.0) }
+    g2 = vec.dot(g, g)
+    if w[avbd.SUBSTEP] == 0 || !(g2 > 1.0e-12) { return }
+    nc = w[xpbd.COLLIDERS + 1]
+    for j in 0..w[xpbd.PARTICLES + 1] {
+        for c in 0..nc {
+            if fromBits(w[w[avbd.SOLID_DUALS] + (j * nc + c) * avbd.SOLID_DUAL + avbd.FORCE]) < 0.0 { w[scratch(w, j) + avbd.TOUCHED] = 1 }
+        }
+    }
+    for k in 0..w[avbd.FACE_DUALS + 1] {
+        f = w[avbd.FACES] + ((w[w[avbd.FACE_DUALS] + k * avbd.KEPT] >> 4) & 0xFFFFFFFF) * avbd.FACE
+        for corner in 0..3 { w[scratch(w, w[f + corner]) + avbd.TOUCHED] = 1 }
+    }
+    if w[xpbd.SELF_COLLISION] != 0 { avbdself.mark(mut w) }
+    ground(mut w, true)
+    for body in 0..w[xpbd.BODIES + 1] {
+        if w[island(w, body) + avbd.GROUNDED] != 0 {
+            first = w[w[xpbd.BODIES] + body * xpbd.BODY + 1]
+            mass = 0.0
+            gain = 0.0
+            for v in first..first + w[w[xpbd.BODIES] + body * xpbd.BODY + 2] {
+                m = avbd.massOf(w, v)
+                if m > 0.0 && w[scratch(w, v) + avbd.TOUCHED] == 0 {
+                    mass = mass + m
+                    gain = gain + m * vec.dot(vec.sub(xpbd.get(w, particleAt(w, v) + xpbd.BEFORE), xpbd.get(w, w[avbd.VERTICES] + v * avbd.VERTEX + avbd.SPEED_BEFORE)), g)
+                }
+            }
+            if mass > 1.0e-20 { w[island(w, body) + avbd.FALLING] = floatBits(num.clamp01(gain * perSecond / (mass * g2))) }
+        }
+    }
+}
+
+// Whether resting cloth may stop: something damps it and no solid moves.
+fn mayRest(w: vector) -> bool {
+    if !(fromBits(w[xpbd.DAMPING]) > 0.0) || w[xpbd.COLLIDERS + 1] == 0 { return false }
+    for i in 0..w[xpbd.COLLIDERS + 1] {
+        c = avbdcontact.colliderAt(w, i)
+        moving = xpbd.get(w, c + xpbd.MOVING)
+        spinning = xpbd.get(w, c + xpbd.SPINNING)
+        if vec.dot(moving, moving) > 0.0 || vec.dot(spinning, spinning) > 0.0 { return false }
+    }
+    return true
+}
+
+// Calm grounded cloth whose vertices all moved less than 2 mm/s in this step, and
+// stop it below three quarters of that. Layers in contact stop only together. A
+// fold at a turning point is not at rest, so the speed at the start counts too.
+fn quieten(mut w: vector, dt: f64) {
+    limit = 0.002 * dt * 0.002 * dt
+    for b in 0..w[xpbd.BODIES + 1] {
+        s = island(w, b)
+        w[s + avbd.QUIET] = 0
+        w[s + avbd.STOPS] = 0
+        if fromBits(w[s + avbd.START_SPEED]) < 4.0e-6 {
+            first = w[w[xpbd.BODIES] + b * xpbd.BODY + 1]
+            fastest = 0.0
+            sum = 0.0
+            furthest = 0.0
+            free = 0
+            pulled = false
+            for i in first..first + w[w[xpbd.BODIES] + b * xpbd.BODY + 2] {
+                moved = vec.sub(xpbd.position(w, i), xpbd.get(w, scratch(w, i) + avbd.STEP_START))
+                d2 = vec.dot(moved, moved)
+                if avbd.massOf(w, i) > 0.0 {
+                    v = xpbd.velocity(w, i)
+                    v2 = vec.dot(v, v)
+                    fastest = num.max(fastest, v2)
+                    furthest = num.max(furthest, d2)
+                    sum = sum + v2
+                    free = free + 1
+                } else if d2 > 1.0e-16 {
+                    pulled = true
+                }
+            }
+            if !pulled {
+                later = 0
+                if w[xpbd.STEP_COUNT] > 0 { later = 1 }
+                if free == 0 {
+                    w[s + avbd.QUIET] = 1
+                    w[s + avbd.STOPS] = later
+                } else if fastest < 1.0e-4 && sum / f64(free) < 1.0e-6 && furthest < limit {
+                    w[s + avbd.QUIET] = 1
+                    if furthest < limit * 0.5625 { w[s + avbd.STOPS] = later }
+                }
+            }
+        }
+    }
+    if w[xpbd.SELF_COLLISION] != 0 { avbdself.spreadIslands(mut w, true) }
+    slow = num.exp(-80.0 * dt)
+    for j in 0..w[xpbd.PARTICLES + 1] {
+        p = particleAt(w, j)
+        q = island(w, w[p + xpbd.OWNER])
+        if avbd.massOf(w, j) > 0.0 && w[q + avbd.GROUNDED] != 0 && w[q + avbd.QUIET] != 0 {
+            old = w[avbd.VERTICES] + j * avbd.VERTEX + avbd.SPEED_BEFORE
+            keep = slow
+            if w[q + avbd.STOPS] != 0 {
+                keep = 0.0
+                xpbd.put(mut w, p, xpbd.get(w, scratch(w, j) + avbd.STEP_START))
+            }
+            xpbd.put(mut w, p + xpbd.VELOCITY, vec.mul(xpbd.get(w, p + xpbd.VELOCITY), keep))
+            xpbd.put(mut w, old, vec.mul(xpbd.get(w, old), keep))
+        }
+    }
+}
+
+// ---- stepping
+
+// Place every vertex where it would go without other cloth or solids. Returns
+// the longest way.
+fn predict(mut w: vector, g: vec.V3, h: f64, perSecond: f64) -> f64 {
+    keep = num.exp(0.0 - fromBits(w[xpbd.DAMPING]) * h)
+    g2 = vec.dot(g, g)
+    furthest = 0.0
+    for i in 0..w[xpbd.PARTICLES + 1] {
+        at = particleAt(w, i)
+        s = scratch(w, i)
+        was = xpbd.get(w, at + xpbd.BEFORE)
+        p = xpbd.get(w, at)
+        xpbd.put(mut w, at + xpbd.BEFORE, p)
+        xpbd.put(mut w, s + avbd.GOAL, p)
+        if avbd.massOf(w, i) > 0.0 {
+            coast = vec.add(p, vec.mul(xpbd.get(w, at + xpbd.VELOCITY), keep * h))
+            goal = vec.add(coast, vec.mul(g, h * h))
+            xpbd.put(mut w, s + avbd.GOAL, goal)
+            share = 1.0
+            if w[avbd.SUBSTEP] > 0 && g2 > 1.0e-12 {
+                share = fromBits(w[island(w, w[at + xpbd.OWNER]) + avbd.FALLING])
+                if w[s + avbd.TOUCHED] != 0 { share = num.clamp01(vec.dot(vec.sub(was, xpbd.get(w, w[avbd.VERTICES] + i * avbd.VERTEX + avbd.SPEED_BEFORE)), g) * perSecond / g2) }
+            }
+            xpbd.put(mut w, at, vec.add(coast, vec.mul(g, share * h * h)))
+            furthest = num.max(furthest, vec.length(vec.sub(goal, p)))
+        }
+    }
+    return furthest
+}
+
+// Speeds follow from the way each vertex went. Leaving a solid it began in gives
+// none.
+fn recover(mut w: vector, perSecond: f64) {
+    limit = fromBits(w[xpbd.SPEED_LIMIT])
+    for i in 0..w[xpbd.PARTICLES + 1] {
+        at = particleAt(w, i)
+        old = w[avbd.VERTICES] + i * avbd.VERTEX + avbd.SPEED_BEFORE
+        v = xpbd.zero()
+        was = xpbd.zero()
+        if avbd.massOf(w, i) > 0.0 {
+            was = xpbd.get(w, at + xpbd.VELOCITY)
+            v = vec.mul(vec.sub(xpbd.get(w, at), xpbd.get(w, at + xpbd.BEFORE)), perSecond)
+            out = xpbd.get(w, scratch(w, i) + avbd.WAY_OUT)
+            if vec.dot(out, out) > 0.5 && vec.dot(was, out) <= 0.0 {
+                leaving = vec.dot(v, out)
+                if leaving > 0.0 { v = vec.sub(v, vec.mul(out, leaving)) }
+            }
+            speed = vec.length(v)
+            if !xpbd.finite3(v) { v = xpbd.zero() } else if speed > limit { v = vec.mul(v, limit / speed) }
+        }
+        xpbd.put(mut w, old, was)
+        xpbd.put(mut w, at + xpbd.VELOCITY, v)
+    }
+}
+
+fn substep(mut w: vector, h: f64) {
+    n = w[xpbd.PARTICLES + 1]
+    perSecond = 1.0 / h
+    self = w[xpbd.SELF_COLLISION] != 0
+    q = Pace(h, perSecond, perSecond * perSecond, num.max(fromBits(w[xpbd.SPEED_LIMIT]) * h * 2.0, 0.05), self)
+    g = xpbd.get(w, xpbd.GRAVITY)
+    for i in 0..w[xpbd.PINS + 1] {
+        pin = w[xpbd.PINS] + i * xpbd.PIN
+        held = particleAt(w, w[pin])
+        xpbd.put(mut w, held, xpbd.get(w, pin + 1))
+        xpbd.put(mut w, held + xpbd.VELOCITY, xpbd.zero())
+    }
+    for j in 0..n { xpbd.put(mut w, particleAt(w, j) + xpbd.BEFORE, xpbd.velocity(w, j)) }
+    avbdforce.air(mut w, h)
+    avbdforce.begin(mut w)
+    supported(mut w, g, perSecond)
+    moved = predict(mut w, g, h, perSecond)
+    avbdcontact.prepare(mut w, q.stiff, moved)
+    if self {
+        avbdself.prepare(mut w, q.stiff, moved)
+        for k in 0..n {
+            if avbd.massOf(w, k) > 0.0 { xpbd.put(mut w, particleAt(w, k), avbdself.held(w, k, xpbd.position(w, k))) }
+        }
+    }
+
+    rho = fromBits(w[avbd.CHEBYSHEV])
+    omega = 1.0
+    solid = 0
+    cloth = 0
+    iterations = w[xpbd.ITERATIONS]
+    if iterations == 0 { iterations = 1 }
+    for it in 0..iterations {
+        if rho > 0.0 {
+            for a in 0..n { xpbd.put(mut w, scratch(w, a) + avbd.ITERATE, xpbd.position(w, a)) }
+        }
+        forward = (it + w[avbd.SUBSTEP]) & 1 == 0
+        for v in 0..n {
+            if forward { vertex(mut w, v, q) } else { vertex(mut w, n - 1 - v, q) }
+        }
+        if rho > 0.0 {
+            if it == 1 { omega = 2.0 / (2.0 - rho * rho) }
+            if it > 1 {
+                omega = 4.0 / (4.0 - rho * rho * omega)
+                accelerate(mut w, omega, self)
+            }
+            for c in 0..n { xpbd.put(mut w, scratch(w, c) + avbd.ITERATE_BEFORE, xpbd.get(w, scratch(w, c) + avbd.ITERATE)) }
+        }
+        avbdforce.learn(mut w)
+        solid = avbdcontact.learnAll(mut w, h)
+        if self { cloth = avbdself.learnAll(mut w) }
+    }
+    w[xpbd.SOLID_CONTACTS] = w[xpbd.SOLID_CONTACTS] + solid
+    w[xpbd.SELF_CONTACTS] = w[xpbd.SELF_CONTACTS] + cloth
+
+    avbdcontact.keep(mut w, avbd.TOUCHES, avbd.TOUCH, avbd.TOUCH_KEY, avbd.TOUCH_DUAL, avbd.FACE_DUALS)
+    if self { avbdcontact.keep(mut w, avbd.MEETINGS, avbd.MEETING, avbd.MEETING_KEY, avbd.MEETING_DUAL, avbd.SELF_DUALS) }
+    avbdforce.settle(mut w, h)
+    recover(mut w, perSecond)
+    if self { avbdself.rebound(mut w) }
+    avbdforce.calm(mut w, h)
+    w[xpbd.TIME] = floatBits(fromBits(w[xpbd.TIME]) + h)
+    w[avbd.SUBSTEP] = w[avbd.SUBSTEP] + 1
+}
+
+fn report(mut w: vector) {
+    fastest = 0.0
+    for i in 0..w[xpbd.PARTICLES + 1] {
+        speed = vec.length(xpbd.velocity(w, i))
+        if speed > fastest && xpbd.finite(speed) { fastest = speed }
+    }
+    w[xpbd.MAX_SPEED] = floatBits(fastest)
+    strain = 0.0
+    for j in 0..w[xpbd.SPRINGS + 1] {
+        s = w[xpbd.SPRINGS] + j * xpbd.SPRING
+        // Diagonals of a grid are not threads.
+        if w[s + 3] == 0 {
+            e = vec.length(vec.sub(xpbd.position(w, w[s + 1]), xpbd.position(w, w[s]))) / fromBits(w[s + 2]) - 1.0
+            if e > strain && xpbd.finite(e) { strain = e }
+        }
+    }
+    w[xpbd.MAX_STRAIN] = floatBits(strain)
+}
+
+// Advance by `dt` seconds. xpbd.SOLID_CONTACTS, SELF_CONTACTS, MAX_SPEED and
+// MAX_STRAIN then describe the step.
+fn step(mut w: vector, dt: f64) {
+    w[xpbd.SOLID_CONTACTS] = 0
+    w[xpbd.SELF_CONTACTS] = 0
+    if dt > 0.0 && xpbd.finite(dt) {
+        n = w[xpbd.PARTICLES + 1]
+        if n == 0 {
+            w[xpbd.TIME] = floatBits(fromBits(w[xpbd.TIME]) + dt)
+        } else {
+            avbd.link(mut w)
+            xpbd.zeroed(mut w, xpbd.WORK, avbd.SCRATCH, n)
+            xpbd.zeroed(mut w, avbd.ISLANDS, avbd.ISLAND, w[xpbd.BODIES + 1])
+            calm = mayRest(w)
+            for i in 0..n {
+                xpbd.put(mut w, scratch(w, i) + avbd.STEP_START, xpbd.position(w, i))
+                v = xpbd.velocity(w, i)
+                fastest = island(w, w[particleAt(w, i) + xpbd.OWNER]) + avbd.START_SPEED
+                w[fastest] = floatBits(num.max(fromBits(w[fastest]), vec.dot(v, v)))
+            }
+            substeps = w[xpbd.SUBSTEPS]
+            if substeps == 0 { substeps = 1 }
+            for k in 0..substeps { substep(mut w, dt / f64(substeps)) }
+            if calm && w[xpbd.SOLID_CONTACTS] > 0 {
+                ground(mut w, false)
+                quieten(mut w, dt)
+            }
+        }
+        w[xpbd.STEP_COUNT] = w[xpbd.STEP_COUNT] + 1
+    }
+    report(mut w)
+}
