@@ -1,0 +1,244 @@
+// Whether speech stays above the music and sounds around it, window by window, so a
+// short spike that buries a word shows even when the loudness of the whole film is
+// right. Ported from Bloodshot's src/host/qa: qa_dialogue_snr.blood.
+//
+//   o = qavoice.options()
+//   o.judged = true
+//   o.least = 6.0
+//   report = qavoice.check(voice, bed, o)
+//
+// A track is a u64[] as in the audio packages.
+import audio
+import measure
+import num
+
+const undefined = 0x7FF8000000000000
+const silence = 1.0e-12
+const mostDb = 120.0
+const mostWorst = 5
+
+struct Options {
+    windowMs: u64
+    hopMs: u64
+    // Speech under this level in dBFS does not count.
+    gate: f64
+    // With `judged`, every window needs `least` decibels over the bed.
+    judged: bool
+    least: f64
+}
+
+fn options() -> Options {
+    return Options(250, 100, -40.0, false, 0.0)
+}
+
+// A report is a u64[] of doubles: these fields, then five for each of the worst
+// moments, see enum Moment. Least, Tenth and Median are undefined without speech.
+enum Field { Rate, WindowMs, HopMs, Gate, Active, Least, Tenth, Median, Judged, Threshold, Violations, Passed, Worst }
+
+// Bed is undefined when the bed is silent.
+enum Moment { Start, End, Voice, Bed, Ratio }
+
+fn get(r: u64[], field: Field) -> f64 {
+    return fromBits(r[u64(field)])
+}
+
+fn count(r: u64[], field: Field) -> u64 {
+    return u64(get(r, field))
+}
+
+fn passed(r: u64[]) -> bool {
+    return get(r, Field.Passed) == 1.0
+}
+
+fn moment(r: u64[], i: u64, field: Moment) -> f64 {
+    return fromBits(r[Field.len + i * Moment.len + u64(field)])
+}
+
+// Why two tracks cannot be compared, or "".
+fn problem(voice: u64[], bed: u64[], o: Options) -> string {
+    if voice[1] != bed[1] { return "dialogue is " + text(voice[1]) + " Hz but bed is " + text(bed[1]) + " Hz; sample rates must match" }
+    if !audio.allFinite(voice) { return "dialogue WAV contains non-finite samples" }
+    if !audio.allFinite(bed) { return "bed WAV contains non-finite samples" }
+    if o.windowMs == 0 || o.hopMs == 0 { return "--snr-window-ms and --snr-hop-ms must be >= 1" }
+    return ""
+}
+
+// RMS of both channels. Frames after the end of the track count as silence.
+fn rms(t: u64[], from: u64, to: u64) -> f64 {
+    end = to
+    if end > t[0] { end = t[0] }
+    if from >= end { return 0.0 }
+    sum = 0.0
+    for i in 8 + 2 * from..8 + 2 * end { sum = sum + fromBits(t[i]) * fromBits(t[i]) }
+    return sqrt(sum / f64((to - from) * 2))
+}
+
+// Add the moment from one frame to another when somebody speaks.
+fn weigh(voice: u64[], bed: u64[], from: u64, to: u64, gate: f64, mut out: vector) {
+    level = rms(voice, from, to)
+    if level <= silence { return }
+    db = 20.0 * num.log10(level)
+    if db < gate { return }
+    other = rms(bed, from, to)
+    bedDb = fromBits(undefined)
+    ratio = mostDb
+    if other > silence {
+        bedDb = 20.0 * num.log10(other)
+        ratio = num.clamp(db - bedDb, -mostDb, mostDb)
+    }
+    push(mut out, floatBits(f64(from) / f64(voice[1])))
+    push(mut out, floatBits(f64(to) / f64(voice[1])))
+    push(mut out, floatBits(db))
+    push(mut out, floatBits(bedDb))
+    push(mut out, floatBits(ratio))
+}
+
+fn read(list: vector, i: u64, field: Moment) -> f64 {
+    return fromBits(list[i * Moment.len + u64(field)])
+}
+
+// Windows under the limit that touch become one moment with its worst levels.
+fn buried(all: vector, limit: f64, mut out: vector) {
+    for i in 0..all.len / Moment.len {
+        ratio = read(all, i, Moment.Ratio)
+        if ratio >= limit { continue }
+        k = out.len / Moment.len
+        if k > 0 && read(all, i, Moment.Start) <= read(out, k - 1, Moment.End) + 1.0e-9 {
+            at = (k - 1) * Moment.len
+            out[at + 1] = floatBits(num.max(read(out, k - 1, Moment.End), read(all, i, Moment.End)))
+            if ratio < read(out, k - 1, Moment.Ratio) {
+                for f in 2..Moment.len { out[at + f] = all[i * Moment.len + f] }
+            }
+        } else {
+            for f in 0..Moment.len { push(mut out, all[i * Moment.len + f]) }
+        }
+    }
+}
+
+// Up to five of the worst moments that do not overlap, worst first.
+fn worst(list: vector, mut out: vector) {
+    for round in 0..mostWorst {
+        best = 0
+        found = false
+        for i in 0..list.len / Moment.len {
+            start = read(list, i, Moment.Start)
+            taken = false
+            for k in 0..out.len / Moment.len {
+                if start < read(out, k, Moment.End) && read(out, k, Moment.Start) < read(list, i, Moment.End) { taken = true }
+            }
+            if !taken && (!found || read(list, i, Moment.Ratio) < read(list, best, Moment.Ratio)) {
+                best = i
+                found = true
+            }
+        }
+        if !found { return }
+        for f in 0..Moment.len { push(mut out, list[best * Moment.len + f]) }
+    }
+}
+
+fn framesOf(ms: u64, rate: u64) -> u64 {
+    n = (rate * ms + 500) / 1000
+    if n == 0 { return 1 }
+    return n
+}
+
+// Compare speech with everything else. Without `judged` it always passes.
+fn check(voice: u64[], bed: u64[], o: Options) -> u64[] {
+    why = problem(voice, bed, o)
+    if why != "" { fail(why) }
+    all = vector()
+    n = voice[0]
+    width = framesOf(o.windowMs, voice[1])
+    if n > 0 && n < width { weigh(voice, bed, 0, n, o.gate, mut all) }
+    if n >= width {
+        start = 0
+        last = 0
+        while start + width <= n {
+            weigh(voice, bed, start, start + width, o.gate, mut all)
+            last = start + width
+            start = start + framesOf(o.hopMs, voice[1])
+        }
+        if last < n { weigh(voice, bed, n - width, n, o.gate, mut all) }
+    }
+    many = all.len / Moment.len
+    ratios = floats(many)
+    violations = 0
+    for i in 0..many {
+        ratios[i] = read(all, i, Moment.Ratio)
+        if o.judged && ratios[i] < o.least { violations = violations + 1 }
+    }
+    sorted = measure.ordered(ratios)
+    found = vector()
+    spans = vector()
+    if o.judged { buried(all, o.least, mut spans) }
+    if spans.len > 0 { worst(spans, mut found) } else { worst(all, mut found) }
+    out = array(Field.len + found.len)
+    for i in 0..found.len { out[Field.len + i] = found[i] }
+    put(mut out, Field.Rate, f64(voice[1]))
+    put(mut out, Field.WindowMs, f64(o.windowMs))
+    put(mut out, Field.HopMs, f64(o.hopMs))
+    put(mut out, Field.Gate, o.gate)
+    put(mut out, Field.Active, f64(many))
+    if many > 0 {
+        put(mut out, Field.Least, sorted[0])
+        put(mut out, Field.Tenth, measure.shareOf(sorted, 0.1))
+        put(mut out, Field.Median, measure.shareOf(sorted, 0.5))
+    } else {
+        out[u64(Field.Least)] = undefined
+        out[u64(Field.Tenth)] = undefined
+        out[u64(Field.Median)] = undefined
+    }
+    if o.judged { put(mut out, Field.Judged, 1.0) }
+    put(mut out, Field.Threshold, o.least)
+    put(mut out, Field.Violations, f64(violations))
+    if violations == 0 { put(mut out, Field.Passed, 1.0) }
+    put(mut out, Field.Worst, f64(found.len / Moment.len))
+    return move out
+}
+
+fn put(mut r: u64[], field: Field, x: f64) {
+    r[u64(field)] = floatBits(x)
+}
+
+// ---- Reports as text ----
+
+fn number(x: f64, places: u64) -> string {
+    if x - x != 0.0 { return "null" }
+    return measure.fixed(x, places)
+}
+
+fn asJson(r: u64[]) -> string {
+    a = "{\"weighting\":\"rms\",\"sample_rate\":" + text(count(r, Field.Rate)) + ",\"window_ms\":" + text(count(r, Field.WindowMs))
+    a = a + ",\"hop_ms\":" + text(count(r, Field.HopMs)) + ",\"voice_gate_dbfs\":" + number(get(r, Field.Gate), 2)
+    a = a + ",\"active_windows\":" + text(count(r, Field.Active)) + ",\"min_snr_db\":" + number(get(r, Field.Least), 2)
+    a = a + ",\"p10_snr_db\":" + number(get(r, Field.Tenth), 2) + ",\"median_snr_db\":" + number(get(r, Field.Median), 2) + ",\"worst_intervals\":["
+    for i in 0..count(r, Field.Worst) {
+        if i > 0 { a = a + "," }
+        a = a + "{\"start_s\":" + number(moment(r, i, Moment.Start), 3) + ",\"end_s\":" + number(moment(r, i, Moment.End), 3)
+        a = a + ",\"voice_db\":" + number(moment(r, i, Moment.Voice), 2) + ",\"bed_db\":" + number(moment(r, i, Moment.Bed), 2)
+        a = a + ",\"snr_db\":" + number(moment(r, i, Moment.Ratio), 2) + "}"
+    }
+    a = a + "]"
+    if count(r, Field.Active) == 0 { a = a + ",\"note\":\"no active speech above voice gate\"" }
+    if get(r, Field.Judged) == 1.0 {
+        a = a + ",\"threshold_db\":" + number(get(r, Field.Threshold), 2) + ",\"violations\":" + text(count(r, Field.Violations))
+        if passed(r) { a = a + ",\"passed\":true" } else { a = a + ",\"passed\":false" }
+    }
+    return a + "}"
+}
+
+fn summary(r: u64[]) -> string {
+    if count(r, Field.Active) == 0 { return "dialogue_snr (rms): active_windows=0 (no active speech above " + number(get(r, Field.Gate), 1) + " dBFS)" }
+    a = "dialogue_snr (rms): active_windows=" + text(count(r, Field.Active)) + " min=" + number(get(r, Field.Least), 2)
+    a = a + "dB p10=" + number(get(r, Field.Tenth), 2) + "dB median=" + number(get(r, Field.Median), 2) + "dB"
+    if get(r, Field.Judged) == 1.0 {
+        a = a + " threshold=" + number(get(r, Field.Threshold), 1) + "dB violations=" + text(count(r, Field.Violations))
+        if passed(r) { a = a + " PASS" } else { a = a + " FAIL" }
+    }
+    if count(r, Field.Worst) == 0 { return a }
+    bed = "-inf"
+    db = moment(r, 0, Moment.Bed)
+    if db - db == 0.0 { bed = number(db, 2) + "dBFS" }
+    a = a + " worst=[" + number(moment(r, 0, Moment.Start), 3) + ".." + number(moment(r, 0, Moment.End), 3) + "s] voice="
+    return a + number(moment(r, 0, Moment.Voice), 2) + "dBFS bed=" + bed + " snr=" + number(moment(r, 0, Moment.Ratio), 2) + "dB"
+}

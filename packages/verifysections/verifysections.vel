@@ -1,0 +1,328 @@
+// Loudness, stereo, clicks and ten octave bands for each part of a soundtrack or of
+// its stems, and whether a part keeps to its chord. Ported from Bloodshot's
+// src/verify/audio: audio_sections.blood.
+//
+//   verse = verifysections.section(track, 0.0, 8.0)
+//   fit = verifysections.fit(verifysections.chroma(track, 0.0, 8.0), "0 4 7")
+//
+// A track is a u64[] as in the audio packages. Times are seconds.
+import audio
+import audioqa
+import json
+import loudness
+import num
+
+const undefined = 0x7FF8000000000000
+const points = 8192
+
+// A report is a u64[] of doubles. Octave is the first of ten bands, 31.5 Hz to
+// 16 kHz. Share and Masking are 0 unless stem() wrote them.
+enum Field { Start, End, Frames, Lufs, Peak, Rms, Crest, Correlation, Clicks, Step, Share, Masking, Octave }
+
+const size = 22
+
+fn get(report: u64[], field: Field) -> f64 {
+    return fromBits(report[u64(field)])
+}
+
+fn octave(report: u64[], band: u64) -> f64 {
+    return fromBits(report[u64(Field.Octave) + band])
+}
+
+// Nominal center of an octave band in hertz.
+fn bandHz(band: u64) -> f64 {
+    centers = audio.table("31.5 63 125 250 500 1000 2000 4000 8000 16000")
+    return fromBits(centers[band])
+}
+
+fn put(mut report: u64[], field: Field, x: f64) {
+    report[u64(field)] = floatBits(x)
+}
+
+struct Span {
+    from: u64
+    to: u64
+}
+
+fn frameAt(t: u64[], s: f64) -> u64 {
+    if s <= 0.0 { return 0 }
+    f = num.floor(s * f64(t[1]) + 0.5)
+    if f >= f64(t[0]) { return t[0] }
+    return u64(f)
+}
+
+fn span(t: u64[], start: f64, end: f64) -> Span {
+    if t[0] == 0 || start - start != 0.0 || end - end != 0.0 { return Span(0, 0) }
+    from = frameAt(t, start)
+    to = frameAt(t, end)
+    if to < from { to = from }
+    return Span(from, to)
+}
+
+// ---- Spectra ----
+
+// Mean square of both channels in each bin up to half the rate, over windows of `n`
+// points with half overlap.
+fn power(t: u64[], from: u64, to: u64, n: u64) -> f64[] {
+    half = n / 2
+    out = floats(half + 1)
+    if to <= from { return move out }
+    width = n
+    if to - from < n { width = to - from }
+    w = audioqa.hannOver(width)
+    energy = 0.0
+    for x in w { energy = energy + fromBits(x) * fromBits(x) }
+    if !(energy > 0.0) { return move out }
+    plan = audio.plan(n)
+    re = array(n)
+    im = array(n)
+    windows = 0
+    start = from
+    while start + width <= to {
+        for i in 0..width {
+            re[i] = floatBits(audio.finiteOr0(fromBits(t[8 + 2 * (start + i)])) * fromBits(w[i]))
+            im[i] = floatBits(audio.finiteOr0(fromBits(t[9 + 2 * (start + i)])) * fromBits(w[i]))
+        }
+        for i in width..n {
+            re[i] = 0
+            im[i] = 0
+        }
+        audio.forward(plan, mut re, mut im)
+        for k in 0..half + 1 {
+            a = fromBits(re[k])
+            b = fromBits(im[k])
+            e = a * a + b * b
+            if k > 0 && k < half {
+                c = fromBits(re[n - k])
+                d = fromBits(im[n - k])
+                e = e + c * c + d * d
+            }
+            out[k] = out[k] + e
+        }
+        windows = windows + 1
+        start = start + half
+    }
+    scale = 1.0 / (2.0 * f64(n) * energy * f64(windows))
+    for mut x in out { x = x * scale }
+    return move out
+}
+
+// Ten bands around 1000 * 2^(band - 5) Hz. A bin on an edge counts in part.
+fn octaves(mut report: u64[], p: f64[], binHz: f64) {
+    half = p.len - 1
+    center = 31.25
+    for b in 0..10 {
+        low = center * 0.7071067811865476 / binHz
+        high = center * 1.4142135623730951 / binHz
+        first = u64(num.floor(low))
+        if first < 1 { first = 1 }
+        last = u64(num.floor(high + 1.0))
+        if last > half { last = half }
+        sum = 0.0
+        for k in first..last + 1 {
+            right = f64(k) + 0.5
+            if k == half { right = f64(k) }
+            part = num.min(right, high) - num.max(f64(k) - 0.5, low)
+            if k == half { part = part * 2.0 }
+            if part > 0.0 { sum = sum + p[k] * part }
+        }
+        report[u64(Field.Octave) + b] = floatBits(loudness.level(sqrt(sum)))
+        center = center * 2.0
+    }
+}
+
+// ---- Parts ----
+
+fn unmeasured(start: f64, end: f64, frames: u64, level: f64, value: f64) -> u64[] {
+    r = array(size)
+    for i in 0..size { r[i] = floatBits(level) }
+    put(mut r, Field.Start, start)
+    put(mut r, Field.End, end)
+    put(mut r, Field.Frames, f64(frames))
+    put(mut r, Field.Crest, value)
+    put(mut r, Field.Correlation, value)
+    put(mut r, Field.Clicks, 0.0)
+    put(mut r, Field.Step, value)
+    put(mut r, Field.Share, 0.0)
+    put(mut r, Field.Masking, 0.0)
+    return move r
+}
+
+fn section(t: u64[], start: f64, end: f64) -> u64[] {
+    s = span(t, start, end)
+    if s.to <= s.from { return unmeasured(start, end, 0, -120.0, 0.0) }
+    frames = s.to - s.from
+    part = audio.cut(t, s.from, s.to)
+    if !audio.allFinite(part) { return unmeasured(start, end, frames, fromBits(undefined), fromBits(undefined)) }
+    sumL = 0.0
+    sumR = 0.0
+    square = 0.0
+    top = 0.0
+    for i in 0..frames {
+        l = fromBits(part[8 + 2 * i])
+        r = fromBits(part[9 + 2 * i])
+        sumL = sumL + l
+        sumR = sumR + r
+        square = square + 0.5 * (l * l + r * r)
+        top = num.max(top, num.max(num.abs(l), num.abs(r)))
+    }
+    meanL = sumL / f64(frames)
+    meanR = sumR / f64(frames)
+    both = 0.0
+    varL = 0.0
+    varR = 0.0
+    clicks = 0
+    most = 0.0
+    slope = audioqa.calm
+    for i in 0..frames {
+        l = fromBits(part[8 + 2 * i]) - meanL
+        r = fromBits(part[9 + 2 * i]) - meanR
+        both = both + l * r
+        varL = varL + l * l
+        varR = varR + r * r
+        if i > 0 {
+            d = audioqa.stepOf(part, i - 1, i)
+            most = num.max(most, d)
+            if audioqa.isClick(d, slope) { clicks = clicks + 1 }
+            slope = audioqa.nextSlope(d, slope)
+        }
+    }
+    spread = sqrt(varL * varR)
+    correlation = 0.0
+    if spread > 1.0e-12 { correlation = num.clamp(both / spread, -1.0, 1.0) }
+    out = unmeasured(start, end, frames, 0.0, 0.0)
+    put(mut out, Field.Lufs, loudness.integrated(part))
+    rms = loudness.level(sqrt(square / f64(frames)))
+    put(mut out, Field.Peak, loudness.level(top))
+    put(mut out, Field.Rms, rms)
+    if rms > -119.0 { put(mut out, Field.Crest, loudness.level(top) - rms) }
+    put(mut out, Field.Correlation, correlation)
+    put(mut out, Field.Clicks, f64(clicks))
+    put(mut out, Field.Step, most)
+    p = power(part, 0, frames, points)
+    octaves(mut out, p, f64(t[1]) / f64(points))
+    return move out
+}
+
+// ---- Stems ----
+
+// Add a stem to a mix that is at least as long. Undefined samples count as silence.
+fn add(mut mix: u64[], stem: u64[]) {
+    if mix[0] < stem[0] { fail("the mix is shorter than its stem") }
+    for i in 8..8 + 2 * stem[0] { mix[i] = floatBits(fromBits(mix[i]) + audio.finiteOr0(fromBits(stem[i]))) }
+}
+
+// The report of one stem with its level against the sum of all stems, and how much
+// of the sound around it is not its own, 0 to 1.
+fn stem(t: u64[], mix: u64[], start: f64, end: f64) -> u64[] {
+    out = section(t, start, end)
+    s = span(mix, start, end)
+    own = 0.0
+    sum = 0.0
+    other = 0.0
+    for i in 8 + 2 * s.from..8 + 2 * s.to {
+        all = fromBits(mix[i])
+        x = 0.0
+        if i < 8 + 2 * t[0] { x = audio.finiteOr0(fromBits(t[i])) }
+        own = own + 0.5 * x * x
+        sum = sum + 0.5 * all * all
+        other = other + 0.5 * (all - x) * (all - x)
+    }
+    frames = 1.0
+    if s.to > s.from { frames = f64(s.to - s.from) }
+    ownRms = sqrt(own / frames)
+    sumRms = sqrt(sum / frames)
+    share = loudness.level(ownRms) - loudness.level(sumRms)
+    if ownRms <= 1.0e-6 { share = -120.0 }
+    if sumRms <= 1.0e-6 { share = 0.0 }
+    put(mut out, Field.Share, share)
+    if own + other > 1.0e-18 { put(mut out, Field.Masking, other / (own + other)) }
+    return move out
+}
+
+// ---- Chords ----
+
+// How the energy from 55 to 4200 Hz divides over the twelve notes, C first, or all 0
+// for silence.
+fn chroma(t: u64[], start: f64, end: f64) -> f64[] {
+    out = floats(12)
+    s = span(t, start, end)
+    if s.to <= s.from { return move out }
+    n = points
+    if s.to - s.from >= 16384 { n = 16384 }
+    p = power(t, s.from, s.to, n)
+    total = 0.0
+    for k in 1..p.len {
+        hz = f64(k) * f64(t[1]) / f64(n)
+        if hz < 55.0 { continue }
+        if hz > 4200.0 { break }
+        note = u64(num.floor(69.0 + 12.0 * num.log2(hz / 440.0) + 0.5)) % 12
+        out[note] = out[note] + p[k]
+        total = total + p[k]
+    }
+    for mut x in out {
+        if total > 1.0e-18 { x = x / total } else { x = 0.0 }
+    }
+    return move out
+}
+
+struct Fit {
+    inside: f64
+    outside: f64
+    // Share of the energy on notes of the chord.
+    ratio: f64
+    strongest: u64
+    // Strongest note outside the chord, 12 for none.
+    rogue: u64
+}
+
+// How well a profile keeps to a chord, given as the numbers of its notes, "0 4 7"
+// for C major.
+fn fit(profile: f64[], notes: string) -> Fit {
+    expected = array(12)
+    asked = audio.table(notes)
+    for x in asked { expected[u64(fromBits(x)) % 12] = 1 }
+    f = Fit(0.0, 0.0, 0.0, 0, 12)
+    most = -1.0
+    worst = 0.0
+    for i in 0..12 {
+        x = num.max(audio.finiteOr0(profile[i]), 0.0)
+        if x > most {
+            most = x
+            f.strongest = i
+        }
+        if expected[i] == 1 { f.inside = f.inside + x } else {
+            f.outside = f.outside + x
+            if x > worst {
+                worst = x
+                f.rogue = i
+            }
+        }
+    }
+    if f.inside + f.outside > 1.0e-18 { f.ratio = f.inside / (f.inside + f.outside) }
+    return f
+}
+
+// ---- Reports as text ----
+
+fn part(name: string, value: f64, places: u64) -> string {
+    return ",\"" + name + "\":" + audioqa.number(value, places)
+}
+
+fn asJson(name: string, r: u64[]) -> string {
+    a = "{\"name\":" + json.quote(name) + part("start_s", get(r, Field.Start), 3) + part("end_s", get(r, Field.End), 3)
+    a = a + part("frames", get(r, Field.Frames), 0) + part("integrated_lufs", get(r, Field.Lufs), 2)
+    a = a + part("peak_dbfs", get(r, Field.Peak), 2) + part("rms_dbfs", get(r, Field.Rms), 2) + part("crest_db", get(r, Field.Crest), 2)
+    a = a + part("stereo_correlation", get(r, Field.Correlation), 4) + part("click_count", get(r, Field.Clicks), 0)
+    a = a + part("max_step", get(r, Field.Step), 4) + ",\"octave_db\":["
+    for b in 0..10 {
+        if b > 0 { a = a + "," }
+        a = a + audioqa.number(octave(r, b), 2)
+    }
+    return a + "]}"
+}
+
+// One part of a stem, an entry of the list "sections" of upstream's stem report.
+fn stemJson(name: string, r: u64[]) -> string {
+    return "{\"report\":" + asJson(name, r) + part("stem_share_db", get(r, Field.Share), 2) + part("masking_ratio", get(r, Field.Masking), 4) + "}"
+}
