@@ -6,13 +6,12 @@
 // brings the pixels back, and the code goes on where it was. So nobody can see old pixels or
 // lose new ones, and no package has to know about any of this.
 //
-// Vela gets its arrays from `calloc` and ends them with `free`. This file has both for the
-// objects of the program itself: `calloc` places the one array that `hostPixels` announced,
-// `free` learns that a canvas has ended, and everything else goes to the system.
+// The hooks in arrays.m place the one array that hostPixels announced and tell us
+// when a canvas has ended. All other allocations go to the system.
 #import "mac.h"
+#include "arrays.h"
 #include "paint.h"
 #include <crt_externs.h>
-#include <dlfcn.h>
 #include <errno.h>
 #include <math.h>
 #include <os/lock.h>
@@ -313,23 +312,16 @@ static uint64_t *place(uint64_t words) {
     return out;
 }
 
-void *calloc(size_t count, size_t size) {
-    static void *(*system_)(size_t, size_t);
-    if (announced) {
-        uint64_t words = announced;
-        size_t bytes;
-        if (!__builtin_mul_overflow(count, size, &bytes) && bytes == words * 8) {
-            announced = 0;
-            void *out = place(words);
-            if (out) return out;
-        }
-    }
-    if (!system_) system_ = (void *(*)(size_t, size_t))dlsym(RTLD_NEXT, "calloc");
-    return system_(count, size);
+static void *allocate_array(size_t count, size_t size) {
+    if (!announced) return NULL;
+    uint64_t words = announced;
+    size_t bytes;
+    if (__builtin_mul_overflow(count, size, &bytes) || bytes != words * 8) return NULL;
+    announced = 0;
+    return place(words);
 }
 
-void free(void *p) {
-    static void (*system_)(void *);
+static bool release_array(void *p) {
     uintptr_t a = (uintptr_t)p;
     if (a >= low && a < high) {
         os_unfair_lock_lock(&lock);
@@ -343,12 +335,16 @@ void free(void *p) {
             // gets this address has new ones.
             munmap(map, bytes);
             os_unfair_lock_unlock(&lock);
-            return;
+            return true;
         }
         os_unfair_lock_unlock(&lock);
     }
-    if (!system_) system_ = (void (*)(void *))dlsym(RTLD_NEXT, "free");
-    system_(p);
+    return false;
+}
+
+__attribute__((constructor))
+static void register_arrays(void) {
+    mac_arrays(allocate_array, release_array);
 }
 
 // ---- For packages/gpucanvas ----
