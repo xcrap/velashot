@@ -1,0 +1,998 @@
+// The full layered surface of upstream's renderer: GGX that stretches along the
+// grain, rough diffuse, fuzz, a tinted coat with its own normal, interference
+// films, two crossing yarns, light through thin sheets, hair, bare rock and
+// frosted glass. Ports src/linux/trace/bsdf.c.
+//
+// A surface is a u64[] of `size` words. packages/tracesurface writes the first
+// part from a hit, `setup` fills the rest, and then `eval` and `sample` take
+// world directions. Words hold doubles unless a comment says they are whole.
+import bsdf
+import bsdfcloth
+import bsdffiber
+import bsdffuzz
+import material
+import num
+import texture
+import tracemap
+import vec
+import worldwide
+
+const size = 512
+
+// What a ray met.
+const frame = 0         // Tangent, bitangent and shading normal
+const coatFrame = 9
+const point = 18
+const local = 21        // The point in object space
+const geometric = 24    // Of the facet, toward the viewer
+const base = 27
+const emission = 30
+const rough = 33
+const coatRough = 34
+const coatWiden = 35    // Relief that has widened the base too
+const metal = 36
+const water = 37
+const ao = 38
+const footprint = 39
+const front = 40        // Whole: 1 when the ray came from outside
+const level = 41        // Normal without any relief
+const tissue = 44       // Share under the skin, and of thin parts
+const strand = 46       // Where the ray crosses a hair, and its radius
+const weft = 48         // Anisotropy of the weft where it shows
+const weftShare = 49
+const weftRough = 50
+const swatch = 51
+const coat = 54
+const spot = 55         // 14 words for packages/tracemap
+const look = 69         // Whole: the material in the world
+const object = 70       // Whole
+const triangle = 71     // Whole
+const bed = 72          // Whole: 1 for a ribbon of parallel hairs
+const around = 73       // Azimuthal roughness of the hair
+const lock = 74         // Whole: 1 when light also spreads among neighbors
+const cached = 75        // Share of the diffuse light that packages/traceprobe gives
+const surfaceSize = 96
+
+// The lobes.
+const view = 96
+const coatView = 99
+const kd = 102
+const f0 = 105
+const f0d = 108
+const boost = 111
+const under = 114       // Light left for the diffuse part
+const coatBoost = 117
+const path = 120        // Light that gets out through the coat
+const fuzzTint = 123
+const fuzzTerms = 126
+const tail = 129
+const tailD = 132
+const weftF0 = 135
+const weftBoost = 138
+const alphaX = 141
+const alphaY = 142
+const weftX = 143
+const weftY = 144
+const forwardG = 145
+const forwardShare = 146
+const coatTint = 147
+const coatIor = 150
+const matte = 151       // Diffuse roughness
+const fuzz = 152
+const fuzzPick = 153
+const film = 154        // Nanometers
+const gloss = 155
+const glossPick = 156
+const coatPick = 157
+const through = 158
+const weftMix = 159
+const cloth = 160       // Whole: 1 along the warp, 2 along the weft
+const hair = 161        // Whole
+const rock = 162        // Whole: 1 for terrain and 2 for the dust of the Moon
+const pile = 163        // Share of the soft pile of a knit
+const clothWidths = 164 // Four for the warp, four for the weft
+const clothPick = 172   // Chance of the surface lobe, warp and weft
+const fiberAt = 192
+const scratch = 448     // For arithmetic that needs a list
+
+// ---- The table ----
+//
+// Light that a white GGX lobe reflects for ten stretches and five headings, and
+// the terms of the fuzz. A stretch of zero is round and always there. The rest
+// costs a tenth of a second, so `need` lists the stretches of a scene.
+
+const stretches = 10
+const headings = 5
+const block = 1568
+const fuzzBase = 78400
+const tableSize = 81472
+
+fn table() -> u64[] {
+    out = array(tableSize)
+    plain = bsdf.table()
+    for h in 0..headings {
+        for i in 0..block { out[h * block + i] = plain[i] }
+    }
+    bsdffuzz.unpack(mut out, fuzzBase)
+    return move out
+}
+
+// The two roughnesses for a round roughness and a stretch from 0 to 1.
+fn aspectOf(anisotropy: f64) -> f64 {
+    return sqrt(1.0 - 0.92 * num.abs(anisotropy))
+}
+
+fn stretchOf(anisotropy: f64) -> f64 {
+    // The last factor is 1 / (1 - sqrt(0.08)).
+    return num.clamp01((1.0 - aspectOf(anisotropy)) * 1.3943767519361135) * 9.0
+}
+
+fn smith(v: vec.V3, ax: f64, ay: f64) -> f64 {
+    return 2.0 * v.z / num.max(1.0e-7, v.z + sqrt(v.x * v.x * ax * ax + v.y * v.y * ay * ay + v.z * v.z))
+}
+
+// A visible normal of the stretched surface.
+fn visible(from: vec.V3, ax: f64, ay: f64, px: f64, py: f64) -> vec.V3 {
+    w = vec.unit(vec.V3(from.x * ax, from.y * ay, from.z))
+    t = vec.V3(1.0, 0.0, 0.0)
+    if w.z < 0.99999 { t = vec.unit(vec.V3(0.0 - w.y, w.x, 0.0)) }
+    s = vec.cross(w, t)
+    q = sqrt(num.clamp01(1.0 - px * px))
+    y = q + (py - q) * 0.5 * (1.0 + w.z)
+    z = sqrt(num.clamp01(1.0 - px * px - y * y))
+    return vec.unit(vec.V3((t.x * px + s.x * y + w.x * z) * ax, (t.y * px + s.y * y + w.y * z) * ay, num.max(0.0, t.z * px + s.z * y + w.z * z)))
+}
+
+fn mirrored(v: vec.V3, h: vec.V3) -> vec.V3 {
+    k = 2.0 * vec.dot(v, h)
+    return vec.V3(h.x * k - v.x, h.y * k - v.y, h.z * k - v.z)
+}
+
+// Fill one stretch of the table, from 1 to 9.
+fn fill(mut out: u64[], stretch: u64) {
+    disk = array(1024)
+    for i in 0..512 {
+        p = bsdf.disk((f64(i) + 0.5) / 512.0, (f64(bsdf.reverse9(i)) + 0.5) / 512.0)
+        disk[i * 2] = floatBits(p.a)
+        disk[i * 2 + 1] = floatBits(p.b)
+    }
+    aspect = num.mix(1.0, sqrt(0.08), f64(stretch) / 9.0)
+    for h in 0..headings {
+        heading = f64(h) / 4.0
+        for j in 0..28 {
+            r = f64(j) / 27.0
+            ax = num.max(0.0004, r * r / aspect)
+            ay = num.max(0.0004, r * r * aspect)
+            for i in 0..28 {
+                u = f64(i) / 27.0
+                z = num.max(0.0001, u * u)
+                v = vec.V3(sqrt((1.0 - z * z) * heading), sqrt((1.0 - z * z) * (1.0 - heading)), z)
+                a = 0.0
+                b = 0.0
+                for k in 0..512 {
+                    n = visible(v, ax, ay, fromBits(disk[k * 2]), fromBits(disk[k * 2 + 1]))
+                    l = mirrored(v, n)
+                    if l.z > 0.0 {
+                        g = smith(l, ax, ay)
+                        m = 1.0 - num.clamp01(vec.dot(v, n))
+                        a = a + g
+                        b = b + g * m * m * m * m * m
+                    }
+                }
+                at = (stretch * headings + h) * block + (j * 28 + i) * 2
+                out[at] = floatBits(a / 512.0)
+                out[at + 1] = floatBits(b / 512.0)
+            }
+        }
+    }
+}
+
+// Bits of the stretches that the materials of a world use. Masks can ask for
+// any stretch up to that of the number they scale.
+fn need(w: u64[]) -> u64 {
+    bits = 0
+    for i in 0..w[5] {
+        m = w[4] + i * w[10]
+        a = fromBits(w[m + material.anisotropy])
+        if w[m + material.fiber] != 0 { a = 0.0 }
+        all = w[m + material.anisotropyMask] != 0
+        if all && w[m + material.anisotropyMask] & material.replaceBit != 0 { a = 1.0 }
+        bits = bits | stretchBits(a, all)
+        if w[m + material.weaveWarp] != 0 { bits = bits | stretchBits(fromBits(w[m + material.weftAnisotropy]), false) }
+    }
+    return bits
+}
+
+fn stretchBits(anisotropy: f64, all: bool) -> u64 {
+    if anisotropy == 0.0 { return 0 }
+    s = u64(stretchOf(anisotropy))
+    if s > 8 { s = 8 }
+    if all { return (1 << s + 2) - 2 }
+    return 3 << s & ~1
+}
+
+fn energyAt(lut: u64[], k: u64, x: f64, y: f64) -> bsdf.Pair {
+    i = u64(x)
+    j = u64(y)
+    if i > 26 { i = 26 }
+    if j > 26 { j = 26 }
+    fx = x - f64(i)
+    fy = y - f64(j)
+    p = k * block + (j * 28 + i) * 2
+    a = fromBits(lut[p]) * (1.0 - fx) + fromBits(lut[p + 2]) * fx
+    b = fromBits(lut[p + 56]) * (1.0 - fx) + fromBits(lut[p + 58]) * fx
+    c = fromBits(lut[p + 1]) * (1.0 - fx) + fromBits(lut[p + 3]) * fx
+    d = fromBits(lut[p + 57]) * (1.0 - fx) + fromBits(lut[p + 59]) * fx
+    return bsdf.Pair(a + (b - a) * fy, c + (d - c) * fy)
+}
+
+fn energy(lut: u64[], v: vec.V3, roughness: f64, anisotropy: f64) -> bsdf.Pair {
+    x = sqrt(num.clamp01(v.z)) * 27.0
+    y = num.clamp01(roughness) * 27.0
+    if anisotropy == 0.0 { return energyAt(lut, 0, x, y) }
+    s = stretchOf(anisotropy)
+    q = v.x * v.x
+    if anisotropy < 0.0 { q = v.y * v.y }
+    t = num.clamp01(q / num.max(1.0e-7, v.x * v.x + v.y * v.y)) * 4.0
+    i = u64(s)
+    j = u64(t)
+    if i > 8 { i = 8 }
+    if j > 3 { j = 3 }
+    k = i * headings + j
+    fs = s - f64(i)
+    ft = t - f64(j)
+    a = energyAt(lut, k, x, y)
+    b = energyAt(lut, k + 1, x, y)
+    c = energyAt(lut, k + headings, x, y)
+    d = energyAt(lut, k + headings + 1, x, y)
+    return bsdf.Pair(num.mix(num.mix(a.a, b.a, ft), num.mix(c.a, d.a, ft), fs), num.mix(num.mix(a.b, b.b, ft), num.mix(c.b, d.b, ft), fs))
+}
+
+fn density(v: vec.V3, h: vec.V3, ax: f64, ay: f64) -> f64 {
+    x = h.x / ax
+    y = h.y / ay
+    k = x * x + y * y + h.z * h.z
+    return smith(v, ax, ay) / (12.566370614359172 * ax * ay * k * k * num.max(1.0e-6, v.z))
+}
+
+// ---- Thin film ----
+
+fn insideCosine(mu: f64, n: f64) -> f64 {
+    return sqrt(num.max(1.0e-8, 1.0 - (1.0 - mu * mu) / (n * n)))
+}
+
+fn airy(a: f64, b: f64, cosine: f64, weight: f64) -> f64 {
+    a2 = a * a
+    b2 = b * b
+    q = a2 * b2
+    mean = a2 + (1.0 - a2) * (1.0 - a2) * b2 / num.max(1.0e-8, 1.0 - q)
+    z = 2.0 * a * b * cosine
+    return num.clamp01(num.mix(mean, (a2 + b2 + z) / num.max(1.0e-8, 1.0 + q + z), weight))
+}
+
+// Reflectance of a coat or a solid of index `inner`, seen through a film. The
+// second line of waves is what red, green and blue stand for, in nanometers.
+fn filmed(w: u64[], m: u64, mu: f64, inner: f64, nm: f64) -> vec.V3 {
+    c0 = num.max(1.0e-5, num.clamp01(mu))
+    if nm == 0.0 {
+        r = bsdf.fresnel(c0, 1.0 / inner)
+        return vec.V3(r, r, r)
+    }
+    nf = fromBits(w[m + material.filmIor])
+    c1 = insideCosine(c0, nf)
+    c2 = insideCosine(c0, inner)
+    as = (c0 - nf * c1) / (c0 + nf * c1)
+    bs = (nf * c1 - inner * c2) / (nf * c1 + inner * c2)
+    ap = (nf * c0 - c1) / (nf * c0 + c1)
+    bp = (inner * c1 - nf * c2) / (inner * c1 + nf * c2)
+    sigma = fromBits(w[m + material.filmSigma])
+    r = fromBits(w[m + material.coatRoughness])
+    blur = r * r * (1.0 - c1)
+    spread = sigma * sigma + nm * nm * (0.0016 + blur * blur)
+    k = num.tau() * nf * c1
+    return vec.V3(filmBand(k / 610.0, nm, spread, as, bs, ap, bp), filmBand(k / 550.0, nm, spread, as, bs, ap, bp), filmBand(k / 460.0, nm, spread, as, bs, ap, bp))
+}
+
+fn filmBand(k: f64, nm: f64, spread: f64, as: f64, bs: f64, ap: f64, bp: f64) -> f64 {
+    c = num.cos(2.0 * k * nm)
+    sharp = num.exp(-2.0 * k * k * spread)
+    return 0.5 * (airy(as, bs, c, sharp) + airy(ap, bp, c, sharp))
+}
+
+// The index behind a film: the coat's, or the solid's when there is no coat.
+fn filmBacking(w: u64[], m: u64, coated: f64, coatIndex: f64) -> f64 {
+    n = fromBits(w[m + material.ior])
+    if coated > 0.0 || n <= 1.0 { return coatIndex }
+    return n
+}
+
+// Fresnel color of the solid itself, for glass.
+fn filmOf(w: u64[], m: u64, mu: f64) -> vec.V3 {
+    n = fromBits(w[m + material.coatIor])
+    return filmed(w, m, mu, filmBacking(w, m, fromBits(w[m + material.clearcoat]), n), fromBits(w[m + material.filmThickness]))
+}
+
+// ---- Coat ----
+
+fn oneOf(x: vec.V3) -> bool {
+    return x.x == 1.0 && x.y == 1.0 && x.z == 1.0
+}
+
+fn power(c: vec.V3, k: f64) -> vec.V3 {
+    return vec.V3(num.pow(c.x, k), num.pow(c.y, k), num.pow(c.z, k))
+}
+
+// Absorption of the coat on one way through it.
+fn coatPath(tint: vec.V3, ior: f64, mu: f64) -> vec.V3 {
+    if oneOf(tint) { return vec.V3(1.0, 1.0, 1.0) }
+    return power(tint, 0.5 / insideCosine(mu, ior))
+}
+
+fn clip(v: vec.V3) -> vec.V3 {
+    return vec.V3(num.clamp01(v.x), num.clamp01(v.y), num.clamp01(v.z))
+}
+
+fn largest(v: vec.V3) -> f64 {
+    return num.max(v.x, num.max(v.y, v.z))
+}
+
+fn gray(x: f64) -> vec.V3 {
+    return vec.V3(x, x, x)
+}
+
+// a + (1 - a) * b
+fn over(a: vec.V3, b: vec.V3) -> vec.V3 {
+    return vec.V3(a.x + (1.0 - a.x) * b.x, a.y + (1.0 - a.y) * b.y, a.z + (1.0 - a.z) * b.z)
+}
+
+fn into(s: u64[], at: u64, d: vec.V3) -> vec.V3 {
+    return vec.V3(fromBits(s[at]) * d.x + fromBits(s[at + 1]) * d.y + fromBits(s[at + 2]) * d.z, fromBits(s[at + 3]) * d.x + fromBits(s[at + 4]) * d.y + fromBits(s[at + 5]) * d.z, fromBits(s[at + 6]) * d.x + fromBits(s[at + 7]) * d.y + fromBits(s[at + 8]) * d.z)
+}
+
+fn out(s: u64[], at: u64, d: vec.V3) -> vec.V3 {
+    return vec.V3(fromBits(s[at]) * d.x + fromBits(s[at + 3]) * d.y + fromBits(s[at + 6]) * d.z, fromBits(s[at + 1]) * d.x + fromBits(s[at + 4]) * d.y + fromBits(s[at + 7]) * d.z, fromBits(s[at + 2]) * d.x + fromBits(s[at + 5]) * d.y + fromBits(s[at + 8]) * d.z)
+}
+
+fn real(s: u64[], at: u64) -> f64 {
+    return fromBits(s[at])
+}
+
+fn put(mut s: u64[], at: u64, x: f64) {
+    s[at] = floatBits(x)
+}
+
+// A number of the material after its mask.
+fn masked(w: u64[], s: u64[], m: u64, at: u64, mask: u64) -> f64 {
+    return tracemap.value(w, w[m + mask], fromBits(w[m + at]), s, spot)
+}
+
+fn maskedColor(w: u64[], s: u64[], m: u64, at: u64, mask: u64) -> vec.V3 {
+    return tracemap.tint(w, w[m + mask], vec.load(w, m + at), s, spot)
+}
+
+// Both widths of a highlight. A negative stretch turns them around.
+fn setWidths(mut s: u64[], at: u64, alpha: f64, anisotropy: f64) {
+    aspect = aspectOf(anisotropy)
+    x = floatBits(num.max(0.0004, alpha / aspect))
+    y = floatBits(num.max(0.0004, alpha * aspect))
+    if anisotropy < 0.0 {
+        s[at] = y
+        s[at + 1] = x
+    } else {
+        s[at] = x
+        s[at + 1] = y
+    }
+}
+
+// Reflectance of a lobe with its lost bounces: the gain and the total.
+fn gained(f: vec.V3, e: bsdf.Pair) -> vec.V3 {
+    k = (1.0 - e.a) / num.max(0.0001, e.a)
+    return vec.V3(1.0 + f.x * k, 1.0 + f.y * k, 1.0 + f.z * k)
+}
+
+fn totalOf(f: vec.V3, t: vec.V3, e: bsdf.Pair, g: vec.V3) -> vec.V3 {
+    return vec.V3(g.x * (f.x * e.a + (1.0 - f.x) * t.x * e.b), g.y * (f.y * e.a + (1.0 - f.y) * t.y * e.b), g.z * (f.z * e.a + (1.0 - f.z) * t.z * e.b))
+}
+
+// Turn the surface in `s` into lobes for a viewer in the direction v.
+fn setup(mut s: u64[], lut: u64[], w: u64[], v: vec.V3) {
+    m = s[look]
+    lv = into(s, frame, v)
+    lv = vec.V3(lv.x, lv.y, num.max(lv.z, 0.00001))
+    vec.store(mut s, view, lv)
+    cv = into(s, coatFrame, v)
+    cv = vec.V3(cv.x, cv.y, num.max(cv.z, 0.00001))
+    vec.store(mut s, coatView, cv)
+    for i in kd..fiberAt { s[i] = 0 }
+    albedo = vec.load(s, base)
+    vec.store(mut s, kd, albedo)
+    vec.store(mut s, under, gray(1.0))
+    vec.store(mut s, weftBoost, gray(1.0))
+    if fromBits(s[strand + 1]) != 0.0 {
+        n = fromBits(s[around])
+        bsdffiber.setup(mut s, fiberAt, vec.load(s, frame + 3), v, albedo, real(s, rough), n, real(s, strand), s[bed] != 0, vec.load(s, frame + 6), s[lock] != 0)
+        s[hair] = 1
+        vec.store(mut s, kd, gray(0.0))
+        put(mut s, glossPick, 1.0)
+        put(mut s, gloss, real(s, rough))
+        s[alphaX] = s[rough]
+        put(mut s, alphaY, n)
+        return
+    }
+    bits = w[m + worldwide.derived]
+    s[rock] = w[m + worldwide.rock]
+    coated = real(s, coat)
+    leaving = num.max(0.0, fromBits(w[m + material.diffuseTransmission]))
+    diffuseRough = num.clamp01(fromBits(w[m + material.diffuseRoughness]))
+    strength = num.max(0.0, fromBits(w[m + material.specularWeight]))
+    tinted = clip(vec.load(w, m + material.specularTint))
+    baseIndex = fromBits(w[m + material.baseIor])
+    nm = fromBits(w[m + material.filmThickness])
+    stretch = fromBits(w[m + material.anisotropy])
+    coatColor = vec.load(w, m + material.coatColor)
+    coatIndex = fromBits(w[m + material.coatIor])
+    if bits & worldwide.isMasked != 0 {
+        diffuseRough = num.clamp01(masked(w, s, m, material.diffuseRoughness, material.diffuseRoughnessMask))
+        strength = num.max(0.0, masked(w, s, m, material.specularWeight, material.specularWeightMask))
+        tinted = clip(maskedColor(w, s, m, material.specularTint, material.specularTintMask))
+        if w[m + material.baseIorMask] != 0 { baseIndex = num.clamp(masked(w, s, m, material.baseIor, material.baseIorMask), 1.0, 3.0) }
+        if w[m + material.coatColorMask] != 0 { coatColor = clip(maskedColor(w, s, m, material.coatColor, material.coatColorMask)) }
+        if w[m + material.coatIorMask] != 0 { coatIndex = num.clamp(masked(w, s, m, material.coatIor, material.coatIorMask), 1.0, 3.0) }
+        nm = num.clamp(masked(w, s, m, material.filmThickness, material.filmThicknessMask), 0.0, 1000000.0)
+        stretch = num.clamp(masked(w, s, m, material.anisotropy, material.anisotropyMask), -1.0, 1.0)
+        if w[m + material.diffuseTransmissionMask] != 0 { leaving = num.clamp01(masked(w, s, m, material.diffuseTransmission, material.diffuseTransmissionMask)) }
+    }
+    mix = real(s, weftShare)
+    twist = real(s, weft)
+    if twist != 0.0 && !(mix > 0.0) { stretch = twist }
+    fibers = bits & worldwide.isFibrous != 0
+    if bits & worldwide.isSheer != 0 {
+        put(mut s, forwardG, num.min(fromBits(w[m + material.forwardG]), 0.9))
+        s[forwardShare] = w[m + material.forwardWeight]
+    }
+    put(mut s, coat, coated)
+    put(mut s, through, leaving)
+    put(mut s, matte, diffuseRough)
+    put(mut s, film, nm)
+    vec.store(mut s, coatTint, coatColor)
+    put(mut s, coatIor, coatIndex)
+    coatWidth = real(s, coatRough)
+    if coated > 0.0 && leaving > 0.0 && real(s, footprint) > 0.0 {
+        // A wide view of waxy leaves would sparkle.
+        k = num.clamp01(real(s, footprint) * 18.0)
+        coatWidth = sqrt(num.clamp01(coatWidth * coatWidth + k * k * 0.14))
+    }
+    r = real(s, rough)
+    alpha = r * r
+    wider = 0.0
+    if coated > 0.0 {
+        // Relief that the coat shares with the base has widened the base.
+        k = coatWidth * coatWidth
+        wider = 2.0 * coated * num.max(0.0, k * k - real(s, coatWiden))
+        alpha = sqrt(num.min(1.0, alpha * alpha + wider))
+    }
+    setWidths(mut s, alphaX, alpha, stretch)
+    weftAlpha = alpha
+    if mix > 0.0 {
+        k = real(s, weftRough)
+        weftAlpha = k * k
+        if coated > 0.0 { weftAlpha = sqrt(num.min(1.0, weftAlpha * weftAlpha + wider)) }
+        setWidths(mut s, weftX, weftAlpha, twist)
+    }
+    if s[rock] != 0 { return }
+    part = real(s, metal)
+    normal = bsdf.normalReflectance(baseIndex)
+    if coated > 0.0 { normal = num.mix(normal, bsdf.normalReflectance(baseIndex / coatIndex), coated) }
+    dielectric = num.min(1.0, normal * strength)
+    wet = 1.0 - 0.94 * real(s, water)
+    fd = vec.V3(num.min(1.0, dielectric * tinted.x), num.min(1.0, dielectric * tinted.y), num.min(1.0, dielectric * tinted.z))
+    edge = num.min(1.0, strength * num.clamp01(25.0 * normal))
+    f = vec.mul(vec.mix(fd, albedo, part), wet)
+    td = gray(edge)
+    if !oneOf(tinted) {
+        // The tint colors the whole Fresnel curve, not only its start.
+        k = edge * (1.0 - dielectric * wet)
+        td = vec.V3(k * tinted.x / num.max(1.0 - fd.x * wet, 1.0e-6), k * tinted.y / num.max(1.0 - fd.y * wet, 1.0e-6), k * tinted.z / num.max(1.0 - fd.z * wet, 1.0e-6))
+    }
+    t = vec.mix(td, gray(1.0), part)
+    ff = f
+    if mix > 0.0 {
+        put(mut s, weftMix, mix)
+        if part > 0.0 && w[m + material.weaveWarp] != 0 {
+            wt = vec.load(w, m + material.weftTint)
+            even = vec.mix(wt, gray(1.0), 1.0 - mix)
+            plain = clip(vec.V3(albedo.x / num.max(even.x, 0.0001), albedo.y / num.max(even.y, 0.0001), albedo.z / num.max(even.z, 0.0001)))
+            f = vec.mul(vec.mix(fd, plain, part), wet)
+            ff = vec.mul(vec.mix(fd, vec.scale(plain, wt), part), wet)
+        }
+    }
+    fd = vec.mul(fd, wet)
+    vec.store(mut s, f0d, fd)
+    vec.store(mut s, tailD, td)
+    vec.store(mut s, tail, t)
+    vec.store(mut s, f0, f)
+    vec.store(mut s, weftF0, ff)
+    d = vec.mul(albedo, (1.0 - part) * real(s, ao))
+    vec.store(mut s, kd, d)
+    weight = largest(d)
+    if largest(f) != 0.0 || coated > 0.0 || largest(t) != 0.0 || fibers {
+        below = gray(1.0)
+        total = gray(0.0)
+        if fibers {
+            total = yarns(mut s, w, m, lv, fd, td, f, t, alpha, weftAlpha, stretch, twist, mix, part)
+            below = vec.load(s, under)
+        } else {
+            e = energy(lut, lv, sqrt(alpha), stretch)
+            g = gained(f, e)
+            vec.store(mut s, boost, g)
+            total = totalOf(f, t, e, g)
+            // Only the dielectric share sits above the diffuse part.
+            clear = totalOf(fd, td, e, gained(fd, e))
+            if mix > 0.0 {
+                e = energy(lut, lv, sqrt(weftAlpha), twist)
+                g = gained(ff, e)
+                vec.store(mut s, weftBoost, g)
+                total = vec.mix(total, totalOf(ff, t, e, g), mix)
+                clear = vec.mix(clear, totalOf(fd, td, e, gained(fd, e)), mix)
+            }
+            below = clip(vec.V3(1.0 - clear.x, 1.0 - clear.y, 1.0 - clear.z))
+            if part > 0.0 && part < 1.0 {
+                k = 1.0 / (1.0 - part)
+                below = vec.V3(num.min(below.x, num.clamp01((1.0 - total.x) * k)), num.min(below.y, num.clamp01((1.0 - total.y) * k)), num.min(below.z, num.clamp01((1.0 - total.z) * k)))
+            }
+            vec.store(mut s, under, below)
+        }
+        up = gray(0.0)
+        passes = gray(1.0)
+        if coated > 0.0 {
+            put(mut s, gloss, num.max(0.0004, coatWidth * coatWidth))
+            e = energyAt(lut, 0, sqrt(num.clamp01(cv.z)) * 27.0, num.clamp01(coatWidth) * 27.0)
+            fc = filmed(w, m, 1.0, coatIndex, nm)
+            g = gained(fc, e)
+            vec.store(mut s, coatBoost, g)
+            up = clip(totalOf(fc, gray(1.0), e, g))
+            passes = escapes(mut s, d, below, total, up, coatColor, coatIndex, cv.z, alpha)
+            up = vec.mul(up, coated)
+            passes = vec.mix(gray(1.0), passes, coated)
+        }
+        wc = largest(up)
+        ws = largest(vec.scale(passes, total))
+        wd = largest(vec.scale(passes, vec.scale(below, d)))
+        weight = wc + ws + wd
+        pc = 0.0
+        ps = 0.0
+        if weight > 1.0e-6 {
+            if coated > 0.0 { pc = num.clamp(wc / weight, coated * num.mix(0.25, 0.05, coatWidth), 0.95) }
+            if ws > 1.0e-6 {
+                ps = 1.0 - pc
+                if wd > 1.0e-6 { ps = ps * num.clamp(ws / num.max(ws + wd, 1.0e-6), num.mix(0.25, 0.05, sqrt(alpha)), 0.98) }
+            }
+        }
+        put(mut s, glossPick, ps)
+        put(mut s, coatPick, pc)
+        if fibers && ps == 0.0 && pc == 0.0 {
+            vec.store(mut s, kd, vec.scale(d, below))
+            vec.store(mut s, under, gray(1.0))
+        }
+    } else { put(mut s, gloss, num.max(0.0004, coatWidth * coatWidth)) }
+    addFuzz(mut s, lut, w, m, lv.z, weight)
+    if w[m + material.grain] == u64(material.Grain.Knit) && !(real(s, fuzz) > 0.0) {
+        put(mut s, pile, 0.187 * num.clamp01(fromBits(w[m + material.textureStrength])) * (1.0 - fromBits(w[m + material.metallic])))
+    }
+}
+
+// Light that gets out through the coat after any number of bounces below it.
+fn escapes(mut s: u64[], d: vec.V3, below: vec.V3, total: vec.V3, up: vec.V3, tint: vec.V3, ior: f64, mu: f64, alpha: f64) -> vec.V3 {
+    inner = bsdf.trapped(ior)
+    direct = bsdf.fresnel(mu, 1.0 / ior)
+    vec.store(mut s, scratch, d)
+    vec.store(mut s, scratch + 3, below)
+    vec.store(mut s, scratch + 6, total)
+    vec.store(mut s, scratch + 9, up)
+    vec.store(mut s, scratch + 12, tint)
+    vec.store(mut s, scratch + 15, coatPath(tint, ior, mu))
+    for c in 0..3 {
+        shine = real(s, scratch + 6 + c)
+        whole = num.clamp01(shine + real(s, scratch + 3 + c) * real(s, scratch + c))
+        part = num.clamp01(shine / num.max(whole, 1.0e-6)) * (1.0 - alpha)
+        k = inner + (direct - inner) * part
+        color = real(s, scratch + 12 + c)
+        put(mut s, path + c, (1.0 - real(s, scratch + 9 + c)) * (1.0 - k) / num.max(1.0e-6, 1.0 - k * whole * color * color) * real(s, scratch + 15 + c))
+    }
+    return vec.load(s, path)
+}
+
+// The two lobes of yarn, crisp off its surface and dyed through its fibers.
+fn yarns(mut s: u64[], w: u64[], m: u64, lv: vec.V3, fd: vec.V3, td: vec.V3, f: vec.V3, t: vec.V3, alpha: f64, weftAlpha: f64, stretch: f64, twist: f64, mix: f64, part: f64) -> vec.V3 {
+    dye = fromBits(w[m + material.fiberThrough])
+    soft = num.max(0.04, fromBits(w[m + material.fiberThroughRoughness]))
+    crisp = fromBits(w[m + material.fiberSurface])
+    k = 1.0 - num.clamp01(lv.z)
+    k = k * k * k * k * k
+    clear = clip(vec.mul(over(fd, vec.mul(td, k)), crisp))
+    top = clip(vec.mul(over(f, vec.mul(t, k)), crisp))
+    tint = vec.load(w, m + material.fiberTint)
+    other = gray(1.0)
+    if w[m + material.weaveWarp] != 0 { other = vec.load(w, m + material.weftTint) }
+    if twist != 0.0 && !(mix > 0.0) { tint = vec.scale(tint, other) }
+    q = (1.0 - part) * dye * real(s, ao)
+    left = vec.V3(1.0 - clear.x, 1.0 - clear.y, 1.0 - clear.z)
+    deep = vec.mul(left, q)
+    r = sqrt(alpha)
+    first = vec.scale(deep, tint)
+    s[cloth] = 1
+    if stretch < 0.0 { s[cloth] = 2 }
+    vec.store(mut s, f0d, top)
+    vec.store(mut s, boost, first)
+    keepWidths(mut s, clothWidths, bsdfcloth.widths(r, num.max(soft, r), stretch))
+    put(mut s, clothPick, bsdfcloth.surfaceShare(largest(top), largest(first)))
+    total = vec.add(top, first)
+    if mix > 0.0 {
+        r = sqrt(weftAlpha)
+        second = vec.scale(first, other)
+        vec.store(mut s, weftBoost, second)
+        keepWidths(mut s, clothWidths + 4, bsdfcloth.widths(r, num.max(soft, r), twist))
+        put(mut s, clothPick + 1, bsdfcloth.surfaceShare(largest(top), largest(second)))
+        total = vec.mix(total, vec.add(top, second), mix)
+    }
+    vec.store(mut s, under, clip(vec.mul(left, 1.0 - dye)))
+    return total
+}
+
+fn keepWidths(mut s: u64[], at: u64, x: bsdfcloth.Widths) {
+    put(mut s, at, x.along)
+    put(mut s, at + 1, x.across)
+    put(mut s, at + 2, x.throughAlong)
+    put(mut s, at + 3, x.throughAcross)
+}
+
+fn widthsAt(s: u64[], at: u64) -> bsdfcloth.Widths {
+    return bsdfcloth.Widths(real(s, at), real(s, at + 1), real(s, at + 2), real(s, at + 3))
+}
+
+fn addFuzz(mut s: u64[], lut: u64[], w: u64[], m: u64, z: f64, weight: f64) {
+    cover = num.clamp01(masked(w, s, m, material.fuzzWeight, material.fuzzWeightMask))
+    if !(cover > 0.0) { return }
+    terms = bsdffuzz.terms(lut, fuzzBase, z, num.clamp01(masked(w, s, m, material.fuzzRoughness, material.fuzzRoughnessMask)))
+    if terms.x < 1.0e-5 || terms.z < 1.0e-5 { return }
+    color = vec.mul(clip(maskedColor(w, s, m, material.fuzzColor, material.fuzzColorMask)), real(s, ao))
+    put(mut s, fuzz, cover)
+    vec.store(mut s, fuzzTint, color)
+    vec.store(mut s, fuzzTerms, terms)
+    a = cover * terms.z * largest(color)
+    b = (1.0 - cover * terms.z) * weight
+    if a > 1.0e-6 {
+        pick = 1.0
+        if b > 1.0e-6 { pick = num.clamp(a / (a + b), 0.05 * cover, 0.95) }
+        put(mut s, fuzzPick, pick)
+        put(mut s, coatPick, real(s, coatPick) * (1.0 - pick))
+        put(mut s, glossPick, real(s, glossPick) * (1.0 - pick))
+    }
+}
+
+// The color a denoiser or a light under the skin sees: the diffuse part with
+// everything on top of it.
+fn seen(s: u64[]) -> vec.V3 {
+    c = vec.scale(vec.load(s, kd), vec.load(s, under))
+    k = real(s, coat)
+    if k > 0.0 {
+        q = vec.scale(vec.load(s, path), coatPath(vec.load(s, coatTint), real(s, coatIor), 0.6666666666666666))
+        c = vec.scale(c, vec.mix(gray(1.0), q, k))
+    }
+    if real(s, fuzz) > 0.0 {
+        q = vec.load(s, fuzzTint)
+        c = vec.mix(c, q, real(s, fuzz) * real(s, fuzzTerms + 2))
+    }
+    return c
+}
+
+// ---- Rough diffuse, the energy-preserving Oren-Nayar of OpenPBR 1.0 ----
+
+fn slopeLoss(mu: f64) -> f64 {
+    m = num.clamp01(mu)
+    q = sqrt(num.max(0.0, 1.0 - m * m))
+    a = q * (num.acos(m) - m * q)
+    b = 0.6666666666666666 * q * (m * (1.0 + q + q * q) / (1.0 + q) - 1.0)
+    return (a + b) * 0.3183098861837907
+}
+
+// The BRDF times the cosine for one channel is x * rho + y * rho^2 / (1 - rho *
+// z), so that the angles are worked out once.
+fn roughDiffuse(sigma: f64, l: vec.V3, v: vec.V3) -> vec.V3 {
+    r = num.clamp01(sigma)
+    c1 = 0.28779340920806127
+    c2 = 0.07251411073942953
+    af = 1.0 / (1.0 + c1 * r)
+    k = l.x * v.x + l.y * v.y
+    t = 1.0
+    if k > 0.0 { t = num.max(1.0e-6, num.max(l.z, v.z)) }
+    mean = af * (1.0 + c2 * r)
+    dv = num.max(0.0, c1 - slopeLoss(v.z))
+    dl = num.max(0.0, c1 - slopeLoss(l.z))
+    n = l.z * 0.3183098861837907
+    return vec.V3(af * num.max(0.0, 1.0 + r * k / t) * n, mean * af * r * dv * dl / (c1 - c2) * n, 1.0 - mean)
+}
+
+fn roughChannel(q: vec.V3, rho: f64) -> f64 {
+    return q.x * rho + q.y * rho * rho / num.max(1.0e-7, 1.0 - rho * q.z)
+}
+
+fn rockPhase(mu: f64, g: f64) -> f64 {
+    d = 1.0 + g * g - 2.0 * g * mu
+    return (1.0 - g * g) / (d * sqrt(d))
+}
+
+// Bare ground: Oren-Nayar, or Hapke's dust of the Moon with its glow toward the
+// sun.
+fn rockColor(s: u64[], d: vec.V3) -> vec.V3 {
+    v = vec.load(s, view)
+    c = num.clamp(vec.dot(d, v), -1.0, 1.0)
+    r2 = real(s, alphaX)
+    a = 1.0 - 0.5 * r2 / (r2 + 0.33)
+    b = 0.45 * r2 / (r2 + 0.09)
+    relief = a + b * num.max(0.0, c - v.z * d.z) / num.max(d.z, v.z)
+    color = vec.load(s, kd)
+    if s[rock] != 2 { return vec.mul(color, d.z * 0.3183098861837907 * relief) }
+    glow = 1.32 / (1.0 + sqrt((1.0 - c) / num.max(1.0e-6, 1.0 + c)) / 0.066)
+    p = (0.79 * rockPhase(c, 0.355) + 0.21 * rockPhase(c, -0.32)) * (1.0 + glow)
+    k = 1.0 - v.z
+    dust = (1.0 + 0.44 * k * k * k * k * k * num.clamp01(0.0 - c)) * d.z / (12.566370614359172 * (d.z + v.z))
+    return vec.V3(color.x * dust * (p + many(color.x, d.z, v.z) * relief), color.y * dust * (p + many(color.y, d.z, v.z) * relief), color.z * dust * (p + many(color.z, d.z, v.z) * relief))
+}
+
+fn many(albedo: f64, nl: f64, nv: f64) -> f64 {
+    g = sqrt(1.0 - num.min(albedo, 0.76))
+    return (1.0 + 2.0 * nl) * (1.0 + 2.0 * nv) / ((1.0 + 2.0 * nl * g) * (1.0 + 2.0 * nv * g)) - 1.0
+}
+
+// ---- Evaluation ----
+
+fn nothing() -> bsdf.Value {
+    return bsdf.Value(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+}
+
+fn fuzzChance(s: u64[]) -> f64 {
+    p = real(s, fuzzPick)
+    if !(p > 0.0) { return 0.0 }
+    return num.min(p, num.max(0.0, 1.0 - real(s, glossPick) - real(s, coatPick)))
+}
+
+// The BSDF times the cosine toward dir, diffuse and glossy apart, and the
+// density of `sample`.
+fn eval(mut s: u64[], w: u64[], dir: vec.V3) -> bsdf.Value {
+    if s[hair] != 0 { return bsdffiber.eval(mut s, fiberAt, dir) }
+    d = into(s, frame, dir)
+    v = vec.load(s, view)
+    coated = real(s, coat)
+    dc = d
+    if coated > 0.0 { dc = into(s, coatFrame, dir) }
+    nl = d.z
+    leaving = real(s, through)
+    if nl <= 0.0 && leaving == 0.0 && !(coated > 0.0 && dc.z > 0.0) { return nothing() }
+    passes = gray(1.0)
+    if coated > 0.0 { passes = vec.mix(passes, vec.scale(vec.load(s, path), coatPath(vec.load(s, coatTint), real(s, coatIor), num.max(1.0e-5, num.abs(dc.z)))), coated) }
+    ps = real(s, glossPick)
+    pc = real(s, coatPick)
+    pf = fuzzChance(s)
+    diffuse = gray(0.0)
+    glossy = gray(0.0)
+    pdf = 0.0
+    if nl > 0.0 || leaving > 0.0 {
+        flat = (1.0 - leaving) * nl * 0.3183098861837907
+        if nl <= 0.0 {
+            flat = 0.0 - leaving * nl * 0.3183098861837907
+            k = real(s, forwardShare)
+            if k > 0.0 { flat = leaving * num.mix(0.0 - nl * 0.3183098861837907, bsdfcloth.forward(v, d, real(s, forwardG)), k) }
+        }
+        pdf = flat * num.max(0.0, 1.0 - ps - pc - pf)
+        color = vec.load(s, kd)
+        left = vec.load(s, under)
+        if nl > 0.0 && ps > 0.0 {
+            h = vec.unit(vec.add(v, d))
+            q = 0.0
+            if s[cloth] != 0 {
+                p = bsdfcloth.density(v, d, s[cloth] == 2, widthsAt(s, clothWidths), real(s, clothPick))
+                k = real(s, clothPick)
+                q = k * p.surface + (1.0 - k) * p.through
+                glossy = vec.add(vec.mul(vec.load(s, f0d), p.surface), vec.mul(vec.load(s, boost), p.through))
+                mix = real(s, weftMix)
+                if mix > 0.0 {
+                    k = real(s, clothPick + 1)
+                    p = bsdfcloth.density(v, d, true, widthsAt(s, clothWidths + 4), k)
+                    q = num.mix(q, k * p.surface + (1.0 - k) * p.through, mix)
+                    glossy = vec.mix(glossy, vec.add(vec.mul(vec.load(s, f0d), p.surface), vec.mul(vec.load(s, weftBoost), p.through)), mix)
+                }
+            } else {
+                k = 1.0 - num.clamp01(vec.dot(v, h))
+                k = k * k * k * k * k
+                t = vec.mul(vec.load(s, tail), k)
+                f = over(vec.load(s, f0), t)
+                g = over(vec.load(s, f0d), vec.mul(vec.load(s, tailD), k))
+                left = vec.V3(num.min(1.0 - g.x, left.x), num.min(1.0 - g.y, left.y), num.min(1.0 - g.z, left.z))
+                ax = real(s, alphaX)
+                ay = real(s, alphaY)
+                q = density(v, h, ax, ay)
+                glossy = vec.mul(vec.scale(f, vec.load(s, boost)), q * smith(d, ax, ay))
+                mix = real(s, weftMix)
+                if mix > 0.0 {
+                    ax = real(s, weftX)
+                    ay = real(s, weftY)
+                    k = density(v, h, ax, ay)
+                    glossy = vec.mix(glossy, vec.mul(vec.scale(over(vec.load(s, weftF0), t), vec.load(s, weftBoost)), k * smith(d, ax, ay)), mix)
+                    q = num.mix(q, k, mix)
+                }
+            }
+            pdf = pdf + ps * q
+            glossy = vec.scale(glossy, passes)
+            if real(s, matte) > 0.0 {
+                r = roughDiffuse(real(s, matte), d, v)
+                diffuse = vec.mul(vec.scale(vec.V3(roughChannel(r, color.x) * left.x, roughChannel(r, color.y) * left.y, roughChannel(r, color.z) * left.z), passes), 1.0 - leaving)
+            } else { diffuse = vec.mul(vec.scale(vec.scale(color, left), passes), flat) }
+            mix = real(s, pile)
+            if mix > 0.0 {
+                // The soft pile of a knit, a Charlie lobe under the coat.
+                k = 2.0 / (1.0 + sqrt(real(s, alphaX) * real(s, alphaY)))
+                q = (2.0 + k) * num.pow(num.clamp01(1.0 - h.z * h.z), 0.5 * k) * 0.15915494309189535 * nl / (4.0 * (nl + v.z - nl * v.z))
+                diffuse = vec.mul(diffuse, 1.0 - mix)
+                glossy = vec.mix(glossy, vec.mul(passes, q), mix)
+            }
+        } else if s[rock] != 0 {
+            if nl > 0.0 { diffuse = rockColor(s, d) }
+        } else if nl > 0.0 && real(s, matte) > 0.0 {
+            r = roughDiffuse(real(s, matte), d, v)
+            diffuse = vec.mul(vec.scale(vec.V3(roughChannel(r, color.x) * left.x, roughChannel(r, color.y) * left.y, roughChannel(r, color.z) * left.z), passes), 1.0 - leaving)
+        } else {
+            c = vec.scale(color, left)
+            if nl < 0.0 && leaving > 0.0 {
+                // Light that crosses a leaf gets richer in color.
+                k = 1.0 / num.max(largest(color), 0.0001)
+                c = vec.scale(c, power(clip(vec.mul(color, k)), 0.42))
+            }
+            diffuse = vec.mul(vec.scale(c, passes), flat)
+        }
+    }
+    if coated > 0.0 && ps + pc > 0.0 && dc.z > 0.0 {
+        vc = vec.load(s, coatView)
+        h = vec.unit(vec.add(vc, dc))
+        k = real(s, gloss)
+        q = density(vc, h, k, k)
+        f = filmed(w, s[look], num.clamp01(vec.dot(vc, h)), real(s, coatIor), real(s, film))
+        glossy = vec.add(glossy, vec.mul(vec.scale(f, vec.load(s, coatBoost)), q * coated * smith(dc, k, k)))
+        pdf = pdf + pc * q
+    }
+    k = real(s, fuzz)
+    if k > 0.0 {
+        keep = 1.0 - k * real(s, fuzzTerms + 2)
+        diffuse = vec.mul(diffuse, keep)
+        glossy = vec.mul(glossy, keep)
+        if nl > 0.0 {
+            q = bsdffuzz.density(v, d, real(s, fuzzTerms), real(s, fuzzTerms + 1))
+            glossy = vec.add(glossy, vec.mul(vec.load(s, fuzzTint), (1.0 - keep) * q))
+            pdf = pdf + pf * q
+        }
+    }
+    return bsdf.Value(diffuse.x, diffuse.y, diffuse.z, glossy.x, glossy.y, glossy.z, pdf)
+}
+
+// The coat's own share of `eval`, for water and glaze over skin.
+fn evalCoat(s: u64[], w: u64[], dir: vec.V3) -> vec.V3 {
+    coated = real(s, coat)
+    if s[hair] != 0 || !(coated > 0.0) || real(s, glossPick) + real(s, coatPick) == 0.0 { return gray(0.0) }
+    d = into(s, coatFrame, dir)
+    if d.z <= 0.0 { return gray(0.0) }
+    v = vec.load(s, coatView)
+    h = vec.unit(vec.add(v, d))
+    k = real(s, gloss)
+    f = filmed(w, s[look], num.clamp01(vec.dot(v, h)), real(s, coatIor), real(s, film))
+    return vec.mul(vec.scale(f, vec.load(s, coatBoost)), density(v, h, k, k) * coated * smith(d, k, k) * (1.0 - real(s, fuzz) * real(s, fuzzTerms + 2)))
+}
+
+// A world direction with density eval(d).pdf. It may point below the surface,
+// where the density is zero.
+fn sample(s: u64[], a: f64, b: f64, z: f64) -> vec.V3 {
+    if s[hair] != 0 { return bsdffiber.sample(s, fiberAt, a, b, z) }
+    ps = real(s, glossPick)
+    pc = real(s, coatPick)
+    pf = fuzzChance(s)
+    v = vec.load(s, view)
+    if pf > 0.0 && z >= 1.0 - pf {
+        p = bsdf.disk(a, b)
+        return out(s, frame, bsdffuzz.sample(v, p.a, p.b, sqrt(num.max(0.0, 1.0 - b)), real(s, fuzzTerms), real(s, fuzzTerms + 1)))
+    }
+    if z >= ps + pc {
+        part = real(s, through) * num.max(0.0, 1.0 - pf - ps - pc)
+        side = 1.0
+        if z >= 1.0 - pf - part {
+            side = -1.0
+            if z - (1.0 - pf - part) < real(s, forwardShare) * part { return out(s, frame, bsdfcloth.sampleForward(v, real(s, forwardG), a, b)) }
+        }
+        p = bsdf.disk(a, b)
+        return out(s, frame, vec.V3(p.a, p.b, side * sqrt(1.0 - b)))
+    }
+    mix = real(s, weftMix)
+    if real(s, coat) > 0.0 && z < pc {
+        k = real(s, gloss)
+        p = bsdf.disk(a, b)
+        c = vec.load(s, coatView)
+        return out(s, coatFrame, mirrored(c, visible(c, k, k, p.a, p.b)))
+    }
+    if s[cloth] != 0 {
+        u = num.clamp((z - pc) / num.max(ps, 1.0e-7), 0.0, 0.9999999)
+        crossing = false
+        if mix > 0.0 {
+            if u >= 1.0 - mix {
+                crossing = true
+                u = (u - 1.0 + mix) / num.max(mix, 1.0e-7)
+            } else { u = u / num.max(1.0 - mix, 1.0e-7) }
+        }
+        at = clothWidths
+        pick = real(s, clothPick)
+        if crossing {
+            at = clothWidths + 4
+            pick = real(s, clothPick + 1)
+        }
+        if u >= pick { at = at + 2 }
+        return out(s, frame, bsdfcloth.sample(v, crossing || s[cloth] == 2, real(s, at), real(s, at + 1), a, b))
+    }
+    p = bsdf.disk(a, b)
+    at = alphaX
+    if mix > 0.0 && z >= pc + ps * (1.0 - mix) { at = weftX }
+    return out(s, frame, mirrored(v, visible(v, real(s, at), real(s, at + 1), p.a, p.b)))
+}
+
+// ---- Frosted glass ----
+
+struct Bend {
+    x: f64
+    y: f64
+    z: f64
+    r: f64            // Weight of the path
+    g: f64
+    b: f64
+    kind: u64         // 0 lost, 1 mirrored, 2 through, 3 mirrored inside for good
+}
+
+// Scatter a ray at a rough boundary. eta is the index on the side of the ray
+// over the other, a, b and pick are three random numbers.
+fn bend(s: u64[], w: u64[], way: vec.V3, eta: f64, roughness: f64, depth: u64, a: f64, b: f64, pick: f64) -> Bend {
+    m = s[look]
+    lost = Bend(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0)
+    alpha = num.max(0.0001, roughness * roughness)
+    v = vec.mul(way, -1.0)
+    lv = into(s, frame, v)
+    if lv.z <= 1.0e-6 { return lost }
+    p = bsdf.disk(a, num.clamp01(b))
+    h = vec.unit(out(s, frame, visible(lv, alpha, alpha, p.a, p.b)))
+    vh = num.min(vec.dot(v, h), 1.0)
+    if vh <= 1.0e-6 { return lost }
+    ct = sqrt(num.clamp01(1.0 - eta * eta * (1.0 - vh * vh)))
+    rho = gray(1.0)
+    if ct > 0.0 {
+        rho = gray(bsdf.fresnel(vh, eta))
+        if fromBits(w[m + material.filmThickness]) > 0.0 {
+            c = vh
+            if s[front] == 0 { c = ct }
+            rho = filmOf(w, m, c)
+        }
+    }
+    fr = num.clamp01((rho.x + rho.y + rho.z) * 0.3333333333333333)
+    chance = fr
+    if depth < 4 { chance = num.max(fr, 0.15) }
+    kind = 2
+    if fr <= 1.0e-6 { chance = 0.0 } else if fr >= 0.999999 || ct <= 0.0 { chance = 1.0 }
+    if chance >= 1.0 || chance > 0.0 && pick < chance { kind = 1 }
+    if kind == 1 {
+        o = vec.unit(vec.sub(vec.mul(h, 2.0 * vh), v))
+        lo = into(s, frame, o)
+        if lo.z <= 0.0 || vec.dot(o, vec.load(s, geometric)) <= 0.0 { return lost }
+        k = smith(lo, alpha, alpha) / chance
+        if ct <= 0.0 { kind = 3 }
+        return Bend(o.x, o.y, o.z, rho.x * k, rho.y * k, rho.z * k, kind)
+    }
+    o = vec.unit(vec.add(vec.mul(way, eta), vec.mul(h, eta * vh - ct)))
+    lo = into(s, frame, o)
+    if lo.z >= 0.0 || vec.dot(o, vec.load(s, geometric)) >= 0.0 || vec.dot(o, h) >= 0.0 { return lost }
+    k = smith(vec.V3(lo.x, lo.y, 0.0 - lo.z), alpha, alpha) / num.max(1.0 - chance, 1.0e-6)
+    if !(rho.x < 1.0 || rho.y < 1.0 || rho.z < 1.0) { return lost }
+    return Bend(o.x, o.y, o.z, (1.0 - rho.x) * k, (1.0 - rho.y) * k, (1.0 - rho.z) * k, 2)
+}

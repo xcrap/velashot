@@ -1,0 +1,217 @@
+// Join a finished movie and a sound file without encoding either again. Ported
+// from Bloodshot's src/host/encode/audio_copy.blood. ffprobe and ffmpeg do the
+// reading and writing.
+import host
+
+// What ffprobe says about one stream. A duration, a rate or a number of packets
+// that it does not know is zero.
+struct Probe {
+    found: bool
+    codec: string
+    rate: u64
+    ns: u64
+    packets: u64
+}
+
+fn starts(s: string, head: string) -> bool {
+    if s.len < head.len { return false }
+    for i in 0..head.len { if s[i] != head[i] { return false } }
+    return true
+}
+
+fn tail(s: string, from: u64) -> string {
+    a = from
+    b = s.len
+    while a < b && (s[a] == ' ' || s[a] == '\t' || s[a] == '\r') { a = a + 1 }
+    while b > a && (s[b - 1] == ' ' || s[b - 1] == '\t' || s[b - 1] == '\r') { b = b - 1 }
+    if a >= b { return "" }
+    rest = slice(s, a, b)
+    return rest.value
+}
+
+fn whole(s: string) -> u64 {
+    if s.len == 0 || s.len > 18 { return 0 }
+    n = 0
+    for c in s {
+        if c < '0' || c > '9' { return 0 }
+        n = n * 10 + (c - '0')
+    }
+    return n
+}
+
+// Decimal seconds as nanoseconds, rounded. Fails for N/A and for less than zero.
+fn seconds(raw: string) -> Result<u64> {
+    s = tail(raw, 0)
+    unknown = "ffprobe does not know this duration"
+    dot = s.len
+    for i in 0..s.len {
+        if s[i] == '.' && dot == s.len { dot = i } else if s[i] < '0' || s[i] > '9' { return failure(unknown) }
+    }
+    if dot == 0 || dot > 10 { return failure(unknown) }
+    ns = 0
+    for i in 0..dot { ns = ns * 10 + (s[i] - '0') }
+    digit = 100_000_000
+    ns = ns * 1_000_000_000
+    for i in dot + 1..s.len {
+        ns = ns + (s[i] - '0') * digit
+        if digit == 0 && i == dot + 10 && s[i] >= '5' { ns = ns + 1 }
+        digit = digit / 10
+    }
+    return success(ns)
+}
+
+// Seconds for ffmpeg: no digits after the point, or nine.
+fn secondsText(ns: u64) -> string {
+    if ns % 1_000_000_000 == 0 { return text(ns / 1_000_000_000) }
+    rest = text(ns % 1_000_000_000)
+    while rest.len < 9 { rest = "0" + rest }
+    return text(ns / 1_000_000_000) + "." + rest
+}
+
+// The default output of ffprobe. WebM has no duration for a stream, so the one of
+// the file stands in.
+fn read(said: string) -> Probe {
+    p = Probe(false, "", 0, 0, 0)
+    stream = false
+    file = false
+    fileNs = 0
+    from = 0
+    for i in 0..said.len + 1 {
+        ends = i == said.len
+        if !ends { ends = said[i] == '\n' }
+        if ends {
+            cut = slice(said, from, i)
+            line = tail(cut.value, 0)
+            from = i + 1
+            if line == "[STREAM]" { stream = true } else if line == "[FORMAT]" { file = true }
+            if line == "[/STREAM]" { stream = false }
+            if line == "[/FORMAT]" { file = false }
+            if stream && starts(line, "codec_type=") { p.found = true }
+            if stream && starts(line, "codec_name=") {
+                p.codec = tail(line, 11)
+                if p.codec == "N/A" { p.codec = "" }
+            }
+            if stream && starts(line, "sample_rate=") { p.rate = whole(tail(line, 12)) }
+            if stream && starts(line, "nb_read_packets=") { p.packets = whole(tail(line, 16)) }
+            if starts(line, "duration=") {
+                ns = seconds(tail(line, 9))
+                if ns.ok && stream { p.ns = ns.value }
+                if ns.ok && file { fileNs = ns.value }
+            }
+        }
+    }
+    if p.ns == 0 { p.ns = fileNs }
+    return p
+}
+
+// `stream` is v:0 or a:0. Counting packets reads the whole file.
+fn probe(path: string, stream: string, count: bool) -> Result<Probe> {
+    c = "ffprobe\n-v\nerror\n-select_streams\n" + stream
+    packets = ""
+    if count {
+        c = c + "\n-count_packets"
+        packets = ",nb_read_packets"
+    }
+    c = c + "\n-show_entries\nstream=codec_type,codec_name,sample_rate,duration" + packets + ":format=duration\n-of\ndefault\n" + path
+    return success(read(host.ask(c)?))
+}
+
+// Whether ffmpeg can cut this codec at any sample without a loss. Planar and
+// framed variants are out.
+fn uncompressed(codec: string) -> bool {
+    if codec == "pcm_s8" || codec == "pcm_u8" || codec == "pcm_alaw" || codec == "pcm_mulaw" { return true }
+    if codec.len != 9 || !starts(codec, "pcm_") || codec[8] != 'e' || (codec[7] != 'l' && codec[7] != 'b') { return false }
+    bits = (codec[5] - '0') * 10 + codec[6] - '0'
+    if codec[4] == 's' { return bits == 16 || bits == 24 || bits == 32 || bits == 64 }
+    if codec[4] == 'u' { return bits == 16 || bits == 24 || bits == 32 }
+    return codec[4] == 'f' && (bits == 32 || bits == 64)
+}
+
+// Where the sound has to stop: with the picture when more is left or when its
+// length is unknown. Zero leaves it alone.
+fn limit(videoNs: u64, soundNs: u64, skipNs: u64) -> u64 {
+    if videoNs == 0 { return 0 }
+    if soundNs > 0 {
+        if soundNs <= skipNs || soundNs - skipNs <= videoNs { return 0 }
+    }
+    return videoNs
+}
+
+fn trim(limitNs: u64, rate: u64) -> string {
+    if limitNs == 0 { return "asetpts=PTS-STARTPTS" }
+    if rate > 0 && rate <= 10_000_000 {
+        return "atrim=end_sample=" + text((limitNs * (rate / 1000) + limitNs / 1000 * (rate % 1000) + 500_000) / 1_000_000) + ",asetpts=PTS-STARTPTS"
+    }
+    return "atrim=end=" + secondsText(limitNs) + ",asetpts=PTS-STARTPTS"
+}
+
+// One argument per line. It never holds -shortest, so a short sound drops no
+// picture. A cut in uncompressed sound falls on its sample. Compressed sound
+// stops with a packet.
+fn command(video: string, sound: string, out: string, fast: bool, skipNs: u64, limitNs: u64, codec: string, rate: u64) -> string {
+    exact = (skipNs > 0 || limitNs > 0) && uncompressed(codec)
+    c = "ffmpeg\n-nostdin\n-y\n-loglevel\nerror\n-i\n" + video
+    if skipNs > 0 { c = c + "\n-ss\n" + secondsText(skipNs) }
+    if !exact && limitNs > 0 { c = c + "\n-t\n" + secondsText(limitNs) }
+    c = c + "\n-i\n" + sound + "\n-map\n0:v:0\n-map\n1:a:0"
+    if exact {
+        c = c + "\n-c:v\ncopy\n-af\n" + trim(limitNs, rate) + "\n-c:a\n" + codec
+    } else { c = c + "\n-c\ncopy" }
+    if fast { c = c + "\n-movflags\n+faststart" }
+    return c + "\n" + out
+}
+
+// Stop before the pictures are made when there is nothing to copy.
+fn check(sound: string, skipNs: u64) -> Result<Probe> {
+    if !host.exists(sound) { return failure("--audio-copy: file not found: '" + sound + "'") }
+    p = probe(sound, "a:0", false)?
+    if !p.found { return failure("--audio-copy: '" + sound + "' has no audio stream") }
+    if skipNs > 0 && p.ns > 0 && skipNs >= p.ns {
+        return failure("--audio-copy: '" + sound + "' ends at " + secondsText(p.ns) + "s, at or before start offset " + secondsText(skipNs) + "s (no audio remains to copy)")
+    }
+    return success(p)
+}
+
+// Put `sound` from `skipNs` on under `video` and write `out` in one step. `temp`
+// has the extension of `out`. Leaves `video` alone.
+fn join(video: string, sound: string, temp: string, out: string, skipNs: u64) -> Result {
+    heard = check(sound, skipNs)?
+    seen = probe(video, "v:0", true)?
+    stop = limit(seen.ns, heard.ns, skipNs)
+    fast = true
+    if out.len > 5 {
+        end = slice(out, out.len - 5, out.len)?
+        fast = end != ".webm"
+    }
+    made = host.ask(command(video, sound, temp, fast, skipNs, stop, heard.codec, heard.rate))
+    why = ""
+    if !made.ok { why = "ffmpeg --audio-copy remux failed for '" + out + "': " + made.error }
+    if made.ok {
+        got = probe(temp, "v:0", true)
+        if !got.ok { why = got.error } else {
+            packets = got.value
+            if !packets.found || packets.packets < seen.packets {
+                why = "ffmpeg --audio-copy remux dropped video packets (" + text(packets.packets) + " of " + text(seen.packets) + ") for '" + out + "'"
+            }
+        }
+    }
+    if why == "" && stop > 0 && !uncompressed(heard.codec) { warn(temp, stop, heard.codec) }
+    if why == "" && !host.rename(temp, out) { why = "cannot rename '" + temp + "' to '" + out + "'" }
+    if why != "" {
+        host.remove(temp)
+        return failure(why)
+    }
+    return success("")
+}
+
+// A packet of compressed sound can end after the last picture.
+fn warn(path: string, stop: u64, codec: string) {
+    made = probe(path, "a:0", false)
+    if !made.ok { return }
+    p = made.value
+    if p.ns <= stop + 1_000_000 { return }
+    over = (p.ns - stop + 50_000) / 100_000
+    name = codec
+    if name == "" { name = "compressed" }
+    host.say("warning: --audio-copy: " + name + " stream copy stops on a packet boundary; audio is " + text(over / 10) + "." + text(over % 10) + " ms longer than video")
+}

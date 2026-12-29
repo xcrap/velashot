@@ -1,0 +1,245 @@
+// The parts of a rendered picture as files of their own: albedo, normal,
+// roughness, depth, diffuse and specular light, ids, air, sky, transmittance,
+// mattes, groups of lights, places and motion. Ports src/linux/trace/aov.c.
+// Motion and places are new.
+//
+//   passes = traceaov.wanted("albedo, depth, light_groups")?
+//   traceaov.render(mut c, w, open, close, o, jobs, passes, "out/passes", 12)?
+//
+// writes out/passes/f12_albedo.exr and so on: linear HALF pixels, ZIP, with
+// alpha 1. All values are raw, before the denoiser.
+import exr
+import host
+import num
+import tracegrain
+import tracelens
+import traceplan
+import tracewide
+import vec
+import worldcast
+import worldwide
+
+enum Pass { Albedo, Normal, Roughness, Depth, Diffuse, Specular, Id, Volume, Sky, Transmittance, Matte, Group0, Group1, Group2, Group3, Group4, Group5, Group6, Group7, Position, Motion }
+
+const count = 21
+const defaults = 0x7F        // The first seven
+const lightGroups = 0x7F800
+const known = "albedo,normal,roughness,depth,diffuse,specular,id,volume,sky,transmittance,matte,group0,group1,group2,group3,group4,group5,group6,group7,position,motion"
+
+fn piece(s: string, from: u64, to: u64) -> string {
+    cut = slice(s, from, to)
+    return cut.value
+}
+
+// The name of a pass, as in the name of its file.
+fn name(pass: u64) -> string {
+    from = 0
+    left = pass
+    for i in 0..known.len {
+        if known[i] == 44 {
+            if left == 0 { return piece(known, from, i) }
+            left = left - 1
+            from = i + 1
+        }
+    }
+    return piece(known, from, known.len)
+}
+
+fn blank(c: u64) -> bool {
+    return c == 32 || c >= 9 && c <= 13
+}
+
+// A list of names with commas as one bit for each pass. An empty list asks for
+// the first seven, "light_groups" for all eight.
+fn wanted(names: string) -> Result<u64> {
+    bits = 0
+    from = 0
+    for i in 0..names.len + 1 {
+        ends = i == names.len
+        if !ends { ends = names[i] == 44 }
+        if ends {
+            a = from
+            b = i
+            while a < b && blank(names[a]) { a = a + 1 }
+            while b > a && blank(names[b - 1]) { b = b - 1 }
+            from = i + 1
+            if b > a {
+                word = piece(names, a, b)
+                found = 0
+                if word == "light_groups" { found = lightGroups }
+                for k in 0..count { if name(k) == word { found = 1 << k } }
+                if found == 0 { return failure("unknown pass '" + word + "' (expected " + known + ",light_groups)") }
+                bits = bits | found
+            }
+        }
+    }
+    if bits == 0 { return success(defaults) }
+    return success(bits)
+}
+
+fn asks(passes: u64, pass: Pass) -> bool {
+    return passes >> u64(pass) & 1 != 0
+}
+
+// The layers that a film needs for these passes.
+fn layers(passes: u64) -> u64 {
+    out = 0
+    if asks(passes, Pass.Volume) || asks(passes, Pass.Sky) || asks(passes, Pass.Transmittance) { out = traceplan.airLayer }
+    if asks(passes, Pass.Matte) { out = out | traceplan.matteLayer }
+    if passes & lightGroups != 0 { out = out | traceplan.groupLayer }
+    if asks(passes, Pass.Position) || asks(passes, Pass.Motion) { out = out | traceplan.placeLayer }
+    return out
+}
+
+// A color for a whole number, far from that of the next one.
+fn hue(label: u64) -> vec.V3 {
+    n = label + 1 & 0xFFFFFFFF
+    h = f64((n * 0x9e3779b9 & 0xFFFFFFFF) >> 8) * 6.0 / 16777216.0
+    k = tracegrain.mix32(n)
+    strong = 0.70 + 0.25 * f64(k >> 24) / 255.0
+    bright = 0.60 + 0.35 * f64(k >> 16 & 0xFF) / 255.0
+    c = bright * strong
+    x = c * (1.0 - num.abs(h - 2.0 * num.floor(h * 0.5) - 1.0))
+    m = bright - c
+    p = vec.V3(c, x, 0.0)
+    if h >= 1.0 { p = vec.V3(x, c, 0.0) }
+    if h >= 2.0 { p = vec.V3(0.0, c, x) }
+    if h >= 3.0 { p = vec.V3(0.0, x, c) }
+    if h >= 4.0 { p = vec.V3(x, 0.0, c) }
+    if h >= 5.0 { p = vec.V3(c, 0.0, x) }
+    return vec.V3(p.x + m, p.y + m, p.z + m)
+}
+
+fn limited(x: f64, most: f64) -> f64 {
+    if !(x >= 0.0) { return 0.0 }
+    return num.min(x, most)
+}
+
+fn signed(x: f64) -> f64 {
+    if !(x > -1.0e300 && x < 1.0e300) { return 0.0 }
+    return num.clamp(x, -65000.0, 65000.0)
+}
+
+// How far a pixel's surface moves over the picture while the shutter is open, in
+// pixels to the right and down. The background moves with the camera alone.
+fn motion(w: u64[], o: u64[], film: u64[], at: u64, first: u64[], last: u64[], middle: u64[], x: u64, y: u64) -> vec.V3 {
+    zero = vec.V3(0.0, 0.0, 0.0)
+    a = zero
+    b = zero
+    id = film[at + 17]
+    if id < w[15] {
+        p = vec.load(film, at + tracewide.layerAt(o[traceplan.layers], traceplan.placeLayer))
+        a = worldcast.outward(w, id, p, 0.0)
+        b = worldcast.outward(w, id, p, 1.0)
+    } else {
+        s = tracelens.ray(o, middle, f64(x) + 0.5, f64(y) + 0.5, 0.5, 0.0, 0.0)
+        a = vec.V3(s.ox + s.dx * 1.0e6, s.oy + s.dy * 1.0e6, s.oz + s.dz * 1.0e6)
+        b = a
+    }
+    p = tracelens.land(o, first, a, 0.0, 0.0)
+    q = tracelens.land(o, last, b, 0.0, 0.0)
+    if !(p.z > 0.0) || !(q.z > 0.0) { return zero }
+    return vec.V3(signed(q.x - p.x), signed(q.y - p.y), 0.0)
+}
+
+// One pass of a film as a plate of packages/exr. `o` is the plan that the film
+// was made with, from tracewide.prepare.
+fn plate(w: u64[], o: u64[], film: u64[], pass: u64) -> u64[] {
+    wide = o[traceplan.width]
+    high = o[traceplan.height]
+    n = wide * high
+    words = film.len / n
+    all = o[traceplan.layers]
+    if layers(1 << pass) & ~all != 0 { fail("the film was made without the layer for " + name(pass)) }
+    c = array(8 + n * 4)
+    c[0] = wide
+    c[1] = high
+    c[2] = floatBits(1.0)
+    c[3] = floatBits(1.0)
+    c[4] = 4
+    first = array(tracelens.size)
+    last = array(tracelens.size)
+    middle = array(tracelens.size)
+    tracelens.aim(o, 0.0, mut first)
+    tracelens.aim(o, 1.0, mut last)
+    tracelens.aim(o, 0.5, mut middle)
+    // Where three numbers of the film lie, and their limit.
+    from = 0
+    most = 65000.0
+    copies = true
+    if pass == u64(Pass.Albedo) { from = 11 }
+    if pass == u64(Pass.Diffuse) { from = 0 }
+    if pass == u64(Pass.Specular) { from = 4 }
+    if pass == u64(Pass.Volume) { from = tracewide.layerAt(all, traceplan.airLayer) }
+    if pass == u64(Pass.Sky) { from = tracewide.layerAt(all, traceplan.airLayer) + 3 }
+    if pass == u64(Pass.Transmittance) {
+        from = tracewide.layerAt(all, traceplan.airLayer) + 6
+        most = 1.0
+    }
+    if pass == u64(Pass.Matte) {
+        from = tracewide.layerAt(all, traceplan.matteLayer)
+        most = 1.0
+    }
+    if 1 << pass & lightGroups != 0 { from = tracewide.layerAt(all, traceplan.groupLayer) + (pass - u64(Pass.Group0)) * 3 }
+    if pass == u64(Pass.Normal) || pass == u64(Pass.Roughness) || pass == u64(Pass.Depth) || pass == u64(Pass.Id) || pass >= u64(Pass.Position) { copies = false }
+    for i in 0..n {
+        at = i * words
+        v = vec.V3(0.0, 0.0, 0.0)
+        alpha = 1.0
+        if copies {
+            v = vec.load(film, at + from)
+            v = vec.V3(limited(v.x, most), limited(v.y, most), limited(v.z, most))
+        } else if pass == u64(Pass.Normal) { v = vec.load(film, at + 8) } else if pass == u64(Pass.Roughness) {
+            k = fromBits(film[at + 15])
+            v = vec.V3(k, k, k)
+        } else if pass == u64(Pass.Depth) {
+            k = num.min(fromBits(film[at + 14]), 65000.0)
+            v = vec.V3(k, k, k)
+        } else if pass == u64(Pass.Id) {
+            label = film[at + 17] & 0x7FFFFFFF
+            if film[at + 17] == 0xFFFFFFFF || label == 0x7FFFFFFF { alpha = 0.0 } else { v = hue(label) }
+        } else if pass == u64(Pass.Motion) { v = motion(w, o, film, at, first, last, middle, i % wide, i / wide) } else {
+            id = film[at + 17]
+            if id < w[15] {
+                v = worldcast.outward(w, id, vec.load(film, at + tracewide.layerAt(all, traceplan.placeLayer)), 0.5)
+                v = vec.V3(signed(v.x), signed(v.y), signed(v.z))
+            } else { alpha = 0.0 }
+        }
+        vec.store(mut c, 8 + i * 4, v)
+        c[11 + i * 4] = floatBits(alpha)
+    }
+    return move c
+}
+
+fn file(dir: string, tick: u64, pass: u64) -> string {
+    if dir.len > 0 { if dir[dir.len - 1] == 47 { return dir + "f" + text(tick) + "_" + name(pass) + ".exr" } }
+    return dir + "/f" + text(tick) + "_" + name(pass) + ".exr"
+}
+
+// Write the passes of a film, over older files.
+fn save(dir: string, tick: u64, w: u64[], o: u64[], film: u64[], passes: u64) -> Result {
+    if dir == "" { return failure("the passes need a directory") }
+    host.makeDir(dir)
+    for pass in 0..count {
+        if passes >> pass & 1 != 0 {
+            c = plate(w, o, film, pass)
+            data = exr.encode(c, exr.halfKind, exr.Packing.Zip)
+            host.tryWrite(file(dir, tick, pass), data)?
+        }
+    }
+    return success("")
+}
+
+// Render a picture and write its passes. The picture is the one of
+// tracewide.render, without shafts and photons, to the last digits.
+fn render(mut c: u64[], w: u64[], open: u64[], close: u64[], settings: u64[], jobs: u64, passes: u64, dir: string, tick: u64) -> Result {
+    set = array(settings.len)
+    for i in 0..settings.len { set[i] = settings[i] }
+    set[traceplan.layers] = set[traceplan.layers] | layers(passes)
+    o = tracewide.prepare(w, open, close, set, c[0], c[1])
+    o[traceplan.splits] = 1
+    none = array(0)
+    film = tracewide.expose(w, o, none, tracewide.layerAt(o[traceplan.layers], 0), jobs)
+    tracewide.develop(mut c, film, o, jobs)
+    return save(dir, tick, w, o, film, passes)
+}

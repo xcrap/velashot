@@ -1,0 +1,251 @@
+# tracer
+
+The path tracer for scenes with every feature of upstream's CPU renderer. Run `./velashot test world trace bsdf camera light published worldcast worldwide bsdfwide lightdome tracesolid tracesurface tracelens tracewide worldgroom worldrod tracemist tracepane tracefire tracephoton tracereservoir traceprobe tracetime tracestellar traceaov`.
+
+This is a first version of the report. The work goes on, and "not started" below means exactly that.
+
+Two renderers live side by side:
+
+- `trace.render` draws plain scenes from `world.build`, as before. Its pictures are bit-identical and not slower.
+- `tracewide.render` draws scenes from `worldwide.build`, which hold everything else.
+
+## Coverage
+
+Paths are below `src/`. In the first table they start at `linux/trace/`.
+
+| Upstream file | State | Notes |
+| --- | --- | --- |
+| integrate.c, integrate_medium.h, integrate_plate.h | done | In `tracepath` and `tracewide`. `tracewide.part` renders a crop |
+| surface.c, surface_detail.h | done | In `tracesurface` and `tracegrain` |
+| mat_ext.c, mat_ext.h | done | In `tracesurface`, `tracemap`, `traceweather`, `tracestack`. The flat record of `material` replaces the packing |
+| maps.c, maps.h | done | In `tracemap` |
+| bsdf.c, fuzz.h, cloth_microcyl.h, fiber.c | done | In `bsdfwide`, `bsdffuzz`, `bsdfcloth`, `bsdffiber` |
+| subsurface_walk.h | done | In `traceskin`, with the profile of surface.c |
+| medium.c, medium.h, medium_walk.h | done | In `tracevolume` and `traceveil` |
+| groom.c | done | In `worldgroom` |
+| spheres.c, spheres_shade.h | done | In `worldcast` and `tracesurface` |
+| light.c, aperture.h, transport.h | done | In `light`, `tracelamp`, `traceveil`. The tree over many lights is in `lighttree` |
+| dome.c | done | In `lightdome` |
+| stellar.c, stellar.h | done | In `lightstar` and `tracestellar` |
+| pane.c | done | In `tracepane` and `tracepath` |
+| air.c, air.h | done | In `traceair` and `tracemist` |
+| shafts.c | done | In `traceshaft` |
+| photon.c | done | In `tracephoton` |
+| probes.c, probes.h | done | In `traceprobe` |
+| reservoir.c, reservoir.h | done | In `tracereservoir` |
+| filter.c | done | In `trace`, which had it. The plan now sets the coverage filter and both spreads |
+| guide.c, history.c, history.h, project.c | done | In `tracetime` |
+| aov.c, aov.h | done | In `traceaov` |
+| fire/rays.c, pt_char of fire/leaf.c, fire.h | done | In `tracefire`. The rest of `fire/` is in the `pyro` packages |
+| scene.c, bvh.c, world.h | done | In `worldwide` and `worldcast` |
+| sampling.c, sampling.h, math3.h | done | In `trace`, `tracelens`, `vec` |
+| print.h | done | The negative print of a material, in `tracepath` |
+| reveal.h | not started | Next, as `tracereveal`, with `shading/grade/pass_reveal3d.blood` |
+| pick.h | not started | The probe of one pixel for `--pick` |
+| scene_validate.h | not started | `material.problems` checks materials. Lights, cameras and plans are checked where they are used |
+| chart.c | not started | A test instrument for the air estimator |
+| packet4.h | left out | Groups of four rays only save time with vector instructions, which Vela does not offer |
+
+| Upstream file | State | Notes |
+| --- | --- | --- |
+| scene/ies.blood | done | In `lighties` |
+| scene/daylight.blood | done | In `lightday` |
+| scene/environment3d.blood | partial | Domes, their settings and .hdr files are in `lightdome` and `lightday`. The rest was not compared line by line |
+| scene/scene3d_lights.blood | partial | Lamps, spots, silks, suns, points and stars are in `light`. Missing: bounce cards, scrims, highlights, projections |
+| scene/scene3d_surfaces.blood | partial | Panes and the surveyed ground are there. Missing: optical shells, moving glass, the helpers for terrain and regolith |
+| scene/photography.blood | partial | The lens is in `camera`, color temperature in `light.kelvin`. Missing: reframing |
+| scene/scene3d.blood, scene3d_abi.blood, scene3d_cam_abi.blood | partial | `Trace3D`, `Fog` and `Air3D` are the plan of `traceplan`. The helpers of `Scene3D` are missing. The packed records are replaced by the World |
+| scene/budget.blood, scene/assembly/*, scene/camera/* | not started | |
+| geometry/mesh/point3d.blood | done | In `light.point` |
+| sim/organic/groom3d.blood, sim/xpbd/groom_rod.blood | done | In `worldgroom` and `worldrod` |
+| shading/grade/pass_reveal3d.blood | not started | Next |
+| skills/bloodshot/examples/fur_detail.blood | done | `fur_detail.vel` |
+
+Numbers from upstream's tests in `host/tests/`:
+
+| Tests | State |
+| --- | --- |
+| pathtrace_shutter, pupil, telephoto, shadow_group, rough_glass, sss, nested, mist, history, matte, light_group | ported |
+| pathtrace_aov, pane, optics, photon, photon_spectral, pyro, restir, groom, hair, fiber, footprint, openpbr, crop_pick, sampling | partly ported |
+| pathtrace_texmaps, pom, paint, weathering, weave, cloth_shader, cloth_sheer, mat_ext, finish, spheres, swatch16, hdr16, thin, vol3d, medium, fog_air, air_box, environment, light_tree, spot_flux, studio, transport, kernel, film, reveal | not ported. The code exists, except for reveal, but only other checks cover it |
+
+## Layouts
+
+All numbers are doubles stored with `floatBits`, unless "whole" says otherwise.
+
+### The World
+
+Words 0 to 12 follow ARCHITECTURE.md. A material takes `w[10]` = 192 words. A scene of `worldwide` always has a nonzero word 13. It holds the feature bits:
+
+| Bit | Name | A scene with |
+| --- | --- | --- |
+| 1 | `isWide` | anything at all from `worldwide` |
+| 2 | `hasAlpha` | a map that cuts holes |
+| 4 | `hasMasks` | objects hidden from some rays |
+| 8 | `hasGlass` | glass or other solids |
+| 16 | `hasPanes` | something that shadow rays pass through |
+| 32 | `hasNested` | solids inside each other |
+| 64 | `hasDispersion` | glass that splits colors |
+| 128 | `hasHoldout` | holdouts |
+| 256 | `hasVolume` | smoke or cloudy media |
+| 512 | `hasFiber` | hair |
+| 1024 | `hasSkin` | light under the skin |
+| 2048 | `hasMotion` | things that move while the shutter is open |
+
+| Word | Content |
+| --- | --- |
+| 14, 15 | objects: first word and number |
+| 16 | words of a triangle attribute, 64 |
+| 17, 18 | lights: first word and number |
+| 19 | root of the tree of instances, or 0 |
+| 20, 21 | balls: first word and number |
+| 22 | first pose. A pose is three axes and an origin, 12 doubles |
+| 23 | number of stored triangles, which only instances show |
+| 24 | dome, or 0 |
+| 25, 26 | mists: first word and number |
+| 27, 28 | faces of panes: first word and number |
+| 29 | fire, or 0 |
+
+`packages/worldwide/worldwide.vel` names the words of objects (`object...`) and triangle attributes (`extra...`). `light.vel` names those of a light (48 words, `...At`) and of the table that picks lights (`table...`). Domes, mists, panes, fires and grooms are described at the top of `lightdome`, `tracemist`, `tracepane`, `tracefire` and `worldgroom`.
+
+`worldwide.build` adds words to its copy of each material:
+
+| Word | Content |
+| --- | --- |
+| 188 `derived` | whole: which costly parts it needs |
+| 189 `rock` | whole: 1 for bare ground, 2 for the Moon |
+| 190 `surveyMap` | whole: a finer slope map of a measured body |
+| 163 to 168 | the radius, relief and map area of a measured body. It has no smoke inside, so these words are free |
+
+### The film
+
+`tracewide.shoot` returns the raw film, one block for each pixel, row by row from the top left. A block has 18 words and then the layers that the plan asks for.
+
+| Word | Content |
+| --- | --- |
+| 0 to 2, 3 | diffuse light and its variance, with exposure |
+| 4 to 6, 7 | all other light and its variance: gloss, glass, lamps and sky seen directly |
+| 8 to 10 | shading normal in world space, mean over the samples |
+| 11 to 13 | color of the surface, 0.002 to 1. 1 for glass, sky and mixed pixels |
+| 14 | depth along the view axis. 60000 where nothing is |
+| 15 | roughness. Below 0 for clear glass and for nothing |
+| 16 | distance from the surface to what it reflects, or 0 |
+| 17 | whole: what the pixel shows, see below |
+
+| Value of word 17 | Meaning |
+| --- | --- |
+| below `w[15]` | the number of an object, as `worldwide.place` and `instance` return it |
+| 0x80000000 + n | light n |
+| 0xFFFFFFFD | only a reflection in a glass surface |
+| 0xFFFFFFFE | several of them meet in this pixel |
+| 0xFFFFFFFF | nothing |
+
+The layers follow in this order. `tracewide.layerAt(layers, layer)` gives the first word of one.
+
+| Layer | Words | Content |
+| --- | --- | --- |
+| `airLayer` 1 | 9 | rgb light from the air, rgb light of the sky, rgb share that passes the air |
+| `matteLayer` 2 | 3 | shares of the matte groups 1, 2 and 3 |
+| `groupLayer` 4 | 24 | rgb light of the light groups 0 to 7 |
+| `placeLayer` 8 | 3 | the point in object space |
+| `starLayer` 16 | 1 | light of the disk of a star, for the flare |
+
+### Auxiliary outputs
+
+`traceaov.render` writes one file for each pass, `DIR/fTICK_NAME.exr`: linear HALF rgba, ZIP. `traceaov.plate(w, o, film, pass)` gives the same pixels as a plate of `packages/exr` without a file. The film must hold the layers of `traceaov.layers(passes)`.
+
+| Pass | Bit | Pixels |
+| --- | --- | --- |
+| albedo | 0 | rgb |
+| normal | 1 | world xyz, -1 to 1, not remapped |
+| roughness | 2 | the same number three times, below 0 for clear glass and nothing |
+| depth | 3 | along the view axis, three times. At most 65000 |
+| diffuse, specular | 4, 5 | the two halves of the light, before the denoiser |
+| id | 6 | a color for each object. Alpha 0 where nothing is or several meet |
+| volume, sky, transmittance | 7, 8, 9 | the parts of the air layer |
+| matte | 10 | the three matte groups as red, green and blue |
+| group0 to group7 | 11 to 18 | light of one light group |
+| position | 19 | world xyz in the middle of the shutter. Alpha 0 without an object |
+| motion | 20 | pixels to the right and down from the opening to the closing of the shutter |
+
+`traceaov.wanted` takes these names, separated by commas. `light_groups` means all eight groups. No name means the first seven passes. Position and motion are new.
+
+### The plan
+
+`traceplan.plain()` returns 192 words with upstream's defaults. `packages/traceplan/traceplan.vel` names and explains each word: sampling, sky, lens, reservoirs, history, fog, air and probes. The first 64 words have the layout of `trace.render`.
+
+## What the GPU renderer has to refuse
+
+A scene of `worldwide` shows itself in three ways. Each one alone is enough:
+
+- World word 13 is not 0. This covers all lights, objects, masks, domes, mists, panes, fires and materials.
+- Plan word 11 is 1.
+- The plan is 192 words long. A plain plan has the same length with 64 lights, so do not rely on this one alone.
+
+A GPU renderer that learns some of these features should read the bits of word 13 first. These features have no bit of their own and show elsewhere:
+
+| Feature | Where it shows |
+| --- | --- |
+| maps, grain, wear, fuzz, films, coat color, anisotropy | the material words above 11 that are not neutral, or `derived` without `isPlain` |
+| dome | word 24 |
+| mists, panes, fire, balls | words 26, 28, 29 and 21 |
+| instances | word 19 |
+| a star | a light of kind 7, and plan word 166 |
+| lights that need more than a panel | the kind, map, cone and doors in the light record |
+| lens | plan words 80 to 87 |
+| fog, air, shafts | plan words 96 and 112 |
+| photons, reservoirs, probes, history | plan words 70, 88, 143 and 90 |
+| fewer or more samples for some pixels | plan words 91 and 92 |
+
+Two new meanings hide in words that a plain reader already knows. `rock` changes how the albedo works, and `derived` replaces tests of single words. Both sit in the copy that `worldwide.build` makes.
+
+## Functions
+
+A scene is a draft, `d = vectors(worldwide.rows)`, that the functions below fill. `w = worldwide.build(mut d)` makes the World.
+
+| Function | Use |
+| --- | --- |
+| `worldwide.surface(mut d, record)`, `texture(mut d, t)` | add a material or a texture |
+| `worldwide.place(mut d, m, xf, look)`, `placePainted(..., paint, xf, look)` | a mesh that stays |
+| `worldwide.placeMoving(mut d, open, close, xf, look)`, `placeSwept(mut d, open, points, xf, look)` | a mesh with a second shape at the end of the shutter. `points` is what `xpbdsolver.stepShutter` returns |
+| `worldwide.store(mut d, m)`, `storeMoving`, `instance(mut d, id, xf, look)` | one mesh shown many times |
+| `worldwide.moving(mut d, id, open, close, motion, look)` | an instance that moves: `Motion.Straight`, `Roll` or `Turn` |
+| `worldwide.cloud(mut d, balls, xf, look)` | a sphere cloud of `meshops` |
+| `worldwide.show(mut d, id, mask)` | which rays see it: `primary` 1, `shadow` 2, `indirect` 4 |
+| `worldgroom.start`, `guide`, `press`, `show`; `worldrod.guide` | hair, and hair on simulated rods |
+| `light.area`, `panel`, `silk`, `spot`, `sun`, `point`, `star` | lights. Each returns its number |
+| `light.aimed`, `cone`, `round`, `picture`, `gloss`, `scatter`, `group`, `ignore`, `oneSided`, `photons`, `show`, `unblocking` | change a light by its number |
+| `light.kelvin(degrees)`, `radianceAtAim`, `fluxToRadiance`, `beam` | numbers for lights |
+| `lightdome.add(mut d, picture, sky)`, `studio()`, `day()` | a panorama around the scene |
+| `lightday.load(path)`, `split(mut t)`, `shine(mut d, sun, strength)`, `exposure` | .hdr files and their sun |
+| `lighties.load(path)`, `map(profile, w, h)` | profiles of real lamps |
+| `tracemist.add`, `tracepane.pane`, `tracepane.add`, `tracefire.add` | mists, panes, one fire |
+| `tracewide.render(mut c, w, open, close, plan, jobs)` | draw a finished picture |
+| `tracewide.over(..., plan, plate, jobs)` | the same over a picture behind the scene |
+| `tracewide.part(..., plan, area, jobs)` | only a part, bit for bit as in the whole picture |
+| `tracewide.shoot(w, open, close, plan, plate, wide, high, jobs)`, `develop(mut c, film, plan, jobs)` | the raw film, and the denoiser |
+| `tracetime.record`, `start`, `add`, `finish` | pictures that share the light of earlier frames |
+| `traceaov.wanted`, `render`, `plate`, `save` | auxiliary outputs |
+| `tracecrew.open`, `count`, `row`, `close`, `gather` | share rows of any picture between processes |
+| `camera.view(eye, target, degrees, focus, radius)`, `camera.roll(mut cam, degrees)` | a camera from an angle, and its bank |
+
+## Differences
+
+- All numbers are doubles, and the random numbers differ, so noise differs from upstream. Tests compare means and limits.
+- The coverage filter of the last denoiser pass is on by default with 0.62, as in `packages/trace`. Upstream's default is 0. Set `traceplan.coverage` to 0 for that.
+- Photons come from spots only. Caustics of the sun exist only in upstream's Metal renderer.
+- Reservoirs use at most four fields, chosen by the number of pixels.
+- The caller keeps the records of earlier frames for `tracetime`. Upstream keeps a cache of its own. A scene with sphere clouds shares no light between frames.
+- Stars are exact balls, not meshes. They light no fog and no shafts, and the tree of lights stays off with a star in the scene. A sample cap for matte surfaces does not apply then either.
+- Shadows of the two-lobe scattering in hair and the pigment of single strands follow the Metal shaders, which have more than the CPU file.
+- `traceaov.render` leaves out shafts and photons. Diffuse and specular are written without the denoiser too. The motion of a mesh that changes shape counts only its placement.
+- The light of shafts is not part of the volume pass.
+- Plain transforms may be smaller than upstream allows. Moving ones are refused at the same determinant, 1e-12.
+
+## Requests
+
+None yet.
+
+## Language gaps
+
+None beyond LANGUAGE_GAPS.md so far.

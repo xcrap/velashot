@@ -1,0 +1,284 @@
+// Shafts of light: what the air between the camera and the first surface
+// scatters from lamps that have a share in fog. A pass of its own after the
+// denoiser, at half the size of the picture. Ports src/linux/trace/shafts.c.
+import bsdf
+import bsdfwide
+import light
+import num
+import trace
+import traceair
+import tracecrew
+import tracelens
+import tracemist
+import traceplan
+import tracestack
+import traceveil
+import vec
+import worldcast
+import worldwide
+
+fn real(o: u64[], at: u64) -> f64 {
+    return fromBits(o[at])
+}
+
+fn sq(x: f64) -> f64 {
+    return x * x
+}
+
+fn fract(x: f64) -> f64 {
+    return x - num.floor(x)
+}
+
+// Henyey-Greenstein, with a second lobe when the plan has one.
+fn hg(mu: f64, g: f64) -> f64 {
+    a = num.max(1.0e-10, 1.0 + g * g - 2.0 * g * num.clamp(mu, -1.0, 1.0))
+    return (1.0 - g * g) / (4.0 * num.pi() * a * sqrt(a))
+}
+
+fn phase(o: u64[], mu: f64) -> f64 {
+    k = hg(mu, real(o, traceplan.airG))
+    if real(o, traceplan.airLobe) > 0.0 { k = num.mix(k, hg(mu, real(o, traceplan.airLobeG)), real(o, traceplan.airLobe)) }
+    return k
+}
+
+// The part of a ray inside the cone of a lamp. Nothing outside it gets light,
+// so the samples need not go there. An empty part has end <= start.
+fn cone(w: u64[], at: u64, p: vec.V3, d: vec.V3, c: traceair.Chord) -> traceair.Chord {
+    none = traceair.Chord(0.0, 0.0)
+    outer = real(w, at + light.outerAt)
+    spot = w[at + light.kindAt] == u64(light.Kind.Spot)
+    if !spot && (w[at + light.kindAt] != u64(light.Kind.Point) || outer < 0.0) { return c }
+    if outer > 0.99999 { return c }
+    wide = 0.0
+    if spot { wide = 0.5005 * (real(w, at + light.wideAt) + real(w, at + light.highAt)) }
+    k = num.max(0.0, outer - 1.0e-4)
+    axis = vec.load(w, at + light.axisAt)
+    from = vec.sub(p, vec.load(w, at + light.centerAt))
+    t0 = c.start
+    t1 = c.end
+    high = vec.dot(from, axis)
+    fall = vec.dot(d, axis)
+    if num.abs(fall) < 1.0e-9 {
+        if high < 0.0 { return none }
+    } else if fall > 0.0 { t0 = num.max(t0, 0.0 - high / fall) } else { t1 = num.min(t1, 0.0 - high / fall) }
+    if t1 <= t0 { return none }
+    if k <= 0.0 { return traceair.Chord(t0, t1) }
+    // The cone starts behind the opening, so that it holds all of it.
+    q = vec.add(vec.add(from, vec.mul(d, t0)), vec.mul(axis, wide * k / sqrt(num.max(1.0e-8, 1.0 - k * k))))
+    low = 0.0
+    top = t1 - t0
+    b0 = vec.dot(q, axis)
+    a = fall * fall - k * k
+    b = b0 * fall - k * k * vec.dot(q, d)
+    e = b0 * b0 - k * k * vec.dot(q, q)
+    if num.abs(a) < 1.0e-7 {
+        if num.abs(b) < 1.0e-9 {
+            if e < 0.0 { return none }
+        } else if b > 0.0 { low = num.max(low, 0.0 - e / (2.0 * b)) } else { top = num.min(top, 0.0 - e / (2.0 * b)) }
+    } else {
+        s = b * b - a * e
+        if a < 0.0 {
+            if s <= 0.0 { return none }
+            r = sqrt(s)
+            low = num.max(low, (r - b) / a)
+            top = num.min(top, (0.0 - b - r) / a)
+        } else if s > 0.0 {
+            r = sqrt(s)
+            if fall > 0.0 { low = num.max(low, (r - b) / a) } else { top = num.min(top, (0.0 - b - r) / a) }
+        }
+    }
+    if top <= low { return none }
+    return traceair.Chord(t0 + low, t0 + top)
+}
+
+// A direction within a cap around `axis`.
+fn cap(axis: vec.V3, least: f64, x: f64, y: f64) -> vec.V3 {
+    z = 1.0 - x * (1.0 - least)
+    r = bsdf.disk(y, num.max(0.0, 1.0 - z * z))
+    side = vec.unit(vec.cross(axis, light.poleFor(axis)))
+    return vec.add(vec.mul(axis, z), vec.add(vec.mul(side, r.a), vec.mul(vec.cross(axis, side), r.b)))
+}
+
+// Light that the air sends along the ray (p, d) from all lamps.
+fn gather(w: u64[], t: u64[], o: u64[], mut q: u64[], mut s: u64[], view: u64[], p: vec.V3, d: vec.V3, c: traceair.Chord, seed: u64) -> vec.V3 {
+    n = o[traceplan.airSteps]
+    sum = vec.V3(0.0, 0.0, 0.0)
+    shift = num.unit(num.hash(seed))
+    even = o[traceplan.airEquiangular] == 0
+    most = real(o, traceplan.airLimit)
+    for j in 0..w[18] {
+        at = light.recordOf(w, j)
+        kind = w[at + light.kindAt]
+        share = real(w, at + light.scatterAt)
+        if share > 0.0 && kind != u64(light.Kind.Diffuser) && kind != u64(light.Kind.Softbox) {
+            sun = kind == u64(light.Kind.Sun)
+            point = kind == u64(light.Kind.Point)
+            span = c
+            if !even { span = cone(w, at, p, d, c) }
+            if span.end > span.start {
+                center = vec.load(w, at + light.centerAt)
+                to = vec.sub(center, p)
+                mid = vec.dot(d, to)
+                area = real(w, at + light.areaAt)
+                radius = 0.35 * sqrt(num.max(0.0, area))
+                if point { radius = sqrt(num.max(0.0, real(w, at + light.softAt))) }
+                near = num.max(vec.length(vec.sub(to, vec.mul(d, mid))), num.max(0.001, radius))
+                first = num.atan((span.start - mid) / near)
+                arc = num.atan((span.end - mid) / near) - first
+                key = num.hash2(seed, j * 13)
+                bx = (f64(key & 65535) + 0.5) / 65536.0
+                by = (f64(key >> 16 & 65535) + 0.5) / 65536.0
+                for k in 0..n {
+                    u = (f64(k) + fract(shift + 0.618033989 * f64(k) + 0.381966 * f64(j))) / f64(n)
+                    jac = span.end - span.start
+                    a = span.start + jac * u
+                    if !even && !sun && arc > 1.0e-6 {
+                        e = num.tan(first + u * arc)
+                        a = num.clamp(mid + near * e, span.start, span.end)
+                        jac = arc * near * (1.0 + e * e)
+                    }
+                    here = vec.add(p, vec.mul(d, a))
+                    x = fract(bx + 0.754877666 * f64(k))
+                    y = fract(by + 0.569840296 * f64(k))
+                    way = vec.V3(0.0, 0.0, 0.0)
+                    flux = way
+                    far = 1.0e30
+                    if sun {
+                        disk = real(w, at + light.innerAt)
+                        way = cap(vec.mul(vec.load(w, at + light.axisAt), -1.0), disk, x, y)
+                        flux = vec.mul(vec.load(w, at + light.powerAt), 2.0 / (1.0 + disk))
+                    } else {
+                        spot = center
+                        if !point { spot = vec.add(center, vec.add(vec.mul(vec.load(w, at + light.uAt), x - 0.5), vec.mul(vec.load(w, at + light.vAt), y - 0.5))) }
+                        delta = vec.sub(spot, here)
+                        far = vec.length(delta)
+                        if far >= 1.0e-8 {
+                            way = vec.mul(delta, 1.0 / far)
+                            back = vec.mul(way, -1.0)
+                            if point { flux = light.pointFlux(w, at, back, far * far) } else {
+                                flux = light.emitted(w, j, spot, back)
+                                flux = vec.mul(flux, num.min(num.tau(), num.abs(vec.dot(vec.load(w, at + light.axisAt), way)) * area / (far * far)))
+                            }
+                        }
+                    }
+                    if num.max(flux.x, num.max(flux.y, flux.z)) > 0.0 {
+                        salt = num.hash2(key, k)
+                        v = traceveil.through(w, t, o, mut q, tracestack.size, mut s, view, here, way, far, 0.5, w[at + light.ignoreAt], salt)
+                        flux = vec.V3(flux.x * v.r, flux.y * v.g, flux.z * v.b)
+                        if num.max(flux.x, num.max(flux.y, flux.z)) > 0.0 {
+                            if tracemist.any(w) { flux = vec.scale(flux, tracemist.left(w, p, d, a, 0.5, num.unit(num.hash2(salt, 0x51A7)))) }
+                            mass = real(o, traceplan.airScatter) * traceair.density(o, here) * traceair.left(o, p, d, a, num.hash2(salt, 1)) * jac / f64(n)
+                            mass = mass * traceair.left(o, here, way, far, num.hash2(salt, 2)) * share * phase(o, vec.dot(way, d))
+                            flux = vec.mul(flux, mass)
+                            if most > 0.0 {
+                                e = num.max(flux.x, num.max(flux.y, flux.z)) * f64(n)
+                                if e > most { flux = vec.mul(flux, most / e) }
+                            }
+                            sum = vec.add(sum, flux)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    return sum
+}
+
+// Whether this picture has shafts at all.
+fn shows(w: u64[], o: u64[]) -> bool {
+    if !(real(o, traceplan.airScatter) > 0.0) { return false }
+    for j in 0..w[18] {
+        at = light.recordOf(w, j)
+        if real(w, at + light.scatterAt) > 0.0 && w[at + light.kindAt] != u64(light.Kind.Diffuser) && w[at + light.kindAt] != u64(light.Kind.Softbox) { return true }
+    }
+    return false
+}
+
+// The ray through the middle of the lens at half time.
+fn axis(o: u64[], c: u64[], x: f64, y: f64) -> tracelens.Shot {
+    return tracelens.ray(o, c, x, y, 0.5, 0.0, 0.0)
+}
+
+fn reach(w: u64[], o: u64[], p: vec.V3, d: vec.V3) -> f64 {
+    far = real(o, traceplan.airDistance)
+    h = worldcast.nearest(w, p, d, far, worldwide.primary, 0.5)
+    if h.found { return h.t }
+    return far
+}
+
+// The scattered light of a picture, three words for each pixel, before exposure.
+fn pass(w: u64[], t: u64[], o: u64[], jobs: u64) -> u64[] {
+    wide = o[traceplan.width]
+    high = o[traceplan.height]
+    hw = (wide + 1) / 2
+    hh = (high + 1) / 2
+    half = array(hw * hh * 4)
+    q = array(tracestack.size * 2)
+    s = array(bsdfwide.size)
+    view = array(16)
+    c = array(16)
+    tracelens.aim(o, 0.5, mut c)
+    tick = o[traceplan.seed]
+    crew = tracecrew.open(jobs, hh)
+    part = array(tracecrew.count(crew, hh) * hw * 4)
+    for i in 0..tracecrew.count(crew, hh) {
+        y = tracecrew.row(crew, i)
+        for x in 0..hw {
+            r = axis(o, c, f64(x) * 2.0 + 0.5, f64(y) * 2.0 + 0.5)
+            p = vec.V3(r.ox, r.oy, r.oz)
+            d = vec.V3(r.dx, r.dy, r.dz)
+            far = reach(w, o, p, d)
+            span = traceair.chord(o, p, d, far)
+            at = (i * hw + x) * 4
+            if span.start < span.end { vec.store(mut part, at, gather(w, t, o, mut q, mut s, view, p, d, span, num.hash2(tick, y * hw + x))) }
+            part[at + 3] = floatBits(far)
+        }
+    }
+    tracecrew.close(crew, part, hw * 4, hh, mut half, 0)
+    out = array(wide * high * 3)
+    team = tracecrew.open(jobs, high)
+    lines = array(tracecrew.count(team, high) * wide * 3)
+    for i in 0..tracecrew.count(team, high) {
+        y = tracecrew.row(team, i)
+        for x in 0..wide { vec.store(mut lines, (i * wide + x) * 3, blend(w, t, o, half, mut q, mut s, view, c, x, y)) }
+    }
+    tracecrew.close(team, lines, wide * 3, high, mut out, 0)
+    return move out
+}
+
+// One pixel from the picture of half the size, without crossing edges in depth.
+fn blend(w: u64[], t: u64[], o: u64[], half: u64[], mut q: u64[], mut s: u64[], view: u64[], c: u64[], x: u64, y: u64) -> vec.V3 {
+    hw = (o[traceplan.width] + 1) / 2
+    hh = (o[traceplan.height] + 1) / 2
+    if o[traceplan.airBilateral] == 0 { return vec.load(half, (y / 2 * hw + x / 2) * 4) }
+    r = axis(o, c, f64(x) + 0.5, f64(y) + 0.5)
+    p = vec.V3(r.ox, r.oy, r.oz)
+    d = vec.V3(r.dx, r.dy, r.dz)
+    far = reach(w, o, p, d)
+    range = num.max(0.001, 0.035 * far)
+    sum = vec.V3(0.0, 0.0, 0.0)
+    mass = 0.0
+    for j in 0..5 {
+        for i in 0..5 {
+            a = x / 2 + i
+            b = y / 2 + j
+            if a >= 2 && b >= 2 && a < hw + 2 && b < hh + 2 {
+                at = ((b - 2) * hw + a - 2) * 4
+                k = num.exp(-0.6931471805599453 * (0.44 * (sq(f64(a) - 2.0 - 0.5 * f64(x)) + sq(f64(b) - 2.0 - 0.5 * f64(y))) + sq((far - real(half, at + 3)) / range)))
+                sum = vec.add(sum, vec.mul(vec.load(half, at), k))
+                mass = mass + k
+            }
+        }
+    }
+    if mass > 1.0e-7 { return vec.mul(sum, 1.0 / mass) }
+    span = traceair.chord(o, p, d, far)
+    if span.start < span.end { return gather(w, t, o, mut q, mut s, view, p, d, span, num.hash2(o[traceplan.seed] ^ 0x5D, y * o[traceplan.width] + x)) }
+    return vec.V3(0.0, 0.0, 0.0)
+}
+
+// Add the shafts to a finished canvas.
+fn over(mut c: u64[], w: u64[], t: u64[], o: u64[], jobs: u64) {
+    glow = pass(w, t, o, jobs)
+    k = real(o, traceplan.exposure)
+    for i in 0..glow.len { c[8 + i] = floatBits(num.clamp(fromBits(c[8 + i]) + fromBits(glow[i]) * k, 0.0, 65000.0)) }
+}

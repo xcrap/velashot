@@ -1,0 +1,1028 @@
+// Follows a flat textured area through a sequence of grey frames. Ports Bloodshot's
+// src/mac/plane_track.m, plane_track_match.h and src/host/tracking/track_plane.blood.
+//
+// One reference plane, one key that is replaced now and then, and two working frames. The
+// motion between neighbours only says where to search. Every reported homography registers
+// patches of the current picture to the reference, or to a key that was checked against it.
+//
+//     none = array(0)
+//     t = mediaplane.open(1920, 1080, track2d.Region(600, 300, 500, 400), 0, none)
+//     for i in 0..frames {
+//         grey = track2d.grayBgra(pixels)      // or track2d.gray(canvas)
+//         seen = mediaplane.advance(mut t, i, grey)
+//         if seen == mediaplane.Status.Ok { m = mediaplane.motion(t) }
+//     }
+//
+// Upstream keeps pictures and patches in f32. Here they are f64, so numbers differ from
+// upstream's after about five digits.
+import num
+import track2d
+
+// Why a frame has no motion. An invalid call uses up no frame and changes nothing.
+enum Status { Ok, NoTexture, TooFew, Weak, Degenerate, Outside, Invalid }
+
+const LEVELS = 4
+const POINTS = 400
+const VERTICES = 32
+const SIDE = 12
+const HALF = 6
+const AREA = 144
+
+// Tracker `u64[]`. 0 width, 1 height, 2 direction (0 before the second frame, 1 forward,
+// 2 back), 3 reference frame, 4 latest frame, 5-8 region, 9-10 its centre, 11 corners of
+// the support, 12 number of points, 13 radius of the support, 14 seeded, 15 has a key,
+// 16 has a previous frame, 17 lost, 18-19 the pictures that are the previous and the next
+// frame, 20 key used for the latest frame, 21 whether that frame became the key,
+// 22 status, 24-27 where the levels start inside a picture, 28 size of a picture.
+const DIRECTION = 2
+const REFERENCE = 3
+const LATEST = 4
+const REGION = 5
+const CENTER = 9
+const CORNERS = 11
+const COUNT = 12
+const RADIUS = 13
+const SEEDED = 14
+const HAS_KEY = 15
+const HAS_PREVIOUS = 16
+const LOST = 17
+const PREVIOUS = 18
+const NEXT = 19
+const USED_KEY = 20
+const PROMOTED = 21
+const STATUS = 22
+const LEVEL_AT = 24
+const PICTURE = 28
+const OBSERVED = 32
+// Transforms of 8 words: the accepted pose, the step since the frame before, and scratch.
+const POSE = 48
+const VELOCITY = 56
+const POSE_FRAME = 64
+const POSE_TRIAL = 72
+const POSE_FINE = 80
+// Fits of 16 words: 0-7 correction, 8 matches, 9 used, 10 seen in the reference itself,
+// 11 RMS, 12 mean correlation, 13 width of the support, 14 merit, 15 valid.
+const FIT_FRAME = 96
+const FIT_TRIAL = 112
+const FIT_STEP = 128
+// The poses of the four pictures, and the frames that they are.
+const PICTURE_POSE = 144
+const PICTURE_FRAME = 176
+const EQUATIONS = 192
+const SUPPORT = 272
+const NORMALS = 336
+const SPOTS = 400
+// Whether the key can stand in for the reference at a point.
+const CLEAR = 1200
+// Matches of 8 words: position, shift, correlation, weight, point, seen in the reference.
+const PAIRS = 1600
+const PAIR_SPARE = 4800
+const VERIFIED = 4808
+const SORT_A = 8008
+const SORT_B = 8408
+const PATCH = 8808
+const SEEN = 8952
+const LINES = 9096
+
+const ROOT = 0
+const KEY = 1
+
+struct Pt {
+    x: f64
+    y: f64
+}
+
+struct Level {
+    width: u64
+    height: u64
+    at: u64
+}
+
+// Opens a tracker for frames of a fixed size. 96 to 8192 pixels a side and at most 2^24
+// pixels. The region has 64 pixels a side or more. `polygon` can narrow what is matched:
+// x and y of 3 to 32 strictly convex corners in either direction, with 4096 square pixels
+// or more. Empty for the region. The result is empty for anything else. Memory is about
+// 43 bytes for a pixel.
+fn open(width: u64, height: u64, region: track2d.Region, reference: u64, polygon: u64[]) -> u64[] {
+    if width < 96 || width > 8192 || height < 96 || height > 8192 || width * height > 16777216 { return array(0) }
+    if region.width < 64 || region.height < 64 || region.width > width || region.height > height { return array(0) }
+    if region.x > width - region.width || region.y > height - region.height { return array(0) }
+    if polygon.len != 0 && (polygon.len < 6 || polygon.len > 2 * VERTICES || polygon.len % 2 != 0) { return array(0) }
+    pixels = 0
+    for i in 0..LEVELS { pixels = pixels + (width >> i) * (height >> i) }
+    t = array(LINES + 5 * ((width + 1) / 2) + 4 * pixels)
+    t[0] = width
+    t[1] = height
+    t[REFERENCE] = reference
+    t[REGION] = region.x
+    t[REGION + 1] = region.y
+    t[REGION + 2] = region.width
+    t[REGION + 3] = region.height
+    t[CENTER] = floatBits(f64(region.x) + f64(region.width) * 0.5)
+    t[CENTER + 1] = floatBits(f64(region.y) + f64(region.height) * 0.5)
+    t[PREVIOUS] = 2
+    t[NEXT] = 3
+    t[PICTURE] = pixels
+    t[USED_KEY] = reference
+    from = 0
+    for i in 0..LEVELS {
+        t[LEVEL_AT + i] = from
+        from = from + (width >> i) * (height >> i)
+    }
+    if !support(mut t, polygon) { return array(0) }
+    track2d.putTransform(mut t, POSE, track2d.identity())
+    track2d.putTransform(mut t, VELOCITY, track2d.identity())
+    for i in 0..4 { track2d.putTransform(mut t, PICTURE_POSE + 8 * i, track2d.identity()) }
+    return move t
+}
+
+fn status(t: u64[]) -> Status { return Status(t[STATUS]) }
+
+// Where the centre of the region is in the latest frame and how sure that is.
+fn sample(t: u64[]) -> track2d.Sample { return track2d.sampleAt(t, OBSERVED) }
+
+// From the reference frame to the latest one, in pixel centres. Zeros when it is lost.
+fn motion(t: u64[]) -> track2d.Transform { return track2d.motionAt(t, OBSERVED) }
+
+// The frame of the key that the latest frame could use, or the reference.
+fn key(t: u64[]) -> u64 { return t[USED_KEY] }
+
+// Whether the latest frame is the key from now on.
+fn promoted(t: u64[]) -> bool { return t[PROMOTED] == 1 }
+
+fn finite(x: f64) -> bool { return x - x == 0.0 }
+fn sq(x: f64) -> f64 { return x * x }
+fn hypot(x: f64, y: f64) -> f64 { return sqrt(x * x + y * y) }
+
+fn levelOf(t: u64[], picture: u64, i: u64) -> Level {
+    return Level(t[0] >> i, t[1] >> i, LINES + 5 * ((t[0] + 1) / 2) + picture * t[PICTURE] + t[LEVEL_AT + i])
+}
+
+fn spotAt(t: u64[], at: u64) -> Pt { return Pt(fromBits(t[at]), fromBits(t[at + 1])) }
+
+fn cornerOf(t: u64[], k: u64) -> Pt {
+    x = f64(t[REGION])
+    y = f64(t[REGION + 1])
+    if k % 2 == 1 { x = x + f64(t[REGION + 2]) }
+    if k / 2 == 1 { y = y + f64(t[REGION + 3]) }
+    return Pt(x, y)
+}
+
+// ---- Homographies with a last element of 1 ----
+
+fn place(m: track2d.Transform, x: f64, y: f64) -> Pt {
+    z = m.p * x + m.q * y + 1.0
+    return Pt((m.a * x + m.b * y + m.tx) / z, (m.c * x + m.d * y + m.ty) / z)
+}
+
+fn inverse(h: track2d.Transform) -> track2d.Transform {
+    z = 1.0 / (h.a * h.d - h.b * h.c)
+    return track2d.Transform((h.d - h.ty * h.q) * z, (h.tx * h.q - h.b) * z, (h.b * h.ty - h.tx * h.d) * z,
+        (h.ty * h.p - h.c) * z, (h.a - h.tx * h.p) * z, (h.tx * h.c - h.a * h.ty) * z,
+        (h.c * h.q - h.d * h.p) * z, (h.b * h.p - h.a * h.q) * z)
+}
+
+// First `b`, then `a`.
+fn after(a: track2d.Transform, b: track2d.Transform) -> track2d.Transform {
+    z = 1.0 / (a.p * b.tx + a.q * b.ty + 1.0)
+    return track2d.Transform((a.a * b.a + a.b * b.c + a.tx * b.p) * z, (a.a * b.b + a.b * b.d + a.tx * b.q) * z,
+        (a.a * b.tx + a.b * b.ty + a.tx) * z, (a.c * b.a + a.d * b.c + a.ty * b.p) * z,
+        (a.c * b.b + a.d * b.d + a.ty * b.q) * z, (a.c * b.tx + a.d * b.ty + a.ty) * z,
+        (a.p * b.a + a.q * b.c + b.p) * z, (a.p * b.b + a.q * b.d + b.q) * z)
+}
+
+fn moved(x: f64, y: f64) -> track2d.Transform { return track2d.Transform(1.0, 0.0, x, 0.0, 1.0, y, 0.0, 0.0) }
+
+// Whether a map keeps the region and the support in front of the horizon, unmirrored and
+// without extreme scale or shear.
+fn sane(t: u64[], m: track2d.Transform) -> bool {
+    det = m.a * (m.d - m.ty * m.q) - m.b * (m.c - m.ty * m.p) + m.tx * (m.c * m.q - m.d * m.p)
+    if !finite(det) || !(det > 0.0) { return false }
+    for i in 0..4 + t[CORNERS] {
+        p = Pt(0.0, 0.0)
+        if i < 4 { p = cornerOf(t, i) } else { p = spotAt(t, SUPPORT + 2 * (i - 4)) }
+        z = m.p * p.x + m.q * p.y + 1.0
+        jac = det / (z * z * z)
+        if !(z > 0.075 && jac > 0.045 && jac < 20.0) { return false }
+        q = place(m, p.x, p.y)
+        frob = sq(m.a - q.x * m.p) + sq(m.b - q.x * m.q) + sq(m.c - q.y * m.p) + sq(m.d - q.y * m.q)
+        if !(frob < 6.0 * z * z * jac) { return false }
+    }
+    return true
+}
+
+// The largest distance between two maps at the corners of the region.
+fn distance(t: u64[], a: track2d.Transform, b: track2d.Transform) -> f64 {
+    largest = 0.0
+    for i in 0..4 {
+        p = cornerOf(t, i)
+        u = place(a, p.x, p.y)
+        v = place(b, p.x, p.y)
+        largest = num.max(largest, sq(u.x - v.x) + sq(u.y - v.y))
+    }
+    return sqrt(largest)
+}
+
+// ---- What is matched ----
+
+fn inside(t: u64[], x: f64, y: f64, margin: f64) -> bool {
+    for i in 0..t[CORNERS] {
+        p = spotAt(t, SUPPORT + 2 * i)
+        n = spotAt(t, NORMALS + 2 * i)
+        if !(n.x * (x - p.x) + n.y * (y - p.y) >= margin) { return false }
+    }
+    return true
+}
+
+// Each edge has to separate the rest from the outside. That also refuses crossed rings,
+// repeated corners and three corners on a line.
+fn support(mut t: u64[], polygon: u64[]) -> bool {
+    n = polygon.len / 2
+    if n == 0 { n = 4 }
+    t[CORNERS] = n
+    for i in 0..n {
+        k = i
+        if i > 1 { k = 5 - i }
+        v = cornerOf(t, k % 4)
+        if polygon.len != 0 { v = spotAt(polygon, 2 * i) }
+        if !(v.x >= 0.0 && v.x <= f64(t[0]) && v.y >= 0.0 && v.y <= f64(t[1])) { return false }
+        t[SUPPORT + 2 * i] = floatBits(v.x)
+        t[SUPPORT + 2 * i + 1] = floatBits(v.y)
+    }
+    area = 0.0
+    for i in 0..n {
+        a = spotAt(t, SUPPORT + 2 * i)
+        b = spotAt(t, SUPPORT + 2 * ((i + 1) % n))
+        area = area + (a.x * b.y - a.y * b.x)
+    }
+    if num.abs(area) < 8192.0 { return false }
+    for i in 0..n {
+        next = (i + 1) % n
+        a = spotAt(t, SUPPORT + 2 * i)
+        b = spotAt(t, SUPPORT + 2 * next)
+        ex = b.x - a.x
+        ey = b.y - a.y
+        if ex * ex + ey * ey < 1.0e-8 { return false }
+        k = 1.0 / hypot(ex, ey)
+        if area < 0.0 { k = 0.0 - k }
+        nx = 0.0 - ey * k
+        ny = ex * k
+        for j in 0..n {
+            if j != i && j != next {
+                p = spotAt(t, SUPPORT + 2 * j)
+                if nx * (p.x - a.x) + ny * (p.y - a.y) <= 1.0e-8 { return false }
+            }
+        }
+        t[NORMALS + 2 * i] = floatBits(nx)
+        t[NORMALS + 2 * i + 1] = floatBits(ny)
+    }
+    t[RADIUS] = floatBits(0.5 * sqrt(num.abs(area) * 0.5))
+    return true
+}
+
+// Four levels, each half the one before and rounded down. Binomial 1 4 6 4 1 on both axes.
+// The edge rows and columns copy their neighbour.
+fn pyramid(mut t: u64[], picture: u64, gray: u8[], frame: u64) {
+    t[PICTURE_FRAME + picture] = frame
+    full = levelOf(t, picture, 0)
+    for i in 0..gray.len { t[full.at + i] = floatBits(f64(gray[i]) - 128.0) }
+    for k in 1..LEVELS {
+        a = levelOf(t, picture, k - 1)
+        b = levelOf(t, picture, k)
+        w = b.width
+        end = w
+        if a.width % 2 == 0 { end = w - 1 }
+        for y in 0..a.height {
+            r = a.at + y * a.width
+            line = LINES + (y % 5) * w
+            t[line] = t[r]
+            if a.width % 2 == 0 { t[line + w - 1] = t[r + 2 * w - 2] }
+            for x in 1..end {
+                i = r + 2 * x
+                t[line + x] = floatBits((fromBits(t[i - 2]) + fromBits(t[i + 2]) + 4.0 * (fromBits(t[i - 1]) + fromBits(t[i + 1])) + 6.0 * fromBits(t[i])) * 0.0625)
+            }
+            if y >= 4 && y % 2 == 0 {
+                d = b.at + (y / 2 - 1) * w
+                l0 = LINES + ((y - 4) % 5) * w
+                l1 = LINES + ((y - 3) % 5) * w
+                l2 = LINES + ((y - 2) % 5) * w
+                l3 = LINES + ((y - 1) % 5) * w
+                for x in 0..w {
+                    t[d + x] = floatBits((fromBits(t[l0 + x]) + fromBits(t[line + x]) + 4.0 * (fromBits(t[l1 + x]) + fromBits(t[l3 + x])) + 6.0 * fromBits(t[l2 + x])) * 0.0625)
+                }
+            }
+        }
+        for x in 0..w { t[b.at + x] = t[b.at + w + x] }
+        if a.height % 2 == 0 {
+            last = b.at + (b.height - 1) * w
+            for x in 0..w { t[last + x] = t[last - w + x] }
+        }
+    }
+}
+
+// The smaller eigenvalue of the gradients around a pixel.
+fn strength(t: u64[], a: Level, x: u64, y: u64) -> f64 {
+    xx = 0.0
+    xy = 0.0
+    yy = 0.0
+    for j in y - 4..y + 5 {
+        for i in a.at + j * a.width + x - 4..a.at + j * a.width + x + 5 {
+            dx = fromBits(t[i + 1]) - fromBits(t[i - 1])
+            dy = fromBits(t[i + a.width]) - fromBits(t[i - a.width])
+            xx = xx + dx * dx
+            xy = xy + dx * dy
+            yy = yy + dy * dy
+        }
+    }
+    return (xx + yy - hypot(xx - yy, 2.0 * xy)) / 162.0
+}
+
+// At most one textured point in each cell of the support.
+fn choosePoints(mut t: u64[]) {
+    x0 = f64(t[0])
+    y0 = f64(t[1])
+    x1 = 0.0
+    y1 = 0.0
+    for i in 0..t[CORNERS] {
+        p = spotAt(t, SUPPORT + 2 * i)
+        x0 = num.min(x0, p.x)
+        y0 = num.min(y0, p.y)
+        x1 = num.max(x1, p.x)
+        y1 = num.max(y1, p.y)
+    }
+    pitch = num.clamp(sqrt((x1 - x0) * (y1 - y0) / 300.0), 10.0, 1.0e5)
+    nx = u64(num.ceil((x1 - x0) / pitch))
+    ny = u64(num.ceil((y1 - y0) / pitch))
+    while nx * ny > POINTS {
+        if nx > ny { nx = nx - 1 } else { ny = ny - 1 }
+    }
+    half = levelOf(t, ROOT, 1)
+    n = 0
+    for j in 0..ny {
+        for i in 0..nx {
+            top = 0.35
+            best = Pt(0.0, 0.0)
+            for k in 0..9 {
+                px = x0 + (x1 - x0) * (f64(i) + 0.5 + (f64(k % 3) - 1.0) * 0.22) / f64(nx)
+                py = y0 + (y1 - y0) * (f64(j) + 0.5 + (f64(k / 3) - 1.0) * 0.22) / f64(ny)
+                if inside(t, px, py, 12.0) {
+                    f = strength(t, half, u64(px * 0.5), u64(py * 0.5))
+                    if f > top {
+                        top = f
+                        best = Pt(px, py)
+                    }
+                }
+            }
+            if top > 0.35 {
+                t[SPOTS + 2 * n] = floatBits(best.x)
+                t[SPOTS + 2 * n + 1] = floatBits(best.y)
+                n = n + 1
+            }
+        }
+    }
+    t[COUNT] = n
+}
+
+// ---- Patches ----
+
+fn bilinear(t: u64[], a: Level, x: f64, y: f64) -> f64 {
+    i = u64(x)
+    j = u64(y)
+    rx = x - f64(i)
+    ry = y - f64(j)
+    k = a.at + j * a.width + i
+    top = fromBits(t[k])
+    low = fromBits(t[k + a.width])
+    return (top + rx * (fromBits(t[k + 1]) - top)) * (1.0 - ry) + (low + rx * (fromBits(t[k + a.width + 1]) - low)) * ry
+}
+
+// Builds a reference patch on the lattice of the predicted target, with zero mean and unit
+// norm, at PATCH. `back` leads from the target to the reference and `source` to the picture
+// that is read. All of the patch has to come from inside the support. Gives how much of
+// its variance is texture in two directions, or a negative number when it is no use.
+fn patch(mut t: u64[], src: Level, back: track2d.Transform, source: track2d.Transform, step: f64, x: u64, y: u64) -> f64 {
+    left = f64(x) - 6.0
+    up = f64(y) - 6.0
+    k = 1.0 / step
+    for j in 0..4 {
+        ux = (left + f64(j % 2) * 11.0) * step
+        uy = (up + f64(j / 2) * 11.0) * step
+        s = place(back, ux, uy)
+        if !inside(t, s.x, s.y, 2.0 * step) { return -1.0 }
+        p = place(source, ux, uy)
+        px = p.x * k
+        py = p.y * k
+        if !(px >= 2.0 && py >= 2.0 && px < f64(src.width) - 3.0 && py < f64(src.height) - 3.0) { return -1.0 }
+    }
+    mu = 0.0
+    ss = 0.0
+    xx = 0.0
+    xy = 0.0
+    yy = 0.0
+    for j in 0..SIDE {
+        for i in 0..SIDE {
+            q = place(source, (left + f64(i)) * step, (up + f64(j)) * step)
+            px = q.x * k
+            py = q.y * k
+            if !(px >= 1.0 && py >= 1.0 && px < f64(src.width) - 2.0 && py < f64(src.height) - 2.0) { return -1.0 }
+            l = PATCH + j * SIDE + i
+            z = bilinear(t, src, px, py)
+            t[l] = floatBits(z)
+            mu = mu + z
+            ss = ss + z * z
+            if i != 0 && j != 0 {
+                dx = z - fromBits(t[l - 1])
+                dy = z - fromBits(t[l - SIDE])
+                xx = xx + dx * dx
+                xy = xy + dx * dy
+                yy = yy + dy * dy
+            }
+        }
+    }
+    variance = ss - mu * mu / 144.0
+    if variance < 0.45 * 144.0 { return -1.0 }
+    texture = sqrt(num.max(0.0, (xx + yy - hypot(xx - yy, 2.0 * xy)) * 0.5 / variance))
+    if texture < 0.045 { return -1.0 }
+    scale = 1.0 / sqrt(variance)
+    mu = mu / 144.0
+    for i in PATCH..PATCH + AREA { t[i] = floatBits((fromBits(t[i]) - mu) * scale) }
+    return texture
+}
+
+// Correlation of the patch with the pixels around (x, y), or -2 where they are flat.
+fn correlation(t: u64[], b: Level, x: u64, y: u64) -> f64 {
+    sum = 0.0
+    ss = 0.0
+    dot = 0.0
+    k = PATCH
+    for j in y - HALF..y + HALF {
+        for i in b.at + j * b.width + x - HALF..b.at + j * b.width + x + HALF {
+            d = fromBits(t[i])
+            sum = sum + d
+            ss = ss + d * d
+            dot = dot + d * fromBits(t[k])
+            k = k + 1
+        }
+    }
+    variance = ss - sum * sum / 144.0
+    if variance < 0.36 * 144.0 { return -2.0 }
+    return num.clamp(dot / sqrt(variance), -1.0, 1.0)
+}
+
+struct Fine {
+    x: f64
+    y: f64
+    rho: f64
+    ok: bool
+}
+
+// The rest of the shift from a whole pixel, with the mean of the gradients of both patches.
+fn subpixel(mut t: u64[], b: Level, x: u64, y: u64) -> Fine {
+    refused = Fine(0.0, 0.0, 0.0, false)
+    dx = 0.0
+    dy = 0.0
+    rho = 0.0
+    left = f64(x) - 6.0
+    up = f64(y) - 6.0
+    round = 0
+    while round < 4 {
+        if !(left + dx >= 0.0 && up + dy >= 0.0 && left + 11.0 + dx < f64(b.width) - 1.0 && up + 11.0 + dy < f64(b.height) - 1.0) { return refused }
+        mu = 0.0
+        ss = 0.0
+        c = 0.0
+        for j in 0..SIDE {
+            for i in 0..SIDE {
+                l = j * SIDE + i
+                v = bilinear(t, b, left + f64(i) + dx, up + f64(j) + dy)
+                t[SEEN + l] = floatBits(v)
+                mu = mu + v
+                ss = ss + v * v
+                c = c + v * fromBits(t[PATCH + l])
+            }
+        }
+        variance = ss - mu * mu / 144.0
+        if !(variance >= 0.36 * 144.0) { return refused }
+        scale = 1.0 / sqrt(variance)
+        rho = num.clamp(c * scale, -1.0, 1.0)
+        if rho < 0.43 { return refused }
+        round = round + 1
+        if round < 4 {
+            mu = mu / 144.0
+            for i in SEEN..SEEN + AREA { t[i] = floatBits((fromBits(t[i]) - mu) * scale) }
+            xx = 0.0
+            xy = 0.0
+            yy = 0.0
+            g = 0.0
+            h = 0.0
+            for j in 1..SIDE - 1 {
+                for i in j * SIDE + 1..j * SIDE + SIDE - 1 {
+                    p = PATCH + i
+                    q = SEEN + i
+                    gx = (fromBits(t[q + 1]) - fromBits(t[q - 1]) + fromBits(t[p + 1]) - fromBits(t[p - 1])) * 0.25
+                    gy = (fromBits(t[q + SIDE]) - fromBits(t[q - SIDE]) + fromBits(t[p + SIDE]) - fromBits(t[p - SIDE])) * 0.25
+                    e = fromBits(t[q]) - fromBits(t[p])
+                    xx = xx + gx * gx
+                    xy = xy + gx * gy
+                    yy = yy + gy * gy
+                    g = g + gx * e
+                    h = h + gy * e
+                }
+            }
+            det = xx * yy - xy * xy
+            if !(det >= 1.0e-6) { return refused }
+            sx = (xy * h - yy * g) / det
+            sy = (xy * g - xx * h) / det
+            if sx * sx + sy * sy < 0.00015 {
+                round = 4
+            } else {
+                dx = dx + sx * 0.85
+                dy = dy + sy * 0.85
+                if !(dx * dx + dy * dy <= 3.8) { return refused }
+            }
+        }
+    }
+    return Fine(dx, dy, rho, true)
+}
+
+// Looks for point `k` within `r` pixels of (x, y) of a level. The caller keeps that window
+// inside the level. Writes a match at word `to`.
+fn matched(mut t: u64[], k: u64, picture: u64, back: track2d.Transform, source: track2d.Transform, level: u64, r: u64, x: u64, y: u64, to: u64) -> bool {
+    b = levelOf(t, t[NEXT], level)
+    step = f64(1 << level)
+    texture = patch(mut t, levelOf(t, picture, level), back, source, step, x, y)
+    if texture < 0.0 { return false }
+    mx = x
+    my = y
+    best = -1.0
+    for j in y - r..y + r + 1 {
+        for i in x - r..x + r + 1 {
+            value = correlation(t, b, i, j)
+            if value > best {
+                best = value
+                mx = i
+                my = j
+            }
+        }
+    }
+    coarse = 0.48
+    good = 0.60
+    if r > 5 {
+        coarse = 0.65
+        good = 0.74
+    } else if r > 2 {
+        coarse = 0.56
+        good = 0.66
+    }
+    if best < coarse { return false }
+    d = subpixel(mut t, b, mx, my)
+    if !d.ok || d.rho < good { return false }
+    t[to] = floatBits((f64(x) - 0.5) * step)
+    t[to + 1] = floatBits((f64(y) - 0.5) * step)
+    t[to + 2] = floatBits((f64(mx) - f64(x) + d.x) * step)
+    t[to + 3] = floatBits((f64(my) - f64(y) + d.y) * step)
+    t[to + 4] = floatBits(d.rho)
+    t[to + 5] = floatBits(num.clamp((d.rho - 0.47) * 2.5, 0.05, 1.0) * num.clamp(texture * 4.0, 0.12, 1.0))
+    t[to + 6] = k
+    t[to + 7] = 0
+    if picture == ROOT { t[to + 7] = 1 }
+    return true
+}
+
+// ---- Fits ----
+
+// Sorts `n` numbers from word `at` on and gives the middle one.
+fn middle(mut t: u64[], at: u64, n: u64) -> f64 {
+    for i in 1..n {
+        held = t[at + i]
+        v = fromBits(held)
+        j = i
+        while j > 0 && v < fromBits(t[at + j - 1]) {
+            t[at + j] = t[at + j - 1]
+            j = j - 1
+        }
+        t[at + j] = held
+    }
+    return fromBits(t[at + n / 2])
+}
+
+fn residual(t: u64[], pair: u64, d: track2d.Transform) -> f64 {
+    x = fromBits(t[pair])
+    y = fromBits(t[pair + 1])
+    q = place(d, x, y)
+    return sq(q.x - x - fromBits(t[pair + 2])) + sq(q.y - y - fromBits(t[pair + 3]))
+}
+
+// Solves the damped equations at EQUATIONS and leaves the answer in their last column.
+fn solve(mut t: u64[], damp: f64) -> bool {
+    for i in 0..8 {
+        extra = damp
+        if i < 2 { extra = 1.0e-9 }
+        if i >= 6 { extra = 4.0 * damp }
+        t[EQUATIONS + 10 * i] = floatBits(fromBits(t[EQUATIONS + 10 * i]) + extra)
+    }
+    for i in 0..8 {
+        p = EQUATIONS + 9 * i
+        pivot = fromBits(t[p + i])
+        if !(pivot > 1.0e-10) { return false }
+        z = 1.0 / pivot
+        for j in i + 1..9 { t[p + j] = floatBits(fromBits(t[p + j]) * z) }
+        for k in 0..8 {
+            if k != i {
+                q = EQUATIONS + 9 * k
+                u = fromBits(t[q + i])
+                for j in i + 1..9 { t[q + j] = floatBits(fromBits(t[q + j]) - u * fromBits(t[p + j])) }
+            }
+        }
+    }
+    return true
+}
+
+// Adds w * v * v' and w * v * target for the row v = (one, two, x, y, three, four, p, q),
+// where the row of x' has x and y in columns 2 and 3 and that of y' in 4 and 5.
+fn equation(mut t: u64[], low: bool, x: f64, y: f64, p: f64, q: f64, target: f64, w: f64) {
+    first = 0
+    if low { first = 1 }
+    side = 2 + 2 * first
+    for i in 0..5 {
+        row = first
+        a = w
+        if i == 1 {
+            row = side
+            a = w * x
+        }
+        if i == 2 {
+            row = side + 1
+            a = w * y
+        }
+        if i == 3 {
+            row = 6
+            a = w * p
+        }
+        if i == 4 {
+            row = 7
+            a = w * q
+        }
+        m = EQUATIONS + 9 * row
+        t[m + first] = floatBits(fromBits(t[m + first]) + a)
+        t[m + side] = floatBits(fromBits(t[m + side]) + a * x)
+        t[m + side + 1] = floatBits(fromBits(t[m + side + 1]) + a * y)
+        t[m + 6] = floatBits(fromBits(t[m + 6]) + a * p)
+        t[m + 7] = floatBits(fromBits(t[m + 7]) + a * q)
+        t[m + 8] = floatBits(fromBits(t[m + 8]) + a * target)
+    }
+}
+
+fn emptyFit(mut t: u64[], f: u64) {
+    for i in f..f + 16 { t[i] = 0 }
+}
+
+// Fits a correction in target pixels around the middle shift. The scale of the residuals
+// shrinks at each solve, which drives out wrong matches. The narrow axis of the points that
+// remain, measured in the reference, refuses a support that is close to a line.
+fn estimate(mut t: u64[], count: u64, limit: f64, damp: f64, f: u64) {
+    emptyFit(mut t, f)
+    track2d.putTransform(mut t, f, track2d.identity())
+    t[f + 8] = count
+    if count < 7 { return }
+    radius = fromBits(t[RADIUS])
+    cx = 0.0
+    cy = 0.0
+    for i in 0..count {
+        a = PAIRS + 8 * i
+        t[SORT_A + i] = t[a + 2]
+        t[SORT_B + i] = t[a + 3]
+        cx = cx + fromBits(t[a])
+        cy = cy + fromBits(t[a + 1])
+    }
+    cx = cx / f64(count)
+    cy = cy / f64(count)
+    mx = middle(mut t, SORT_A, count)
+    d = moved(mx, middle(mut t, SORT_B, count))
+    for i in 0..count { t[SORT_A + i] = floatBits(residual(t, PAIRS + 8 * i, d)) }
+    start = num.max(limit, sqrt(middle(mut t, SORT_A, count)) * 2.5)
+    for round in 0..6 {
+        for i in EQUATIONS..EQUATIONS + 72 { t[i] = 0 }
+        cut = num.max(start, 0.8 * limit)
+        start = start * 0.52
+        for j in 0..count {
+            a = PAIRS + 8 * j
+            e = residual(t, a, d) / (cut * cut)
+            w = fromBits(t[a + 5]) / sq(1.0 + e)
+            vx = fromBits(t[a + 2])
+            vy = fromBits(t[a + 3])
+            x = (fromBits(t[a]) - cx) / radius
+            y = (fromBits(t[a + 1]) - cy) / radius
+            rx = x + vx / radius
+            ry = y + vy / radius
+            equation(mut t, false, x, y, 0.0 - x * rx, 0.0 - y * rx, vx, w)
+            equation(mut t, true, x, y, 0.0 - x * ry, 0.0 - y * ry, vy, w)
+        }
+        if !solve(mut t, damp) { return }
+        h = track2d.Transform(1.0 + fromBits(t[EQUATIONS + 26]) / radius, fromBits(t[EQUATIONS + 35]) / radius, fromBits(t[EQUATIONS + 8]),
+            fromBits(t[EQUATIONS + 44]) / radius, 1.0 + fromBits(t[EQUATIONS + 53]) / radius, fromBits(t[EQUATIONS + 17]),
+            fromBits(t[EQUATIONS + 62]) / sq(radius), fromBits(t[EQUATIONS + 71]) / sq(radius))
+        d = after(after(moved(cx, cy), h), moved(0.0 - cx, 0.0 - cy))
+    }
+    err = 0.0
+    xx = 0.0
+    xy = 0.0
+    yy = 0.0
+    ux = 0.0
+    uy = 0.0
+    used = 0
+    direct = 0
+    rho = 0.0
+    merit = 0.0
+    for i in 0..count {
+        a = PAIRS + 8 * i
+        e = residual(t, a, d)
+        if e <= limit * limit {
+            v = spotAt(t, SPOTS + 2 * t[a + 6])
+            ux = ux + v.x
+            uy = uy + v.y
+            xx = xx + v.x * v.x
+            xy = xy + v.x * v.y
+            yy = yy + v.y * v.y
+            used = used + 1
+            direct = direct + t[a + 7]
+            rho = rho + fromBits(t[a + 4])
+            err = err + e
+            merit = merit + fromBits(t[a + 5]) / (1.0 + e / (limit * limit))
+        }
+    }
+    t[f + 9] = used
+    t[f + 10] = direct
+    t[f + 12] = floatBits(rho)
+    t[f + 14] = floatBits(merit)
+    if used < 6 { return }
+    n = f64(used)
+    ux = ux / n
+    uy = uy / n
+    xx = xx / n - ux * ux
+    xy = xy / n - ux * uy
+    yy = yy / n - uy * uy
+    width = sqrt(num.max(0.0, 0.5 * (xx + yy - hypot(xx - yy, 2.0 * xy)))) / radius
+    track2d.putTransform(mut t, f, d)
+    t[f + 11] = floatBits(sqrt(err / n))
+    t[f + 12] = floatBits(rho / n)
+    t[f + 13] = floatBits(width)
+    if width > 0.076 && used >= 8 && n >= 0.27 * f64(count) { t[f + 15] = 1 }
+}
+
+// ---- One search ----
+
+// Matches every `skip`-th point at one level and improves the pose at word `at`. `bank`
+// reads the reference and the key, otherwise the previous frame. The fit goes to word `f`.
+// A failed search leaves the pose alone.
+fn stage(mut t: u64[], at: u64, bank: bool, level: u64, radius: u64, skip: u64, tolerance: f64, damp: f64, f: u64) {
+    emptyFit(mut t, f)
+    h = track2d.transformAt(t, at)
+    if !sane(t, h) { return }
+    source = ROOT
+    if !bank { source = t[PREVIOUS] }
+    back = inverse(h)
+    fromSource = after(track2d.transformAt(t, PICTURE_POSE + 8 * source), back)
+    fromKey = after(track2d.transformAt(t, PICTURE_POSE + 8 * KEY), back)
+    step = f64(1 << level)
+    pad = HALF + radius + 4
+    w = t[0] >> level
+    high = t[1] >> level
+    count = 0
+    i = 0
+    while i < t[COUNT] {
+        s = spotAt(t, SPOTS + 2 * i)
+        p = place(h, s.x, s.y)
+        if p.x >= 0.0 && p.y >= 0.0 && p.x < f64(t[0]) && p.y < f64(t[1]) {
+            x = u64(p.x / step + 1.0)
+            y = u64(p.y / step + 1.0)
+            if x >= pad && y >= pad && x + pad < w && y + pad < high {
+                to = PAIRS + 8 * count
+                ok = matched(mut t, i, source, back, fromSource, level, radius, x, y, to)
+                again = bank && t[HAS_KEY] == 1 && t[CLEAR + i] == 1
+                if again && ok { again = fromBits(t[to + 4]) < 0.84 }
+                if again {
+                    if matched(mut t, i, KEY, back, fromKey, level, radius, x, y, PAIR_SPARE) {
+                        better = !ok
+                        if ok { better = fromBits(t[PAIR_SPARE + 4]) > fromBits(t[to + 4]) + 0.05 }
+                        if better {
+                            for k in 0..8 { t[to + k] = t[PAIR_SPARE + k] }
+                            ok = true
+                        }
+                    }
+                }
+                if ok { count = count + 1 }
+            }
+        }
+        i = i + skip
+    }
+    estimate(mut t, count, tolerance, damp, f)
+    if t[f + 15] == 0 { return }
+    next = after(track2d.transformAt(t, f), h)
+    if !sane(t, next) || distance(t, h, next) > step * (f64(radius) + 1.5) * 2.8 {
+        t[f + 15] = 0
+        return
+    }
+    track2d.putTransform(mut t, at, next)
+}
+
+fn supported(t: u64[], f: u64) -> bool {
+    used = f64(t[f + 9])
+    return t[f + 15] == 1 && t[f + 9] >= 12 && used >= 0.085 * f64(t[COUNT]) && used >= 0.49 * f64(t[f + 8]) && fromBits(t[f + 12]) >= 0.705 && fromBits(t[f + 13]) >= 0.11 && fromBits(t[f + 11]) <= 1.32
+}
+
+fn copyWords(mut t: u64[], to: u64, from: u64, count: u64) {
+    for i in 0..count { t[to + i] = t[from + i] }
+}
+
+// From half size to full size, then measures the picture once more at the accepted pose.
+fn refine(mut t: u64[], at: u64, f: u64) {
+    emptyFit(mut t, f)
+    if !sane(t, track2d.transformAt(t, at)) { return }
+    stage(mut t, at, true, 1, 3, 1, 3.2, 0.05, f)
+    stage(mut t, at, true, 1, 1, 1, 2.15, 0.015, f)
+    if t[f + 15] == 0 || t[f + 9] < 10 { return }
+    used = f64(t[f + 9])
+    width = fromBits(t[f + 13])
+    copyWords(mut t, POSE_FINE, at, 8)
+    stage(mut t, POSE_FINE, true, 0, 2, 1, 1.48, 0.025, FIT_STEP)
+    if t[FIT_STEP + 15] == 1 && f64(t[FIT_STEP + 9]) >= 0.45 * used && fromBits(t[FIT_STEP + 13]) >= 0.68 * width {
+        if distance(t, track2d.transformAt(t, at), track2d.transformAt(t, POSE_FINE)) < 3.0 { copyWords(mut t, at, POSE_FINE, 8) }
+    }
+    stage(mut t, at, true, 1, 1, 1, 1.85, 0.009, f)
+    if !sane(t, track2d.transformAt(t, at)) { t[f + 15] = 0 }
+}
+
+// Finds the pose of the next picture, at POSE_FRAME, with its fit at FIT_FRAME.
+fn locate(mut t: u64[]) {
+    pose = track2d.transformAt(t, POSE)
+    h = after(track2d.transformAt(t, VELOCITY), pose)
+    if !sane(t, h) { h = pose }
+    track2d.putTransform(mut t, POSE_FRAME, h)
+    lost = t[LOST] == 1
+    if !lost {
+        if t[HAS_PREVIOUS] == 1 {
+            stage(mut t, POSE_FRAME, false, 2, 4, 2, 7.0, 0.22, FIT_FRAME)
+            if t[FIT_FRAME + 15] == 0 { stage(mut t, POSE_FRAME, false, 1, 4, 2, 4.0, 0.18, FIT_FRAME) }
+        } else {
+            stage(mut t, POSE_FRAME, true, 2, 5, 2, 7.0, 0.15, FIT_FRAME)
+        }
+        refine(mut t, POSE_FRAME, FIT_FRAME)
+    } else {
+        emptyFit(mut t, FIT_FRAME)
+    }
+    if supported(t, FIT_FRAME) { return }
+    // After it was lost, starts again from coarse levels. A weak local best has to compete
+    // with the place of the reference.
+    relocated = false
+    trial = 0
+    while trial < 2 {
+        start = pose
+        if trial == 1 { start = track2d.identity() }
+        if trial == 1 && distance(t, pose, start) < 1.0 {
+            trial = 2
+        } else {
+            track2d.putTransform(mut t, POSE_TRIAL, start)
+            level = 2
+            if fromBits(t[RADIUS]) >= 128.0 { level = 3 }
+            stage(mut t, POSE_TRIAL, true, level, 12, 2, 2.0 * f64(1 << level), 0.6, FIT_TRIAL)
+            if t[FIT_TRIAL + 15] == 0 { track2d.putTransform(mut t, POSE_TRIAL, start) }
+            stage(mut t, POSE_TRIAL, true, 2, 7, 1, 7.0, 0.12, FIT_TRIAL)
+            refine(mut t, POSE_TRIAL, FIT_TRIAL)
+            before = supported(t, FIT_FRAME)
+            if supported(t, FIT_TRIAL) {
+                if !before || fromBits(t[FIT_TRIAL + 14]) > fromBits(t[FIT_FRAME + 14]) {
+                    copyWords(mut t, POSE_FRAME, POSE_TRIAL, 8)
+                    copyWords(mut t, FIT_FRAME, FIT_TRIAL, 16)
+                    copyWords(mut t, VERIFIED, PAIRS, 8 * t[FIT_FRAME + 8])
+                    relocated = true
+                }
+                if f64(t[FIT_FRAME + 9]) >= 0.55 * f64(t[COUNT]) && fromBits(t[FIT_FRAME + 12]) > 0.84 { trial = 2 }
+            } else if !before && t[FIT_TRIAL + 9] > t[FIT_FRAME + 9] {
+                copyWords(mut t, FIT_FRAME, FIT_TRIAL, 16)
+            }
+            trial = trial + 1
+        }
+    }
+    if relocated { copyWords(mut t, PAIRS, VERIFIED, 8 * t[FIT_FRAME + 8]) }
+}
+
+// ---- The key ----
+
+fn worthKeeping(t: u64[], h: track2d.Transform, frame: u64) -> bool {
+    f = FIT_FRAME
+    n = f64(t[COUNT])
+    if f64(t[f + 9]) < 0.43 * n || f64(t[f + 10]) < 0.26 * n || fromBits(t[f + 12]) < 0.78 || fromBits(t[f + 11]) > 1.1 || fromBits(t[f + 13]) < 0.21 { return false }
+    from = ROOT
+    if t[HAS_KEY] == 1 { from = KEY }
+    taken = t[PICTURE_FRAME + from]
+    gap = taken - frame
+    if frame > taken { gap = frame - taken }
+    return gap >= 10 && distance(t, h, track2d.transformAt(t, PICTURE_POSE + 8 * from)) > 0.065 * fromBits(t[RADIUS])
+}
+
+// The key stands in only for points that were checked against the reference in this very
+// frame, never for points that the key before it had.
+fn keep(mut t: u64[], h: track2d.Transform) {
+    from = levelOf(t, t[NEXT], 0)
+    to = levelOf(t, KEY, 0)
+    copyWords(mut t, to.at, from.at, t[PICTURE])
+    t[PICTURE_FRAME + KEY] = t[PICTURE_FRAME + t[NEXT]]
+    track2d.putTransform(mut t, PICTURE_POSE + 8 * KEY, h)
+    for i in CLEAR..CLEAR + POINTS { t[i] = 0 }
+    correction = track2d.transformAt(t, FIT_FRAME)
+    for i in 0..t[FIT_FRAME + 8] {
+        a = PAIRS + 8 * i
+        if t[a + 7] == 1 && fromBits(t[a + 4]) > 0.74 {
+            if residual(t, a, correction) < 1.45 * 1.45 { t[CLEAR + t[a + 6]] = 1 }
+        }
+    }
+    t[HAS_KEY] = 1
+}
+
+// ---- Frames ----
+
+fn lost(mut t: u64[], s: Status) -> Status {
+    why = track2d.Loss.WeakConsensus
+    if s == Status.NoTexture { why = track2d.Loss.NoFeatures }
+    if s == Status.TooFew { why = track2d.Loss.TooFewPoints }
+    if s == Status.Degenerate { why = track2d.Loss.Degenerate }
+    if s == Status.Outside { why = track2d.Loss.OutsideFrame }
+    track2d.putLost(mut t, OBSERVED, why, t[FIT_FRAME + 8], t[FIT_FRAME + 9])
+    t[STATUS] = u64(s)
+    return s
+}
+
+// Takes the next frame, width times height grey bytes from the top. The first one has to be
+// the reference and the others follow one by one in one direction. A frame without enough
+// texture in the reference ends the tracker. Any later loss is searched for again.
+fn advance(mut t: u64[], frame: u64, gray: u8[]) -> Status {
+    if t.len < LINES { return Status.Invalid }
+    if gray.len != t[0] * t[1] { return Status.Invalid }
+    if t[SEEDED] == 0 {
+        if frame != t[REFERENCE] { return Status.Invalid }
+    } else {
+        direction = 2
+        gap = t[LATEST] - frame
+        if frame > t[LATEST] {
+            direction = 1
+            gap = frame - t[LATEST]
+        }
+        if gap != 1 || (t[DIRECTION] != 0 && t[DIRECTION] != direction) { return Status.Invalid }
+        t[DIRECTION] = direction
+    }
+    t[LATEST] = frame
+    t[PROMOTED] = 0
+    t[USED_KEY] = t[REFERENCE]
+    if t[HAS_KEY] == 1 { t[USED_KEY] = t[PICTURE_FRAME + KEY] }
+    emptyFit(mut t, FIT_FRAME)
+    if t[SEEDED] == 0 {
+        t[SEEDED] = 1
+        pyramid(mut t, ROOT, gray, frame)
+        choosePoints(mut t)
+        if t[COUNT] < 12 { return lost(mut t, Status.NoTexture) }
+        center = track2d.Spot(fromBits(t[CENTER]), fromBits(t[CENTER + 1]), true)
+        track2d.putTracked(mut t, OBSERVED, track2d.identity(), center, 0.0, t[COUNT], t[COUNT], 1.0)
+        t[STATUS] = 0
+        return Status.Ok
+    }
+    if t[COUNT] < 12 { return lost(mut t, Status.NoTexture) }
+    pyramid(mut t, t[NEXT], gray, frame)
+    locate(mut t)
+    f = FIT_FRAME
+    h = track2d.transformAt(t, POSE_FRAME)
+    c = place(h, fromBits(t[CENTER]), fromBits(t[CENTER + 1]))
+    within = c.x >= 0.0 && c.y >= 0.0 && c.x < f64(t[0]) && c.y < f64(t[1])
+    accepted = supported(t, f)
+    if !accepted || !within {
+        t[LOST] = 1
+        track2d.putTransform(mut t, VELOCITY, track2d.identity())
+        if t[f + 8] == 0 { return lost(mut t, Status.NoTexture) }
+        if t[f + 9] < 12 { return lost(mut t, Status.TooFew) }
+        if t[f + 15] == 0 || fromBits(t[f + 13]) < 0.11 { return lost(mut t, Status.Degenerate) }
+        if accepted { return lost(mut t, Status.Outside) }
+        return lost(mut t, Status.Weak)
+    }
+    used = f64(t[f + 9])
+    rms = fromBits(t[f + 11])
+    confidence = sqrt(used / f64(t[COUNT]) * num.clamp((fromBits(t[f + 12]) - 0.5) * 2.0, 0.01, 1.0)) * num.clamp(fromBits(t[f + 13]) / 0.26, 0.25, 1.0) * num.exp(0.0 - 0.16 * rms * rms) * (0.8 + 0.2 * f64(t[f + 10]) / used)
+    track2d.putTracked(mut t, OBSERVED, h, track2d.Spot(c.x, c.y, true), rms, t[f + 8], t[f + 9], confidence)
+    if worthKeeping(t, h, frame) {
+        keep(mut t, h)
+        t[PROMOTED] = 1
+    }
+    pose = track2d.transformAt(t, POSE)
+    if t[LOST] == 1 || distance(t, h, pose) > 0.32 * fromBits(t[RADIUS]) {
+        track2d.putTransform(mut t, VELOCITY, track2d.identity())
+    } else {
+        track2d.putTransform(mut t, VELOCITY, after(h, inverse(pose)))
+    }
+    track2d.putTransform(mut t, POSE, h)
+    t[LOST] = 0
+    next = t[PREVIOUS]
+    t[PREVIOUS] = t[NEXT]
+    t[NEXT] = next
+    track2d.putTransform(mut t, PICTURE_POSE + 8 * t[PREVIOUS], h)
+    t[HAS_PREVIOUS] = 1
+    t[STATUS] = 0
+    return Status.Ok
+}

@@ -1,0 +1,749 @@
+// Follows a flat textured area that can leave the picture and come back. Ports Bloodshot's
+// src/mac/track_recovery_mac.m and src/host/tracking/track_recovery.blood.
+//
+// Every frame is searched on its own for the first frame's area, so there is nothing that
+// drifts and nothing that has to be found again by hand. A frame counts only when the
+// whole area is in it, when marks all over the area agree, and when the frame after a loss
+// or a jump confirms it. For steady shots packages/mediaplane sees more and finer motion.
+//
+//     t = mediarecovery.open(grey, 1920, 1080, track2d.Region(600, 300, 500, 400))
+//     problem = mediarecovery.advance(mut t, next)
+//     seen = mediarecovery.sample(t)
+//     if seen.tracked { m = mediarecovery.motion(t) }
+//
+// Upstream computes the patches in f32 and this file in f64.
+import num
+import track2d
+
+const GRID = 256
+const CHIPS = 12
+const PEAKS = 6
+const MARKS = 60
+const SIDE = 11
+const AREA = 121
+const TILE = 8
+const CELLS = 64
+
+// Tracker `u64[]`. 0 width, 1 height, 2-5 region, 6 pixels to a cell of the coarse
+// picture, 7-8 its size, 9 chips, 10 marks, 11 pixels between the samples of a mark,
+// 12-13 centre of the region, 14 whether the frame before was found.
+const REGION = 2
+const PITCH = 6
+const NX = 7
+const NY = 8
+const CHIP_COUNT = 9
+const MARK_COUNT = 10
+const STEP = 11
+const CENTER = 12
+const FOUND = 14
+const OBSERVED = 16
+const BEFORE = 32
+const SCRATCH = 40
+const FOOT = 164
+// Three numbers for each of the best places of each chip: x, y and correlation.
+const HITS = 528
+// Chips of 66 words and marks of 123: a place, then samples of zero mean and unit norm.
+const CHIP = 744
+const CHIP_WORDS = 66
+const MARK = 1536
+const MARK_WORDS = 123
+const COARSE = 8916
+const WORDS = 74452
+
+const SEED = 0x47524159
+
+struct Pose {
+    x: f64
+    y: f64
+    score: f64
+    a: f64
+    b: f64
+    support: u64
+}
+
+fn sq(x: f64) -> f64 { return x * x }
+
+// Pixels to a cell of the coarse picture, which has at most 256 by 256 of them.
+fn pitchOf(width: u64, height: u64) -> u64 {
+    longest = width
+    if height > longest { longest = height }
+    pitch = (longest + 255) / GRID
+    if pitch < 2 { return 2 }
+    return pitch
+}
+
+// The least width and height of a region.
+fn leastSide(width: u64, height: u64) -> u64 {
+    side = 22 * pitchOf(width, height)
+    if side < 96 { return 96 }
+    return side
+}
+
+// Where the centre of the region is in the latest frame, or why it was not found.
+fn sample(t: u64[]) -> track2d.Sample { return track2d.sampleAt(t, OBSERVED) }
+
+// From the first frame to the latest one, in pixel centres. Zeros when it was not found.
+fn motion(t: u64[]) -> track2d.Transform { return track2d.motionAt(t, OBSERVED) }
+
+// ---- The key ----
+
+// One over the norm of samples without their mean, or zero for flat ones.
+fn inverseNorm(sum: f64, squares: f64, n: f64, least: f64) -> f64 {
+    ss = squares - sum * sum / n
+    if ss < n * least * least { return 0.0 }
+    return 1.0 / sqrt(ss)
+}
+
+// Takes the mean off the samples at SCRATCH and scales them to unit norm.
+fn normalize(mut t: u64[], n: u64, least: f64) -> bool {
+    sum = 0.0
+    squares = 0.0
+    for i in SCRATCH..SCRATCH + n {
+        v = fromBits(t[i])
+        sum = sum + v
+        squares = squares + v * v
+    }
+    k = inverseNorm(sum, squares, f64(n), least)
+    mean = sum / f64(n)
+    for i in SCRATCH..SCRATCH + n { t[i] = floatBits((fromBits(t[i]) - mean) * k) }
+    return k != 0.0
+}
+
+// Prefers a corner to an edge.
+fn strength(t: u64[], w: u64) -> f64 {
+    xx = 0.0
+    xy = 0.0
+    yy = 0.0
+    for y in 1..w - 1 {
+        for i in SCRATCH + y * w + 1..SCRATCH + y * w + w - 1 {
+            a = fromBits(t[i + 1]) - fromBits(t[i - 1])
+            b = fromBits(t[i + w]) - fromBits(t[i - w])
+            xx = xx + a * a
+            xy = xy + a * b
+            yy = yy + b * b
+        }
+    }
+    return (xx * yy - xy * xy) / (xx + yy + 1.0)
+}
+
+fn shrink(mut t: u64[], gray: u8[]) {
+    d = t[PITCH]
+    w = t[0]
+    k = 1.0 / f64(d * d)
+    for y in 0..t[NY] {
+        for x in 0..t[NX] {
+            sum = 0
+            for j in 0..d {
+                a = (y * d + j) * w + x * d
+                for i in a..a + d { sum = sum + gray[i] }
+            }
+            t[COARSE + y * t[NX] + x] = floatBits(f64(sum) * k)
+        }
+    }
+}
+
+fn keepScratch(mut t: u64[], at: u64, n: u64, x: f64, y: f64) {
+    t[at] = floatBits(x)
+    t[at + 1] = floatBits(y)
+    for i in 0..n { t[at + 2 + i] = t[SCRATCH + i] }
+}
+
+// The best tile of the coarse picture in each of 3 by 4 parts of the region. They vote for
+// a place. The parts stop one picture from having all votes.
+fn makeChips(mut t: u64[]) {
+    d = t[PITCH]
+    pitch = f64(d)
+    left = f64(t[REGION])
+    top = f64(t[REGION + 1])
+    w = f64(t[REGION + 2])
+    h = f64(t[REGION + 3])
+    count = 0
+    for part in 0..CHIPS {
+        i = part % 3
+        j = part / 3
+        best = 330.0
+        found = false
+        at = CHIP + count * CHIP_WORDS
+        for y in 0..t[NY] - TILE + 1 {
+            cy = f64((y + 4) * d) - 0.5
+            fy = (cy - top) / h
+            if fy >= 0.075 && fy <= 0.925 && cy - 4.0 * pitch >= top && cy + 4.0 * pitch < top + h {
+                if u64(fy * 4.0) == j {
+                    for x in 0..t[NX] - TILE + 1 {
+                        cx = f64((x + 4) * d) - 0.5
+                        fx = (cx - left) / w
+                        good = fx >= 0.12 && fx <= 0.88 && cx - 4.0 * pitch >= left && cx + 4.0 * pitch < left + w
+                        if good { good = u64(fx * 3.0) == i }
+                        if good {
+                            for k in 0..CELLS { t[SCRATCH + k] = t[COARSE + (y + k / TILE) * t[NX] + x + k % TILE] }
+                            z = strength(t, TILE)
+                            if z > best {
+                                if normalize(mut t, CELLS, 6.0) {
+                                    best = z
+                                    keepScratch(mut t, at, CELLS, cx, cy)
+                                    found = true
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if found { count = count + 1 }
+    }
+    t[CHIP_COUNT] = count
+}
+
+// The best patch of the full picture in each of 6 by 10 parts of the region.
+fn makeMarks(mut t: u64[], gray: u8[]) {
+    d = t[PITCH]
+    u = t[STEP]
+    edge = (SIDE / 2) * u + 1
+    left = t[REGION]
+    top = t[REGION + 1]
+    w = t[REGION + 2]
+    h = t[REGION + 3]
+    count = 0
+    for part in 0..MARKS {
+        i = part % 6
+        j = part / 6
+        best = 900.0
+        found = false
+        at = MARK + count * MARK_WORDS
+        y = top + h * j / 10 + 4
+        while y + 3 < top + h * (j + 1) / 10 {
+            if y >= top + edge && y + edge < top + h {
+                x = left + w * i / 6 + 4
+                while x + 3 < left + w * (i + 1) / 6 {
+                    if x >= left + edge && x + edge < left + w {
+                        for k in 0..AREA {
+                            t[SCRATCH + k] = floatBits(f64(gray[(y + (k / SIDE) * u - 5 * u) * t[0] + x + (k % SIDE) * u - 5 * u]))
+                        }
+                        z = strength(t, SIDE)
+                        if z > best {
+                            if normalize(mut t, AREA, 7.0) {
+                                best = z
+                                keepScratch(mut t, at, AREA, f64(x), f64(y))
+                                found = true
+                            }
+                        }
+                    }
+                    x = x + d
+                }
+            }
+            y = y + d
+        }
+        if found { count = count + 1 }
+    }
+    t[MARK_COUNT] = count
+}
+
+// Whether points of the first frame reach all four ends of the region and are far from a
+// line. A small error on a logo, on an edge or at one end says little about the rest.
+// `every` words lie between two points.
+fn distributed(t: u64[], list: u64[], from: u64, every: u64, count: u64) -> bool {
+    quadrants = array(4)
+    corners = 0
+    left = 1.0
+    right = -1.0
+    top = 1.0
+    low = -1.0
+    xx = 0.0
+    yy = 0.0
+    xy = 0.0
+    u = 0.0
+    v = 0.0
+    for i in 0..count {
+        x = (fromBits(list[from + i * every]) - fromBits(t[CENTER])) / f64(t[REGION + 2])
+        y = (fromBits(list[from + i * every + 1]) - fromBits(t[CENTER + 1])) / f64(t[REGION + 3])
+        q = 0
+        if x > 0.0 { q = 1 }
+        if y > 0.0 { q = q + 2 }
+        quadrants[q] = quadrants[q] + 1
+        if num.abs(x) >= 0.10 && num.abs(y) >= 0.10 { corners = corners | (1 << q) }
+        left = num.min(left, x)
+        right = num.max(right, x)
+        top = num.min(top, y)
+        low = num.max(low, y)
+        u = u + x
+        v = v + y
+        xx = xx + x * x
+        yy = yy + y * y
+        xy = xy + x * y
+    }
+    if corners != 15 || right - left < 0.60 || low - top < 0.60 { return false }
+    for i in 0..4 {
+        if quadrants[i] < 2 { return false }
+    }
+    n = f64(count)
+    u = u / n
+    v = v / n
+    cov = xy / n - u * v
+    return (xx / n - u * u) * (yy / n - v * v) - cov * cov >= 0.027 * 0.027
+}
+
+// Opens a tracker with the first frame, width times height grey bytes from the top and at
+// most 8192 a side. The region has `leastSide` pixels a side or more. The result is empty
+// for anything else. Look at `sample` for whether the region has enough texture. If it has
+// not, no frame will be found.
+fn open(gray: u8[], width: u64, height: u64, region: track2d.Region) -> u64[] {
+    if width > 8192 || height > 8192 { return array(0) }
+    return openAt(gray, width, height, region, pitchOf(width, height))
+}
+
+// `open` with other cells for the coarse picture, from 2 to 32 pixels. It has at most 256 by
+// 256 cells, and the region at least 22 by 22 and 96 by 96 pixels.
+fn openAt(gray: u8[], width: u64, height: u64, region: track2d.Region, pitch: u64) -> u64[] {
+    if width > 8192 || height > 8192 || width * height != gray.len || !track2d.fits(region, width, height) { return array(0) }
+    if pitch < 2 || pitch > 32 || region.width < 96 || region.height < 96 || region.width < 22 * pitch || region.height < 22 * pitch { return array(0) }
+    if width / pitch > GRID || height / pitch > GRID { return array(0) }
+    t = array(WORDS)
+    t[0] = width
+    t[1] = height
+    t[REGION] = region.x
+    t[REGION + 1] = region.y
+    t[REGION + 2] = region.width
+    t[REGION + 3] = region.height
+    t[PITCH] = pitch
+    t[NX] = width / pitch
+    t[NY] = height / pitch
+    t[STEP] = pitch / 2
+    cx = f64(region.x) + f64(region.width) * 0.5
+    cy = f64(region.y) + f64(region.height) * 0.5
+    t[CENTER] = floatBits(cx)
+    t[CENTER + 1] = floatBits(cy)
+    shrink(mut t, gray)
+    makeChips(mut t)
+    makeMarks(mut t, gray)
+    marks = t[MARK_COUNT]
+    ready = marks >= 18 && t[CHIP_COUNT] >= 5
+    if ready { ready = distributed(t, t, MARK, MARK_WORDS, marks) }
+    if !ready {
+        t[MARK_COUNT] = 0
+        track2d.putLost(mut t, OBSERVED, track2d.Loss.NoFeatures, 0, 0)
+        return move t
+    }
+    track2d.putTracked(mut t, OBSERVED, track2d.identity(), track2d.Spot(cx, cy, true), 0.0, marks, marks, 1.0)
+    track2d.putTransform(mut t, BEFORE, track2d.identity())
+    t[FOUND] = 1
+    return move t
+}
+
+// ---- The coarse place ----
+
+// Keeps the best places of a chip that are apart from each other.
+fn peak(mut t: u64[], hits: u64, x: f64, y: f64, v: f64, apart: f64) {
+    q = 0
+    i = 0
+    while i < PEAKS {
+        at = hits + 3 * i
+        s = fromBits(t[at + 2])
+        if s != 0.0 && sq(x - fromBits(t[at])) + sq(y - fromBits(t[at + 1])) < apart * apart {
+            q = i
+            i = PEAKS
+        } else {
+            if s < fromBits(t[hits + 3 * q + 2]) { q = i }
+            i = i + 1
+        }
+    }
+    at = hits + 3 * q
+    if v > fromBits(t[at + 2]) {
+        t[at] = floatBits(x)
+        t[at + 1] = floatBits(y)
+        t[at + 2] = floatBits(v)
+    }
+}
+
+fn search(mut t: u64[]) {
+    for i in HITS..HITS + CHIPS * PEAKS * 3 { t[i] = 0 }
+    d = t[PITCH]
+    w = t[NX]
+    for y in 0..t[NY] - TILE + 1 {
+        for x in 0..w - TILE + 1 {
+            from = COARSE + y * w + x
+            sum = 0.0
+            squares = 0.0
+            for j in 0..TILE {
+                for i in from + j * w..from + j * w + TILE {
+                    v = fromBits(t[i])
+                    sum = sum + v
+                    squares = squares + v * v
+                }
+            }
+            k = inverseNorm(sum, squares, 64.0, 3.0)
+            if k != 0.0 {
+                for c in 0..t[CHIP_COUNT] {
+                    dot = 0.0
+                    r = CHIP + c * CHIP_WORDS + 2
+                    for j in 0..TILE {
+                        a = from + j * w
+                        for i in 0..TILE { dot = dot + fromBits(t[a + i]) * fromBits(t[r + i]) }
+                        r = r + TILE
+                    }
+                    if dot * k >= 0.64 {
+                        peak(mut t, HITS + c * PEAKS * 3, f64((x + 4) * d) - 0.5, f64((y + 4) * d) - 0.5, dot * k, f64(4 * d))
+                    }
+                }
+            }
+        }
+    }
+}
+
+// Whether two poses differ by more than the search can blur.
+fn distinct(t: u64[], a: Pose, b: Pose) -> bool {
+    w = f64(t[REGION + 2])
+    h = f64(t[REGION + 3])
+    radius = num.max(0.115 * num.min(w, h), 4.0 * f64(t[PITCH]))
+    return sq(a.x - b.x) + sq(a.y - b.y) + 0.25 * (sq(a.a - b.a) + sq(a.b - b.b)) * (w * w + h * h) > radius * radius
+}
+
+// One vote of each chip that has a place where the pose wants it.
+fn vote(t: u64[], v: Pose) -> Pose {
+    limit = sq(2.3 * f64(t[PITCH]))
+    total = 0.0
+    support = 0
+    for j in 0..t[CHIP_COUNT] {
+        c = CHIP + j * CHIP_WORDS
+        x = fromBits(t[c]) - fromBits(t[CENTER])
+        y = fromBits(t[c + 1]) - fromBits(t[CENTER + 1])
+        wantX = v.x + v.a * x - v.b * y
+        wantY = v.y + v.b * x + v.a * y
+        best = 0.0
+        for k in 0..PEAKS {
+            p = HITS + (j * PEAKS + k) * 3
+            s = fromBits(t[p + 2])
+            if s != 0.0 {
+                r = sq(wantX - fromBits(t[p])) + sq(wantY - fromBits(t[p + 1]))
+                if r <= limit { best = num.max(best, s * (1.0 - 0.35 * r / limit)) }
+            }
+        }
+        if best > 0.0 {
+            total = total + best
+            support = support + 1
+        }
+    }
+    return Pose(v.x, v.y, total, v.a, v.b, support)
+}
+
+// Each pair of chips proposes a move with a turn and a zoom, and all chips vote on it. With
+// `avoid`, the best one that is distinct from that pose.
+fn propose(t: u64[], avoiding: bool, avoid: Pose) -> Pose {
+    best = Pose(0.0, 0.0, 0.0, 0.0, 0.0, 0)
+    spread = 0.05 * (sq(f64(t[REGION + 3])) + sq(f64(t[REGION + 2])))
+    cx = fromBits(t[CENTER])
+    cy = fromBits(t[CENTER + 1])
+    for i in 0..t[CHIP_COUNT] {
+        for j in i + 1..t[CHIP_COUNT] {
+            x = fromBits(t[CHIP + i * CHIP_WORDS])
+            y = fromBits(t[CHIP + i * CHIP_WORDS + 1])
+            dx = fromBits(t[CHIP + j * CHIP_WORDS]) - x
+            dy = fromBits(t[CHIP + j * CHIP_WORDS + 1]) - y
+            dd = dx * dx + dy * dy
+            if !(dd < spread) {
+                for u in 0..PEAKS * PEAKS {
+                    p = HITS + (i * PEAKS + u / PEAKS) * 3
+                    q = HITS + (j * PEAKS + u % PEAKS) * 3
+                    if fromBits(t[p + 2]) != 0.0 && fromBits(t[q + 2]) != 0.0 {
+                        px = fromBits(t[p])
+                        py = fromBits(t[p + 1])
+                        rx = fromBits(t[q]) - px
+                        ry = fromBits(t[q + 1]) - py
+                        a = (dx * rx + dy * ry) / dd
+                        b = (dx * ry - dy * rx) / dd
+                        size = a * a + b * b
+                        if !(size < 0.72 * 0.72 || size > 1.35 * 1.35 || a < 0.0 || num.abs(b) > 0.47 * a) {
+                            v = Pose(px + a * (cx - x) - b * (cy - y), py + b * (cx - x) + a * (cy - y), 0.0, a, b, 0)
+                            allowed = true
+                            if avoiding { allowed = distinct(t, v, avoid) }
+                            if allowed {
+                                v = vote(t, v)
+                                if v.score > best.score { best = v }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    return best
+}
+
+// ---- The marks ----
+
+fn project(h: track2d.Transform, x: f64, y: f64) -> track2d.Spot {
+    z = 1.0 + x * h.p + y * h.q
+    if !(z > 0.12 && z < 8.0) { return track2d.Spot(0.0, 0.0, false) }
+    u = (h.a * x + h.b * y + h.tx) / z
+    v = (h.c * x + h.d * y + h.ty) / z
+    return track2d.Spot(u, v, num.abs(u) < 32768.0 && num.abs(v) < 32768.0)
+}
+
+// Where the samples of a mark are read, at FOOT: a pixel and two fractions each. `room`
+// pixels around them stay in the frame.
+fn footprint(mut t: u64[], h: track2d.Transform, mark: u64, room: u64) -> bool {
+    step = f64(t[STEP])
+    x = fromBits(t[mark])
+    y = fromBits(t[mark + 1])
+    r = f64(room)
+    for i in 0..AREA {
+        p = project(h, x + (f64(i % SIDE) - 5.0) * step, y + (f64(i / SIDE) - 5.0) * step)
+        if !p.ok { return false }
+        if p.x < r || p.y < r || p.x >= f64(t[0]) - r - 1.0 || p.y >= f64(t[1]) - r - 1.0 { return false }
+        px = u64(p.x)
+        py = u64(p.y)
+        t[FOOT + 3 * i] = py * t[0] + px
+        t[FOOT + 3 * i + 1] = floatBits(p.x - f64(px))
+        t[FOOT + 3 * i + 2] = floatBits(p.y - f64(py))
+    }
+    return true
+}
+
+// Correlation of a mark with the frame, moved by whole pixels from its footprint.
+fn score(t: u64[], gray: u8[], mark: u64, dx: i64, dy: i64) -> f64 {
+    w = t[0]
+    offset = u64(dy) * w + u64(dx)
+    a = 0.0
+    b = 0.0
+    v = 0.0
+    f = FOOT
+    for i in mark + 2..mark + 2 + AREA {
+        z = t[f] + offset
+        fx = fromBits(t[f + 1])
+        p = f64(gray[z])
+        q = f64(gray[z + w])
+        top = p + fx * (f64(gray[z + 1]) - p)
+        low = q + fx * (f64(gray[z + w + 1]) - q)
+        value = top + fromBits(t[f + 2]) * (low - top)
+        a = a + value
+        b = b + value * value
+        v = v + value * fromBits(t[i])
+        f = f + 3
+    }
+    return v * inverseNorm(a, b, 121.0, 3.0)
+}
+
+fn peakOffset(l: f64, m: f64, r: f64) -> f64 {
+    if m > l && m > r { return 0.5 * (r - l) / (2.0 * m - l - r) }
+    return 0.0
+}
+
+// Finds the marks near where `h` puts them and writes matches from the first frame to this
+// one. Marks that leave the frame say nothing.
+fn matchMarks(mut t: u64[], gray: u8[], h: track2d.Transform, fine: bool, mut pairs: u64[]) -> u64 {
+    stride = i64(1)
+    radius = i64(3)
+    first = 0.70
+    last = 0.70
+    if !fine {
+        stride = i64(t[STEP])
+        if stride < 2 { stride = i64(2) }
+        radius = stride * 4
+        first = 0.50
+        last = 0.61
+    }
+    n = 0
+    for j in 0..t[MARK_COUNT] {
+        m = MARK + j * MARK_WORDS
+        if footprint(mut t, h, m, u64(radius + stride) + 1) {
+            best = -1.0
+            x = i64(0)
+            y = i64(0)
+            v = i64(0) - radius
+            while v <= radius {
+                u = i64(0) - radius
+                while u <= radius {
+                    r = score(t, gray, m, u, v)
+                    if r > best {
+                        best = r
+                        x = u
+                        y = v
+                    }
+                    u = u + stride
+                }
+                v = v + stride
+            }
+            step = stride / 2
+            if best < first { step = i64(0) }
+            while step >= 1 {
+                ox = x
+                oy = y
+                for k in 0..9 {
+                    u = ox + (i64(k % 3) - 1) * step
+                    v = oy + (i64(k / 3) - 1) * step
+                    r = score(t, gray, m, u, v)
+                    if r > best {
+                        best = r
+                        x = u
+                        y = v
+                    }
+                }
+                step = step / 2
+            }
+            good = best >= last
+            if fine && (x == radius || y == radius || x + radius == 0 || y + radius == 0) { good = false }
+            if good {
+                du = peakOffset(score(t, gray, m, x - 1, y), best, score(t, gray, m, x + 1, y))
+                dv = peakOffset(score(t, gray, m, x, y - 1), best, score(t, gray, m, x, y + 1))
+                c = project(h, fromBits(t[m]), fromBits(t[m + 1]))
+                if c.ok {
+                    pairs[4 * n] = t[m]
+                    pairs[4 * n + 1] = t[m + 1]
+                    pairs[4 * n + 2] = floatBits(c.x + f64(x) + du)
+                    pairs[4 * n + 3] = floatBits(c.y + f64(y) + dv)
+                    n = n + 1
+                }
+            }
+        }
+    }
+    return n
+}
+
+// The first search: the strongest pose anywhere, unless another place is almost as good.
+fn locate(mut t: u64[], gray: u8[], mut pairs: u64[]) -> u64 {
+    shrink(mut t, gray)
+    search(mut t)
+    none = Pose(0.0, 0.0, 0.0, 0.0, 0.0, 0)
+    best = propose(t, false, none)
+    if best.support < 5 || best.score < 3.8 { return 0 }
+    runner = propose(t, true, best)
+    if runner.support >= 4 && runner.score >= 0.72 * best.score { return 0 }
+    cx = fromBits(t[CENTER])
+    cy = fromBits(t[CENTER + 1])
+    guess = track2d.Transform(best.a, 0.0 - best.b, best.x - best.a * cx + best.b * cy, best.b, best.a, best.y - best.b * cx - best.a * cy, 0.0, 0.0)
+    return matchMarks(mut t, gray, guess, false, mut pairs)
+}
+
+// ---- Proof ----
+
+// Whether the whole region lies in the frame, at a similar size and without much shear.
+fn supportedQuad(t: u64[], h: track2d.Transform) -> bool {
+    q = array(8)
+    for i in 0..4 {
+        u = f64(t[REGION]) - 0.5
+        v = f64(t[REGION + 1]) - 0.5
+        if i == 1 || i == 2 { u = u + f64(t[REGION + 2]) }
+        if i >= 2 { v = v + f64(t[REGION + 3]) }
+        p = project(h, u, v)
+        if !p.ok || p.x < -0.5 || p.y < -0.5 || p.x > f64(t[0]) - 0.5 || p.y > f64(t[1]) - 0.5 { return false }
+        q[2 * i] = floatBits(p.x)
+        q[2 * i + 1] = floatBits(p.y)
+    }
+    for i in 0..4 {
+        j = (i + 1) % 4
+        k = (i + 3) % 4
+        x = fromBits(q[2 * i])
+        y = fromBits(q[2 * i + 1])
+        dx = fromBits(q[2 * j]) - x
+        dy = fromBits(q[2 * j + 1]) - y
+        ax = fromBits(q[2 * k]) - x
+        ay = fromBits(q[2 * k + 1]) - y
+        length = sqrt(dx * dx + dy * dy)
+        side = f64(t[REGION + 2])
+        if i % 2 == 1 { side = f64(t[REGION + 3]) }
+        ratio = length / side
+        if ratio < 0.65 || ratio > 1.45 || dx * ay - dy * ax < 0.89 * length * sqrt(ax * ax + ay * ay) { return false }
+    }
+    return true
+}
+
+// Compares every mark with the frame at the final motion, also those without a match.
+// Otherwise a few that fit could prove their own mistake. `list` has the matches used.
+fn verify(mut t: u64[], gray: u8[], h: track2d.Transform, list: u64[], used: u64) -> bool {
+    if used < 14 || used > MARKS || !supportedQuad(t, h) || !distributed(t, list, 0, 2, used) { return false }
+    seen = 0
+    agreement = 0.0
+    for i in 0..t[MARK_COUNT] {
+        m = MARK + i * MARK_WORDS
+        if footprint(mut t, h, m, 0) {
+            z = score(t, gray, m, i64(0), i64(0))
+            if z >= 0.68 { seen = seen + 1 }
+            agreement = agreement + num.max(0.0, z)
+        }
+    }
+    return seen * 2 >= t[MARK_COUNT] && agreement >= 0.58 * f64(t[MARK_COUNT])
+}
+
+fn fit(mut t: u64[], gray: u8[]) {
+    scale = f64(t[PITCH]) / 8.0
+    initial = t[MARK_COUNT]
+    pairs = array(4 * MARKS)
+    words = array(track2d.FIT)
+    n = locate(mut t, gray, mut pairs)
+    if n < 14 {
+        track2d.putLost(mut t, OBSERVED, track2d.Loss.TooFewPoints, n, 0)
+        return
+    }
+    if track2d.estimate(pairs, n, track2d.Model.Homography, 3.5 * scale, SEED, mut words) != track2d.Problem.None {
+        track2d.putLost(mut t, OBSERVED, track2d.Loss.Degenerate, n, 0)
+        return
+    }
+    rough = track2d.transformAt(words, 0)
+    n = matchMarks(mut t, gray, rough, true, mut pairs)
+    if n < 14 {
+        track2d.putLost(mut t, OBSERVED, track2d.Loss.TooFewPoints, n, 0)
+        return
+    }
+    if track2d.estimate(pairs, n, track2d.Model.Homography, 1.9 * scale, SEED, mut words) != track2d.Problem.None {
+        track2d.putLost(mut t, OBSERVED, track2d.Loss.Degenerate, n, 0)
+        return
+    }
+    h = track2d.transformAt(words, 0)
+    rms = fromBits(words[track2d.FIT_RMS])
+    list = array(2 * MARKS)
+    used = 0
+    for i in 0..n {
+        if track2d.isInlier(words, track2d.matchAt(pairs, i)) {
+            list[2 * used] = pairs[4 * i]
+            list[2 * used + 1] = pairs[4 * i + 1]
+            used = used + 1
+        }
+    }
+    good = used >= 14 && used * 3 >= initial && used * 5 >= n * 3 && !(rms > 1.25 * scale)
+    if good { good = verify(mut t, gray, h, list, used) }
+    if !good {
+        track2d.putLost(mut t, OBSERVED, track2d.Loss.WeakConsensus, n, used)
+        return
+    }
+    c = track2d.project(h, fromBits(t[CENTER]), fromBits(t[CENTER + 1]))
+    if !c.ok {
+        track2d.putLost(mut t, OBSERVED, track2d.Loss.Degenerate, n, used)
+        return
+    }
+    track2d.putTracked(mut t, OBSERVED, h, c, rms, n, used, f64(used) / f64(initial))
+}
+
+// Whether two motions put the corners of the region close to each other.
+fn agrees(t: u64[], a: track2d.Transform, b: track2d.Transform) -> bool {
+    limit = 0.16 * num.min(f64(t[REGION + 2]), f64(t[REGION + 3]))
+    for i in 0..4 {
+        x = f64(t[REGION] + (i % 2) * t[REGION + 2]) - 0.5
+        y = f64(t[REGION + 1] + (i / 2) * t[REGION + 3]) - 0.5
+        u = track2d.project(a, x, y)
+        v = track2d.project(b, x, y)
+        if !u.ok || !v.ok { return false }
+        if sq(u.x - v.x) + sq(u.y - v.y) > limit * limit { return false }
+    }
+    return true
+}
+
+// Looks for the region in the next frame. The first frame that has it again after a loss or
+// a jump still counts as lost, and the one after it confirms both.
+fn advance(mut t: u64[], gray: u8[]) -> track2d.Problem {
+    if t.len != WORDS { return track2d.Problem.InvalidImage }
+    if gray.len != t[0] * t[1] { return track2d.Problem.InvalidImage }
+    if t[MARK_COUNT] == 0 { return track2d.Problem.None }
+    fit(mut t, gray)
+    before = t[FOUND] == 1
+    last = track2d.transformAt(t, BEFORE)
+    seen = sample(t)
+    t[FOUND] = 0
+    if !seen.tracked { return track2d.Problem.None }
+    now = motion(t)
+    t[FOUND] = 1
+    track2d.putTransform(mut t, BEFORE, now)
+    if before {
+        if agrees(t, last, now) { return track2d.Problem.None }
+    }
+    track2d.putLost(mut t, OBSERVED, track2d.Loss.WeakConsensus, seen.matches, seen.inliers)
+    return track2d.Problem.None
+}

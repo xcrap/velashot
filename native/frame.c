@@ -8,7 +8,7 @@
 #include <string.h>
 
 // Matches encode.Layout in packages/encode.
-enum { RGB16, YUV420, YUV420_10, AYUV16, BGRA8 };
+enum { RGB16, YUV420, YUV420_10, AYUV16, BGRA8, RGBA16 };
 enum { STEPS = 4096 };
 
 // The sRGB curve is almost straight over the square root of the light, so a
@@ -111,7 +111,7 @@ uint64_t vx_ext_hostFrameSize(uint64_t width, uint64_t height, uint64_t layout) 
         case RGB16: return n * 6;
         case YUV420: return odd ? 0 : n * 3 / 2;
         case YUV420_10: return odd ? 0 : n * 3;
-        case AYUV16: return n * 8;
+        case AYUV16: case RGBA16: return n * 8;
         case BGRA8: return n * 4;
         default: return 0;
     }
@@ -132,10 +132,15 @@ vx_buffer vx_ext_hostFrame(const uint64_t *canvas, uint64_t len, uint64_t layout
     const uint64_t *from = canvas + 8;
     for (uint64_t i = 0; i < w * h; i++) {
         float alpha = channels == 4 ? limit(light(from[i * 4 + 3]), 0, 1) : 1;
-        // Only the layout with alpha takes unassociated colour.
-        float k = layout != AYUV16 || alpha == 1 ? 1 : alpha * 65535 >= 0.5f ? 1 / alpha : 0;
+        // The layouts with alpha take unassociated colour.
+        float k = (layout != AYUV16 && layout != RGBA16) || alpha == 1 ? 1 : alpha * 65535 >= 0.5f ? 1 / alpha : 0;
         for (int c = 0; c < 3; c++) rgb[i * 3 + c] = coded(light(from[i * channels + c]) * k);
         if (layout == AYUV16) ((uint16_t *)out)[i * 4] = (uint16_t)(alpha * 65535 + 0.5f);
+        if (layout == RGBA16) {
+            uint16_t *to = (uint16_t *)out + i * 4;
+            for (int c = 0; c < 3; c++) to[c] = (uint16_t)(rgb[i * 3 + c] * 65535 + 0.5f);
+            to[3] = (uint16_t)(alpha * 65535 + 0.5f);
+        }
     }
     if (layout == YUV420 || layout == YUV420_10) subsampled(rgb, out, (uint32_t)w, (uint32_t)h, layout == YUV420 ? 8 : 10);
     if (layout == RGB16)

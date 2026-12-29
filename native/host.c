@@ -1,5 +1,6 @@
 // File, process and binary I/O for Velashot. See packages/host/host.vel.
 #include "vela.h"
+#include <CommonCrypto/CommonDigest.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <signal.h>
@@ -146,4 +147,116 @@ uint64_t vx_ext_hostFeedClose(void) {
 
 uint64_t vx_ext_hostRename(const char *from, const char *to) { return rename(from, to) == 0; }
 
+// A variable of the environment, empty when it is not set.
+vx_buffer vx_ext_hostEnv(const char *name) {
+    const char *value = getenv(name);
+    size_t n = value ? strlen(value) : 0;
+    uint8_t *data = malloc(n ? n : 1);
+    if (!data) return (vx_buffer){0};
+    if (n) memcpy(data, value, n);
+    return (vx_buffer){data, n};
+}
+
 uint64_t vx_ext_hostProcess(void) { return (uint64_t)getpid(); }
+
+// One line on standard error, where progress does not mix with results.
+void vx_ext_hostSay(const char *line) { fprintf(stderr, "%s\n", line); }
+
+// One line on standard output at once, for a program that waits for it.
+uint64_t vx_ext_hostReply(const char *line) {
+    fflush(stdout);
+    size_t left = strlen(line);
+    char *whole = malloc(left + 1), *at = whole;
+    if (!whole) return 0;
+    memcpy(whole, line, left);
+    whole[left++] = '\n';
+    while (left) {
+        ssize_t n = write(1, at, left);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) break;
+        at += n;
+        left -= (size_t)n;
+    }
+    free(whole);
+    return !left;
+}
+
+// What tells one state of a file from another: device, inode, size and the times
+// of the last change. Zero for anything but a regular file.
+uint64_t vx_ext_hostIdentity(const char *path, uint64_t *words, uint64_t n) {
+    struct stat s;
+    if (n < 7 || lstat(path, &s) || !S_ISREG(s.st_mode)) return 0;
+    uint64_t now[7] = {(uint64_t)s.st_dev, s.st_ino, (uint64_t)s.st_size,
+        (uint64_t)s.st_mtimespec.tv_sec, (uint64_t)s.st_mtimespec.tv_nsec,
+        (uint64_t)s.st_ctimespec.tv_sec, (uint64_t)s.st_ctimespec.tv_nsec};
+    memcpy(words, now, sizeof now);
+    return 1;
+}
+
+// Decoded pictures that this process keeps, so that the taps of one frame do not
+// decode a file again. At most SHELF of them and SHELF_WORDS in all, but always
+// the last one.
+enum { SHELF = 4, SHELF_WORDS = 1 << 25, KEY = 8 };
+static struct { uint64_t key[KEY], *data, n, used; } shelf[SHELF];
+static uint64_t shelfClock;
+
+static int shelfFind(const uint64_t *key, uint64_t n) {
+    for (int i = 0; n == KEY && i < SHELF; i++)
+        if (shelf[i].data && !memcmp(shelf[i].key, key, sizeof shelf[i].key)) return i;
+    return -1;
+}
+
+uint64_t vx_ext_hostShelfSize(const uint64_t *key, uint64_t n) {
+    int i = shelfFind(key, n);
+    return i < 0 ? 0 : shelf[i].n;
+}
+
+uint64_t vx_ext_hostShelfTake(const uint64_t *key, uint64_t n, uint64_t *data, uint64_t len) {
+    int i = shelfFind(key, n);
+    if (i < 0 || shelf[i].n != len) return 0;
+    memcpy(data, shelf[i].data, len * 8);
+    shelf[i].used = ++shelfClock;
+    return 1;
+}
+
+void vx_ext_hostShelfKeep(const uint64_t *key, uint64_t n, const uint64_t *data, uint64_t len) {
+    if (n != KEY || !len || shelfFind(key, n) >= 0) return;
+    uint64_t *copy = malloc(len * 8);
+    if (!copy) return;
+    memcpy(copy, data, len * 8);
+    for (;;) {
+        int old = -1, empty = -1;
+        uint64_t held = 0;
+        for (int i = 0; i < SHELF; i++) {
+            if (!shelf[i].data) { empty = i; continue; }
+            held += shelf[i].n;
+            if (old < 0 || shelf[i].used < shelf[old].used) old = i;
+        }
+        if (empty >= 0 && (old < 0 || held + len <= SHELF_WORDS)) {
+            memcpy(shelf[empty].key, key, sizeof shelf[empty].key);
+            shelf[empty].data = copy;
+            shelf[empty].n = len;
+            shelf[empty].used = ++shelfClock;
+            return;
+        }
+        free(shelf[old].data);
+        shelf[old].data = NULL;
+    }
+}
+
+// SHA-256 as four big-endian words.
+void vx_ext_hostSha256(const uint8_t *data, uint64_t len, uint64_t *words, uint64_t n) {
+    uint8_t digest[CC_SHA256_DIGEST_LENGTH];
+    CC_SHA256_CTX state;
+    CC_SHA256_Init(&state);
+    // The length of one update has 32 bits.
+    for (uint64_t at = 0, part; at < len; at += part) {
+        part = len - at < 1u << 30 ? len - at : 1u << 30;
+        CC_SHA256_Update(&state, data + at, (CC_LONG)part);
+    }
+    CC_SHA256_Final(digest, &state);
+    for (uint64_t i = 0; i < 4 && i < n; i++) {
+        words[i] = 0;
+        for (int k = 0; k < 8; k++) words[i] = words[i] << 8 | digest[i * 8 + (uint64_t)k];
+    }
+}

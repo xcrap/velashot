@@ -1,0 +1,488 @@
+// A tree over many lights that finds the ones that matter at a point. Ports
+// src/gpu/light_tree.h and light_tree_sample.h, after Conty Estevez and Kulla,
+// "Importance Sampling of Many Lights with Adaptive Tree Splitting" (2018).
+//
+// A light or a group of them is a bound of 16 words:
+//   0 smallest xyz   3 largest xyz   6 flux   7 axis xyz   10 spread of the axes
+//   11 spread of the light around them   12 whole: shines both ways
+//   13 whole: shines everywhere   14 whole: number of lights
+// `build` writes nodes of 16 words, a parent before its left child:
+//   0 smallest xyz   3 largest xyz   6 flux   7 axis xyz   10 and 11 cosines of
+//   the spreads   12 right child, or the light   13 first rank   14 lights
+//   15 flags: 1 both ways, 2 everywhere
+// The rank of a light is its place in the row of leaves.
+import num
+import vec
+
+const size = 16
+const bins = 12
+const deepest = 40
+
+struct Pick {
+    light: u64
+    chance: f64
+}
+
+fn real(t: u64[], at: u64) -> f64 {
+    return fromBits(t[at])
+}
+
+fn arc(cosine: f64) -> f64 {
+    return num.acos(num.clamp(cosine, -1.0, 1.0))
+}
+
+fn everywhere(mut b: u64[], at: u64, around: f64) {
+    vec.store(mut b, at + 7, vec.V3(0.0, 0.0, 1.0))
+    b[at + 10] = floatBits(num.pi())
+    b[at + 11] = floatBits(around)
+    b[at + 12] = 0
+    b[at + 13] = 1
+}
+
+fn wipe(mut b: u64[], at: u64) {
+    for i in 0..size { b[at + i] = 0 }
+}
+
+// ---- light_tree.h: bounds ----
+
+// Widen the cone at `at` until it holds the one at `from`.
+fn joinCone(mut b: u64[], at: u64, from: u64) {
+    around = num.max(real(b, at + 11), real(b, from + 11))
+    if b[at + 13] != 0 || b[from + 13] != 0 {
+        everywhere(mut b, at, around)
+        return
+    }
+    both = b[at + 12] | b[from + 12]
+    p = vec.load(b, at + 7)
+    q = vec.load(b, from + 7)
+    wide = real(b, at + 10)
+    slim = real(b, from + 10)
+    if slim > wide {
+        held = p
+        p = q
+        q = held
+        turn = wide
+        wide = slim
+        slim = turn
+    }
+    cosine = vec.dot(p, q)
+    // Light that leaves both ways holds the axis and its opposite.
+    if both != 0 && cosine < 0.0 {
+        q = vec.mul(q, -1.0)
+        cosine = -cosine
+    }
+    between = arc(cosine)
+    b[at + 11] = floatBits(around)
+    b[at + 12] = both
+    if num.min(between + slim, num.pi()) <= wide + 1.0e-6 {
+        vec.store(mut b, at + 7, p)
+        b[at + 10] = floatBits(wide)
+        return
+    }
+    spread = 0.5 * (wide + between + slim)
+    if spread >= num.pi() - 1.0e-5 {
+        everywhere(mut b, at, around)
+        return
+    }
+    turn = num.max(0.0, spread - wide)
+    s = num.sin(between)
+    axis = p
+    if s > 1.0e-6 {
+        axis = vec.add(vec.mul(p, num.sin(between - turn) / s), vec.mul(q, num.sin(turn) / s))
+    } else if cosine < 0.0 {
+        // Opposite axes: turn around any direction across them.
+        pole = vec.V3(1.0, 0.0, 0.0)
+        if num.abs(p.y) < 0.9 { pole = vec.V3(0.0, 1.0, 0.0) }
+        side = vec.unit(vec.cross(p, pole))
+        axis = vec.add(vec.mul(p, num.cos(turn)), vec.mul(side, num.sin(turn)))
+    }
+    long = vec.length(axis)
+    // A little more, so rounding never leaves a light outside.
+    spread = num.min(num.pi(), spread + 1.0e-5)
+    if !(long > 1.0e-12) || spread >= num.pi() - 1.0e-5 {
+        everywhere(mut b, at, around)
+        return
+    }
+    vec.store(mut b, at + 7, vec.mul(axis, 1.0 / long))
+    b[at + 10] = floatBits(spread)
+}
+
+fn join(mut b: u64[], at: u64, from: u64) {
+    if b[from + 14] == 0 { return }
+    if b[at + 14] == 0 {
+        for i in 0..size { b[at + i] = b[from + i] }
+        return
+    }
+    for k in 0..3 {
+        if real(b, from + k) < real(b, at + k) { b[at + k] = b[from + k] }
+        if real(b, from + 3 + k) > real(b, at + 3 + k) { b[at + 3 + k] = b[from + 3 + k] }
+    }
+    b[at + 6] = floatBits(real(b, at + 6) + real(b, from + 6))
+    joinCone(mut b, at, from)
+    b[at + 14] = b[at + 14] + b[from + 14]
+}
+
+// The paper's measure of how many directions a cone of lights covers.
+fn directions(b: u64[], at: u64) -> f64 {
+    if b[at + 14] == 0 { return 0.0 }
+    wide = real(b, at + 10)
+    around = real(b, at + 11)
+    if b[at + 13] != 0 || wide >= num.pi() { return 4.0 * num.pi() }
+    half = 0.5 * num.pi()
+    reach = num.min(wide + num.min(around, half), num.pi())
+    s = num.sin(wide)
+    c = num.cos(wide)
+    m = 2.0 * num.pi() * (1.0 - c) + half * (2.0 * reach * s - num.cos(wide - 2.0 * reach) - 2.0 * wide * s + c)
+    if around > half + 1.0e-5 {
+        m = m + 2.0 * num.pi() * num.max(0.0, num.cos(reach) - num.cos(num.min(wide + around, num.pi())))
+    }
+    if b[at + 12] != 0 { m = num.min(4.0 * num.pi(), 2.0 * m) }
+    return num.max(m, 1.0e-6)
+}
+
+fn extent(b: u64[], at: u64, k: u64) -> f64 {
+    return num.max(0.0, real(b, at + 3 + k) - real(b, at + k))
+}
+
+fn surface(b: u64[], at: u64) -> f64 {
+    x = extent(b, at, 0)
+    y = extent(b, at, 1)
+    z = extent(b, at, 2)
+    return 2.0 * (x * y + y * z + z * x)
+}
+
+fn reach(b: u64[], at: u64, inLine: bool) -> f64 {
+    if b[at + 14] == 0 { return 0.0 }
+    if inLine { return num.max(extent(b, at, 0) + extent(b, at, 1) + extent(b, at, 2), 1.0e-12) }
+    return num.max(surface(b, at), 1.0e-12)
+}
+
+fn cost(b: u64[], at: u64, inLine: bool) -> f64 {
+    return real(b, at + 6) * reach(b, at, inLine) * directions(b, at)
+}
+
+fn middle(b: u64[], at: u64, k: u64) -> f64 {
+    return 0.5 * (real(b, at + k) + real(b, at + 3 + k))
+}
+
+// ---- light_tree.h: splitting ----
+
+fn binOf(b: u64[], at: u64, k: u64, low: f64, inverse: f64) -> u64 {
+    x = (middle(b, at, k) - low) * inverse
+    if !(x > 0.0) { return 0 }
+    if x >= f64(bins) { return bins - 1 }
+    return u64(x)
+}
+
+// Order row[start..stop] in two parts and return where the second one starts.
+// `b` holds the lights, then the bound of all of them, then two rows of bins.
+fn split(mut b: u64[], n: u64, mut row: u64[], start: u64, stop: u64, depth: u64) -> u64 {
+    count = stop - start
+    if count <= 2 || depth >= deepest { return start + count / 2 }
+    whole = n * size
+    near = whole + size
+    far = near + bins * size
+    sum = far + bins * size
+    widest = num.max(extent(b, whole, 0), num.max(extent(b, whole, 1), extent(b, whole, 2)))
+    diagonal = extent(b, whole, 0) * extent(b, whole, 0) + extent(b, whole, 1) * extent(b, whole, 1) + extent(b, whole, 2) * extent(b, whole, 2)
+    // Lights in one line have no surface around them.
+    inLine = surface(b, whole) <= 1.0e-10 * diagonal + 1.0e-20
+    best = 1.0e300
+    axis = 3
+    after = 0
+    from = 0.0
+    inverse = 0.0
+    for k in 0..3 {
+        low = 1.0e300
+        high = -1.0e300
+        for i in start..stop {
+            c = middle(b, row[i] * size, k)
+            low = num.min(low, c)
+            high = num.max(high, c)
+        }
+        slack = 1.0e-7 * num.max(1.0, num.max(num.abs(low), num.abs(high)))
+        if high - low > slack && extent(b, whole, k) > 0.0 {
+            step = f64(bins) / (high - low)
+            for i in 0..bins * 2 + 1 { wipe(mut b, near + i * size) }
+            for i in start..stop {
+                at = row[i] * size
+                join(mut b, near + binOf(b, at, k, low, step) * size, at)
+            }
+            for i in 0..size { b[far + (bins - 1) * size + i] = b[near + (bins - 1) * size + i] }
+            for i in 1..bins {
+                j = bins - 1 - i
+                for x in 0..size { b[far + j * size + x] = b[near + j * size + x] }
+                join(mut b, far + j * size, far + (j + 1) * size)
+            }
+            stretch = widest / extent(b, whole, k)
+            for i in 0..bins - 1 {
+                join(mut b, sum, near + i * size)
+                other = far + (i + 1) * size
+                if b[sum + 14] != 0 && b[other + 14] != 0 {
+                    price = stretch * (cost(b, sum, inLine) + cost(b, other, inLine))
+                    if price < best {
+                        best = price
+                        axis = k
+                        after = i
+                        from = low
+                        inverse = step
+                    }
+                }
+            }
+        }
+    }
+    held = array(count)
+    if axis < 3 {
+        left = 0
+        right = 0
+        for i in start..stop {
+            if binOf(b, row[i] * size, axis, from, inverse) <= after {
+                row[start + left] = row[i]
+                left = left + 1
+            } else {
+                held[right] = row[i]
+                right = right + 1
+            }
+        }
+        for i in 0..right { row[start + left + i] = held[i] }
+        if left > 0 && right > 0 { return start + left }
+    }
+    // Lights in one place: split them by where they point.
+    axis = 3
+    widest = 1.0e-4
+    from = 0.0
+    for k in 0..3 {
+        low = 1.0e300
+        high = -1.0e300
+        for i in start..stop {
+            low = num.min(low, real(b, row[i] * size + 7 + k))
+            high = num.max(high, real(b, row[i] * size + 7 + k))
+        }
+        if high - low > widest {
+            widest = high - low
+            axis = k
+            from = 0.5 * (low + high)
+        }
+    }
+    if axis < 3 {
+        left = 0
+        right = 0
+        for i in start..stop {
+            if real(b, row[i] * size + 7 + axis) <= from {
+                row[start + left] = row[i]
+                left = left + 1
+            } else {
+                held[right] = row[i]
+                right = right + 1
+            }
+        }
+        for i in 0..right { row[start + left + i] = held[i] }
+        if left > 0 && right > 0 { return start + left }
+    }
+    return start + count / 2
+}
+
+// Write the tree over `n` lights, 2n - 1 nodes from `at`, and the ranks from
+// `ranks`. `lights` holds their bounds and `ids` their numbers.
+fn build(lights: u64[], ids: u64[], n: u64, mut t: u64[], at: u64, ranks: u64) {
+    b = array((n + 2 + bins * 2) * size)
+    for i in 0..n * size { b[i] = lights[i] }
+    row = array(n)
+    for i in 0..n { row[i] = i }
+    whole = n * size
+    // Four words a task: start, stop, depth, and the parent of a right child.
+    tasks = vector()
+    push(mut tasks, 0)
+    push(mut tasks, n)
+    push(mut tasks, 0)
+    push(mut tasks, 0)
+    next = 0
+    while tasks.len > 0 {
+        parent = pop(mut tasks)
+        depth = pop(mut tasks)
+        stop = pop(mut tasks)
+        start = pop(mut tasks)
+        node = at + next * size
+        if parent != 0 { t[at + (parent - 1) * size + 12] = next }
+        next = next + 1
+        wipe(mut b, whole)
+        for i in start..stop { join(mut b, whole, row[i] * size) }
+        for i in 0..10 { t[node + i] = b[whole + i] }
+        c = num.cos(real(b, whole + 11))
+        if num.abs(c) < 1.0e-6 { c = 0.0 }
+        t[node + 11] = floatBits(c)
+        t[node + 10] = floatBits(num.cos(real(b, whole + 10)))
+        t[node + 15] = b[whole + 12]
+        if b[whole + 13] != 0 {
+            t[node + 10] = floatBits(-1.0)
+            t[node + 15] = 2
+        }
+        t[node + 13] = start
+        t[node + 14] = stop - start
+        if stop - start == 1 {
+            t[node + 12] = ids[row[start]]
+            t[ranks + ids[row[start]]] = start
+        } else {
+            half = split(mut b, n, mut row, start, stop, depth)
+            push(mut tasks, half)
+            push(mut tasks, stop)
+            push(mut tasks, depth + 1)
+            push(mut tasks, next)
+            push(mut tasks, start)
+            push(mut tasks, half)
+            push(mut tasks, depth + 1)
+            push(mut tasks, 0)
+        }
+    }
+}
+
+// ---- light_tree_sample.h ----
+
+// Cosine and sine of a - b, or of zero when b is the larger angle.
+fn cosLess(sa: f64, ca: f64, sb: f64, cb: f64) -> f64 {
+    if ca >= cb { return 1.0 }
+    return num.clamp(ca * cb + sa * sb, -1.0, 1.0)
+}
+
+fn sinLess(sa: f64, ca: f64, sb: f64, cb: f64) -> f64 {
+    if ca >= cb { return 0.0 }
+    return num.clamp(sa * cb - ca * sb, 0.0, 1.0)
+}
+
+fn root(x: f64) -> f64 {
+    return sqrt(num.max(0.0, x))
+}
+
+// How far the box of a node reaches along a direction from its middle.
+fn along(n: vec.V3, x: f64, y: f64, z: f64) -> f64 {
+    return num.abs(n.x) * x + num.abs(n.y) * y + num.abs(n.z) * z
+}
+
+fn gap(t: u64[], at: u64, k: u64, x: f64) -> f64 {
+    return x - num.clamp(x, real(t, at + k), real(t, at + 3 + k))
+}
+
+// The most light a node can give to a point, up to a factor that all nodes
+// share. `n` of zero takes light from both sides.
+fn importance(t: u64[], at: u64, p: vec.V3, n: vec.V3) -> f64 {
+    flux = real(t, at + 6)
+    if !(flux > 0.0) { return 0.0 }
+    hx = 0.5 * (real(t, at + 3) - real(t, at))
+    hy = 0.5 * (real(t, at + 4) - real(t, at + 1))
+    hz = 0.5 * (real(t, at + 5) - real(t, at + 2))
+    r2 = hx * hx + hy * hy + hz * hz
+    to = vec.sub(vec.V3(middle(t, at, 0), middle(t, at, 1), middle(t, at, 2)), p)
+    d2 = vec.dot(to, to)
+    gx = gap(t, at, 0, p.x)
+    gy = gap(t, at, 1, p.y)
+    gz = gap(t, at, 2, p.z)
+    box = gx * gx + gy * gy + gz * gz
+    faces = vec.dot(n, n) > 0.25
+    omni = t[at + 15] & 2 != 0
+    two = t[at + 15] & 1 != 0
+    slack = 1.0e-5 * num.max(1.0, sqrt(d2) + sqrt(r2))
+    above = 0.0
+    if faces {
+        above = vec.dot(n, to) + along(n, hx, hy, hz)
+        if above <= -slack { return 0.0 }
+    }
+    axis = vec.load(t, at + 7)
+    co = real(t, at + 10)
+    ce = real(t, at + 11)
+    so = root(1.0 - co * co)
+    if !omni && !two && co > 0.0 && ce >= 0.0 {
+        both = co * ce - so * root(1.0 - ce * ce)
+        if both >= 0.0 {
+            front = along(axis, hx, hy, hz) - vec.dot(axis, to)
+            if front <= num.max(0.0, both - 2.0e-4) * sqrt(box) - slack { return 0.0 }
+        }
+    }
+    sent = 1.0
+    taken = 1.0
+    if d2 > r2 * 1.0002 && d2 > 1.0e-20 {
+        k = 1.0 / sqrt(d2)
+        way = vec.mul(to, k)
+        su = num.min(1.0, sqrt(r2) * k)
+        cu = root(1.0 - su * su)
+        if !omni {
+            ct = -vec.dot(axis, way)
+            if two { ct = num.abs(ct) }
+            ct = num.clamp(ct, -1.0, 1.0)
+            st = root(1.0 - ct * ct)
+            left = cosLess(sinLess(st, ct, so, co), cosLess(st, ct, so, co), su, cu)
+            if left <= ce - 2.0e-4 { return 0.0 }
+            least = 0.25
+            if ce >= 0.0 { least = 1.0e-4 }
+            sent = num.max(left, least)
+        }
+        if faces {
+            ci = num.clamp(vec.dot(n, way), -1.0, 1.0)
+            left = cosLess(root(1.0 - ci * ci), ci, su, cu)
+            if left <= -2.0e-4 { return 0.0 }
+            taken = num.max(left, 1.0e-4)
+        }
+    } else if box > 1.0e-12 {
+        if faces { taken = num.clamp(above / sqrt(num.max(box, above * above)), 1.0e-4, 1.0) }
+        if !omni && !two && co > 0.9999 && ce >= 0.0 {
+            front = along(axis, hx, hy, hz) - vec.dot(axis, to)
+            sent = num.clamp(front / sqrt(num.max(box, front * front)), 1.0e-4, 1.0)
+        }
+    }
+    return num.min(1.0e30, flux * sent * taken / num.max(d2, num.max(0.25 * r2, 1.0e-4)))
+}
+
+// Chance of the left one of two children.
+fn leftChance(t: u64[], left: u64, right: u64, p: vec.V3, n: vec.V3) -> f64 {
+    a = importance(t, left, p, n)
+    b = importance(t, right, p, n)
+    if a <= 0.0 && b <= 0.0 {
+        a = real(t, left + 6)
+        b = real(t, right + 6)
+        if a <= 0.0 && b <= 0.0 { return 0.5 }
+    }
+    if b <= 0.0 { return 1.0 }
+    if a <= 0.0 { return 0.0 }
+    return num.clamp(a / (a + b), 1.0e-6, 1.0 - 1.0e-6)
+}
+
+fn below(u: f64) -> f64 {
+    return num.clamp(u, 0.0, 0.99999999999)
+}
+
+fn sample(t: u64[], at: u64, p: vec.V3, n: vec.V3, select: f64) -> Pick {
+    u = below(select)
+    node = at
+    chance = 1.0
+    while t[node + 14] > 1 {
+        right = at + t[node + 12] * size
+        k = leftChance(t, node + size, right, p, n)
+        if k >= 1.0 { node = node + size } else if k <= 0.0 { node = right } else if u < k {
+            u = below(u / k)
+            chance = chance * k
+            node = node + size
+        } else {
+            u = below((u - k) / (1.0 - k))
+            chance = chance * (1.0 - k)
+            node = right
+        }
+    }
+    return Pick(t[node + 12], chance)
+}
+
+// The chance that `sample` picks the light of this rank.
+fn chanceOf(t: u64[], at: u64, p: vec.V3, n: vec.V3, rank: u64) -> f64 {
+    node = at
+    chance = 1.0
+    while t[node + 14] > 1 && chance > 0.0 {
+        right = at + t[node + 12] * size
+        k = leftChance(t, node + size, right, p, n)
+        if rank < t[right + 13] {
+            chance = chance * k
+            node = node + size
+        } else {
+            chance = chance * (1.0 - k)
+            node = right
+        }
+    }
+    return chance
+}

@@ -1,0 +1,724 @@
+// Smoke, dust and haze as a list of boxes, each with its density, its medium
+// and a budget of voxels, baked into the volumes of a scene. Ports
+// src/sim/particles/volume.blood and volume_bake.blood.
+//
+//   v = vector()
+//   particlevolume.billows(mut v, puffs, look, medium)
+//   particlevolume.homogeneous(mut v, low, high, haze)
+//   issue = particlevolume.bake(v, f, t, 4, mut d[worldwide.mapRow], mut parts)
+//   particlevolume.show(mut d, parts, mesh.identity())
+//
+// Changing calls act on every box in the list, so finish one list and `merge`
+// it into another when only some boxes should change. Fields are nodes of a
+// `motionfield` program f. Pass an empty vector when there are none.
+import material
+import materialvolume
+import mesh
+import motionbounds
+import motionfield
+import num
+import particlebillow
+import particlework
+import vec
+import worldwide
+
+// What to do when the cells asked for do not fit: use larger cells, use many
+// boxes and leave out the empty ones, or give up.
+enum Overflow { Coarsen, Tile, Fail }
+
+struct Budget {
+    // The cell wanted, in metres.
+    cell: f64
+    // Voxels of one grid, or of all tiles of a box together.
+    voxels: u64
+    // Cells along one axis, at most 512.
+    axis: u64
+    overflow: Overflow
+    // Snap to whole multiples of the cell, so a growing cloud does not swim.
+    locked: bool
+}
+
+fn budget(cell: f64) -> Budget {
+    return Budget(cell, 32000000, 512, Overflow.Coarsen, false)
+}
+
+enum Source { Homogeneous, Billows, Field }
+
+// Words of a box. A `particlebillow` look and its puffs follow for billows.
+const LONG = 0
+const SOURCE = 1
+const LOW = 2
+const HIGH = 5
+const MEDIUM = 8
+const CELL = 22
+const VOXELS = 23
+const AXIS = 24
+const OVERFLOW = 25
+const LOCKED = 26
+const DENSITY = 27
+const MASKED = 28
+const MASK = 29
+const BOX = 30
+
+const MEDIUM_WORDS = 14
+const MOST_ACTIVE = 64
+const MOST_TILES = 4096
+const LITTLE = 1.0e-4
+// Smaller densities are nothing in an eighth-bit volume.
+const LEAST = 0.00196078431372549
+
+fn get3(v: vector, at: u64) -> vec.V3 {
+    return vec.V3(fromBits(v[at]), fromBits(v[at + 1]), fromBits(v[at + 2]))
+}
+
+fn put3(mut v: vector, at: u64, p: vec.V3) {
+    v[at] = floatBits(p.x)
+    v[at + 1] = floatBits(p.y)
+    v[at + 2] = floatBits(p.z)
+}
+
+fn boxOf(v: vector, at: u64) -> motionbounds.Bounds {
+    return motionbounds.bounds(get3(v, at + LOW), get3(v, at + HIGH))
+}
+
+// Building ---------------------------------------------------------------------
+
+fn begin(mut v: vector, source: Source, b: motionbounds.Bounds, medium: u64[]) -> u64 {
+    at = v.len
+    for i in 0..BOX { push(mut v, 0) }
+    v[at + LONG] = BOX
+    v[at + SOURCE] = u64(source)
+    put3(mut v, at + LOW, motionbounds.low(b))
+    put3(mut v, at + HIGH, motionbounds.high(b))
+    for i in 0..MEDIUM_WORDS { v[at + MEDIUM + i] = medium[i] }
+    putBudget(mut v, at, budget(0.01))
+    return at
+}
+
+fn putBudget(mut v: vector, at: u64, b: Budget) {
+    v[at + CELL] = floatBits(b.cell)
+    v[at + VOXELS] = b.voxels
+    v[at + AXIS] = b.axis
+    v[at + OVERFLOW] = u64(b.overflow)
+    v[at + LOCKED] = 0
+    if b.locked { v[at + LOCKED] = 1 }
+}
+
+// An even medium in a box. It needs one voxel, and more only under a mask.
+fn homogeneous(mut v: vector, low: vec.V3, high: vec.V3, medium: u64[]) {
+    b = motionbounds.bounds(low, high)
+    if b.full { begin(mut v, Source.Homogeneous, b, medium) }
+}
+
+// A box whose density from 0 to 1 is a node of the field program.
+fn field(mut v: vector, low: vec.V3, high: vec.V3, density: u64, medium: u64[]) {
+    b = motionbounds.bounds(low, high)
+    if !b.full { return }
+    at = begin(mut v, Source.Field, b, medium)
+    v[at + DENSITY] = density
+}
+
+// Puffs in the smallest box that holds them. Puffs that add nothing are left out.
+fn billows(mut v: vector, puffs: vector, look: u64[], medium: u64[]) {
+    clean = particlebillow.cleanLook(look)
+    ready = array(particlebillow.READY)
+    all = motionbounds.empty()
+    kept = vector()
+    for i in 0..particlebillow.count(puffs) {
+        if particlebillow.prepare(puffs, i, clean, mut ready, 0) {
+            c = vec.load(ready, 0)
+            h = vec.load(ready, particlebillow.HALF)
+            all = motionbounds.union(all, motionbounds.bounds(vec.sub(c, h), vec.add(c, h)))
+            for k in 0..particlebillow.PUFF { push(mut kept, puffs[i * particlebillow.PUFF + k]) }
+        }
+    }
+    if kept.len == 0 || !all.full { return }
+    at = begin(mut v, Source.Billows, all, medium)
+    for i in 0..particlebillow.LOOK { push(mut v, look[i]) }
+    for x in kept { push(mut v, x) }
+    v[at + LONG] = v.len - at
+}
+
+// Multiply every density by a node, held between 0 and 1. The nodes go into f.
+fn masked(mut v: vector, mut f: vector, node: u64) {
+    held = motionfield.clamp(mut f, node, 0.0, 1.0)
+    at = 0
+    while at < v.len {
+        if v[at + MASKED] == 0 { v[at + MASK] = held } else { v[at + MASK] = motionfield.mul(mut f, v[at + MASK], held) }
+        v[at + MASKED] = 1
+        at = at + v[at + LONG]
+    }
+}
+
+fn puffsOf(v: vector, at: u64, mut look: u64[], mut puffs: vector) {
+    for i in 0..particlebillow.LOOK { look[i] = v[at + BOX + i] }
+    clear(mut puffs)
+    for i in at + BOX + particlebillow.LOOK..at + v[at + LONG] { push(mut puffs, v[i]) }
+}
+
+// Six doubles for each puff that counts.
+fn puffBoxes(puffs: vector, look: u64[], mut out: vector) {
+    clean = particlebillow.cleanLook(look)
+    ready = array(particlebillow.READY)
+    for i in 0..particlebillow.count(puffs) {
+        if particlebillow.prepare(puffs, i, clean, mut ready, 0) {
+            c = vec.load(ready, 0)
+            h = vec.load(ready, particlebillow.HALF)
+            vec.append(mut out, vec.sub(c, h))
+            vec.append(mut out, vec.add(c, h))
+        }
+    }
+}
+
+fn touches(boxes: vector, b: motionbounds.Bounds) -> bool {
+    for i in 0..boxes.len / 6 {
+        both = motionbounds.intersect(motionbounds.bounds(get3(boxes, i * 6), get3(boxes, i * 6 + 3)), b)
+        if both.full { return true }
+    }
+    return false
+}
+
+// Cut every box to another one and drop what is left empty.
+fn clipped(mut v: vector, low: vec.V3, high: vec.V3) {
+    old = vector()
+    for x in v { push(mut old, x) }
+    clear(mut v)
+    cut = motionbounds.bounds(low, high)
+    look = array(particlebillow.LOOK)
+    puffs = vector()
+    at = 0
+    while at < old.len {
+        b = motionbounds.intersect(boxOf(old, at), cut)
+        keep = b.full
+        if keep && old[at + SOURCE] == u64(Source.Billows) {
+            puffsOf(old, at, mut look, mut puffs)
+            boxes = vector()
+            puffBoxes(puffs, look, mut boxes)
+            keep = touches(boxes, b)
+        }
+        if keep {
+            to = v.len
+            for i in at..at + old[at + LONG] { push(mut v, old[i]) }
+            put3(mut v, to + LOW, motionbounds.low(b))
+            put3(mut v, to + HIGH, motionbounds.high(b))
+        }
+        at = at + old[at + LONG]
+    }
+}
+
+fn withBudget(mut v: vector, b: Budget) {
+    at = 0
+    while at < v.len {
+        putBudget(mut v, at, b)
+        at = at + v[at + LONG]
+    }
+}
+
+fn withMedium(mut v: vector, medium: u64[]) {
+    at = 0
+    while at < v.len {
+        for i in 0..MEDIUM_WORDS { v[at + MEDIUM + i] = medium[i] }
+        at = at + v[at + LONG]
+    }
+}
+
+fn merge(mut v: vector, other: vector) {
+    for x in other { push(mut v, x) }
+}
+
+fn count(v: vector) -> u64 {
+    n = 0
+    at = 0
+    while at < v.len {
+        n = n + 1
+        at = at + v[at + LONG]
+    }
+    return n
+}
+
+fn bounds(v: vector) -> motionbounds.Bounds {
+    all = motionbounds.empty()
+    at = 0
+    while at < v.len {
+        all = motionbounds.union(all, boxOf(v, at))
+        at = at + v[at + LONG]
+    }
+    return all
+}
+
+// Sizes --------------------------------------------------------------------------
+
+fn budgetOf(v: vector, at: u64) -> Budget {
+    return Budget(fromBits(v[at + CELL]), v[at + VOXELS], v[at + AXIS], Overflow(v[at + OVERFLOW]), v[at + LOCKED] != 0)
+}
+
+fn budgetProblem(b: Budget) -> string {
+    if !particlebillow.finite(b.cell) || b.cell <= 0.0 { return "a voxel budget needs a cell larger than zero" }
+    if b.axis == 0 { return "a voxel budget needs at least one cell along an axis" }
+    if b.voxels == 0 { return "a voxel budget needs at least one voxel" }
+    return ""
+}
+
+fn least(a: u64, b: u64) -> u64 {
+    if a < b { return a }
+    return b
+}
+
+fn axisCap(b: Budget) -> u64 {
+    return least(b.axis, materialvolume.maxSide)
+}
+
+fn gridCap(b: Budget) -> u64 {
+    return least(b.voxels, materialvolume.maxVoxels)
+}
+
+// Cells along a span, or zero when they do not fit.
+fn cells(low: f64, high: f64, cell: f64, cap: u64) -> u64 {
+    if !particlebillow.finite(cell) || cell <= 0.0 { return 0 }
+    span = high - low
+    if !particlebillow.finite(span) || span <= 0.0 { return 0 }
+    raw = span / cell
+    if !particlebillow.finite(raw) || raw > f64(cap) + LITTLE { return 0 }
+    n = u64(num.max(num.ceil(raw - LITTLE), 1.0))
+    if n > cap { return 0 }
+    return n
+}
+
+struct Dims {
+    x: u64
+    y: u64
+    z: u64
+    // Zero when the box does not fit.
+    all: u64
+}
+
+fn dims(b: motionbounds.Bounds, cell: f64, cap: u64) -> Dims {
+    x = cells(b.lx, b.hx, cell, cap)
+    y = cells(b.ly, b.hy, cell, cap)
+    z = cells(b.lz, b.hz, cell, cap)
+    return Dims(x, y, z, x * y * z)
+}
+
+// The least number above x that is a little larger.
+fn above(x: f64) -> f64 {
+    return fromBits(floatBits(x) + 1)
+}
+
+fn cubeRoot(x: f64) -> f64 {
+    return num.pow(x, 0.3333333333333333)
+}
+
+// The cell for one grid over a box: the one asked for, or the smallest larger
+// one that fits. Zero when the budget says to give up, and when nothing fits.
+fn resolve(b: Budget, box: motionbounds.Bounds) -> f64 {
+    axis = axisCap(b)
+    most = gridCap(b)
+    d = dims(box, b.cell, axis)
+    if d.all > 0 && d.all <= most { return b.cell }
+    if b.overflow == Overflow.Fail { return 0.0 }
+    s = motionbounds.size(box)
+    span = num.max(s.x, num.max(s.y, s.z))
+    byAxis = span / f64(axis)
+    cell = num.max(b.cell, num.max(byAxis, cubeRoot(s.x * s.y * s.z / f64(most))))
+    for i in 0..64 {
+        if !particlebillow.finite(cell) { return 0.0 }
+        d = dims(box, cell, axis)
+        next = 0.0
+        if d.all > 0 {
+            if d.all <= most { return cell }
+            ratio = f64(d.all) / f64(most)
+            active = 0
+            if d.x > 1 { active = active + 1 }
+            if d.y > 1 { active = active + 1 }
+            if d.z > 1 { active = active + 1 }
+            grow = ratio
+            if active == 2 { grow = sqrt(ratio) }
+            if active == 3 { grow = cubeRoot(ratio) }
+            next = cell * num.max(grow, 1.0005)
+        } else {
+            next = num.max(cell * 1.0005, byAxis * 1.0001)
+        }
+        if next > cell { cell = next } else { cell = above(cell) }
+    }
+    d = dims(box, span, axis)
+    if d.all > 0 && d.all <= most { return span }
+    return 0.0
+}
+
+// Grow a box to whole multiples of h.
+fn snapped(b: motionbounds.Bounds, h: f64) -> motionbounds.Bounds {
+    low = vec.V3(num.floor(b.lx / h + 1.0e-6), num.floor(b.ly / h + 1.0e-6), num.floor(b.lz / h + 1.0e-6))
+    high = vec.V3(num.max(num.ceil(b.hx / h - 1.0e-6), low.x + 1.0), num.max(num.ceil(b.hy / h - 1.0e-6), low.y + 1.0), num.max(num.ceil(b.hz / h - 1.0e-6), low.z + 1.0))
+    out = motionbounds.bounds(vec.mul(low, h), vec.mul(high, h))
+    if out.full { return out }
+    return b
+}
+
+// Cells along a span without a limit of one grid. Zero when absurd.
+fn manyCells(low: f64, high: f64, cell: f64) -> u64 {
+    raw = (high - low) / cell
+    if !particlebillow.finite(raw) || raw > f64(MOST_TILES * materialvolume.maxSide) { return 0 }
+    return u64(num.max(num.ceil(raw - LITTLE), 1.0))
+}
+
+// Cut an axis into spans of at most `side` cells, as pairs of doubles.
+fn split(low: f64, high: f64, cell: f64, side: u64, total: u64, locked: bool, mut out: vector) -> string {
+    clear(mut out)
+    n = (total + side - 1) / side
+    if locked {
+        if n > MOST_TILES { return "a volume needs more than 4096 tiles along one axis" }
+        first = num.floor(low / cell + 0.5)
+        for i in 0..n {
+            a = low
+            if i > 0 { a = (first + f64(i * side)) * cell }
+            b = high
+            if i + 1 < n { b = (first + f64(least((i + 1) * side, total))) * cell }
+            if !(a < b) || cells(a, b, cell, side) == 0 { return "a volume does not split into tiles" }
+            push(mut out, floatBits(a))
+            push(mut out, floatBits(b))
+        }
+        return ""
+    }
+    span = high - low
+    for turn in 0..8 {
+        if n > MOST_TILES { return "a volume needs more than 4096 tiles along one axis" }
+        clear(mut out)
+        good = true
+        for i in 0..n {
+            a = low
+            if i > 0 { a = low + span * (f64(i) / f64(n)) }
+            b = high
+            if i + 1 < n { b = low + span * (f64(i + 1) / f64(n)) }
+            if !(a < b) || cells(a, b, cell, side) == 0 { good = false }
+            push(mut out, floatBits(a))
+            push(mut out, floatBits(b))
+        }
+        if good { return "" }
+        n = n + 1
+    }
+    return "a volume does not split into tiles"
+}
+
+// Cut a box into tiles of the cell asked for: six doubles each, x fastest.
+fn tiles(b: Budget, box: motionbounds.Bounds, mut out: vector) -> string {
+    nx = manyCells(box.lx, box.hx, b.cell)
+    ny = manyCells(box.ly, box.hy, b.cell)
+    nz = manyCells(box.lz, box.hz, b.cell)
+    if nx == 0 || ny == 0 || nz == 0 { return "a volume has too many cells along one axis" }
+    cap = axisCap(b)
+    tx = least(nx, cap)
+    ty = least(ny, cap)
+    tz = least(nz, cap)
+    while tx * ty * tz > materialvolume.maxVoxels {
+        if tx >= ty && tx >= tz { tx = tx / 2 } else if ty >= tz { ty = ty / 2 } else { tz = tz / 2 }
+    }
+    xs = vector()
+    ys = vector()
+    zs = vector()
+    issue = split(box.lx, box.hx, b.cell, tx, nx, b.locked, mut xs)
+    if issue == "" { issue = split(box.ly, box.hy, b.cell, ty, ny, b.locked, mut ys) }
+    if issue == "" { issue = split(box.lz, box.hz, b.cell, tz, nz, b.locked, mut zs) }
+    if issue != "" { return issue }
+    if xs.len / 2 * (ys.len / 2) * (zs.len / 2) > MOST_TILES { return "a volume needs more than 4096 tiles" }
+    for k in 0..zs.len / 2 {
+        for j in 0..ys.len / 2 {
+            for i in 0..xs.len / 2 {
+                push(mut out, xs[i * 2])
+                push(mut out, ys[j * 2])
+                push(mut out, zs[k * 2])
+                push(mut out, xs[i * 2 + 1])
+                push(mut out, ys[j * 2 + 1])
+                push(mut out, zs[k * 2 + 1])
+            }
+        }
+    }
+    return ""
+}
+
+// Sampling ------------------------------------------------------------------------
+// A plan for slices of a field: sizes, corner, cell sizes, time, the nodes and
+// the program.
+
+const F_LOW = 2
+const F_STEP = 5
+const F_TIME = 8
+const F_NODE = 9
+const F_MASKED = 10
+const F_MASK = 11
+const F_CODE = 12
+
+// One slice across z. b holds the density so far, or nothing.
+fn sampled(a: u64[], b: u64[], z: u64, mut out: u64[], from: u64) {
+    f = vector(a.len)
+    for i in F_CODE..a.len { push(mut f, a[i]) }
+    t = i64(a[F_TIME])
+    nx = a[0]
+    pz = fromBits(a[F_LOW + 2]) + (f64(z) + 0.5) * fromBits(a[F_STEP + 2])
+    for y in 0..a[1] {
+        py = fromBits(a[F_LOW + 1]) + (f64(y) + 0.5) * fromBits(a[F_STEP + 1])
+        for x in 0..nx {
+            p = vec.V3(fromBits(a[F_LOW]) + (f64(x) + 0.5) * fromBits(a[F_STEP]), py, pz)
+            d = 0.0
+            if b.len > 0 {
+                d = fromBits(b[particlebillow.GRID_HEAD + (z * a[1] + y) * nx + x])
+            } else {
+                d = motionfield.limit(motionfield.at(f, a[F_NODE], p, t), 0.0, 1.0)
+            }
+            if d > 0.0 && a[F_MASKED] != 0 { d = d * motionfield.limit(motionfield.at(f, a[F_MASK], p, t), 0.0, 1.0) }
+            out[from + y * nx + x] = floatBits(d)
+        }
+    }
+}
+
+fn samplePlan(b: motionbounds.Bounds, d: Dims, f: vector, t: i64, node: u64, isMasked: bool, mask: u64) -> u64[] {
+    a = array(F_CODE + f.len)
+    a[0] = d.x
+    a[1] = d.y
+    vec.store(mut a, F_LOW, motionbounds.low(b))
+    vec.store(mut a, F_STEP, vec.V3((b.hx - b.lx) / f64(d.x), (b.hy - b.ly) / f64(d.y), (b.hz - b.lz) / f64(d.z)))
+    a[F_TIME] = u64(t)
+    a[F_NODE] = node
+    if isMasked { a[F_MASKED] = 1 }
+    a[F_MASK] = mask
+    for i in 0..f.len { a[F_CODE + i] = f[i] }
+    return move a
+}
+
+fn live(g: u64[]) -> bool {
+    for i in particlebillow.GRID_HEAD..g.len { if fromBits(g[i]) >= LEAST { return true } }
+    return false
+}
+
+// Baking ----------------------------------------------------------------------------
+// The header of the parts is a report, and then each part is a map number, a
+// box, its cells along each axis and its medium.
+
+const COARSENED = 0
+// The largest cell in metres.
+const LARGEST = 1
+const TILES = 2
+const TOTAL = 3
+// The map of the shared single voxel, or zero.
+const UNIT = 4
+const ACTIVE = 5
+const REPORT = 8
+
+const P_MAP = 0
+const P_LOW = 1
+const P_HIGH = 4
+const P_CELLS = 7
+const P_MEDIUM = 10
+const PART = 24
+
+fn glows(v: vector, at: u64) -> bool {
+    for i in 0..3 { if fromBits(v[at + MEDIUM + materialvolume.emission + i]) > 0.0 { return true } }
+    return false
+}
+
+fn addPart(mut parts: vector, v: vector, at: u64, map: u64, b: motionbounds.Bounds, d: Dims) {
+    push(mut parts, map)
+    vec.append(mut parts, motionbounds.low(b))
+    vec.append(mut parts, motionbounds.high(b))
+    push(mut parts, d.x)
+    push(mut parts, d.y)
+    push(mut parts, d.z)
+    for i in 0..MEDIUM_WORDS { push(mut parts, v[at + MEDIUM + i]) }
+    parts[TILES] = parts[TILES] + 1
+}
+
+fn full(parts: vector) -> string {
+    if parts[ACTIVE] >= MOST_ACTIVE { return "a frame has at most 64 baked volumes" }
+    return ""
+}
+
+// Store a one-channel Grid as a volume of the scene, without a copy between.
+fn commit(mut maps: vector, mut parts: vector, v: vector, at: u64, g: u64[], b: motionbounds.Bounds, cell: f64) -> string {
+    issue = full(parts)
+    if issue != "" { return issue }
+    parts[ACTIVE] = parts[ACTIVE] + 1
+    n = material.reserve(mut maps)
+    maps[n] = maps[n] + material.volumeFlag
+    for i in 0..particlebillow.GRID_HEAD {
+        if i == 3 { push(mut maps, 4) } else { push(mut maps, g[i]) }
+    }
+    one = floatBits(1.0)
+    glow = floatBits(0.0)
+    if glows(v, at) { glow = one }
+    for i in particlebillow.GRID_HEAD..g.len {
+        push(mut maps, one)
+        push(mut maps, one)
+        push(mut maps, glow)
+        push(mut maps, g[i])
+    }
+    d = Dims(g[0], g[1], g[2], g[0] * g[1] * g[2])
+    addPart(mut parts, v, at, n, b, d)
+    parts[TOTAL] = parts[TOTAL] + d.all
+    parts[LARGEST] = floatBits(num.max(fromBits(parts[LARGEST]), cell))
+    return ""
+}
+
+fn even(mut maps: vector, mut parts: vector, v: vector, at: u64) -> string {
+    if parts[UNIT] == 0 {
+        issue = full(parts)
+        if issue != "" { return issue }
+        parts[ACTIVE] = parts[ACTIVE] + 1
+        one = materialvolume.make(1, 1, 1)
+        for i in materialvolume.head..one.len { one[i] = floatBits(1.0) }
+        parts[UNIT] = materialvolume.add(mut maps, one)
+        parts[TOTAL] = parts[TOTAL] + 1
+    }
+    map = parts[UNIT]
+    addPart(mut parts, v, at, map, boxOf(v, at), Dims(1, 1, 1, 1))
+    return ""
+}
+
+// The density of one box of cells: a field, or puffs under their mask.
+fn density(v: vector, at: u64, f: vector, t: i64, box: motionbounds.Bounds, cell: f64, workers: u64) -> u64[] {
+    low = motionbounds.low(box)
+    high = motionbounds.high(box)
+    isMasked = v[at + MASKED] != 0
+    if v[at + SOURCE] == u64(Source.Billows) {
+        look = array(particlebillow.LOOK)
+        puffs = vector()
+        puffsOf(v, at, mut look, mut puffs)
+        g = particlebillow.fit(puffs, low, high, cell, look, workers)
+        if !isMasked { return move g }
+        a = samplePlan(box, Dims(g[0], g[1], g[2], 1), f, t, 0, true, v[at + MASK])
+        out = particlebillow.grid(g[0], g[1], g[2], 1, cell, low)
+        particlework.spread(a, g, g[2], g[0] * g[1], workers, sampled, mut out, particlebillow.GRID_HEAD)
+        return move out
+    }
+    d = dims(box, cell, materialvolume.maxSide)
+    node = v[at + DENSITY]
+    if v[at + SOURCE] == u64(Source.Homogeneous) {
+        // The mask alone is the density.
+        node = v[at + MASK]
+        isMasked = false
+    }
+    a = samplePlan(box, d, f, t, node, isMasked, v[at + MASK])
+    out = particlebillow.grid(d.x, d.y, d.z, 1, cell, low)
+    none = array(0)
+    lanes = workers
+    if d.all < 4096 { lanes = 1 }
+    particlework.spread(a, none, d.z, d.x * d.y, lanes, sampled, mut out, particlebillow.GRID_HEAD)
+    return move out
+}
+
+fn bakeBox(v: vector, at: u64, f: vector, t: i64, workers: u64, mut maps: vector, mut parts: vector) -> string {
+    if v[at + SOURCE] == u64(Source.Homogeneous) && v[at + MASKED] == 0 { return even(mut maps, mut parts, v, at) }
+    b = budgetOf(v, at)
+    issue = budgetProblem(b)
+    if issue != "" { return issue }
+    box = boxOf(v, at)
+    if b.locked { box = snapped(box, b.cell) }
+    if b.overflow != Overflow.Tile {
+        cell = resolve(b, box)
+        if cell == 0.0 { return "a volume does not fit its voxel budget" }
+        g = density(v, at, f, t, box, cell, workers)
+        // Puffs without a mask count even when nothing of them shows.
+        if (v[at + SOURCE] != u64(Source.Billows) || v[at + MASKED] != 0) && !live(g) { return "" }
+        if cell > b.cell { parts[COARSENED] = 1 }
+        return commit(mut maps, mut parts, v, at, g, box, cell)
+    }
+    list = vector()
+    issue = tiles(b, box, mut list)
+    if issue != "" { return issue }
+    plain = v[at + SOURCE] == u64(Source.Billows) && v[at + MASKED] == 0
+    boxes = vector()
+    if v[at + SOURCE] == u64(Source.Billows) {
+        look = array(particlebillow.LOOK)
+        puffs = vector()
+        puffsOf(v, at, mut look, mut puffs)
+        puffBoxes(puffs, look, mut boxes)
+    }
+    used = 0
+    for i in 0..list.len / 6 {
+        tile = motionbounds.bounds(get3(list, i * 6), get3(list, i * 6 + 3))
+        if v[at + SOURCE] != u64(Source.Billows) || touches(boxes, tile) {
+            d = dims(tile, b.cell, axisCap(b))
+            if d.all == 0 { return "a tile of a volume is too large" }
+            if plain && d.all > b.voxels - used { return "the tiles of a volume exceed its voxel budget" }
+            g = density(v, at, f, t, tile, b.cell, workers)
+            if plain || live(g) {
+                if d.all > b.voxels - used { return "the tiles of a volume exceed its voxel budget" }
+                used = used + d.all
+                issue = commit(mut maps, mut parts, v, at, g, tile, b.cell)
+                if issue != "" { return issue }
+            }
+        }
+    }
+    return ""
+}
+
+// Bake every box at the time t into the maps of a scene. Returns "" or why it
+// failed, and then the maps are as they were. Boxes with nothing in them add
+// no map and no part.
+fn bake(v: vector, f: vector, t: i64, workers: u64, mut maps: vector, mut parts: vector) -> string {
+    clear(mut parts)
+    for i in 0..REPORT { push(mut parts, 0) }
+    before = maps.len
+    old = 0
+    if before > 0 { old = maps[0] }
+    at = 0
+    while at < v.len {
+        issue = bakeBox(v, at, f, t, workers, mut maps, mut parts)
+        if issue != "" {
+            if before > 0 {
+                for i in old + 1..maps[0] + 1 { maps[i] = 0 }
+                maps[0] = old
+            }
+            while maps.len > before { pop(mut maps) }
+            clear(mut parts)
+            for i in 0..REPORT { push(mut parts, 0) }
+            return issue
+        }
+        at = at + v[at + LONG]
+    }
+    return ""
+}
+
+fn partCount(parts: vector) -> u64 {
+    return (parts.len - REPORT) / PART
+}
+
+fn partBox(parts: vector, i: u64) -> motionbounds.Bounds {
+    at = REPORT + i * PART
+    return motionbounds.bounds(get3(parts, at + P_LOW), get3(parts, at + P_HIGH))
+}
+
+fn partsBounds(parts: vector) -> motionbounds.Bounds {
+    all = motionbounds.empty()
+    for i in 0..partCount(parts) { all = motionbounds.union(all, partBox(parts, i)) }
+    return all
+}
+
+// The material of the box of a part: open air with a medium inside.
+fn materialOf(parts: vector, i: u64) -> u64[] {
+    at = REPORT + i * PART
+    m = material.spec()
+    m[material.ior] = floatBits(1.0)
+    m[material.transmission] = floatBits(1.0)
+    medium = array(MEDIUM_WORDS)
+    for k in 0..MEDIUM_WORDS { medium[k] = parts[at + P_MEDIUM + k] }
+    materialvolume.apply(mut m, medium, parts[at + P_MAP], get3(parts, at + P_LOW), get3(parts, at + P_HIGH))
+    return move m
+}
+
+// The box of a part as a mesh.
+fn hull(parts: vector, i: u64) -> u64[] {
+    b = partBox(parts, i)
+    m = mesh.box(motionbounds.size(b))
+    to = mesh.at(motionbounds.center(b))
+    mesh.transform(mut m, to)
+    return move m
+}
+
+// Draw the parts in a scene. The volumes were baked into its row of maps.
+fn show(mut d: vectors, parts: vector, xf: u64[]) {
+    for i in 0..partCount(parts) {
+        look = materialOf(parts, i)
+        id = worldwide.surface(mut d, look)
+        box = hull(parts, i)
+        worldwide.place(mut d, box, xf, id)
+    }
+}

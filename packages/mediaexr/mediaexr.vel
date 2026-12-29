@@ -1,0 +1,335 @@
+// EXR sequences in linear light as the base of a film. Ported from Bloodshot's
+// src/exr_plate_core.h, src/host/io/exr_plate.blood and src/stage/exr_plate.blood.
+//
+//     shot = mediaexr.pattern("render/beauty_%06d.exr", 1, 120, "beauty")?
+//     mediaexr.present(mut c, shot, shot.frames - 1, -0.5)
+import exr
+import host
+import num
+
+enum Kind { Still, Pattern, List }
+
+// Opening one reads no file. `spec` is a path, a pattern or one path per line.
+struct Sequence {
+    kind: Kind
+    spec: string
+    origin: i64
+    frames: u64
+    layer: string
+}
+
+fn anyOf(c: u64, set: string) -> bool {
+    for i in 0..set.len { if set[i] == c { return true } }
+    return false
+}
+
+fn piece(s: string, from: u64, to: u64) -> string {
+    if from >= to { return "" }
+    cut = slice(s, from, to)
+    return cut.value
+}
+
+// ---- Patterns ----
+
+fn spread(c: string, n: u64) -> string {
+    s = ""
+    for i in 0..n { s = s + c }
+    return s
+}
+
+fn based(n: u64, base: u64, high: bool) -> string {
+    digits = "0123456789abcdef"
+    if high { digits = "0123456789ABCDEF" }
+    left = n
+    s = ""
+    while left > 0 {
+        s = piece(digits, left % base, left % base + 1) + s
+        left = left / base
+    }
+    if s == "" { return "0" }
+    return s
+}
+
+// One integer the way printf writes it. `from` is the first character after the
+// percent sign and `at` the conversion.
+fn printed(spec: string, from: u64, at: u64, v: i64) -> string {
+    i = from
+    left = false
+    plus = false
+    space = false
+    zero = false
+    sharp = false
+    while anyOf(spec[i], "-+ 0#") {
+        if spec[i] == '-' { left = true }
+        if spec[i] == '+' { plus = true }
+        if spec[i] == ' ' { space = true }
+        if spec[i] == '0' { zero = true }
+        if spec[i] == '#' { sharp = true }
+        i = i + 1
+    }
+    width = 0
+    while spec[i] >= '0' && spec[i] <= '9' {
+        width = width * 10 + spec[i] - '0'
+        i = i + 1
+    }
+    exact = spec[i] == '.'
+    least = 1
+    if exact {
+        least = 0
+        i = i + 1
+        while spec[i] >= '0' && spec[i] <= '9' {
+            least = least * 10 + spec[i] - '0'
+            i = i + 1
+        }
+    }
+    conversion = spec[at]
+    base = 10
+    if conversion == 'o' { base = 8 }
+    if conversion == 'x' || conversion == 'X' { base = 16 }
+    size = u64(v)
+    head = ""
+    if conversion == 'd' || conversion == 'i' {
+        if v < 0 {
+            size = 0 - u64(v)
+            head = "-"
+        } else if plus { head = "+" } else if space { head = " " }
+    }
+    digits = based(size, base, conversion == 'X')
+    if size == 0 && least == 0 { digits = "" }
+    if digits.len < least { digits = spread("0", least - digits.len) + digits }
+    if sharp && base == 8 && (digits == "" || digits[0] != '0') { digits = "0" + digits }
+    if sharp && base == 16 && size != 0 {
+        head = "0x"
+        if conversion == 'X' { head = "0X" }
+    }
+    used = head.len + digits.len
+    if used >= width { return head + digits }
+    if left { return head + digits + spread(" ", width - used) }
+    if zero && !exact { return head + spread("0", width - used) + digits }
+    return spread(" ", width - used) + head + digits
+}
+
+// Where the only percent conversion of a pattern starts and ends, or the length
+// of the pattern twice when it has none.
+fn conversion(spec: string, end: bool) -> Result<u64> {
+    at = spec.len
+    i = 0
+    while i < spec.len {
+        if spec[i] == '%' {
+            if i + 1 < spec.len && spec[i + 1] == '%' { i = i + 1 } else {
+                if at != spec.len { return failure("the EXR pattern has several % conversions") }
+                at = i
+            }
+        }
+        i = i + 1
+    }
+    if at == spec.len { return failure("the EXR pattern has no frame number") }
+    if !end { return success(at) }
+    i = at + 1
+    while i < spec.len && anyOf(spec[i], "-+ 0#") { i = i + 1 }
+    first = i
+    while i < spec.len && spec[i] >= '0' && spec[i] <= '9' { i = i + 1 }
+    if i - first > 3 { return failure("the EXR pattern is too wide") }
+    if i < spec.len && spec[i] == '.' {
+        i = i + 1
+        first = i
+        while i < spec.len && spec[i] >= '0' && spec[i] <= '9' { i = i + 1 }
+        if i - first > 3 { return failure("the EXR pattern is too wide") }
+    }
+    if i < spec.len && anyOf(spec[i], "hljztL") {
+        i = i + 1
+        if i < spec.len && spec[i] == spec[i - 1] && (spec[i] == 'h' || spec[i] == 'l') { i = i + 1 }
+    }
+    if i >= spec.len || !anyOf(spec[i], "diuoxX") { return failure("the EXR pattern conversion must be an integer") }
+    return success(i)
+}
+
+// The text around a conversion, where two percent signs stand for one.
+fn plain(s: string) -> string {
+    out = ""
+    from = 0
+    for i in 1..s.len {
+        if s[i] == '%' && s[i - 1] == '%' && i > from {
+            out = out + piece(s, from, i)
+            from = i + 1
+        }
+    }
+    return out + piece(s, from, s.len)
+}
+
+// The file of frame number `v`: one printf conversion, or one run of up to
+// twelve # signs that stand for digits.
+fn numbered(spec: string, v: i64) -> Result {
+    if anyOf('%', spec) {
+        at = conversion(spec, false)?
+        end = conversion(spec, true)?
+        if v < 0 && !anyOf(spec[end], "di") { return failure("an unsigned EXR pattern takes no frame below zero") }
+        return success(plain(piece(spec, 0, at)) + printed(spec, at + 1, end, v) + plain(piece(spec, end + 1, spec.len)))
+    }
+    at = 0
+    run = 0
+    for i in 0..spec.len {
+        if spec[i] == '#' {
+            if run > 0 && at + run != i { return failure("the EXR pattern has several runs of #") }
+            if run == 0 { at = i }
+            run = run + 1
+        }
+    }
+    if run == 0 || run > 12 { return failure("the EXR pattern takes one to twelve # signs or one % conversion") }
+    size = u64(v)
+    sign = ""
+    if v < 0 {
+        size = 0 - size
+        sign = "-"
+    }
+    digits = text(size)
+    if digits.len < run { digits = spread("0", run - digits.len) + digits }
+    return success(piece(spec, 0, at) + sign + digits + piece(spec, at + run, spec.len))
+}
+
+// ---- Sequences ----
+
+fn layerOk(layer: string) -> bool {
+    if layer.len > 128 { return false }
+    for c in layer { if c < 32 || c > 126 { return false } }
+    return true
+}
+
+// One file that never changes with the frame.
+fn still(path: string, layer: string) -> Result<Sequence> {
+    if path == "" || !layerOk(layer) { return failure("an EXR still needs a path and a printable layer") }
+    return success(Sequence(Kind.Still, path, 0, 1, layer))
+}
+
+// `count` files. Picture 0 has the number `origin`.
+fn pattern(spec: string, origin: i64, count: u64, layer: string) -> Result<Sequence> {
+    if count == 0 || !layerOk(layer) { return failure("an EXR sequence needs at least one frame and a printable layer") }
+    numbered(spec, origin)?
+    return success(Sequence(Kind.Pattern, spec, origin, count, layer))
+}
+
+// One path per line, in the order of the pictures.
+fn list(paths: string, layer: string) -> Result<Sequence> {
+    if !layerOk(layer) { return failure("an EXR list needs a printable layer") }
+    count = 0
+    from = 0
+    for i in 0..paths.len + 1 {
+        ends = i == paths.len
+        if !ends { ends = paths[i] == '\n' }
+        if ends && !(i == paths.len && from == i && count > 0) {
+            if i == from { return failure("the EXR list has an empty line") }
+            count = count + 1
+        }
+        if ends { from = i + 1 }
+    }
+    return success(Sequence(Kind.List, paths, 0, count, layer))
+}
+
+fn line(paths: string, want: u64) -> string {
+    count = 0
+    from = 0
+    for i in 0..paths.len + 1 {
+        ends = i == paths.len
+        if !ends { ends = paths[i] == '\n' }
+        if ends {
+            if count == want {
+                end = i
+                if end > from && paths[end - 1] == '\r' { end = end - 1 }
+                return piece(paths, from, end)
+            }
+            count = count + 1
+            from = i + 1
+        }
+    }
+    return ""
+}
+
+fn fileOf(s: Sequence, picture: u64) -> Result {
+    if picture >= s.frames { return failure("EXR picture " + text(picture) + " is outside 0 to " + text(s.frames - 1)) }
+    match s.kind {
+        Still { return success(s.spec) }
+        Pattern { return numbered(s.spec, s.origin + i64(picture)) }
+        List { return success(line(s.spec, picture)) }
+    }
+}
+
+// The size of a picture, after a look at its colors.
+fn probe(s: Sequence, picture: u64) -> Result<exr.Info> {
+    path = fileOf(s, picture)?
+    if !host.exists(path) { return failure("the EXR " + path + " is missing") }
+    data = host.read(path)
+    exr.rec709(data, s.layer)?
+    return exr.probe(data, s.layer)
+}
+
+// One picture as a plate, 8 words and premultiplied RGBA. The process keeps the
+// last few, and reads a file again when it has changed.
+fn plate(s: Sequence, picture: u64) -> u64[] {
+    path = fileOf(s, picture)
+    if !path.ok { fail(path.error) }
+    key = array(8)
+    if host.hostIdentity(path.value, mut key) == 0 { fail("the EXR " + path.value + " is missing or not a regular file") }
+    layer = s.layer
+    mark = layer.len
+    for c in layer { mark = num.hash2(mark, c) }
+    key[7] = mark
+    held = host.hostShelfSize(key)
+    if held > 0 {
+        again = array(held)
+        if host.hostShelfTake(key, mut again) == 1 { return move again }
+    }
+    data = host.read(path.value)
+    good = exr.rec709(data, s.layer)
+    if !good.ok { fail(path.value + ": " + good.error) }
+    made = exr.load(path.value, s.layer, 960.0, 540.0)
+    host.hostShelfKeep(key, made)
+    return move made
+}
+
+// ---- Drawing ----
+
+fn sample(p: u64[], x: u64, y: u64, k: u64) -> f64 {
+    return fromBits(p[8 + (y * p[0] + x) * 4 + k])
+}
+
+fn clamped(x: f64, count: u64) -> u64 {
+    if !(x > 0.0) { return 0 }
+    n = u64(x)
+    if n >= count { return count - 1 }
+    return n
+}
+
+// Fill a canvas or a plate with a picture, stretched to its size with bilinear
+// samples, before anything else is drawn. `stops` brightens the colors and not
+// the alpha. A sample that is not a number turns black.
+fn present(mut c: u64[], s: Sequence, picture: u64, stops: f64) {
+    if !(stops >= -32.0) || !(stops <= 32.0) { fail("the exposure of an EXR must be between -32 and 32 stops") }
+    p = plate(s, picture)
+    gain = num.pow(2.0, stops)
+    channels = 3
+    if c[4] == 4 { channels = 4 }
+    same = p[0] == c[0] && p[1] == c[1]
+    for y in 0..c[1] {
+        fy = (f64(y) + 0.5) * f64(p[1]) / f64(c[1]) - 0.5
+        y0 = clamped(num.floor(fy), p[1])
+        y1 = clamped(num.floor(fy) + 1.0, p[1])
+        ty = fy - num.floor(fy)
+        for x in 0..c[0] {
+            fx = (f64(x) + 0.5) * f64(p[0]) / f64(c[0]) - 0.5
+            x0 = clamped(num.floor(fx), p[0])
+            x1 = clamped(num.floor(fx) + 1.0, p[0])
+            tx = fx - num.floor(fx)
+            for k in 0..channels {
+                v = 0.0
+                if same { v = sample(p, x, y, k) } else {
+                    top = sample(p, x0, y0, k) * (1.0 - tx) + sample(p, x1, y0, k) * tx
+                    low = sample(p, x0, y1, k) * (1.0 - tx) + sample(p, x1, y1, k) * tx
+                    v = top * (1.0 - ty) + low * ty
+                }
+                if v - v != 0.0 { v = 0.0 }
+                if k < 3 { v = v * gain }
+                c[8 + (y * c[0] + x) * channels + k] = floatBits(v)
+            }
+        }
+    }
+}

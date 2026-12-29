@@ -1,9 +1,11 @@
-"""The workers of film.movie must deliver every frame once and in order."""
+"""The workers of film.movie must deliver every frame once and in order, and print nothing twice."""
 import os
 import shutil
 import subprocess
 import sys
 
+with open(os.path.join(sys.argv[1], 'out.txt')) as out:
+    assert out.read().count('before the workers') == 1, 'a worker prints the text of its parent again'
 path = os.path.join(sys.argv[1], 'counted.mp4')
 assert os.path.getsize(path) > 0
 assert [n for n in os.listdir(sys.argv[1]) if n.startswith('counted.mp4')] == ['counted.mp4'], 'temporary files stay behind'

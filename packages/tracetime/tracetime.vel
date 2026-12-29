@@ -1,0 +1,663 @@
+// Pictures of a moving shot that share their light: earlier frames are followed
+// to where their surfaces are now and averaged, so noise falls without a wider
+// blur. Ports src/linux/trace/guide.c, history.c and project.c.
+//
+//   now = tracetime.record(w, open, close, o, 640, 360, jobs)
+//   mix = tracetime.start(now)
+//   older = tracetime.record(before, open1, close1, o1, 640, 360, jobs)
+//   tracetime.add(mut mix, w, now, before, older, o, jobs)  // the frame before, then
+//   tracetime.finish(mut c, mix)                            // the one before that
+//
+// A record holds one frame alone and never the average, so a film may keep the
+// records of a dozen frames and start anywhere. Both scenes must hold the same
+// objects in the same order; `add` answers false when the shot was cut.
+import bsdf
+import bsdfwide
+
+import light
+import material
+import num
+import trace
+import tracecrew
+import tracelamp
+import tracelens
+import traceplan
+import tracestack
+import tracesurface
+import traceskin
+import traceveil
+import tracewide
+import vec
+import worldcast
+import worldwide
+
+// ---- A record ----
+
+const wideAt = 0
+const highAt = 1
+const exposureAt = 2
+const bouncesAt = 3
+const gammaAt = 4
+const lensAt = 8
+const head = 24
+
+// Words of a pixel.
+const rawAt = 0          // Light, and its variance
+const normalAt = 4
+const tintAt = 7
+const localAt = 10       // The point in the frame of its object
+const depthAt = 13
+const roughAt = 14
+const secondAt = 15
+const idAt = 16          // Whole
+const kindAt = 17        // Whole
+const targetAt = 18      // Whole: what a mirror or glass shows, or `gap`
+const echoAt = 19        // Its point in its frame
+const shiftAt = 22       // How far glass moves the picture
+const seenAt = 25        // How much of the middle of a lamp arrives
+const fluxAt = 26        // Light of a fixed set of rays, to notice changes
+const span = 28
+
+const gap = 0xFFFFFFFF
+const diffuse = 0
+const mirror = 1
+const transmit = 2
+
+fn real(p: u64[], at: u64) -> f64 {
+    return fromBits(p[at])
+}
+
+fn put(mut p: u64[], at: u64, x: f64) {
+    p[at] = floatBits(x)
+}
+
+fn gray(x: f64) -> vec.V3 {
+    return vec.V3(x, x, x)
+}
+
+fn peak(c: vec.V3) -> f64 {
+    return num.max(c.x, num.max(c.y, c.z))
+}
+
+fn lumOf(c: vec.V3) -> f64 {
+    return trace.lum(c.x, c.y, c.z)
+}
+
+fn sq(x: f64) -> f64 {
+    return x * x
+}
+
+// The columns of the pose times a direction.
+fn columns(w: u64[], id: u64, d: vec.V3) -> vec.V3 {
+    return vec.V3(vec.dot(worldcast.poseAxis(w, id, 0, 0.5), d), vec.dot(worldcast.poseAxis(w, id, 1, 0.5), d), vec.dot(worldcast.poseAxis(w, id, 2, 0.5), d))
+}
+
+fn turned(w: u64[], id: u64, d: vec.V3) -> vec.V3 {
+    return vec.add(vec.add(vec.mul(worldcast.poseAxis(w, id, 0, 0.5), d.x), vec.mul(worldcast.poseAxis(w, id, 1, 0.5), d.y)), vec.mul(worldcast.poseAxis(w, id, 2, 0.5), d.z))
+}
+
+fn view(mut v: u64[], c: u64[], d: vec.V3, wide: f64, lens: bool) {
+    if lens {
+        for i in 0..9 { v[tracesurface.right + i] = c[tracelens.right + i] }
+    } else {
+        x = tracesurface.across(d)
+        vec.store(mut v, tracesurface.right, x)
+        vec.store(mut v, tracesurface.up, vec.cross(d, x))
+        vec.store(mut v, tracesurface.forward, d)
+    }
+    v[tracesurface.pixel] = floatBits(wide)
+    v[tracesurface.mapPixel] = floatBits(wide)
+}
+
+// ---- What each pixel shows, through a pinhole at half time ----
+
+// Follow the main ray through glass. A slab of thickness D moves the picture by
+// D / n, not by D.
+fn seeThrough(w: u64[], c: u64[], h0: worldcast.Hit, a0: vec.V3, d0: vec.V3, mut s: u64[], mut v: u64[], mut out: u64[], to: u64) {
+    h = h0
+    a = a0
+    d = d0
+    z = h0.t
+    step = 0
+    while step < 8 {
+        step = step + 1
+        look = worldcast.lookOf(w, h)
+        ior = real(w, look + material.ior)
+        if ior <= 1.0 {
+            for i in 0..3 { out[to + echoAt + i] = s[bsdfwide.local + i] }
+            out[to + targetAt] = h.object
+            x = vec.sub(vec.add(a0, vec.mul(d0, z)), vec.load(s, bsdfwide.point))
+            r = worldcast.inward(w, h0.object, x, x, 0.5)
+            vec.store(mut out, to + shiftAt, vec.V3(r.dx, r.dy, r.dz))
+            return
+        }
+        n = vec.load(s, bsdfwide.frame + 6)
+        g = vec.load(s, bsdfwide.geometric)
+        front = s[bsdfwide.front] != 0
+        eta = ior
+        if front { eta = 1.0 / ior }
+        ci = num.clamp01(0.0 - vec.dot(n, d))
+        k = 1.0 - eta * eta * (1.0 - ci * ci)
+        if k <= 0.0 { return }
+        a = traceskin.off(vec.load(s, bsdfwide.point), vec.mul(g, -1.0))
+        d = vec.unit(vec.add(vec.mul(d, eta), vec.mul(n, eta * ci - sqrt(k))))
+        h = worldcast.nearest(w, a, d, 1.0e30, worldwide.primary, 0.5)
+        if !h.found { return }
+        if front { z = z + h.t / ior } else { z = z + h.t }
+        put(mut out, to + secondAt, real(out, to + secondAt) + h.t)
+        view(mut v, c, d, 0.0, false)
+        tracesurface.read(mut s, w, h, a, d, 0.5, v, false)
+    }
+}
+
+// The same rays to the same places of the lamps in every frame. Only how their
+// light changes is used, never the light itself.
+fn probe(w: u64[], t: u64[], o: u64[], mut s: u64[], mut r: u64[], mut q: u64[], v: u64[], mut l: u64[], mut out: u64[], to: u64) {
+    if w[18] == 0 || peak(vec.load(s, bsdfwide.emission)) > 0.0 { return }
+    n = vec.load(s, bsdfwide.frame + 6)
+    dome = fromBits(t[light.tableDome])
+    x = vec.load(s, bsdfwide.point)
+    g = vec.load(s, bsdfwide.geometric)
+    p = traceskin.off(x, g)
+    none = gray(0.0)
+    tracelamp.propose(w, t, p, p, none, 0.5, 0.5, (1.0 + dome) * 0.5, mut l)
+    if real(l, light.densityAt) > 0.0 {
+        side = vec.dot(n, vec.load(l, light.wayAt))
+        from = p
+        good = side > 0.0
+        if side < 0.0 && real(s, bsdfwide.through) > 0.0 {
+            from = traceskin.off(x, vec.mul(g, -1.0))
+            tracelamp.propose(w, t, from, from, none, 0.5, 0.5, (1.0 + dome) * 0.5, mut l)
+            good = real(l, light.densityAt) > 0.0 && vec.dot(n, vec.load(l, light.wayAt)) < 0.0
+        }
+        if good {
+            skip = 0
+            if l[light.numberAt] != light.domeLight { skip = w[light.recordOf(w, l[light.numberAt]) + light.ignoreAt] }
+            a = traceveil.through(w, t, o, mut q, tracestack.size, mut r, v, from, vec.load(l, light.wayAt), real(l, light.farAt), 0.5, skip, 0)
+            put(mut out, to + seenAt, trace.lum(a.r, a.g, a.b))
+        }
+        if l[light.deltaAt] != 0 && w[18] == 1 { return }
+    }
+    // A narrow highlight could miss every ray.
+    if real(s, bsdfwide.glossPick) > 0.0 && real(s, bsdfwide.rough) < 0.32 { return }
+    places = array(4)
+    put(mut places, 0, 0.069431844)
+    put(mut places, 1, 0.330009478)
+    put(mut places, 2, 0.669990522)
+    put(mut places, 3, 0.930568156)
+    sum = 0.0
+    for j in 0..4 {
+        for i in 0..4 {
+            select = dome + (1.0 - dome) * ((f64((4 * j + i) * 7 % 16) + 0.5) / 16.0)
+            tracelamp.propose(w, t, p, p, none, fromBits(places[i]), fromBits(places[j]), select, mut l)
+            dense = real(l, light.densityAt)
+            if dense > 0.0 {
+                f = bsdfwide.eval(mut s, w, vec.load(l, light.wayAt))
+                k = 1.0
+                if l[light.numberAt] != light.domeLight { k = real(w, light.recordOf(w, l[light.numberAt]) + light.glossAt) }
+                c = vec.load(l, light.lightAt)
+                k = trace.lum(c.x * (f.dr + f.sr * k), c.y * (f.dg + f.sg * k), c.z * (f.db + f.sb * k)) / dense
+                if k > 0.0 { sum = sum + k * share(i) * share(j) }
+            }
+        }
+    }
+    put(mut out, to + fluxAt, sum)
+}
+
+fn share(i: u64) -> f64 {
+    if i == 0 || i == 3 { return 0.173927423 }
+    return 0.326072577
+}
+
+fn guide(w: u64[], t: u64[], lut: u64[], o: u64[], c: u64[], mut slot: u64[], jobs: u64) {
+    wide = o[traceplan.width]
+    high = o[traceplan.height]
+    s = array(bsdfwide.size)
+    r = array(bsdfwide.size)
+    q = array(tracestack.size * 2)
+    v = array(16)
+    l = array(tracelamp.lampSize)
+    crew = tracecrew.open(jobs, high)
+    n = tracecrew.count(crew, high)
+    part = array(n * wide * span)
+    for i in 0..n {
+        y = tracecrew.row(crew, i)
+        for x in 0..wide {
+            to = (i * wide + x) * span
+            e = tracelens.ray(o, c, f64(x) + 0.5, f64(y) + 0.5, 0.5, 0.0, 0.0)
+            a = vec.V3(e.ox, e.oy, e.oz)
+            d = vec.V3(e.dx, e.dy, e.dz)
+            h = worldcast.nearest(w, a, d, 1.0e30, worldwide.primary, 0.5)
+            part[to + targetAt] = gap
+            part[to + idAt] = gap
+            vec.store(mut part, to + tintAt, gray(1.0))
+            put(mut part, to + depthAt, 60000.0)
+            put(mut part, to + roughAt, -1.0)
+            if h.found {
+                look = worldcast.lookOf(w, h)
+                view(mut v, c, d, 2.0 * h.t * real(c, tracelens.slope) / f64(high), true)
+                tracesurface.read(mut s, w, h, a, d, 0.5, v, true)
+                part[to + idAt] = h.object
+                put(mut part, to + depthAt, h.t * vec.dot(d, vec.load(c, tracelens.forward)))
+                for j in 0..3 {
+                    part[to + normalAt + j] = s[bsdfwide.frame + 6 + j]
+                    part[to + localAt + j] = s[bsdfwide.local + j]
+                }
+                part[to + roughAt] = s[bsdfwide.rough]
+                water = real(s, bsdfwide.water) > 0.01
+                if real(w, look + material.ior) > 1.0 && real(w, look + material.transmission) > 0.5 {
+                    part[to + kindAt] = transmit
+                    part[to + roughAt] = 0
+                    seeThrough(w, c, h, a, d, mut s, mut v, mut part, to)
+                } else if water || real(s, bsdfwide.metal) > 0.25 && real(s, bsdfwide.rough) < 0.25 {
+                    part[to + kindAt] = mirror
+                    if water {
+                        m = vec.load(s, bsdfwide.geometric)
+                        if real(s, bsdfwide.coat) > 0.0 { m = vec.load(s, bsdfwide.coatFrame + 6) }
+                        vec.store(mut part, to + normalAt, m)
+                        part[to + roughAt] = 0
+                    }
+                    m = vec.load(part, to + normalAt)
+                    p = traceskin.off(vec.load(s, bsdfwide.point), vec.load(s, bsdfwide.geometric))
+                    m = vec.sub(d, vec.mul(m, 2.0 * vec.dot(d, m)))
+                    far = worldcast.nearest(w, p, m, 1.0e30, worldwide.indirect, 0.5)
+                    if far.found {
+                        put(mut part, to + secondAt, far.t)
+                        part[to + targetAt] = far.object
+                        b = worldcast.inward(w, far.object, vec.add(p, vec.mul(m, far.t)), m, 0.5)
+                        vec.store(mut part, to + echoAt, vec.V3(b.ox, b.oy, b.oz))
+                    }
+                } else {
+                    bsdfwide.setup(mut s, lut, w, vec.mul(d, -1.0))
+                    if peak(vec.load(s, bsdfwide.emission)) <= 0.0 {
+                        b2 = vec.mul(vec.load(s, bsdfwide.base), num.mix(real(s, bsdfwide.ao), 1.0, real(s, bsdfwide.metal)))
+                        k = real(s, bsdfwide.fuzz)
+                        if k > 0.0 { b2 = vec.mix(b2, vec.mul(vec.load(s, bsdfwide.fuzzTint), real(s, bsdfwide.ao)), num.clamp01(num.clamp01(k) * real(s, bsdfwide.fuzzTerms + 2))) }
+                        vec.store(mut part, to + tintAt, vec.V3(num.max(0.002, b2.x), num.max(0.002, b2.y), num.max(0.002, b2.z)))
+                    }
+                    probe(w, t, o, mut s, mut r, mut q, v, mut l, mut part, to)
+                }
+            }
+        }
+    }
+    tracecrew.close(crew, part, wide * span, high, mut slot, head)
+}
+
+// ---- Samples for each pixel ----
+
+fn polished(w: u64[], slot: u64[], at: u64) -> bool {
+    id = slot[at + idAt]
+    if id == gap { return false }
+    return real(w, lookAt(w, id) + material.metallic) > 0.75 && real(slot, at + roughAt) < 0.35
+}
+
+fn lookAt(w: u64[], id: u64) -> u64 {
+    return w[4] + w[w[14] + id * worldwide.objectSize + worldwide.objectMaterial] * w[10]
+}
+
+// More samples on silhouettes and polished bevels, fewer on matte surfaces. The
+// jittered samples have no say, which would bias how much of an edge shows.
+fn budget(w: u64[], o: u64[], slot: u64[], x: u64, y: u64) -> u64 {
+    wide = o[traceplan.width]
+    at = head + (y * wide + x) * span
+    n = o[traceplan.samples]
+    bright = polished(w, slot, at)
+    id = slot[at + idAt]
+    glass = false
+    if id != gap { glass = real(w, lookAt(w, id) + material.ior) > 1.0 }
+    if o[traceplan.matteSamples] > 0 && !bright && !glass && o[traceplan.matteSamples] < n { n = o[traceplan.matteSamples] }
+    if o[traceplan.edgeSamples] <= n { return n }
+    for i in 0..4 {
+        other = at
+        if i == 0 && x > 0 { other = at - span }
+        if i == 1 && x + 1 < wide { other = at + span }
+        if i == 2 && y > 0 { other = at - wide * span }
+        if i == 3 && y + 1 < o[traceplan.height] { other = at + wide * span }
+        d = vec.sub(vec.load(slot, at + normalAt), vec.load(slot, other + normalAt))
+        if slot[other + idAt] != id || bright && vec.dot(d, d) > 0.008 { return o[traceplan.edgeSamples] }
+    }
+    return n
+}
+
+// Render one frame by itself, with a tight blur and what later frames need.
+fn record(w: u64[], open: u64[], close: u64[], settings: u64[], wide: u64, high: u64, jobs: u64) -> u64[] {
+    if settings.len != traceplan.size { fail("the settings come from traceplan.plain") }
+    if settings[traceplan.denoise] < 1 || settings[traceplan.denoise] > 6 { fail("tracetime needs 1 to 6 passes of the denoiser") }
+    if !(real(settings, traceplan.steady) > 0.0 && real(settings, traceplan.steady) <= 8.0) { fail("traceplan.steady goes up to 8") }
+    set = array(traceplan.size)
+    for i in 0..traceplan.size { set[i] = settings[i] }
+    set[traceplan.past] = 1
+    o = tracewide.prepare(w, open, close, set, wide, high)
+    o[traceplan.splits] = 1
+    slot = array(head + wide * high * span)
+    slot[wideAt] = wide
+    slot[highAt] = high
+    slot[exposureAt] = o[traceplan.exposure]
+    slot[bouncesAt] = o[traceplan.bounces]
+    slot[gammaAt] = o[traceplan.steady]
+    c = array(tracelens.size)
+    tracelens.aim(o, 0.5, mut c)
+    for i in 0..tracelens.size { slot[lensAt + i] = c[i] }
+    lut = tracewide.shades(w)
+    t = tracewide.lights(w, o)
+    guide(w, t, lut, o, c, mut slot, jobs)
+    counts = array(wide * high)
+    for y in 0..high { for x in 0..wide { counts[y * wide + x] = budget(w, o, slot, x, y) } }
+    none = array(0)
+    film = tracewide.exposeWith(w, o, none, counts, 18, jobs)
+    blur(film, o, mut slot, jobs)
+    return move slot
+}
+
+// The passes of the denoiser over this frame alone, never over the average: that
+// could leak old light into a place that has just come into view.
+fn blur(film: u64[], settings: u64[], mut slot: u64[], jobs: u64) {
+    wide = slot[wideAt]
+    high = slot[highAt]
+    n = wide * high
+    o = array(traceplan.size)
+    for i in 0..traceplan.size { o[i] = settings[i] }
+    o[traceplan.samples] = 1         // No center pixel keeps its own light.
+    a = array(n * 18)
+    for i in 0..n {
+        at = head + i * span
+        for j in 0..8 { a[i * 18 + j] = film[i * 18 + j] }
+        for j in 0..6 { a[i * 18 + 8 + j] = slot[at + normalAt + j] }
+        a[i * 18 + 14] = slot[at + depthAt]
+        a[i * 18 + 15] = slot[at + roughAt]
+        id = slot[at + idAt]
+        seen = film[i * 18 + 17]
+        if real(slot, at + secondAt) <= 0.0 && seen < trace.mixed() { slot[at + secondAt] = film[i * 18 + 16] }
+        // Samples that disagree have no single surface to follow.
+        if seen == trace.mixed() || seen == trace.missed() && id != gap || id == gap && seen != trace.missed() || slot[at + kindAt] != transmit && seen != id && id != gap {
+            id = trace.mixed()
+            vec.store(mut a, i * 18 + 11, gray(1.0))
+        }
+        slot[at + idAt] = id
+        a[i * 18 + 16] = slot[at + secondAt]
+        a[i * 18 + 17] = id
+    }
+    for pass in 0..o[traceplan.denoise] {
+        crew = tracecrew.open(jobs, high)
+        many = tracecrew.count(crew, high)
+        part = array(many * wide * 8)
+        for i in 0..many {
+            y = tracecrew.row(crew, i)
+            for x in 0..wide {
+                to = (i * wide + x) * 8
+                p = (y * wide + x) * 18
+                if a[p + 17] == trace.mixed() { for j in 0..8 { part[to + j] = a[p + j] } } else { trace.refine(a, o, mut part, to, x, y, pass) }
+            }
+        }
+        next = array(n * 8)
+        tracecrew.close(crew, part, wide * 8, high, mut next, 0)
+        for i in 0..n { for j in 0..8 { a[i * 18 + j] = next[i * 8 + j] } }
+    }
+    for i in 0..n { for j in 0..4 { put(mut slot, head + i * span + j, real(a, i * 18 + j) + real(a, i * 18 + 4 + j)) } }
+}
+
+// ---- Following a surface back ----
+
+// The record of what one pixel looks for in the older frame.
+struct Aim {
+    x: f64
+    y: f64
+    depth: f64
+    nx: f64
+    ny: f64
+    nz: f64
+}
+
+struct Spot {
+    x: f64
+    y: f64
+}
+
+fn screen(o: u64[], slot: u64[], p: vec.V3) -> Spot {
+    c = array(tracelens.size)
+    for i in 0..tracelens.size { c[i] = slot[lensAt + i] }
+    at = tracelens.land(o, c, p, 0.0, 0.0)
+    if !(at.z > 0.0) { return Spot(-2.0, -2.0) }
+    return Spot(at.x - 0.5, at.y - 0.5)
+}
+
+fn priorNormal(w: u64[], before: u64[], now: u64[], at: u64) -> vec.V3 {
+    id = now[at + idAt]
+    return vec.unit(worldcast.normalOut(before, id, columns(w, id, vec.load(now, at + normalAt)), 0.5))
+}
+
+// Where a mirror or glass shows its picture in the older frame.
+fn virtual(before: u64[], now: u64[], at: u64, n: vec.V3) -> vec.V3 {
+    p = worldcast.outward(before, now[at + targetAt], vec.load(now, at + echoAt), 0.5)
+    id = now[at + idAt]
+    if now[at + kindAt] == transmit { return vec.add(p, turned(before, id, vec.load(now, at + shiftAt))) }
+    front = worldcast.outward(before, id, vec.load(now, at + localAt), 0.5)
+    return vec.sub(p, vec.mul(n, 2.0 * vec.dot(vec.sub(p, front), n)))
+}
+
+fn locate(w: u64[], before: u64[], now: u64[], old: u64[], o: u64[], x: u64, y: u64) -> Aim {
+    wide = now[wideAt]
+    high = now[highAt]
+    at = head + (y * wide + x) * span
+    n = priorNormal(w, before, now, at)
+    anchor = worldcast.outward(before, now[at + idAt], vec.load(now, at + localAt), 0.5)
+    depth = vec.dot(vec.load(old, lensAt + tracelens.forward), vec.sub(anchor, vec.load(old, lensAt + tracelens.eye)))
+    p = screen(o, old, anchor)
+    if now[at + kindAt] != diffuse {
+        if now[at + targetAt] != gap { p = screen(o, old, virtual(before, now, at, n)) } else {
+            // The main ray just missed. Borrow how the picture moves from the
+            // nearest pixel that shows something.
+            r = 1
+            while r <= 4 {
+                for j in 0..2 * r + 1 {
+                    for i in 0..2 * r + 1 {
+                        rim = i == 0 || j == 0 || i == 2 * r || j == 2 * r
+                        if r <= 4 && rim && x + i >= r && y + j >= r && x + i - r < wide && y + j - r < high {
+                            q = head + ((y + j - r) * wide + x + i - r) * span
+                            if now[q + kindAt] == now[at + kindAt] && now[q + targetAt] != gap && now[q + idAt] == now[at + idAt] && vec.dot(vec.load(now, q + normalAt), vec.load(now, at + normalAt)) >= 0.995 {
+                                s = screen(o, old, virtual(before, now, q, priorNormal(w, before, now, q)))
+                                p = Spot(s.x - f64(i) + f64(r), s.y - f64(j) + f64(r))
+                                r = 9
+                            }
+                        }
+                    }
+                }
+                r = r + 1
+            }
+        }
+    }
+    return Aim(p.x, p.y, depth, n.x, n.y, n.z)
+}
+
+// Whether the older pixel shows the same thing in the same light.
+fn same(before: u64[], now: u64[], old: u64[], at: u64, q: u64, a: Aim) -> bool {
+    if old[q + idAt] != now[at + idAt] || old[q + targetAt] != now[at + targetAt] || old[q + kindAt] != now[at + kindAt] { return false }
+    n = vec.load(old, q + normalAt)
+    if num.abs(real(old, q + roughAt) - real(now, at + roughAt)) > 0.08 || vec.dot(n, vec.V3(a.nx, a.ny, a.nz)) < 0.975 { return false }
+    if num.abs(real(old, q + seenAt) - real(now, at + seenAt)) > 0.12 { return false }
+    d = vec.sub(vec.load(old, q + tintAt), vec.load(now, at + tintAt))
+    if num.max(num.abs(d.x), num.max(num.abs(d.y), num.abs(d.z))) > 0.18 { return false }
+    size = real(old, lensAt + tracelens.slope) * 2.0 / f64(old[highAt])
+    if now[at + kindAt] == diffuse {
+        tilt = num.max(0.1, num.abs(vec.dot(n, vec.load(old, lensAt + tracelens.forward))))
+        return num.abs(a.depth - real(old, q + depthAt)) <= a.depth * (0.003 + 2.0 * size / tilt)
+    }
+    if now[at + targetAt] != gap {
+        d = turned(before, old[q + targetAt], vec.sub(vec.load(old, q + echoAt), vec.load(now, at + echoAt)))
+        far = (real(old, q + depthAt) + real(old, q + secondAt)) * size
+        return vec.dot(d, d) <= sq(4.0 * far)
+    }
+    return true
+}
+
+// Weight of tap i, from -1 to 2, for a place u behind the second one.
+fn catmull(i: u64, u: f64) -> f64 {
+    if i == 0 { return ((2.0 - u) * u - 1.0) * u * 0.5 }
+    if i == 1 { return ((3.0 * u - 5.0) * u * u + 2.0) * 0.5 }
+    if i == 2 { return ((4.0 - 3.0 * u) * u + 1.0) * u * 0.5 }
+    return (u - 1.0) * u * u * 0.5
+}
+
+// The light of the older frame at that place. The variance is negative where
+// too little of it shows the same surface.
+fn gather(before: u64[], now: u64[], old: u64[], at: u64, a: Aim) -> bsdf.Value {
+    none = bsdf.Value(0.0, 0.0, 0.0, -1.0, 0.0, 0.0, 0.0)
+    wide = now[wideAt]
+    high = now[highAt]
+    if !(a.x > -0.75 && a.x < f64(wide) - 0.25 && a.y > -0.75 && a.y < f64(high) - 0.25) { return none }
+    fx = num.floor(a.x)
+    fy = num.floor(a.y)
+    u = a.x - fx
+    v = a.y - fy
+    // One more than the pixel to the upper left, which may lie outside.
+    x = u64(fx + 1.0)
+    y = u64(fy + 1.0)
+    cubic = x > 1 && y > 1 && x + 1 < wide && y + 1 < high && now[at + kindAt] == diffuse
+    if cubic { for j in 0..4 { for i in 0..4 { if cubic { cubic = same(before, now, old, at, head + ((y + j - 2) * wide + x + i - 2) * span, a) } } } }
+    sum = gray(0.0)
+    spread = 0.0
+    mass = 0.0
+    tint = vec.load(now, at + tintAt)
+    for j in 0..4 {
+        for i in 0..4 {
+            k = 0.0
+            if cubic { k = catmull(i, u) * catmull(j, v) } else if i > 0 && i < 3 && j > 0 && j < 3 { k = num.mix(1.0 - u, u, f64(i - 1)) * num.mix(1.0 - v, v, f64(j - 1)) }
+            if k != 0.0 && x + i >= 2 && y + j >= 2 && x + i - 2 < wide && y + j - 2 < high {
+                q = head + ((y + j - 2) * wide + x + i - 2) * span
+                if cubic || same(before, now, old, at, q, a) {
+                    c = vec.load(old, q)
+                    b = vec.load(old, q + tintAt)
+                    scale = vec.V3(num.max(tint.x, 0.015) / num.max(b.x, 0.015), num.max(tint.y, 0.015) / num.max(b.y, 0.015), num.max(tint.z, 0.015) / num.max(b.z, 0.015))
+                    past = real(old, q + fluxAt)
+                    flux = real(now, at + fluxAt)
+                    if past > 0.00001 && flux > 0.0 {
+                        r = flux / past
+                        if r > 1.5 || r < 0.66667 { return none }
+                        direct = 1.0
+                        if now[bouncesAt] != 1 { direct = num.clamp01(past * real(old, exposureAt) / num.max(0.01, lumOf(c))) }
+                        scale = gray(num.mix(1.0, r, direct))
+                    }
+                    sum = vec.add(sum, vec.mul(vec.scale(c, scale), k))
+                    spread = spread + real(old, q + 3) * sq(k * lumOf(scale))
+                    mass = mass + k
+                }
+            }
+        }
+    }
+    if mass < 0.4 { return none }
+    return bsdf.Value(num.max(0.0, sum.x / mass), num.max(0.0, sum.y / mass), num.max(0.0, sum.z / mass), spread / mass / mass, 0.0, 0.0, 0.0)
+}
+
+// Keep old light within what the neighbors of the new pixel allow.
+fn within(now: u64[], x: u64, y: u64, c: bsdf.Value) -> vec.V3 {
+    wide = now[wideAt]
+    at = head + (y * wide + x) * span
+    sum = gray(0.0)
+    more = gray(0.0)
+    n = 0.0
+    for j in 0..3 {
+        for i in 0..3 {
+            if x + i >= 1 && y + j >= 1 && x + i - 1 < wide && y + j - 1 < now[highAt] {
+                q = head + ((y + j - 1) * wide + x + i - 1) * span
+                if now[q + idAt] == now[at + idAt] {
+                    v = vec.load(now, q)
+                    sum = vec.add(sum, v)
+                    more = vec.add(more, vec.scale(v, v))
+                    n = n + 1.0
+                }
+            }
+        }
+    }
+    extra = real(now, at + 3) + c.sr
+    gamma = real(now, gammaAt)
+    return vec.V3(clip(c.dr, sum.x / n, more.x / n, extra, gamma), clip(c.dg, sum.y / n, more.y / n, extra, gamma), clip(c.db, sum.z / n, more.z / n, extra, gamma))
+}
+
+fn clip(x: f64, mean: f64, square: f64, extra: f64, gamma: f64) -> f64 {
+    r = gamma * (sqrt(num.max(0.0, square - mean * mean + extra)) + 0.01 + 0.05 * mean)
+    return num.min(mean + r, num.max(mean - r, x))
+}
+
+// ---- The average ----
+
+// Light, variance and number of frames of each pixel, after width and height.
+// `mix[2]` turns to 1 at a cut.
+fn start(now: u64[]) -> u64[] {
+    n = now[wideAt] * now[highAt]
+    mix = array(8 + n * 5)
+    mix[0] = now[wideAt]
+    mix[1] = now[highAt]
+    for i in 0..n {
+        for j in 0..4 { mix[8 + i * 5 + j] = now[head + i * span + j] }
+        put(mut mix, 8 + i * 5 + 4, 1.0)
+    }
+    return move mix
+}
+
+fn agree(a: u64[], at: u64, b: u64[], to: u64, n: u64) -> bool {
+    for i in 0..n { if a[at + i] != b[to + i] { return false } }
+    return true
+}
+
+// Whether two scenes are one shot: the same things in the same light. Poses and
+// the sizes of lamps may change.
+fn continues(w: u64[], before: u64[], now: u64[], old: u64[]) -> bool {
+    if now[wideAt] != old[wideAt] || now[highAt] != old[highAt] || now[exposureAt] != old[exposureAt] || now[bouncesAt] != old[bouncesAt] { return false }
+    if w[5] != before[5] || w[10] != before[10] || w[13] != before[13] || w[15] != before[15] || w[18] != before[18] || w[26] != before[26] || w[28] != before[28] { return false }
+    if !agree(w, w[4], before, before[4], w[5] * w[10]) || !agree(w, w[17], before, before[17], w[18] * light.size) { return false }
+    if w[26] > 0 { if !agree(w, w[25], before, before[25], w[26] * worldwide.mistSize) { return false } }
+    if w[28] > 0 { if !agree(w, w[27], before, before[27], w[28] * worldwide.paneSize) { return false } }
+    if (w[24] == 0) != (before[24] == 0) || (w[29] == 0) != (before[29] == 0) { return false }
+    for i in 0..w[15] {
+        a = w[14] + i * worldwide.objectSize
+        b = before[14] + i * worldwide.objectSize
+        if w[a] != before[b] || w[a] == 2 || w[a + worldwide.objectMaterial] != before[b + worldwide.objectMaterial] || w[a + worldwide.objectMask] != before[b + worldwide.objectMask] { return false }
+    }
+    return true
+}
+
+// Add the next older frame. False at a cut, and nothing before it counts either.
+fn add(mut mix: u64[], w: u64[], now: u64[], before: u64[], old: u64[], settings: u64[], jobs: u64) -> bool {
+    if mix[2] != 0 { return false }
+    if !continues(w, before, now, old) {
+        mix[2] = 1
+        return false
+    }
+    wide = now[wideAt]
+    high = now[highAt]
+    o = array(traceplan.size)
+    for i in 0..traceplan.size { o[i] = settings[i] }
+    o[traceplan.width] = wide
+    o[traceplan.height] = high
+    crew = tracecrew.open(jobs, high)
+    n = tracecrew.count(crew, high)
+    part = array(n * wide * 5)
+    for i in 0..n {
+        y = tracecrew.row(crew, i)
+        for x in 0..wide {
+            at = head + (y * wide + x) * span
+            if now[at + idAt] < trace.mixed() {
+                a = locate(w, before, now, old, o, x, y)
+                c = gather(before, now, old, at, a)
+                if c.sr >= 0.0 {
+                    to = (i * wide + x) * 5
+                    vec.store(mut part, to, within(now, x, y, c))
+                    put(mut part, to + 3, c.sr)
+                    put(mut part, to + 4, 1.0)
+                }
+            }
+        }
+    }
+    more = array(wide * high * 5)
+    tracecrew.close(crew, part, wide * 5, high, mut more, 0)
+    for i in 0..more.len { put(mut mix, 8 + i, real(mix, 8 + i) + real(more, i)) }
+    return true
+}
+
+fn finish(mut c: u64[], mix: u64[]) {
+    if c[0] != mix[0] || c[1] != mix[1] { fail("the canvas has another size than the records") }
+    for i in 0..mix[0] * mix[1] {
+        n = real(mix, 8 + i * 5 + 4)
+        for j in 0..3 { put(mut c, 8 + i * 3 + j, num.clamp(real(mix, 8 + i * 5 + j) / n, 0.0, 65000.0)) }
+    }
+}

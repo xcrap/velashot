@@ -1,0 +1,434 @@
+// Sources of fire and smoke, their embers and electrical discharges, all as
+// plain data. Ports src/sim/pyro/plume3d.blood, ember3d.blood and
+// discharge3d.blood.
+//
+//   p = pyro.fire(vec.V3(0.0, 0.0, 0.0), 0.6, 3.0, 1.5)
+//   sparks = pyro.embers(p, 200, 1.2, 0.008)
+//
+// `pyrofire` runs a plume through its air and `pyroflame` turns the result into
+// light. Lengths are in scene units and times in seconds. The first pose of a
+// plume is at its age and the second one shutter later. Age is local to the
+// event, so a film can jump to any time.
+import mesh
+import meshops
+import num
+import organicgrowth
+import vec
+
+// Plumes --------------------------------------------------------------------
+
+const BASE = 0
+const VELOCITY = 3
+const RADIANCE = 6
+const RADIUS = 9
+// The hot life of the gas is height over the speed it rises with.
+const HEIGHT = 10
+const AGE = 11
+// Zero burns on, more is a pulse.
+const DURATION = 12
+// A push outwards in scene units per second, from 0 to 9.
+const BURST = 13
+// Breakup of a burst from a full ball at 0 to separate vents at 1.
+const BREAKUP = 14
+// Cells along the longest edge, from 24 to 176. Light has two samples a cell.
+const RESOLUTION = 15
+const SHUTTER = 16
+// Extinction per scene unit at a smoke density of 1.
+const SOOT = 17
+const TURBULENCE = 18
+const SEED = 19
+// How the smoke scatters. Upstream reads these on the GPU only.
+const ALBEDO = 20
+const GROUND = 23
+const ANISOTROPY = 26
+// The options of the GPU solver, bits of the constants below.
+const SOLVER = 27
+const RENDER = 28
+const CURL = 29
+const DROPLET = 30
+const SETTLING = 31
+const EXPANSION = 32
+const KELVIN = 33
+// A thread of ash that follows the plume: when it starts, for how long, how
+// wide, how dense, and for a vent how far it drops per unit of run.
+const TRAIL_START = 34
+const TRAIL_LAST = 35
+const TRAIL_RADIUS = 36
+const TRAIL_EXTINCTION = 37
+const TRAIL_SLOPE = 38
+const PLUME = 40
+
+const openBounds = 1
+const multigrid = 2
+const flowMap = 4
+const billowing = 8
+const scaleInvariant = 16
+const steamOnly = 32
+const coupled = 64
+const vapor = 128
+const impact = 256
+const advectReflect = 512
+const wavelets = 1024
+const combustion = 2048
+
+enum Render { SingleScatter, MipCone, MipSH, NullScatter, Hybrid, NeumannP1 }
+
+fn plume(base: vec.V3, radius: f64, height: f64, age: f64) -> u64[] {
+    p = array(PLUME)
+    vec.store(mut p, BASE, base)
+    vec.store(mut p, VELOCITY, vec.V3(0.0, 1.8, 0.0))
+    vec.store(mut p, RADIANCE, vec.V3(8.0, 8.0, 8.0))
+    p[RADIUS] = floatBits(radius)
+    p[HEIGHT] = floatBits(height)
+    p[AGE] = floatBits(age)
+    p[RESOLUTION] = 96
+    p[SOOT] = floatBits(0.65)
+    p[TURBULENCE] = floatBits(0.76)
+    vec.store(mut p, GROUND, vec.V3(0.14, 0.14, 0.14))
+    return move p
+}
+
+// Daylight desert dust, cold and pale.
+fn dust(base: vec.V3, radius: f64, height: f64, age: f64) -> u64[] {
+    p = plume(base, radius, height, age)
+    vec.store(mut p, VELOCITY, vec.V3(0.0, 2.4, 0.0))
+    vec.store(mut p, RADIANCE, vec.V3(0.0, 0.0, 0.0))
+    p[SOOT] = floatBits(1.8)
+    p[TURBULENCE] = floatBits(0.92)
+    vec.store(mut p, ALBEDO, vec.V3(0.88, 0.78, 0.62))
+    vec.store(mut p, GROUND, vec.V3(0.44, 0.34, 0.22))
+    p[ANISOTROPY] = floatBits(0.58)
+    p[SOLVER] = openBounds | multigrid | flowMap | billowing | scaleInvariant | steamOnly
+    p[RENDER] = u64(Render.MipSH)
+    p[CURL] = floatBits(2.2)
+    return move p
+}
+
+// A roaring fuel fire with dark rolling soot.
+fn fire(base: vec.V3, radius: f64, height: f64, age: f64) -> u64[] {
+    p = plume(base, radius, height, age)
+    vec.store(mut p, VELOCITY, vec.V3(0.0, 2.6, 0.0))
+    vec.store(mut p, RADIANCE, vec.V3(32.0, 32.0, 32.0))
+    p[SOOT] = floatBits(3.8)
+    p[TURBULENCE] = floatBits(0.90)
+    vec.store(mut p, ALBEDO, vec.V3(0.36, 0.28, 0.22))
+    vec.store(mut p, GROUND, vec.V3(0.08, 0.08, 0.09))
+    p[ANISOTROPY] = floatBits(0.42)
+    p[SOLVER] = openBounds | multigrid | flowMap | billowing | scaleInvariant | wavelets | combustion
+    p[RENDER] = u64(Render.MipSH)
+    p[CURL] = floatBits(1.65)
+    p[EXPANSION] = floatBits(0.75)
+    p[KELVIN] = floatBits(3400.0)
+    return move p
+}
+
+fn trail(mut p: u64[], start: f64, duration: f64, radius: f64, extinction: f64, slope: f64) {
+    p[TRAIL_START] = floatBits(start)
+    p[TRAIL_LAST] = floatBits(duration)
+    p[TRAIL_RADIUS] = floatBits(radius)
+    p[TRAIL_EXTINCTION] = floatBits(extinction)
+    p[TRAIL_SLOPE] = floatBits(slope)
+}
+
+fn within(p: u64[], at: u64, low: f64, high: f64) -> bool {
+    x = fromBits(p[at])
+    return x >= low && x <= high
+}
+
+// Why a plume cannot run, or "".
+fn problem(p: u64[]) -> string {
+    if p.len < PLUME { return "a plume has 40 words" }
+    for i in 0..RESOLUTION { if !mesh.finite(fromBits(p[i])) { return "a plume needs finite numbers" } }
+    if !(fromBits(p[RADIUS]) > 0.0) || !(fromBits(p[HEIGHT]) > 0.0) { return "a plume needs a positive radius and height" }
+    if !(fromBits(p[VELOCITY + 1]) > 0.0) { return "a plume has to rise" }
+    if p[RESOLUTION] < 24 || p[RESOLUTION] > 176 { return "the resolution of a plume is from 24 to 176" }
+    for i in 0..3 { if !(fromBits(p[RADIANCE + i]) >= 0.0) { return "the light of a plume cannot be negative" } }
+    if !within(p, SHUTTER, 0.0, 1.0) { return "the shutter of a plume is from 0 to 1 second" }
+    if !within(p, BURST, 0.0, 9.0) { return "the burst of a plume is from 0 to 9" }
+    if !within(p, TURBULENCE, 0.0, 1.0) { return "the turbulence of a plume is from 0 to 1" }
+    if !within(p, SOOT, 0.0, 65000.0) { return "the soot of a plume cannot be negative" }
+    for i in TRAIL_START..TRAIL_SLOPE + 1 { if !within(p, i, 0.0, 65000.0) { return "the trail of a plume cannot be negative" } }
+    return ""
+}
+
+// Curved streams from one burst, 12 doubles each and up to 32 of them. `reach`
+// is relative to the base and `bow` moves the middle of the arc. A stream emits
+// from `start` to `stop`, and the air carries what it threw from then on.
+const REACH = 0
+// Zero ends in a round head, one starts wide and pinches to a tip.
+const TAPER = 3
+const BOW = 4
+const JET_RADIUS = 8
+const START = 9
+const STOP = 10
+const GAIN = 11
+const JET = 12
+const MOST_JETS = 32
+
+fn jet(mut jets: vector, reach: vec.V3, bow: vec.V3, radius: f64, start: f64, stop: f64, gain: f64, taper: f64) {
+    if jets.len / JET >= MOST_JETS { fail("pyro: a burst has at most 32 streams") }
+    if !(radius > 0.0) || !(stop > start) || !(start >= 0.0) || !(gain >= 0.0) || !(taper >= 0.0 && taper <= 1.0) { fail("pyro: a stream needs a radius, a time to emit and a taper from 0 to 1") }
+    vec.append(mut jets, reach)
+    push(mut jets, floatBits(taper))
+    vec.append(mut jets, bow)
+    push(mut jets, 0)
+    push(mut jets, floatBits(radius))
+    push(mut jets, floatBits(start))
+    push(mut jets, floatBits(stop))
+    push(mut jets, floatBits(gain))
+}
+
+// Mist ----------------------------------------------------------------------
+//
+// A pocket of thin spray in a unit ball that a transform stretches and places.
+// This is only the description. The renderer works out its light. Without folds
+// the density is (1 - r^2)^2.
+const MIST_EXTINCTION = 0
+// The color a thick pocket returns under the light around it.
+const MIST_SOURCE = 3
+// How far the center moves during the shutter.
+const MIST_TRAVEL = 6
+const MIST_ROLL = 9
+const MIST_FOLDS = 10
+const MIST_SEED = 11
+const MIST = 12
+
+fn mist(extinction: vec.V3, source: vec.V3, travel: vec.V3, roll: f64, folds: f64, seed: u64) -> u64[] {
+    m = array(MIST)
+    vec.store(mut m, MIST_EXTINCTION, extinction)
+    vec.store(mut m, MIST_SOURCE, source)
+    vec.store(mut m, MIST_TRAVEL, travel)
+    m[MIST_ROLL] = floatBits(roll)
+    m[MIST_FOLDS] = floatBits(num.clamp01(folds))
+    m[MIST_SEED] = seed % 65536
+    return move m
+}
+
+// Embers --------------------------------------------------------------------
+
+// A light particle in a steady current. Drag carries it from its first speed
+// towards the speed of the gas, and a helix grows around its way.
+const ORIGIN = 0
+const LAUNCH = 3
+const CURRENT = 6
+const DRAG = 9
+const SPIRAL = 10
+const PHASE = 11
+const ANGULAR = 12
+const EMBER = 13
+
+fn ember(origin: vec.V3, velocity: vec.V3, current: vec.V3) -> u64[] {
+    e = array(EMBER)
+    vec.store(mut e, ORIGIN, origin)
+    vec.store(mut e, LAUNCH, velocity)
+    vec.store(mut e, CURRENT, current)
+    e[DRAG] = floatBits(3.0)
+    e[ANGULAR] = floatBits(6.0)
+    return move e
+}
+
+fn emberAt(e: u64[], age: f64) -> vec.V3 {
+    origin = vec.load(e, ORIGIN)
+    if age <= 0.0 { return origin }
+    x = fromBits(e[DRAG]) * age
+    rise = 1.0 - 0.5 * x
+    if x >= 0.001 { rise = (1.0 - num.exp(0.0 - x)) / x }
+    current = vec.load(e, CURRENT)
+    flow = vec.add(current, vec.mul(vec.sub(vec.load(e, LAUNCH), current), rise))
+    turn = fromBits(e[ANGULAR]) * age + fromBits(e[PHASE])
+    grown = 1.0 - num.exp(-3.0 * age)
+    eddy = vec.V3(num.cos(turn), 0.24 * num.sin(1.67 * turn), num.sin(turn))
+    return vec.add(vec.add(origin, vec.mul(flow, age)), vec.mul(eddy, fromBits(e[SPIRAL]) * grown * grown))
+}
+
+fn emberSpeed(e: u64[], age: f64) -> vec.V3 {
+    if age <= 0.0 { return vec.load(e, LAUNCH) }
+    from = num.max(0.0, age - 0.0005)
+    to = age + 0.0005
+    return vec.mul(vec.sub(emberAt(e, to), emberAt(e, from)), 1.0 / (to - from))
+}
+
+// Add an ember to the balls of a `meshops` cloud, blurred over the shutter and
+// stretched along its way.
+fn droplet(mut balls: vector, e: u64[], age: f64, shutter: f64, radius: f64, tint: vec.V3) -> bool {
+    half = 0.5 * num.max(0.0, shutter)
+    moved = vec.V3(0.0, 0.0, 0.0)
+    if half > 0.0 { moved = vec.sub(emberAt(e, age + half), emberAt(e, num.max(0.0, age - half))) }
+    v = emberSpeed(e, age)
+    speed = vec.length(v)
+    axis = vec.V3(0.0, 0.0, 0.0)
+    if speed > 0.0001 { axis = vec.mul(v, 1.0 / speed) }
+    return meshops.addDroplet(mut balls, emberAt(e, age), radius, moved, num.clamp(1.0 + 0.35 * speed, 1.0, 4.5), axis, tint)
+}
+
+fn emberHash(k: u64) -> f64 {
+    x = (k ^ (k >> 30)) * 0xbf58476d1ce4e5b9
+    y = (x ^ (x >> 27)) * 0x94d049bb133111eb
+    return f64((y ^ (y >> 31)) >> 40) / 16777216.0
+}
+
+// The glowing embers over a plume at its age, as a `meshops` cloud. Draw it with
+// a glowing material. The cloud is empty before the plume starts and when a
+// number leaves nothing to draw.
+fn embers(p: u64[], count: u64, life: f64, radius: f64) -> u64[] {
+    balls = vector()
+    age = fromBits(p[AGE])
+    if !(age > 0.0) || !(life > 0.0) || !(radius > 0.0) { return meshops.cloud(balls) }
+    v = vec.load(p, VELOCITY)
+    base = vec.load(p, BASE)
+    wide = fromBits(p[RADIUS])
+    rough = fromBits(p[TURBULENCE])
+    duration = fromBits(p[DURATION])
+    lift = num.max(v.y * 1.45, 0.8)
+    shutter = fromBits(p[SHUTTER])
+    if !(shutter > 0.0) { shutter = 1.0 / 120.0 }
+    seed = p[SEED] * 0x9e3779b97f4a7c15 + 0x517cc1b727220a95
+    e = array(EMBER)
+    for i in 0..count {
+        shifted = age - emberHash(seed + i * 17) * life
+        cycle = num.floor(num.max(0.0, shifted) / life)
+        own = shifted - cycle * life
+        born = age - own
+        u = num.clamp01(own / life)
+        fade = num.clamp01(u * 8.0) * (1.0 - u * u)
+        if shifted >= 0.0 && !(duration > 0.0 && born > duration) && fade > 0.04 {
+            id = seed + i * 131 + u64(cycle) * 0x2545f4914f6cdd1d
+            angle = emberHash(id + 1) * num.tau()
+            r = sqrt(emberHash(id + 2)) * wide * 0.95
+            ca = num.cos(angle)
+            sa = num.sin(angle)
+            vec.store(mut e, ORIGIN, vec.add(base, vec.V3(ca * r, emberHash(id + 3) * wide * 0.35, sa * r)))
+            out = (0.35 + 1.15 * emberHash(id + 4)) * (0.4 + rough)
+            vec.store(mut e, LAUNCH, vec.V3(ca * out + v.x * 0.5, lift * (0.55 + 0.95 * emberHash(id + 5)), sa * out + v.z * 0.5))
+            vec.store(mut e, CURRENT, vec.V3(v.x + (emberHash(id + 6) - 0.5) * 0.9 * rough, lift * (0.75 + 0.65 * emberHash(id + 7)), v.z + (emberHash(id + 8) - 0.5) * 0.9 * rough))
+            e[DRAG] = floatBits(1.8 + 2.4 * emberHash(id + 9))
+            e[SPIRAL] = floatBits(wide * (0.18 + 0.62 * emberHash(id + 10)) * (0.3 + rough))
+            e[PHASE] = floatBits(emberHash(id + 11) * num.tau())
+            e[ANGULAR] = floatBits(2.4 + 5.2 * emberHash(id + 12))
+            heat = 1.0 - u
+            tint = vec.V3(1.0, 0.18 + 0.68 * heat * heat, 0.02 + 0.38 * heat * heat * heat)
+            added = droplet(mut balls, e, own, shutter, radius * (0.55 + 0.75 * emberHash(id + 13)) * fade, tint)
+        }
+    }
+    return meshops.cloud(balls)
+}
+
+// Electrical discharges -----------------------------------------------------
+//
+// A branching channel between two contacts. The same seed strikes along the
+// same way again. Place the mesh with a glowing material.
+
+const SOURCE = 0
+const SINK = 3
+// How far the middle leaves the straight line. The contacts stay.
+const DEFLECT = 6
+const ARC_RADIUS = 9
+const ARC_SEED = 10
+// Sideways steps as a share of the distance between the contacts.
+const WANDER = 11
+const FORKS = 12
+// The part of the main channel that shows. Raise the end for a leader on its
+// way down and lower the start for a return stroke.
+const FROM = 13
+const TO = 14
+const DISCHARGE = 15
+
+fn discharge(source: vec.V3, sink: vec.V3, radius: f64, seed: u64) -> u64[] {
+    d = array(DISCHARGE)
+    vec.store(mut d, SOURCE, source)
+    vec.store(mut d, SINK, sink)
+    d[ARC_RADIUS] = floatBits(radius)
+    d[ARC_SEED] = seed
+    d[WANDER] = floatBits(0.128)
+    d[FORKS] = 7
+    d[TO] = floatBits(1.0)
+    return move d
+}
+
+fn arcRandom(k: u64) -> f64 {
+    return organicgrowth.unitHash(k ^ 913)
+}
+
+// The way of the charge in n parts, n + 1 points of three doubles. n is a power
+// of two up to 128. Finer parts keep the coarse points where they are.
+fn channel(d: u64[], n: u64) -> u64[] {
+    source = vec.load(d, SOURCE)
+    sink = vec.load(d, SINK)
+    delta = vec.sub(sink, source)
+    axis = vec.unit(delta)
+    north = vec.V3(0.0, 1.0, 0.0)
+    if num.abs(axis.y) > 0.988 { north = vec.V3(0.0, 0.0, 1.0) }
+    u = vec.unit(vec.cross(axis, north))
+    v = vec.cross(u, axis)
+    points = array((n + 1) * 3)
+    vec.store(mut points, 0, source)
+    vec.store(mut points, n * 3, sink)
+    stride = n
+    scale = fromBits(d[WANDER]) * vec.length(delta)
+    while stride > 1 {
+        step = stride / 2
+        for i in 0..n / stride {
+            j = stride * i + step
+            key = d[ARC_SEED] ^ j * 128 / n * 379
+            a = num.tau() * arcRandom(key)
+            r = scale * (0.33 + 0.82 * arcRandom(key ^ 91))
+            q = vec.mul(vec.add(vec.load(points, (j - step) * 3), vec.load(points, (j + step) * 3)), 0.5)
+            vec.store(mut points, j * 3, vec.add(vec.add(q, vec.mul(u, r * num.cos(a))), vec.mul(v, r * num.sin(a))))
+        }
+        stride = step
+        scale = scale * 0.599
+    }
+    bow = vec.load(d, DEFLECT)
+    for j in 1..n {
+        t = f64(j) / f64(n)
+        vec.store(mut points, j * 3, vec.add(vec.load(points, j * 3), vec.mul(bow, 4.0 * t * (1.0 - t))))
+    }
+    return move points
+}
+
+fn tube(mut verts: vector, mut tris: vector, points: u64[], radius: f64, taper: f64, start: f64, reach: f64) {
+    n = points.len / 3 - 1
+    wide = f64(n)
+    for j in 1..n + 1 {
+        low = num.clamp01(start * wide - f64(j - 1))
+        high = num.clamp01(reach * wide - f64(j - 1))
+        if high > low {
+            a = vec.load(points, (j - 1) * 3)
+            span = vec.sub(vec.load(points, j * 3), a)
+            p = vec.add(a, vec.mul(span, low))
+            q = vec.add(a, vec.mul(span, high))
+            dir = vec.unit(vec.sub(q, p))
+            r = radius * (1.0 - taper * f64(j - 1) / wide)
+            r1 = radius * (1.0 - taper * f64(j) / wide)
+            // Tubes run into each other at the joints.
+            if j > 1 && low <= 0.0 { p = vec.sub(p, vec.mul(dir, r * 0.784)) }
+            if j < n && high >= 1.0 { q = vec.add(q, vec.mul(dir, r1 * 0.784)) }
+            organicgrowth.pushShoot(mut verts, mut tris, p, q, r, r1, 1.0 - taper * 0.65, 5)
+        }
+    }
+}
+
+fn pushDischarge(mut verts: vector, mut tris: vector, d: u64[]) {
+    delta = vec.sub(vec.load(d, SINK), vec.load(d, SOURCE))
+    radius = fromBits(d[ARC_RADIUS])
+    span = vec.length(delta)
+    if span < 0.00000001 || !(radius > 0.0) { return }
+    path = channel(d, 128)
+    start = fromBits(d[FROM])
+    reach = fromBits(d[TO])
+    tube(mut verts, mut tris, path, radius, 0.27, start, reach)
+    for i in 0..d[FORKS] {
+        key = d[ARC_SEED] ^ (i + 1) * 72473
+        j = 12 + u64(101.0 * arcRandom(key))
+        t = f64(j) / 128.0
+        if t >= start && t < reach {
+            apart = vec.V3(arcRandom(key ^ 1) - 0.5, arcRandom(key ^ 2) - 0.5, arcRandom(key ^ 3) - 0.5)
+            rate = 0.066 + 0.208 * arcRandom(key ^ 4)
+            from = vec.load(path, j * 3)
+            twig = discharge(from, vec.add(vec.add(from, vec.mul(delta, rate)), vec.mul(apart, 1.72 * rate * span)), radius, key ^ 719)
+            twig[WANDER] = floatBits(fromBits(d[WANDER]) * 1.16)
+            fork = channel(twig, 32)
+            tube(mut verts, mut tris, fork, radius * (0.268 + 0.361 * arcRandom(key ^ 5)), 0.937, 0.0, (reach - t) / rate)
+        }
+    }
+}

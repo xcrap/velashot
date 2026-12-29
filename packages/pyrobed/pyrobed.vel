@@ -1,0 +1,256 @@
+// What stands in the air of a fire: meshes that block it and meshes that burn.
+// Ports src/linux/trace/fire/bed.c and leaf.c, and the size of the domain from
+// domain.c.
+//
+//   bed = pyrobed.start(p, low, high)
+//   pyrobed.stamp(mut bed, logs, xf, pyrobed.Surface.Timber)
+//   pyrobed.spread(mut bed, p)
+//   f = pyrofire.start(p, jets, bed, 4)
+//
+// A bed is a Grid with four channels: 1 where the air is blocked, the share of
+// timber, the share of leaves, and the time at which a front reaches the cell.
+// Its cells are not cubes, so words 8 to 10 hold their size along x, y and z.
+// Word 11 says whether something can burn and word 12 whether it is foliage.
+import mesh
+import num
+import pyro
+import pyronoise
+import vec
+
+// Obstacles block the flow. Timber and leaves differ in how fast a front runs,
+// how long they burn and how much air they let through. Foliage is a mesh of
+// `organicgrowth` leaves, which curl, dry and shrink as they burn.
+enum Surface { Off, Obstacle, Timber, Leaf, Foliage }
+
+const HEAD = 16
+const PITCH = 8
+const FUEL = 11
+const ASH = 12
+const NEVER = 3.0e38
+const SAMPLES = 768
+
+fn along(size: f64, scale: f64) -> u64 {
+    return u64(num.clamp(4.0 * num.ceil(size * scale * 0.25), 8.0, 176.0))
+}
+
+// Empty air between two corners, cut into cells for the plume.
+fn start(p: u64[], low: vec.V3, high: vec.V3) -> u64[] {
+    issue = pyro.problem(p)
+    if issue != "" { fail("pyro: " + issue) }
+    span = vec.sub(high, low)
+    if !(span.x > 0.0) || !(span.y > 0.0) || !(span.z > 0.0) || !mesh.finiteV(low) || !mesh.finiteV(high) { fail("pyro: a plume needs a box of air") }
+    scale = f64(p[pyro.RESOLUTION]) / num.max(span.x, num.max(span.y, span.z))
+    nx = along(span.x, scale)
+    ny = along(span.y, scale)
+    nz = along(span.z, scale)
+    bed = array(HEAD + nx * ny * nz * 4)
+    bed[0] = nx
+    bed[1] = ny
+    bed[2] = nz
+    bed[3] = 4
+    bed[4] = floatBits(span.y / f64(ny))
+    vec.store(mut bed, 5, low)
+    vec.store(mut bed, PITCH, vec.V3(span.x / f64(nx), span.y / f64(ny), span.z / f64(nz)))
+    return move bed
+}
+
+struct Air {
+    low: f64
+    lowY: f64
+    lowZ: f64
+    high: f64
+    highY: f64
+    highZ: f64
+}
+
+// The box that a vent needs, for a plume whose trail drops.
+fn ventBox(p: u64[]) -> Air {
+    base = vec.load(p, pyro.BASE)
+    d = vec.mul(vec.load(p, pyro.VELOCITY), 0.216)
+    height = fromBits(p[pyro.HEIGHT])
+    r = fromBits(p[pyro.TRAIL_RADIUS])
+    side = 0.336 * height + 9.0 * r
+    bottom = 0.58 * sqrt(d.x * d.x + d.z * d.z) * fromBits(p[pyro.TRAIL_SLOPE]) + 9.0 * r
+    top = height + 3.0 * r
+    cx = base.x + 0.58 * d.x
+    cz = base.z + 0.58 * d.z
+    hx = side + 0.58 * num.abs(d.x)
+    hz = side + 0.58 * num.abs(d.z)
+    return Air(cx - hx, base.y - bottom, cz - hz, cx + hx, base.y + top, cz + hz)
+}
+
+// Mark the cells of one triangle, given in cells.
+fn triangle(mut bed: u64[], a: vec.V3, b: vec.V3, c: vec.V3, kind: u64) {
+    u = vec.sub(b, a)
+    v = vec.sub(c, a)
+    area = 0.5 * vec.length(vec.cross(u, v))
+    if !(area > 0.0) { return }
+    nx = f64(bed[0])
+    ny = f64(bed[1])
+    nz = f64(bed[2])
+    low = mesh.lowest(a, mesh.lowest(b, c))
+    high = mesh.highest(a, mesh.highest(b, c))
+    if high.x < 0.0 || high.y < 0.0 || high.z < 0.0 || low.x >= nx || low.y >= ny || low.z >= nz { return }
+    reach = num.max(vec.length(vec.sub(u, v)), num.max(vec.length(u), vec.length(v)))
+    m = u64(num.clamp(num.ceil(1.76 * reach), 1.0, f64(SAMPLES)))
+    slot = 2
+    if kind < 3 { slot = kind - 1 }
+    weight = 2.0 * area / f64((m + 1) * (m + 2))
+    step = 1.0 / f64(m)
+    for i in 0..m + 1 {
+        for j in 0..m - i + 1 {
+            s = f64(i) * step
+            t = f64(j) * step
+            x = a.x + u.x * s + v.x * t
+            y = a.y + u.y * s + v.y * t
+            z = a.z + u.z * s + v.z * t
+            if x >= 0.0 && y >= 0.0 && z >= 0.0 && x < nx && y < ny && z < nz {
+                at = HEAD + ((u64(z) * bed[1] + u64(y)) * bed[0] + u64(x)) * 4 + slot
+                if kind == 1 { bed[at] = floatBits(1.0) } else { bed[at] = floatBits(num.min(1.0, fromBits(bed[at]) + weight)) }
+            }
+        }
+    }
+}
+
+// Put a mesh into the air.
+fn stamp(mut bed: u64[], m: u64[], xf: u64[], kind: Surface) {
+    k = u64(kind)
+    if k == 0 { return }
+    if k >= 2 { bed[FUEL] = 1 }
+    if k == 4 { bed[ASH] = 1 }
+    low = vec.load(bed, 5)
+    pitch = vec.load(bed, PITCH)
+    scale = vec.V3(1.0 / pitch.x, 1.0 / pitch.y, 1.0 / pitch.z)
+    for t in 0..m[1] {
+        a = vec.scale(vec.sub(mesh.point(xf, mesh.position(m, mesh.corner(m, t, 0))), low), scale)
+        b = vec.scale(vec.sub(mesh.point(xf, mesh.position(m, mesh.corner(m, t, 1))), low), scale)
+        c = vec.scale(vec.sub(mesh.point(xf, mesh.position(m, mesh.corner(m, t, 2))), low), scale)
+        triangle(mut bed, a, b, c, k)
+    }
+}
+
+// Block the air inside a turned box, such as a parked car. `pose` is a transform
+// with the axes of the box in its columns, `half` its half sizes before that.
+// Ports the still solid box of upstream's mac/pathtrace_fire_surface_mac.m. Cut
+// the same box out of the smoke with `pyrofield.exclude`.
+fn block(mut bed: u64[], pose: u64[], half: vec.V3) {
+    x = vec.load(pose, 0)
+    y = vec.load(pose, 3)
+    z = vec.load(pose, 6)
+    dx = vec.cross(y, z)
+    dy = vec.cross(z, x)
+    dz = vec.cross(x, y)
+    det = vec.dot(dx, x)
+    if det == 0.0 || !mesh.finite(det) { return }
+    low = vec.sub(vec.load(bed, 5), vec.load(pose, 9))
+    pitch = vec.load(bed, PITCH)
+    for i in 0..bed[0] * bed[1] * bed[2] {
+        p = vec.add(low, vec.scale(pitch, vec.V3(f64(i % bed[0]) + 0.5, f64(i / bed[0] % bed[1]) + 0.5, f64(i / (bed[0] * bed[1])) + 0.5)))
+        if num.abs(vec.dot(dx, p) / det) <= half.x && num.abs(vec.dot(dy, p) / det) <= half.y && num.abs(vec.dot(dz, p) / det) <= half.z { bed[HEAD + i * 4] = floatBits(1.0) }
+    }
+}
+
+// A heap of cells ordered by their time. `slot` is where a cell stands in it.
+fn earlier(mut bed: u64[], mut slot: u64[], mut queue: vector, id: u64, t: f64) {
+    at = HEAD + id * 4 + 3
+    if fromBits(bed[at]) <= t { return }
+    i = slot[id]
+    if i == 0 {
+        push(mut queue, id)
+        i = queue.len - 1
+    }
+    bed[at] = floatBits(t)
+    while i > 1 && fromBits(bed[HEAD + queue[i / 2] * 4 + 3]) > t {
+        up = queue[i / 2]
+        queue[i] = up
+        slot[up] = i
+        i = i / 2
+    }
+    queue[i] = id
+    slot[id] = i
+}
+
+fn first(bed: u64[], mut slot: u64[], mut queue: vector) -> u64 {
+    top = queue[1]
+    last = pop(mut queue)
+    slot[top] = 0
+    n = queue.len
+    if n == 1 { return top }
+    time = fromBits(bed[HEAD + last * 4 + 3])
+    i = 1
+    sinking = true
+    while sinking && 2 * i < n {
+        k = 2 * i
+        if k + 1 < n {
+            if fromBits(bed[HEAD + queue[k + 1] * 4 + 3]) < fromBits(bed[HEAD + queue[k] * 4 + 3]) { k = k + 1 }
+        }
+        if fromBits(bed[HEAD + queue[k] * 4 + 3]) >= time { sinking = false } else {
+            queue[i] = queue[k]
+            slot[queue[k]] = i
+            i = k
+        }
+    }
+    queue[i] = last
+    slot[last] = i
+    return top
+}
+
+// Find when a front from the plume reaches each cell that can burn. It runs
+// through the 26 neighbours and not through what blocks the air. Heat can light
+// fuel that is apart, which happens in `pyrofire`.
+fn spread(mut bed: u64[], p: u64[]) {
+    if bed[FUEL] == 0 { return }
+    nx = bed[0]
+    ny = bed[1]
+    nz = bed[2]
+    n = nx * ny * nz
+    slot = array(n)
+    // Place 0 stays empty.
+    queue = vector()
+    push(mut queue, 0)
+    low = vec.load(bed, 5)
+    pitch = vec.load(bed, PITCH)
+    base = vec.load(p, pyro.BASE)
+    radius = fromBits(p[pyro.RADIUS])
+    light = num.max(fromBits(p[pyro.RADIANCE]), num.max(fromBits(p[pyro.RADIANCE + 1]), fromBits(p[pyro.RADIANCE + 2])))
+    for j in 0..n { bed[HEAD + j * 4 + 3] = floatBits(NEVER) }
+    if light > 0.0 {
+        for j in 0..n {
+            at = HEAD + j * 4
+            if fromBits(bed[at + 1]) + fromBits(bed[at + 2]) > 0.0 && fromBits(bed[at]) < 1.0 {
+                x = low.x + (f64(j % nx) + 0.5) * pitch.x - base.x
+                y = low.y + (f64(j / nx % ny) + 0.5) * pitch.y - base.y
+                z = low.z + (f64(j / (nx * ny)) + 0.5) * pitch.z - base.z
+                d = sqrt(x * x + y * y + z * z)
+                if d <= radius { earlier(mut bed, mut slot, mut queue, j, 0.09 * d / radius) }
+            }
+        }
+    }
+    while queue.len > 1 {
+        j = first(bed, mut slot, mut queue)
+        now = fromBits(bed[HEAD + j * 4 + 3])
+        for k in 0..27 {
+            // One less than nothing wraps around to a number outside the box.
+            a = j % nx + k % 3 - 1
+            b = j / nx % ny + k / 3 % 3 - 1
+            c = j / (nx * ny) + k / 9 - 1
+            if a < nx && b < ny && c < nz {
+                id = (c * ny + b) * nx + a
+                at = HEAD + id * 4
+                timber = fromBits(bed[at + 1])
+                leaf = fromBits(bed[at + 2])
+                if fromBits(bed[at + 3]) > now && fromBits(bed[at]) < 1.0 && timber + leaf > 0.0 {
+                    x = pitch.x * (f64(k % 3) - 1.0)
+                    y = pitch.y * (f64(k / 3 % 3) - 1.0)
+                    z = pitch.z * (f64(k / 9) - 1.0)
+                    distance = sqrt(x * x + y * y + z * z)
+                    speed = 0.49
+                    if leaf > timber { speed = 0.83 }
+                    // A front climbs faster than it falls.
+                    drag = (1.23 - 0.52 * (y / distance)) * (1.19 + 0.76 * pyronoise.unit(p[pyro.SEED] % 65536 ^ id))
+                    earlier(mut bed, mut slot, mut queue, id, now + distance * drag / speed)
+                }
+            }
+        }
+    }
+}

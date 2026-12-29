@@ -1,19 +1,24 @@
-// The preview window behind packages/preview: one picture, a transport bar, a
-// panel with the film's parameters and the inspector, marks on the picture, and
-// sound. It keeps no film logic. Vela pushes a state in, and pulls events out.
-// Controls and marks follow bloodshot src/host/viewer/preview.blood,
-// viewer_hud.blood and viewer_annotate.blood.
+// The preview window behind packages/preview: one picture or two to compare, a
+// transport bar, a panel with the film's parameters and the inspector, a library
+// for the viewer, marks on the picture, and sound. It keeps no film logic. Vela
+// pushes a state in, and pulls events out. Controls and marks follow bloodshot
+// src/host/viewer: preview.blood, viewer_hud.blood, viewer_annotate.blood,
+// viewer_app_ui.blood and src/mac/viewer_mouse_mac.m.
 #import "mac.h"
 @import AppKit;
 @import AVFoundation;
 #include <mach/mach_time.h>
 
 // Matches preview.Event in packages/preview.
-enum { NONE, CLOSE, KEY, SCRUB, BUTTON, KNOB, POINTER, SCROLL };
+enum { NONE, CLOSE, KEY, SCRUB, BUTTON, KNOB, POINTER, SCROLL, SPLIT, ROW, SEARCH };
 // Matches preview.Button.
 enum { B_PLAY, B_LOOP, B_MUTE, B_PANEL, B_DRAW, B_RESET };
-enum { S_FRAME, S_TOTAL, S_FPS, S_PLAYING, S_LOOP, S_MUTED, S_FIRST, S_STOP, S_DRAW, S_PANEL, S_GENERATION, S_KNOBS, S_SOUND, S_HEAD = 16 };
-enum { QUEUE = 256, BAR = 56, PANEL = 264, KNOB_H = 46, NOTE_BYTES = 240 };
+enum { S_FRAME, S_TOTAL, S_FPS, S_PLAYING, S_LOOP, S_MUTED, S_FIRST, S_STOP, S_DRAW, S_PANEL, S_GENERATION, S_KNOBS, S_SOUND, S_BEATS, S_LAYOUT, S_SPLIT, S_HEAD = 16 };
+// Bits of S_LAYOUT: 0 one picture, 1 split or 2 side by side, then the rest.
+enum { L_PANES = 3, L_BLIND = 4, L_LIBRARY = 8, L_OTHER = 16, L_IDLE = 32 };
+// Extra modifiers of the pointer, next to those of the keys.
+enum { M_RIGHT = 16, M_MIDDLE = 32, M_OTHER = 64 };
+enum { QUEUE = 256, BAR = 56, PANEL = 264, LIBRARY = 232, ROW_H = 40, ROWS_Y = 52, KNOB_H = 46, NOTE_BYTES = 240, ANSWER = 32 };
 static const uint64_t BUDGET = 768ull << 20;
 
 typedef struct { uint64_t kind, a, b; double x, y; } Event;
@@ -21,8 +26,7 @@ typedef struct { uint64_t kind, a, b; double x, y; } Event;
 @interface VelashotPicture : NSObject {
 @public
     CGImageRef image;
-    uint64_t frame, bytes;
-    bool final;
+    uint64_t frame, bytes, generation, quality;
 }
 @end
 @implementation VelashotPicture
@@ -35,9 +39,15 @@ typedef struct { uint64_t kind, a, b; double x, y; } Event;
 static NSWindow *window;
 static VelashotView *view;
 static NSSize extent;
-static NSMutableDictionary<NSNumber *, VelashotPicture *> *shelf;
+static NSMutableDictionary<NSNumber *, VelashotPicture *> *shelf, *others;
 static uint64_t generation, shelved;
-static VelashotPicture *shown;
+static VelashotPicture *shown, *beside;
+// The names of both pictures, and the rows of the library: kind, title, detail.
+static NSArray<NSString *> *sides, *rows;
+static uint64_t chosenRow, firstRow;
+static NSMutableString *query;
+static bool searching;
+static uint64_t buttonHeld;
 static Event queue[QUEUE];
 static unsigned head, tail;
 static uint64_t *state, stateLen;
@@ -45,6 +55,7 @@ static NSArray<NSString *> *words;
 static uint64_t *marks, marksLen;
 static int held = NONE;
 static uint64_t heldKnob;
+static bool heldBeside;
 // The note being typed, or nil, and the last finished one.
 static NSMutableString *draft;
 static NSString *finished;
@@ -60,6 +71,7 @@ static void post(Event e) {
     if (head != tail) {
         Event *last = &queue[(tail + QUEUE - 1) % QUEUE];
         bool drag = (e.kind == SCRUB && e.b == 1) || e.kind == KNOB;
+        drag = drag || e.kind == SPLIT;
         if (drag && last->kind == e.kind && last->b == e.b && (e.kind != KNOB || last->a == e.a)) {
             *last = e;
             return;
@@ -80,13 +92,40 @@ static NSRect panelRect(void) {
     CGFloat w = word(S_PANEL) ? PANEL : 0;
     return NSMakeRect(extent.width - w, 0, w, extent.height - BAR);
 }
-static NSRect pictureRect(void) {
-    NSRect room = NSMakeRect(0, 0, extent.width - panelRect().size.width, extent.height - BAR);
-    if (!shown) return room;
-    CGFloat w = CGImageGetWidth(shown->image), h = CGImageGetHeight(shown->image);
+static NSRect libraryRect(void) { return NSMakeRect(0, 0, word(S_LAYOUT) & L_LIBRARY ? LIBRARY : 0, extent.height - BAR); }
+static uint64_t panes(void) { return word(S_LAYOUT) & L_OTHER ? word(S_LAYOUT) & L_PANES : 0; }
+static NSRect fit(NSRect room, VelashotPicture *p) {
+    if (!p) return room;
+    CGFloat w = CGImageGetWidth(p->image), h = CGImageGetHeight(p->image);
     CGFloat k = MIN(room.size.width / w, room.size.height / h);
     return NSMakeRect(room.origin.x + (room.size.width - w * k) / 2, room.origin.y + (room.size.height - h * k) / 2, w * k, h * k);
 }
+static NSRect stageRect(void) {
+    CGFloat left = libraryRect().size.width;
+    return NSMakeRect(left, 0, extent.width - left - panelRect().size.width, extent.height - BAR);
+}
+// The film's picture, and the one it is compared with.
+static NSRect pictureRect(void) {
+    NSRect room = stageRect();
+    if (panes() == 2) room.size.width = floor((room.size.width - 8) / 2);
+    return fit(room, shown);
+}
+static NSRect besideRect(void) {
+    NSRect room = stageRect();
+    if (panes() == 2) {
+        CGFloat half = floor((room.size.width - 8) / 2);
+        room.origin.x += half + 8;
+        room.size.width = half;
+    }
+    return fit(room, beside);
+}
+static CGFloat splitX(void) {
+    NSRect r = pictureRect();
+    return r.origin.x + r.size.width * MIN(MAX(mac_double(word(S_SPLIT)), 0), 1);
+}
+static NSRect searchRect(void) { return NSMakeRect(12, 14, LIBRARY - 24, 26); }
+static uint64_t rowsVisible(void) { return (uint64_t)MAX((extent.height - BAR - ROWS_Y) / ROW_H, 1); }
+static NSRect rowRect(uint64_t i) { return NSMakeRect(8, ROWS_Y + (CGFloat)(i - firstRow) * ROW_H, LIBRARY - 16, ROW_H - 2); }
 static NSRect trackRect(void) { return NSMakeRect(250, extent.height - BAR / 2 - 14, MAX(extent.width - 250 - 214, 1), 28); }
 static NSRect buttonRect(int b) {
     CGFloat y = extent.height - BAR / 2 - 15;
@@ -169,7 +208,16 @@ static void draw_bar(void) {
     fill_round(NSMakeRect(a, mid - 2, MAX(b - a, 1), 4), 2, gray(1, 0.13));
     CGFloat each = t.size.width / (CGFloat)MAX(word(S_TOTAL), 1ull);
     [gray(1, 0.42) setFill];
-    for (NSNumber *n in shelf) NSRectFillUsingOperation(NSMakeRect(along(t, n.unsignedLongLongValue) - each / 2, mid - 2, MAX(each, 1), 4), NSCompositingOperationSourceOver);
+    if (word(S_TOTAL) > 1) for (NSNumber *n in shelf) NSRectFillUsingOperation(NSMakeRect(along(t, n.unsignedLongLongValue) - each / 2, mid - 2, MAX(each, 1), 4), NSCompositingOperationSourceOver);
+    // A tick for every beat, and the name of the one that plays.
+    NSString *beat = nil;
+    uint64_t knobs = word(S_KNOBS);
+    for (uint64_t i = 0; i < word(S_BEATS); i++) {
+        uint64_t at = word(S_HEAD + (int)(knobs * 3 + i));
+        fill_round(NSMakeRect(along(t, at) - 0.75, mid - 7, 1.5, 14), 0.75, gray(1, 0.5));
+        if (at <= frame) beat = line(2 + knobs + i);
+    }
+    if (beat) write_text(beat, NSMakeRect(t.origin.x, extent.height - BAR + 2, t.size.width, 14), 10, gray(0.62, 1), NSTextAlignmentLeft, false);
     CGFloat x = along(t, frame);
     fill_round(NSMakeRect(x - 1.5, mid - 11, 3, 22), 1.5, red());
 
@@ -184,7 +232,7 @@ static void draw_panel(void) {
     NSRect p = panelRect();
     [[NSColor colorWithSRGBRed:0.094 green:0.102 blue:0.125 alpha:1] setFill];
     NSRectFill(p);
-    uint64_t knobs = word(S_KNOBS);
+    uint64_t knobs = word(S_KNOBS), more = 2 + knobs + word(S_BEATS);
     CGFloat x = p.origin.x + 16, w = p.size.width - 32;
     write_text(knobs ? @"Parameters" : @"Inspector", NSMakeRect(x, 12, w, 22), 12, gray(0.97, 1), NSTextAlignmentLeft, true);
     if (knobs) {
@@ -206,11 +254,11 @@ static void draw_panel(void) {
         fill_round(NSMakeRect(r.origin.x + r.size.width * u - 5, y - 5, 10, 10), 5, gray(0.97, 1));
     }
     CGFloat y = 44 + (CGFloat)knobs * KNOB_H + (knobs ? 14 : 0);
-    if (knobs && words.count > 2 + knobs) {
+    if (knobs && words.count > more) {
         write_text(@"Inspector", NSMakeRect(x, y, w, 22), 12, gray(0.97, 1), NSTextAlignmentLeft, true);
         y += 28;
     }
-    for (uint64_t i = 2 + knobs; i < words.count; i++, y += 18) {
+    for (uint64_t i = more; i < words.count; i++, y += 18) {
         // A tab splits a name from its value.
         NSArray<NSString *> *two = [words[i] componentsSeparatedByString:@"\t"];
         write_text(two[0], NSMakeRect(x, y, w, 17), 11, gray(0.62, 1), NSTextAlignmentLeft, false);
@@ -221,11 +269,53 @@ static void draw_panel(void) {
 
 static double mark(uint64_t i) { return i < marksLen ? mac_double(marks[i]) : 0; }
 
-// `marks` holds a selection (1, u, v), then pins (count, u, v each), then
-// strokes (count, then points and u, v each), all as doubles.
-static void draw_marks(NSRect r) {
-    uint64_t at = 3;
+static NSColor *sky(CGFloat alpha) { return [NSColor colorWithSRGBRed:0.353 green:0.784 blue:0.98 alpha:alpha]; }
+
+// The box around the selected part, from its eight corners (seen, u, v), and
+// brackets around the area it takes.
+static void draw_box(NSRect r, uint64_t at) {
+    NSPoint c[8], low = {0, 0}, high = {0, 0};
+    bool ok[8];
+    int seen = 0;
+    for (int i = 0; i < 8; i++) {
+        ok[i] = mark(at + (uint64_t)i * 3) != 0;
+        c[i] = NSMakePoint(r.origin.x + mark(at + (uint64_t)i * 3 + 1) * r.size.width, r.origin.y + mark(at + (uint64_t)i * 3 + 2) * r.size.height);
+        if (!ok[i]) continue;
+        low = seen ? NSMakePoint(MIN(low.x, c[i].x), MIN(low.y, c[i].y)) : c[i];
+        high = seen ? NSMakePoint(MAX(high.x, c[i].x), MAX(high.y, c[i].y)) : c[i];
+        seen++;
+    }
     NSBezierPath *p = [NSBezierPath bezierPath];
+    for (int i = 0; i < 8; i++)
+        for (int bit = 1; bit < 8; bit *= 2)
+            if (!(i & bit) && ok[i] && ok[i | bit]) {
+                [p moveToPoint:c[i]];
+                [p lineToPoint:c[i | bit]];
+            }
+    p.lineWidth = 0.6;
+    [sky(0.42) setStroke];
+    [p stroke];
+    if (seen < 2 || high.x <= low.x + 4 || high.y <= low.y + 4) return;
+    CGFloat k = MIN(12, MIN(high.x - low.x, high.y - low.y) * 0.25);
+    NSBezierPath *b = [NSBezierPath bezierPath];
+    for (int i = 0; i < 4; i++) {
+        CGFloat x = i & 1 ? high.x : low.x, y = i & 2 ? high.y : low.y;
+        [b moveToPoint:NSMakePoint(x + (i & 1 ? -k : k), y)];
+        [b lineToPoint:NSMakePoint(x, y)];
+        [b lineToPoint:NSMakePoint(x, y + (i & 2 ? -k : k))];
+    }
+    b.lineWidth = 1.2;
+    [sky(0.9) setStroke];
+    [b stroke];
+}
+
+// `marks` holds a selection (1, u, v), its box (0 or 8 corners), then pins
+// (count, u, v each), then strokes (count, then points and u, v each), all as
+// doubles.
+static void draw_marks(NSRect r) {
+    uint64_t at = 4 + (uint64_t)mark(3) * 3;
+    NSBezierPath *p = [NSBezierPath bezierPath];
+    if (mark(0) && mark(3)) draw_box(r, 4);
     if (mark(0)) {
         CGFloat x = r.origin.x + mark(1) * r.size.width, y = r.origin.y + mark(2) * r.size.height;
         [p appendBezierPathWithOvalInRect:NSMakeRect(x - 7, y - 7, 14, 14)];
@@ -235,7 +325,7 @@ static void draw_marks(NSRect r) {
             [p lineToPoint:NSMakePoint(x + way[k][0] * 12, y + way[k][1] * 12)];
         }
         p.lineWidth = 1.6;
-        [[NSColor colorWithSRGBRed:0.353 green:0.784 blue:0.98 alpha:0.95] setStroke];
+        [sky(0.95) setStroke];
         [p stroke];
     }
     uint64_t pins = (uint64_t)mark(at), first = at + 1;
@@ -270,7 +360,7 @@ static void draw_pill(NSString *s, NSPoint at, NSColor *ink) {
     write_text(s, NSInsetRect(r, 12, 0), 11, ink, NSTextAlignmentLeft, false);
 }
 
-static void draw_picture(NSRect r) {
+static void draw_picture(VelashotPicture *shown, NSRect r) {
     if (!shown) return;
     CGContextRef c = NSGraphicsContext.currentContext.CGContext;
     CGContextSaveGState(c);
@@ -282,15 +372,87 @@ static void draw_picture(NSRect r) {
     CGContextRestoreGState(c);
 }
 
+static NSString *side(uint64_t i) {
+    if (word(S_LAYOUT) & L_BLIND || i >= sides.count) return i ? @"B" : @"A";
+    return sides[i];
+}
+
+// The name of a picture in its lower left corner.
+static void draw_name(NSString *s, CGFloat x, CGFloat room) {
+    NSDictionary *look = @{NSFontAttributeName: [NSFont monospacedDigitSystemFontOfSize:11 weight:NSFontWeightRegular]};
+    CGFloat w = MIN([s sizeWithAttributes:look].width + 26, room - 24);
+    if (w < 30) return;
+    NSRect r = NSMakeRect(x + 12, extent.height - BAR - 38, w, 26);
+    fill_round(r, 13, [NSColor colorWithSRGBRed:0.071 green:0.078 blue:0.098 alpha:0.88]);
+    write_text(s, NSInsetRect(r, 12, 0), 11, gray(0.93, 1), NSTextAlignmentLeft, false);
+}
+
+static void draw_stage(void) {
+    NSRect r = pictureRect(), b = besideRect();
+    uint64_t both = panes();
+    [NSGraphicsContext saveGraphicsState];
+    NSRectClip(stageRect());
+    draw_picture(shown, r);
+    if (both == 1 && beside) {
+        CGFloat x = splitX();
+        [NSGraphicsContext saveGraphicsState];
+        NSRectClip(NSMakeRect(x, r.origin.y, NSMaxX(r) - x, r.size.height));
+        [[NSColor colorWithSRGBRed:0.035 green:0.039 blue:0.051 alpha:1] setFill];
+        NSRectFill(r);
+        draw_picture(beside, b);
+        [NSGraphicsContext restoreGraphicsState];
+    }
+    if (both == 2) draw_picture(beside, b);
+    if (!shown && word(S_LAYOUT) & L_IDLE) {}
+    else if (!shown) write_text(@"Rendering", r, 13, gray(0.5, 1), NSTextAlignmentCenter, false);
+    else draw_marks(r);
+    if (both == 1) {
+        CGFloat x = splitX();
+        fill_round(NSMakeRect(x - 1, r.origin.y, 2, r.size.height), 1, gray(1, 0.9));
+        fill_round(NSMakeRect(x - 7, NSMidY(r) - 16, 14, 32), 7, gray(1, 0.95));
+        draw_name(side(0), r.origin.x, x - r.origin.x);
+        draw_name(side(1), x, NSMaxX(r) - x);
+    }
+    if (both == 2) {
+        draw_name(side(0), r.origin.x, r.size.width);
+        draw_name(side(1), b.origin.x, b.size.width);
+    }
+    [NSGraphicsContext restoreGraphicsState];
+}
+
+static void draw_library(void) {
+    NSRect all = libraryRect();
+    if (!all.size.width) return;
+    [[NSColor colorWithSRGBRed:0.094 green:0.102 blue:0.125 alpha:1] setFill];
+    NSRectFill(all);
+    NSRect field = searchRect();
+    fill_round(field, 7, gray(1, searching ? 0.14 : 0.07));
+    NSString *text = searching ? [NSString stringWithFormat:@"%@_", query] : query.length ? query : @"Search ( / )";
+    write_text(text, NSInsetRect(field, 9, 0), 11.5, gray(searching || query.length ? 0.97 : 0.55, 1), NSTextAlignmentLeft, false);
+    [NSGraphicsContext saveGraphicsState];
+    NSRectClip(NSMakeRect(0, ROWS_Y, LIBRARY, MAX(all.size.height - ROWS_Y, 0)));
+    for (uint64_t i = firstRow; i < rows.count && i <= firstRow + rowsVisible(); i++) {
+        NSArray<NSString *> *part = [rows[i] componentsSeparatedByString:@"\t"];
+        NSRect r = rowRect(i);
+        if (part.count < 3) continue;
+        if (i + 1 == chosenRow) fill_round(r, 7, gray(1, 0.13));
+        bool blind = word(S_LAYOUT) & L_BLIND;
+        NSString *title = blind ? [NSString stringWithFormat:@"Item %llu", i + 1] : part[1];
+        write_text(title, NSMakeRect(r.origin.x + 10, r.origin.y + 3, r.size.width - 70, 17), 12, gray(0.95, 1), NSTextAlignmentLeft, i + 1 == chosenRow);
+        write_text(part[0], NSMakeRect(NSMaxX(r) - 62, r.origin.y + 3, 54, 17), 10, gray(0.55, 1), NSTextAlignmentRight, false);
+        if (!blind) write_text(part[2], NSMakeRect(r.origin.x + 10, r.origin.y + 19, r.size.width - 20, 15), 10.5, gray(0.6, 1), NSTextAlignmentLeft, false);
+    }
+    [NSGraphicsContext restoreGraphicsState];
+}
+
 static void draw_all(void) {
     [[NSColor colorWithSRGBRed:0.035 green:0.039 blue:0.051 alpha:1] setFill];
     NSRectFill(NSMakeRect(0, 0, extent.width, extent.height));
-    NSRect r = pictureRect();
-    draw_picture(r);
-    if (!shown) write_text(@"Rendering", r, 13, gray(0.5, 1), NSTextAlignmentCenter, false);
-    else draw_marks(r);
-    draw_pill(line(1), NSMakePoint(12, 12), word(S_DRAW) ? coral() : gray(0.93, 1));
-    if (draft) draw_pill([NSString stringWithFormat:@"Note: %@_  (Return saves, Esc cancels)", draft], NSMakePoint(12, 44), gray(0.97, 1));
+    draw_stage();
+    CGFloat left = libraryRect().size.width + 12;
+    draw_pill(line(1), NSMakePoint(left, 12), word(S_DRAW) ? coral() : gray(0.93, 1));
+    if (draft) draw_pill([NSString stringWithFormat:@"Note: %@_  (Return saves, Esc cancels)", draft], NSMakePoint(left, 44), gray(0.97, 1));
+    draw_library();
     draw_panel();
     draw_bar();
 }
@@ -299,6 +461,11 @@ static void draw_all(void) {
 static void press(NSPoint p, uint64_t phase, uint64_t mods) {
     if (phase == 0) {
         held = NONE;
+        bool found = NSPointInRect(p, libraryRect()) && NSPointInRect(p, searchRect());
+        if (searching != found) {
+            searching = found;
+            [view setNeedsDisplay:YES];
+        }
         for (int b = B_PLAY; b <= B_RESET; b++) {
             if (b == B_RESET && !(word(S_PANEL) && word(S_KNOBS))) continue;
             if (NSPointInRect(p, buttonRect(b))) {
@@ -307,13 +474,18 @@ static void press(NSPoint p, uint64_t phase, uint64_t mods) {
             }
         }
         if (NSPointInRect(p, NSInsetRect(trackRect(), -8, 0))) held = SCRUB;
-        else if (NSPointInRect(p, panelRect())) {
+        else if (NSPointInRect(p, libraryRect())) {
+            for (uint64_t i = firstRow; i < rows.count && i <= firstRow + rowsVisible(); i++)
+                if (NSPointInRect(p, rowRect(i))) post((Event){ROW, i, 0, 0, 0});
+        } else if (NSPointInRect(p, panelRect())) {
             for (uint64_t i = 0; i < word(S_KNOBS); i++)
                 if (NSPointInRect(p, knobRect(i))) {
                     held = KNOB;
                     heldKnob = i;
                 }
-        } else if (shown && NSPointInRect(p, pictureRect())) held = POINTER;
+        } else if (panes() == 1 && NSPointInRect(p, pictureRect()) && fabs(p.x - splitX()) <= 16) held = SPLIT;
+        else if (shown && (NSPointInRect(p, pictureRect()) || (panes() == 2 && NSPointInRect(p, besideRect())))) held = POINTER;
+        heldBeside = held == POINTER && !NSPointInRect(p, pictureRect());
     }
     if (held == SCRUB) {
         NSRect t = trackRect();
@@ -326,22 +498,44 @@ static void press(NSPoint p, uint64_t phase, uint64_t mods) {
         double u = MIN(MAX((p.x - r.origin.x) / r.size.width, 0), 1), low = knobWord(heldKnob, 1), high = knobWord(heldKnob, 2);
         post((Event){KNOB, heldKnob, 0, low + (high - low) * u, 0});
     }
-    if (held == POINTER) {
+    if (held == SPLIT) {
         NSRect r = pictureRect();
+        post((Event){SPLIT, 0, 0, MIN(MAX((p.x - r.origin.x) / r.size.width, 0), 1), 0});
+    }
+    if (held == POINTER) {
+        NSRect r = heldBeside ? besideRect() : pictureRect();
+        if (heldBeside) mods |= M_OTHER;
         post((Event){POINTER, phase, mods, (p.x - r.origin.x) / r.size.width, (p.y - r.origin.y) / r.size.height});
     }
     if (phase == 2) held = NONE;
 }
 // One typed character. While a note is typed only Return and Escape go to Vela.
+static bool edit(NSMutableString *line, uint32_t c) {
+    if (c == 127 || c == 8) {
+        if (!line.length) return false;
+        [line deleteCharactersInRange:[line rangeOfComposedCharacterSequenceAtIndex:line.length - 1]];
+        return true;
+    }
+    if (c < 32 || (c >= 0xF700 && c <= 0xF8FF)) return false;
+    uint32_t one = CFSwapInt32HostToLittle(c);
+    NSString *add = [[NSString alloc] initWithBytes:&one length:4 encoding:NSUTF32LittleEndianStringEncoding];
+    if (!add || [line lengthOfBytesUsingEncoding:NSUTF8StringEncoding] + [add lengthOfBytesUsingEncoding:NSUTF8StringEncoding] > NOTE_BYTES) return false;
+    [line appendString:add];
+    return true;
+}
+
 static void type(uint32_t c, uint64_t mods) {
+    if (searching && !(mods & 1)) {
+        // Return keeps the search and opens its first row, and Escape drops it.
+        if (c == 27) [query setString:@""];
+        if (c == 27 || c == 13 || c == 3) searching = false;
+        if (c == 13 || c == 3) post((Event){ROW, 0, 0, 0, 0});
+        else if (c == 27 || edit(query, c)) post((Event){SEARCH, 0, 0, 0, 0});
+        [view setNeedsDisplay:YES];
+        return;
+    }
     if (draft && c != 13 && c != 3 && c != 27) {
-        if (c == 127 || c == 8) {
-            if (draft.length) [draft deleteCharactersInRange:[draft rangeOfComposedCharacterSequenceAtIndex:draft.length - 1]];
-        } else if (c >= 32 && (c < 0xF700 || c > 0xF8FF)) {
-            uint32_t one = CFSwapInt32HostToLittle(c);
-            NSString *add = [[NSString alloc] initWithBytes:&one length:4 encoding:NSUTF32LittleEndianStringEncoding];
-            if (add && [draft lengthOfBytesUsingEncoding:NSUTF8StringEncoding] + [add lengthOfBytesUsingEncoding:NSUTF8StringEncoding] <= NOTE_BYTES) [draft appendString:add];
-        }
+        edit(draft, c);
         [view setNeedsDisplay:YES];
         return;
     }
@@ -370,12 +564,37 @@ static uint64_t modifiers(NSEvent *e) {
 }
 - (void)press:(NSEvent *)e phase:(uint64_t)phase {
     extent = self.bounds.size;
-    press([self convertPoint:e.locationInWindow fromView:nil], phase, modifiers(e));
+    press([self convertPoint:e.locationInWindow fromView:nil], phase, modifiers(e) | buttonHeld);
 }
 - (void)mouseDown:(NSEvent *)e { [self press:e phase:0]; }
 - (void)mouseDragged:(NSEvent *)e { [self press:e phase:1]; }
 - (void)mouseUp:(NSEvent *)e { [self press:e phase:2]; }
-- (void)scrollWheel:(NSEvent *)e { post((Event){SCROLL, 0, modifiers(e), e.scrollingDeltaX, e.scrollingDeltaY * (e.hasPreciseScrollingDeltas ? 1 : 10)}); }
+// One button at a time keeps the pointer until it is released.
+- (void)other:(NSEvent *)e button:(uint64_t)button phase:(uint64_t)phase {
+    if (phase == 0 ? held != NONE : buttonHeld != button) return;
+    buttonHeld = button;
+    [self press:e phase:phase];
+    if (phase == 2) buttonHeld = 0;
+}
+- (void)rightMouseDown:(NSEvent *)e { [self other:e button:M_RIGHT phase:0]; }
+- (void)rightMouseDragged:(NSEvent *)e { [self other:e button:M_RIGHT phase:1]; }
+- (void)rightMouseUp:(NSEvent *)e { [self other:e button:M_RIGHT phase:2]; }
+- (void)otherMouseDown:(NSEvent *)e { [self other:e button:M_MIDDLE phase:0]; }
+- (void)otherMouseDragged:(NSEvent *)e { [self other:e button:M_MIDDLE phase:1]; }
+- (void)otherMouseUp:(NSEvent *)e { [self other:e button:M_MIDDLE phase:2]; }
+- (void)scrollWheel:(NSEvent *)e {
+    if (NSPointInRect([self convertPoint:e.locationInWindow fromView:nil], libraryRect())) {
+        static double left;
+        left -= e.scrollingDeltaY * (e.hasPreciseScrollingDeltas ? 1 : 10);
+        uint64_t last = rows.count > rowsVisible() ? rows.count - rowsVisible() : 0;
+        while (left >= ROW_H && firstRow < last) { firstRow++; left -= ROW_H; }
+        while (left <= -ROW_H && firstRow > 0) { firstRow--; left += ROW_H; }
+        left = MIN(MAX(left, -ROW_H), ROW_H);
+        [self setNeedsDisplay:YES];
+        return;
+    }
+    post((Event){SCROLL, 0, modifiers(e), e.scrollingDeltaX, e.scrollingDeltaY * (e.hasPreciseScrollingDeltas ? 1 : 10)});
+}
 - (void)keyDown:(NSEvent *)e {
     NSString *s = e.characters;
     for (NSUInteger i = 0; i < s.length; i++) {
@@ -402,6 +621,8 @@ vx_result vx_ext_hostViewOpen(const char *title, uint64_t width, uint64_t height
     @autoreleasepool {
         extent = NSMakeSize(width, height + BAR);
         shelf = [NSMutableDictionary new];
+        others = [NSMutableDictionary new];
+        query = [NSMutableString new];
         if (!mode) return mac_ok();
         [NSApplication sharedApplication];
         [NSApp setActivationPolicy:mode == 1 ? NSApplicationActivationPolicyRegular : NSApplicationActivationPolicyAccessory];
@@ -480,6 +701,13 @@ void vx_ext_hostViewTouch(uint64_t x, uint64_t y, uint64_t phase) {
     }
 }
 
+// The same with modifiers and another button.
+void vx_ext_hostViewTouchWith(uint64_t x, uint64_t y, uint64_t phase, uint64_t mods) {
+    @autoreleasepool {
+        press(NSMakePoint(x, y), phase, mods);
+    }
+}
+
 // The same for a key, with modifiers as in the events.
 void vx_ext_hostViewKey(uint64_t c, uint64_t mods) {
     @autoreleasepool {
@@ -503,6 +731,62 @@ vx_buffer vx_ext_hostViewNote(void) {
         if (!copy) abort();
         memcpy(copy, all.bytes, all.length);
         return (vx_buffer){copy, all.length};
+    }
+}
+
+// What stands in the search field of the library.
+vx_buffer vx_ext_hostViewQuery(void) {
+    @autoreleasepool {
+        NSData *all = [query dataUsingEncoding:NSUTF8StringEncoding];
+        uint8_t *copy = calloc(all.length + 1, 1);
+        if (!copy) abort();
+        memcpy(copy, all.bytes, all.length);
+        return (vx_buffer){copy, all.length};
+    }
+}
+
+void vx_ext_hostViewSearch(void) {
+    searching = true;
+    [view setNeedsDisplay:YES];
+}
+
+// The names of the picture and of the one beside it, one per line.
+void vx_ext_hostViewSides(const char *names) {
+    @autoreleasepool {
+        sides = [@(names) componentsSeparatedByString:@"\n"];
+        [view setNeedsDisplay:YES];
+    }
+}
+
+// Rows of the library as kind, title and detail with tabs between them, one per
+// line, and the number of the open one plus one.
+void vx_ext_hostViewRows(const char *all, uint64_t open) {
+    @autoreleasepool {
+        NSString *s = @(all);
+        rows = s.length ? [s componentsSeparatedByString:@"\n"] : @[];
+        chosenRow = open;
+        if (open && open - 1 < firstRow) firstRow = open - 1;
+        if (open > firstRow + rowsVisible()) firstRow = open - rowsVisible();
+        if (firstRow >= rows.count) firstRow = 0;
+        [view setNeedsDisplay:YES];
+    }
+}
+
+// Forget every picture and mark before another film or file takes the window.
+void vx_ext_hostViewClear(const char *title) {
+    @autoreleasepool {
+        [player stop];
+        sounding = false;
+        sound = nil;
+        [shelf removeAllObjects];
+        [others removeAllObjects];
+        shelved = 0;
+        shown = beside = nil;
+        marksLen = 0;
+        draft = nil;
+        head = tail;
+        window.title = @(title);
+        [view setNeedsDisplay:YES];
     }
 }
 
@@ -540,6 +824,13 @@ void vx_ext_hostViewState(const uint64_t *s, uint64_t n, const char *text) {
             shown = p;
             break;
         }
+        // A still stands at frame 0 for the whole film.
+        for (uint64_t k = 0; k < 12 && k <= word(S_FRAME); k++) {
+            VelashotPicture *p = others[@(word(S_FRAME) - k)];
+            if (!p) continue;
+            beside = p;
+            break;
+        }
         [view setNeedsDisplay:YES];
     }
 }
@@ -549,48 +840,87 @@ void vx_ext_hostViewMarks(const uint64_t *m, uint64_t n) {
     [view setNeedsDisplay:YES];
 }
 
-// Keep a picture from a worker: 8 words (kind, generation, frame, width, height,
-// final), then BGRA bytes. Zero for a picture of an older generation.
+static VelashotPicture *unpack(const uint8_t *data, const uint64_t *h, uint64_t size) {
+    NSData *bytes = [NSData dataWithBytes:data + ANSWER * 8 length:size];
+    CGDataProviderRef from = CGDataProviderCreateWithCFData((__bridge CFDataRef)bytes);
+    CGColorSpaceRef space = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+    VelashotPicture *p = [VelashotPicture new];
+    p->image = CGImageCreate(h[3], h[4], 8, 32, h[3] * 4, space, kCGBitmapByteOrder32Little | (CGBitmapInfo)kCGImageAlphaNoneSkipFirst, from, NULL, true, kCGRenderingIntentDefault);
+    CGColorSpaceRelease(space);
+    CGDataProviderRelease(from);
+    p->generation = h[1];
+    p->frame = h[2];
+    p->bytes = size;
+    p->quality = h[5];
+    return p->image ? p : nil;
+}
+
+static void evict(NSMutableDictionary<NSNumber *, VelashotPicture *> *from) {
+    while (shelved > BUDGET && from.count > 1) {
+        NSNumber *worst = nil;
+        for (NSNumber *n in from)
+            if (!worst || distance(n.unsignedLongLongValue) > distance(worst.unsignedLongLongValue)) worst = n;
+        shelved -= from[worst]->bytes;
+        [from removeObjectForKey:worst];
+    }
+}
+
+// Keep a picture from a worker: ANSWER words (kind, generation, frame, width,
+// height, quality), then BGRA bytes. A picture of an older generation gives 0, or
+// 2 when it is shown for the time being because nothing newer is there, as in a
+// long drag.
 uint64_t vx_ext_hostViewPicture(const uint8_t *data, uint64_t len) {
     @autoreleasepool {
         uint64_t h[8];
-        if (len < sizeof h) return 0;
+        if (len < ANSWER * 8) return 0;
         memcpy(h, data, sizeof h);
         uint64_t size = h[3] * h[4] * 4;
-        if (h[1] != generation || !h[3] || !h[4] || h[3] > 16384 || h[4] > 16384 || len != sizeof h + size) return 0;
+        if (!h[3] || !h[4] || h[3] > 16384 || h[4] > 16384 || len != ANSWER * 8 + size) return 0;
+        if (h[1] != generation) {
+            if (h[2] != word(S_FRAME) || shelf[@(h[2])] || (shown && shown->frame == h[2] && shown->generation >= h[1])) return 0;
+            VelashotPicture *p = unpack(data, h, size);
+            if (p) shown = p;
+            [view setNeedsDisplay:YES];
+            return p ? 2 : 0;
+        }
         VelashotPicture *old = shelf[@(h[2])];
-        if (old && old->final && !h[5]) return 1;
-        NSData *bytes = [NSData dataWithBytes:data + sizeof h length:size];
-        CGDataProviderRef from = CGDataProviderCreateWithCFData((__bridge CFDataRef)bytes);
-        CGColorSpaceRef space = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
-        VelashotPicture *p = [VelashotPicture new];
-        p->image = CGImageCreate(h[3], h[4], 8, 32, h[3] * 4, space, kCGBitmapByteOrder32Little | (CGBitmapInfo)kCGImageAlphaNoneSkipFirst, from, NULL, true, kCGRenderingIntentDefault);
-        CGColorSpaceRelease(space);
-        CGDataProviderRelease(from);
-        if (!p->image) return 0;
-        p->frame = h[2];
-        p->bytes = size;
-        p->final = h[5];
+        if (old && old->quality > h[5]) return 1;
+        VelashotPicture *p = unpack(data, h, size);
+        if (!p) return 0;
         shelved += size - (old ? old->bytes : 0);
         shelf[@(h[2])] = p;
-        while (shelved > BUDGET && shelf.count > 1) {
-            NSNumber *worst = nil;
-            for (NSNumber *n in shelf)
-                if (!worst || distance(n.unsignedLongLongValue) > distance(worst.unsignedLongLongValue)) worst = n;
-            shelved -= shelf[worst]->bytes;
-            [shelf removeObjectForKey:worst];
-        }
+        evict(shelf);
         if (h[2] == word(S_FRAME) || !shown) shown = p;
         [view setNeedsDisplay:YES];
         return 1;
     }
 }
 
-// 0 for a frame that is missing, 1 for a draft, 2 for a final picture.
+// The same for the picture beside it.
+void vx_ext_hostViewOther(const uint8_t *data, uint64_t len) {
+    @autoreleasepool {
+        uint64_t h[8];
+        if (len < ANSWER * 8) return;
+        memcpy(h, data, sizeof h);
+        uint64_t size = h[3] * h[4] * 4;
+        if (!h[3] || !h[4] || h[3] > 16384 || h[4] > 16384 || len != ANSWER * 8 + size || others[@(h[2])]) return;
+        VelashotPicture *p = unpack(data, h, size);
+        if (!p) return;
+        shelved += size;
+        others[@(h[2])] = p;
+        evict(others);
+        if (h[2] == word(S_FRAME) || !beside) beside = p;
+        [view setNeedsDisplay:YES];
+    }
+}
+
+// The quality of a frame, from 1 for a draft to 9 for the final picture, or 0.
 uint64_t vx_ext_hostViewHas(uint64_t frame) {
     VelashotPicture *p = shelf[@(frame)];
-    return p ? p->final ? 2 : 1 : 0;
+    return p ? p->quality : 0;
 }
+
+uint64_t vx_ext_hostViewHasOther(uint64_t frame) { return others[@(frame)] != nil; }
 
 // The displayed color at u, v as 0xRRGGBB.
 uint64_t vx_ext_hostViewColor(uint64_t u, uint64_t v) {
@@ -626,7 +956,7 @@ vx_result vx_ext_hostViewSave(const char *path, uint64_t what) {
         [NSGraphicsContext saveGraphicsState];
         NSGraphicsContext.currentContext = [NSGraphicsContext graphicsContextWithCGContext:c flipped:YES];
         if (what) {
-            draw_picture(NSMakeRect(0, 0, size.width, size.height));
+            draw_picture(shown, NSMakeRect(0, 0, size.width, size.height));
             if (what == 1) draw_marks(NSMakeRect(0, 0, size.width, size.height));
         } else draw_all();
         [NSGraphicsContext restoreGraphicsState];
@@ -643,20 +973,21 @@ vx_result vx_ext_hostViewSave(const char *path, uint64_t what) {
 
 // ---- Sound ----
 
-// Take a Track after 8 words of a worker's message. No frames mean silence.
+// Take a Track after the ANSWER words of a worker's message. No frames mean silence.
 vx_result vx_ext_hostViewSound(const uint8_t *data, uint64_t len) {
     @autoreleasepool {
         sound = nil;
-        if (len < 128) return mac_ok();
+        const uint64_t before = ANSWER * 8 + 64;
+        if (len < before) return mac_ok();
         uint64_t t[8];
-        memcpy(t, data + 64, sizeof t);
+        memcpy(t, data + ANSWER * 8, sizeof t);
         if (!t[0]) return mac_ok();
-        if (t[1] < 8000 || t[1] > 192000 || t[0] > UINT32_MAX || (len - 128) / 16 < t[0]) return mac_fail(@"the sound track is malformed");
+        if (t[1] < 8000 || t[1] > 192000 || t[0] > UINT32_MAX || (len - before) / 16 < t[0]) return mac_fail(@"the sound track is malformed");
         AVAudioFormat *form = [[AVAudioFormat alloc] initStandardFormatWithSampleRate:(double)t[1] channels:2];
         AVAudioPCMBuffer *b = [[AVAudioPCMBuffer alloc] initWithPCMFormat:form frameCapacity:(AVAudioFrameCount)t[0]];
         if (!b) return mac_fail(@"no memory for the sound");
         b.frameLength = (AVAudioFrameCount)t[0];
-        const uint8_t *from = data + 128;
+        const uint8_t *from = data + before;
         for (uint64_t i = 0; i < t[0] * 2; i++) {
             double x;
             memcpy(&x, from + i * 8, 8);

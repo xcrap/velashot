@@ -1,0 +1,661 @@
+// Where a splash meets the puddle around it. Ports Bloodshot's
+// src/sim/impact/impact_film.blood, impact_skin.blood and
+// impact_checkpoint.blood.
+//
+// `fluidplate` holds the wide shallow film with its waves and `deformsplash`
+// the small deep tank in the middle of it. Water crosses between them once.
+import deformsplash
+import fluidplate
+import fluidskin
+import fluidsurface
+import host
+import mesh
+import num
+import rigidmath
+import rigidpoly
+import vec
+
+// ---- Exchange with the film, from impact_film.blood ----
+
+// A link: side and pitch of the plate, the number of markers taken from the
+// film, corner, pitch and side of the tank, then height and rate per cell of
+// the plate.
+const SIDE = 0
+const PITCH = 1
+const SEEDS = 2
+const CORNER = 3
+const TANK_PITCH = 6
+const TANK_SIDE = 7
+const HEAD = 8
+
+fn real(a: u64[], i: u64) -> f64 {
+    return fromBits(a[i])
+}
+
+fn gather(mut out: u64[], at: u64, height: f64, u: f64, v: f64, du: f64, dv: f64) {
+    out[at] = floatBits(fromBits(out[at]) + height * u * v)
+    out[at + 1] = floatBits(fromBits(out[at + 1]) + height * (du * v + u * dv))
+}
+
+// Spread markers over the cells of the plate: the height they add and how fast
+// it changes as they move. The rates sum to zero.
+fn restrict(t: u64[], markers: vector, plate: u64[], first: u64, last: u64) -> u64[] {
+    n = plate[fluidplate.side]
+    pitch = real(plate, fluidplate.pitch)
+    middle = 0.5 * f64(n - 1)
+    out = array(n * n * 2)
+    h = real(t, deformsplash.PITCH)
+    factor = h * h * h / (pitch * pitch)
+    for i in first..last {
+        a = i * deformsplash.MARKER
+        p = deformsplash.world(t, deformsplash.at(markers, a))
+        s = deformsplash.at(markers, a + deformsplash.SPEED)
+        x = middle + p.x / pitch
+        y = middle + p.z / pitch
+        k = (u64(x) + n * u64(y)) * 2
+        u = x - f64(u64(x))
+        v = y - f64(u64(y))
+        height = factor * fromBits(markers[a + deformsplash.MASS])
+        du = s.x / pitch
+        dv = s.z / pitch
+        gather(mut out, k, height, 1.0 - u, 1.0 - v, -du, -dv)
+        gather(mut out, k + 2, height, u, 1.0 - v, du, -dv)
+        gather(mut out, k + n * 2, height, 1.0 - u, v, -du, dv)
+        gather(mut out, k + n * 2 + 2, height, u, v, du, dv)
+    }
+    return move out
+}
+
+fn before(w: u64[]) -> u64 {
+    n = w[fluidplate.side]
+    return fluidplate.waveHead + (1 - w[fluidplate.newest]) * n * n
+}
+
+fn now(w: u64[]) -> u64 {
+    n = w[fluidplate.side]
+    return fluidplate.waveHead + w[fluidplate.newest] * n * n
+}
+
+struct Column {
+    height: f64
+    rate: f64
+}
+
+// Height of the film with its waves at a place, and how fast it rises.
+fn lifted(w: u64[], plate: u64[], p: vec.V3) -> Column {
+    n = plate[fluidplate.side]
+    middle = 0.5 * f64(n - 1)
+    x = p.x / real(plate, fluidplate.pitch) + middle
+    z = p.z / real(plate, fluidplate.pitch) + middle
+    k = u64(x) + n * u64(z)
+    u = x - f64(u64(x))
+    v = z - f64(u64(z))
+    height = fluidplate.level(plate, p)
+    rate = 0.0
+    interval = real(w, fluidplate.interval)
+    for i in 0..4 {
+        share = u + v - 1.0
+        if i == 1 { share = 1.0 - v }
+        if i == 2 { share = 1.0 - u }
+        if i == 0 { share = 0.0 }
+        if u + v <= 1.0 {
+            share = 1.0 - u - v
+            if i == 1 { share = u }
+            if i == 2 { share = v }
+            if i == 3 { share = 0.0 }
+        }
+        c = k + i % 2 + n * (i / 2)
+        rise = fluidplate.swell(w, plate, c)
+        height = height + share * rise
+        a = real(w, now(w) + c)
+        if interval > 0.0 && num.abs(a) > 1.0e-6 { rate = rate + share * rise / a * (a - real(w, before(w) + c)) / interval }
+    }
+    return Column(height, rate)
+}
+
+// Settings for a tank over a part of the plate, `across` cells wide with
+// `refine` tank cells for each.
+fn tankOver(plate: u64[], place: vec.V3, across: u64, refine: u64, levels: u64, gravity: f64) -> u64[] {
+    w = fluidplate.window(plate, place, across, refine)
+    return deformsplash.options(vec.load(w, 0), real(w, fluidplate.windowPitch), w[fluidplate.windowSide], levels, gravity)
+}
+
+// Fill an empty tank with the film under it, waves included. Call before the
+// first drop and keep the link.
+fn begin(mut t: u64[], mut markers: vector, plate: u64[], w: u64[]) -> u64[] {
+    n = plate[fluidplate.side]
+    side = t[deformsplash.SIDE]
+    pitch = real(t, deformsplash.PITCH)
+    corner = vec.load(t, deformsplash.CORNER)
+    half = real(plate, fluidplate.pitch) * (0.5 * f64(n - 1) - 2.0)
+    far = half - pitch * f64(side)
+    if corner.x < -half || corner.z < -half || corner.x > far || corner.z > far { fail("deformlanding.begin: the tank must lie inside the film") }
+    if w[fluidplate.side] != n || w[fluidplate.pitch] != plate[fluidplate.pitch] || markers.len != 0 { fail("deformlanding.begin: needs the waves of this film and an empty tank") }
+    for j in 1..side + 1 {
+        for i in 1..side + 1 {
+            c = lifted(w, plate, deformsplash.world(t, vec.V3(f64(i) + 0.5, 1.0, f64(j) + 0.5)))
+            deep = (c.height - corner.y) / pitch
+            if deep > f64(t[deformsplash.LEVELS]) - 1.0 { fail("deformlanding.begin: the film is deeper than the tank") }
+            k = markers.len
+            deformsplash.column(mut markers, f64(i), f64(j), deep)
+            // The film rises at its surface and stands still at the bottom.
+            while k < markers.len {
+                markers[k + deformsplash.SPEED + 1] = floatBits(c.rate * (fromBits(markers[k + 1]) - 1.0) / deep)
+                k = k + deformsplash.MARKER
+            }
+            t[deformsplash.FASTEST] = floatBits(num.max(real(t, deformsplash.FASTEST), num.abs(c.rate)))
+        }
+    }
+    seeds = markers.len / deformsplash.MARKER
+    cells = restrict(t, markers, plate, 0, seeds)
+    link = array(HEAD + cells.len)
+    link[SIDE] = n
+    link[PITCH] = plate[fluidplate.pitch]
+    link[SEEDS] = seeds
+    vec.store(mut link, CORNER, corner)
+    link[TANK_PITCH] = t[deformsplash.PITCH]
+    link[TANK_SIDE] = side
+    for i in 0..cells.len { link[HEAD + i] = cells[i] }
+    return move link
+}
+
+fn matches(link: u64[], t: u64[], markers: vector, plate: u64[], w: u64[]) -> bool {
+    if link[SIDE] != plate[fluidplate.side] || link[PITCH] != plate[fluidplate.pitch] { return false }
+    if link[SIDE] != w[fluidplate.side] || link[PITCH] != w[fluidplate.pitch] { return false }
+    if link[TANK_SIDE] != t[deformsplash.SIDE] || link[TANK_PITCH] != t[deformsplash.PITCH] { return false }
+    for i in 0..3 {
+        if link[CORNER + i] != t[deformsplash.CORNER + i] { return false }
+    }
+    return markers.len / deformsplash.MARKER >= link[SEEDS]
+}
+
+// Send the waves of the tank out into the film through a ring near its walls.
+fn couple(link: u64[], t: u64[], markers: vector, plate: u64[], mut w: u64[]) {
+    if !matches(link, t, markers, plate, w) { fail("deformlanding.couple: the tank, film and link do not belong together") }
+    h = restrict(t, markers, plate, 0, markers.len / deformsplash.MARKER)
+    n = link[SIDE]
+    middle = 0.5 * f64(n - 1)
+    corner = vec.load(t, deformsplash.CORNER)
+    width = real(t, deformsplash.PITCH) * f64(t[deformsplash.SIDE])
+    fresh = now(w)
+    old = before(w)
+    for k in 0..n * n {
+        if real(link, HEAD + k * 2) > 0.0 {
+            u = (f64(k % n) - middle) * real(link, PITCH) - corner.x - 0.5 * width
+            v = (f64(k / n) - middle) * real(link, PITCH) - corner.z - 0.5 * width
+            edge = 0.5 * width - sqrt(u * u + v * v)
+            mix = num.clamp01(1.0 - num.abs(edge / width - 0.128) / 0.081)
+            if mix > 0.0 {
+                delta = real(h, k * 2) - real(link, HEAD + k * 2)
+                past = delta - real(h, k * 2 + 1) * real(w, fluidplate.interval)
+                a = real(w, fresh + k)
+                b = real(w, old + k)
+                w[fresh + k] = floatBits(a + 0.64 * mix * (delta - a))
+                w[old + k] = floatBits(b + 0.64 * mix * (past - b))
+            }
+        }
+    }
+}
+
+// Give the water back to the film: what the bed moved and all that landed. The
+// tank is spent after this.
+fn finish(link: u64[], t: u64[], markers: vector, mut plate: u64[], mut w: u64[]) {
+    if !matches(link, t, markers, plate, w) { fail("deformlanding.finish: the tank, film and link do not belong together") }
+    bed = restrict(t, markers, plate, 0, link[SEEDS])
+    incoming = restrict(t, markers, plate, link[SEEDS], markers.len / deformsplash.MARKER)
+    // The curved surface can hold more than the film had. Take no more than was
+    // there and give back as much.
+    debits = 0.0
+    credits = 0.0
+    n = link[SIDE]
+    for i in 0..n * n {
+        d = real(bed, i * 2) - real(link, HEAD + i * 2)
+        if d < 0.0 { debits = debits + num.min(0.0 - d, real(plate, fluidplate.plateHead + i)) } else { credits = credits + d }
+    }
+    scale = 0.0
+    if credits > 0.0 { scale = debits / credits }
+    fresh = now(w)
+    old = before(w)
+    for i in 0..n * n {
+        d = real(bed, i * 2) - real(link, HEAD + i * 2)
+        landed = real(incoming, i * 2)
+        rate = real(bed, i * 2 + 1) + real(incoming, i * 2 + 1)
+        if d != 0.0 || landed != 0.0 || rate != 0.0 {
+            cell = fluidplate.plateHead + i
+            depth = real(plate, cell)
+            transfer = d * scale
+            if d < 0.0 { transfer = num.max(0.0 - depth, d) }
+            level = fluidplate.meniscus(plate, i)
+            plate[cell] = floatBits(depth + transfer + landed)
+            ripple = d + landed - (fluidplate.meniscus(plate, i) - level)
+            w[fresh + i] = floatBits(0.47 * ripple)
+            w[old + i] = floatBits(0.47 * (ripple - rate * real(w, fluidplate.interval)))
+        }
+    }
+}
+
+// ---- One surface over tank and film, from impact_skin.blood ----
+
+// 1 in the middle of the tank and 0 before its walls.
+fn interior(x: f64, y: f64, n: u64) -> f64 {
+    half = 0.5 * f64(n)
+    dx = x - 2.0 - half
+    dy = y - 2.0 - half
+    edge = half - sqrt(dx * dx + dy * dy)
+    t = num.clamp01((edge - 0.049 * half) / num.max(3.0, 0.217 * half))
+    return t * t * t * (10.0 + t * (6.0 * t - 15.0))
+}
+
+// The weight of sample k of three around a marker at x.
+fn spline(x: f64, k: u64) -> f64 {
+    f = x + 0.5 - f64(u64(x + 0.5)) - 0.5
+    if k == 0 { return 0.5 * (0.5 - f) * (0.5 - f) }
+    if k == 1 { return 0.75 - f * f }
+    return 0.5 * (0.5 + f) * (0.5 + f)
+}
+
+// Volume and momentum on a lattice whose axes are x, -z and y.
+fn sampled(t: u64[], markers: vector, n: u64) -> u64[] {
+    out = array(n * n * (t[deformsplash.LEVELS] + 6) * 4)
+    from = f64(t[deformsplash.SIDE] + 3)
+    for i in 0..markers.len / deformsplash.MARKER {
+        a = i * deformsplash.MARKER
+        p = deformsplash.at(markers, a)
+        v = deformsplash.at(markers, a + deformsplash.SPEED)
+        mass = fromBits(markers[a + deformsplash.MASS])
+        x = p.x + 1.0
+        y = from - p.z
+        z = p.y + 2.0
+        base = u64(x - 0.5) + n * (u64(y - 0.5) + n * u64(z - 0.5))
+        for k in 0..3 {
+            for j in 0..3 {
+                m = mass * spline(y, j) * spline(z, k)
+                for q in 0..3 {
+                    c = (base + q + n * (j + n * k)) * 4
+                    w = m * spline(x, q)
+                    out[c] = floatBits(fromBits(out[c]) + w)
+                    out[c + 1] = floatBits(fromBits(out[c + 1]) + v.x * w)
+                    out[c + 2] = floatBits(fromBits(out[c + 2]) + v.y * w)
+                    out[c + 3] = floatBits(fromBits(out[c + 3]) + v.z * w)
+                }
+            }
+        }
+    }
+    return move out
+}
+
+// The field whose zero is the surface. At the ring near the walls it is that of
+// the film.
+fn fieldOf(t: u64[], samples: u64[], n: u64, verts: vector, ids: u64[], span: u64) -> u64[] {
+    field = array(samples.len / 4)
+    for i in 0..field.len { field[i] = floatBits(-0.5) }
+    side = t[deformsplash.SIDE]
+    scale = f64(span) / f64(side)
+    corner = vec.load(t, deformsplash.CORNER)
+    pitch = real(t, deformsplash.PITCH)
+    plain = array(8)
+    for j in 1..n - 1 {
+        z = num.clamp((f64(side + 2) - f64(j)) * scale, 0.0, f64(span))
+        for i in 1..n - 1 {
+            x = num.clamp((f64(i) - 2.0) * scale, 0.0, f64(span))
+            fluidplate.between(verts, ids, x, z, span, mut plain)
+            center = num.max(2.05, 3.0 + (real(plain, 1) - corner.y) / pitch)
+            lid = interior(f64(i), f64(j), side)
+            col = i + n * j
+            field[col + 2 * n * n] = floatBits(0.5)
+            for k in 3..t[deformsplash.LEVELS] + 5 {
+                slot = col + k * n * n
+                y = f64(k) - center
+                edge = num.clamp(0.0 - y, -0.5, 0.5)
+                iso = 0.462 - 0.248 * num.clamp01((y - 0.219) / 2.4)
+                v = num.min(0.51, real(samples, slot * 4) - iso)
+                field[slot] = floatBits(edge + lid * (v - edge))
+            }
+        }
+    }
+    return move field
+}
+
+// The mean speed around a place of the lattice.
+fn flux(samples: u64[], p: vec.V3, n: u64) -> vec.V3 {
+    i = u64(p.x)
+    j = u64(p.y)
+    k = u64(p.z)
+    u = p.x - f64(i)
+    v = p.y - f64(j)
+    w = p.z - f64(k)
+    sum = 0.0
+    out = rigidmath.zero()
+    for c in 0..8 {
+        x = c % 2
+        y = c / 2 % 2
+        z = c / 4
+        q = num.mix(1.0 - u, u, f64(x)) * num.mix(1.0 - v, v, f64(y)) * num.mix(1.0 - w, w, f64(z))
+        a = (i + x + n * (j + y + n * (k + z))) * 4
+        sum = sum + q * real(samples, a)
+        out = rigidmath.along(out, vec.load(samples, a + 1), q)
+    }
+    return vec.mul(out, 1.0 / num.max(0.001, sum))
+}
+
+// Blend the normals of a polished contour with their neighbours.
+fn soften(mut verts: vector, tris: vector) {
+    n = verts.len / 8
+    sums = array(n * 3)
+    for t in 0..tris.len / 3 {
+        for k in 0..3 {
+            a = tris[t * 3 + k]
+            b = rigidpoly.at(verts, tris[t * 3 + (k + 1) % 3] * 8 + 3)
+            c = rigidpoly.at(verts, tris[t * 3 + (k + 2) % 3] * 8 + 3)
+            vec.store(mut sums, a * 3, vec.add(vec.load(sums, a * 3), vec.add(b, c)))
+        }
+    }
+    for i in 0..n {
+        around = vec.load(sums, i * 3)
+        size = vec.length(around)
+        if size > 0.0001 {
+            own = rigidpoly.at(verts, i * 8 + 3)
+            mixed = vec.unit(vec.add(vec.mul(own, 0.70), vec.mul(around, 0.30 / size)))
+            if vec.dot(mixed, own) > 0.75 {
+                verts[i * 8 + 3] = floatBits(mixed.x)
+                verts[i * 8 + 4] = floatBits(mixed.y)
+                verts[i * 8 + 5] = floatBits(mixed.z)
+            }
+        }
+    }
+}
+
+// Cut the part under the tank out of the surface of the film. Returns the
+// vertex of every corner of the hole, `none` words of the plate's cells.
+fn opened(m: u64[], corner: vec.V3, pitch: f64, span: u64, mut verts: vector, mut tris: vector) -> u64[] {
+    for i in 0..m[0] {
+        uv = mesh.uvAt(m, i)
+        mesh.vertex(mut verts, mesh.position(m, i), mesh.normalAt(m, i), uv.u, uv.v)
+    }
+    ids = array((span + 1) * (span + 1))
+    for i in 0..ids.len { ids[i] = mesh.none }
+    inside = array(m[0])
+    last = f64(span) + 0.1
+    for i in 0..m[0] {
+        q = vec.mul(vec.sub(mesh.position(m, i), corner), 1.0 / pitch)
+        if q.x >= -0.1 && q.z >= -0.1 && q.x <= last && q.z <= last {
+            inside[i] = 1
+            ids[u64(q.x + 0.5) + (span + 1) * u64(q.z + 0.5)] = i
+        }
+    }
+    for t in 0..m[1] {
+        a = mesh.corner(m, t, 0)
+        b = mesh.corner(m, t, 1)
+        c = mesh.corner(m, t, 2)
+        if inside[a] + inside[b] + inside[c] < 3 { mesh.triangle(mut tris, a, b, c) }
+    }
+    // Where the plate is dry the joint runs under the ground.
+    for k in 0..ids.len {
+        if ids[k] == mesh.none {
+            ids[k] = verts.len / 8
+            mesh.vertex(mut verts, vec.add(corner, vec.V3(f64(k % (span + 1)) * pitch, -0.009, f64(k / (span + 1)) * pitch)), rigidmath.up(), 0.0, 0.5)
+        }
+    }
+    return move ids
+}
+
+// Drops too small for the contour, each with its own volume.
+fn beads(t: u64[], markers: vector, field: u64[], n: u64, mut verts: vector, mut tris: vector, mut speeds: vector) {
+    side = t[deformsplash.SIDE]
+    pitch = real(t, deformsplash.PITCH)
+    list = vector()
+    for i in 0..markers.len / deformsplash.MARKER {
+        a = i * deformsplash.MARKER
+        p = deformsplash.at(markers, a)
+        if p.y >= 2.0 {
+            x = p.x + 1.0
+            y = f64(side + 3) - p.z
+            c = u64(x) + n * (u64(y) + n * u64(p.y + 2.0))
+            alone = true
+            for k in 0..8 {
+                if real(field, c + k % 2 + n * (k / 2 % 2) + n * n * (k / 4)) >= 0.0 { alone = false }
+            }
+            mass = fromBits(markers[a + deformsplash.MASS])
+            w = interior(x, y, side)
+            if alone && w > 0.16 && mass > 0.015 {
+                q = deformsplash.world(t, p)
+                v = deformsplash.at(markers, a + deformsplash.SPEED)
+                r = w * pitch * num.pow(mass * 0.75 / num.pi(), 1.0 / 3.0)
+                fluidskin.add(mut list, vec.V3(q.x, 0.0 - q.z, q.y), r / 1.066, vec.V3(v.x, 0.0 - v.z, v.y), 3.0, -1.0, 0.0)
+            }
+        }
+    }
+    cloud = fluidskin.markers(list)
+    ball = mesh.icosphere(1.0, 1)
+    for i in 0..cloud[0] {
+        from = verts.len
+        fluidskin.drop(mut verts, mut tris, ball, cloud, i)
+        v = vec.V3(fluidskin.word(cloud, i, 5), fluidskin.word(cloud, i, 7), 0.0 - fluidskin.word(cloud, i, 6))
+        k = from
+        while k < verts.len {
+            verts[k + 6] = floatBits(0.115)
+            verts[k + 7] = floatBits(0.5)
+            vec.append(mut speeds, v)
+            k = k + 8
+        }
+    }
+}
+
+// The surface of the whole film with the splash in it. `film` is the mesh from
+// `fluidplate.waves`. Read the result with fluidsurface.surface and
+// fluidsurface.velocities.
+fn surface(t: u64[], markers: vector, film: u64[], platePitch: f64) -> u64[] {
+    side = t[deformsplash.SIDE]
+    pitch = real(t, deformsplash.PITCH)
+    if !rigidmath.finite(platePitch) || platePitch < pitch || platePitch > 6.001 * pitch { fail("deformlanding.surface: wrong pitch of the plate") }
+    step = u64(platePitch / pitch + 0.5)
+    span = side / step
+    if side % step != 0 || span < 6 || num.abs(platePitch / pitch - f64(step)) > 0.0001 { fail("deformlanding.surface: the tank must divide the cells of the plate evenly") }
+    corner = vec.load(t, deformsplash.CORNER)
+    n = side + 5
+    samples = sampled(t, markers, n)
+    verts = vector()
+    tris = vector()
+    ids = opened(film, corner, platePitch, span, mut verts, mut tris)
+    field = fieldOf(t, samples, n, verts, ids, span)
+    points = vector()
+    raw = vector()
+    if !fluidskin.contour(field, n, n, t[deformsplash.LEVELS] + 6, rigidmath.zero(), 1.0, fluidskin.mostTriangles, mut points, mut raw) { fail("deformlanding.surface: more than 2,097,152 triangles") }
+    grid = vector(points.len)
+    for x in points { push(mut grid, x) }
+    skin = vector()
+    skins = vector()
+    fluidskin.polish(mut points, raw, mut skin, mut skins)
+    soften(mut skin, skins)
+    speeds = vector()
+    for i in 0..verts.len / 8 { vec.append(mut speeds, rigidmath.zero()) }
+    last = f64(side + 2)
+    index = array(grid.len / 3)
+    plain = array(8)
+    for i in 0..index.len {
+        p = rigidpoly.at(grid, i * 3)
+        index[i] = mesh.none
+        if p.x >= 2.0 && p.x <= last && p.y >= 2.0 && p.y <= last && p.z >= 2.0 {
+            u = (p.x - 2.0) / f64(step)
+            v = (last - p.y) / f64(step)
+            if p.x == 2.0 || p.x == last || p.y == 2.0 || p.y == last { index[i] = ids[u64(u + 0.5) + (span + 1) * u64(v + 0.5)] } else {
+                blend = interior(p.x, p.y, side)
+                fluidplate.between(verts, ids, u, v, span, mut plain)
+                base = vec.load(plain, 0)
+                q = rigidpoly.at(skin, i * 8)
+                place = rigidmath.along(corner, vec.V3(q.x - 2.0, q.y - 3.0, last + q.z), pitch)
+                normal = vec.unit(vec.add(vec.mul(vec.load(plain, 3), 1.0 - blend), vec.mul(rigidpoly.at(skin, i * 8 + 3), blend)))
+                place = vec.mix(base, place, blend)
+                index[i] = verts.len / 8
+                mesh.vertex(mut verts, place, normal, real(plain, 6) / (1.0 + 5.0 * num.max(0.0, place.y - base.y)), 0.5)
+                vec.append(mut speeds, vec.mul(flux(samples, p, n), blend * num.clamp01(0.45 * (p.z - 2.0))))
+            }
+        }
+    }
+    for i in 0..skins.len / 3 {
+        a = index[skins[i * 3]]
+        b = index[skins[i * 3 + 1]]
+        c = index[skins[i * 3 + 2]]
+        if a != mesh.none && b != mesh.none && c != mesh.none { fluidplate.patchFace(mut tris, a, b, c) }
+    }
+    beads(t, markers, field, n, mut verts, mut tris, mut speeds)
+    m = mesh.finish(verts, tris)
+    rates = array(speeds.len)
+    for i in 0..speeds.len { rates[i] = speeds[i] }
+    none = array(8)
+    return fluidsurface.bundle(m, rates, none, 0, 0)
+}
+
+// ---- Checkpoints, from impact_checkpoint.blood ----
+
+// A saved landing is a file of words: magic, tick, key, the sizes of the parts,
+// the budget, then the plate, the waves, the fine film and its waves, the link,
+// the tank's largest speed and the markers, and a seal over all of it. Doubles
+// are stored whole, so a restored run goes on bit for bit.
+const MAGIC = 0x32305443504D4956
+const SEAL = 64
+const LARGEST = 134217728
+
+fn put(mut out: byteVector, x: u64) {
+    for k in 0..8 { push(mut out, x >> k * 8 & 255) }
+}
+
+fn putAll(mut out: byteVector, a: u64[]) {
+    for x in a { put(mut out, x) }
+}
+
+fn get(data: u8[], at: u64) -> u64 {
+    x = 0
+    for k in 0..8 { x = x | u64(data[at + k]) << k * 8 }
+    return x
+}
+
+fn letters(mut out: byteVector, s: string) {
+    for i in 0..s.len { push(mut out, s[i]) }
+}
+
+fn packed(b: byteVector) -> u8[] {
+    data = heap(b.len)
+    for i in 0..b.len { data[i] = b[i] }
+    return move data
+}
+
+// Start a key with everything that shapes the solution. Add the shot's drops up
+// to the saved tick, then hash it with `keyOf`.
+fn recipe(t: u64[], plate: u64[], w: u64[], window: u64[], fine: u64[], mut out: byteVector) {
+    clear(mut out)
+    letters(mut out, "impact-grid/2:f64:ordered-flip")
+    for i in 0..10 { put(mut out, t[i]) }
+    for i in 0..fluidplate.plateHead { put(mut out, plate[i]) }
+    put(mut out, w[fluidplate.speed])
+    put(mut out, w[fluidplate.drag])
+    putAll(mut out, window)
+    put(mut out, fine[fluidplate.speed])
+    put(mut out, fine[fluidplate.drag])
+}
+
+fn keyOf(recipe: byteVector) -> string {
+    data = packed(recipe)
+    return host.sha256(data)
+}
+
+// Save a landing after a whole tick, up to 128 MiB. `under` and `fine` are the
+// film and the waves of a window.
+fn save(tick: u64, key: string, budget: f64, t: u64[], markers: vector, link: u64[], plate: u64[], w: u64[], under: u64[], fine: u64[]) -> u8[] {
+    if key.len != 64 { fail("deformlanding.save: the key has 64 letters") }
+    if !matches(link, t, markers, plate, w) { fail("deformlanding.save: the tank, film and link do not belong together") }
+    words = 9 + plate.len + w.len + under.len + fine.len + link.len + markers.len
+    if words * 8 + 64 + SEAL > LARGEST { fail("deformlanding.save: more than 128 MiB") }
+    out = byteVector()
+    put(mut out, MAGIC)
+    put(mut out, tick)
+    letters(mut out, key)
+    put(mut out, plate.len)
+    put(mut out, under.len)
+    put(mut out, link[SEEDS])
+    put(mut out, markers.len)
+    put(mut out, floatBits(budget))
+    put(mut out, t[deformsplash.FASTEST])
+    put(mut out, link.len)
+    putAll(mut out, plate)
+    putAll(mut out, w)
+    putAll(mut out, under)
+    putAll(mut out, fine)
+    putAll(mut out, link)
+    for x in markers { put(mut out, x) }
+    body = packed(out)
+    letters(mut out, host.sha256(body))
+    return packed(out)
+}
+
+fn same(data: u8[], at: u64, s: string) -> bool {
+    for i in 0..s.len {
+        if u64(data[at + i]) != u64(s[i]) { return false }
+    }
+    return true
+}
+
+// Whether words of the file are finite doubles.
+fn finiteAt(data: u8[], at: u64, count: u64) -> bool {
+    for i in 0..count {
+        if !rigidmath.finite(fromBits(get(data, at + i * 8))) { return false }
+    }
+    return true
+}
+
+fn take(data: u8[], at: u64, mut out: u64[]) {
+    for i in 0..out.len { out[i] = get(data, at + i * 8) }
+}
+
+// Restore a landing over one with the same layout. False when the file is of
+// another tick or key, or damaged. Then nothing has changed.
+fn restore(data: u8[], tick: u64, key: string, mut budget: u64[], mut t: u64[], mut markers: vector, mut link: u64[], mut plate: u64[], mut w: u64[], mut under: u64[], mut fine: u64[]) -> bool {
+    first = 16 + 64 + 56
+    if data.len < first + SEAL || data.len > LARGEST || key.len != 64 { return false }
+    if get(data, 0) != MAGIC || get(data, 8) != tick || !same(data, 16, key) { return false }
+    count = get(data, 104)
+    if get(data, 80) != plate.len || get(data, 88) != under.len || get(data, 128) != link.len || count > data.len { return false }
+    parts = plate.len + w.len + under.len + fine.len + link.len
+    if data.len != first + (parts + count) * 8 + SEAL || count % deformsplash.MARKER != 0 || get(data, 96) > count / deformsplash.MARKER { return false }
+    body = heap(data.len - SEAL)
+    for i in 0..body.len { body[i] = data[i] }
+    if !same(data, body.len, host.sha256(body)) { return false }
+    peak = fromBits(get(data, 120))
+    held = fromBits(get(data, 112))
+    if !rigidmath.finite(peak + held) || peak < 0.0 || held < 0.0 { return false }
+    // The layout must be the one of the shot.
+    a = first
+    b = a + plate.len * 8
+    c = b + w.len * 8
+    d = c + under.len * 8
+    e = d + fine.len * 8
+    f = e + link.len * 8
+    for i in 0..2 {
+        if get(data, a + i * 8) != plate[i] || get(data, b + i * 8) != w[i] || get(data, c + i * 8) != under[i] || get(data, d + i * 8) != fine[i] || get(data, e + i * 8) != link[i] { return false }
+    }
+    if get(data, b + fluidplate.newest * 8) > 1 || get(data, d + fluidplate.newest * 8) > 1 || get(data, e + SEEDS * 8) != get(data, 96) || get(data, e + TANK_SIDE * 8) != t[deformsplash.SIDE] { return false }
+    if !finiteAt(data, a + 8, plate.len - 1) || !finiteAt(data, b + 8, w.len - 1) || !finiteAt(data, c + 8, under.len - 1) || !finiteAt(data, d + 8, fine.len - 1) || !finiteAt(data, e + 8, link.len - 1) || !finiteAt(data, f, count) { return false }
+    high = f64(t[deformsplash.SIDE] + 1)
+    top = f64(t[deformsplash.LEVELS] + 1)
+    for i in 0..count / deformsplash.MARKER {
+        m = f + i * deformsplash.MARKER * 8
+        x = fromBits(get(data, m))
+        y = fromBits(get(data, m + 8))
+        z = fromBits(get(data, m + 16))
+        if !(x >= 1.0 && x < high && z >= 1.0 && z < high && y >= 1.0 && y < top) || !(fromBits(get(data, m + 48)) > 0.0) { return false }
+    }
+    take(data, a, mut plate)
+    take(data, b, mut w)
+    take(data, c, mut under)
+    take(data, d, mut fine)
+    take(data, e, mut link)
+    clear(mut markers)
+    for i in 0..count { push(mut markers, get(data, f + i * 8)) }
+    budget[0] = floatBits(held)
+    // The next tick rebuilds the grid from the markers.
+    for i in deformsplash.HEAD..deformsplash.plane(t, deformsplash.DIAGONAL) { t[i] = 0 }
+    t[deformsplash.TOP] = t[deformsplash.LEVELS] + 1
+    t[deformsplash.WET] = 0
+    t[deformsplash.FASTEST] = floatBits(peak)
+    return true
+}

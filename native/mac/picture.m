@@ -271,3 +271,47 @@ vx_result vx_ext_hostSymbol(const char *name, uint64_t points, uint64_t weight, 
         return mac_ok();
     }
 }
+
+// ---- JPEG and the Rec. 709 profile, from src/mac/project_os_mac.m ----
+
+static vx_buffer given(CFDataRef data) {
+    size_t n = data ? (size_t)CFDataGetLength(data) : 0;
+    uint8_t *out = n ? malloc(n) : NULL;
+    if (out) memcpy(out, CFDataGetBytePtr(data), n);
+    if (data) CFRelease(data);
+    return (vx_buffer){out, out ? n : 0};
+}
+
+// Packed BGRA bytes, rows from the top, as an opaque sRGB JPEG. Empty when it
+// did not work.
+vx_buffer vx_ext_hostPictureJpeg(const uint8_t *bgra, uint64_t size, uint64_t width, uint64_t height, uint64_t quality) {
+    used = true;
+    double q = mac_double(quality);
+    if (!width || !height || width > 16384 || height > 16384 || size != width * height * 4 || !(q >= 0 && q <= 1)) return (vx_buffer){0};
+    @autoreleasepool {
+        CGColorSpaceRef srgb = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+        CGDataProviderRef bytes = CGDataProviderCreateWithData(NULL, bgra, size, NULL);
+        CGImageRef image = CGImageCreate(width, height, 8, 32, width * 4, srgb, kCGBitmapByteOrder32Little | (CGBitmapInfo)kCGImageAlphaNoneSkipFirst, bytes, NULL, false, kCGRenderingIntentDefault);
+        CFMutableDataRef file = CFDataCreateMutable(NULL, 0);
+        CGImageDestinationRef to = CGImageDestinationCreateWithData(file, CFSTR("public.jpeg"), 1, NULL);
+        bool ok = image && to;
+        if (ok) {
+            CGImageDestinationAddImage(to, image, (__bridge CFDictionaryRef)@{(__bridge NSString *)kCGImageDestinationLossyCompressionQuality: @(q)});
+            ok = CGImageDestinationFinalize(to);
+        }
+        if (to) CFRelease(to);
+        if (image) CGImageRelease(image);
+        CGDataProviderRelease(bytes);
+        CGColorSpaceRelease(srgb);
+        if (!ok) { CFRelease(file); file = NULL; }
+        return given(file);
+    }
+}
+
+// The ICC profile of Rec. 709, for files that name their colors.
+vx_buffer vx_ext_hostProfile709(void) {
+    CGColorSpaceRef space = CGColorSpaceCreateWithName(kCGColorSpaceITUR_709);
+    CFDataRef data = space ? CGColorSpaceCopyICCData(space) : NULL;
+    if (space) CGColorSpaceRelease(space);
+    return given(data);
+}

@@ -1,0 +1,486 @@
+// The viewer: one window with a library of films and files. `./velashot view`
+// starts it. Ported from Bloodshot's src/host/viewer/viewer_app.blood and
+// viewer_catalog.blood. Upstream also takes commands from other programs while
+// it runs, which this does not.
+//
+// Every film or file is shown by the workers of a program of its own: a film by
+// its binary, and a file by this program with `--open FILE`. So a film that
+// stops with an error does not take the window along.
+import film
+import host
+import json
+import mediafile
+import net
+import preview
+import scan
+import viewerfile
+
+const width = 960
+const height = 540
+const library = 232
+
+// Which of the two lists of an item is meant.
+enum Item { Film, Binary, File }
+
+// ---- The library ----
+
+fn has(path: string, what: string) -> bool {
+    for i in 0..path.len { if path[i] == what[0] { return true } }
+    return false
+}
+
+// The same file from any folder.
+fn absolute(path: string) -> Result {
+    if path.len > 0 && path[0] == '/' { return success(path) }
+    here = host.ask("/bin/pwd")?
+    if here.len > 0 && here[here.len - 1] == '\n' { here = slice(here, 0, here.len - 1)? }
+    return success(here + "/" + path)
+}
+
+fn ascii(path: string) -> string {
+    if !host.exists(path) { return "" }
+    data = host.read(path)
+    n = data.len
+    if n > 512 { n = 512 }
+    some = heap(n)
+    for i in 0..n {
+        some[i] = data[i]
+        if some[i] > 126 { some[i] = '?' }
+    }
+    r = scan.asText(some)
+    if r.ok { return r.value }
+    return ""
+}
+
+// The first comment of a film among its first six lines, without the slashes.
+fn about(path: string) -> string {
+    code = ascii(path)
+    start = 0
+    for line in 0..6 {
+        stop = start
+        while stop < code.len && code[stop] != '\n' { stop = stop + 1 }
+        from = start
+        while from < stop && code[from] == ' ' { from = from + 1 }
+        if from + 1 < stop && code[from] == '/' && code[from + 1] == '/' {
+            while from < stop && (code[from] == '/' || code[from] == ' ') { from = from + 1 }
+            if from < stop {
+                words = slice(code, from, stop)
+                return words.value
+            }
+        } else if from < stop { return "" }
+        start = stop + 1
+        if start > code.len { return "" }
+    }
+    return ""
+}
+
+fn binary(root: string, name: string) -> string {
+    return root + "/.build/" + name
+}
+
+// Add the films of the project that are not in the list yet.
+fn catalog(root: string, mut kinds: vector, mut targets: stringVector, mut others: stringVector) -> Result<u64> {
+    listed = host.ask(root + "/velashot\nfilms")?
+    start = 0
+    for i in 0..listed.len {
+        if listed[i] == '\n' {
+            name = slice(listed, start, i)?
+            start = i + 1
+            known = name == ""
+            for j in 0..targets.len { if Item(kinds[j]) == Item.Film && targets[j] == name { known = true } }
+            if !known { add(mut kinds, mut targets, mut others, Item.Film, name) }
+        }
+    }
+    return success(targets.len)
+}
+
+fn add(mut kinds: vector, mut targets: stringVector, mut others: stringVector, kind: Item, target: string) {
+    push(mut kinds, u64(kind))
+    push(mut targets, target)
+    push(mut others, "")
+}
+
+// A film by its name, or a file that is there.
+fn listOne(root: string, target: string, mut kinds: vector, mut targets: stringVector, mut others: stringVector) -> Result<u64> {
+    if !has(target, "/") && !has(target, ".") && host.exists(root + "/" + target + ".vel") {
+        add(mut kinds, mut targets, mut others, Item.Film, target)
+        return success(0)
+    }
+    if !host.exists(target) { return failure("no film or file named '" + target + "'") }
+    kind = Item.File
+    if mediafile.kindOf(target) == mediafile.Kind.None {
+        if !has(target, "/") || has(mediafile.nameOf(target), ".") { return failure("unsupported file: '" + target + "'") }
+        kind = Item.Binary
+    }
+    add(mut kinds, mut targets, mut others, kind, target)
+    return success(0)
+}
+
+// The lines of the library: a kind, a title and a detail each.
+fn rowsOf(root: string, kinds: vector, targets: stringVector, others: stringVector) -> string {
+    rows = stringVector()
+    for i in 0..targets.len {
+        kind = Item(kinds[i])
+        if kind == Item.Film {
+            line = about(root + "/" + targets[i] + ".vel")
+            if !host.exists(binary(root, targets[i])) { line = "Not built. " + line }
+            push(mut rows, "film\t" + targets[i] + "\t" + line)
+        } else {
+            name = mediafile.nameOf(targets[i])
+            where = "binary"
+            if kind == Item.File { where = mediafile.kindName(mediafile.kindOf(targets[i])) }
+            if others[i] != "" {
+                where = "compare"
+                name = name + " | " + mediafile.nameOf(others[i])
+            }
+            push(mut rows, where + "\t" + name + "\t" + targets[i])
+        }
+    }
+    return joinText(rows, "\n")
+}
+
+fn lines(all: string, mut out: stringVector) {
+    clear(mut out)
+    start = 0
+    for i in 0..all.len + 1 {
+        end = i == all.len
+        if !end { end = all[i] == '\n' }
+        if end {
+            if i > start {
+                one = slice(all, start, i)
+                push(mut out, one.value)
+            }
+            start = i + 1
+        }
+    }
+}
+
+// ---- One film or file ----
+
+// What `--describe` says about a film: numbers in `size` (width, height, fps,
+// frames), and names and values of its parameters and beats.
+fn learn(doc: string, mut size: u64[], mut names: stringVector, mut knobs: vector, mut beats: stringVector, mut times: vector) -> Result {
+    checked = json.parse(doc)?
+    keys = stringVector()
+    push(mut keys, "width")
+    push(mut keys, "height")
+    push(mut keys, "fps")
+    push(mut keys, "frames")
+    for i in 0..4 { size[i] = film.digits(json.raw(checked, keys[i])?)? }
+    list = json.raw(checked, "parameters")?
+    i = 0
+    one = json.at(list, 0)
+    while one.ok {
+        item = one.value
+        push(mut names, json.getString(item, "name")?)
+        push(mut knobs, floatBits(film.number(json.raw(item, "value")?)?))
+        push(mut knobs, floatBits(film.number(json.raw(item, "min")?)?))
+        push(mut knobs, floatBits(film.number(json.raw(item, "max")?)?))
+        i = i + 1
+        one = json.at(list, i)
+    }
+    marks = json.raw(checked, "beats")?
+    i = 0
+    one = json.at(marks, 0)
+    while one.ok {
+        item = one.value
+        push(mut beats, json.getString(item, "name")?)
+        push(mut times, film.digits(json.raw(item, "ns")?)?)
+        i = i + 1
+        one = json.at(marks, i)
+    }
+    return json.getString(checked, "title")
+}
+
+// Zero stands for a parameter without a changed value.
+fn forget(mut kept: dict) {
+    for i in 0..kept.len {
+        key = keyAt(kept, i)
+        kept[key] = 0
+    }
+}
+
+fn least(a: u64, b: u64) -> u64 {
+    if a < b { return a }
+    return b
+}
+
+// Even numbers that hold a picture.
+fn even(n: u64) -> string {
+    return text((n + 1) & ~1)
+}
+
+fn passed(name: string) -> string {
+    if film.option(name) == "" { return "" }
+    return "\n" + name + "\n" + film.option(name)
+}
+
+// Compile a film while the window goes on. The reason is empty when it worked,
+// and p[pNext] or p[pQuit] tell what the user did meanwhile.
+fn build(root: string, name: string, show: preview.Show, rows: stringVector, mut s: u64[], mut p: u64[]) -> string {
+    log = root + "/.build/view/build.log"
+    pid = host.hostWorkerRun(0, "/bin/sh\n-c\nexec \"$0\" build \"$1\" >\"$2\" 2>&1\n" + root + "/velashot\n" + name + "\n" + log, "")
+    if pid < i64(0) { return "cannot start ./velashot build" }
+    done = preview.notice(show, "Building " + name, "Build\t" + name, true, rows, mut s, mut p)
+    if p[preview.pIdle] != 3 {
+        host.hostWorkersEnd()
+        host.hostWorkerStop(pid)
+        return ""
+    }
+    host.hostWorkersEnd()
+    if host.wait(pid) { return "" }
+    said = ascii(log)
+    host.say(said)
+    if said == "" { return "The build failed" }
+    return said
+}
+
+fn firstLine(words: string) -> string {
+    for i in 0..words.len {
+        if words[i] == '\n' {
+            cut = slice(words, 0, i)
+            return cut.value
+        }
+    }
+    return words
+}
+
+// What to say in the panel about something that went wrong.
+fn trouble(words: string) -> string {
+    said = stringVector()
+    lines(words, mut said)
+    out = "Problem"
+    for i in 0..said.len { if i < 12 { out = out + "\n" + said[i] } }
+    return out
+}
+
+// Show item `at` until another one is chosen, which p[pNext] tells, or the
+// window closes. With `again` a film is built anew, and its frame, camera and
+// parameters stay as they were.
+fn present(root: string, at: u64, again: bool, kinds: vector, targets: stringVector, others: stringVector, show: preview.Show, mut kept: dict, mut s: u64[], mut p: u64[]) -> Result {
+    all = rowsOf(root, kinds, targets, others)
+    rows = stringVector()
+    lines(all, mut rows)
+    target = targets[at]
+    kind = Item(kinds[at])
+    name = target
+    if kind != Item.Film { name = mediafile.nameOf(target) }
+    host.hostViewClear(name)
+    before = array(preview.pWords)
+    for i in 0..preview.pWords { before[i] = p[i] }
+    frame = s[preview.sFrame]
+    program = target
+    if kind == Item.File { program = arg(0) + "\n--open\n" + target }
+    if kind == Item.Film {
+        program = binary(root, target)
+        if again || !host.exists(program) {
+            why = build(root, target, show, rows, mut s, mut p)
+            if p[preview.pIdle] != 3 { return success("") }
+            if why != "" { return failure(why) }
+            lines(rowsOf(root, kinds, targets, others), mut rows)
+        }
+    }
+    p[preview.pNext] = 0
+
+    // The size of a file is that of its picture, within a screen of full HD.
+    size = array(4)
+    shape = even(width) + "x" + even(height)
+    jobs = film.countOption("--jobs", 10, 1, 32)?
+    if kind == Item.File {
+        file = mediafile.open(target)?
+        if file.kind != mediafile.Kind.Model {
+            shape = even(mediafile.fitted(file.width, file.height, 1920, 1080, false)) + "x" + even(mediafile.fitted(file.width, file.height, 1920, 1080, true))
+            jobs = least(jobs, 3)
+            if file.frames == 1 { jobs = 1 }
+        }
+    }
+    if film.option("--size") != "" { shape = film.option("--size") }
+    program = program + "\n--size\n" + shape
+    names = stringVector()
+    knobs = vector()
+    beats = stringVector()
+    times = vector()
+    doc = host.ask(program + "\n--describe")
+    learned = doc
+    if doc.ok { learned = learn(doc.value, mut size, mut names, mut knobs, mut beats, mut times) }
+    if !learned.ok {
+        // An older binary cannot describe itself.
+        if kind != Item.Film || again { return learned }
+        why = build(root, target, show, rows, mut s, mut p)
+        if p[preview.pIdle] != 3 { return success("") }
+        if why != "" { return failure(why) }
+        doc = host.ask(program + "\n--describe")
+        if !doc.ok { return doc }
+        learned = learn(doc.value, mut size, mut names, mut knobs, mut beats, mut times)
+        if !learned.ok { return learned }
+    }
+    title = learned.value
+
+    // Workers of the film runner, the last one for the sound.
+    command = program + "\n--preview-shot\nunused.png\n--jobs\n" + text(jobs) + passed("--spp")
+    if film.has("--gpu") { command = command + "\n--gpu" }
+    if others[at] != "" { command = command + "\n--compare\n" + others[at] }
+    // A film finds its fonts and pictures from the folder of the project.
+    folder = ""
+    if kind == Item.Film { folder = root }
+    pids = vector()
+    for lane in 0..jobs + 1 {
+        pid = host.hostWorkerRun(lane, command + "\n--worker\npreview:" + text(lane), folder)
+        if pid > i64(0) { push(mut pids, u64(pid)) }
+    }
+
+    state = array(preview.sHead + knobs.len + times.len * 2)
+    q = array(preview.pWords)
+    preview.initial(mut state, mut q, 0, size[3], size[2], 0, size[3])
+    for i in preview.sLoop..preview.sMuted + 1 { state[i] = s[i] }
+    for i in preview.sDraw..preview.sPanel + 1 { state[i] = s[i] }
+    state[preview.sLayout] = s[preview.sLayout] & preview.hasLibrary
+    state[preview.sKnobs] = names.len
+    for i in 0..knobs.len { state[preview.sHead + i] = knobs[i] }
+    if again {
+        state[preview.sFrame] = frame
+        if frame >= size[3] { state[preview.sFrame] = size[3] - 1 }
+        for i in 0..4 { q[i] = before[i] }
+        for i in 0..3 { q[preview.pPan + i] = before[preview.pPan + i] }
+        q[preview.pFree] = before[preview.pFree]
+        for i in 0..names.len {
+            held = kept[names[i]]
+            if held != 0 { state[preview.sHead + i * 3] = held - 1 }
+        }
+    } else if film.option("--at") != "" && before[preview.pOpen] == 0 {
+        state[preview.sFrame] = least(film.frameAt(film.option("--at"), size[2])?, size[3] - 1)
+    }
+    forget(mut kept)
+    starts = array(times.len)
+    for i in 0..times.len {
+        starts[i] = times[i]
+        push(mut names, beats[i])
+    }
+    preview.beats(mut state, starts)
+    if others[at] != "" {
+        beside = mediafile.open(others[at])?
+        which = 1
+        if beside.frames > 1 { which = 2 }
+        preview.compare(mut state, mut q, which, title, mediafile.nameOf(others[at]))
+    }
+    q[preview.pOpen] = at + 1
+    view = preview.Show(title, size[0], size[1], jobs, jobs, show.mode, show.limit, show.shot)
+    done = preview.session(view, names, rows, mut state, mut q)
+    host.hostWorkersEnd()
+    for pid in pids { host.hostWorkerStop(i64(pid)) }
+    changed = ""
+    for i in 0..knobs.len / 3 {
+        value = state[preview.sHead + i * 3]
+        if value != knobs[i * 3] {
+            changed = changed + " --set " + names[i] + "=" + film.short(fromBits(value))
+            key = names[i]
+            kept[key] = value + 1
+        }
+    }
+    if changed != "" { print(name + " changed:" + changed) }
+    for i in 0..preview.sHead { s[i] = state[i] }
+    for i in 0..preview.pWords { p[i] = q[i] }
+    return done
+}
+
+// ---- The window ----
+
+fn wants(name: string) -> u64 {
+    if name == "--root" || name == "--size" || name == "--spp" || name == "--jobs" || name == "--at" { return 2 }
+    if name == "--preview-shot" || name == "--preview-for" { return 2 }
+    if name == "--gpu" { return 1 }
+    return 0
+}
+
+fn help() {
+    print("usage: ./velashot view [FILM|FILE [--compare FILE]]... [OPTIONS]")
+    print("  Films by name, pictures, EXR files, movies, .glb and .gltf files. The films of")
+    print("  the project follow in the library.")
+    print("  --at f57  --size WxH          First frame, and the size of the pictures")
+    print("  --spp N  --jobs N  --gpu      Path samples per pixel, processes, GPU")
+    print("  --preview-shot FILE.png       A picture of the window instead")
+    print("In the window")
+    print("  B or Tab  library      /  search      Up, Down  other item")
+    print("  Cmd-R     build and load again")
+}
+
+fn run() -> Result<u64> {
+    if film.has("--help") {
+        help()
+        return success(0)
+    }
+    root = film.option("--root")
+    if root == "" { return failure("the viewer needs --root DIR. Start it with ./velashot view") }
+    kinds = vector()
+    targets = stringVector()
+    others = stringVector()
+    i = 1
+    while arg(i) != "" {
+        step = wants(arg(i))
+        if arg(i) == "--compare" {
+            step = 2
+            if targets.len == 0 { return failure("--compare follows the film or file it belongs to") }
+            beside = mediafile.open(film.option("--compare"))?
+            if arg(i + 1) == "" { return failure("--compare needs a value") }
+            last = targets.len - 1
+            others[last] = absolute(arg(i + 1))?
+            if beside.kind == mediafile.Kind.Model { return failure("--compare takes a picture or a movie") }
+        }
+        if step == 0 {
+            given = arg(i)
+            if given[0] == '-' { return failure("unknown option '" + arg(i) + "'. Try --help") }
+            listOne(root, arg(i), mut kinds, mut targets, mut others)?
+            step = 1
+        }
+        i = i + step
+    }
+    catalog(root, mut kinds, mut targets, mut others)?
+    if targets.len == 0 { return failure("there is no film to show") }
+    limit = film.countOption("--preview-for", 0, 1, 600000)?
+    shot = film.option("--preview-shot")
+    if shot == "" && !host.hasScreen() { return failure("the viewer needs a screen. Try --preview-shot FILE.png") }
+    mode = 1
+    if limit > 0 { mode = 2 }
+    if shot != "" { mode = 0 }
+    s = array(preview.sHead)
+    p = array(preview.pWords)
+    s[preview.sLoop] = 1
+    s[preview.sPanel] = 1
+    s[preview.sLayout] = preview.hasLibrary
+    show = preview.Show("Velashot", width, height, 0, 1, mode, limit, shot)
+    opened = preview.open(show, library)
+    if !opened.ok { return failure(opened.error) }
+    kept = dict()
+    began = net.now()
+    next = 1
+    open = 0
+    while next > 0 {
+        again = next == open
+        if !again { forget(mut kept) }
+        open = next
+        now = show
+        if limit > 0 { now.limit = limit - least(limit - 1, net.now() - began) }
+        done = present(root, open - 1, again, kinds, targets, others, now, mut kept, mut s, mut p)
+        if !done.ok {
+            if shot != "" { return failure(done.error) }
+            host.say(targets[open - 1] + ": " + done.error)
+            rows = stringVector()
+            lines(rowsOf(root, kinds, targets, others), mut rows)
+            for k in 0..preview.pWords { p[k] = 0 }
+            p[preview.pOpen] = open
+            told = preview.notice(now, firstLine(done.error), trouble(done.error), false, rows, mut s, mut p)
+        }
+        next = p[preview.pNext]
+    }
+    host.hostViewClose()
+    return success(0)
+}
+
+fn main() {
+    if film.option("--open") != "" {
+        viewerfile.serve()
+        return
+    }
+    outcome = run()
+    if !outcome.ok { fail(outcome.error) }
+}

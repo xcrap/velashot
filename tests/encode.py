@@ -71,3 +71,32 @@ for name, (codec, pixels, fps, sound) in want.items():
         left = s[8000:20000:2]
         power = sum(v * v for v in left) / len(left)
         assert abs(power - 0.03125) < 0.002, (name, power)
+
+# Pieces: a header, one segment, no frame that refers to a later one, and the
+# right pictures although each was made on its own.
+import struct
+for name, first in (('piece0.mp4', 0), ('piece1.mp4', 12), ('piece2.mp4', 0)):
+    path = os.path.join(stage, name)
+    data = open(path, 'rb').read()
+    at, boxes = 0, []
+    while at < len(data):
+        size, kind = struct.unpack('>I4s', data[at:at + 8])
+        assert size >= 8, (name, kind, size)
+        boxes.append(kind.decode())
+        at += size
+    assert at == len(data), name
+    assert boxes[:2] == ['ftyp', 'moov'] and boxes.count('moof') == 1 and boxes.count('mdat') == 1, (name, boxes)
+    packets = json.loads(subprocess.check_output(
+        ['ffprobe', '-v', 'error', '-select_streams', 'v', '-show_packets', '-of', 'json', path]))['packets']
+    assert len(packets) == 12, (name, len(packets))
+    assert packets[0]['flags'].startswith('K'), name
+    times = [float(p['pts_time']) for p in packets]
+    assert times == sorted(times) and all(p['pts'] == p['dts'] for p in packets), (name, times)
+    raw = subprocess.check_output([
+        'ffmpeg', '-v', 'error', '-i', path, '-vf', 'scale=in_color_matrix=bt709:in_range=tv',
+        '-f', 'rawvideo', '-pix_fmt', 'rgb24', '-'])
+    assert len(raw) == 12 * W * H * 3, name
+    for f in (0, 11):
+        spot = f * W * H * 3 + (48 * W + (first + f) * 4 + 8) * 3
+        assert min(raw[spot:spot + 3]) > 235, (name, f, list(raw[spot:spot + 3]))
+    print(name, 'ok', boxes)

@@ -1,0 +1,431 @@
+// One hair: the cylinder of Chiang et al. (2016) with tilted cuticles, colored
+// from the bundle it should belong to, and a sampler over four orders of
+// internal reflection. Ports src/linux/trace/fiber.c.
+//
+// A tube resolves the chord that a ray cuts through one strand. A ribbon stands
+// for a bed of parallel strands and integrates over their width.
+//
+// `setup` fills `size` words of an arena and the others read them.
+import bsdf
+import num
+import vec
+
+const size = 64
+const radialAt = 0       // Across the strand, facing the viewer
+const opticalAt = 3      // Minus the absorption along the diameter, rgb
+const normalAt = 6       // Of the bed of a ribbon
+const bulkAt = 9         // Light that leaves the bed after more strands, rgb
+const ratioAt = 12
+const varianceAt = 13
+const sineAt = 14
+const cosineAt = 15
+const scaleAt = 16
+const clipAt = 17
+const transverseAt = 18
+const diffuseAt = 19
+const panelsAt = 20      // Whole, zero for a tube
+const weightsAt = 21     // Chance of each order
+const chordAt = 25       // Of a tube, twelve words as in `chord`
+const axisAt = 37
+const sinesAt = 40       // sin and cos of the tilted view for each order
+const returnAt = 48      // Share of the light among neighbors that turns back
+
+// Words of a chord: tt rgb, trt rgb, tail rgb, first reflection, offset, step.
+const tt = 0
+const trt = 3
+const tail = 6
+const first = 9
+const offset = 10
+const step = 11
+
+fn sat(x: f64) -> f64 {
+    return num.clamp01(x)
+}
+
+fn lum(v: u64[], at: u64) -> f64 {
+    return 0.2126 * fromBits(v[at]) + 0.7152 * fromBits(v[at + 1]) + 0.0722 * fromBits(v[at + 2])
+}
+
+// Any two directions across n.
+fn across(n: vec.V3) -> vec.V3 {
+    if num.abs(n.y) < 0.99 { return vec.unit(vec.V3(n.z, 0.0, 0.0 - n.x)) }
+    return vec.unit(vec.V3(0.0, n.z, 0.0 - n.y))
+}
+
+fn radial(axis: vec.V3, view: vec.V3) -> vec.V3 {
+    x = vec.cross(axis, view)
+    if vec.dot(x, x) > 1.0e-14 { return vec.unit(vec.cross(x, axis)) }
+    return across(axis)
+}
+
+fn nearestWhole(x: f64) -> f64 {
+    return num.floor(x + 0.5)
+}
+
+// How far from the middle a ray hits the round strand behind a flat facet, from
+// -1 to 1. A strand with three sides must not brighten when it turns a corner
+// to the camera.
+fn impact(axis: vec.V3, view: vec.V3, r: vec.V3, edge: vec.V3, turn: f64) -> f64 {
+    side = vec.cross(radial(axis, view), axis)
+    facet = vec.cross(axis, edge)
+    h = vec.dot(r, side)
+    if vec.dot(facet, facet) <= 0.0 || turn <= 1.1920928955078125e-7 { return h }
+    facet = vec.unit(facet)
+    if vec.dot(facet, r) < 0.0 { facet = vec.mul(facet, -1.0) }
+    wide = 2.0 * num.asin(num.min(0.5 * turn, 0.8660254037844386))
+    a = num.acos(num.clamp(vec.dot(side, facet), -1.0, 1.0))
+    x = a - 0.5 * wide
+    y = num.pi() - a - 0.5 * wide
+    right = num.cos(x - wide * nearestWhole(x / wide))
+    left = num.cos(y - wide * nearestWhole(y / wide))
+    return (2.0 * h + left - right) / (right + left)
+}
+
+// Light through a strand at the impact h.
+fn chord(mut f: u64[], at: u64, h: f64, to: u64) {
+    t = h * fromBits(f[at + ratioAt])
+    fr = bsdf.fresnel(sat(fromBits(f[at + cosineAt]) * sqrt(sat(1.0 - h * h))), 1.0 / 1.55)
+    root = sqrt(num.max(0.0, 1.0 - t * t))
+    for c in 0..3 {
+        beam = num.exp(fromBits(f[at + opticalAt + c]) * root)
+        bounce = fr * beam
+        a = (1.0 - fr) * (1.0 - fr) * beam
+        f[to + tt + c] = floatBits(a)
+        f[to + trt + c] = floatBits(a * bounce)
+        f[to + tail + c] = floatBits(a * bounce * bounce / num.max(1.0 - bounce, 1.0e-10))
+    }
+    f[to + first] = floatBits(fr)
+    f[to + offset] = floatBits(-2.0 * num.asin(num.clamp(h, -1.0, 1.0)))
+    f[to + step] = floatBits(num.pi() + 2.0 * num.asin(num.clamp(t, -1.0, 1.0)))
+}
+
+// Two Gauss nodes in angle, normalized to the projected width of the panel.
+struct Panel {
+    x: f64
+    y: f64
+    wx: f64
+    wy: f64
+}
+
+fn panel(a: f64, w: f64) -> Panel {
+    x = a + w * 0.21132486540518712
+    y = a + w * 0.7886751345948129
+    k = (num.sin(a + w) - num.sin(a)) / (num.cos(x) + num.cos(y))
+    return Panel(num.sin(x), num.sin(y), k * num.cos(x), k * num.cos(y))
+}
+
+fn escape(m: f64, v: f64) -> f64 {
+    x = num.max(m, 0.0)
+    return x / num.max(x + v, 1.0e-10)
+}
+
+// `scratch` words after the fiber: chords and the table of the azimuths.
+const spare = 128
+
+// Shade a strand. `axis` runs from root to tip, `view` points back along the
+// ray, `n` is the roughness around the strand and `h` the impact. A ribbon
+// passes `bed` true and the normal of its surface.
+fn setup(mut f: u64[], at: u64, axis: vec.V3, view: vec.V3, color: vec.V3, rough: f64, around: f64, h: f64, bed: bool, normal: vec.V3, lock: bool) {
+    r = radial(axis, view)
+    vec.store(mut f, at + radialAt, r)
+    vec.store(mut f, at + axisAt, axis)
+    sine = num.clamp(vec.dot(view, axis), -1.0, 1.0)
+    cosine = sqrt(sat(1.0 - sine * sine))
+    f[at + sineAt] = floatBits(sine)
+    f[at + cosineAt] = floatBits(cosine)
+    ct = sqrt(1.0 - sine / 1.55 * (sine / 1.55))
+    f[at + ratioAt] = floatBits(cosine / (1.55 * ct))
+    n = num.clamp(around, 0.04, 1.0)
+    scale = 0.626657069 * (0.265 * n + 1.194 * n * n + 5.372 * num.pow(n, 22.0))
+    clip = 1.0 / (1.0 + num.exp(num.pi() / scale))
+    f[at + scaleAt] = floatBits(scale)
+    f[at + clipAt] = floatBits(clip)
+    d = 5.969 + n * (-0.215 + n * (2.532 + n * (-10.73 + n * (5.574 + 0.245 * n))))
+    a = vec.V3(num.log(num.max(color.x, 1.0e-10)) / d, num.log(num.max(color.y, 1.0e-10)) / d, num.log(num.max(color.z, 1.0e-10)) / d)
+    vec.store(mut f, at + opticalAt, vec.mul(vec.scale(a, a), -2.0 / ct))
+    beta = num.clamp(rough, 0.04, 1.0)
+    v = 0.726 * beta + 0.812 * beta * beta + 3.7 * num.pow(beta, 20.0)
+    f[at + varianceAt] = floatBits(v * v)
+    for i in 0..4 {
+        shift = 0.0
+        if i == 0 { shift = -2.0 }
+        if i == 1 { shift = 1.0 }
+        if i == 2 { shift = 4.0 }
+        shift = shift * 0.05235987755982988
+        s = num.sin(shift)
+        c = num.cos(shift)
+        f[at + sinesAt + i * 2] = floatBits(cosine * s - sine * c)
+        f[at + sinesAt + i * 2 + 1] = floatBits(num.abs(cosine * c + sine * s))
+    }
+    f[at + panelsAt] = 0
+    f[at + diffuseAt] = 0
+    f[at + returnAt] = 0
+    vec.store(mut f, at + bulkAt, vec.V3(0.0, 0.0, 0.0))
+    vec.store(mut f, at + normalAt, normal)
+    total = 0.0
+    if !bed {
+        chord(mut f, at, num.clamp(h, -1.0, 1.0), at + chordAt)
+        if lock { neighbors(mut f, at) }
+        f[at + weightsAt] = f[at + chordAt + first]
+        for k in 0..3 { f[at + weightsAt + 1 + k] = floatBits(lum(f, at + chordAt + k * 3)) }
+        for k in 0..4 { total = total + fromBits(f[at + weightsAt + k]) }
+        total = total + fromBits(f[at + diffuseAt])
+    } else { total = beds(mut f, at, color) }
+    for k in 0..4 { f[at + weightsAt + k] = floatBits(fromBits(f[at + weightsAt + k]) / total) }
+    f[at + diffuseAt] = floatBits(fromBits(f[at + diffuseAt]) / total)
+}
+
+// Zinke et al. (2008) with two streams: part of the light that went through the
+// strand moves on among its neighbors, less of it in dark hair. Only the Metal
+// renderer of upstream has this: src/mac/shaders/pathtrace_fiber.metal.inc.
+fn neighbors(mut f: u64[], at: u64) {
+    o = at + opticalAt
+    a = sat(0.2126 * num.exp(fromBits(f[o])) + 0.7152 * num.exp(fromBits(f[o + 1])) + 0.0722 * num.exp(fromBits(f[o + 2])))
+    k = 0.75 * a * a
+    for i in 0..3 {
+        x = fromBits(f[at + chordAt + i])
+        f[at + bulkAt + i] = floatBits(x * k)
+        f[at + chordAt + i] = floatBits(x - x * k)
+    }
+    f[at + diffuseAt] = floatBits(lum(f, at + bulkAt))
+    f[at + returnAt] = floatBits(0.035 * a / (1.0 - 0.93 * a))
+}
+
+// Where light among neighbors goes: around the ray, or anywhere.
+fn phase(f: u64[], at: u64, d: vec.V3) -> f64 {
+    mu = sat(0.0 - vec.dot(vec.load(f, at + radialAt), d) * fromBits(f[at + cosineAt]) - vec.dot(vec.load(f, at + axisAt), d) * fromBits(f[at + sineAt]))
+    return num.mix(2.0 * mu * mu * mu, 0.25, fromBits(f[at + returnAt])) * 0.3183098861837907
+}
+
+// Light that leaves a bed at the first strand, and the rest that meets others.
+fn beds(mut f: u64[], at: u64, color: vec.V3) -> f64 {
+    scale = fromBits(f[at + scaleAt])
+    clip = fromBits(f[at + clipAt])
+    tv = sat(vec.dot(vec.load(f, at + radialAt), vec.load(f, at + normalAt)))
+    ts = sqrt(sat(1.0 - tv * tv))
+    f[at + transverseAt] = floatBits(tv)
+    panels = u64(num.max(8.0, num.ceil(0.5 * num.pi() / scale)))
+    f[at + panelsAt] = panels
+    table = at + size + 12
+    for j in 0..16 {
+        q = num.mix(clip, 1.0 - clip, (f64(j) + 0.5) / 16.0)
+        lg = scale * num.log(q / (1.0 - q))
+        f[table + j * 2] = floatBits(num.cos(lg))
+        f[table + j * 2 + 1] = floatBits(num.sin(lg))
+    }
+    rest = 0.5 - tv * 0.3183098861837907
+    if ts > 0.0 { rest = 0.5 - tv * 0.3183098861837907 * num.log((1.0 + ts) / num.max(tv, 1.0e-10)) / ts }
+    for k in 0..4 { f[at + weightsAt + k] = 0 }
+    wide = 0.5 * num.pi() / f64(panels)
+    c = at + size
+    for i in 0..panels * 2 {
+        q = panel(f64(i / 2) * wide, wide)
+        h = q.x
+        k = q.wx
+        if i & 1 == 1 {
+            h = q.y
+            k = q.wy
+        }
+        chord(mut f, at, h, c)
+        for order in 0..4 {
+            free = rest
+            if order < 3 {
+                base = fromBits(f[c + offset]) + fromBits(f[c + step]) * f64(order)
+                cb = num.cos(base)
+                sb = num.sin(base)
+                free = 0.0
+                for j in 0..16 {
+                    cj = fromBits(f[table + j * 2])
+                    sj = fromBits(f[table + j * 2 + 1])
+                    x = tv * (cb * cj - sb * sj)
+                    y = ts * (sb * cj + cb * sj)
+                    free = free + escape(x + y, tv) + escape(x - y, tv)
+                }
+                free = free / 32.0
+            }
+            if order == 0 {
+                e = fromBits(f[c + first])
+                f[at + weightsAt] = floatBits(fromBits(f[at + weightsAt]) + k * free * e)
+                for b in 0..3 { f[at + bulkAt + b] = floatBits(fromBits(f[at + bulkAt + b]) + k * (1.0 - free) * e) }
+            } else {
+                from = c + (order - 1) * 3
+                f[at + weightsAt + order] = floatBits(fromBits(f[at + weightsAt + order]) + k * free * lum(f, from))
+                for b in 0..3 { f[at + bulkAt + b] = floatBits(fromBits(f[at + bulkAt + b]) + k * (1.0 - free) * fromBits(f[from + b])) }
+            }
+        }
+    }
+    vec.store(mut f, at + bulkAt, vec.scale(vec.load(f, at + bulkAt), color))
+    f[at + diffuseAt] = floatBits(lum(f, at + bulkAt))
+    total = fromBits(f[at + diffuseAt])
+    for k in 0..4 { total = total + fromBits(f[at + weightsAt + k]) }
+    return total
+}
+
+// The Bessel function I0(x) times exp(-x), which never overflows.
+fn bessel(x: f64) -> f64 {
+    if x < 8.0 {
+        sum = 1.0
+        term = 1.0
+        for k in 1..15 {
+            term = term * 0.25 * x * x / f64(k * k)
+            sum = sum + term
+        }
+        return sum * num.exp(0.0 - x)
+    }
+    y = 0.125 / x
+    return (1.0 + y * (1.0 + y * (4.5 + y * (37.5 + y * 459.375)))) / sqrt(num.tau() * x)
+}
+
+fn varianceOf(f: u64[], at: u64, order: u64) -> f64 {
+    v = fromBits(f[at + varianceAt])
+    if order == 0 { return v }
+    if order == 1 { return v * 0.25 }
+    return v * 4.0
+}
+
+// The trimmed logistic over the azimuth.
+fn logistic(f: u64[], at: u64, angle: f64) -> f64 {
+    scale = fromBits(f[at + scaleAt])
+    x = angle - num.tau() * nearestWhole(angle / num.tau())
+    e = num.exp(0.0 - num.abs(x) / scale)
+    return e / (scale * (1.0 + e) * (1.0 + e) * (1.0 - 2.0 * fromBits(f[at + clipAt])))
+}
+
+// Light scattered toward d, already with its cosine, and the density of
+// `sample`. `f` has `spare` words after the fiber.
+fn eval(mut f: u64[], at: u64, d: vec.V3) -> bsdf.Value {
+    panels = f[at + panelsAt]
+    nl = vec.dot(vec.load(f, at + normalAt), d)
+    if panels > 0 && nl <= 0.0 { return bsdf.Value(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0) }
+    axis = vec.load(f, at + axisAt)
+    r = vec.load(f, at + radialAt)
+    si = num.clamp(vec.dot(axis, d), -1.0, 1.0)
+    ci = sqrt(sat(1.0 - si * si))
+    phi = 0.0
+    if ci > 0.0 { phi = num.atan2(vec.dot(vec.cross(axis, r), d), vec.dot(r, d)) }
+    m = at + size
+    for i in 0..4 {
+        v = varianceOf(f, at, i)
+        mx = fromBits(f[at + sinesAt + i * 2])
+        my = fromBits(f[at + sinesAt + i * 2 + 1])
+        far = (si - mx) * (si - mx) + (ci - my) * (ci - my)
+        f[m + i] = floatBits(bessel(ci * my / v) * num.exp(-0.5 * far / v) / (v * (1.0 - num.exp(-2.0 / v))))
+    }
+    if panels == 0 {
+        pdf = 0.0
+        sr = 0.0
+        sg = 0.0
+        sb = 0.0
+        c = at + chordAt
+        for i in 0..4 {
+            n = 0.15915494309189535
+            if i < 3 { n = logistic(f, at, phi - fromBits(f[c + offset]) - fromBits(f[c + step]) * f64(i)) }
+            k = fromBits(f[m + i]) * n
+            pdf = pdf + fromBits(f[at + weightsAt + i]) * k
+            if i == 0 {
+                e = fromBits(f[c + first]) * k
+                sr = e
+                sg = e
+                sb = e
+            } else {
+                from = c + (i - 1) * 3
+                sr = sr + fromBits(f[from]) * k
+                sg = sg + fromBits(f[from + 1]) * k
+                sb = sb + fromBits(f[from + 2]) * k
+            }
+        }
+        if fromBits(f[at + diffuseAt]) > 0.0 {
+            k = phase(f, at, d)
+            pdf = pdf + fromBits(f[at + diffuseAt]) * k
+            sr = sr + fromBits(f[at + bulkAt]) * k
+            sg = sg + fromBits(f[at + bulkAt + 1]) * k
+            sb = sb + fromBits(f[at + bulkAt + 2]) * k
+        }
+        return bsdf.Value(0.0, 0.0, 0.0, sr, sg, sb, pdf)
+    }
+    sr = 0.0
+    sg = 0.0
+    sb = 0.0
+    wide = 0.5 * num.pi() / f64(panels)
+    c = m + 4
+    for j in 0..panels * 2 {
+        q = panel(f64(j / 2) * wide, wide)
+        h = q.x
+        k = q.wx
+        if j & 1 == 1 {
+            h = q.y
+            k = q.wy
+        }
+        chord(mut f, at, h, c)
+        for i in 0..4 {
+            n = 0.15915494309189535
+            if i < 3 {
+                center = fromBits(f[c + offset]) + fromBits(f[c + step]) * f64(i)
+                n = 0.5 * (logistic(f, at, phi - center) + logistic(f, at, 0.0 - phi - center))
+            }
+            e = k * n * fromBits(f[m + i])
+            if i == 0 {
+                e = e * fromBits(f[c + first])
+                sr = sr + e
+                sg = sg + e
+                sb = sb + e
+            } else {
+                from = c + (i - 1) * 3
+                sr = sr + fromBits(f[from]) * e
+                sg = sg + fromBits(f[from + 1]) * e
+                sb = sb + fromBits(f[from + 2]) * e
+            }
+        }
+    }
+    share = nl / (nl + ci * fromBits(f[at + transverseAt]))
+    flat = nl * 0.3183098861837907
+    pdf = nl * fromBits(f[at + diffuseAt])
+    for i in 0..4 { pdf = pdf + fromBits(f[at + weightsAt + i]) * fromBits(f[m + i]) }
+    return bsdf.Value(0.0, 0.0, 0.0, sr * share + fromBits(f[at + bulkAt]) * flat, sg * share + fromBits(f[at + bulkAt + 1]) * flat, sb * share + fromBits(f[at + bulkAt + 2]) * flat, pdf * 0.3183098861837907)
+}
+
+// A direction with density eval(d).pdf from three numbers.
+fn sample(f: u64[], at: u64, x: f64, y: f64, z: f64) -> vec.V3 {
+    axis = vec.load(f, at + axisAt)
+    normal = vec.load(f, at + normalAt)
+    flat = fromBits(f[at + diffuseAt])
+    if z < flat && f[at + panelsAt] == 0 {
+        ahead = vec.sub(vec.mul(vec.load(f, at + radialAt), 0.0 - fromBits(f[at + cosineAt])), vec.mul(axis, fromBits(f[at + sineAt])))
+        t = across(ahead)
+        mu = sqrt(sqrt(y))
+        if z < flat * fromBits(f[at + returnAt]) { mu = 2.0 * y - 1.0 }
+        wide = sqrt(sat(1.0 - mu * mu))
+        turn = num.tau() * x
+        return vec.add(vec.mul(ahead, mu), vec.add(vec.mul(t, wide * num.cos(turn)), vec.mul(vec.cross(ahead, t), wide * num.sin(turn))))
+    }
+    if z < flat {
+        p = bsdf.disk(x, y)
+        return vec.add(vec.mul(normal, sqrt(1.0 - y)), vec.add(vec.mul(axis, p.a), vec.mul(vec.cross(axis, normal), p.b)))
+    }
+    left = z - flat
+    order = 0
+    while order < 3 && left >= fromBits(f[at + weightsAt + order]) {
+        left = left - fromBits(f[at + weightsAt + order])
+        order = order + 1
+    }
+    q = sat(left / num.max(1.0e-20, fromBits(f[at + weightsAt + order])))
+    v = varianceOf(f, at, order)
+    mx = fromBits(f[at + sinesAt + order * 2])
+    my = fromBits(f[at + sinesAt + order * 2 + 1])
+    c = num.clamp(1.0 + v * num.log(num.max(1.0e-30, num.mix(num.exp(-2.0 / v), 1.0, x))), -1.0, 1.0)
+    si = num.clamp(mx * c + my * sqrt(sat(1.0 - c * c)) * num.cos(num.tau() * y), -1.0, 1.0)
+    phi = num.tau() * q
+    r = vec.load(f, at + radialAt)
+    if f[at + panelsAt] > 0 {
+        phi = (q - 0.5) * num.pi()
+        r = normal
+    } else if order < 3 {
+        clip = fromBits(f[at + clipAt])
+        t = clip + (1.0 - 2.0 * clip) * num.min(q, 1.0 - q)
+        a = fromBits(f[at + scaleAt]) * num.log(num.max(1.0e-30, t) / (1.0 - t))
+        if q >= 0.5 { a = 0.0 - a }
+        phi = fromBits(f[at + chordAt + offset]) + f64(order) * fromBits(f[at + chordAt + step]) + num.clamp(a, 0.0 - num.pi(), num.pi())
+    }
+    k = sqrt(sat(1.0 - si * si))
+    return vec.add(vec.mul(axis, si), vec.add(vec.mul(r, k * num.cos(phi)), vec.mul(vec.cross(axis, r), k * num.sin(phi))))
+}

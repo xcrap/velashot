@@ -1,11 +1,15 @@
 // Movie files through AVFoundation: H.264, HEVC Main10 and ProRes, with sound.
 // Adapted from bloodshot src/mac/avwriter_mac.m, avwriter_audio_mac.m and
-// avwriter_capture_mac.m. The caller writes to a temporary path and renames it.
+// avwriter_capture_mac.m, and pieces from avwriter_piece_mac.m. The caller writes
+// to a temporary path and renames it.
 #import "mac.h"
 @import AVFoundation;
+@import UniformTypeIdentifiers;
 @import CoreMedia;
 @import CoreVideo;
 @import VideoToolbox;
+#include <errno.h>
+#include <fcntl.h>
 #include <unistd.h>
 
 // Matches encode.Codec in packages/encode.
@@ -13,10 +17,49 @@ enum { H264, HEVC, PRORES422, PRORES4444, CODECS };
 enum { SLOTS = 8, AUDIO_CHUNK = 4096 };
 static const double PATIENCE = 60;
 
+// A piece: a short run of frames as fragmented MP4, which a web page appends to
+// a movie that is playing. The writer hands over the header and one segment.
+@interface VelashotPiece : NSObject <AVAssetWriterDelegate> {
+@public
+    NSString *path;
+    int file, trouble;
+}
+@end
+
+@implementation VelashotPiece
+- (void)dealloc {
+    if (file >= 0) close(file);
+}
+
+- (void)assetWriter:(AVAssetWriter *)writer didOutputSegmentData:(NSData *)data segmentType:(AVAssetSegmentType)type {
+    @synchronized (self) {
+        if (trouble) return;
+        // Never through a link and never over a file that is there.
+        if (file < 0) file = open(path.fileSystemRepresentation, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0644);
+        if (file < 0) { trouble = errno; return; }
+        for (NSUInteger at = 0; at < data.length && !trouble;) {
+            ssize_t n = write(file, (const uint8_t *)data.bytes + at, data.length - at);
+            if (n > 0) at += (NSUInteger)n;
+            else if (n == 0 || errno != EINTR) trouble = n ? errno : EIO;
+        }
+    }
+}
+
+- (NSString *)finish {
+    @synchronized (self) {
+        if (file < 0 && !trouble) return @"the piece is empty";
+        if (file >= 0 && close(file) && !trouble) trouble = errno;
+        file = -1;
+        return trouble ? [NSString stringWithFormat:@"cannot write the piece: %s", strerror(trouble)] : nil;
+    }
+}
+@end
+
 @interface VelashotMovie : NSObject {
 @public
     AVAssetWriter *writer;
     AVAssetWriterInput *video, *audio;
+    VelashotPiece *piece;
     CVPixelBufferPoolRef pool;
     CMAudioFormatDescriptionRef sound;
     NSData *samples;
@@ -102,15 +145,17 @@ static bool ready(VelashotMovie *m, AVAssetWriterInput *input, NSString **why) {
 }
 
 // `track` is a Track of doubles, empty for a silent movie. Zero kilobits per
-// second keep the quality mode.
+// second keep the quality mode. `how` has bit 0 for a draft and bit 1 for a piece.
 vx_count vx_ext_hostMovieOpen(const char *path, uint64_t width, uint64_t height, uint64_t fps, uint64_t codec,
-                              uint64_t crf, uint64_t kbps, uint64_t keyframes, uint64_t draft,
+                              uint64_t crf, uint64_t kbps, uint64_t keyframes, uint64_t how,
                               const uint64_t *track, uint64_t trackLen) {
     @autoreleasepool {
         if (codec >= CODECS) return refuse(@"unknown codec");
         if (width < 16 || height < 16 || width > 16384 || height > 16384 || !fps || fps > 1000) return refuse(@"a movie needs 16 to 16384 pixels a side and 1 to 1000 frames per second");
         bool intra = codec == PRORES422 || codec == PRORES4444;
         if (!intra && ((width | height) & 1)) return refuse(@"4:2:0 video needs an even width and height");
+        bool draft = how & 1, piece = how & 2;
+        if (piece && (intra || trackLen)) return refuse(@"a piece is silent H.264 or HEVC");
         int slot = 0;
         while (slot < SLOTS && movies[slot]) slot++;
         if (slot == SLOTS) return refuse(@"too many movies are open");
@@ -123,9 +168,21 @@ vx_count vx_ext_hostMovieOpen(const char *path, uint64_t width, uint64_t height,
         NSError *error = nil;
         NSURL *url = [NSURL fileURLWithPath:@(path)];
         [NSFileManager.defaultManager removeItemAtURL:url error:nil];
-        m->writer = [AVAssetWriter assetWriterWithURL:url fileType:intra ? AVFileTypeQuickTimeMovie : AVFileTypeMPEG4 error:&error];
+        if (piece) {
+            m->piece = [VelashotPiece new];
+            m->piece->path = @(path);
+            m->piece->file = -1;
+            m->writer = [[AVAssetWriter alloc] initWithContentType:[UTType typeWithIdentifier:AVFileTypeMPEG4]];
+            m->writer.outputFileTypeProfile = AVFileTypeProfileMPEG4AppleHLS;
+            // Longer than any piece, so everything after the header is one segment.
+            m->writer.preferredOutputSegmentInterval = CMTimeMake(3600, 1);
+            m->writer.initialSegmentStartTime = kCMTimeZero;
+            m->writer.delegate = m->piece;
+        } else {
+            m->writer = [AVAssetWriter assetWriterWithURL:url fileType:intra ? AVFileTypeQuickTimeMovie : AVFileTypeMPEG4 error:&error];
+        }
         if (!m->writer) return refuse([NSString stringWithFormat:@"cannot open the movie: %@", mac_reason(error)]);
-        m->writer.shouldOptimizeForNetworkUse = !intra;
+        m->writer.shouldOptimizeForNetworkUse = !intra && !piece;
 
         NSMutableDictionary *settings = [@{
             AVVideoCodecKey: @[AVVideoCodecTypeH264, AVVideoCodecTypeHEVC, AVVideoCodecTypeAppleProRes422, AVVideoCodecTypeAppleProRes4444][codec],
@@ -141,7 +198,7 @@ vx_count vx_ext_hostMovieOpen(const char *path, uint64_t width, uint64_t height,
             NSMutableDictionary *tuning = [@{
                 AVVideoExpectedSourceFrameRateKey: @(fps),
                 AVVideoMaxKeyFrameIntervalKey: @(keyframes ? keyframes : fps),
-                AVVideoAllowFrameReorderingKey: @YES,
+                AVVideoAllowFrameReorderingKey: piece ? @NO : @YES,
                 AVVideoProfileLevelKey: codec == HEVC ? (__bridge NSString *)kVTProfileLevel_HEVC_Main10_AutoLevel : AVVideoProfileLevelH264HighAutoLevel,
             } mutableCopy];
             if (kbps) tuning[AVVideoAverageBitRateKey] = @(kbps * 1000);
@@ -283,6 +340,9 @@ vx_result vx_ext_hostMovieClose(uint64_t handle) {
             } else if (m->writer.status != AVAssetWriterStatusCompleted) {
                 ok = false;
                 why = writer_reason(m->writer);
+            } else if (m->piece) {
+                why = [m->piece finish];
+                ok = !why;
             }
         }
         if (ok) return mac_ok();

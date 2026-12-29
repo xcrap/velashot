@@ -1,0 +1,816 @@
+// The light and smoke of a fire from the state of `pyrofire`, as Grids for the
+// renderer. Ports the solver's side of src/linux/trace/fire/: refine.c, trail.c,
+// leaf.c and the light clusters of lighting.c.
+//
+//   pyrofire.advance(mut f, age)
+//   open = pyroflame.refine(f, age)
+//   pyrofire.advance(mut f, age + shutter)
+//   close = pyroflame.refine(f, age + shutter)
+//   coals = pyroflame.coals(f, open, close)
+//   inside = pyroflame.scatter(f, age + shutter, close, coals, lamps, sky)
+//
+// `open` and `close` have twice the cells of the solver and four channels:
+// light given off as red, green and blue, then extinction, all per scene unit.
+// `inside` has the cells of the solver: light scattered in as red, green and
+// blue, then the burnt share of the fuel. Coals are a count, the number 8, then
+// from word 8 rows of 8 doubles: center, power, squared radius and the running
+// sum of the power. Cells are not cubes, so words 8 to 10 of a Grid here hold
+// their size along x, y and z.
+//
+// The leaves that `blades` burns carry their burnt share in V of every vertex.
+import light
+import mesh
+import num
+import pyro
+import pyrofire
+import pyronoise
+import vec
+
+const HEAD = 16
+const PITCH = 8
+
+fn grid(f: u64[], times: u64) -> u64[] {
+    nx = f[pyrofire.NX] * times
+    ny = f[pyrofire.NY] * times
+    nz = f[pyrofire.NZ] * times
+    g = array(HEAD + nx * ny * nz * 4)
+    g[0] = nx
+    g[1] = ny
+    g[2] = nz
+    g[3] = 4
+    vec.store(mut g, 5, vec.load(f, pyrofire.LOW))
+    vec.store(mut g, PITCH, vec.mul(vec.load(f, pyrofire.PITCH), 1.0 / f64(times)))
+    g[4] = g[PITCH + 1]
+    return move g
+}
+
+// Red, green and blue of glowing carbon, t from 1190 to 2310 kelvin.
+fn carbon(t: f64) -> vec.V3 {
+    x = 1.0 / (1190.0 + 1120.0 * t)
+    red = num.exp(23587.0 * (1.0 / 2310.0 - x))
+    return vec.V3(red, red * 2.024 * num.exp(-3757.0 * x), red * 4.12 * num.exp(-9320.0 * x))
+}
+
+// Where to read the coarse grid: the lower cell, the steps to its neighbours
+// and the weights of its corners.
+const CELL = 0
+const STEP_X = 1
+const STEP_Y = 2
+const STEP_Z = 3
+const WEIGHTS = 4
+const STENCIL = 12
+
+fn aim(nx: u64, ny: u64, nz: u64, px: f64, py: f64, pz: f64, mut s: u64[]) {
+    x = px
+    if x > f64(nx) - 1.0 { x = f64(nx) - 1.0 }
+    if x < 0.0 { x = 0.0 }
+    y = py
+    if y > f64(ny) - 1.0 { y = f64(ny) - 1.0 }
+    if y < 0.0 { y = 0.0 }
+    z = pz
+    if z > f64(nz) - 1.0 { z = f64(nz) - 1.0 }
+    if z < 0.0 { z = 0.0 }
+    ix = u64(x)
+    iy = u64(y)
+    iz = u64(z)
+    gx = x - f64(ix)
+    gy = y - f64(iy)
+    gz = z - f64(iz)
+    s[CELL] = (iz * ny + iy) * nx + ix
+    s[STEP_X] = 0
+    if ix + 1 < nx { s[STEP_X] = 1 }
+    s[STEP_Y] = 0
+    if iy + 1 < ny { s[STEP_Y] = nx }
+    s[STEP_Z] = 0
+    if iz + 1 < nz { s[STEP_Z] = nx * ny }
+    s[4] = floatBits((1.0 - gx) * (1.0 - gy) * (1.0 - gz))
+    s[5] = floatBits(gx * (1.0 - gy) * (1.0 - gz))
+    s[6] = floatBits((1.0 - gx) * gy * (1.0 - gz))
+    s[7] = floatBits(gx * gy * (1.0 - gz))
+    s[8] = floatBits((1.0 - gx) * (1.0 - gy) * gz)
+    s[9] = floatBits(gx * (1.0 - gy) * gz)
+    s[10] = floatBits((1.0 - gx) * gy * gz)
+    s[11] = floatBits(gx * gy * gz)
+}
+
+// One channel at `at`, with `size` words per cell.
+fn one(f: u64[], at: u64, size: u64, s: u64[]) -> f64 {
+    i = at + s[CELL] * size
+    dx = s[STEP_X] * size
+    dy = s[STEP_Y] * size
+    j = i + s[STEP_Z] * size
+    low = fromBits(s[4]) * fromBits(f[i]) + fromBits(s[5]) * fromBits(f[i + dx]) + fromBits(s[6]) * fromBits(f[i + dy]) + fromBits(s[7]) * fromBits(f[i + dy + dx])
+    return low + fromBits(s[8]) * fromBits(f[j]) + fromBits(s[9]) * fromBits(f[j + dx]) + fromBits(s[10]) * fromBits(f[j + dy]) + fromBits(s[11]) * fromBits(f[j + dy + dx])
+}
+
+// `count` channels between two ticks.
+fn tween(f: u64[], a: u64, b: u64, size: u64, count: u64, t: f64, s: u64[], mut out: u64[], to: u64) {
+    for k in 0..count {
+        x = one(f, a + k, size, s)
+        out[to + k] = floatBits(x + (one(f, b + k, size, s) - x) * t)
+    }
+}
+
+// The moment that a picture shows, between two ticks.
+struct Instant {
+    before: u64
+    now: u64
+    time: f64
+    blend: f64
+    step: u64
+}
+
+fn instant(f: u64[], age: f64) -> Instant {
+    end = pyrofire.tickOf(f, age)
+    if f[pyrofire.TICK] != end { fail("pyroflame: run `pyrofire.advance` to this time first") }
+    time = num.max(0.0, age)
+    return Instant(f[pyrofire.STATES + (end + 1 & 1)], f[pyrofire.STATES + (end & 1)], time, 1.0 + pyrofire.ticks(f, age) - f64(end), end)
+}
+
+// ---- Smoke trails ----
+
+fn fraction(x: f64) -> f64 {
+    return x - num.floor(x)
+}
+
+// Smoke thrown down out of a pitched pipe that bends and rises.
+fn vent(f: u64[], p: vec.V3, uv: vec.V3, elapsed: f64) -> f64 {
+    drag = 0.216
+    v0 = pyrofire.vector3(f, pyro.VELOCITY)
+    speed = sqrt(v0.x * v0.x + v0.z * v0.z)
+    if !(speed > 0.0) { return 0.0 }
+    rise = v0.y
+    slope = pyrofire.get(f, pyro.TRAIL_SLOPE)
+    height = pyrofire.get(f, pyro.HEIGHT)
+    last = pyrofire.get(f, pyro.TRAIL_LAST)
+    r = pyrofire.get(f, pyro.TRAIL_RADIUS)
+    rough = pyrofire.get(f, pyro.TURBULENCE)
+    ax = v0.x / speed
+    az = v0.z / speed
+    qx = p.x * ax + p.z * az
+    qy = p.y
+    kx = speed
+    ky = 0.0 - (rise + speed * slope)
+    lateral = p.z * ax - p.x * az
+    life = (height - drag * ky) / rise
+    if qx < 0.0 || qy > height || elapsed > life + last { return 0.0 }
+    // Without the decay the center line has a closed form. Then go to the
+    // nearest cross section twice, also around the turn at the lip.
+    age = num.clamp((qy - qx * ky / speed) / rise, 0.0, life)
+    vx = 0.0
+    vy = 0.0
+    ex = 0.0
+    ey = 0.0
+    for j in 0..3 {
+        e = num.exp(0.0 - age / drag)
+        vx = kx * e
+        vy = ky * e + rise
+        ex = qx - kx * drag * (1.0 - e)
+        ey = qy - ky * drag * (1.0 - e) - rise * age
+        if j < 2 { age = num.clamp(age + (ex * vx + ey * vy) / (vx * vx + vy * vy), 0.0, life) }
+    }
+    born = elapsed - age
+    if age <= 0.0 || age >= life || born < -0.27 || born > last { return 0.0 }
+    z = age / life
+    lifted = 1.0 - num.exp(0.0 - age / drag)
+    opening = num.clamp01(born / last)
+    blow = num.exp(-8.9 * opening)
+    echo = num.exp(-136.0 * (opening - 0.364) * (opening - 0.364))
+    pressure = (0.39 + 0.67 * blow + 0.428 * echo) * (1.0 - pyronoise.smooth(0.64, 1.0, opening))
+    w = r * (0.82 + 1.56 * lifted + 4.54 * z) * (0.892 + 0.27 * pressure)
+    length = sqrt(vx * vx + vy * vy)
+    x = (ey * vx - ex * vy) / length / w
+    y = lateral / w
+    if x * x + y * y > 19.0 { return 0.0 }
+    seed = fraction(f64(f[pyrofire.PLUME + pyro.SEED]) * 0.618034)
+    sweep = num.tau() * seed + 5.71 * age - 1.897 * elapsed
+    swirl = lifted * rough
+    nose = born * length / w
+    head = num.exp(-0.49 * (nose - 0.87) * (nose - 0.87))
+    x = x - swirl * (0.73 * num.sin(sweep + 0.77 * num.sin(age * 7.2)) - 0.69 * head)
+    y = y - swirl * (0.51 * num.cos(0.73 * sweep + 4.6 * born) + 0.34 * num.sin(2.31 * sweep))
+    a = swirl * (0.94 * sweep + 3.57 * num.exp(-0.71 * (x * x + y * y)))
+    ca = num.cos(a)
+    sa = num.sin(a)
+    yx = x * ca + y * sa
+    yy = y * ca - x * sa
+    o = seed * 37.83
+    mx = 0.81 * yx + o
+    my = 0.81 * yy + o
+    mz = 3.71 * born + 0.39 * age + o
+    wx = pyronoise.noise(mx, my, mz) - 0.5
+    wy = pyronoise.noise(mz + 47.3, mx + 47.3, my + 47.3) - 0.5
+    wz = pyronoise.noise(my + 13.7, mz + 13.7, mx + 13.7) - 0.5
+    mx = mx + 1.12 * swirl * wx
+    my = my + 1.12 * swirl * wy
+    mz = mz + 1.12 * swirl * wz
+    roll = pyronoise.noise(mx * 1.41, my * 1.41, mz * 1.41) - 0.5
+    o = 1.54 * roll
+    lace = pyronoise.noise(mz * 3.27 + o, mx * 3.27 + o, my * 3.27 + o) - 0.5
+    o = 1.43 * lace
+    grain = pyronoise.noise(my * 6.95 + o, mz * 6.95 + o, mx * 6.95 + o) - 0.5
+    yx = yx + swirl * (1.42 * wx + 0.39 * lace)
+    yy = yy + swirl * (1.42 * wy + 0.39 * roll)
+    r2 = yx * yx + yy * yy
+    radius = sqrt(r2)
+    core = num.exp(-1.18 * r2)
+    rim = num.exp(-8.4 * (radius - 0.94) * (radius - 0.94))
+    knots = 1.14 * roll + 0.72 * lace + 0.36 * grain
+    fog = core * (1.0 + 0.67 * knots) + rim * (0.78 * head + 0.21 * swirl)
+    fray = pyronoise.smooth(-0.366, 0.165, knots + 0.31 - 0.38 * radius)
+    mist = fog * (1.0 + (0.126 + 1.17 * fray - 1.0) * swirl)
+    dose = pyronoise.smooth(-0.62, 0.66, nose + 0.59 * wz) * pyronoise.smooth(0.0, 0.026, elapsed)
+    edge = num.min(num.min(num.min(uv.x, 1.0 - uv.x), num.min(uv.y, 1.0 - uv.y)), num.min(uv.z, 1.0 - uv.z))
+    fade = pyronoise.smooth(0.0, 0.89 * r, qx) * (1.0 - pyronoise.smooth(0.57, 1.0, z)) * pyronoise.smooth(0.0, 0.111, edge)
+    return pyrofire.get(f, pyro.TRAIL_EXTINCTION) * pressure * dose * fade * mist * num.pow(r / w, 0.72)
+}
+
+// Extinction of the ash thread at a point in cells of the solver, where 0 is
+// the wall and not the center of the first cell. It keeps no state: each point
+// of the smoke is traced back to when it left.
+fn trail(f: u64[], cx: f64, cy: f64, cz: f64, time: f64) -> f64 {
+    extinction = pyrofire.get(f, pyro.TRAIL_EXTINCTION)
+    elapsed = time - pyrofire.get(f, pyro.TRAIL_START)
+    last = pyrofire.get(f, pyro.TRAIL_LAST)
+    thin = pyrofire.get(f, pyro.TRAIL_RADIUS)
+    if !(extinction > 0.0) || !(elapsed > 0.0) || !(last > 0.0) || !(thin > 0.0) { return 0.0 }
+    pitch = vec.load(f, pyrofire.PITCH)
+    p = vec.sub(vec.add(vec.load(f, pyrofire.LOW), vec.scale(vec.V3(cx, cy, cz), pitch)), pyrofire.vector3(f, pyro.BASE))
+    if pyrofire.get(f, pyro.TRAIL_SLOPE) > 0.0 {
+        return vent(f, p, vec.V3(cx / f64(f[pyrofire.NX]), cy / f64(f[pyrofire.NY]), cz / f64(f[pyrofire.NZ])), elapsed)
+    }
+    h = pyrofire.get(f, pyro.HEIGHT)
+    z = p.y / h
+    if z <= 0.0 || z >= 1.0 { return 0.0 }
+    v = pyrofire.vector3(f, pyro.VELOCITY)
+    travel = z * (1.0 + 0.33 * z) * h / v.y
+    born = (elapsed - travel) / last
+    if born <= 0.0 || born >= 1.0 { return 0.0 }
+    x = p.x - travel * v.x
+    y = p.z - travel * v.z
+    bend = h * (0.037 + 0.134 * z) * pyronoise.smooth(0.0, 0.22, z)
+    breadth = thin * (1.07 + 2.91 * z + 4.19 * z * z)
+    far = bend + 3.5 * breadth
+    if x * x + y * y > far * far { return 0.0 }
+    up = elapsed * v.y / h
+    seed = fraction(0.618034 * f64(f[pyrofire.PLUME + pyro.SEED]))
+    px = 4.2 * seed
+    py = 3.76 * z - 0.92 * up
+    pz = 1.17 * z
+    drift = pyronoise.noise(px, py, pz) - 0.5
+    tangle = pyronoise.noise(pz * 3.12 + drift, px * 3.12 + drift, py * 3.12 + drift) - 0.5
+    phase = 8.63 * z * (1.0 + 0.253 * z) - 2.019 * up + 2.77 + num.tau() * seed + 1.29 * drift + 0.417 * tangle
+    x = x - bend * num.sin(phase + 0.29 * num.sin(1.86 * phase + 0.52))
+    y = y - bend * 0.48 * num.cos(0.91 * phase)
+    r2 = (x * x + y * y) / (breadth * breadth)
+    if r2 > 10.0 { return 0.0 }
+    roll = pyronoise.smooth(0.08, 0.85, z) * (4.71 + 1.21 * num.sin(phase * 0.71))
+    angle = 0.784 * phase + roll * num.exp(-0.69 * r2)
+    ca = num.cos(angle)
+    sa = num.sin(angle)
+    mx = x / thin
+    my = y / thin
+    mz = (elapsed - travel) * v.y / thin
+    billow = pyronoise.noise(0.203 * mx, 0.203 * my, 0.203 * mz) - 0.5
+    o = 1.64 * billow
+    fine = pyronoise.noise(0.511 * mx + o, 0.511 * my + o, 0.511 * mz + o) - 0.5
+    along = (ca * x + sa * y) / breadth
+    across = (ca * y - sa * x) / thin
+    curve = 0.47 * num.sin(phase + 2.64 * along) + (0.48 + 1.83 * z) * billow + 0.62 * z * fine
+    fold = (across - curve) / (0.534 + 0.301 * z)
+    split = pyronoise.smooth(0.17, 0.62, z)
+    wisp = (across + curve - 2.37 * split) / 0.73
+    sheets = num.exp(0.0 - along * along) * (num.exp(0.0 - fold * fold) + 0.47 * split * num.exp(0.0 - wisp * wisp))
+    dose = pyronoise.smooth(0.0, 0.18, born) * (1.0 - pyronoise.smooth(0.48, 1.0, born))
+    fade = pyronoise.smooth(0.0, 0.024, z) * (1.0 - pyronoise.smooth(0.59, 1.0, z))
+    return extinction * dose * fade * (sheets + 0.063 * num.exp(-0.52 * r2)) * num.clamp01(0.82 + 0.65 * billow + 0.58 * fine)
+}
+
+// ---- Light of the gas ----
+
+// Four slow noises: a shift of the pattern and an eddy.
+fn pattern(x: f64, y: f64, z: f64, share: f64, mut out: u64[], at: u64) {
+    dx = pyronoise.noise(0.179 * x, 0.179 * y, 0.179 * z) - 0.5
+    dy = pyronoise.noise(0.203 * y + 27.31, 0.203 * z + 27.31, 0.203 * x + 27.31) - 0.5
+    dz = pyronoise.noise(0.173 * z + 1.113, 0.173 * x + 1.113, 0.173 * y + 1.113) - 0.5
+    e = pyronoise.noise(0.478 * x + 2.3 * dx, 0.478 * y + 2.3 * dy, 0.478 * z + 2.3 * dz) - 0.5
+    out[at] = floatBits(fromBits(out[at]) + share * dx)
+    out[at + 1] = floatBits(fromBits(out[at + 1]) + share * dy)
+    out[at + 2] = floatBits(fromBits(out[at + 2]) + share * dz)
+    out[at + 3] = floatBits(fromBits(out[at + 3]) + share * e)
+}
+
+// The reaction at a point in cells, for the edge of a stream.
+fn release(f: u64[], now: Instant, x: f64, y: f64, z: f64, mut s: u64[]) -> f64 {
+    n = f[pyrofire.CELLS]
+    aim(f[pyrofire.NX], f[pyrofire.NY], f[pyrofire.NZ], x, y, z, mut s)
+    a = one(f, now.before + n * pyrofire.GAS + 2, 4, s)
+    return a + (one(f, now.now + n * pyrofire.GAS + 2, 4, s) - a) * now.blend
+}
+
+// Words of the scratch space of one point.
+const RAW = 0
+const WARPED = 4
+const HEAT = 8
+const HEAT0 = 9
+const REST = 10
+const REST2 = 13
+const PATTERN = 16
+const LIGHT = 20
+const WORK = 24
+
+fn noiseAt(x: f64, y: f64, z: f64, scale: f64, ox: f64, oy: f64, oz: f64) -> f64 {
+    return pyronoise.noise(x * scale + ox, y * scale + oy, z * scale + oz)
+}
+
+// The torn sheet of a broken burst. Its light and smoke replace the ones in
+// `w` by the share of the breakup.
+fn sheet(f: u64[], now: Instant, pos: vec.V3, a: vec.V3, b: vec.V3, mix: f64, mut w: u64[], mut s: u64[]) {
+    e = fromBits(w[PATTERN + 3])
+    lx = fromBits(w[PATTERN]) * 1.84 + 0.77 * e
+    ly = fromBits(w[PATTERN + 1]) * 1.84 + 0.77 * e
+    lz = fromBits(w[PATTERN + 2]) * 1.84 + 0.77 * e
+    ridge = num.mix(noiseAt(b.x, b.y, b.z, 0.089, lx, ly, lz), noiseAt(a.x, a.y, a.z, 0.089, lx, ly, lz), mix) - 0.5
+    k = 1.811
+    fine = num.mix(noiseAt(b.x, b.y, b.z, 0.411, k * lx, k * ly, k * lz), noiseAt(a.x, a.y, a.z, 0.411, k * lx, k * ly, k * lz), mix) - 0.5
+    k = 2.433
+    n = num.mix(noiseAt(b.x, b.y, b.z, 0.262, k * lx, k * ly, k * lz), noiseAt(a.x, a.y, a.z, 0.262, k * lx, k * ly, k * lz), mix) - 0.5
+    fold = ridge * 1.09 + e * 0.923 + fine * 0.718 + 0.511 * n
+    gx = fromBits(w[WARPED])
+    gy = fromBits(w[WARPED + 1])
+    gz = fromBits(w[WARPED + 2])
+    gw = fromBits(w[WARPED + 3])
+    raw = fromBits(w[RAW + 2])
+    heat = fromBits(w[HEAT])
+    heat0 = fromBits(w[HEAT0])
+    soot = pyrofire.get(f, pyro.SOOT)
+    mixture = gz + 0.312 * gx - 0.579 * gw + fold * 0.32 + 0.129 * n
+    t = (mixture - 0.321) * 13.37
+    surface = num.exp(0.0 - t * t) * pyronoise.smooth(0.033, 0.169, gz)
+    exposed = pyronoise.smooth(-0.28, 0.261, fold)
+    intensity = num.clamp01(0.122 + 0.361 * heat + 0.385 * gz + 0.361 * fold)
+    veil = num.clamp01(gz * 2.186)
+    veil = veil * veil
+    layer = (0.027 + 0.189 * exposed) * raw * raw + surface * (0.082 + 6.485 * exposed)
+    hot = pyronoise.smooth(0.075, 0.371, gz + 0.131 * heat)
+    burn = vec.mul(carbon(0.344 + 0.656 * intensity), layer * hot)
+    t = 0.0131 * veil * exposed * hot
+    burn = vec.add(burn, vec.V3(t, t * 0.265, t * 0.021))
+    smoke = gy * soot * (1.618 + (0.592 - 1.618) * exposed)
+    if f[pyrofire.JETS] > 0 {
+        ex = release(f, now, pos.x + 0.5, pos.y, pos.z, mut s) - release(f, now, pos.x - 0.5, pos.y, pos.z, mut s)
+        ey = release(f, now, pos.x, pos.y + 0.5, pos.z, mut s) - release(f, now, pos.x, pos.y - 0.5, pos.z, mut s)
+        ez = release(f, now, pos.x, pos.y, pos.z + 0.5, mut s) - release(f, now, pos.x, pos.y, pos.z - 0.5, mut s)
+        vapor = fromBits(w[RAW])
+        ash = fromBits(w[RAW + 1])
+        used = fromBits(w[RAW + 3])
+        oxygen = 1.0 - num.clamp01(used)
+        grade = pyronoise.smooth(0.045, 0.273, sqrt(ex * ex + ey * ey + ez * ez))
+        contact = 1.0 - pyronoise.smooth(0.043, 0.155, now.time)
+        exposed = pyronoise.smooth(-0.259, 0.241, fold)
+        rich = num.clamp01(1.38 * vapor + 0.46 * used)
+        seam = raw + 0.265 * vapor - 0.52 * used - 0.51 + 0.197 * fold + 0.092 * n
+        film = num.exp(-116.0 * seam * seam) * (0.241 + 0.921 * grade)
+        fresh = pyronoise.smooth(0.113, 0.491, raw) * pyronoise.smooth(0.069, 0.355, heat0)
+        quench = 1.0 - pyronoise.smooth(0.311, 0.782, ash * (1.081 - 0.604 * exposed))
+        coat = grade * raw * oxygen * (1.0 - 0.65 * rich)
+        tracer = (0.12 + 3.38 * exposed) * film + coat * (0.167 + 0.541 * exposed)
+        mist = (0.029 + 0.119 * exposed) * raw * (1.0 - 0.893 * rich)
+        intensity = num.clamp01(0.589 + 0.19 * heat0 + 0.143 * raw + 0.266 * fold + 0.108 * ridge + 0.129 * contact)
+        x = 1.0 / (1170.0 + 1775.0 * intensity)
+        red = num.exp(23587.0 * (1.0 / 2945.0 - x)) * (tracer + mist) * fresh * (0.278 + 0.722 * raw) * quench * (0.974 + 4.097 * contact)
+        burn = vec.V3(red, red * 2.024 * num.exp(-3757.0 * x), red * 4.12 * num.exp(-9320.0 * x))
+        burn = vec.add(burn, vec.mul(carbon(0.83), fresh * raw * 0.017 * exposed))
+        smoke = (ash + (gy - ash) * 0.414) * soot * (1.621 + (0.647 - 1.621) * exposed) + (1.64 - 0.861 * contact) * raw * rich
+        surface = film * fresh
+    }
+    share = pyrofire.get(f, pyro.BREAKUP)
+    vec.store(mut w, LIGHT, vec.mix(vec.load(w, LIGHT), vec.scale(pyrofire.vector3(f, pyro.RADIANCE), burn), share))
+    w[LIGHT + 3] = floatBits(num.mix(fromBits(w[LIGHT + 3]), smoke + 0.721 * surface, share))
+}
+
+// Light and extinction at `age`, which the fire has to have reached. The gas
+// that moves with the wind keeps the outline, and two maps back to where it
+// came from fold the bright front. They fade into each other as each resets.
+fn refine(f: u64[], age: f64) -> u64[] {
+    now = instant(f, age)
+    g = grid(f, 2)
+    nx = f[pyrofire.NX]
+    ny = f[pyrofire.NY]
+    nz = f[pyrofire.NZ]
+    n = f[pyrofire.CELLS]
+    t = now.blend
+    w = 0.5 - 0.5 * num.cos(now.time * f64(f[pyrofire.HZ]) * (num.tau() / 24.0))
+    ta = t
+    if now.step % 24 == 0 && t < 1.0 { ta = 0.0 }
+    tb = t
+    if now.step % 24 == 12 && t < 1.0 { tb = 0.0 }
+    pitch = vec.load(f, pyrofire.PITCH)
+    low = vec.load(f, pyrofire.LOW)
+    scale = 1.0 / pitch.y
+    shift = 0.267 * f64(f[pyrofire.PLUME + pyro.SEED] % 257)
+    rough = pyrofire.get(f, pyro.TURBULENCE)
+    soot = pyrofire.get(f, pyro.SOOT)
+    torn = pyrofire.get(f, pyro.BREAKUP) > 0.0
+    radiance = pyrofire.vector3(f, pyro.RADIANCE)
+    threads = pyrofire.get(f, pyro.TRAIL_EXTINCTION) > 0.0
+    s = array(STENCIL)
+    o = array(WORK)
+    for z in 0..nz * 2 {
+        for y in 0..ny * 2 {
+            for x in 0..nx * 2 {
+                at = HEAD + ((z * 2 * ny + y) * 2 * nx + x) * 4
+                px = f64(x) * 0.5 - 0.25
+                py = f64(y) * 0.5 - 0.25
+                pz = f64(z) * 0.5 - 0.25
+                aim(nx, ny, nz, px, py, pz, mut s)
+                tween(f, now.before + n * pyrofire.GAS, now.now + n * pyrofire.GAS, 4, 4, t, s, mut o, RAW)
+                thread = 0.0
+                if threads { thread = trail(f, px + 0.5, py + 0.5, pz + 0.5, now.time) }
+                if fromBits(o[RAW + 1]) + fromBits(o[RAW + 2]) < 0.00012 { g[at + 3] = floatBits(num.min(thread, 65000.0)) } else {
+                    tween(f, now.before + 3, now.now + 3, 4, 1, t, s, mut o, HEAT0)
+                    tween(f, now.before + n * pyrofire.MAP, now.now + n * pyrofire.MAP, 3, 3, ta, s, mut o, REST)
+                    tween(f, now.before + n * pyrofire.MAP2, now.now + n * pyrofire.MAP2, 3, 3, tb, s, mut o, REST2)
+                    p = vec.V3((low.x + (px + 0.5) * pitch.x) * scale + shift, (low.y + (py + 0.5) * pitch.y) * scale + shift, (low.z + (pz + 0.5) * pitch.z) * scale + shift)
+                    a = vec.add(p, vec.mul(vec.load(o, REST), scale))
+                    b = vec.add(p, vec.mul(vec.load(o, REST2), scale))
+                    b = vec.V3(b.x + 29.375, b.y + 29.375, b.z + 29.375)
+                    for k in 0..4 { o[PATTERN + k] = 0 }
+                    pattern(b.x, b.y, b.z, 1.0 - w, mut o, PATTERN)
+                    pattern(a.x, a.y, a.z, w, mut o, PATTERN)
+                    e = fromBits(o[PATTERN + 3])
+                    aim(nx, ny, nz, px + rough * (2.414 * fromBits(o[PATTERN]) + 0.929 * e), py + rough * (2.414 * fromBits(o[PATTERN + 1]) + 0.929 * e), pz + rough * (2.414 * fromBits(o[PATTERN + 2]) + 0.929 * e), mut s)
+                    tween(f, now.before + n * pyrofire.GAS, now.now + n * pyrofire.GAS, 4, 4, t, s, mut o, WARPED)
+                    tween(f, now.before + 3, now.now + 3, 4, 1, t, s, mut o, HEAT)
+                    for k in 0..4 {
+                        r = fromBits(o[RAW + k])
+                        o[WARPED + k] = floatBits(r + (fromBits(o[WARPED + k]) - r) * 0.896)
+                    }
+                    raw = fromBits(o[RAW + 2])
+                    gx = fromBits(o[WARPED])
+                    gz = fromBits(o[WARPED + 2])
+                    glow = vec.mul(carbon(num.clamp01(0.306 + 0.396 * fromBits(o[HEAT0]) + 0.226 * raw)), 2.47 * raw * raw)
+                    phi = 2.0 * num.clamp01(0.894 * gx + 0.428 * fromBits(o[WARPED + 3]) + 0.421 * gz + 0.248 * rough * e) - 1.0
+                    reaction = gz * (1.0 - phi * phi) * (1.0 - phi * phi)
+                    flame = pyronoise.smooth(0.051, 0.427, reaction) * (0.194 + 1.16 * reaction)
+                    theta = num.clamp01(0.223 + 0.412 * fromBits(o[HEAT]) + 0.302 * gz + 0.271 * rough * e)
+                    vec.store(mut o, LIGHT, vec.scale(radiance, vec.add(vec.mul(carbon(theta), 14.9 * flame), glow)))
+                    o[LIGHT + 3] = floatBits(fromBits(o[WARPED + 1]) * soot + 0.748 * flame)
+                    if torn { sheet(f, now, vec.V3(px, py, pz), a, b, w, mut o, mut s) }
+                    for k in 0..3 { g[at + k] = floatBits(num.min(fromBits(o[LIGHT + k]), 65000.0)) }
+                    g[at + 3] = floatBits(num.min(65000.0, fromBits(o[LIGHT + 3]) + thread))
+                }
+            }
+        }
+    }
+    return move g
+}
+
+// ---- Light on the surroundings and the smoke ----
+
+const ROW = 8
+
+// One light for each block of 8 cells of the flames, averaged over the shutter.
+fn coals(f: u64[], open: u64[], close: u64[]) -> u64[] {
+    nx = open[0] / 8
+    ny = open[1] / 8
+    nz = open[2] / 8
+    n = nx * ny * nz
+    out = array(8 + n * ROW)
+    out[0] = n
+    out[1] = ROW
+    low = vec.load(open, 5)
+    pitch = vec.load(open, PITCH)
+    volume = pitch.x * pitch.y * pitch.z
+    square = 5.6 * vec.dot(pitch, pitch)
+    sum = 0.0
+    for z in 0..nz {
+        for y in 0..ny {
+            for x in 0..nx {
+                er = 0.0
+                eg = 0.0
+                eb = 0.0
+                cx = 0.0
+                cy = 0.0
+                cz = 0.0
+                for k in 0..512 {
+                    i = k % 8
+                    j = k / 8 % 8
+                    m = k / 64
+                    at = HEAD + (((8 * z + m) * open[1] + 8 * y + j) * open[0] + 8 * x + i) * 4
+                    r = 0.5 * (fromBits(open[at]) + fromBits(close[at]))
+                    g = 0.5 * (fromBits(open[at + 1]) + fromBits(close[at + 1]))
+                    b = 0.5 * (fromBits(open[at + 2]) + fromBits(close[at + 2]))
+                    e = r + g + b
+                    if e > 0.0 {
+                        er = er + r
+                        eg = eg + g
+                        eb = eb + b
+                        cx = cx + e * (f64(i) + 0.5)
+                        cy = cy + e * (f64(j) + 0.5)
+                        cz = cz + e * (f64(m) + 0.5)
+                    }
+                }
+                e = num.max(1.0e-14, er + eg + eb)
+                at = 8 + ((z * ny + y) * nx + x) * ROW
+                vec.store(mut out, at, vec.V3(low.x + pitch.x * (f64(x * 8) + cx / e), low.y + pitch.y * (f64(y * 8) + cy / e), low.z + pitch.z * (f64(z * 8) + cz / e)))
+                vec.store(mut out, at + 3, vec.V3(er * volume, eg * volume, eb * volume))
+                out[at + 6] = floatBits(square)
+                sum = sum + (er + eg + eb) * volume
+                out[at + 7] = floatBits(sum)
+            }
+        }
+    }
+    return move out
+}
+
+// Six blocks a side become one light for the smoke: center, power, squared
+// radius and mass. Leaves out what is dark.
+fn hearths(f: u64[], c: u64[], mut out: vector) {
+    nx = f[pyrofire.NX] / 4
+    ny = f[pyrofire.NY] / 4
+    nz = f[pyrofire.NZ] / 4
+    for z in 0..(nz + 5) / 6 {
+        for y in 0..(ny + 5) / 6 {
+            for x in 0..(nx + 5) / 6 {
+                power = vec.V3(0.0, 0.0, 0.0)
+                pos = vec.V3(0.0, 0.0, 0.0)
+                square = 0.0
+                mass = 0.0
+                for k in 0..216 {
+                    i = 6 * x + k % 6
+                    j = 6 * y + k / 6 % 6
+                    m = 6 * z + k / 36
+                    if i < nx && j < ny && m < nz {
+                        at = 8 + ((m * ny + j) * nx + i) * ROW
+                        p = vec.load(c, at + 3)
+                        e = p.x + p.y + p.z
+                        if e > 0.0 {
+                            center = vec.load(c, at)
+                            power = vec.add(power, p)
+                            pos = vec.add(pos, vec.mul(center, e))
+                            mass = mass + e
+                            square = square + e * (vec.dot(center, center) + fromBits(c[at + 6]))
+                        }
+                    }
+                }
+                if mass >= 1.0e-7 {
+                    pos = vec.mul(pos, 1.0 / mass)
+                    vec.append(mut out, pos)
+                    vec.append(mut out, power)
+                    push(mut out, floatBits(num.max(0.0, square / mass - vec.dot(pos, pos))))
+                    push(mut out, floatBits(mass))
+                }
+            }
+        }
+    }
+}
+
+// The share of light that smoke lets through on the way d from cell p.
+fn shadow(f: u64[], smoke: u64, p: vec.V3, d: vec.V3, far: f64, mut s: u64[]) -> f64 {
+    pitch = vec.load(f, pyrofire.PITCH)
+    sx = d.x / pitch.x / 7.0
+    sy = d.y / pitch.y / 7.0
+    sz = d.z / pitch.z / 7.0
+    ex = f64(f[pyrofire.NX]) - 0.5
+    ey = f64(f[pyrofire.NY]) - 0.5
+    ez = f64(f[pyrofire.NZ]) - 0.5
+    amount = 0.0
+    for j in 0..7 {
+        k = f64(j) + 0.5
+        x = p.x + sx * k
+        y = p.y + sy * k
+        z = p.z + sz * k
+        if x > -0.5 && y > -0.5 && z > -0.5 && x < ex && y < ey && z < ez {
+            aim(f[pyrofire.NX], f[pyrofire.NY], f[pyrofire.NZ], x, y, z, mut s)
+            amount = amount + one(f, smoke, 4, s)
+        }
+    }
+    return num.exp(0.0 - amount * pyrofire.get(f, pyro.SOOT) / 7.0 * far)
+}
+
+// The same through a dense vent, near the point only.
+fn through(f: u64[], close: u64[], p: vec.V3, d: vec.V3, mut s: u64[]) -> f64 {
+    far = vec.length(d)
+    stop = num.min(far, 19.0 * pyrofire.get(f, pyro.TRAIL_RADIUS))
+    pitch = vec.load(f, pyrofire.PITCH)
+    k = stop / num.max(0.0001, far)
+    depth = 0.0
+    for i in 0..8 {
+        u = (f64(i) + 0.5) * 0.125
+        x = p.x + d.x * k / pitch.x * u * u + 0.5
+        y = p.y + d.y * k / pitch.y * u * u + 0.5
+        z = p.z + d.z * k / pitch.z * u * u + 0.5
+        if x > 0.0 && y > 0.0 && z > 0.0 && x < f64(f[pyrofire.NX]) && y < f64(f[pyrofire.NY]) && z < f64(f[pyrofire.NZ]) {
+            aim(close[0], close[1], close[2], 2.0 * x - 0.5, 2.0 * y - 0.5, 2.0 * z - 0.5, mut s)
+            depth = depth + one(close, HEAD + 3, 4, s) * u * 0.25
+        }
+    }
+    return num.exp(0.0 - depth * stop)
+}
+
+// The eight strongest lights, by number, or 8 dark ones.
+fn strongest(lamps: vector) -> u64[] {
+    keys = array(9)
+    ranked = array(8)
+    for i in 0..lamps.len / light.size {
+        at = i * light.size
+        power = fromBits(lamps[at + light.areaAt]) * fromBits(lamps[at + light.scatterAt]) * num.max(fromBits(lamps[at + light.powerAt]), num.max(fromBits(lamps[at + light.powerAt + 1]), fromBits(lamps[at + light.powerAt + 2])))
+        id = i
+        if lamps[at + light.kindAt] != u64(light.Kind.Sun) && power > 0.0 {
+            if keys[8] < 8 { keys[8] = keys[8] + 1 }
+            for j in 0..8 {
+                if power > fromBits(ranked[j]) {
+                    other = keys[j]
+                    weaker = fromBits(ranked[j])
+                    keys[j] = id
+                    ranked[j] = floatBits(power)
+                    id = other
+                    power = weaker
+                }
+            }
+        }
+    }
+    return move keys
+}
+
+// The light that smoke scatters towards the eye, and the burnt share of the
+// fuel. `lamps` holds records of packages/light, for example the row
+// `worldwide.lightRow` of a draft, and may be empty. `sky` is the radiance
+// around. Suns and the profiles of points do not count here, as upstream.
+fn scatter(f: u64[], age: f64, close: u64[], c: u64[], lamps: vector, sky: vec.V3) -> u64[] {
+    now = instant(f, age)
+    g = grid(f, 1)
+    nx = f[pyrofire.NX]
+    ny = f[pyrofire.NY]
+    nz = f[pyrofire.NZ]
+    n = f[pyrofire.CELLS]
+    keys = strongest(lamps)
+    fires = vector()
+    hearths(f, c, mut fires)
+    torn = pyrofire.get(f, pyro.BREAKUP)
+    soot = pyrofire.get(f, pyro.SOOT)
+    slope = pyrofire.get(f, pyro.TRAIL_SLOPE)
+    threads = pyrofire.get(f, pyro.TRAIL_EXTINCTION) > 0.0 && now.time > pyrofire.get(f, pyro.TRAIL_START)
+    strength = 0.0194 + (0.0337 - 0.0194) * torn
+    round = 4.0 * num.pi()
+    fillShare = (0.109 + (0.035 - 0.109) * torn) / round
+    pale = vec.V3(0.77, 0.85, 0.93)
+    if slope > 0.0 { pale = vec.V3(0.96, 0.97, 0.98) }
+    pale = vec.mul(pale, 1.0 / (round * strength))
+    pitch = vec.load(f, pyrofire.PITCH)
+    low = vec.load(f, pyrofire.LOW)
+    smoke = now.now + n * pyrofire.GAS + 1
+    before = now.before + n * pyrofire.GAS + 1
+    s = array(STENCIL)
+    for i in 0..n {
+        at = HEAD + i * 4
+        x = i % nx
+        y = i / nx % ny
+        z = i / (nx * ny)
+        a = fromBits(f[before + i * 4])
+        fog = soot * (a + (fromBits(f[smoke + i * 4]) - a) * now.blend)
+        if f[pyrofire.FUEL] > 0 {
+            a = fromBits(f[now.before + n * pyrofire.SKIN + i * 4 + 1])
+            g[at + 3] = floatBits(a + (fromBits(f[now.now + n * pyrofire.SKIN + i * 4 + 1]) - a) * now.blend)
+        }
+        q = vec.V3(f64(x), f64(y), f64(z))
+        ash = 0.0
+        if threads { ash = trail(f, q.x + 0.5, q.y + 0.5, q.z + 0.5, now.time) }
+        if fog + ash > 0.00035 {
+            p = vec.V3(low.x + (q.x + 0.5) * pitch.x, low.y + (q.y + 0.5) * pitch.y, low.z + (q.z + 0.5) * pitch.z)
+            up = pitch.y * (f64(ny) - q.y - 0.5)
+            open = shadow(f, smoke, q, vec.V3(0.0, up, 0.0), up, mut s)
+            sum = vec.mul(sky, num.mix(0.22 + 0.27 * open, 0.189 + 0.741 * open, torn))
+            for j in 0..keys[8] {
+                o = keys[j] * light.size
+                d = vec.V3(fromBits(lamps[o + light.centerAt]) - p.x, fromBits(lamps[o + light.centerAt + 1]) - p.y, fromBits(lamps[o + light.centerAt + 2]) - p.z)
+                d2 = vec.dot(d, d)
+                far = sqrt(num.max(d2, 1.0e-9))
+                mu = 0.0 - (fromBits(lamps[o + light.axisAt]) * d.x + fromBits(lamps[o + light.axisAt + 1]) * d.y + fromBits(lamps[o + light.axisAt + 2]) * d.z) / far
+                inner = fromBits(lamps[o + light.innerAt])
+                outer = fromBits(lamps[o + light.outerAt])
+                kind = lamps[o + light.kindAt]
+                beam = 1.0
+                if kind == u64(light.Kind.Point) {
+                    beam = 1.0 / (d2 + fromBits(lamps[o + light.softAt]))
+                    if outer >= 0.0 { beam = beam * pyronoise.smooth(outer, inner, mu) }
+                } else {
+                    area = fromBits(lamps[o + light.areaAt])
+                    if kind == u64(light.Kind.Spot) { beam = num.max(mu, 0.0) * pyronoise.smooth(outer, inner, mu) }
+                    beam = beam * area / (d2 + area)
+                }
+                beam = beam * fromBits(lamps[o + light.scatterAt]) * strength
+                if beam > 0.0 {
+                    if slope > 0.0 { beam = beam * through(f, close, q, d, mut s) } else { beam = beam * shadow(f, smoke, q, d, sqrt(d2), mut s) }
+                    sum = vec.add(sum, vec.mul(vec.V3(fromBits(lamps[o + light.powerAt]), fromBits(lamps[o + light.powerAt + 1]), fromBits(lamps[o + light.powerAt + 2])), beam))
+                }
+            }
+            for j in 0..fires.len / ROW {
+                o = j * ROW
+                d = vec.V3(fromBits(fires[o]) - p.x, fromBits(fires[o + 1]) - p.y, fromBits(fires[o + 2]) - p.z)
+                d2 = vec.dot(d, d)
+                k = fillShare * shadow(f, smoke, q, d, sqrt(d2), mut s) / (d2 + fromBits(fires[o + 6]) + 0.0051)
+                sum = vec.add(sum, vec.mul(vec.V3(fromBits(fires[o + 3]), fromBits(fires[o + 4]), fromBits(fires[o + 5])), k))
+            }
+            g[at] = floatBits(num.min(65000.0, sum.x * (fog + ash * pale.x)))
+            g[at + 1] = floatBits(num.min(65000.0, sum.y * (fog + ash * pale.y)))
+            g[at + 2] = floatBits(num.min(65000.0, sum.z * (fog + ash * pale.z)))
+        }
+    }
+    return move g
+}
+
+// ---- Burning leaves ----
+
+fn turn(p: vec.V3, axis: vec.V3, a: f64) -> vec.V3 {
+    c = num.cos(a)
+    return vec.add(vec.add(vec.mul(p, c), vec.mul(vec.cross(axis, p), num.sin(a))), vec.mul(axis, (1.0 - c) * vec.dot(axis, p)))
+}
+
+// Pose a mesh of `organicgrowth` leaves, five vertices each, that was stamped
+// into the bed as Foliage. They curl, shrink and partly fly off as the fuel in
+// their cells burns. V of every vertex becomes the burnt share of its leaf, from
+// 0 to 1. Call it at both ends of the shutter for a moving mesh.
+fn blades(f: u64[], m: u64[], xf: u64[], age: f64) -> u64[] {
+    if f[pyrofire.ASH] == 0 { fail("pyroflame: no foliage was stamped into this fire") }
+    if m[0] % 5 != 0 || m[2] == 0 { fail("pyroflame: foliage has leaves of five vertices with UVs") }
+    now = instant(f, age)
+    out = mesh.copy(m)
+    n = f[pyrofire.CELLS]
+    nx = f[pyrofire.NX]
+    ny = f[pyrofire.NY]
+    nz = f[pyrofire.NZ]
+    low = vec.load(f, pyrofire.LOW)
+    pitch = vec.load(f, pyrofire.PITCH)
+    // From the world back into the mesh.
+    ax = vec.load(xf, 0)
+    ay = vec.load(xf, 3)
+    az = vec.load(xf, 6)
+    dx = vec.cross(ay, az)
+    dy = vec.cross(az, ax)
+    dz = vec.cross(ax, ay)
+    det = vec.dot(dx, ax)
+    for id in 0..m[0] / 5 {
+        first = id * 5
+        root = mesh.position(m, first)
+        axis = vec.sub(mesh.position(m, first + 4), root)
+        lateral = vec.sub(mesh.position(m, first + 3), mesh.position(m, first + 1))
+        forward = vec.unit(vec.V3(axis.x, axis.y + 1.0e-10, axis.z))
+        right = vec.unit(vec.V3(lateral.x + 1.0e-10, lateral.y, lateral.z))
+        normal = vec.cross(right, forward)
+        normal = vec.unit(vec.V3(normal.x, normal.y, normal.z + 1.0e-10))
+        length = vec.length(axis)
+        spent = 0.0
+        travel = vec.V3(0.0, 0.0, 0.0)
+        flying = 0.0
+        for k in 0..5 {
+            p = vec.sub(mesh.point(xf, mesh.position(m, first + k)), low)
+            x = p.x / pitch.x
+            y = p.y / pitch.y
+            z = p.z / pitch.z
+            if x >= 0.0 && y >= 0.0 && z >= 0.0 && x < f64(nx) && y < f64(ny) && z < f64(nz) {
+                i = (u64(z) * ny + u64(y)) * nx + u64(x)
+                a = fromBits(f[now.before + n * pyrofire.SKIN + i * 4 + 1])
+                spent = num.max(spent, a + (fromBits(f[now.now + n * pyrofire.SKIN + i * 4 + 1]) - a) * now.blend)
+                if k == 2 {
+                    from = now.before + n * pyrofire.FLIGHT + i * 4
+                    to = now.now + n * pyrofire.FLIGHT + i * 4
+                    travel = vec.mix(vec.load(f, from), vec.load(f, to), now.blend)
+                    flying = num.mix(fromBits(f[from + 3]), fromBits(f[to + 3]), now.blend)
+                }
+            }
+        }
+        key = id * 317 + f[pyrofire.PLUME + pyro.SEED]
+        r = pyronoise.unit(key)
+        handed = 2.0 * pyronoise.unit(key + 11) - 1.0
+        roll = pyronoise.smooth(0.044, 0.549 + 0.148 * r, spent)
+        radius = 1.0 - pyronoise.smooth(0.312 + 0.281 * r, 0.692 + 0.269 * r, spent)
+        lift = 0.0
+        if pyronoise.unit(key + 1) < 0.119 { lift = flying }
+        flight = vec.V3(0.0, 0.0, 0.0)
+        if lift > 0.0 {
+            radius = num.max(radius, 0.516 * (1.0 - pyronoise.smooth(0.082, 0.48 + 0.694 * r, lift)))
+            flight = vec.mul(vec.V3(vec.dot(dx, travel), vec.dot(dy, travel), vec.dot(dz, travel)), 1.0 / det)
+        }
+        for k in 0..5 {
+            if roll > 0.0 {
+                off = vec.sub(mesh.position(m, first + k), root)
+                part = 0.47
+                if k == 4 { part = 1.0 }
+                if k == 0 { part = 0.0 }
+                side = 0.0
+                if k == 1 { side = -1.0 }
+                if k == 3 { side = 1.0 }
+                fold = 1.064 * roll
+                bend = (0.986 + 0.341 * handed) * roll * part + lift * (6.475 + 3.27 * r)
+                shape = vec.sub(off, vec.mul(right, 0.62 * roll * vec.dot(off, right)))
+                shape = vec.add(shape, vec.mul(normal, 0.137 * num.abs(side) * fold * length))
+                vec.store(mut out, 8 + (first + k) * 3, vec.add(vec.add(root, flight), vec.mul(turn(shape, right, bend), radius)))
+                vec.store(mut out, 8 + (m[0] + first + k) * 3, turn(turn(mesh.normalAt(m, first + k), forward, 0.0 - side * fold), right, bend))
+            }
+            out[m[2] + (first + k) * 2 + 1] = floatBits(spent)
+        }
+    }
+    return move out
+}

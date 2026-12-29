@@ -1,0 +1,1674 @@
+// The CPU point and planar tracker: it finds corners in a frame, follows them with
+// pyramidal Lucas-Kanade and fits one motion to them with RANSAC. Ported from Bloodshot's
+// src/stage/tracking.
+//
+//     store = track2d.frames(w, h)
+//     t = track2d.anchor(track2d.gray(c), w, h, region, track2d.Model.Homography, mut store)
+//     problem = track2d.advance(mut t, mut store, track2d.gray(next))
+//     s = track2d.sample(t)
+//     if s.tracked { m = track2d.motion(t) }
+//
+// A frame is a `u8[]` of width * height grey levels without padding. Integer coordinates
+// are pixel centres, x grows to the right and y down. A list of points is a `u64[]` of x
+// and y doubles, and a list of matches holds source x, source y, x and y for each one.
+import canvas
+import num
+import random
+import scan
+
+enum Problem { None, InvalidImage, InvalidOptions, InvalidMatch, TooFewMatches, Degenerate }
+
+fn reason(p: Problem) -> string {
+    match p {
+        None { return "no problem" }
+        InvalidImage { return "the image, region or mask does not fit" }
+        InvalidOptions { return "an option is out of range" }
+        InvalidMatch { return "a match is not finite or is beyond ten million pixels" }
+        TooFewMatches { return "the model needs more matches" }
+        Degenerate { return "the matches do not determine the model" }
+    }
+}
+
+// A position. `ok` is false where upstream returns None.
+struct Spot {
+    x: f64
+    y: f64
+    ok: bool
+}
+
+struct Match {
+    sourceX: f64
+    sourceY: f64
+    x: f64
+    y: f64
+    ok: bool
+}
+
+fn finite(x: f64) -> bool {
+    return (floatBits(x) & 0x7FF0000000000000) != 0x7FF0000000000000
+}
+
+// ---- pyramid.blood ----
+//
+// Pyramid `u8[]`. Header of 16 bytes: 0-1 width, 2-3 height (low byte first), 4 number of
+// levels, 5-15 zero. Then the levels, from the full image down. Each is half the size of
+// the one before, rounded up.
+
+const PYRAMID = 16
+const SIDE_MAX = 8192
+const EVEN = 0x00FF00FF00FF00FF
+
+struct Level {
+    width: u64
+    height: u64
+    at: u64
+}
+
+// Bounds the sides before it multiplies them. Allows landscape and portrait 8K.
+fn validImage(pixels: u8[], width: u64, height: u64) -> bool {
+    if width == 0 || width > SIDE_MAX || height == 0 || height > SIDE_MAX { return false }
+    return pixels.len == width * height
+}
+
+fn levelCount(width: u64, height: u64, depth: u64) -> u64 {
+    w = width
+    h = height
+    n = 1
+    while n < depth && (w > 1 || h > 1) {
+        w = (w + 1) / 2
+        h = (h + 1) / 2
+        n = n + 1
+    }
+    return n
+}
+
+fn pyramidSize(width: u64, height: u64, depth: u64) -> u64 {
+    w = width
+    h = height
+    size = PYRAMID + w * h
+    for i in 1..levelCount(width, height, depth) {
+        w = (w + 1) / 2
+        h = (h + 1) / 2
+        size = size + w * h
+    }
+    return size
+}
+
+fn openPyramid(mut p: u8[], base: u64, width: u64, height: u64, depth: u64) {
+    p[base] = width & 255
+    p[base + 1] = width >> 8
+    p[base + 2] = height & 255
+    p[base + 3] = height >> 8
+    p[base + 4] = levelCount(width, height, depth)
+}
+
+// `depth` includes the full image. The levels stop at 1x1, even for a larger request.
+// Empty for a depth of zero or an image that `validImage` refuses.
+fn pyramid(pixels: u8[], width: u64, height: u64, depth: u64) -> u8[] {
+    if depth == 0 || !validImage(pixels, width, height) { return heap(0) }
+    p = heap(pyramidSize(width, height, depth))
+    openPyramid(mut p, 0, width, height, depth)
+    if refill(mut p, pixels) != Problem.None { fail("track2d: a new pyramid is not valid") }
+    return move p
+}
+
+fn levels(p: u8[]) -> u64 { return p[4] }
+
+// The size of a level and the index of its first pixel. Level 0 is the full image.
+fn level(p: u8[], i: u64) -> Level { return levelAt(p, 0, i) }
+
+fn levelAt(p: u8[], base: u64, i: u64) -> Level {
+    w = p[base] | (p[base + 1] << 8)
+    h = p[base + 2] | (p[base + 3] << 8)
+    at = base + PYRAMID
+    for k in 0..i {
+        at = at + w * h
+        w = (w + 1) / 2
+        h = (h + 1) / 2
+    }
+    return Level(w, h, at)
+}
+
+fn validPyramid(p: u8[]) -> bool {
+    if p.len < PYRAMID { return false }
+    full = level(p, 0)
+    n = levels(p)
+    if full.width == 0 || full.width > SIDE_MAX || full.height == 0 || full.height > SIDE_MAX { return false }
+    if n == 0 || levelCount(full.width, full.height, n) != n { return false }
+    return p.len == pyramidSize(full.width, full.height, n)
+}
+
+// Puts a new image of the same size into a pyramid.
+fn refill(mut p: u8[], pixels: u8[]) -> Problem {
+    if !validPyramid(p) { return Problem.InvalidImage }
+    full = level(p, 0)
+    if pixels.len != full.width * full.height { return Problem.InvalidImage }
+    if !copyBytes(mut p, PYRAMID, pixels, 0, pixels.len) { return Problem.InvalidImage }
+    rebuildAt(mut p, 0)
+    return Problem.None
+}
+
+// Filters every level again after a change to level 0.
+fn rebuild(mut p: u8[]) -> Problem {
+    if !validPyramid(p) { return Problem.InvalidImage }
+    rebuildAt(mut p, 0)
+    return Problem.None
+}
+
+// Binomial [1 4 6 4 1] on both axes with repeated edges, rounded once after both passes.
+// Samples at even coordinates, so positions halve exactly from level to level. The last
+// five filtered rows wait in a ring, four 16-bit sums to a word.
+fn rebuildAt(mut p: u8[], base: u64) {
+    n = p[base + 4]
+    if n < 2 { return }
+    full = levelAt(p, base, 0)
+    line = heap(full.width + 32)
+    ring = array(5 * (full.width / 8 + 1))
+    for i in 1..n {
+        from = levelAt(p, base, i - 1)
+        to = levelAt(p, base, i)
+        words = (to.width + 3) / 4
+        last = from.height - 1
+        computed = 0
+        for y in 0..to.height {
+            mid = 2 * y
+            a = 0
+            b = 0
+            if mid >= 2 {
+                a = mid - 2
+                b = mid - 1
+            }
+            d = last
+            e = last
+            if mid + 1 < last { d = mid + 1 }
+            if mid + 2 < last { e = mid + 2 }
+            while computed <= e {
+                if !copyBytes(mut line, 2, p, from.at + computed * from.width, from.width) { fail("track2d: row") }
+                filterRow(mut line, from.width, mut ring, computed % 5 * words, words)
+                computed = computed + 1
+            }
+            filterColumns(ring, a % 5 * words, b % 5 * words, mid % 5 * words, d % 5 * words, e % 5 * words,
+                mut p, to.at + y * to.width, to.width)
+        }
+    }
+}
+
+// The row starts at line[2]. A sum is at most 4080, so four of them fit a word.
+fn filterRow(mut line: u8[], width: u64, mut ring: u64[], to: u64, words: u64) {
+    first = line[2]
+    final = line[width + 1]
+    line[0] = first
+    line[1] = first
+    for i in width + 2..width + 14 { line[i] = final }
+    for i in 0..words {
+        a = scan.little64(line, 8 * i)
+        c = scan.little64(line, 8 * i + 2)
+        e = scan.little64(line, 8 * i + 4)
+        ring[to + i] = (a & EVEN) + (e & EVEN) + (c & EVEN) * 6 + (((a >> 8) & EVEN) + ((c >> 8) & EVEN)) * 4
+    }
+}
+
+// The rounded sum is at most 65408, so no lane carries into the next.
+fn filterColumns(ring: u64[], a: u64, b: u64, c: u64, d: u64, e: u64, mut p: u8[], to: u64, width: u64) {
+    whole = width / 4
+    for i in 0..whole {
+        sum = ring[a + i] + ring[e + i] + ring[c + i] * 6 + (ring[b + i] + ring[d + i]) * 4 + 0x0080008000800080
+        o = to + 4 * i
+        p[o] = (sum >> 8) & 255
+        p[o + 1] = (sum >> 24) & 255
+        p[o + 2] = (sum >> 40) & 255
+        p[o + 3] = sum >> 56
+    }
+    if whole * 4 < width {
+        i = whole
+        sum = ring[a + i] + ring[e + i] + ring[c + i] * 6 + (ring[b + i] + ring[d + i]) * 4 + 0x0080008000800080
+        for x in whole * 4..width { p[to + x] = (sum >> (8 + 16 * (x & 3))) & 255 }
+    }
+}
+
+// The grey frame of a canvas, or of a plate over black. Upstream reads frames through
+// ffmpeg's `format=gray`, which is the Rec. 709 luma of the sRGB-coded channels.
+fn gray(c: u64[]) -> u8[] {
+    lanes = 3
+    if c[4] == 4 { lanes = 4 }
+    table = canvas.steps()
+    out = heap(c[0] * c[1])
+    at = 8
+    for i in 0..out.len {
+        r = coded(table, fromBits(c[at]))
+        g = coded(table, fromBits(c[at + 1]))
+        b = coded(table, fromBits(c[at + 2]))
+        out[i] = (r * 13933 + g * 46871 + b * 4732 + 32768) >> 16
+        at = at + lanes
+    }
+    return move out
+}
+
+// One channel of canvas.toRgb8.
+fn coded(table: u64[], x: f64) -> u64 {
+    step = u64(x * 4096.0)
+    if step > 4096 { step = 4096 }
+    k = table[step * 2]
+    if k < 255 && x >= fromBits(table[step * 2 + 1]) { return k + 1 }
+    return k
+}
+
+// The same luma from blue, green, red and alpha bytes, as videoin.bgra gives them.
+fn grayBgra(data: u8[]) -> u8[] {
+    out = heap(data.len / 4)
+    for i in 0..out.len {
+        out[i] = (data[4 * i + 2] * 13933 + data[4 * i + 1] * 46871 + data[4 * i] * 4732 + 32768) >> 16
+    }
+    return move out
+}
+
+// ---- support.blood ----
+//
+// A mask selects where the tracker may look, in source pixels. It leaves the image whole,
+// because a hard cut in the grey levels would itself make corners.
+//
+// Mask `u64[]`. Header of 4 words: 0 polygon count, 1 edge count, 2-3 used while it is
+// built. Then the polygons: 1 to subtract or 0 to add, key count, and for every key its
+// frame, its point count and its x and y doubles. Build one in a vector:
+//
+//     v = vector()
+//     track2d.polygon(mut v, false)
+//     track2d.key(mut v, 0)
+//     track2d.corner(mut v, 8.0, 8.0)   // and the other corners
+//     mask = track2d.mask(v)
+
+const MASK_EDGES = 64
+const MASK_POLYGONS = 32
+const MASK = 4
+
+fn polygon(mut v: vector, subtract: bool) {
+    if v.len == 0 { for i in 0..MASK { push(mut v, 0) } }
+    v[0] = v[0] + 1
+    v[2] = v.len
+    if subtract { push(mut v, 1) } else { push(mut v, 0) }
+    push(mut v, 0)
+}
+
+// Starts the shape of the latest polygon at a frame. Shapes in between are interpolated.
+fn key(mut v: vector, frame: u64) {
+    at = v[2] + 1
+    v[at] = v[at] + 1
+    v[3] = v.len
+    push(mut v, frame)
+    push(mut v, 0)
+}
+
+fn corner(mut v: vector, x: f64, y: f64) {
+    at = v[3] + 1
+    v[at] = v[at] + 1
+    // The edges of a polygon are those of its first key.
+    if v[3] == v[2] + 2 { v[1] = v[1] + 1 }
+    push(mut v, floatBits(x))
+    push(mut v, floatBits(y))
+}
+
+// An empty vector gives the mask that allows everything.
+fn mask(v: vector) -> u64[] {
+    size = v.len
+    if size < MASK { size = MASK }
+    m = array(size)
+    for i in 0..v.len { m[i] = v[i] }
+    return move m
+}
+
+fn cross(ax: f64, ay: f64, bx: f64, by: f64, cx: f64, cy: f64) -> f64 {
+    return (bx - ax) * (cy - ay) - (by - ay) * (cx - ax)
+}
+
+fn straddles(ax: f64, ay: f64, bx: f64, by: f64, cx: f64, cy: f64, dx: f64, dy: f64) -> bool {
+    u = cross(ax, ay, bx, by, cx, cy)
+    v = cross(ax, ay, bx, by, dx, dy)
+    return !((u > 1.0e-7 && v > 1.0e-7) || (u < -1.0e-7 && v < -1.0e-7))
+}
+
+fn disjoint(a: f64, b: f64, c: f64, d: f64) -> bool {
+    lo = num.min(a, b)
+    hi = num.max(a, b)
+    return (c > hi && d > hi) || (c < lo && d < lo)
+}
+
+// Twice the signed area of the ring of `n` points whose first x is word `at`, or zero for
+// an invalid ring. Neighbouring edges may share only their endpoint, and the others may
+// neither touch nor cross.
+fn maskArea(p: u64[], at: u64, n: u64) -> f64 {
+    if n < 3 { return 0.0 }
+    for i in 0..2 * n {
+        if !finite(fromBits(p[at + i])) { return 0.0 }
+    }
+    area = 0.0
+    for i in 0..n {
+        b = at + (i + 1) % n * 2
+        c = at + (i + 2) % n * 2
+        ax = fromBits(p[at + 2 * i])
+        ay = fromBits(p[at + 2 * i + 1])
+        bx = fromBits(p[b])
+        by = fromBits(p[b + 1])
+        cx = fromBits(p[c])
+        cy = fromBits(p[c + 1])
+        if ax == bx && ay == by { return 0.0 }
+        if num.abs(cross(ax, ay, bx, by, cx, cy)) < 1.0e-7 {
+            if (ax - bx) * (cx - bx) + (ay - by) * (cy - by) > 0.0 { return 0.0 }
+        }
+        area = area + ax * by - ay * bx
+        for j in i + 2..n {
+            next = (j + 1) % n
+            if next != i {
+                ux = fromBits(p[at + 2 * j])
+                uy = fromBits(p[at + 2 * j + 1])
+                vx = fromBits(p[at + 2 * next])
+                vy = fromBits(p[at + 2 * next + 1])
+                if !disjoint(ax, bx, ux, vx) && !disjoint(ay, by, uy, vy) {
+                    if straddles(ax, ay, bx, by, ux, uy, vx, vy) && straddles(ux, uy, vx, vy, ax, ay, bx, by) {
+                        return 0.0
+                    }
+                }
+            }
+        }
+    }
+    if !finite(area) || num.abs(area) <= 1.0e-7 { return 0.0 }
+    return area
+}
+
+// The polygon at word `at` of a mask, at an absolute source frame, into point `start` of p.
+// The end keys hold. Two valid keys do not promise a simple polygon between them.
+fn maskSample(m: u64[], at: u64, frame: u64, mut p: u64[], start: u64) -> bool {
+    keys = m[at + 1]
+    first = at + 2
+    if keys == 0 { return false }
+    n = m[first + 1]
+    if n < 3 || start > MASK_EDGES || n > MASK_EDGES - start { return false }
+    stride = 2 + 2 * n
+    for i in 1..keys {
+        k = first + i * stride
+        if m[k] <= m[k - stride] || m[k + 1] != n { return false }
+    }
+    a = first
+    final = first + (keys - 1) * stride
+    while a < final && m[a + stride] <= frame { a = a + stride }
+    to = 2 * start
+    if frame <= m[a] || a == final {
+        for i in 0..2 * n { p[to + i] = m[a + 2 + i] }
+        return maskArea(p, to, n) != 0.0
+    }
+    b = a + stride
+    areaA = maskArea(m, a + 2, n)
+    areaB = maskArea(m, b + 2, n)
+    if areaA == 0.0 || areaB == 0.0 || (areaA > 0.0) != (areaB > 0.0) { return false }
+    t = f64(frame - m[a]) / f64(m[b] - m[a])
+    for i in 0..2 * n {
+        u = fromBits(m[a + 2 + i])
+        p[to + i] = floatBits(u + (fromBits(m[b + 2 + i]) - u) * t)
+    }
+    area = maskArea(p, to, n)
+    return area != 0.0 && (area > 0.0) == (areaA > 0.0)
+}
+
+// Support `u64[]`: a mask drawn at one frame. Header of 8 words: 0 width, 1 height, 2 words
+// per row, 3 one if it is valid, 4-7 zero. A row holds a count, then the ends of separate
+// spans [lo, hi). After the rows comes one word per row: the row where a different one
+// starts. Zero words per row mean no mask, which is not the same as a mask that allows
+// nothing.
+
+const SUPPORT = 8
+const SUPPORT_SIDE = 65535
+
+fn everywhere() -> u64[] {
+    s = array(SUPPORT)
+    s[3] = 1
+    return move s
+}
+
+// Room for a mask in frames of this size. Call `draw` before use. A mask that is out of
+// bounds gives a support that `draw` and `covers` refuse.
+fn support(m: u64[], width: u64, height: u64) -> u64[] {
+    if width > SUPPORT_SIDE || height > SUPPORT_SIDE { return array(SUPPORT) }
+    if m[1] == 0 {
+        if m[0] == 0 { return everywhere() }
+        return array(SUPPORT)
+    }
+    if width == 0 || height == 0 || m[1] > MASK_EDGES || m[0] == 0 || m[0] > MASK_POLYGONS { return array(SUPPORT) }
+    stride = m[1] + 1
+    s = array(SUPPORT + height * stride + height)
+    s[0] = width
+    s[1] = height
+    s[2] = stride
+    s[3] = 1
+    for y in 0..height { s[SUPPORT + height * stride + y] = height }
+    return move s
+}
+
+fn emptied(mut s: u64[]) -> bool {
+    for y in 0..s[1] {
+        s[SUPPORT + y * s[2]] = 0
+        s[SUPPORT + s[1] * s[2] + y] = s[1]
+    }
+    return false
+}
+
+fn sameRow(s: u64[], a: u64, b: u64) -> bool {
+    for k in 0..s[a] + 1 {
+        if s[a + k] != s[b + k] { return false }
+    }
+    return true
+}
+
+// Draws a mask at a frame. Top and left are inside, bottom and right outside. Every ring
+// has its own parity bit, so rings that overlap form a union and a subtraction always
+// wins. On false the support allows nothing.
+fn draw(mut s: u64[], m: u64[], frame: u64) -> bool {
+    if s[3] == 0 { return false }
+    width = s[0]
+    height = s[1]
+    stride = s[2]
+    if stride == 0 { return m[0] == 0 && m[1] == 0 }
+    if m[1] == 0 || m[1] > MASK_EDGES || m[1] >= stride || m[0] == 0 || m[0] > MASK_POLYGONS {
+        return emptied(mut s)
+    }
+    p = array(2 * MASK_EDGES)
+    end = array(MASK_EDGES)
+    bits = array(MASK_EDGES)
+    include = 0
+    subtract = 0
+    count = 0
+    at = MASK
+    for k in 0..m[0] {
+        if m[at + 1] == 0 { return emptied(mut s) }
+        bit = 1 << k
+        if m[at] == 1 { subtract = subtract | bit } else { include = include | bit }
+        n = m[at + 3]
+        if n < 3 || n > MASK_EDGES - count || count + n >= stride { return emptied(mut s) }
+        if !maskSample(m, at, frame, mut p, count) { return emptied(mut s) }
+        for i in 0..n {
+            end[count + i] = count + (i + 1) % n
+            bits[count + i] = bit
+        }
+        count = count + n
+        keys = m[at + 1]
+        at = at + 2 + keys * (2 + 2 * n)
+    }
+    if count != m[1] { return emptied(mut s) }
+    crossings = array(2 * MASK_EDGES)
+    for y in 0..height {
+        yy = f64(y)
+        n = 0
+        for i in 0..count {
+            ay = fromBits(p[2 * i + 1])
+            by = fromBits(p[2 * end[i] + 1])
+            if (ay > yy) != (by > yy) {
+                ax = fromBits(p[2 * i])
+                x = num.ceil(ax + (yy - ay) * (fromBits(p[2 * end[i]]) - ax) / (by - ay))
+                if !finite(x) { return emptied(mut s) }
+                xi = 0
+                if x >= f64(width) { xi = width } else if x > 0.0 { xi = u64(x) }
+                j = n
+                while j > 0 && crossings[2 * j - 2] > xi {
+                    crossings[2 * j] = crossings[2 * j - 2]
+                    crossings[2 * j + 1] = crossings[2 * j - 1]
+                    j = j - 1
+                }
+                crossings[2 * j] = xi
+                crossings[2 * j + 1] = bits[i]
+                n = n + 1
+            }
+        }
+        // Crossings at the same place act together before an end is written.
+        row = SUPPORT + y * stride
+        state = 0
+        used = 0
+        active = false
+        j = 0
+        while j < n {
+            x = crossings[2 * j]
+            state = state ^ crossings[2 * j + 1]
+            j = j + 1
+            settled = j == n
+            if !settled { settled = crossings[2 * j] != x }
+            if settled {
+                on = (state & include) != 0 && (state & subtract) == 0
+                if on != active {
+                    used = used + 1
+                    s[row + used] = x
+                    active = on
+                }
+            }
+        }
+        if state != 0 || active { return emptied(mut s) }
+        s[row] = used
+    }
+    ends = SUPPORT + height * stride
+    y = height
+    while y > 0 {
+        y = y - 1
+        next = y + 1
+        if next < height {
+            if sameRow(s, SUPPORT + y * stride, SUPPORT + next * stride) { next = s[ends + next] }
+        }
+        s[ends + y] = next
+    }
+    return true
+}
+
+fn supportLow(d: u64, step: u64, limit: u64) -> u64 {
+    if d == 0 { return 0 }
+    if d == 1 {
+        if step == 1 { return 1 }
+        return 0
+    }
+    if limit <= 2 || d - 2 > (limit - 3) / step { return limit }
+    return (d - 2) * step + 2
+}
+
+fn supportHigh(center: u64, radius: u64, step: u64, limit: u64) -> u64 {
+    if step - 1 > 0x7FFFFFFFFFFFFFFF { return limit }
+    pad = 2 * (step - 1)
+    if pad >= limit || center > limit || radius > limit { return limit }
+    if center + radius + 1 > (limit - pad - 1) / step { return limit }
+    return (center + radius + 1) * step + pad + 1
+}
+
+// Whether every source pixel behind a pyramid patch around floor(x, y) is allowed. The
+// bilinear filter needs one more pixel on the right and below. The Gaussian filters add
+// 2 * (step - 1) on every side. `step` is the size of one pixel of the level.
+fn covers(s: u64[], x: u64, y: u64, step: u64, radius: u64) -> bool {
+    if s[3] == 0 || step == 0 { return false }
+    stride = s[2]
+    if stride == 0 { return true }
+    if x < radius || y < radius { return false }
+    left = supportLow(x - radius, step, s[0])
+    row = supportLow(y - radius, step, s[1])
+    right = supportHigh(x, radius, step, s[0])
+    bottom = supportHigh(y, radius, step, s[1])
+    if left >= right || row >= bottom { return false }
+    ends = SUPPORT + s[1] * stride
+    while row < bottom {
+        at = SUPPORT + row * stride
+        n = s[at]
+        i = 1
+        while i < n && s[at + i + 1] <= left { i = i + 2 }
+        if i >= n { return false }
+        if s[at + i] > left || s[at + i + 1] < right { return false }
+        row = s[ends + row]
+    }
+    return true
+}
+
+struct Region {
+    x: u64
+    y: u64
+    width: u64
+    height: u64
+}
+
+// The bounds of the allowed spans, or the region itself without a mask. A width of zero
+// means that nothing is allowed.
+fn search(s: u64[], region: Region) -> Region {
+    if s[3] == 0 { return Region(0, 0, 0, 0) }
+    if s[2] == 0 { return region }
+    x0 = s[0]
+    x1 = 0
+    y0 = s[1]
+    y1 = 0
+    for y in 0..s[1] {
+        at = SUPPORT + y * s[2]
+        n = s[at]
+        if n > 0 {
+            if s[at + 1] < x0 { x0 = s[at + 1] }
+            if s[at + n] > x1 { x1 = s[at + n] }
+            if y < y0 { y0 = y }
+            y1 = y + 1
+        }
+    }
+    if x1 <= x0 { return Region(0, 0, 0, 0) }
+    return Region(x0, y0, x1 - x0, y1 - y0)
+}
+
+// Whether a support is valid and has no mask or the size of the frame.
+fn supportFits(s: u64[], width: u64, height: u64) -> bool {
+    if s.len < SUPPORT { return false }
+    if s[3] == 0 { return false }
+    return s[2] == 0 || (s[0] == width && s[1] == height)
+}
+
+// ---- klt.blood ----
+//
+// Inverse-compositional Lucas-Kanade. Each level linearises one 11x11 template, then moves
+// the other patch with bilinear samples. A match must hold in both directions, and the
+// patches must look alike at the end.
+
+// Words of scratch: a 13x13 patch of samples, then grey, x slope and y slope for 11x11.
+const WORK = 532
+const PATCH = 169
+
+struct Moments {
+    xx: f64
+    xy: f64
+    yy: f64
+    sum: f64
+    squares: f64
+}
+
+struct Pull {
+    x: f64
+    y: f64
+    error: f64
+}
+
+fn inside(x: f64, y: f64, w: u64, h: u64, radius: f64) -> bool {
+    return x >= radius && y >= radius && x < f64(w) - radius - 1.0 && y < f64(h) - radius - 1.0
+}
+
+// The sites of a patch share one fraction, so each column is interpolated once.
+fn template(src: u8[], at: u64, w: u64, fx: f64, fy: f64, mut work: u64[]) {
+    o = 0
+    for row in 0..13 {
+        i = at + row * w
+        left = f64(src[i]) * (1.0 - fy) + f64(src[i + w]) * fy
+        for x in i + 1..i + 14 {
+            right = f64(src[x]) * (1.0 - fy) + f64(src[x + w]) * fy
+            work[o] = floatBits(left * (1.0 - fx) + right * fx)
+            left = right
+            o = o + 1
+        }
+    }
+}
+
+fn linearise(mut work: u64[]) -> Moments {
+    xx = 0.0
+    xy = 0.0
+    yy = 0.0
+    sum = 0.0
+    squares = 0.0
+    o = PATCH
+    for row in 1..12 {
+        for i in row * 13 + 1..row * 13 + 12 {
+            gray = fromBits(work[i])
+            gx = (fromBits(work[i + 1]) - fromBits(work[i - 1])) * 0.5
+            gy = (fromBits(work[i + 13]) - fromBits(work[i - 13])) * 0.5
+            work[o] = floatBits(gray)
+            work[o + 1] = floatBits(gx)
+            work[o + 2] = floatBits(gy)
+            o = o + 3
+            xx = xx + gx * gx
+            xy = xy + gx * gy
+            yy = yy + gy * gy
+            sum = sum + gray
+            squares = squares + gray * gray
+        }
+    }
+    return Moments(xx, xy, yy, sum, squares)
+}
+
+// What the difference of the patches says about the remaining shift.
+fn pull(dst: u8[], at: u64, w: u64, fx: f64, fy: f64, work: u64[]) -> Pull {
+    bx = 0.0
+    by = 0.0
+    error = 0.0
+    o = PATCH
+    for row in 0..11 {
+        i = at + row * w
+        left = f64(dst[i]) * (1.0 - fy) + f64(dst[i + w]) * fy
+        for x in i + 1..i + 12 {
+            right = f64(dst[x]) * (1.0 - fy) + f64(dst[x + w]) * fy
+            r = fromBits(work[o]) - (left * (1.0 - fx) + right * fx)
+            bx = bx + r * fromBits(work[o + 1])
+            by = by + r * fromBits(work[o + 2])
+            error = error + r * r
+            left = right
+            o = o + 3
+        }
+    }
+    return Pull(bx, by, error)
+}
+
+// Matches the patch around (px, py) of one level, starting from a guess.
+fn settle(src: u8[], from: Level, dst: u8[], to: u64, px: f64, py: f64, guessX: f64, guessY: f64, step: u64, before: u64[], after: u64[], mut work: u64[]) -> Spot {
+    lost = Spot(0.0, 0.0, false)
+    w = from.width
+    h = from.height
+    if !inside(px, py, w, h, 6.0) { return lost }
+    cx = u64(px)
+    cy = u64(py)
+    if !covers(before, cx, cy, step, 6) { return lost }
+    template(src, from.at + (cy - 6) * w + cx - 6, w, px - f64(cx), py - f64(cy), mut work)
+    m = linearise(mut work)
+    det = m.xx * m.yy - m.xy * m.xy
+    trace = m.xx + m.yy
+    // det / trace is a lower bound of the smaller eigenvalue. A flat patch or a plain edge
+    // does not determine a shift.
+    if det <= 60.0 * trace || det <= 0.0001 * trace * trace { return lost }
+    x = guessX
+    y = guessY
+    for pass in 0..20 {
+        if !inside(x, y, w, h, 5.0) { return lost }
+        ix = u64(x)
+        iy = u64(y)
+        if !covers(after, ix, iy, step, 5) { return lost }
+        b = pull(dst, to + (iy - 5) * w + ix - 5, w, x - f64(ix), y - f64(iy), work)
+        dx = (m.yy * b.x - m.xy * b.y) / det
+        dy = (m.xx * b.y - m.xy * b.x) / det
+        x = x + dx
+        y = y + dy
+        delta = dx * dx + dy * dy
+        if delta < 0.000004 || pass == 19 {
+            // A good round trip can still match something in front. Bound the difference by
+            // the contrast of the patch, with a floor of four grey levels of noise.
+            if delta > 0.04 || b.error > 0.6 * (m.squares - m.sum * m.sum / 121.0) + 121.0 * 16.0 { return lost }
+            if !inside(x, y, w, h, 5.0) { return lost }
+            if !covers(after, u64(x), u64(y), step, 5) { return lost }
+            return Spot(x, y, true)
+        }
+    }
+    return lost
+}
+
+// A coarse level can lack support near an edge or lose all contrast to the blur. The best
+// position so far then passes through it. Level zero must succeed.
+fn descend(a: u8[], baseA: u64, b: u8[], baseB: u64, x: f64, y: f64, before: u64[], after: u64[], mut work: u64[]) -> Spot {
+    n = a[baseA + 4]
+    if b[baseB + 4] < n { n = b[baseB + 4] }
+    qx = x
+    qy = y
+    for j in 0..n {
+        i = n - 1 - j
+        step = 1 << i
+        scale = f64(step)
+        from = levelAt(a, baseA, i)
+        to = levelAt(b, baseB, i)
+        found = settle(a, from, b, to.at, x / scale, y / scale, qx / scale, qy / scale, step, before, after, mut work)
+        if found.ok {
+            qx = found.x * scale
+            qy = found.y * scale
+        } else if i == 0 {
+            return found
+        }
+    }
+    return Spot(qx, qy, true)
+}
+
+fn matched(a: u8[], baseA: u64, b: u8[], baseB: u64, x: f64, y: f64, limit: f64, before: u64[], after: u64[], mut work: u64[]) -> Match {
+    q = descend(a, baseA, b, baseB, x, y, before, after, mut work)
+    if q.ok {
+        back = descend(b, baseB, a, baseA, q.x, q.y, after, before, mut work)
+        if back.ok {
+            dx = x - back.x
+            dy = y - back.y
+            if dx * dx + dy * dy <= limit * limit { return Match(x, y, q.x, q.y, true) }
+        }
+    }
+    return Match(x, y, x, y, false)
+}
+
+fn comparable(a: u8[], b: u8[], limit: f64) -> bool {
+    if !validPyramid(a) || !validPyramid(b) || !(limit >= 0.0) || !finite(limit) { return false }
+    p = level(a, 0)
+    q = level(b, 0)
+    return p.width == q.width && p.height == q.height
+}
+
+// Finds a point of frame `a` in frame `b`. Not ok when it is unsupported, ambiguous, lost,
+// or further than `limit` pixels from its start after the way back. Upstream's usual limit
+// is 0.75.
+fn point(a: u8[], b: u8[], x: f64, y: f64, limit: f64) -> Match {
+    all = everywhere()
+    return pointMasked(a, b, x, y, limit, all, all)
+}
+
+fn pointMasked(a: u8[], b: u8[], x: f64, y: f64, limit: f64, before: u64[], after: u64[]) -> Match {
+    if !comparable(a, b, limit) { return Match(x, y, x, y, false) }
+    work = array(WORK)
+    return matched(a, 0, b, 0, x, y, limit, before, after, mut work)
+}
+
+// Finds the first `n` points and writes the matches that hold, four words each. Returns
+// how many there are.
+fn points(a: u8[], b: u8[], list: u64[], n: u64, limit: f64, before: u64[], after: u64[], mut out: u64[]) -> u64 {
+    if !comparable(a, b, limit) { return 0 }
+    work = array(WORK)
+    found = 0
+    for i in 0..n {
+        m = matched(a, 0, b, 0, fromBits(list[2 * i]), fromBits(list[2 * i + 1]), limit, before, after, mut work)
+        if m.ok {
+            putMatch(mut out, found, m)
+            found = found + 1
+        }
+    }
+    return found
+}
+
+fn putMatch(mut pairs: u64[], i: u64, m: Match) {
+    pairs[4 * i] = floatBits(m.sourceX)
+    pairs[4 * i + 1] = floatBits(m.sourceY)
+    pairs[4 * i + 2] = floatBits(m.x)
+    pairs[4 * i + 3] = floatBits(m.y)
+}
+
+fn matchAt(pairs: u64[], i: u64) -> Match {
+    return Match(fromBits(pairs[4 * i]), fromBits(pairs[4 * i + 1]), fromBits(pairs[4 * i + 2]), fromBits(pairs[4 * i + 3]), true)
+}
+
+// ---- corners.blood ----
+//
+// Shi-Tomasi corners: the smaller eigenvalue of the 3x3 sum of gradient products. Peaks
+// with equal scores go in reading order. A heap then gives the strongest first, and every
+// accepted point blocks a disc around it.
+
+// `spacing` is the least distance between points, `quality` the cutoff as a part of the
+// best score, from 0 to 1. Zero still leaves out flat areas. `border` is at least 3, and 7
+// leaves room for the template of `point`.
+struct Corners {
+    spacing: u64
+    quality: f64
+    border: u64
+}
+
+fn corners() -> Corners { return Corners(8, 0.01, 7) }
+
+struct Found {
+    count: u64
+    problem: Problem
+}
+
+// The scratch of a detector for one image size. Header of 8 words: 0 width, 1 height, then
+// where the gradient sums, scores, peaks and blocked bits start.
+const DETECTOR = 8
+
+fn detector(width: u64, height: u64) -> u64[] {
+    if width == 0 || width > SIDE_MAX || height == 0 || height > SIDE_MAX { return array(0) }
+    scores = DETECTOR + 9 * width
+    peaks = scores + 3 * width
+    // At most one 3x3 peak for every 2x2 pixels.
+    blocked = peaks + (width + 1) / 2 * ((height + 1) / 2) * 2
+    d = array(blocked + (width * height + 63) / 64)
+    d[0] = width
+    d[1] = height
+    d[2] = DETECTOR
+    d[3] = scores
+    d[4] = peaks
+    d[5] = blocked
+    return move d
+}
+
+// The scores of row y - 1. Grey levels are whole numbers, so every sum is exact and the
+// signs work out in wrapping words.
+fn scoreRow(mut d: u64[], image: u8[], y: u64) {
+    w = d[0]
+    line = d[2] + y % 3 * w * 3 + 6
+    sumRow(mut d, line, image, y * w + 2, w)
+    above = d[2] + (y - 1) % 3 * w * 3 + 6
+    other = d[2] + (y + 1) % 3 * w * 3 + 6
+    score = d[3] + (y - 1) % 3 * w + 2
+    for x in score..score + w - 4 {
+        xx = d[line] + d[above] + d[other]
+        xy = d[line + 1] + d[above + 1] + d[other + 1]
+        yy = d[line + 2] + d[above + 2] + d[other + 2]
+        // Never below zero, so later code compares the bits.
+        d[x] = floatBits(0.5 * (f64(xx + yy) - sqrt(f64((xx - yy) * (xx - yy) + 4 * xy * xy))))
+        line = line + 3
+        above = above + 3
+        other = other + 3
+    }
+}
+
+// Sums the gradient products of three neighbours, for the pixels 2 to w - 3 of a row.
+fn sumRow(mut d: u64[], to: u64, image: u8[], from: u64, w: u64) {
+    gx = image[from] - image[from - 2]
+    gy = image[from - 1 + w] - image[from - 1 - w]
+    xx0 = gx * gx
+    xy0 = gx * gy
+    yy0 = gy * gy
+    gx = image[from + 1] - image[from - 1]
+    gy = image[from + w] - image[from - w]
+    xx1 = gx * gx
+    xy1 = gx * gy
+    yy1 = gy * gy
+    o = to
+    for x in from + 1..from + w - 3 {
+        gx = image[x + 1] - image[x - 1]
+        gy = image[x + w] - image[x - w]
+        xx = gx * gx
+        xy = gx * gy
+        yy = gy * gy
+        d[o] = xx0 + xx1 + xx
+        d[o + 1] = xy0 + xy1 + xy
+        d[o + 2] = yy0 + yy1 + yy
+        o = o + 3
+        xx0 = xx1
+        xy0 = xy1
+        yy0 = yy1
+        xx1 = xx
+        xy1 = xy
+        yy1 = yy
+    }
+}
+
+fn peakRow(mut d: u64[], y: u64, border: u64, count: u64) -> u64 {
+    w = d[0]
+    n = count
+    above = d[3] + (y - 1) % 3 * w
+    here = d[3] + y % 3 * w
+    below = d[3] + (y + 1) % 3 * w
+    for x in border..w - border {
+        v = d[here + x]
+        // The first of equal neighbours wins.
+        if v > d[here + x - 1] && v >= d[here + x + 1] {
+            earlier = v > d[above + x - 1] && v > d[above + x] && v > d[above + x + 1]
+            if earlier && v >= d[below + x - 1] && v >= d[below + x] && v >= d[below + x + 1] {
+                d[d[4] + 2 * n] = v
+                d[d[4] + 2 * n + 1] = y * w + x
+                n = n + 1
+            }
+        }
+    }
+    return n
+}
+
+fn stronger(d: u64[], a: u64, b: u64) -> bool {
+    if d[a] != d[b] { return d[a] > d[b] }
+    return d[a + 1] < d[b + 1]
+}
+
+fn sift(mut d: u64[], start: u64, n: u64) {
+    peaks = d[4]
+    i = start
+    child = 2 * i + 1
+    while child < n {
+        if child + 1 < n {
+            if stronger(d, peaks + 2 * child + 2, peaks + 2 * child) { child = child + 1 }
+        }
+        if stronger(d, peaks + 2 * child, peaks + 2 * i) {
+            for k in 0..2 {
+                held = d[peaks + 2 * i + k]
+                d[peaks + 2 * i + k] = d[peaks + 2 * child + k]
+                d[peaks + 2 * child + k] = held
+            }
+            i = child
+            child = 2 * i + 1
+        } else {
+            child = n
+        }
+    }
+}
+
+fn block(mut d: u64[], x: u64, y: u64, radius: u64) {
+    w = d[0]
+    r = radius
+    if r > w + d[1] { r = w + d[1] }
+    if r <= 1 { return }
+    x0 = 0
+    y0 = 0
+    if x > r { x0 = x - r }
+    if y > r { y0 = y - r }
+    x1 = x + r
+    y1 = y + r
+    if x1 > w { x1 = w }
+    if y1 > d[1] { y1 = d[1] }
+    for j in y0..y1 {
+        // The square of a wrapped difference is that of the distance.
+        left = r * r - (j - y) * (j - y)
+        for i in x0..x1 {
+            if (i - x) * (i - x) < left {
+                at = j * w + i
+                d[d[5] + (at >> 6)] = d[d[5] + (at >> 6)] | (1 << (at & 63))
+            }
+        }
+    }
+}
+
+// Writes the strongest corners as x and y doubles. The length of `out` sets how many.
+fn detect(mut d: u64[], image: u8[], options: Corners, mut out: u64[]) -> Found {
+    all = everywhere()
+    return detectMasked(mut d, image, options, all, 0, 0, mut out)
+}
+
+// The same where a support allows a whole template. The image starts at (left, top) of it.
+fn detectMasked(mut d: u64[], image: u8[], options: Corners, allowed: u64[], left: u64, top: u64, mut out: u64[]) -> Found {
+    if d.len < DETECTOR { return Found(0, Problem.InvalidImage) }
+    w = d[0]
+    h = d[1]
+    if image.len != w * h { return Found(0, Problem.InvalidImage) }
+    if !(options.quality >= 0.0 && options.quality <= 1.0) { return Found(0, Problem.InvalidOptions) }
+    border = options.border
+    if border < 3 { border = 3 }
+    if out.len < 2 || border > (w - 1) / 2 || border > (h - 1) / 2 { return Found(0, Problem.None) }
+    masked = allowed[2] != 0 || allowed[3] == 0
+    n = 0
+    for y in 1..h - 1 {
+        scoreRow(mut d, image, y)
+        if masked {
+            // Before peaks, cutoff and budget, so that they only see allowed corners.
+            at = d[3] + (y - 1) % 3 * w
+            for x in 2..w - 2 {
+                if !covers(allowed, left + x, top + y - 1, 1, 6) { d[at + x] = 0 }
+            }
+        }
+        if y >= border + 2 && y - 2 < h - border { n = peakRow(mut d, y - 2, border, n) }
+    }
+    if n == 0 { return Found(0, Problem.None) }
+    for j in 0..n / 2 { sift(mut d, n / 2 - 1 - j, n) }
+    peaks = d[4]
+    cutoff = fromBits(d[peaks]) * options.quality
+    if options.spacing > 1 {
+        for i in d[5]..d.len { d[i] = 0 }
+    }
+    count = 0
+    while n > 0 && count < out.len / 2 {
+        if fromBits(d[peaks]) < cutoff { return Found(count, Problem.None) }
+        at = d[peaks + 1]
+        n = n - 1
+        if n > 0 {
+            d[peaks] = d[peaks + 2 * n]
+            d[peaks + 1] = d[peaks + 2 * n + 1]
+            sift(mut d, 0, n)
+        }
+        if options.spacing <= 1 || (d[d[5] + (at >> 6)] >> (at & 63)) & 1 == 0 {
+            out[2 * count] = floatBits(f64(at % w))
+            out[2 * count + 1] = floatBits(f64(at / w))
+            count = count + 1
+            block(mut d, at % w, at / w, options.spacing)
+        }
+    }
+    return Found(count, Problem.None)
+}
+
+// ---- estimate.blood ----
+//
+// Robust 2D motion from source to destination pixels. RANSAC draws minimal sets from a
+// seeded stream and ranks them by consensus, then by squared error. Two least-squares
+// fits of the consensus follow. The second can use matches that a noisy sample missed.
+
+enum Model { Translation, Similarity, Affine, Homography }
+
+// Rows (a, b, tx), (c, d, ty), (p, q, 1). A map whose horizon runs through the origin has
+// no such form.
+struct Transform {
+    a: f64
+    b: f64
+    tx: f64
+    c: f64
+    d: f64
+    ty: f64
+    p: f64
+    q: f64
+}
+
+fn identity() -> Transform { return Transform(1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0) }
+
+// Fit `u64[]` of 11 words: the transform in the order of the struct, then inliers, the RMS
+// error of the inliers in pixels and the threshold.
+const FIT = 11
+const FIT_INLIERS = 8
+const FIT_RMS = 9
+const FIT_THRESHOLD = 10
+
+fn transformAt(words: u64[], at: u64) -> Transform {
+    return Transform(fromBits(words[at]), fromBits(words[at + 1]), fromBits(words[at + 2]), fromBits(words[at + 3]),
+        fromBits(words[at + 4]), fromBits(words[at + 5]), fromBits(words[at + 6]), fromBits(words[at + 7]))
+}
+
+fn putTransform(mut words: u64[], at: u64, t: Transform) {
+    words[at] = floatBits(t.a)
+    words[at + 1] = floatBits(t.b)
+    words[at + 2] = floatBits(t.tx)
+    words[at + 3] = floatBits(t.c)
+    words[at + 4] = floatBits(t.d)
+    words[at + 5] = floatBits(t.ty)
+    words[at + 6] = floatBits(t.p)
+    words[at + 7] = floatBits(t.q)
+}
+
+// Where a transform takes a point. Not ok on its horizon.
+fn project(t: Transform, x: f64, y: f64) -> Spot {
+    z = t.p * x + t.q * y + 1.0
+    if num.abs(z) < 1.0e-12 || !finite(z) { return Spot(0.0, 0.0, false) }
+    u = (t.a * x + t.b * y + t.tx) / z
+    v = (t.c * x + t.d * y + t.ty) / z
+    if !finite(u) || !finite(v) { return Spot(0.0, 0.0, false) }
+    return Spot(u, v, true)
+}
+
+// The squared error of a match in destination pixels, or infinity.
+fn residual(t: Transform, m: Match) -> f64 {
+    s = project(t, m.sourceX, m.sourceY)
+    if !s.ok { return fromBits(0x7FF0000000000000) }
+    dx = s.x - m.x
+    dy = s.y - m.y
+    return dx * dx + dy * dy
+}
+
+// Whether a match belongs to the consensus of a fit.
+fn isInlier(fit: u64[], m: Match) -> bool {
+    limit = fromBits(fit[FIT_THRESHOLD])
+    return residual(transformAt(fit, 0), m) <= limit * limit
+}
+
+// The number of matches that determine a model.
+fn least(model: Model) -> u64 {
+    match model {
+        Translation { return 1 }
+        Similarity { return 2 }
+        Affine { return 3 }
+        Homography { return 4 }
+    }
+}
+
+// Scratch of a solve: an 8x9 augmented matrix, the two rows of a match and the result.
+const SOLVE = 96
+const ROW_X = 72
+const ROW_Y = 80
+const SOLVED = 88
+
+// Adds the equations of x' and y' for one normalised match to A'A and A'b.
+fn equations(mut m: u64[], size: u64, x: f64, y: f64, u: f64, v: f64) {
+    for i in ROW_X..SOLVED { m[i] = 0 }
+    m[ROW_X] = floatBits(x)
+    m[ROW_X + 1] = floatBits(y)
+    m[ROW_X + 2] = floatBits(1.0)
+    if size == 4 {
+        // A similarity ties the second column to the first.
+        m[ROW_X + 1] = floatBits(0.0 - y)
+        m[ROW_Y] = floatBits(y)
+        m[ROW_Y + 1] = floatBits(x)
+        m[ROW_Y + 3] = floatBits(1.0)
+    } else {
+        m[ROW_X + 6] = floatBits(0.0 - x * u)
+        m[ROW_X + 7] = floatBits(0.0 - y * u)
+        m[ROW_Y + 3] = floatBits(x)
+        m[ROW_Y + 4] = floatBits(y)
+        m[ROW_Y + 5] = floatBits(1.0)
+        m[ROW_Y + 6] = floatBits(0.0 - x * v)
+        m[ROW_Y + 7] = floatBits(0.0 - y * v)
+    }
+    for i in 0..size {
+        rx = fromBits(m[ROW_X + i])
+        ry = fromBits(m[ROW_Y + i])
+        for j in 0..size {
+            m[i * 9 + j] = floatBits(fromBits(m[i * 9 + j]) + rx * fromBits(m[ROW_X + j]) + ry * fromBits(m[ROW_Y + j]))
+        }
+        m[i * 9 + 8] = floatBits(fromBits(m[i * 9 + 8]) + rx * u + ry * v)
+    }
+}
+
+// Gauss-Jordan with partial pivots and a relative rank test. The normalised input keeps
+// the perspective columns comparable to the others, even at 8K.
+fn solveEquations(mut m: u64[], size: u64) -> bool {
+    scale = 0.0
+    for i in 0..size {
+        if fromBits(m[9 * i + i]) > scale { scale = fromBits(m[9 * i + i]) }
+    }
+    for i in 0..size {
+        pivot = i
+        for j in i + 1..size {
+            if num.abs(fromBits(m[9 * j + i])) > num.abs(fromBits(m[9 * pivot + i])) { pivot = j }
+        }
+        diag = fromBits(m[9 * pivot + i])
+        if !(num.abs(diag) > scale * 1.0e-11) { return false }
+        for k in i..9 {
+            held = m[9 * pivot + k]
+            m[9 * pivot + k] = m[9 * i + k]
+            m[9 * i + k] = floatBits(fromBits(held) / diag)
+        }
+        for j in 0..size {
+            if j != i {
+                factor = fromBits(m[9 * j + i])
+                for k in i..9 {
+                    m[9 * j + k] = floatBits(fromBits(m[9 * j + k]) - factor * fromBits(m[9 * i + k]))
+                }
+            }
+        }
+    }
+    return true
+}
+
+// Fits the model to all matches, or to those within `threshold` of `keep`, and leaves the
+// transform at word SOLVED of the scratch.
+fn leastSquares(pairs: u64[], n: u64, model: Model, masked: bool, keep: Transform, threshold: f64, mut m: u64[]) -> bool {
+    limit = threshold * threshold
+    moves = model == Model.Translation
+    sx = 0.0
+    sy = 0.0
+    dx = 0.0
+    dy = 0.0
+    count = 0
+    for i in 0..n {
+        q = matchAt(pairs, i)
+        chosen = !masked
+        if masked { chosen = residual(keep, q) <= limit }
+        if chosen {
+            if moves {
+                // The mean of the shifts keeps small offsets at large coordinates.
+                dx = dx + (q.x - q.sourceX)
+                dy = dy + (q.y - q.sourceY)
+            } else {
+                sx = sx + q.sourceX
+                sy = sy + q.sourceY
+                dx = dx + q.x
+                dy = dy + q.y
+            }
+            count = count + 1
+        }
+    }
+    if count < least(model) { return false }
+    total = f64(count)
+    sx = sx / total
+    sy = sy / total
+    dx = dx / total
+    dy = dy / total
+    if moves {
+        putTransform(mut m, SOLVED, Transform(1.0, 0.0, dx, 0.0, 1.0, dy, 0.0, 0.0))
+        return true
+    }
+    sourceEnergy = 0.0
+    energy = 0.0
+    for i in 0..n {
+        q = matchAt(pairs, i)
+        chosen = !masked
+        if masked { chosen = residual(keep, q) <= limit }
+        if chosen {
+            x = q.sourceX - sx
+            y = q.sourceY - sy
+            u = q.x - dx
+            v = q.y - dy
+            sourceEnergy = sourceEnergy + (x * x + y * y)
+            energy = energy + (u * u + v * v)
+        }
+    }
+    if sourceEnergy < 1.0e-16 || energy < 1.0e-16 { return false }
+    ks = sqrt(total / sourceEnergy)
+    kd = sqrt(total / energy)
+    size = least(model) * 2
+    for i in 0..ROW_X { m[i] = 0 }
+    for i in 0..n {
+        q = matchAt(pairs, i)
+        chosen = !masked
+        if masked { chosen = residual(keep, q) <= limit }
+        if chosen {
+            equations(mut m, size, (q.sourceX - sx) * ks, (q.sourceY - sy) * ks, (q.x - dx) * kd, (q.y - dy) * kd)
+        }
+    }
+    if !solveEquations(mut m, size) { return false }
+    return denormalise(mut m, size, sx, sy, dx, dy, ks, kd)
+}
+
+// inverse(T_destination) * H * T_source, divided by its last element.
+fn denormalise(mut m: u64[], size: u64, sx: f64, sy: f64, dx: f64, dy: f64, ks: f64, kd: f64) -> bool {
+    a = fromBits(m[8])
+    b = fromBits(m[17])
+    tx = fromBits(m[26])
+    c = fromBits(m[35])
+    d = fromBits(m[44])
+    ty = fromBits(m[53])
+    p = fromBits(m[62])
+    q = fromBits(m[71])
+    if size == 4 {
+        ty = c
+        c = b
+        b = 0.0 - b
+        d = a
+    }
+    det = a * (d - ty * q) - b * (c - ty * p) + tx * (c * q - d * p)
+    z = 1.0 - ks * (p * sx + q * sy)
+    if !(num.abs(det) > 1.0e-10 && num.abs(z) > 1.0e-12) { return false }
+    scale = ks / z
+    t = Transform((a / kd + p * dx) * scale, (b / kd + q * dx) * scale, dx + (tx - ks * (a * sx + b * sy)) / (kd * z),
+        (c / kd + p * dy) * scale, (d / kd + q * dy) * scale, dy + (ty - ks * (c * sx + d * sy)) / (kd * z),
+        p * scale, q * scale)
+    putTransform(mut m, SOLVED, t)
+    return true
+}
+
+struct Score {
+    inliers: u64
+    rms: f64
+    ok: bool
+}
+
+// Counts the matches within the threshold. Not ok as soon as fewer than `wanted` can hold.
+fn score(pairs: u64[], n: u64, t: Transform, threshold: f64, wanted: u64) -> Score {
+    limit = threshold * threshold
+    flat = t.p == 0.0 && t.q == 0.0
+    sum = 0.0
+    count = 0
+    for i in 0..n {
+        r = 0.0
+        if flat {
+            x = fromBits(pairs[4 * i])
+            y = fromBits(pairs[4 * i + 1])
+            dx = t.a * x + t.b * y + t.tx - fromBits(pairs[4 * i + 2])
+            dy = t.c * x + t.d * y + t.ty - fromBits(pairs[4 * i + 3])
+            r = dx * dx + dy * dy
+        } else {
+            r = residual(t, matchAt(pairs, i))
+        }
+        if r <= limit {
+            sum = sum + r
+            count = count + 1
+        } else if count + (n - 1 - i) < wanted {
+            return Score(0, 0.0, false)
+        }
+    }
+    if count == 0 { return Score(0, 0.0, true) }
+    return Score(count, sqrt(sum / f64(count)), true)
+}
+
+// Floyd's sampling: on a repeat take the last index, which no earlier draw could give.
+fn drawSample(pairs: u64[], n: u64, model: Model, mut rng: u64[], mut sample: u64[], mut m: u64[]) -> bool {
+    size = least(model)
+    for i in 0..size {
+        j = n - size + i
+        pick = random.below(mut rng, j + 1)
+        for k in 0..i {
+            if sample[16 + k] == pick { pick = j }
+        }
+        sample[16 + i] = pick
+        for k in 0..4 { sample[4 * i + k] = pairs[4 * pick + k] }
+    }
+    return leastSquares(sample, size, model, false, identity(), 0.0, mut m)
+}
+
+// ln(1 - 0.999): stop once a clean sample is this sure to have come up.
+const RANSAC_LOG_FAIL = -6.907755278982137
+const TRIALS = 128
+
+fn trialsFor(inliers: u64, n: u64, size: u64, trials: u64) -> u64 {
+    w = f64(inliers) / f64(n)
+    p = w
+    for i in 1..size { p = p * w }
+    if !(p > 0.0 && p < 1.0) { return trials }
+    bottom = num.log(1.0 - p)
+    if !(bottom < 0.0) { return trials }
+    needed = num.ceil(RANSAC_LOG_FAIL / bottom)
+    if !(needed < f64(trials)) { return trials }
+    if needed < 1.0 { return 1 }
+    return u64(needed)
+}
+
+// Fits a model to the first `n` matches and writes a fit. The coordinates are finite and
+// within ten million pixels. `threshold` is the largest distance of an inlier in
+// destination pixels. A translation needs one match, a similarity two separate points, an
+// affine map three that are not in line and a homography four in general position. On a
+// problem `fit` keeps its words.
+fn estimate(pairs: u64[], n: u64, model: Model, threshold: f64, seed: u64, mut fit: u64[]) -> Problem {
+    if !(threshold > 0.0 && threshold <= 1.0e7) { return Problem.InvalidOptions }
+    size = least(model)
+    if n < size { return Problem.TooFewMatches }
+    for i in 0..4 * n {
+        if !(num.abs(fromBits(pairs[i])) <= 1.0e7) { return Problem.InvalidMatch }
+    }
+    rng = random.seeded(seed)
+    sample = array(20)
+    m = array(SOLVE)
+    best = identity()
+    inliers = 0
+    rms = 0.0
+    trials = TRIALS
+    if n == size { trials = 1 }
+    i = 0
+    while i < trials {
+        i = i + 1
+        if drawSample(pairs, n, model, mut rng, mut sample, mut m) {
+            t = transformAt(m, SOLVED)
+            s = score(pairs, n, t, threshold, inliers)
+            gained = s.inliers > inliers
+            if s.ok && (gained || (s.inliers == inliers && s.rms < rms)) {
+                best = t
+                inliers = s.inliers
+                rms = s.rms
+                if inliers == n {
+                    trials = 0
+                } else if gained && inliers >= size && n > size {
+                    trials = trialsFor(inliers, n, size, trials)
+                }
+            }
+        }
+    }
+    if inliers < size { return Problem.Degenerate }
+    for pass in 0..2 {
+        if !leastSquares(pairs, n, model, true, best, threshold, mut m) { return Problem.Degenerate }
+        best = transformAt(m, SOLVED)
+        s = score(pairs, n, best, threshold, 0)
+        inliers = s.inliers
+        rms = s.rms
+        if inliers < size { return Problem.Degenerate }
+    }
+    putTransform(mut fit, 0, best)
+    fit[FIT_INLIERS] = inliers
+    fit[FIT_RMS] = floatBits(rms)
+    fit[FIT_THRESHOLD] = floatBits(threshold)
+    return Problem.None
+}
+
+// ---- anchor.blood ----
+//
+// An anchor is the group of corners in a region of the first frame. Each surviving corner
+// is followed from frame to frame, and the motion is fitted from the first frame directly
+// to the current one, so no chain of matrices drifts. After a loss it never seeds again on
+// another object.
+
+fn fits(r: Region, width: u64, height: u64) -> bool {
+    if r.width == 0 || r.height == 0 || r.x >= width || r.y >= height { return false }
+    return r.width <= width - r.x && r.height <= height - r.y
+}
+
+enum Loss { None, NoFeatures, TooFewPoints, Degenerate, WeakConsensus, OutsideFrame }
+
+// What an anchor saw in one frame: where the centre of the region is and the RMS error, or
+// why it was lost. `matches` counts the points that held in both directions, before the
+// model rejected any. `confidence` is the part of the first corners that still agree.
+struct Sample {
+    tracked: bool
+    loss: Loss
+    x: f64
+    y: f64
+    rms: f64
+    matches: u64
+    inliers: u64
+    confidence: f64
+}
+
+// Observation `u64[]` of 16 words, for a sample and its motion: 0 loss (0 when tracked),
+// 1 matches, 2 inliers, 3 confidence, 4-5 centre, 6 RMS, 7 zero, 8-15 transform.
+const OBSERVATION = 16
+
+fn putLost(mut out: u64[], at: u64, loss: Loss, matches: u64, inliers: u64) {
+    for i in 0..OBSERVATION { out[at + i] = 0 }
+    out[at] = u64(loss)
+    out[at + 1] = matches
+    out[at + 2] = inliers
+}
+
+fn putTracked(mut out: u64[], at: u64, t: Transform, center: Spot, rms: f64, matches: u64, inliers: u64, confidence: f64) {
+    out[at] = 0
+    out[at + 1] = matches
+    out[at + 2] = inliers
+    out[at + 3] = floatBits(confidence)
+    out[at + 4] = floatBits(center.x)
+    out[at + 5] = floatBits(center.y)
+    out[at + 6] = floatBits(rms)
+    out[at + 7] = 0
+    putTransform(mut out, at + 8, t)
+}
+
+fn sampleAt(words: u64[], at: u64) -> Sample {
+    loss = Loss(words[at])
+    return Sample(loss == Loss.None, loss, fromBits(words[at + 4]), fromBits(words[at + 5]), fromBits(words[at + 6]),
+        words[at + 1], words[at + 2], fromBits(words[at + 3]))
+}
+
+// The motion of a tracked observation. A lost one has none and gives zeros.
+fn motionAt(words: u64[], at: u64) -> Transform { return transformAt(words, at + 8) }
+
+// Tracker `u64[]`. Header of 16 words: 0 model, 1 width, 2 height, 3-4 centre of the
+// region, 5 which stored frame is the current one, 6 number of corners at the start,
+// 7 number still followed, 8-15 zero. Then the latest observation and the matches from the
+// first frame to the current one. The frames are in a buffer of their own.
+const TRACKER = 32
+const TRACKER_LATEST = 16
+const ANCHOR_LEVELS = 4
+const ANCHOR_POINTS = 128
+const ANCHOR_SEED = 0x47524159
+
+// Room for the two pyramids of a tracker, which `anchor` and `advance` fill.
+fn frames(width: u64, height: u64) -> u8[] {
+    if width == 0 || width > SIDE_MAX || height == 0 || height > SIDE_MAX { return heap(0) }
+    return heap(2 * pyramidSize(width, height, ANCHOR_LEVELS))
+}
+
+fn sample(t: u64[]) -> Sample { return sampleAt(t, TRACKER_LATEST) }
+
+fn motion(t: u64[]) -> Transform { return motionAt(t, TRACKER_LATEST) }
+
+// Writes the corners that can carry a template, as matches of the first frame with itself.
+// Without a mask the region only limits detection. With one the region places the artwork,
+// and the mask says where to look.
+fn features(store: u8[], width: u64, r: Region, allowed: u64[], mut pairs: u64[]) -> u64 {
+    patch = heap(r.width * r.height)
+    for y in 0..r.height {
+        from = PYRAMID + (r.y + y) * width + r.x
+        if !copyBytes(mut patch, y * r.width, store, from, r.width) { fail("track2d: region") }
+    }
+    d = detector(r.width, r.height)
+    list = array(2 * ANCHOR_POINTS)
+    found = detectMasked(mut d, patch, Corners(6, 0.01, 3), allowed, r.x, r.y, mut list)
+    work = array(WORK)
+    n = 0
+    for i in 0..found.count {
+        x = fromBits(list[2 * i]) + f64(r.x)
+        y = fromBits(list[2 * i + 1]) + f64(r.y)
+        m = matched(store, 0, store, 0, x, y, 0.75, allowed, allowed, mut work)
+        if m.ok {
+            putMatch(mut pairs, n, m)
+            n = n + 1
+        }
+    }
+    return n
+}
+
+// Asks for more than a minimal fit, so that a few stray matches cannot define a perfect
+// model of their own.
+fn anchorFit(pairs: u64[], n: u64, model: Model, initial: u64, mut fit: u64[]) -> Loss {
+    if initial == 0 { return Loss.NoFeatures }
+    if n < 3 || n < least(model) + 1 { return Loss.TooFewPoints }
+    if estimate(pairs, n, model, 1.5, ANCHOR_SEED, mut fit) != Problem.None { return Loss.Degenerate }
+    return Loss.None
+}
+
+// A tracker on a region of the first frame, whose motion is the identity there. A flat
+// region is lost from the start. Empty when the image or the region does not fit, or when
+// `store` is not from `frames` for this size.
+fn anchor(image: u8[], width: u64, height: u64, region: Region, model: Model, mut store: u8[]) -> u64[] {
+    all = everywhere()
+    t = anchorMasked(image, width, height, region, model, all, mut store)
+    return move t
+}
+
+fn anchorMasked(image: u8[], width: u64, height: u64, region: Region, model: Model, allowed: u64[], mut store: u8[]) -> u64[] {
+    if !validImage(image, width, height) || !fits(region, width, height) { return array(0) }
+    if !supportFits(allowed, width, height) { return array(0) }
+    half = pyramidSize(width, height, ANCHOR_LEVELS)
+    if store.len != 2 * half { return array(0) }
+    openPyramid(mut store, 0, width, height, ANCHOR_LEVELS)
+    openPyramid(mut store, half, width, height, ANCHOR_LEVELS)
+    if !copyBytes(mut store, PYRAMID, image, 0, image.len) { return array(0) }
+    rebuildAt(mut store, 0)
+
+    pairs = array(4 * ANCHOR_POINTS)
+    initial = 0
+    r = search(allowed, region)
+    if r.width > 0 { initial = features(store, width, r, allowed, mut pairs) }
+    t = array(TRACKER + 4 * initial)
+    t[0] = u64(model)
+    t[1] = width
+    t[2] = height
+    x = f64(region.x) + f64(region.width) * 0.5
+    y = f64(region.y) + f64(region.height) * 0.5
+    t[3] = floatBits(x)
+    t[4] = floatBits(y)
+    t[6] = initial
+    t[7] = initial
+    for i in 0..4 * initial { t[TRACKER + i] = pairs[i] }
+    fit = array(FIT)
+    loss = anchorFit(pairs, initial, model, initial, mut fit)
+    if loss == Loss.None {
+        putTracked(mut t, TRACKER_LATEST, identity(), Spot(x, y, true), 0.0, initial, initial, 1.0)
+    } else {
+        putLost(mut t, TRACKER_LATEST, loss, initial, 0)
+    }
+    return move t
+}
+
+// Feeds the next frame, of the same size. A loss is final: later samples keep its reason
+// and report no matches.
+fn advance(mut t: u64[], mut store: u8[], image: u8[]) -> Problem {
+    all = everywhere()
+    return advanceMasked(mut t, mut store, image, all, all)
+}
+
+// `before` is the mask drawn at the last frame and `after` at this one.
+fn advanceMasked(mut t: u64[], mut store: u8[], image: u8[], before: u64[], after: u64[]) -> Problem {
+    if t.len < TRACKER { return Problem.InvalidImage }
+    width = t[1]
+    height = t[2]
+    half = pyramidSize(width, height, ANCHOR_LEVELS)
+    if image.len != width * height || store.len != 2 * half { return Problem.InvalidImage }
+    if !supportFits(before, width, height) || !supportFits(after, width, height) { return Problem.InvalidImage }
+    if t[TRACKER_LATEST] != 0 {
+        putLost(mut t, TRACKER_LATEST, Loss(t[TRACKER_LATEST]), 0, 0)
+        return Problem.None
+    }
+    from = t[5] * half
+    to = half - from
+    if !copyBytes(mut store, to + PYRAMID, image, 0, image.len) { return Problem.InvalidImage }
+    rebuildAt(mut store, to)
+    follow(mut t, store, from, to, before, after)
+    return Problem.None
+}
+
+fn follow(mut t: u64[], store: u8[], from: u64, to: u64, before: u64[], after: u64[]) {
+    model = Model(t[0])
+    initial = t[6]
+    pairs = array(4 * t[7])
+    work = array(WORK)
+    n = 0
+    for i in 0..t[7] {
+        old = matchAt(t, TRACKER / 4 + i)
+        m = matched(store, from, store, to, old.x, old.y, 0.75, before, after, mut work)
+        if m.ok {
+            putMatch(mut pairs, n, Match(old.sourceX, old.sourceY, m.x, m.y, true))
+            n = n + 1
+        }
+    }
+    fit = array(FIT)
+    loss = anchorFit(pairs, n, model, initial, mut fit)
+    if loss != Loss.None {
+        putLost(mut t, TRACKER_LATEST, loss, n, 0)
+        return
+    }
+    // Ask for most of the matches and a quarter of the first corners.
+    inliers = fit[FIT_INLIERS]
+    if inliers <= least(model) || inliers * 2 <= n || inliers * 4 < initial {
+        putLost(mut t, TRACKER_LATEST, Loss.WeakConsensus, n, inliers)
+        return
+    }
+    motion = transformAt(fit, 0)
+    center = project(motion, fromBits(t[3]), fromBits(t[4]))
+    if !center.ok || !(center.x >= 0.0 && center.y >= 0.0 && center.x < f64(t[1]) && center.y < f64(t[2])) {
+        putLost(mut t, TRACKER_LATEST, Loss.OutsideFrame, n, inliers)
+        return
+    }
+    active = 0
+    for i in 0..n {
+        m = matchAt(pairs, i)
+        if isInlier(fit, m) {
+            putMatch(mut t, TRACKER / 4 + active, m)
+            active = active + 1
+        }
+    }
+    t[7] = active
+    t[5] = 1 - t[5]
+    putTracked(mut t, TRACKER_LATEST, motion, center, fromBits(fit[FIT_RMS]), n, inliers, f64(inliers) / f64(initial))
+}

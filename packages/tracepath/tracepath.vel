@@ -1,0 +1,1557 @@
+// One path through a scene of packages/worldwide: opaque and layered surfaces,
+// solids of glass inside each other, thin panes, hair, skin, smoke, fog and air.
+// Ports the path loop of src/linux/trace/integrate.c, integrate_medium.h, the
+// direct light of light.c, pt_glint of pane.c and pt_eval_hetero_segment of
+// medium_walk.h.
+//
+// The state of a path is a u64[] of `size` words, and `step` follows it from one
+// event to the next. The other buffers are room that a worker allocates once.
+import bsdf
+import bsdffiber
+import bsdfwide
+import light
+import lightstar
+import lightdome
+import material
+import num
+import trace
+import traceair
+import tracefire
+import tracelamp
+import tracelens
+import tracemist
+import tracepane
+import traceplan
+import traceprobe
+import tracereservoir
+import traceskin
+import tracestack
+import tracestellar
+import tracesurface
+import traceveil
+import tracevolume
+import vec
+import worldcast
+import worldwide
+
+// ---- State ----
+
+const from = 0           // The ray, doubles
+const way = 3
+const weight = 6
+const sum = 9
+const lastGloss = 12     // Share of highlights in the last scattering
+const maskAt = 15        // Whole
+const pdf = 16           // Of the last direction, 0 after a mirror
+const lambda = 17        // Micrometers, or 0
+const spread = 18        // How fast the ray gets wider
+const width = 19
+const minAlpha = 20
+const lightFrom = 21     // Where the last lights were sampled
+const lightNormal = 24
+const lastDist = 27      // Way since then
+const diff = 28          // Light through the diffuse part of the first surface
+const diffPart = 31
+const sumAfter = 34
+const limit = 37         // Whole
+const free = 38          // Whole: crossings that cost no bounce
+const skip = 39          // Whole: events before the first surface
+const gone = 40          // Way of the camera ray before them
+const receiver = 41      // Whole
+const caustic = 42       // Whole
+const fogs = 43          // Whole: fog still shows on this path
+const fogDist = 44
+const fogHides = 45
+const chain = 46         // Whole: the guides look through clear glass
+const chainTint = 47
+const apparent = 50
+const scatters = 52      // Whole
+const time = 53
+const key = 54           // Whole
+const sample = 55        // Whole
+const pitch = 56         // Size of a pixel at a distance of one
+const fireShare = 57     // Flames that the next ray still has to find
+
+// What the camera sees first.
+const normal = 60
+const tint = 63
+const depth = 66
+const rough = 67
+const second = 68
+const id = 69            // Whole
+const local = 70
+const airLight = 73      // Light of what lies between camera and surface
+const skyLight = 76
+const through = 79
+const matte = 82         // Whole: the matte group of the first surface
+const spotAt = 83        // Whole: which pixel
+
+// The other branch at a pane.
+const forked = 84        // Whole
+const forkFrom = 85
+const forkWay = 88
+const forkWeight = 91
+const forkWidth = 94
+const forkMask = 95      // Whole
+
+const groups = 96        // rgb of eight groups of lights
+const camera = 120       // The lens at the time of the path
+const between = 144      // Light of mist and flames on the way, and what they leave
+const meter = 150        // Light of the disk of a star, for its flare
+const size = 152
+
+// A first hit that is only a reflection in glass.
+const image = 0xFFFFFFFD
+
+fn real(p: u64[], at: u64) -> f64 {
+    return fromBits(p[at])
+}
+
+fn put(mut p: u64[], at: u64, x: f64) {
+    p[at] = floatBits(x)
+}
+
+fn gray(x: f64) -> vec.V3 {
+    return vec.V3(x, x, x)
+}
+
+fn peak(v: vec.V3) -> f64 {
+    return num.max(v.x, num.max(v.y, v.z))
+}
+
+fn along(o: vec.V3, d: vec.V3, t: f64) -> vec.V3 {
+    return vec.V3(o.x + d.x * t, o.y + d.y * t, o.z + d.z * t)
+}
+
+fn mirror(d: vec.V3, n: vec.V3) -> vec.V3 {
+    k = -2.0 * vec.dot(d, n)
+    return vec.V3(d.x + n.x * k, d.y + n.y * k, d.z + n.z * k)
+}
+
+// Add light to the path and to its group.
+fn shine(mut p: u64[], group: u64, c: vec.V3) {
+    vec.store(mut p, sum, vec.add(vec.load(p, sum), c))
+    at = groups + group * 3
+    vec.store(mut p, at, vec.add(vec.load(p, at), c))
+}
+
+fn ray(mut p: u64[], o: vec.V3, d: vec.V3) {
+    vec.store(mut p, from, o)
+    vec.store(mut p, way, d)
+}
+
+fn soften(mut p: u64[], o: u64[], alpha: f64) {
+    k = real(o, traceplan.filterGlossy)
+    if k <= 0.0 { return }
+    put(mut p, minAlpha, num.max(real(p, minAlpha), num.clamp01(alpha * k / (k + 1.0))))
+}
+
+// A number for this event of the path, beside the low-discrepancy ones.
+fn saltOf(p: u64[], event: u64) -> u64 {
+    return num.hash2(p[key] + p[sample] * 0x9e3779b97f4a7c15, event)
+}
+
+fn free16(mut p: u64[]) {
+    if p[free] < 16 {
+        p[free] = p[free] + 1
+        p[limit] = p[limit] + 1
+    }
+}
+
+// ---- Outside the scene ----
+
+// Light from beyond everything. The last ray of a path only completes the light
+// sampling of the surface before it.
+fn escape(w: u64[], t: u64[], o: u64[], plate: u64[], mut p: u64[], d: vec.V3, last: bool, first: bool, x: u64) {
+    c = gray(0.0)
+    from0 = real(p, pdf)
+    shown = first && plate.len > 0
+    if shown { c = vec.load(plate, 8 + x * 3) } else {
+        if !last {
+            c = vec.load(o, traceplan.sky)
+            z = vec.load(o, traceplan.zenith)
+            if z.x + z.y + z.z > 0.0 { c = vec.add(c, vec.mul(z, num.pow(num.clamp01(d.y), real(o, traceplan.skyPower)))) }
+        }
+        if w[24] != 0 {
+            e = lightdome.look(w, fromBits(t[light.tableDome]), d)
+            k = 1.0
+            if from0 > 0.0 { k = trace.balance(from0, e.density) }
+            c = vec.V3(c.x + e.r * k, c.y + e.g * k, c.z + e.b * k)
+        }
+    }
+    a = vec.load(p, weight)
+    all = vec.scale(a, c)
+    shine(mut p, 0, all)
+    for i in 0..t[light.tableSunCount] {
+        e = light.disk(w, t, i, d)
+        if e.r + e.g + e.b > 0.0 {
+            k = 1.0
+            if from0 > 0.0 { k = trace.balance(from0, e.density) }
+            c = vec.scale(a, vec.V3(e.r * k, e.g * k, e.b * k))
+            all = vec.add(all, c)
+            shine(mut p, w[light.recordOf(w, t[t[light.tableSuns] + i]) + light.groupAt], c)
+        }
+    }
+    if first && p[maskAt] == worldwide.primary { vec.store(mut p, skyLight, all) }
+}
+
+// Fog between two places of the ray.
+fn veil(w: u64[], o: u64[], mut p: u64[], ahead: f64, first: bool) {
+    d = vec.load(p, way)
+    a = vec.load(p, from)
+    before = real(p, fogDist)
+    far = ahead
+    if first {
+        a = along(a, d, 0.0 - real(p, gone))
+        far = far + real(p, gone)
+        before = 0.0
+    }
+    f = traceair.fog(w, o, a, d, far, before, real(p, fogHides))
+    if f.hides <= 0.0 { return }
+    c = vec.scale(vec.load(p, weight), vec.V3(f.r * f.hides, f.g * f.hides, f.b * f.hides))
+    shine(mut p, 0, c)
+    vec.store(mut p, weight, vec.mul(vec.load(p, weight), 1.0 - f.hides))
+    x = real(p, fogHides)
+    put(mut p, fogHides, num.min(real(o, traceplan.fogMost), x + (1.0 - x) * f.hides))
+    if first && p[maskAt] == worldwide.primary {
+        vec.store(mut p, airLight, vec.add(vec.load(p, airLight), c))
+        vec.store(mut p, through, vec.mul(vec.load(p, through), 1.0 - f.hides))
+    }
+}
+
+// ---- Direct light ----
+
+// Light that lamps send to the surface in `s` and on along the path. `keep` is
+// what a film of water leaves of it. `split` also counts the diffuse part.
+fn direct(w: u64[], t: u64[], o: u64[], digits: u64[], mut p: u64[], mut s: u64[], mut r: u64[], mut q: u64[], v: u64[], mut l: u64[], axis: u64, last: bool, split: bool, keep: f64) {
+    u = trace.draw(digits, p[key], p[sample], axis)
+    select = trace.draw(digits, p[key], p[sample], axis + 2)
+    scale = 1.0
+    seed = saltOf(p, axis)
+    at = tracelamp.room
+    if axis == 5 && t[light.tableSeeds] != 0 && (o[traceplan.past] == 0 || real(s, bsdfwide.metal) < 0.75) {
+        scale = tracereservoir.reuse(w, t, o, mut s, mut l, u.a, u.b, select.a, p[spotAt], vec.length(vec.sub(vec.load(s, bsdfwide.point), vec.load(p, camera))), p[key], p[sample], last)
+        at = l[tracereservoir.chosenAt]
+        if !(scale > 0.0) { return }
+    } else if !(tracelamp.offer(w, t, mut s, mut l, at, u.a, u.b, select.a, last) > 0.0) { return }
+    if !tracelamp.connect(w, t, o, mut s, mut r, mut q, v, mut l, at, real(p, time), seed, scale * keep) { return }
+    c = vec.scale(vec.load(l, at + tracelamp.lightAt), vec.load(p, weight))
+    f = vec.load(l, at + tracelamp.diffuseAt)
+    g = vec.load(l, at + tracelamp.glossyAt)
+    shine(mut p, l[at + tracelamp.groupAt], vec.V3(c.x * (f.x + g.x), c.y * (f.y + g.y), c.z * (f.z + g.z)))
+    if split { vec.store(mut p, diff, vec.add(vec.load(p, diff), vec.scale(c, f))) }
+}
+
+// ---- Fire, mist and panes ----
+
+// How sharp the sharpest lobe of a surface is.
+fn slopeOf(s: u64[]) -> f64 {
+    k = num.min(real(s, bsdfwide.alphaX), real(s, bsdfwide.alphaY))
+    if real(s, bsdfwide.coat) > 0.0 { return num.min(k, real(s, bsdfwide.gloss)) }
+    return k
+}
+
+// Flames and their smoke up to `far`.
+fn burn(w: u64[], digits: u64[], mut p: u64[], far: f64, u: trace.Pair) {
+    share = gray(1.0)
+    if real(p, pdf) > 0.0 { share = vec.load(p, fireShare) }
+    a = vec.load(p, from)
+    d = vec.load(p, way)
+    if peak(share) <= 0.0 {
+        vec.store(mut p, weight, vec.mul(vec.load(p, weight), tracefire.left(w, a, d, far, real(p, time), u.a)))
+        return
+    }
+    tracefire.cross(w, a, d, far, real(p, time), u.a, mut p, between)
+    float(mut p, share)
+    vec.store(mut p, weight, vec.mul(vec.load(p, weight), real(p, between + 3)))
+}
+
+// Add the light in `between` to the path.
+fn float(mut p: u64[], share: vec.V3) {
+    c = vec.scale(vec.load(p, weight), vec.scale(share, vec.load(p, between)))
+    shine(mut p, 0, c)
+    if p[maskAt] == worldwide.primary { vec.store(mut p, airLight, vec.add(vec.load(p, airLight), c)) }
+}
+
+// Pockets of spray up to `far`, on the piece `turn` of a way through panes.
+fn spray(w: u64[], o: u64[], mut p: u64[], far: f64, walked: f64, first: bool, turn: u64) {
+    before = real(p, fogDist)
+    if first { before = real(p, gone) }
+    tracemist.cross(w, o, vec.load(p, from), vec.load(p, way), far, real(p, time), traceskin.chance(saltOf(p, 0x391b31 + 7177 * turn), 1), before + walked, real(p, fogHides), mut p, between)
+    float(mut p, gray(1.0))
+    vec.store(mut p, weight, vec.scale(vec.load(p, weight), vec.load(p, between + 3)))
+}
+
+// Light of the coals on a surface.
+fn embers(w: u64[], t: u64[], o: u64[], digits: u64[], mut p: u64[], mut s: u64[], mut r: u64[], mut q: u64[], v: u64[], axis: u64, last: bool, split: bool, keep: f64) {
+    u = trace.draw(digits, p[key], p[sample], axis + 7)
+    z = trace.draw(digits, p[key], p[sample], axis + 9)
+    at = tracefire.pick(w, u.a)
+    if at == 0 { return }
+    power = vec.load(w, at + 3)
+    square = real(w, at + 6)
+    if peak(power) <= 0.0 { return }
+    flux = vec.mul(power, tracefire.glow(w) / num.max(1.0e-20, power.x + power.y + power.z))
+    x = vec.load(s, bsdfwide.point)
+    g = vec.load(s, bsdfwide.geometric)
+    n = vec.load(s, bsdfwide.frame + 6)
+    to = vec.sub(vec.load(w, at), x)
+    side = tracesurface.across(vec.unit(vec.V3(to.x + 1.0e-6, to.y, to.z)))
+    up = vec.cross(vec.unit(vec.V3(to.x + 1.0e-6, to.y, to.z)), side)
+    b = bsdf.disk(z.a, square * u.b)
+    to = vec.add(to, vec.add(vec.mul(side, b.a), vec.mul(up, b.b)))
+    hairy = s[bsdfwide.hair] != 0
+    leaves = real(s, bsdfwide.through) > 0.0
+    start = x
+    if !hairy {
+        if leaves && vec.dot(to, n) < 0.0 { start = traceskin.off(x, vec.mul(g, -1.0)) } else { start = traceskin.off(x, g) }
+    }
+    to = vec.sub(to, vec.sub(start, x))
+    d2 = vec.dot(to, to)
+    if d2 < 1.0e-10 { return }
+    far = sqrt(d2)
+    d = vec.mul(to, 1.0 / far)
+    if !hairy && !leaves && vec.dot(d, n) <= 0.0 && !(real(s, bsdfwide.coat) > 0.0 && vec.dot(d, vec.load(s, bsdfwide.coatFrame + 6)) > 0.0) { return }
+    f = bsdfwide.eval(mut s, w, d)
+    if !(f.dr + f.dg + f.db + f.sr + f.sg + f.sb > 0.0) { return }
+    if hairy {
+        start = tracelamp.offHair(x, g, d)
+        e = tracelamp.exit(w, s, start, d, real(p, time), far)
+        start = along(start, d, e.a)
+        far = far - e.a
+        flux = tracelamp.dyed(s, flux, e.b)
+        if !(far > 0.0) { return }
+    }
+    seed = saltOf(p, axis + 7)
+    a = traceveil.through(w, t, o, mut q, tracestack.size, mut r, v, start, d, far, real(p, time), 0, seed)
+    if !(a.r + a.g + a.b > 0.0) { return }
+    k = tracefire.left(w, start, d, far, real(p, time), z.b) * keep / (d2 + square)
+    if traceair.hazy(o) { k = k * traceair.left(o, start, d, far, num.hash(seed)) }
+    c = vec.scale(vec.scale(vec.mul(flux, k), vec.V3(a.r, a.g, a.b)), vec.load(p, weight))
+    shiny = 1.0
+    if !last { shiny = 1.0 - tracefire.cone(slopeOf(s), vec.dot(mirror(vec.load(p, way), n), d)) }
+    shine(mut p, 0, vec.V3(c.x * (f.dr + f.sr * shiny), c.y * (f.dg + f.sg * shiny), c.z * (f.db + f.sb * shiny)))
+    if split { vec.store(mut p, diff, vec.add(vec.load(p, diff), vec.V3(c.x * f.dr, c.y * f.dg, c.z * f.db))) }
+}
+
+fn exp3(a: vec.V3, k: f64) -> vec.V3 {
+    return vec.V3(num.exp(0.0 - a.x * k), num.exp(0.0 - a.y * k), num.exp(0.0 - a.z * k))
+}
+
+// Light that dust on the front of a pane sends to the camera.
+fn dusty(w: u64[], t: u64[], o: u64[], p: u64[], mut r: u64[], mut q: u64[], v: u64[], x: vec.V3, n: vec.V3, thick: f64, a: f64, b: f64, seed: u64) -> vec.V3 {
+    all = gray(0.0)
+    for j in 0..w[18] {
+        at = light.recordOf(w, j)
+        kind = w[at + light.kindAt]
+        glow = real(w, at + light.scatterAt)
+        if glow > 0.0 && kind != u64(light.Kind.Point) && kind != u64(light.Kind.Sun) {
+            spot = vec.add(vec.load(w, at + light.centerAt), vec.add(vec.mul(vec.load(w, at + light.uAt), a - 0.5), vec.mul(vec.load(w, at + light.vAt), b - 0.5)))
+            start = traceskin.off(x, n)
+            if vec.dot(vec.sub(spot, x), n) <= 0.0 { start = traceskin.off(vec.sub(x, vec.mul(n, thick)), vec.mul(n, -1.0)) }
+            to = vec.sub(spot, start)
+            far = vec.length(to)
+            if far > 1.0e-6 {
+                d = vec.mul(to, 1.0 / far)
+                omega = num.min(num.tau(), num.abs(vec.dot(vec.load(w, at + light.axisAt), d)) * real(w, at + light.areaAt) / (far * far))
+                c = light.emitted(w, j, spot, vec.mul(d, -1.0))
+                if peak(c) > 0.0 {
+                    e = traceveil.through(w, t, o, mut q, tracestack.size, mut r, v, start, d, far, real(p, time), w[at + light.ignoreAt], seed + j)
+                    k = omega * glow
+                    all = vec.add(all, vec.V3(c.x * e.r * k, c.y * e.g * k, c.z * e.b * k))
+                }
+            }
+        }
+    }
+    return vec.mul(all, 0.25 / num.pi())
+}
+
+// Walk the ray through the face `f` of a pane, `walked` into the way so far.
+// Gives the new way so far. A pane costs no bounce.
+fn window(w: u64[], t: u64[], o: u64[], digits: u64[], plate: u64[], mut p: u64[], mut r: u64[], mut q: u64[], v: u64[], mut l: u64[], event: u64, turn: u64, f: tracepane.Met, walked: f64) -> f64 {
+    salt = saltOf(p, 0x9a7e0000 + event * 32 + turn)
+    at = f.at
+    d = vec.load(p, way)
+    x = along(vec.load(p, from), d, f.t)
+    n = vec.load(w, at + tracepane.out)
+    entry = vec.dot(d, n) < 0.0
+    if !entry { n = vec.mul(n, -1.0) }
+    ci = num.clamp01(0.0 - vec.dot(n, d))
+    index = real(w, at + tracepane.indexAt)
+    inv = 1.0 / index
+    eta = index
+    if entry { eta = inv }
+    ct = tracepane.bent(ci, eta)
+    outerCos = ct
+    if entry { outerCos = ci }
+    rho = gray(1.0)
+    if ct > 0.0 { rho = tracepane.reflects(w, at, outerCos, inv) }
+    m = mirror(d, n)
+    on = vec.add(vec.mul(d, eta), vec.mul(n, eta * ci - ct))
+    gap = f.t
+    if !entry { gap = f.t * inv }
+    done = walked + gap
+    sigma = vec.load(w, at + tracepane.sigmaAt)
+    k = vec.load(p, weight)
+    if entry && real(w, at + tracepane.dustAt) > 0.0 {
+        kept = tracepane.clean(w, at, x, ci, done * real(p, spread))
+        if event == 0 && kept < 1.0 {
+            c = dusty(w, t, o, p, mut r, mut q, v, x, n, real(w, at + tracepane.legAt), traceskin.chance(salt, 1), traceskin.chance(salt, 2), salt)
+            c = vec.scale(vec.scale(k, c), vec.mul(vec.load(w, at + tracepane.colorAt), 1.0 - kept))
+            shine(mut p, 0, c)
+            if p[maskAt] == worldwide.primary { vec.store(mut p, airLight, vec.add(vec.load(p, airLight), c)) }
+        }
+        k = vec.mul(k, kept)
+    }
+    if !entry { k = vec.scale(k, exp3(sigma, f.t)) }
+    choose = traceskin.chance(salt, 0)
+    whole = false
+    leg = real(w, at + tracepane.legAt) / num.max(1.0e-6, ct)
+    rear = along(x, on, leg)
+    back = along(rear, mirror(on, n), leg)
+    if entry && w[at + tracepane.broadAt] != 0 {
+        whole = tracepane.onFace(w, at, vec.sub(rear, vec.load(w, at))) && tracepane.onFace(w, at, vec.sub(back, vec.load(w, at)))
+    }
+    if !whole {
+        // A cut edge: one surface at a time.
+        odds = num.clamp01(trace.lum(rho.x, rho.y, rho.z))
+        turns0 = ct <= 0.0 || choose < odds
+        if turns0 {
+            vec.store(mut p, weight, vec.mul(vec.scale(k, rho), 1.0 / num.max(odds, 1.0e-8)))
+            ray(mut p, traceskin.off(x, n), vec.unit(m))
+            p[maskAt] = worldwide.indirect
+        } else {
+            vec.store(mut p, weight, vec.mul(vec.scale(k, vec.sub(gray(1.0), rho)), 1.0 / num.max(1.0 - odds, 1.0e-8)))
+            ray(mut p, traceskin.off(x, vec.mul(n, -1.0)), vec.unit(on))
+        }
+        p[pdf] = 0
+        return done
+    }
+    if real(w, at + tracepane.slopeAt) > 0.0 { m = tracepane.ripple(w, at, d, n, traceskin.chance(salt, 3), traceskin.chance(salt, 4)) }
+    beer = exp3(sigma, leg)
+    left = vec.sub(gray(1.0), rho)
+    front = rho
+    pass = vec.scale(vec.scale(left, left), beer)
+    ghost = vec.scale(vec.scale(pass, rho), beer)
+    tail = vec.scale(vec.scale(vec.scale(left, vec.scale(rho, rho)), beer), beer)
+    outer = traceskin.off(x, n)
+    inner = traceskin.off(back, n)
+    if event == 0 {
+        // Lamps and the sky in both faces come at once, without noise.
+        if pure(w, t, o, plate, mut p, outer, m, vec.scale(k, front)) { front = gray(0.0) }
+        if pure(w, t, o, plate, mut p, inner, m, vec.scale(k, ghost)) { ghost = gray(0.0) }
+    }
+    a = peak(front)
+    b = peak(ghost)
+    c = peak(pass)
+    e = peak(tail)
+    total = a + b + c + e
+    pick = choose * total
+    if pick < a + b {
+        behind = pick >= a
+        if behind {
+            vec.store(mut p, weight, vec.mul(vec.scale(k, ghost), total / num.max(1.0e-20, b)))
+            ray(mut p, inner, m)
+            done = done + 2.0 * leg * inv
+        } else {
+            vec.store(mut p, weight, vec.mul(vec.scale(k, front), total / num.max(1.0e-20, a)))
+            ray(mut p, outer, m)
+        }
+        p[maskAt] = worldwide.indirect
+        p[pdf] = 0
+        return done
+    }
+    if pick < a + b + c || !(e > 0.0) {
+        vec.store(mut p, weight, vec.mul(vec.scale(k, pass), total / num.max(1.0e-20, c)))
+        ray(mut p, traceskin.off(rear, vec.mul(n, -1.0)), d)
+        return done + leg * inv
+    }
+    vec.store(mut p, weight, vec.mul(vec.scale(k, tail), total / e))
+    ray(mut p, traceskin.off(back, vec.mul(n, -1.0)), vec.unit(on))
+    return done + 2.0 * leg * inv
+}
+
+// Add what a mirror ray sees when that is a lamp or the sky. False when the path
+// has to find it.
+fn pure(w: u64[], t: u64[], o: u64[], plate: u64[], mut p: u64[], a: vec.V3, d: vec.V3, gain: vec.V3) -> bool {
+    if w[13] & worldwide.hasVolume != 0 || w[26] + w[29] > 0 { return false }
+    mask = worldwide.indirect
+    h = worldcast.nearest(w, a, d, 1.0e30, mask, real(p, time))
+    m = light.nearest(w, t, a, d, h.t, mask)
+    pane = tracepane.nearest(w, a, d, m.t)
+    if pane.at != 0 { return false }
+    if (h.found || m.found) && traceair.foggy(o) { return false }
+    k = 1.0
+    if traceair.hazy(o) { k = traceair.left(o, a, d, num.min(h.t, m.t), saltOf(p, 0x62)) }
+    if m.found {
+        at = light.recordOf(w, m.light)
+        e = light.emitted(w, m.light, along(a, d, m.t), vec.mul(d, -1.0))
+        shine(mut p, w[at + light.groupAt], vec.scale(gain, vec.mul(e, k * real(w, at + light.glossAt))))
+        return true
+    }
+    if h.found {
+        look = worldcast.lookOf(w, h)
+        e = vec.load(w, look + material.emission)
+        if real(w, look + material.ior) > 1.0 || w[look + material.emissiveMap] != 0 || !(peak(e) > 0.0) { return false }
+        shine(mut p, w[look + material.lightGroup], vec.scale(gain, vec.mul(e, k)))
+        return true
+    }
+    held = vec.load(p, weight)
+    before = p[pdf]
+    p[pdf] = 0
+    vec.store(mut p, weight, vec.mul(gain, k))
+    escape(w, t, o, plate, mut p, d, false, false, 0)
+    vec.store(mut p, weight, held)
+    p[pdf] = before
+    return true
+}
+
+// ---- Media ----
+
+// One free path in even smoke or cloudy glass. True when the light turned.
+fn haze(w: u64[], o: u64[], digits: u64[], mut p: u64[], look: u64, dist: f64, last: bool, axis: u64) -> bool {
+    flight = dist
+    a = vec.load(w, look + material.sigmaA)
+    b = vec.load(w, look + material.sigmaS)
+    glow = vec.load(w, look + material.emission)
+    glows = peak(glow) > 0.0 && w[look + material.emissiveMap] == 0
+    group = w[look + material.lightGroup]
+    k = vec.load(p, weight)
+    if b.x != b.y || b.y != b.z {
+        total = vec.add(a, b)
+        left = vec.V3(num.exp(0.0 - total.x * dist), num.exp(0.0 - total.y * dist), num.exp(0.0 - total.z * dist))
+        if glows { shine(mut p, group, vec.scale(k, vec.scale(glow, vec.V3(spent(total.x, dist), spent(total.y, dist), spent(total.z, dist))))) }
+        if last { k = vec.scale(k, left) } else {
+            // Pick the channel that steers the free path by its weight.
+            c = vec.V3(num.max(k.x, 0.0), num.max(k.y, 0.0), num.max(k.z, 0.0))
+            all = c.x + c.y + c.z
+            if all > 1.0e-12 { c = vec.mul(c, 1.0 / all) } else { c = gray(0.3333333333333333) }
+            u = traceskin.chance(saltOf(p, axis), 1)
+            rate = total.z
+            if u < c.x || c.y <= 0.0 && c.z <= 0.0 { rate = total.x } else if u < c.x + c.y || c.z <= 0.0 { rate = total.y }
+            z = trace.draw(digits, p[key], p[sample], axis - 1)
+            u = num.clamp(z.a, 1.0e-12, 1.0)
+            t = dist
+            if rate > 0.0 { t = 0.0 - num.log(u) / rate }
+            if t < dist {
+                flight = t
+                left = vec.V3(num.exp(0.0 - total.x * t), num.exp(0.0 - total.y * t), num.exp(0.0 - total.z * t))
+                k = vec.mul(vec.scale(k, vec.scale(b, left)), 1.0 / num.max(vec.dot(c, vec.scale(total, left)), 1.0e-20))
+            } else { k = vec.mul(vec.scale(k, left), 1.0 / num.max(vec.dot(c, left), 1.0e-20)) }
+        }
+    } else {
+        if b.x > 0.0 {
+            z = trace.draw(digits, p[key], p[sample], axis - 1)
+            u = num.clamp(z.a, 1.0e-12, 1.0)
+            flight = num.min(flight, 0.0 - num.log(u) / b.x)
+        }
+        if glows { shine(mut p, group, vec.scale(k, vec.scale(glow, vec.V3(spent(a.x, flight), spent(a.y, flight), spent(a.z, flight))))) }
+        k = vec.scale(k, vec.V3(num.exp(0.0 - a.x * flight), num.exp(0.0 - a.y * flight), num.exp(0.0 - a.z * flight)))
+    }
+    vec.store(mut p, weight, k)
+    if flight >= dist { return false }
+    u = trace.draw(digits, p[key], p[sample], axis + 3)
+    d = vec.load(p, way)
+    q = along(vec.load(p, from), d, flight)
+    ray(mut p, q, tracevolume.turn(d, fromBits(w[look + material.phaseG]), u.a, u.b))
+    cloud(mut p, o, q, flight)
+    p[pdf] = 0
+    return true
+}
+
+// The integral of e^(-rate x) from 0 to t.
+fn spent(rate: f64, t: f64) -> f64 {
+    if rate * t < 1.0e-6 { return t }
+    return (1.0 - num.exp(0.0 - rate * t)) / rate
+}
+
+// The state after an event in a medium.
+fn cloud(mut p: u64[], o: u64[], q: vec.V3, flight: f64) {
+    put(mut p, width, real(p, width) + flight * real(p, spread))
+    put(mut p, spread, num.max(real(p, spread), 0.35))
+    soften(mut p, o, 0.35)
+    vec.store(mut p, lastGloss, gray(0.0))
+    vec.store(mut p, fireShare, gray(1.0))
+    p[receiver] = 0
+    p[fogs] = 0
+    p[chain] = 0
+    p[lastDist] = 0
+    vec.store(mut p, lightFrom, q)
+    vec.store(mut p, lightNormal, gray(0.0))
+    p[maskAt] = worldwide.indirect
+}
+
+// Light of the lamps on a point of smoke. `gain` is the weight there.
+fn directSmoke(w: u64[], t: u64[], o: u64[], digits: u64[], mut p: u64[], mut r: u64[], mut q: u64[], v: u64[], mut l: u64[], look: u64, x: vec.V3, gain: vec.V3, simple: bool, axis: u64) {
+    place = trace.draw(digits, p[key], p[sample], axis)
+    select = trace.draw(digits, p[key], p[sample], axis + 2)
+    tracelamp.propose(w, t, x, x, gray(0.0), place.a, place.b, select.a, mut l)
+    dense = real(l, light.densityAt)
+    c = vec.load(l, light.lightAt)
+    if !(dense > 0.0) || !(peak(c) > 0.0) { return }
+    // Lamps with an area cannot reach into a solid with a skin that bends light.
+    if fromBits(w[look + material.ior]) > 1.0 && l[light.deltaAt] == 0 { return }
+    d = vec.load(l, light.wayAt)
+    f = tracevolume.phase(w, look, vec.dot(vec.load(p, way), d), simple)
+    if !(f > 0.0) { return }
+    group = 0
+    ignore = 0
+    found = true
+    if l[light.numberAt] != light.domeLight {
+        at = light.recordOf(w, l[light.numberAt])
+        group = w[at + light.groupAt]
+        ignore = w[at + light.ignoreAt]
+        found = w[at + light.maskAt] & worldwide.indirect != 0
+    }
+    k = 1.0
+    if found && l[light.deltaAt] == 0 { k = trace.balance(dense, f) }
+    far = real(l, light.farAt)
+    seed = saltOf(p, axis + 0x7f4a7c15)
+    a = traceveil.through(w, t, o, mut q, tracestack.size, mut r, v, x, d, far, real(p, time), ignore, seed)
+    if a.skipped { k = 1.0 }
+    if traceair.hazy(o) { k = k * traceair.left(o, x, d, far, num.hash(seed)) }
+    if w[29] != 0 { k = k * tracefire.left(w, x, d, far, real(p, time), traceskin.chance(seed, 47)) }
+    k = k * f / dense
+    shine(mut p, group, vec.scale(vec.scale(vec.V3(c.x * k, c.y * k, c.z * k), vec.V3(a.r, a.g, a.b)), gain))
+}
+
+// Results of `smoke`.
+const passes = 0
+const turns = 1
+const ends = 2
+
+// The way through a grid of smoke or fire up to `dist`. The first stretch of a
+// lit volume gathers light all along the ray, later ones at single events.
+fn smoke(w: u64[], t: u64[], o: u64[], digits: u64[], mut p: u64[], mut r: u64[], mut q: u64[], v: u64[], mut l: u64[], mut d: u64[], object: u64, look: u64, dist: f64, first: bool, last: bool, axis: u64) -> u64 {
+    if !(dist > 0.0) { return passes }
+    lit = w[look + material.volumeLit] != 0
+    group = w[look + material.lightGroup]
+    gather = lit && !last && first && p[maskAt] == worldwide.primary
+    glows = fromBits(w[look + material.volumeEmit]) > 0.0
+    open = !(fromBits(w[look + material.ior]) > 1.0)
+    simplify = !gather && open && !glows
+    scale = 1.0
+    if simplify { scale = tracevolume.simpler(w, look, p[scatters]) }
+    foggy = first && traceair.foggy(o)
+    steps = w[look + material.volumeSteps]
+    rates = 1.0
+    if gather || last || glows { rates = 8.0 }
+    from0 = vec.load(p, from)
+    way0 = vec.load(p, way)
+    tracevolume.begin(mut d, w, t, object, look, real(p, time), from0, way0, dist, steps, scale, rates, saltOf(p, axis + 0x51a7c3e5))
+    if !gather && !last && !glows { d[tracevolume.budget] = 0 }
+    if gather { d[tracevolume.floorRate] = floatBits(num.min(24.0 / num.max(dist, 1.0e-4), real(d, tracevolume.budget))) }
+    if glows { d[tracevolume.glows] = 1 }
+    k = vec.load(p, weight)
+    faint = 0.001 * peak(k)
+    tr = k                       // What reaches a point without any turn
+    stop = -1.0
+    total = 0.0                  // Of the reservoir that picks the lit point
+    part = gray(0.0)
+    at = 0.0
+    glow = gray(0.0)
+    lost = gray(0.0)
+    mid = 0.0
+    heft = 0.0
+    i = 0
+    while i < steps {
+        i = i + 1
+        if tracevolume.advance(mut d, w, t, look) {
+            x = real(d, tracevolume.now)
+            rate = real(d, tracevolume.rate)
+            c = tracevolume.here(d, w, look)
+            s = c.scatter * scale
+            skipped = false
+            if gather {
+                b = vec.mul(tr, s / rate)
+                amount = peak(b)
+                if amount > 0.0 {
+                    total = total + amount
+                    if roll(mut d) * total < amount {
+                        part = vec.mul(b, 1.0 / amount)
+                        at = x
+                    }
+                }
+                tr = vec.scale(tr, vec.V3(num.max(0.0, 1.0 - (s + c.absorbR) / rate), num.max(0.0, 1.0 - (s + c.absorbG) / rate), num.max(0.0, 1.0 - (s + c.absorbB) / rate)))
+                if stop >= 0.0 {
+                    skipped = true
+                    if peak(tr) <= faint { if roll(mut d) >= 0.5 { i = steps } else { tr = vec.mul(tr, 2.0) } }
+                }
+            }
+            if !skipped {
+                if glows {
+                    e = vec.scale(k, vec.V3(c.emitR / rate, c.emitG / rate, c.emitB / rate))
+                    if foggy {
+                        glow = vec.add(glow, e)
+                        mid = mid + x * peak(e)
+                        heft = heft + peak(e)
+                    } else { shine(mut p, group, e) }
+                }
+                caught = false
+                if !last { caught = roll(mut d) < num.clamp01(s / rate) }
+                if caught {
+                    stop = x
+                    if !gather { i = steps }
+                } else {
+                    a = 1.0 / rate
+                    more = s
+                    if !last {
+                        more = 0.0
+                        a = 0.0
+                        if rate > s { a = 1.0 / (rate - s) }
+                    }
+                    e = vec.V3(num.max(0.0, 1.0 - (more + c.absorbR) * a), num.max(0.0, 1.0 - (more + c.absorbG) * a), num.max(0.0, 1.0 - (more + c.absorbB) * a))
+                    if foggy {
+                        b = vec.V3(k.x * (1.0 - e.x), k.y * (1.0 - e.y), k.z * (1.0 - e.z))
+                        lost = vec.add(lost, b)
+                        mid = mid + x * peak(b)
+                        heft = heft + peak(b)
+                    }
+                    k = vec.scale(k, e)
+                    if peak(k) <= 0.0 { i = steps }
+                }
+            }
+        } else { i = steps }
+    }
+    vec.store(mut p, weight, k)
+    behind = real(p, gone)
+    eye = along(from0, way0, 0.0 - behind)
+    if foggy && heft > 0.0 {
+        // Dark smoke hides the fog behind it, never the fog in front.
+        f = traceair.fog(w, o, eye, way0, behind + mid / heft, 0.0, 0.0)
+        e = vec.scale(lost, vec.V3(f.r * f.hides, f.g * f.hides, f.b * f.hides))
+        shine(mut p, 0, e)
+        shine(mut p, group, vec.mul(glow, 1.0 - f.hides))
+        if p[maskAt] == worldwide.primary { vec.store(mut p, airLight, vec.add(vec.load(p, airLight), e)) }
+    }
+    if stop >= 0.0 && !gather && foggy { veil(w, o, mut p, stop, true) }
+    more = w[look + material.volumeScatters]
+    if gather && total > 0.0 {
+        e = vec.mul(part, total)
+        if foggy {
+            f = traceair.fog(w, o, eye, way0, behind + at, 0.0, 0.0)
+            e = vec.mul(e, 1.0 - f.hides)
+        }
+        directSmoke(w, t, o, digits, mut p, mut r, mut q, v, mut l, look, along(from0, way0, at), e, false, axis)
+    } else if stop >= 0.0 && lit && !gather { directSmoke(w, t, o, digits, mut p, mut r, mut q, v, mut l, look, along(from0, way0, stop), vec.load(p, weight), scale < 1.0, axis) }
+    if stop < 0.0 { return passes }
+    if gather && foggy { veil(w, o, mut p, stop, true) }
+    x = along(from0, way0, stop)
+    u = trace.draw(digits, p[key], p[sample], axis + 3)
+    c = trace.draw(digits, p[key], p[sample], axis + 5)
+    d1 = tracevolume.sampleTurn(w, look, way0, scale < 1.0, u.a, u.b, c.a)
+    ray(mut p, x, d1)
+    cloud(mut p, o, x, stop)
+    p[caustic] = 0
+    p[pdf] = 0
+    if lit && open { put(mut p, pdf, tracevolume.phase(w, look, vec.dot(way0, d1), scale < 1.0)) }
+    if p[scatters] < more {
+        p[scatters] = p[scatters] + 1
+        p[limit] = p[limit] + 1
+    }
+    if lit {
+        deep = p[scatters] >= 8
+        most = peak(vec.load(p, weight))
+        live = num.min(1.0, 4.0 * most)
+        pick = c.b
+        if deep {
+            live = num.min(1.0, most)
+            pick = traceskin.chance(saltOf(p, axis), 9)
+        }
+        if pick >= live { return ends }
+        vec.store(mut p, weight, vec.mul(vec.load(p, weight), 1.0 / live))
+    }
+    return turns
+}
+
+fn roll(mut d: u64[]) -> f64 {
+    d[tracevolume.key] = num.hash(d[tracevolume.key] + 0x9e3779b97f4a7c15)
+    return num.unit(d[tracevolume.key])
+}
+
+// ---- Glass ----
+
+// Follow the first mirror image of a lamp or of the sky at once. False when the
+// ray meets anything else, which the path then has to find.
+fn glint(w: u64[], t: u64[], o: u64[], plate: u64[], mut p: u64[], mut r: u64[], mut v: u64[], a: vec.V3, d: vec.V3, mask: u64, gain: vec.V3) -> bool {
+    if w[13] & worldwide.hasVolume != 0 || w[26] + w[29] > 0 { return false }
+    h = worldcast.nearest(w, a, d, 1.0e30, mask, real(p, time))
+    m = light.nearest(w, t, a, d, h.t, mask)
+    if w[28] > 0 {
+        pane = tracepane.nearest(w, a, d, m.t)
+        if pane.at != 0 { return false }
+    }
+    k = 1.0
+    if traceair.hazy(o) { k = traceair.left(o, a, d, num.min(h.t, m.t), saltOf(p, 0x61)) }
+    if m.found {
+        if traceair.foggy(o) { return false }
+        at = light.recordOf(w, m.light)
+        e = light.emitted(w, m.light, along(a, d, m.t), vec.mul(d, -1.0))
+        shine(mut p, w[at + light.groupAt], vec.scale(gain, vec.mul(e, k * fromBits(w[at + light.glossAt]))))
+        return true
+    }
+    if h.found {
+        look = worldcast.lookOf(w, h)
+        e = vec.load(w, look + material.emission)
+        if traceair.foggy(o) || fromBits(w[look + material.ior]) > 1.0 || w[look + material.emissiveMap] != 0 || !(peak(e) > 0.0) { return false }
+        shine(mut p, w[look + material.lightGroup], vec.scale(gain, vec.mul(e, k)))
+        return true
+    }
+    if o[traceplan.splitGlass] == 0 { return false }
+    keep = vec.load(p, weight)
+    before = p[pdf]
+    p[pdf] = 0
+    vec.store(mut p, weight, vec.mul(gain, k))
+    escape(w, t, o, plate, mut p, d, false, false, 0)
+    vec.store(mut p, weight, keep)
+    p[pdf] = before
+    return true
+}
+
+// Cross or leave a boundary of glass. `index` is its index with its mask, and
+// `bounce` the mask of a reflected ray. False ends the path.
+fn glass(w: u64[], t: u64[], o: u64[], digits: u64[], plate: u64[], mut p: u64[], mut s: u64[], mut r: u64[], mut q: u64[], mut v: u64[], rank: u64, index: f64, axis: u64, event: u64, bounce: u64, dist: f64, forks: bool) -> bool {
+    look = s[bsdfwide.look]
+    d = vec.load(p, way)
+    x = vec.load(s, bsdfwide.point)
+    g = vec.load(s, bsdfwide.geometric)
+    n = vec.load(s, bsdfwide.frame + 6)
+    k = vec.load(p, weight)
+    inside = q[tracestack.size] > 0
+    choice = trace.draw(digits, p[key], p[sample], axis + 2)
+    outer = traceskin.off(x, g)
+    probes = !inside && event + 1 < p[limit] && event < 4
+    films = fromBits(w[look + material.filmThickness]) > 0.0
+    thin = fromBits(w[look + material.thinThickness])
+    if thin > 0.0 {
+        ci = num.clamp01(num.abs(vec.dot(d, n)))
+        ct = sqrt(num.max(0.01, 1.0 - (1.0 - ci * ci) / (index * index)))
+        a = gray(bsdf.fresnel(ci, 1.0 / index))
+        if films { a = bsdfwide.filmOf(w, look, ci) }
+        a = vec.mul(a, num.clamp01(bsdfwide.masked(w, s, look, material.specularWeight, material.specularWeightMask)))
+        b = tracevolume.beer(w, look, thin / ct)
+        front = vec.V3(slab(a.x, b.x), slab(a.y, b.y), slab(a.z, b.z))
+        pass = vec.V3(traceveil.pass(a.x, b.x), traceveil.pass(a.y, b.y), traceveil.pass(a.z, b.z))
+        m = mirror(d, n)
+        aimed = p[receiver] != 0 && o[traceplan.photons] > 0
+        if probes && !aimed && peak(front) > 1.0e-7 {
+            if glint(w, t, o, plate, mut p, mut r, mut v, outer, m, bounce, vec.scale(k, front)) { front = gray(0.0) }
+        }
+        if forks && p[forked] == 0 && event == 0 && event + 1 < p[limit] && o[traceplan.splitGlass] != 0 && peak(front) > 1.0e-4 {
+            p[forked] = 1
+            vec.store(mut p, forkFrom, outer)
+            vec.store(mut p, forkWay, m)
+            vec.store(mut p, forkWeight, vec.scale(k, front))
+            p[forkWidth] = p[width]
+            p[forkMask] = bounce
+            front = gray(0.0)
+        }
+        rr = peak(front)
+        tt = peak(pass)
+        all = rr + tt
+        if all <= 1.0e-12 { return false }
+        if rr == 0.0 || tt > 0.0 && choice.a * all >= rr {
+            vec.store(mut p, weight, vec.mul(vec.scale(k, pass), all / tt))
+            clear = w[look + material.transparentShadows] != 0 || o[traceplan.clearShadows] != 0
+            if clear && real(p, pdf) > 0.0 { put(mut p, lastDist, real(p, lastDist) + dist) } else {
+                if !clear { p[caustic] = 1 }
+                p[pdf] = 0
+                p[lastDist] = 0
+            }
+            free16(mut p)
+            ray(mut p, traceskin.off(x, vec.mul(g, -1.0)), d)
+            return true
+        }
+        vec.store(mut p, weight, vec.mul(vec.scale(k, front), all / rr))
+        ray(mut p, outer, m)
+        if o[traceplan.photons] > 0 { if p[receiver] != 0 { p[caustic] = 1 } } else { p[receiver] = 0 }
+        bounced(mut p, bounce, true)
+        return true
+    }
+    spectral = fromBits(w[look + material.dispersion]) > 0.0 && real(p, lambda) == 0.0
+    band = (p[sample] + num.hash(p[key] + 31) % 3) % 3
+    if spectral {
+        u = num.unit(num.hash2(p[key], p[sample] / 3 + 47))
+        nm = 0.425 + 0.085 * u
+        if band == 0 { nm = 0.6 + 0.07 * u } else if band == 1 { nm = 0.51 + 0.09 * u }
+        put(mut p, lambda, nm)
+    }
+    entry = s[bsdfwide.front] != 0
+    ior = index
+    if fromBits(w[look + material.dispersion]) > 0.0 { ior = index + tracestack.indexOf(w, look, real(p, lambda)) - fromBits(w[look + material.ior]) }
+    object = s[bsdfwide.object]
+    eta = tracestack.eta(w, q, tracestack.size, object, rank, ior, entry, real(p, lambda))
+    frost = num.clamp01(bsdfwide.masked(w, s, look, material.transmissionRoughness, material.transmissionRoughnessMask))
+    crosses = false
+    total = false
+    to = d
+    if frost > 0.0 {
+        u = trace.draw(digits, p[key], p[sample], axis + 3)
+        b = bsdfwide.bend(s, w, d, eta, frost, event, u.a, u.b, choice.a)
+        if b.kind == 0 { return false }
+        crosses = b.kind == 2
+        total = b.kind == 3
+        to = vec.V3(b.x, b.y, b.z)
+        k = vec.scale(k, vec.V3(b.r, b.g, b.b))
+        if frost > 0.06 { p[chain] = 0 }
+        alpha = num.max(1.0e-4, frost * frost)
+        if crosses { put(mut p, spread, real(p, spread) * eta) }
+        put(mut p, spread, num.max(real(p, spread), alpha))
+        soften(mut p, o, alpha)
+    } else {
+        ci = num.clamp01(0.0 - vec.dot(n, d))
+        c2 = 1.0 - eta * eta * (1.0 - ci * ci)
+        to = mirror(d, n)
+        total = c2 <= 0.0
+        if !total {
+            ct = sqrt(c2)
+            rho = gray(bsdf.fresnel(ci, eta))
+            if films {
+                if entry { rho = bsdfwide.filmOf(w, look, ci) } else { rho = bsdfwide.filmOf(w, look, ct) }
+            }
+            odds = (rho.x + rho.y + rho.z) * 0.3333333333333333
+            if probes && odds > 0.0 {
+                if glint(w, t, o, plate, mut p, mut r, mut v, outer, to, bounce, vec.scale(k, rho)) { odds = 0.0 }
+            }
+            if choice.a < odds { k = vec.mul(vec.scale(k, rho), 1.0 / odds) } else {
+                crosses = true
+                k = vec.mul(vec.scale(k, vec.sub(gray(1.0), rho)), 1.0 / (1.0 - odds))
+                to = vec.unit(vec.add(vec.mul(d, eta), vec.mul(n, eta * ci - ct)))
+                put(mut p, spread, real(p, spread) * eta)
+            }
+        }
+    }
+    p[pdf] = 0
+    p[lastDist] = 0
+    if crosses {
+        if spectral {
+            // Each sample carries one band, at three times its weight.
+            hero = vec.V3(0.0, 0.0, k.z * 3.0)
+            if band == 0 { hero = vec.V3(k.x * 3.0, 0.0, 0.0) } else if band == 1 { hero = vec.V3(0.0, k.y * 3.0, 0.0) }
+            k = hero
+        }
+        tracestack.cross(mut q, tracestack.size, object, rank, look, entry)
+        p[caustic] = 1
+        if num.abs(eta - 1.0) < 1.0e-4 { free16(mut p) }
+        ray(mut p, traceskin.off(x, vec.mul(g, -1.0)), to)
+    } else {
+        if spectral { p[lambda] = 0 }
+        ray(mut p, outer, to)
+        if !total { p[receiver] = 0 }
+        bounced(mut p, bounce, !total)
+    }
+    vec.store(mut p, weight, k)
+    return true
+}
+
+// All reflections of a thin sheet with reflectance r and transmittance t.
+fn slab(r: f64, t: f64) -> f64 {
+    return r + (1.0 - r) * (1.0 - r) * r * t * t / num.max(1.0 - r * r * t * t, 1.0e-6)
+}
+
+// The state after a mirror.
+fn bounced(mut p: u64[], bounce: u64, outside: bool) {
+    p[maskAt] = bounce
+    vec.store(mut p, lastGloss, gray(1.0))
+    if outside && p[chain] != 0 { p[id] = image }
+    p[chain] = 0
+    p[pdf] = 0
+    p[lastDist] = 0
+}
+
+// ---- Details of the first surfaces ----
+
+// Dirt in corners, from two short rays.
+fn corners(w: u64[], mut p: u64[], mut s: u64[], look: u64, event: u64) {
+    n = 1
+    if event == 0 { n = 2 }
+    g = vec.load(s, bsdfwide.geometric)
+    x = tracesurface.across(g)
+    y = vec.cross(g, x)
+    start = traceskin.off(vec.load(s, bsdfwide.point), g)
+    salt = saltOf(p, 0x3c6ef372 + event)
+    hits = 0.0
+    for i in 0..n {
+        u = traceskin.chance(salt, i * 2)
+        q = bsdf.disk(traceskin.chance(salt, i * 2 + 1), u)
+        d = vec.add(vec.mul(g, sqrt(1.0 - u)), vec.add(vec.mul(x, q.a), vec.mul(y, q.b)))
+        if worldcast.blocked(w, start, d, fromBits(w[look + material.creviceRadius]), worldwide.shadow, real(p, time)) { hits = hits + 1.0 }
+    }
+    k = hits / f64(n) * fromBits(w[look + material.crevice])
+    if k <= 0.0 { return }
+    b = vec.load(s, bsdfwide.base)
+    vec.store(mut s, bsdfwide.base, vec.mix(b, vec.scale(b, vec.load(w, look + material.creviceColor)), k))
+    a = real(s, bsdfwide.rough)
+    put(mut s, bsdfwide.rough, num.mix(a, num.max(a, 0.92), k * 0.75))
+    put(mut s, bsdfwide.metal, real(s, bsdfwide.metal) * (1.0 - 0.65 * k))
+}
+
+// A normal cannot mirror the eye into the ground.
+fn straighten(mut s: u64[], at: u64, g: vec.V3, v: vec.V3) {
+    n = vec.load(s, at + 6)
+    m = trace.valid(g, v, n)
+    if m.x == n.x && m.y == n.y && m.z == n.z { return }
+    a = vec.load(s, at)
+    b = vec.load(s, at + 3)
+    tracesurface.frameAt(mut s, at, m, a, b)
+}
+
+// The scene light that the film turns into this ink.
+fn negative(ink: vec.V3) -> vec.V3 {
+    r = num.pow(num.clamp01(ink.x), 0.45454545454545453)
+    g = num.pow(num.clamp01(ink.y), 0.45454545454545453)
+    b = num.pow(num.clamp01(ink.z), 0.45454545454545453)
+    x = density(r * 0.84247906 + g * 0.0784336 + b * 0.07922375)
+    y = density(r * 0.04232824 + g * 0.87846864 + b * 0.07916613)
+    z = density(r * 0.04237565 + g * 0.0784336 + b * 0.87914297)
+    return vec.V3(num.max(0.0, x * 1.196879 - y * 0.09802088 - z * 0.09902974), num.max(0.0, y * 1.151903 - x * 0.05289685 - z * 0.09896118), num.max(0.0, z * 1.151074 - x * 0.05297164 - y * 0.09804345))
+}
+
+// Invert the curve of AgX by halving.
+fn density(aim: f64) -> f64 {
+    a = 0.0
+    b = 1.0
+    for i in 0..40 {
+        x = (a + b) * 0.5
+        q = 15.5 * x - 40.14
+        q = q * x + 31.96
+        q = q * x - 6.868
+        q = q * x + 0.4298
+        q = q * x + 0.1191
+        q = q * x - 0.00232
+        if q < aim { a = x } else { b = x }
+    }
+    return num.exp(num.min(3.86, 8.25 * (a + b) - 12.47393) * 0.6931471805599453)
+}
+
+// Whether the guides of the denoiser look through this glass.
+fn smoothCover(w: u64[], s: u64[], look: u64) -> bool {
+    if w[look + material.normalMap] != 0 || fromBits(w[look + material.textureStrength]) > 0.0 || fromBits(w[look + material.wetness]) > 0.0 { return false }
+    return num.clamp01(bsdfwide.masked(w, s, look, material.transmissionRoughness, material.transmissionRoughnessMask)) <= 0.06
+}
+
+// ---- One event ----
+
+// Follow the ray to its next event. `event` counts them, and `x` is the pixel.
+// False ends the path.
+fn step(w: u64[], t: u64[], lut: u64[], o: u64[], digits: u64[], plate: u64[], mut p: u64[], mut s: u64[], mut r: u64[], mut q: u64[], mut v: u64[], mut l: u64[], mut k: u64[], event: u64, x: u64, other: bool) -> bool {
+    last = event >= p[limit]
+    axis = 5 + event * 12
+    a = vec.load(p, from)
+    d = vec.load(p, way)
+    when = real(p, time)
+    mask = p[maskAt]
+    first = event == p[skip]
+    seen = first && mask == worldwide.primary
+    h = worldcast.nearest(w, a, d, 1.0e30, mask, when)
+    m = light.nearest(w, t, a, d, h.t, mask)
+    met = m.found
+    far = h.t
+    if met { far = m.t }
+    inside = q[tracestack.size] > 0
+    if event == 0 && !other && o[traceplan.starry] != 0 { halo(w, t, o, mut p, a, d, far, met || h.found, x) }
+    pane = tracepane.Met(far, 0)
+    if w[28] > 0 { pane = tracepane.nearest(w, a, d, far) }
+    if !inside && w[29] != 0 { burn(w, digits, mut p, pane.t, trace.draw(digits, p[key], p[sample], axis + 10)) }
+    if !inside && traceair.hazy(o) { vec.store(mut p, weight, vec.mul(vec.load(p, weight), traceair.left(o, a, d, pane.t, saltOf(p, axis + 0x53)))) }
+    if w[26] + w[28] > 0 {
+        sprays = w[26] > 0 && !inside && (event == 0 || event == 1 && p[pdf] == 0)
+        walked = 0.0
+        turn = 0
+        if sprays { spray(w, o, mut p, pane.t, walked, first, turn) }
+        while pane.at != 0 && turn < 32 {
+            entry = vec.dot(vec.load(p, way), vec.load(w, pane.at + tracepane.out)) < 0.0
+            walked = window(w, t, o, digits, plate, mut p, mut r, mut q, v, mut l, event, turn, pane, walked)
+            turn = turn + 1
+            a = vec.load(p, from)
+            d = vec.load(p, way)
+            mask = p[maskAt]
+            h = worldcast.nearest(w, a, d, 1.0e30, mask, when)
+            m = light.nearest(w, t, a, d, h.t, mask)
+            far = h.t
+            if m.found { far = m.t }
+            outside = vec.dot(d, vec.load(w, pane.at + tracepane.out)) > 0.0
+            pane = tracepane.nearest(w, a, d, far)
+            if w[29] != 0 { burn(w, digits, mut p, pane.t, trace.Pair(traceskin.chance(saltOf(p, axis), 40 + turn), 0.0)) }
+            if outside && traceair.hazy(o) { vec.store(mut p, weight, vec.mul(vec.load(p, weight), traceair.left(o, a, d, pane.t, saltOf(p, axis + 0x53 + turn * 0x101)))) }
+            if sprays && turn < 32 { spray(w, o, mut p, pane.t, walked, first, turn) }
+        }
+        if pane.at != 0 { return false }
+        // From here on it looks as if the ray had come straight.
+        met = m.found
+        a = along(a, d, 0.0 - walked)
+        vec.store(mut p, from, a)
+        far = far + walked
+        h.t = h.t + walked
+        m.t = m.t + walked
+        seen = first && mask == worldwide.primary
+    }
+    foggy = traceair.foggy(o)
+    if first && mask != worldwide.primary {
+        p[id] = image
+        vec.store(mut p, lastGloss, gray(1.0))
+    }
+    if mask != worldwide.primary { p[chain] = 0 }
+    if seen { vec.store(mut p, through, vec.load(p, weight)) }
+    if !met && !h.found {
+        end = real(o, traceplan.fogSkyDistance)
+        if foggy && end > 0.0 {
+            if first { veil(w, o, mut p, num.max(0.0, end - real(p, gone)), true) } else if !last && p[fogs] != 0 && !inside { veil(w, o, mut p, num.max(0.0, end - real(p, fogDist)), false) }
+        }
+        escape(w, t, o, plate, mut p, d, last, first, x)
+        return false
+    }
+    if p[chain] != 0 {
+        e = 1.0
+        if inside { e = num.max(1.0, fromBits(w[tracestack.lookAt(q, tracestack.size) + material.ior])) }
+        put(mut p, apparent, real(p, apparent) + far / e)
+    }
+    if first {
+        if p[id] != image {
+            p[id] = h.object
+            if met { p[id] = 0x80000000 + m.light }
+        }
+        put(mut p, depth, (real(p, gone) + far) * vec.dot(d, vec.load(p, camera + tracelens.forward)))
+    } else if !other && event == p[skip] + 1 { put(mut p, second, far) }
+    if inside {
+        look = tracestack.lookAt(q, tracestack.size)
+        if w[look + material.volume] != 0 {
+            does = smoke(w, t, o, digits, mut p, mut r, mut q, v, mut l, mut k, tracestack.top(q, tracestack.size), look, far, first, last, axis)
+            if does == turns {
+                if first && p[id] != image { p[id] = trace.missed() }
+                return true
+            }
+            if does == ends { return false }
+        } else {
+            if haze(w, o, digits, mut p, look, far, last, axis) { return true }
+            if p[chain] != 0 { vec.store(mut p, chainTint, vec.scale(vec.load(p, chainTint), tracevolume.beer(w, look, far))) }
+        }
+    }
+    look = 0
+    if !met { look = worldcast.lookOf(w, h) }
+    if !met && seen && w[look + material.holdout] != 0 {
+        c = gray(0.0)
+        ink = fromBits(w[look + material.printMix])
+        if plate.len > 0 { c = vec.mul(vec.load(plate, 8 + x * 3), 1.0 - ink) }
+        vec.store(mut p, skyLight, vec.scale(vec.load(p, weight), c))
+        if ink > 0.0 { c = vec.add(c, vec.mul(negative(vec.load(w, look + material.printColor)), ink / num.max(1.0e-5, real(o, traceplan.exposure)))) }
+        shine(mut p, 0, vec.scale(vec.load(p, weight), c))
+        return false
+    }
+    rank = 0
+    if !met { rank = tracestack.rankOf(w, look) }
+    if !met && tracevolume.open(w, look) {
+        // The edge of smoke is nothing to see.
+        if first {
+            if p[id] != image { p[id] = trace.missed() }
+            p[skip] = p[skip] + 1
+            put(mut p, gone, real(p, gone) + far)
+        }
+        onward(mut p, far)
+        e = tracesurface.side(w, h, a, d, when)
+        tracestack.cross(mut q, tracestack.size, h.object, rank, look, e.front)
+        vec.store(mut p, from, traceskin.off(along(a, d, far), vec.V3(0.0 - e.x, 0.0 - e.y, 0.0 - e.z)))
+        free16(mut p)
+        return true
+    }
+    if foggy {
+        if first {
+            veil(w, o, mut p, far, true)
+            put(mut p, fogDist, real(p, gone) + far)
+        } else if !last && p[fogs] != 0 && !inside {
+            veil(w, o, mut p, far, false)
+            put(mut p, fogDist, real(p, fogDist) + far)
+        }
+    }
+    if met {
+        at = light.recordOf(w, m.light)
+        // Light that came through glass onto a rough surface belongs to the
+        // photons, or to shadow rays that see through the glass.
+        if p[receiver] != 0 && p[caustic] != 0 && !inside && (o[traceplan.clearShadows] != 0 || o[traceplan.photons] > 0 && w[at + light.photonsAt] != 0) { return false }
+        e = 1.0
+        if real(p, pdf) > 0.0 {
+            back = real(p, lastDist)
+            e = trace.balance(real(p, pdf), light.density(w, t, m.light, along(a, d, 0.0 - back), d, far + back, vec.load(p, lightFrom), vec.load(p, lightNormal)))
+        }
+        if o[traceplan.starry] != 0 { e = e * disk(w, o, mut p, at, along(a, d, far), a, d, far, event == 0 && !other, num.hash2(saltOf(p, axis), 4)) }
+        c = vec.mul(light.emitted(w, m.light, along(a, d, far), vec.mul(d, -1.0)), e)
+        glare(w, mut p, c, fromBits(w[at + light.glossAt]), w[at + light.groupAt], event)
+        return false
+    }
+    sheer = fromBits(w[look + material.coverWarp]) > 0.0 || fromBits(w[look + material.coverWeft]) > 0.0
+    solid = tracestack.solid(w, look)
+    view(mut v, p, d, event, real(p, width) + real(p, spread) * far, real(o, traceplan.mapPitch))
+    if sheer && !solid && p[free] < 16 {
+        e = tracesurface.weaveGap(w, h, a, d, when, mut r, v)
+        if e > 0.0 && traceskin.chance(saltOf(p, axis), 5) < e {
+            if first {
+                if p[id] != image { p[id] = trace.missed() }
+                p[skip] = p[skip] + 1
+                put(mut p, gone, real(p, gone) + far)
+            }
+            onward(mut p, far)
+            vec.store(mut p, from, traceskin.off(along(a, d, far), vec.mul(vec.load(r, bsdfwide.geometric), -1.0)))
+            free16(mut p)
+            return true
+        }
+    }
+    c = vec.load(w, look + material.emission)
+    mapped = w[look + material.emissiveMap] != 0
+    if !last && !solid && !mapped && peak(c) > 0.0 {
+        if p[receiver] != 0 && p[caustic] != 0 && !inside && o[traceplan.clearShadows] != 0 { return false }
+        glare(w, mut p, c, 1.0, w[look + material.lightGroup], event)
+        return false
+    }
+    if last { return false }
+    put(mut p, width, real(p, width) + real(p, spread) * far)
+    tracesurface.read(mut s, w, h, a, d, when, v, event < 2)
+    front = s[bsdfwide.front] != 0
+    thin = fromBits(w[look + material.thinThickness]) > 0.0
+    g = vec.load(s, bsdfwide.geometric)
+    if solid && !thin && tracestack.hidden(q, tracestack.size, h.object, rank, front) {
+        tracestack.cross(mut q, tracestack.size, h.object, rank, look, front)
+        if real(p, pdf) > 0.0 { put(mut p, lastDist, real(p, lastDist) + far) }
+        free16(mut p)
+        vec.store(mut p, from, traceskin.off(vec.load(s, bsdfwide.point), vec.mul(g, -1.0)))
+        return true
+    }
+    out = vec.mul(d, -1.0)
+    hairy = real(s, bsdfwide.strand + 1) != 0.0
+    if !solid && !hairy {
+        straighten(mut s, bsdfwide.frame, g, out)
+        straighten(mut s, bsdfwide.coatFrame, g, out)
+    }
+    if mapped || w[29] != 0 && !solid { shine(mut p, w[look + material.lightGroup], vec.scale(vec.load(p, weight), vec.load(s, bsdfwide.emission))) }
+    fate = trace.draw(digits, p[key], p[sample], axis + 5)
+    rest = fate.b
+    clear = 0.0
+    index = fromBits(w[look + material.ior])
+    if solid {
+        clear = num.clamp01(bsdfwide.masked(w, s, look, material.transmission, material.transmissionMask))
+        if w[look + material.iorMask] != 0 { index = num.max(1.0001, bsdfwide.masked(w, s, look, material.ior, material.iorMask)) }
+        if front && w[look + material.volume] != 0 { clear = clear * frosted(w, look, h.object, s, when) }
+    }
+    glassy = false
+    if solid { glassy = clear >= 1.0 || !front && inside || tracestack.has(q, tracestack.size, h.object) || rest < clear }
+    if event < 2 && !solid && !hairy && fromBits(w[look + material.crevice]) > 0.0 && fromBits(w[look + material.creviceRadius]) > 0.0 { corners(w, mut p, mut s, look, event) }
+    cover = false
+    if p[chain] != 0 && solid && clear >= 1.0 {
+        cover = smoothCover(w, s, look)
+    }
+    guides = first || p[chain] != 0 && !cover
+    if guides {
+        vec.store(mut p, normal, vec.load(s, bsdfwide.frame + 6))
+        p[matte] = 0
+        if p[maskAt] == worldwide.primary { p[matte] = w[look + material.matteGroup] }
+        vec.store(mut p, local, vec.load(s, bsdfwide.local))
+        if !first {
+            p[depth] = p[apparent]
+            if p[id] != image { p[id] = h.object }
+        }
+        vec.store(mut p, tint, gray(1.0))
+        put(mut p, rough, -0.5)
+        if !glassy { p[rough] = s[bsdfwide.rough] }
+    }
+    ink = fromBits(w[look + material.printMix])
+    if first && ink > 0.0 {
+        c = vec.load(w, look + material.printColor)
+        if w[look + material.albedoMap] != 0 {
+            b = vec.load(w, look + material.albedo)
+            c = vec.scale(c, vec.scale(vec.load(s, bsdfwide.base), vec.V3(1.0 / num.max(b.x, 1.0e-5), 1.0 / num.max(b.y, 1.0e-5), 1.0 / num.max(b.z, 1.0e-5))))
+        }
+        shine(mut p, 0, vec.scale(vec.load(p, weight), vec.mul(negative(c), ink / num.max(1.0e-5, real(o, traceplan.exposure)))))
+        if ink >= 1.0 { return false }
+        vec.store(mut p, weight, vec.mul(vec.load(p, weight), 1.0 - ink))
+    }
+    if !cover { p[chain] = 0 }
+    if glassy { return glass(w, t, o, digits, plate, mut p, mut s, mut r, mut q, mut v, rank, index, axis, event, worldwide.indirect, far, !other) }
+    if clear > 0.0 { rest = (rest - clear) / (1.0 - clear) }
+    p[maskAt] = worldwide.indirect
+    if event > 0 && real(p, minAlpha) > 0.0 {
+        e = sqrt(real(p, minAlpha))
+        put(mut s, bsdfwide.rough, num.max(real(s, bsdfwide.rough), e))
+        put(mut s, bsdfwide.coatRough, num.max(real(s, bsdfwide.coatRough), e))
+    }
+    bsdfwide.setup(mut s, lut, w, out)
+    if guides {
+        c = vec.load(s, bsdfwide.base)
+        c = vec.mul(c, num.mix(real(s, bsdfwide.ao), 1.0, real(s, bsdfwide.metal)))
+        e = real(s, bsdfwide.fuzz)
+        if e > 0.0 { c = vec.mix(c, vec.mul(vec.load(s, bsdfwide.fuzzTint), real(s, bsdfwide.ao)), num.clamp01(num.clamp01(e) * real(s, bsdfwide.fuzzTerms + 2))) }
+        if w[look + material.weaveWarp] != 0 { c = vec.scale(c, vec.load(s, bsdfwide.swatch)) }
+        if !first { c = vec.scale(c, vec.load(p, chainTint)) }
+        vec.store(mut p, tint, vec.V3(num.max(0.002, c.x), num.max(0.002, c.y), num.max(0.002, c.z)))
+    }
+    range = real(o, traceplan.contactRange)
+    if event == 0 && range > 0.0 && !hairy && peak(vec.load(s, bsdfwide.kd)) > 0.0 {
+        e = traceskin.chance(saltOf(p, 0x7ebf5b1d), 1)
+        b = bsdf.disk(traceskin.chance(saltOf(p, 0x7ebf5b1d), 2), e)
+        y = tracesurface.across(g)
+        c = vec.add(vec.mul(g, sqrt(1.0 - e)), vec.add(vec.mul(y, b.a), vec.mul(vec.cross(g, y), b.b)))
+        if worldcast.blocked(w, traceskin.off(vec.load(s, bsdfwide.point), g), c, range, worldwide.shadow, when) { vec.store(mut s, bsdfwide.kd, vec.mul(vec.load(s, bsdfwide.kd), 1.0 - real(o, traceplan.contactLoss))) }
+    }
+    if front && fleshy(w, look) {
+        c = traceskin.emerge(mut s, w, h.object, when, real(p, width), fate.a, saltOf(p, axis + 0x5c), mut r, mut k)
+        if !(peak(c) > 0.0) { return false }
+        vec.store(mut p, weight, vec.scale(vec.load(p, weight), c))
+        g = vec.load(s, bsdfwide.geometric)
+    }
+    point = vec.load(s, bsdfwide.point)
+    wet = 0.0
+    sea = g
+    if real(s, bsdfwide.water) > 0.0 {
+        if real(s, bsdfwide.coat) > 0.0 { sea = vec.load(s, bsdfwide.coatFrame + 6) }
+        wet = real(s, bsdfwide.water) * bsdf.fresnel(num.clamp01(0.0 - vec.dot(d, sea)), 0.7501875468867217)
+    }
+    lamps = o[traceplan.lightShare] != 0
+    split = first && p[id] != image
+    known = 0.0           // Share of the diffuse light that the probes give.
+    if t[light.tableProbes] != 0 && !hairy {
+        n = vec.load(s, bsdfwide.frame + 6)
+        known = traceprobe.weight(o, t, point, n)
+        s[bsdfwide.cached] = floatBits(known)
+        if known > 0.0 {
+            if real(s, bsdfwide.glossPick) > 0.0 { put(mut s, bsdfwide.glossPick, num.mix(real(s, bsdfwide.glossPick), 1.0 - real(s, bsdfwide.coatPick), known)) }
+            c = vec.scale(traceprobe.albedo(s), traceprobe.indirect(t, t[light.tableProbes], o, point, n, real(s, bsdfwide.through)))
+            c = vec.scale(vec.load(p, weight), vec.mul(c, known * (1.0 - wet)))
+            shine(mut p, 0, c)
+            if split { vec.store(mut p, diff, vec.add(vec.load(p, diff), c)) }
+        }
+    }
+    lobes = real(s, bsdfwide.glossPick) + real(s, bsdfwide.coatPick)
+    final = event > p[skip] && event + 1 == p[limit] && lamps && lobes > 0.0 && known < 1.0
+    ending = event + 1 >= p[limit] && !final
+    if lamps { direct(w, t, o, digits, mut p, mut s, mut r, mut q, v, mut l, axis, ending, split, 1.0 - wet) }
+    if w[29] != 0 { embers(w, t, o, digits, mut p, mut s, mut r, mut q, v, axis, ending, split, 1.0 - wet) }
+    if ending { return false }
+    if wet > 0.0 {
+        e = num.min(0.95, num.max(wet, 0.56 * real(s, bsdfwide.water)))
+        if rest < e {
+            vec.store(mut p, weight, vec.mul(vec.load(p, weight), wet / e))
+            ray(mut p, traceskin.off(point, g), mirror(d, sea))
+            vec.store(mut p, lastGloss, gray(1.0))
+            p[pdf] = 0
+            p[lastDist] = 0
+            return true
+        }
+        rest = (rest - e) / (1.0 - e)
+        vec.store(mut p, weight, vec.mul(vec.load(p, weight), (1.0 - wet) / (1.0 - e)))
+    }
+    p[receiver] = 0
+    if event == 0 { p[receiver] = 1 }
+    p[caustic] = 0
+    fibrous = s[bsdfwide.hair] != 0
+    leaves = real(s, bsdfwide.through) > 0.0
+    turn = trace.draw(digits, p[key], p[sample], axis + 3)
+    c = bsdfwide.sample(s, turn.a, turn.b, fate.a)
+    if known >= 1.0 && real(s, bsdfwide.glossPick) == 0.0 { return false }
+    coat = real(s, bsdfwide.coat) > 0.0 && fate.a < real(s, bsdfwide.coatPick)
+    b = vec.load(s, bsdfwide.frame + 6)
+    if coat { b = vec.load(s, bsdfwide.coatFrame + 6) }
+    below = vec.dot(c, b) < 0.0 || !fibrous && !leaves && vec.dot(c, g) <= 0.0
+    if below && !fibrous && (!leaves || fate.a < lobes) { return false }
+    f = bsdfwide.eval(mut s, w, c)
+    if !(f.pdf > 1.0e-9) { return false }
+    if known > 0.0 { f = bsdf.Value(f.dr * (1.0 - known), f.dg * (1.0 - known), f.db * (1.0 - known), f.sr, f.sg, f.sb, f.pdf) }
+    put(mut p, pdf, f.pdf)
+    p[lastDist] = 0
+    vec.store(mut p, lightNormal, tracelamp.steer(s, t))
+    start = point
+    if !fibrous { start = traceskin.off(point, g) }
+    vec.store(mut p, lightFrom, start)
+    whole = vec.V3(f.dr + f.sr, f.dg + f.sg, f.db + f.sb)
+    vec.store(mut p, lastGloss, vec.V3(f.sr / num.max(1.0e-10, whole.x), f.sg / num.max(1.0e-10, whole.y), f.sb / num.max(1.0e-10, whole.z)))
+    if w[29] != 0 { vec.store(mut p, fireShare, vec.mul(vec.load(p, lastGloss), tracefire.cone(slopeOf(s), vec.dot(mirror(d, vec.load(s, bsdfwide.frame + 6)), c)))) }
+    if split {
+        vec.store(mut p, diffPart, vec.V3(f.dr / num.max(1.0e-10, whole.x), f.dg / num.max(1.0e-10, whole.y), f.db / num.max(1.0e-10, whole.z)))
+        for i in 0..3 { p[sumAfter + i] = p[sum + i] }
+    }
+    b = vec.mul(vec.scale(vec.load(p, weight), whole), 1.0 / f.pdf)
+    most = peak(b)
+    if !(most > 0.0) { return false }
+    if event >= 2 {
+        live = num.min(0.96, sqrt(most))
+        if rest >= live { return false }
+        b = vec.mul(b, 1.0 / live)
+    }
+    vec.store(mut p, weight, b)
+    alpha = 1.0
+    if fate.a < lobes {
+        alpha = real(s, bsdfwide.rough) * real(s, bsdfwide.rough)
+        if fate.a < real(s, bsdfwide.coatPick) { alpha = real(s, bsdfwide.gloss) }
+    }
+    if !(fate.a < lobes) || alpha >= 0.25 { p[fogs] = 0 }
+    put(mut p, spread, num.max(real(p, spread), 0.32 * alpha))
+    soften(mut p, o, alpha)
+    if fibrous {
+        start = tracelamp.offHair(point, g, c)
+        e = tracelamp.exit(w, s, start, c, when, 1.0e30)
+        put(mut p, lastDist, e.a)
+        vec.store(mut p, weight, tracelamp.dyed(s, vec.load(p, weight), e.b))
+        ray(mut p, along(start, c, e.a), c)
+        return true
+    }
+    if below { start = traceskin.off(point, vec.mul(g, -1.0)) }
+    ray(mut p, start, c)
+    return true
+}
+
+// The ray goes on as if nothing had been there.
+fn onward(mut p: u64[], far: f64) {
+    put(mut p, width, real(p, width) + real(p, spread) * far)
+    if real(p, pdf) > 0.0 { put(mut p, lastDist, real(p, lastDist) + far) }
+}
+
+// The atmosphere of all stars along a camera ray, and the sky behind them.
+fn halo(w: u64[], t: u64[], o: u64[], mut p: u64[], a: vec.V3, d: vec.V3, far: f64, met: bool, x: u64) {
+    strata = o[traceplan.samples]
+    if t[light.tableCounts] != 0 { strata = t[t[light.tableCounts] + x] }
+    if o[traceplan.past] != 0 || o[traceplan.adaptive] != 0 { strata = 1 }
+    for i in 0..w[18] {
+        if tracestellar.isStar(w, i) {
+            r = light.recordOf(w, i)
+            c = tracestellar.corona(w, r, a, d, far, p[sample], strata, saltOf(p, 0x51 + i))
+            shine(mut p, w[r + light.groupAt], c)
+            vec.store(mut p, airLight, vec.add(vec.load(p, airLight), c))
+            if !met {
+                e = tracestellar.behind(w, r, d, real(p, pitch))
+                shine(mut p, 0, e)
+                vec.store(mut p, airLight, vec.add(vec.load(p, airLight), e))
+            }
+        }
+    }
+}
+
+// What the camera's filter and the atmosphere leave of the disk of a star.
+fn disk(w: u64[], o: u64[], mut p: u64[], r: u64, at: vec.V3, a: vec.V3, d: vec.V3, far: f64, first: bool, salt: u64) -> f64 {
+    if w[r + light.kindAt] != u64(light.Kind.Star) { return 1.0 }
+    k = tracestellar.left(w, r, a, d, far, salt)
+    if !first { return k }
+    vec.store(mut p, through, vec.mul(vec.load(p, through), k))
+    k = k * fromBits(w[r + lightstar.filterAt])
+    c = vec.scale(vec.load(p, weight), lightstar.face(w, r, vec.unit(vec.sub(at, vec.load(w, r + light.centerAt))), vec.mul(d, -1.0)))
+    put(mut p, meter, real(p, meter) + k * (0.6 * c.x + 0.32 * c.y + 0.08 * c.z))
+    return k
+}
+
+// Light of a lamp or a glowing surface that ends the path. `gloss` is its share
+// in highlights.
+fn glare(w: u64[], mut p: u64[], c: vec.V3, gloss: f64, group: u64, event: u64) {
+    e = c
+    if gloss < 1.0 {
+        a = vec.load(p, lastGloss)
+        e = vec.V3(c.x * (1.0 + (gloss - 1.0) * a.x), c.y * (1.0 + (gloss - 1.0) * a.y), c.z * (1.0 + (gloss - 1.0) * a.z))
+    }
+    e = vec.scale(e, vec.load(p, weight))
+    shine(mut p, group, e)
+    part = vec.load(p, diffPart)
+    if gloss < 1.0 && event == p[skip] + 1 && peak(part) > 0.0 {
+        a = vec.V3(share(part.x, gloss), share(part.y, gloss), share(part.z, gloss))
+        vec.store(mut p, diff, vec.add(vec.load(p, diff), vec.scale(e, a)))
+        vec.store(mut p, sumAfter, vec.add(vec.load(p, sumAfter), e))
+    }
+}
+
+fn share(part: f64, gloss: f64) -> f64 {
+    return part / num.max(1.0e-10, part + (1.0 - part) * gloss)
+}
+
+// The axes of the image and the size of a pixel for the maps of a surface.
+fn view(mut v: u64[], p: u64[], d: vec.V3, event: u64, wide: f64, sharp: f64) {
+    v[tracesurface.pixel] = floatBits(wide)
+    v[tracesurface.mapPixel] = floatBits(wide)
+    if event == 0 {
+        for i in 0..9 { v[i] = p[camera + tracelens.right + i] }
+        k = sharp * num.max(0.0, vec.dot(d, vec.load(p, camera + tracelens.forward)))
+        if k < 1.0 && p[maskAt] == worldwide.primary { v[tracesurface.mapPixel] = floatBits(wide * k) }
+        return
+    }
+    x = tracesurface.across(d)
+    vec.store(mut v, tracesurface.right, x)
+    vec.store(mut v, tracesurface.up, vec.cross(d, x))
+    vec.store(mut v, tracesurface.forward, d)
+}
+
+fn fleshy(w: u64[], look: u64) -> bool {
+    return fromBits(w[look + material.subsurface]) > 0.0 || fromBits(w[look + material.subsurfaceRadius]) > 0.0 || fromBits(w[look + material.subsurfaceRadius + 1]) > 0.0 || fromBits(w[look + material.subsurfaceRadius + 2]) > 0.0
+}
+
+// How clear the skin of cloudy ice is over this point.
+fn frosted(w: u64[], look: u64, object: u64, s: u64[], when: f64) -> f64 {
+    k = fromBits(w[look + material.volumeFrost])
+    if !(k > 0.0) { return 1.0 }
+    a = worldcast.inward(w, object, vec.load(s, bsdfwide.point), vec.load(s, bsdfwide.geometric), when)
+    n = vec.unit(vec.V3(a.dx, a.dy, a.dz))
+    half = num.min(fromBits(w[look + material.volumeHalf]), num.min(fromBits(w[look + material.volumeHalf + 1]), fromBits(w[look + material.volumeHalf + 2])))
+    c = tracevolume.sampleAt(w, tracevolume.grid(w, look), look, vec.V3(a.ox - n.x * 0.012 * half, a.oy - n.y * 0.012 * half, a.oz - n.z * 0.012 * half))
+    most = num.max(fromBits(w[look + material.majorant]), 1.0e-6)
+    return 1.0 - num.clamp01(k * traceair.smooth(0.15 * most, 0.9 * most, c.scatter))
+}
+
+// ---- A whole path ----
+
+// Follow the sample `n` of a pixel. The state then holds light and guides.
+fn follow(w: u64[], t: u64[], lut: u64[], o: u64[], digits: u64[], plate: u64[], mut p: u64[], mut s: u64[], mut r: u64[], mut q: u64[], mut v: u64[], mut l: u64[], mut k: u64[], seed: u64, n: u64, x: u64, y: u64) {
+    for i in 0..size { p[i] = 0 }
+    film = trace.draw(digits, seed, n, 0)
+    lens = trace.draw(digits, seed, n, 2)
+    when = trace.draw(digits, seed, n, 4)
+    p[key] = seed
+    p[spotAt] = y * o[traceplan.width] + x
+    p[sample] = n
+    p[time] = floatBits(when.a)
+    tracelens.aim(o, when.a, mut v)
+    for i in 0..tracelens.size { p[camera + i] = v[i] }
+    fx = film.a
+    fy = film.b
+    if o[traceplan.starry] == 2 {
+        fx = tracestellar.bellOffset(fx)
+        fy = tracestellar.bellOffset(fy)
+    }
+    c = tracelens.ray(o, v, f64(x) + fx, f64(y) + fy, when.a, lens.a, lens.b)
+    ray(mut p, vec.V3(c.ox, c.oy, c.oz), vec.V3(c.dx, c.dy, c.dz))
+    vec.store(mut p, weight, gray(c.flux))
+    p[maskAt] = worldwide.primary
+    put(mut p, pitch, 2.0 * real(p, camera + tracelens.slope) / f64(o[traceplan.height]))
+    p[spread] = p[pitch]
+    p[limit] = o[traceplan.bounces]
+    p[fogs] = 1
+    // The denoiser wants the glass itself, other users what lies behind it.
+    if o[traceplan.splits] != 0 && o[traceplan.denoise] == 0 { p[chain] = 1 }
+    vec.store(mut p, chainTint, gray(1.0))
+    vec.store(mut p, tint, gray(1.0))
+    vec.store(mut p, through, gray(c.flux))
+    put(mut p, depth, 60000.0)
+    put(mut p, rough, -1.0)
+    p[id] = trace.missed()
+    tracestack.wipe(mut q, tracestack.size)
+    for i in 0..o[traceplan.within] {
+        at = o[traceplan.within + 1 + i]
+        look = w[4] + w[w[14] + at * worldwide.objectSize + worldwide.objectMaterial] * w[10]
+        tracestack.enter(mut q, tracestack.size, at, tracestack.rankOf(w, look), look)
+    }
+    pixel = y * o[traceplan.width] + x
+    event = 0
+    while step(w, t, lut, o, digits, plate, mut p, mut s, mut r, mut q, mut v, mut l, mut k, event, pixel, false) { event = event + 1 }
+    if p[forked] == 0 { return }
+    // The reflection in the first pane.
+    for i in 0..3 {
+        p[from + i] = p[forkFrom + i]
+        p[way + i] = p[forkWay + i]
+        p[weight + i] = p[forkWeight + i]
+    }
+    vec.store(mut p, lastGloss, gray(1.0))
+    p[width] = p[forkWidth]
+    p[maskAt] = p[forkMask]
+    p[spread] = p[pitch]
+    for i in pdf..lambda + 1 { p[i] = 0 }
+    p[minAlpha] = 0
+    p[lastDist] = 0
+    p[limit] = o[traceplan.bounces]
+    for i in free..chainTint { p[i] = 0 }
+    p[scatters] = 0
+    p[key] = p[key] ^ 0x5bd1e995
+    tracestack.wipe(mut q, tracestack.size)
+    event = 1
+    while step(w, t, lut, o, digits, plate, mut p, mut s, mut r, mut q, mut v, mut l, mut k, event, pixel, true) { event = event + 1 }
+}

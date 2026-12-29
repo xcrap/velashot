@@ -1,0 +1,817 @@
+// Follows a bending surface, such as cloth or a label, through a sequence of grey frames.
+// Ports Bloodshot's src/mac/surface_track.m.
+//
+// The surface is a grid of 5x5 or 9x9 vertices over a region of the first frame. Patches of
+// that frame are found again in each picture and move the vertices. A patch follows the
+// moving triangle that it lies in, but never learns new pixels.
+//
+//     t = mediasurface.open(1920, 1080, track2d.Region(600, 300, 500, 400), 9)
+//     seen = mediasurface.advance(mut t, grey)       // Reference for the first frame
+//     if seen == mediasurface.Status.Tracked { p = mediasurface.vertex(t, 40) }
+//
+// packages/mediacylinder keeps its results in the same words, so the functions that read
+// them here work on its trackers too. Upstream keeps the picture and the patches in f32 and
+// this file in f64.
+import num
+import track2d
+
+// An invalid call uses up no frame and changes nothing.
+enum Status { Invalid, Reference, Tracked, Lost }
+
+enum Reason { None, WeakSupport, PlanarDegenerate, PlanarFold, Texture, Singular, Fold }
+
+fn reasonName(r: Reason) -> string {
+    match r {
+        WeakSupport { return "weak_support" }
+        PlanarDegenerate { return "planar_degenerate" }
+        PlanarFold { return "planar_fold" }
+        Texture { return "texture" }
+        Singular { return "singular" }
+        Fold { return "fold" }
+        else { return "" }
+    }
+}
+
+// Tracker `u64[]`. 0 width, 1 height, 2 frames taken, 3 frames lost in a row, 4 vertices a
+// side, 5 vertices, then the results of the latest frame: 6 status, 7 reason, 8 matches,
+// 9 inliers, 10 support, 11 smallest area. From 16 on the vertices and from 178 on the
+// confidence of each. The rest is this file's own: 260 origin, 262 span, 264 centre,
+// 266-267 cell, 268 half the longer side, 269 patches.
+const FRAMES = 2
+const MISSED = 3
+const AXIS = 4
+const VERTICES = 5
+const STATUS = 6
+const REASON = 7
+const MATCHED = 8
+const INLIERS = 9
+const SUPPORT = 10
+const AREA_AT = 11
+const VERTEX = 16
+const CONFIDENCE = 178
+const RESULT = 259
+
+const ORIGIN = 260
+const SPAN = 262
+const CENTER = 264
+const CELL = 266
+const SCALE = 268
+const PATCHES = 269
+const REFERENCE = 272
+const BEFORE = 434
+const VELOCITY = 596
+const PREDICTED = 758
+const PRIOR = 920
+const POSSIBLE = 1082
+// One row of an equation: which unknowns it has and how much of each.
+const IDS = 1163
+const COEFFICIENTS = 1171
+const PLANE = 1179
+const NORMAL = 1190
+const RIGHT = 7751
+// Matches of 4 words: patch, target, quality.
+const MATCHES = 7913
+const ERRORS = 9449
+const SORTED = 9833
+const SAMPLES = 10217
+// Patches of 96 words: 0-1 position, 2-4 corners of its triangle, 5-7 their weights,
+// 8 contrast, 9-89 pixels with zero mean and unit norm.
+const PATCH = 10460
+const PATCH_WORDS = 96
+const IMAGE = 47324
+
+const WIDEST = 81
+const COLUMNS = 24
+const ROWS = 16
+const PIXELS = 81
+
+struct Pt {
+    x: f64
+    y: f64
+}
+
+// The three vertices that hold a point, and their weights.
+struct Row {
+    a: u64
+    b: u64
+    c: u64
+    u: f64
+    v: f64
+    w: f64
+}
+
+// ---- Results ----
+
+fn status(t: u64[]) -> Status { return Status(t[STATUS]) }
+fn reason(t: u64[]) -> Reason { return Reason(t[REASON]) }
+// The number of the latest frame, from 0.
+fn frame(t: u64[]) -> u64 {
+    if t[FRAMES] == 0 { return 0 }
+    return t[FRAMES] - 1
+}
+fn matches(t: u64[]) -> u64 { return t[MATCHED] }
+fn inliers(t: u64[]) -> u64 { return t[INLIERS] }
+// From 0 to 1, the part of the patches that agree.
+fn support(t: u64[]) -> f64 { return fromBits(t[SUPPORT]) }
+// The smallest triangle, as a part of its size in the first frame. 0 when lost.
+fn smallest(t: u64[]) -> f64 { return fromBits(t[AREA_AT]) }
+// Vertices run from left to right and then down, in pixel centres. Zeros when lost.
+fn vertex(t: u64[], i: u64) -> Pt { return spotAt(t, VERTEX + 2 * i) }
+// From 0 to 1, how much of the surface around a vertex was seen.
+fn confidence(t: u64[], i: u64) -> f64 { return fromBits(t[CONFIDENCE + i]) }
+
+// ---- Small things ----
+
+fn finite(x: f64) -> bool { return x - x == 0.0 }
+
+fn spotAt(t: u64[], at: u64) -> Pt { return Pt(fromBits(t[at]), fromBits(t[at + 1])) }
+
+fn putSpot(mut t: u64[], at: u64, x: f64, y: f64) {
+    t[at] = floatBits(x)
+    t[at + 1] = floatBits(y)
+}
+
+fn copyWords(mut t: u64[], to: u64, from: u64, count: u64) {
+    for i in 0..count { t[to + i] = t[from + i] }
+}
+
+fn fits(width: u64, height: u64, r: track2d.Region) -> bool {
+    if width > 8192 || height > 8192 || width * height > 16777216 || r.x >= width || r.y >= height { return false }
+    return r.width < width - r.x && r.height < height - r.y
+}
+
+// Opens a tracker for frames of a fixed size, at most 8192 pixels a side and 2^24 pixels.
+// The region goes from the centre of pixel (x, y) to that of (x + width, y + height), both
+// inside the frame, and is 128 pixels or more on each side. `axis` is 5 or 9 vertices.
+// The result is empty for anything else.
+fn open(width: u64, height: u64, region: track2d.Region, axis: u64) -> u64[] {
+    if !fits(width, height, region) || region.width < 128 || region.height < 128 || (axis != 5 && axis != 9) { return array(0) }
+    t = array(IMAGE + width * height)
+    t[0] = width
+    t[1] = height
+    t[AXIS] = axis
+    t[VERTICES] = axis * axis
+    w = f64(region.width)
+    h = f64(region.height)
+    x = f64(region.x)
+    y = f64(region.y)
+    putSpot(mut t, ORIGIN, x, y)
+    putSpot(mut t, SPAN, w, h)
+    putSpot(mut t, CENTER, x + w * 0.5, y + h * 0.5)
+    putSpot(mut t, CELL, w / f64(axis - 1), h / f64(axis - 1))
+    t[SCALE] = floatBits(num.max(w, h) * 0.5)
+    for i in 0..axis * axis {
+        putSpot(mut t, REFERENCE + 2 * i, x + f64(i % axis) * (w / f64(axis - 1)), y + f64(i / axis) * (h / f64(axis - 1)))
+    }
+    copyWords(mut t, BEFORE, REFERENCE, 2 * axis * axis)
+    return move t
+}
+
+// A point holds on to three vertices and not to the four of its cell.
+fn rowOf(t: u64[], x: f64, y: f64) -> Row {
+    u = (x - fromBits(t[ORIGIN])) / fromBits(t[CELL])
+    v = (y - fromBits(t[ORIGIN + 1])) / fromBits(t[CELL + 1])
+    column = u64(u)
+    row = u64(v)
+    u = u - f64(column)
+    v = v - f64(row)
+    corner = row * t[AXIS] + column
+    far = corner + t[AXIS] + 1
+    if u >= v { return Row(corner, corner + 1, far, 1.0 - u, u - v, v) }
+    return Row(corner, far, corner + t[AXIS], 1.0 - v, u, v - u)
+}
+
+fn patchRow(t: u64[], patch: u64) -> Row {
+    return Row(t[patch + 2], t[patch + 3], t[patch + 4], fromBits(t[patch + 5]), fromBits(t[patch + 6]), fromBits(t[patch + 7]))
+}
+
+// Where a grid at word `at` takes the point.
+fn placed(t: u64[], r: Row, at: u64) -> Pt {
+    a = at + 2 * r.a
+    b = at + 2 * r.b
+    c = at + 2 * r.c
+    return Pt(fromBits(t[a]) * r.u + fromBits(t[b]) * r.v + fromBits(t[c]) * r.w,
+        fromBits(t[a + 1]) * r.u + fromBits(t[b + 1]) * r.v + fromBits(t[c + 1]) * r.w)
+}
+
+// The smallest triangle of a grid as a part of its first size. Negative when one is folded.
+fn smallestArea(t: u64[], at: u64) -> f64 {
+    axis = t[AXIS]
+    whole = fromBits(t[CELL]) * fromBits(t[CELL + 1])
+    low = fromBits(0x7FF0000000000000)
+    for y in 0..axis - 1 {
+        for x in 0..axis - 1 {
+            i = at + 2 * (y * axis + x)
+            p = spotAt(t, i)
+            far = spotAt(t, i + 2 * axis + 2)
+            right = spotAt(t, i + 2)
+            down = spotAt(t, i + 2 * axis)
+            dx = far.x - p.x
+            dy = far.y - p.y
+            a = ((right.x - p.x) * dy - (right.y - p.y) * dx) / whole
+            b = (dx * (down.y - p.y) - dy * (down.x - p.x)) / whole
+            if !finite(a) || !finite(b) { return -1.0 }
+            low = num.min(low, num.min(a, b))
+        }
+    }
+    return low
+}
+
+// ---- Least squares ----
+
+// Adds the row at IDS and COEFFICIENTS with a weight. Both coordinates share the matrix.
+fn constrain(mut t: u64[], count: u64, weight: f64, x: f64, y: f64) {
+    for j in 0..count {
+        k = t[IDS + j]
+        r = weight * fromBits(t[COEFFICIENTS + j])
+        t[RIGHT + 2 * k] = floatBits(fromBits(t[RIGHT + 2 * k]) + x * r)
+        t[RIGHT + 2 * k + 1] = floatBits(fromBits(t[RIGHT + 2 * k + 1]) + y * r)
+        for i in 0..count {
+            at = NORMAL + k * WIDEST + t[IDS + i]
+            t[at] = floatBits(fromBits(t[at]) + r * fromBits(t[COEFFICIENTS + i]))
+        }
+    }
+}
+
+fn clearEquations(mut t: u64[]) {
+    for i in NORMAL..RIGHT + 2 * WIDEST { t[i] = 0 }
+}
+
+// Factors the matrix once and solves for both coordinates, in place at RIGHT.
+fn solve(mut t: u64[], n: u64) -> bool {
+    for i in 0..n {
+        row = NORMAL + i * WIDEST
+        for j in 0..i + 1 {
+            other = NORMAL + j * WIDEST
+            v = fromBits(t[row + j])
+            for k in 0..j { v = v - fromBits(t[row + k]) * fromBits(t[other + k]) }
+            if i == j {
+                if !(v > 1.0e-11) || !finite(v) { return false }
+                t[row + i] = floatBits(sqrt(v))
+            } else {
+                t[row + j] = floatBits(v / fromBits(t[other + j]))
+            }
+        }
+        p = spotAt(t, RIGHT + 2 * i)
+        x = p.x
+        y = p.y
+        for j in 0..i {
+            f = fromBits(t[row + j])
+            x = x - fromBits(t[RIGHT + 2 * j]) * f
+            y = y - fromBits(t[RIGHT + 2 * j + 1]) * f
+        }
+        k = 1.0 / fromBits(t[row + i])
+        putSpot(mut t, RIGHT + 2 * i, x * k, y * k)
+    }
+    for back in 0..n {
+        i = n - 1 - back
+        p = spotAt(t, RIGHT + 2 * i)
+        x = p.x
+        y = p.y
+        for j in i + 1..n {
+            f = fromBits(t[NORMAL + j * WIDEST + i])
+            x = x - fromBits(t[RIGHT + 2 * j]) * f
+            y = y - fromBits(t[RIGHT + 2 * j + 1]) * f
+        }
+        k = 1.0 / fromBits(t[NORMAL + i * WIDEST + i])
+        if !finite(x * k) || !finite(y * k) { return false }
+        putSpot(mut t, RIGHT + 2 * i, x * k, y * k)
+    }
+    return true
+}
+
+// Sorts `n` numbers from word `at` on.
+fn order(mut t: u64[], at: u64, n: u64) {
+    for i in 1..n {
+        held = t[at + i]
+        v = fromBits(held)
+        j = i
+        while j > 0 && v < fromBits(t[at + j - 1]) {
+            t[at + j] = t[at + j - 1]
+            j = j - 1
+        }
+        t[at + j] = held
+    }
+}
+
+// ---- Fit ----
+
+fn unitOf(t: u64[], p: Pt) -> Pt {
+    k = 1.0 / fromBits(t[SCALE])
+    return Pt((p.x - fromBits(t[CENTER])) * k, (p.y - fromBits(t[CENTER + 1])) * k)
+}
+
+struct Seen {
+    x: f64
+    y: f64
+    ok: bool
+}
+
+fn project(t: u64[], p: Pt, least: f64) -> Seen {
+    d = 1.0 + fromBits(t[PLANE + 6]) * p.x + fromBits(t[PLANE + 7]) * p.y
+    if !(d > least) { return Seen(0.0, 0.0, false) }
+    x = (fromBits(t[PLANE]) * p.x + fromBits(t[PLANE + 1]) * p.y + fromBits(t[PLANE + 2])) / d
+    y = (fromBits(t[PLANE + 3]) * p.x + fromBits(t[PLANE + 4]) * p.y + fromBits(t[PLANE + 5])) / d
+    return Seen(x, y, finite(x) && finite(y))
+}
+
+fn setRow(mut t: u64[], low: u64, x: f64, y: f64, target: f64) {
+    for i in 0..8 {
+        t[IDS + i] = i
+        t[COEFFICIENTS + i] = 0
+    }
+    t[COEFFICIENTS + low] = floatBits(x)
+    t[COEFFICIENTS + low + 1] = floatBits(y)
+    t[COEFFICIENTS + low + 2] = floatBits(1.0)
+    t[COEFFICIENTS + 6] = floatBits(0.0 - x * target)
+    t[COEFFICIENTS + 7] = floatBits(0.0 - y * target)
+}
+
+// The best plane, as the grid at PRIOR. Errors of the round before weaken a match. Refuses
+// a horizon that comes close to the region.
+fn planarPrior(mut t: u64[], count: u64) -> bool {
+    scale = fromBits(t[SCALE])
+    for i in 0..count { t[ERRORS + i] = 0 }
+    cutoff = 3.5
+    for pass in 0..5 {
+        clearEquations(mut t)
+        for i in 0..count {
+            m = MATCHES + 4 * i
+            a = unitOf(t, spotAt(t, t[m]))
+            b = unitOf(t, spotAt(t, m + 1))
+            ratio = fromBits(t[ERRORS + i]) / cutoff
+            weight = fromBits(t[m + 3]) / (1.0 + ratio * ratio)
+            setRow(mut t, 0, a.x, a.y, b.x)
+            constrain(mut t, 8, weight, b.x, 0.0)
+            setRow(mut t, 3, a.x, a.y, b.y)
+            constrain(mut t, 8, weight, b.y, 0.0)
+        }
+        if !solve(mut t, 8) { return false }
+        for j in 0..8 { t[PLANE + j] = t[RIGHT + 2 * j] }
+        if pass < 4 {
+            for i in 0..count {
+                m = MATCHES + 4 * i
+                p = project(t, unitOf(t, spotAt(t, t[m])), 0.0)
+                if !p.ok { return false }
+                b = unitOf(t, spotAt(t, m + 1))
+                e = sqrt((p.x - b.x) * (p.x - b.x) + (p.y - b.y) * (p.y - b.y)) * scale
+                if !finite(e) { return false }
+                t[ERRORS + i] = floatBits(e)
+                t[SORTED + i] = floatBits(e)
+            }
+            order(mut t, SORTED, count)
+            cutoff = num.max(3.5, fromBits(t[SORTED + count / 2]) * 2.3)
+        }
+    }
+    for i in 0..t[VERTICES] {
+        p = project(t, unitOf(t, spotAt(t, REFERENCE + 2 * i)), 0.2)
+        if !p.ok { return false }
+        putSpot(mut t, PRIOR + 2 * i, fromBits(t[CENTER]) + p.x * scale, fromBits(t[CENTER + 1]) + p.y * scale)
+    }
+    return true
+}
+
+fn along(mut t: u64[], j: u64, id: u64, k: f64) {
+    t[IDS + j] = id
+    t[COEFFICIENTS + j] = floatBits(k)
+}
+
+// The offsets from the plane resist stretch, bending and twist. The predicted place only
+// counts where matches are missing.
+fn regularize(mut t: u64[], predicted: bool, density: f64) {
+    n = t[AXIS]
+    for i in 0..t[VERTICES] {
+        x = i % n
+        y = i / n
+        at = NORMAL + i * WIDEST + i
+        if predicted {
+            missing = 1.0 - num.clamp01(fromBits(t[at]) / (0.28 * density))
+            weight = density * (0.007 + 0.19 * missing * missing)
+            t[at] = floatBits(fromBits(t[at]) + weight)
+            p = spotAt(t, PREDICTED + 2 * i)
+            q = spotAt(t, PRIOR + 2 * i)
+            r = spotAt(t, RIGHT + 2 * i)
+            putSpot(mut t, RIGHT + 2 * i, r.x + (p.x - q.x) * weight, r.y + (p.y - q.y) * weight)
+        }
+        t[at] = floatBits(fromBits(t[at]) + density * 0.002)
+        for direction in 0..2 {
+            step = 1
+            position = x
+            if direction == 1 {
+                step = n
+                position = y
+            }
+            if position + 1 < n {
+                along(mut t, 0, i, 1.0)
+                along(mut t, 1, i + step, -1.0)
+                constrain(mut t, 2, 0.008 * density, 0.0, 0.0)
+            }
+            if position + 2 < n {
+                along(mut t, 0, i, 1.0)
+                along(mut t, 1, i + step, -2.0)
+                along(mut t, 2, i + 2 * step, 1.0)
+                constrain(mut t, 3, 0.016 * density, 0.0, 0.0)
+            }
+        }
+        if x + 1 < n && y + 1 < n {
+            along(mut t, 0, i, 1.0)
+            along(mut t, 1, i + 1, -1.0)
+            along(mut t, 2, i + n, -1.0)
+            along(mut t, 3, i + n + 1, 1.0)
+            constrain(mut t, 4, 0.018 * density, 0.0, 0.0)
+        }
+    }
+}
+
+// Adds a weight to every vertex near a point.
+fn spread(mut t: u64[], x: f64, y: f64, to: u64, weight: f64) {
+    for i in 0..t[VERTICES] {
+        u = (x - fromBits(t[REFERENCE + 2 * i])) / fromBits(t[CELL])
+        v = (y - fromBits(t[REFERENCE + 2 * i + 1])) / fromBits(t[CELL + 1])
+        k = 1.0 - (u * u + v * v) / 1.9
+        if k > 0.0 { t[to + i] = floatBits(fromBits(t[to + i]) + weight * k * k) }
+    }
+}
+
+// Compares what was found around each vertex with the patches that the first frame had
+// there. Places in between are no evidence.
+fn supported(mut t: u64[], density: f64) -> bool {
+    count = t[VERTICES]
+    for i in 0..count { t[POSSIBLE + i] = 0 }
+    for i in 0..t[PATCHES] {
+        at = PATCH + i * PATCH_WORDS
+        spread(mut t, fromBits(t[at]), fromBits(t[at + 1]), POSSIBLE, 1.0)
+    }
+    sum = 0.0
+    used = 0
+    for i in 0..t[MATCHED] {
+        m = MATCHES + 4 * i
+        p = placed(t, patchRow(t, t[m]), VERTEX)
+        dx = p.x - fromBits(t[m + 1])
+        dy = p.y - fromBits(t[m + 2])
+        error = sqrt(dx * dx + dy * dy)
+        if !(error > 3.5) {
+            used = used + 1
+            weight = fromBits(t[m + 3]) / (1.0 + error * error / 8.0)
+            spread(mut t, fromBits(t[t[m]]), fromBits(t[t[m] + 1]), CONFIDENCE, weight)
+            sum = sum + weight
+        }
+    }
+    sum = sum / f64(t[PATCHES])
+    t[INLIERS] = used
+    t[SUPPORT] = floatBits(sum)
+    strong = 0
+    for i in 0..count {
+        c = num.clamp01(fromBits(t[CONFIDENCE + i]) / num.max(fromBits(t[POSSIBLE + i]), 0.21 * density))
+        t[CONFIDENCE + i] = floatBits(c)
+        if c >= 0.28 { strong = strong + 1 }
+    }
+    return sum >= 0.30 && used >= 18 && f64(strong) >= f64(count) * 0.41
+}
+
+fn cutoffOf(pass: u64) -> f64 {
+    if pass == 1 { return 5.0 }
+    if pass == 2 { return 3.0 }
+    return 2.1
+}
+
+fn fit(mut t: u64[], predicted: bool) -> Reason {
+    found = t[MATCHED]
+    if found < 18 || f64(found) < f64(t[PATCHES]) * 0.32 { return Reason.WeakSupport }
+    if !planarPrior(mut t, found) { return Reason.PlanarDegenerate }
+    if smallestArea(t, PRIOR) < 0.12 { return Reason.PlanarFold }
+    cells = (t[AXIS] - 1) * (t[AXIS] - 1)
+    density = f64(t[PATCHES]) / f64(cells)
+    for pass in 0..4 {
+        clearEquations(mut t)
+        for i in 0..found {
+            m = MATCHES + 4 * i
+            r = patchRow(t, t[m])
+            target = spotAt(t, m + 1)
+            weight = fromBits(t[m + 3])
+            if pass > 0 {
+                p = placed(t, r, VERTEX)
+                cut = cutoffOf(pass)
+                r2 = (p.x - target.x) * (p.x - target.x) + (p.y - target.y) * (p.y - target.y)
+                weight = weight * (1.0 / (1.0 + r2 / (cut * cut)))
+            }
+            along(mut t, 0, r.a, r.u)
+            along(mut t, 1, r.b, r.v)
+            along(mut t, 2, r.c, r.w)
+            q = placed(t, r, PRIOR)
+            constrain(mut t, 3, weight, target.x - q.x, target.y - q.y)
+        }
+        regularize(mut t, predicted && pass > 0, density)
+        if !solve(mut t, t[VERTICES]) { return Reason.Singular }
+        for i in 0..t[VERTICES] {
+            p = spotAt(t, PRIOR + 2 * i)
+            d = spotAt(t, RIGHT + 2 * i)
+            putSpot(mut t, VERTEX + 2 * i, p.x + d.x, p.y + d.y)
+        }
+        // The first round counts too. Later ones could take a real fold for wrong matches.
+        area = smallestArea(t, VERTEX)
+        t[AREA_AT] = floatBits(area)
+        if area < 0.14 { return Reason.Fold }
+    }
+    if supported(mut t, density) { return Reason.None }
+    return Reason.WeakSupport
+}
+
+// ---- Pictures ----
+
+fn smooth(mut t: u64[], gray: u8[]) {
+    w = t[0]
+    if w < 3 || t[1] < 3 { return }
+    for y in 1..t[1] - 1 {
+        for k in y * w + 1..y * w + w - 1 {
+            sum = 4 * gray[k] + 2 * (gray[k - 1] + gray[k + 1] + gray[k - w] + gray[k + w]) + gray[k - w - 1] + gray[k - w + 1] + gray[k + w - 1] + gray[k + w + 1]
+            t[IMAGE + k] = floatBits(f64(sum) * 0.0625)
+        }
+    }
+}
+
+// The smaller eigenvalue of the gradients, which prefers corners to edges.
+fn corner(t: u64[], x: u64, y: u64) -> f64 {
+    w = t[0]
+    a = 0.0
+    b = 0.0
+    c = 0.0
+    for j in 0..9 {
+        for i in 0..9 {
+            k = IMAGE + (y + 2 * j - 8) * w + x + 2 * i - 8
+            dx = fromBits(t[k + 1]) - fromBits(t[k - 1])
+            dy = fromBits(t[k + w]) - fromBits(t[k - w])
+            a = a + dx * dx
+            b = b + dy * dy
+            c = c + dx * dy
+        }
+    }
+    return 0.5 * (a + b - sqrt((a - b) * (a - b) + 4.0 * c * c)) / 81.0
+}
+
+// Keeps the pixels around a point of the first frame, 2.5 pixels apart.
+fn makePatch(mut t: u64[], at: u64, px: f64, py: f64) -> bool {
+    w = t[0]
+    r = rowOf(t, px, py)
+    putSpot(mut t, at, px, py)
+    t[at + 2] = r.a
+    t[at + 3] = r.b
+    t[at + 4] = r.c
+    t[at + 5] = floatBits(r.u)
+    t[at + 6] = floatBits(r.v)
+    t[at + 7] = floatBits(r.w)
+    sum = 0.0
+    squares = 0.0
+    for k in 0..PIXELS {
+        x = px + (f64(k % 9) - 4.0) * 2.5
+        y = py + (f64(k / 9) - 4.0) * 2.5
+        i = u64(x)
+        j = u64(y)
+        u = x - f64(i)
+        v = y - f64(j)
+        a = IMAGE + j * w + i
+        value = (fromBits(t[a]) * (1.0 - u) + u * fromBits(t[a + 1])) * (1.0 - v) + (fromBits(t[a + w]) * (1.0 - u) + u * fromBits(t[a + w + 1])) * v
+        t[at + 9 + k] = floatBits(value)
+        sum = sum + value
+        squares = squares + value * value
+    }
+    norm = sqrt(num.max(0.0, squares - sum * sum / 81.0))
+    contrast = norm / 9.0
+    t[at + 8] = floatBits(contrast)
+    if contrast < 2.35 { return false }
+    for k in at + 9..at + 9 + PIXELS { t[k] = floatBits((fromBits(t[k]) - sum / 81.0) / norm) }
+    return true
+}
+
+// One patch in each bucket. The border of 12 pixels covers its radius of 10, the pixel
+// beside it and the filter, even at the edge of the frame.
+fn seed(mut t: u64[]) {
+    span = spotAt(t, SPAN)
+    nx = u64(span.x) / 13
+    ny = u64(span.y) / 13
+    if nx > COLUMNS { nx = COLUMNS }
+    if ny > ROWS { ny = ROWS }
+    bw = (span.x - 24.0) / f64(nx)
+    bh = (span.y - 24.0) / f64(ny)
+    count = 0
+    for j in 0..ny {
+        for i in 0..nx {
+            best = 0.75
+            bx = 0
+            by = 0
+            for k in 0..25 {
+                px = u64(num.round(fromBits(t[ORIGIN]) + 12.0 + (f64(i) + 0.1 + f64(k % 5) * 0.2) * bw))
+                py = u64(num.round(fromBits(t[ORIGIN + 1]) + 12.0 + (f64(j) + 0.1 + f64(k / 5) * 0.2) * bh))
+                score = corner(t, px, py)
+                if score > best {
+                    best = score
+                    bx = px
+                    by = py
+                }
+            }
+            if best > 0.75 {
+                if makePatch(mut t, PATCH + count * PATCH_WORDS, f64(bx), f64(by)) { count = count + 1 }
+            }
+        }
+    }
+    t[PATCHES] = count
+}
+
+// ---- Matching ----
+
+// Correlation of a patch with the picture, moved by whole pixels from SAMPLES. A strong
+// change of contrast gives -2.
+fn correlate(t: u64[], patch: u64, dx: i64, dy: i64) -> f64 {
+    w = t[0]
+    offset = u64(dy) * w + u64(dx)
+    sum = 0.0
+    squares = 0.0
+    dot = 0.0
+    s = SAMPLES
+    for i in patch + 9..patch + 9 + PIXELS {
+        a = t[s] + offset
+        u = fromBits(t[s + 1])
+        p = fromBits(t[a])
+        q = fromBits(t[a + w])
+        top = p + (fromBits(t[a + 1]) - p) * u
+        low = q + (fromBits(t[a + w + 1]) - q) * u
+        value = top + (low - top) * fromBits(t[s + 2])
+        sum = sum + value
+        squares = squares + value * value
+        dot = dot + value * fromBits(t[i])
+        s = s + 3
+    }
+    energy = squares - sum * sum / 81.0
+    contrast = fromBits(t[patch + 8])
+    variance = contrast * contrast
+    if energy < 81.0 * num.max(1.25, variance * 0.13) || energy > 81.0 * variance * 6.25 { return -2.0 }
+    return dot / sqrt(energy)
+}
+
+fn subpixel(left: f64, peak: f64, right: f64) -> f64 {
+    d = 2.0 * peak - left - right
+    if d < 1.0e-5 || left < -1.1 || right < -1.1 { return 0.0 }
+    return num.min(0.65, num.max(-0.65, 0.5 * (right - left) / d))
+}
+
+// Finds a patch near the predicted grid and writes a match at word `to`.
+fn matchPatch(mut t: u64[], patch: u64, to: u64) -> bool {
+    lost = t[MISSED] > 0
+    r = patchRow(t, patch)
+    origin = placed(t, r, PREDICTED)
+    a = placed(t, r, BEFORE)
+    // A difference over 1/8 pixel turns the 2.5 pixels between samples with the surface.
+    px = fromBits(t[patch])
+    py = fromBits(t[patch + 1])
+    ax = placed(t, rowOf(t, px + 0.125, py), BEFORE)
+    ay = placed(t, rowOf(t, px, py + 0.125), BEFORE)
+    exx = (ax.x - a.x) * 20.0
+    exy = (ax.y - a.y) * 20.0
+    eyx = (ay.x - a.x) * 20.0
+    eyy = (ay.y - a.y) * 20.0
+    radius = i64(6)
+    penalty = 0.0018
+    if lost {
+        radius = i64(14)
+        penalty = 0.00035
+    }
+    pad = f64(radius) + 3.0
+    for k in 0..PIXELS {
+        i = f64(k % 9) - 4.0
+        j = f64(k / 9) - 4.0
+        x = origin.x + exx * i + eyx * j
+        y = origin.y + exy * i + eyy * j
+        if !(x > pad && y > pad && x < f64(t[0]) - pad - 1.0 && y < f64(t[1]) - pad - 1.0) { return false }
+        s = SAMPLES + 3 * k
+        t[s] = IMAGE + u64(y) * t[0] + u64(x)
+        t[s + 1] = floatBits(x - f64(u64(x)))
+        t[s + 2] = floatBits(y - f64(u64(y)))
+    }
+    cx = i64(0)
+    cy = i64(0)
+    peak = -3.0
+    y = i64(0) - radius
+    while y <= radius {
+        x = i64(0) - radius
+        while x <= radius {
+            score = correlate(t, patch, x, y) - penalty * f64(x * x + y * y)
+            if score > peak {
+                peak = score
+                cx = x
+                cy = y
+            }
+            x = x + 2
+        }
+        y = y + 2
+    }
+    bx = cx
+    by = cy
+    best = -3.0
+    for k in 0..9 {
+        x = cx + i64(k % 3) - 1
+        y = cy + i64(k / 3) - 1
+        score = correlate(t, patch, x, y)
+        if score > best {
+            best = score
+            bx = x
+            by = y
+        }
+    }
+    if best < 0.67 { return false }
+    dx = subpixel(correlate(t, patch, bx - 1, by), best, correlate(t, patch, bx + 1, by))
+    dy = subpixel(correlate(t, patch, bx, by - 1), best, correlate(t, patch, bx, by + 1))
+    quality = num.clamp01((best - 0.65) / 0.29)
+    t[to] = patch
+    putSpot(mut t, to + 1, origin.x + f64(bx) + dx, origin.y + f64(by) + dy)
+    t[to + 3] = floatBits(quality * quality)
+    return true
+}
+
+// ---- Frames ----
+
+fn follow(mut t: u64[]) -> Reason {
+    count = t[VERTICES]
+    ahead = num.min(4.0, f64(t[MISSED] + 1))
+    for i in 0..2 * count { t[PREDICTED + i] = floatBits(fromBits(t[BEFORE + i]) + fromBits(t[VELOCITY + i]) * ahead) }
+    found = 0
+    for i in 0..t[PATCHES] {
+        if matchPatch(mut t, PATCH + i * PATCH_WORDS, MATCHES + 4 * found) { found = found + 1 }
+    }
+    t[MATCHED] = found
+    why = fit(mut t, t[MISSED] == 0)
+    if why != Reason.None { return why }
+    // Only an accepted surface changes where the next one is searched.
+    for i in 0..count {
+        p = spotAt(t, VERTEX + 2 * i)
+        q = spotAt(t, BEFORE + 2 * i)
+        v = spotAt(t, VELOCITY + 2 * i)
+        k = 1.0 / f64(t[MISSED] + 1)
+        vx = v.x * 0.22 + (p.x - q.x) * k * 0.78
+        vy = v.y * 0.22 + (p.y - q.y) * k * 0.78
+        if fromBits(t[CONFIDENCE + i]) < 0.15 {
+            vx = vx * 0.84
+            vy = vy * 0.84
+        }
+        speed = sqrt(vx * vx + vy * vy)
+        if speed > 9.0 {
+            vx = vx * (9.0 / speed)
+            vy = vy * (9.0 / speed)
+        }
+        putSpot(mut t, VELOCITY + 2 * i, vx, vy)
+    }
+    copyWords(mut t, BEFORE, VERTEX, 2 * count)
+    return Reason.None
+}
+
+// Ends a frame: a lost one shows no surface. Also for packages/mediacylinder.
+fn conclude(mut t: u64[], why: Reason) -> Status {
+    first = t[FRAMES] == 0
+    t[FRAMES] = t[FRAMES] + 1
+    t[REASON] = u64(why)
+    if why != Reason.None {
+        for i in VERTEX..RESULT { t[i] = 0 }
+        t[AREA_AT] = 0
+        t[STATUS] = u64(Status.Lost)
+        return Status.Lost
+    }
+    now = Status.Tracked
+    if first { now = Status.Reference }
+    t[STATUS] = u64(now)
+    return now
+}
+
+// Shows the first grid with full confidence.
+fn showReference(mut t: u64[], from: u64) {
+    copyWords(mut t, VERTEX, from, 2 * t[VERTICES])
+    for i in 0..t[VERTICES] { t[CONFIDENCE + i] = floatBits(1.0) }
+    t[SUPPORT] = floatBits(1.0)
+    t[AREA_AT] = floatBits(1.0)
+}
+
+fn begin(mut t: u64[]) {
+    t[MATCHED] = 0
+    t[INLIERS] = 0
+    t[SUPPORT] = 0
+    for i in CONFIDENCE..RESULT { t[i] = 0 }
+}
+
+// Takes the next frame, width times height grey bytes from the top, and at most 10,000 of
+// them. The first gives the reference, or loses the tracker for good when it has too little
+// texture. A later loss is searched for in the frames after it.
+fn advance(mut t: u64[], gray: u8[]) -> Status {
+    if t.len < IMAGE { return Status.Invalid }
+    if t[FRAMES] >= 10000 || gray.len != t[0] * t[1] { return Status.Invalid }
+    begin(mut t)
+    smooth(mut t, gray)
+    why = Reason.None
+    if t[FRAMES] == 0 { seed(mut t) }
+    if t[PATCHES] < 32 {
+        why = Reason.Texture
+    } else if t[FRAMES] == 0 {
+        showReference(mut t, REFERENCE)
+    } else {
+        why = follow(mut t)
+    }
+    if why == Reason.None { t[MISSED] = 0 } else { t[MISSED] = t[MISSED] + 1 }
+    return conclude(mut t, why)
+}

@@ -1,0 +1,1049 @@
+// Sources of light for scenes from packages/worldwide. Ports the lights of
+// src/linux/trace/light.c, aperture.h, transport.h and scene.c, and their Blood
+// side in scene/scene3d_lights.blood, scene/photography.blood and
+// geometry/mesh/point3d.blood. Domes are in packages/lightdome.
+//
+// Functions that make a light take a draft, write a record and return its
+// number, which the functions that change a light take:
+//
+//   key = light.area(mut d, from, at, up, 2.0, 1.0, flux)
+//   light.oneSided(mut d, key)
+//
+// A record has `size` words. The World keeps them from its word 17 on, and word
+// 18 is their number. Lights are no triangles, so rays meet them in `nearest`.
+import color
+import lightstar
+import lighttree
+import material
+import num
+import texture
+import tracemap
+import vec
+import worldwide
+
+// A softbox shows in the picture. A studio light, a silk and a spot do not,
+// but reflections see them. Diffusers and silks fade out to their edges.
+// A star is a ball in the scene, with an atmosphere of packages/lightstar.
+enum Kind { Softbox, Studio, Diffuser, Silk, Spot, Sun, Point, Star }
+
+const size = 48
+const kindAt = 0        // Whole.
+const maskAt = 1        // Whole: rays that meet the source, 1 camera, 2 shadow, 4 others.
+const groupAt = 2       // Whole: 0 to 7.
+const ignoreAt = 3      // Whole: a shadow group that this light shines through.
+const centerAt = 4
+const uAt = 7           // Full edges. A point or a sun has unit axes here.
+const vAt = 10
+const axisAt = 13       // Unit. Where the light goes.
+const powerAt = 16      // Radiance, the intensity of a point, the irradiance of a sun.
+const areaAt = 19
+const innerAt = 20      // Cosine of the inner angle of a cone, or of a sun's disk.
+const outerAt = 21      // Cosine of the outer angle. -1 for a point without a cone.
+const doorUAt = 22      // Half widths of the barn doors at a distance of one.
+const doorVAt = 23
+const softAt = 24       // Added to the squared distance of a point.
+const radiusAt = 25     // Of the ball around a point.
+const mapAt = 26        // Whole: a gobo, or the profile of a point.
+const glossAt = 27      // Share in highlights, 0 to 1.
+const scatterAt = 28    // Share in fog and smoke.
+const frontAt = 29      // Whole: 1 shines from its front only.
+const photonsAt = 30    // Whole: 1 throws photons for caustics.
+const dualUAt = 32      // A point's place in the panel from its offset.
+const dualVAt = 35
+const wideAt = 38
+const highAt = 39
+
+// ---- scene3d_lights.blood: making lights ----
+
+fn put(mut v: vector, at: u64, x: u64) {
+    v[at] = x
+}
+
+fn write(mut v: vector, at: u64, x: vec.V3) {
+    v[at] = floatBits(x.x)
+    v[at + 1] = floatBits(x.y)
+    v[at + 2] = floatBits(x.z)
+}
+
+fn wordsOf(v: vector) -> u64 {
+    return v.len
+}
+
+fn start(mut d: vectors, id: u64) -> u64 {
+    if id * size >= wordsOf(d[worldwide.lightRow]) { fail("light: there is no light " + text(id)) }
+    return id * size
+}
+
+fn make(mut d: vectors, kind: Kind, center: vec.V3, u: vec.V3, v: vec.V3, axis: vec.V3, power: vec.V3) -> u64 {
+    if !(power.x >= 0.0 && power.y >= 0.0 && power.z >= 0.0) { fail("light: a light cannot take light away") }
+    r = array(size)
+    r[kindAt] = u64(kind)
+    vec.store(mut r, centerAt, center)
+    vec.store(mut r, uAt, u)
+    vec.store(mut r, vAt, v)
+    vec.store(mut r, axisAt, axis)
+    vec.store(mut r, powerAt, power)
+    n = vec.cross(u, v)
+    r[areaAt] = floatBits(vec.length(n))
+    r[innerAt] = floatBits(1.0)
+    r[outerAt] = floatBits(-1.0)
+    r[glossAt] = floatBits(1.0)
+    if kind == Kind.Softbox || kind == Kind.Sun { r[scatterAt] = floatBits(1.0) }
+    r[wideAt] = floatBits(vec.length(u))
+    r[highAt] = floatBits(vec.length(v))
+    nn = vec.dot(n, n)
+    if nn > 0.0 {
+        vec.store(mut r, dualUAt, vec.mul(vec.cross(v, n), 1.0 / nn))
+        vec.store(mut r, dualVAt, vec.mul(vec.cross(n, u), 1.0 / nn))
+    }
+    id = wordsOf(d[worldwide.lightRow]) / size
+    copy(mut d[worldwide.lightRow], r)
+    return id
+}
+
+fn copy(mut v: vector, r: u64[]) {
+    for i in 0..r.len { push(mut v, r[i]) }
+}
+
+// A rectangle with the edges u and v around its center. `power` is radiance,
+// not flux. It shines from both sides.
+fn panel(mut d: vectors, kind: Kind, center: vec.V3, u: vec.V3, v: vec.V3, power: vec.V3) -> u64 {
+    mask = 6
+    match kind {
+        Softbox { mask = 7 }
+        Diffuser { mask = 7 }
+        Studio {}
+        Silk {}
+        Spot { fail("light.panel makes no spots. Use light.spot") }
+        Sun { fail("light.panel makes no suns. Use light.sun") }
+        Point { fail("light.panel makes no points. Use light.point") }
+        Star { fail("light.panel makes no stars. Use light.star") }
+    }
+    id = make(mut d, kind, center, u, v, vec.unit(vec.cross(u, v)), power)
+    put(mut d[worldwide.lightRow], id * size + maskAt, mask)
+    return id
+}
+
+// Radiance of a panel that sends `flux` out of each side.
+fn fluxToRadiance(flux: vec.V3, width: f64, height: f64) -> vec.V3 {
+    area = num.abs(width * height)
+    if area <= 1.0e-12 { return vec.V3(0.0, 0.0, 0.0) }
+    return vec.mul(flux, 1.0 / (num.pi() * area))
+}
+
+fn poleFor(z: vec.V3) -> vec.V3 {
+    if num.abs(z.y) > 0.999 { return vec.V3(0.0, 0.0, 1.0) }
+    return vec.V3(0.0, 1.0, 0.0)
+}
+
+// The axis across a panel that faces along `z`, level with `up`.
+fn acrossFor(up: vec.V3, z: vec.V3) -> vec.V3 {
+    x = vec.cross(up, z)
+    if vec.length(x) > 1.0e-6 { return vec.unit(x) }
+    return vec.unit(vec.cross(poleFor(z), z))
+}
+
+// A studio light that faces a target. `flux` leaves each working side.
+fn area(mut d: vectors, center: vec.V3, target: vec.V3, up: vec.V3, width: f64, height: f64, flux: vec.V3) -> u64 {
+    z = vec.unit(vec.sub(target, center))
+    x = acrossFor(up, z)
+    y = vec.cross(z, x)
+    return panel(mut d, Kind.Studio, center, vec.mul(x, width), vec.mul(y, height), fluxToRadiance(flux, width, height))
+}
+
+// The same with a soft edge. Its peak is four times the average.
+fn silk(mut d: vectors, center: vec.V3, target: vec.V3, up: vec.V3, width: f64, height: f64, flux: vec.V3) -> u64 {
+    z = vec.unit(vec.sub(target, center))
+    x = acrossFor(up, z)
+    y = vec.cross(z, x)
+    return panel(mut d, Kind.Silk, center, vec.mul(x, width), vec.mul(y, height), vec.mul(fluxToRadiance(flux, width, height), 4.0))
+}
+
+fn axisX(z: vec.V3, roll: f64) -> vec.V3 {
+    u = vec.unit(vec.cross(poleFor(z), z))
+    return vec.add(vec.mul(u, num.cos(roll)), vec.mul(vec.cross(z, u), num.sin(roll)))
+}
+
+// Angles are half angles in degrees. A door of zero is open.
+struct Beam {
+    width: f64
+    height: f64
+    inner: f64
+    outer: f64
+    doorU: f64
+    doorV: f64
+    roll: f64
+}
+
+fn beam(width: f64, height: f64, inner: f64, outer: f64) -> Beam {
+    return Beam(width, height, inner, outer, 0.0, 0.0, 0.0)
+}
+
+// A rectangular opening that shines in a cone. `power` is radiance.
+fn spot(mut d: vectors, center: vec.V3, aim: vec.V3, power: vec.V3, b: Beam) -> u64 {
+    if !(b.outer > 0.0 && b.outer < 90.0) { fail("light.spot needs an outer angle between 0 and 90 degrees") }
+    z = vec.unit(vec.sub(aim, center))
+    x = axisX(z, b.roll)
+    id = make(mut d, Kind.Spot, center, vec.mul(x, b.width), vec.mul(vec.cross(z, x), b.height), z, power)
+    at = id * size
+    put(mut d[worldwide.lightRow], at + maskAt, 6)
+    put(mut d[worldwide.lightRow], at + innerAt, floatBits(num.cos(b.inner * num.pi() / 180.0)))
+    put(mut d[worldwide.lightRow], at + outerAt, floatBits(num.cos(b.outer * num.pi() / 180.0)))
+    put(mut d[worldwide.lightRow], at + doorUAt, floatBits(b.doorU))
+    put(mut d[worldwide.lightRow], at + doorVAt, floatBits(b.doorV))
+    put(mut d[worldwide.lightRow], at + scatterAt, floatBits(1.0))
+    return id
+}
+
+// The radiance with which a spot gives this irradiance where it aims.
+fn radianceAtAim(center: vec.V3, aim: vec.V3, width: f64, height: f64, irradiance: vec.V3) -> vec.V3 {
+    to = vec.sub(aim, center)
+    area = num.abs(width * height)
+    if !(area > 1.0e-12) { return vec.V3(0.0, 0.0, 0.0) }
+    return vec.mul(irradiance, vec.dot(to, to) / area)
+}
+
+// `direction` goes from the sun to the scene. The radius is in degrees and
+// `irradiance` falls on a surface across the beam.
+fn sun(mut d: vectors, direction: vec.V3, radius: f64, irradiance: vec.V3) -> u64 {
+    z = vec.unit(direction)
+    x = axisX(z, 0.0)
+    none = vec.V3(0.0, 0.0, 0.0)
+    id = make(mut d, Kind.Sun, none, x, vec.cross(z, x), z, irradiance)
+    put(mut d[worldwide.lightRow], id * size + innerAt, floatBits(num.cos(radius * num.pi() / 180.0)))
+    return id
+}
+
+// ---- point3d.blood ----
+
+// A light without a size. The irradiance is intensity / (softening + distance²).
+fn point(mut d: vectors, center: vec.V3, intensity: vec.V3, softening: f64) -> u64 {
+    id = make(mut d, Kind.Point, center, vec.V3(1.0, 0.0, 0.0), vec.V3(0.0, 1.0, 0.0), vec.V3(0.0, 0.0, 1.0), intensity)
+    put(mut d[worldwide.lightRow], id * size + softAt, floatBits(softening))
+    put(mut d[worldwide.lightRow], id * size + scatterAt, floatBits(1.0))
+    aimed(mut d, id, vec.V3(0.0, 0.0, -1.0))
+    return id
+}
+
+// A star: a shining ball with a radius. See the three functions after this one.
+fn star(mut d: vectors, center: vec.V3, radius: f64, radiance: vec.V3) -> u64 {
+    if !(radius > 0.0) { fail("light: a star needs a radius") }
+    zero = vec.V3(0.0, 0.0, 0.0)
+    id = make(mut d, Kind.Star, center, zero, zero, vec.V3(0.0, 1.0, 0.0), radiance)
+    at = id * size
+    put(mut d[worldwide.lightRow], at + maskAt, 7)
+    put(mut d[worldwide.lightRow], at + radiusAt, floatBits(radius))
+    put(mut d[worldwide.lightRow], at + areaAt, floatBits(num.pi() * radius * radius))
+    put(mut d[worldwide.lightRow], at + lightstar.filterAt, floatBits(1.0))
+    return id
+}
+
+// What lies around a star. The first three are white, dusty red and hydrogen
+// light against its own, `stars` the radiance of the sky behind, `extinction`
+// is for each radius of way and `activity` turns a quiet corona into a magnetic
+// one before a galaxy.
+struct Corona {
+    electrons: f64
+    dust: f64
+    hydrogen: f64
+    stars: f64
+    extinction: f64
+    activity: f64
+}
+
+fn starOf(mut d: vectors, id: u64) -> u64 {
+    at = start(mut d, id)
+    if worldwide.word(d[worldwide.lightRow], at + kindAt) != u64(Kind.Star) { fail("light: this light is no star") }
+    return at
+}
+
+fn corona(mut d: vectors, id: u64, c: Corona) {
+    at = starOf(mut d, id)
+    if !(c.electrons >= 0.0 && c.dust >= 0.0 && c.hydrogen >= 0.0 && c.stars >= 0.0 && c.extinction >= 0.0) { fail("light: a corona cannot take light away") }
+    put(mut d[worldwide.lightRow], at + lightstar.electronsAt, floatBits(c.electrons))
+    put(mut d[worldwide.lightRow], at + lightstar.dustAt, floatBits(c.dust))
+    put(mut d[worldwide.lightRow], at + lightstar.hydrogenAt, floatBits(c.hydrogen))
+    put(mut d[worldwide.lightRow], at + lightstar.skyAt, floatBits(c.stars))
+    put(mut d[worldwide.lightRow], at + lightstar.thickAt, floatBits(c.extinction))
+    put(mut d[worldwide.lightRow], at + lightstar.activityAt, floatBits(num.clamp01(c.activity)))
+}
+
+// The disk as a camera sees it: `share` of its light passes the solar filter,
+// convection runs from 0 to 1 and `seconds` turns and boils it. All of its light
+// still reaches other things.
+fn face(mut d: vectors, id: u64, share: f64, convection: f64, seconds: f64) {
+    at = starOf(mut d, id)
+    put(mut d[worldwide.lightRow], at + lightstar.filterAt, floatBits(share))
+    put(mut d[worldwide.lightRow], at + lightstar.churnAt, floatBits(convection))
+    put(mut d[worldwide.lightRow], at + lightstar.timeAt, floatBits(seconds))
+}
+
+// Shadows of a star that the picture shows larger than it is: the radius of its
+// real disk in degrees.
+fn shadowDisk(mut d: vectors, id: u64, degrees: f64) {
+    at = starOf(mut d, id)
+    h = num.sin(degrees * num.pi() / 360.0)
+    put(mut d[worldwide.lightRow], at + lightstar.capAt, floatBits(2.0 * h * h))
+}
+
+// Turn a point: the axis of its cone and the foot of its profile.
+fn aimed(mut d: vectors, id: u64, direction: vec.V3) {
+    at = start(mut d, id)
+    z = vec.unit(direction)
+    x = axisX(z, 0.0)
+    write(mut d[worldwide.lightRow], at + uAt, x)
+    write(mut d[worldwide.lightRow], at + vAt, vec.cross(z, x))
+    write(mut d[worldwide.lightRow], at + axisAt, z)
+}
+
+// A soft cone for a point. The angles are cosines.
+fn cone(mut d: vectors, id: u64, inner: f64, outer: f64) {
+    at = start(mut d, id)
+    put(mut d[worldwide.lightRow], at + innerAt, floatBits(inner))
+    put(mut d[worldwide.lightRow], at + outerAt, floatBits(outer))
+}
+
+// A ball of this radius instead of a point, for soft shadows.
+fn round(mut d: vectors, id: u64, radius: f64) {
+    at = start(mut d, id)
+    put(mut d[worldwide.lightRow], at + radiusAt, floatBits(num.max(0.0, radius)))
+}
+
+// The mask of a spot, or the profile of a point from packages/lighties.
+fn picture(mut d: vectors, id: u64, map: u64) {
+    at = start(mut d, id)
+    bindTo(mut d[worldwide.lightRow], at, map)
+}
+
+fn bindTo(mut v: vector, at: u64, map: u64) {
+    v[at + mapAt] = map
+    // A profile goes around once and ends straight down and straight up.
+    if v[at + kindAt] == u64(Kind.Point) && map != 0 { v[at + mapAt] = material.wrapped(map, texture.Wrap.Repeat, texture.Wrap.Clamp) }
+}
+
+fn gloss(mut d: vectors, id: u64, share: f64) {
+    at = start(mut d, id)
+    put(mut d[worldwide.lightRow], at + glossAt, floatBits(num.clamp01(share)))
+    // A panel that leaves no highlight leaves no dark shape either.
+    panels(mut d[worldwide.lightRow], at)
+}
+
+fn panels(mut v: vector, at: u64) {
+    if fromBits(v[at + glossAt]) > 0.0 { return }
+    if v[at + kindAt] == u64(Kind.Studio) || v[at + kindAt] == u64(Kind.Silk) { v[at + maskAt] = 0 }
+}
+
+// Surfaces of this shadow group do not block the light.
+fn ignore(mut d: vectors, id: u64, shadowGroup: u64) {
+    at = start(mut d, id)
+    put(mut d[worldwide.lightRow], at + ignoreAt, shadowGroup & 255)
+}
+
+fn group(mut d: vectors, id: u64, number: u64) {
+    if number > 7 { fail("light.group goes from 0 to 7") }
+    at = start(mut d, id)
+    put(mut d[worldwide.lightRow], at + groupAt, number)
+}
+
+fn scatter(mut d: vectors, id: u64, share: f64) {
+    at = start(mut d, id)
+    put(mut d[worldwide.lightRow], at + scatterAt, floatBits(share))
+}
+
+fn oneSided(mut d: vectors, id: u64) {
+    at = start(mut d, id)
+    put(mut d[worldwide.lightRow], at + frontAt, 1)
+}
+
+fn photons(mut d: vectors, id: u64) {
+    at = start(mut d, id)
+    put(mut d[worldwide.lightRow], at + photonsAt, 1)
+}
+
+// Which rays meet the source. 0 leaves only its light.
+fn show(mut d: vectors, id: u64, mask: u64) {
+    at = start(mut d, id)
+    put(mut d[worldwide.lightRow], at + maskAt, mask & 7)
+}
+
+// The panel stops no light on its way to a surface.
+fn unblocking(mut d: vectors, id: u64) {
+    at = start(mut d, id)
+    unshadow(mut d[worldwide.lightRow], at + maskAt)
+}
+
+fn unshadow(mut v: vector, at: u64) {
+    v[at] = v[at] & 5
+}
+
+// ---- photography.blood ----
+
+// The color of a hot body with its largest channel at 1. 6500 K is white.
+fn kelvin(degrees: f64) -> vec.V3 {
+    k = num.clamp(degrees, 1800.0, 12000.0)
+    if k == 6500.0 { return vec.V3(1.0, 1.0, 1.0) }
+    c = color.planckian(k)
+    rest = color.planckian(6500.0)
+    x = 0.3127 + (c.x - rest.x)
+    y = 0.3290 + (c.y - rest.y)
+    p = vec.V3(x / y, 1.0, (1.0 - x - y) / y)
+    m = color.fromXyz(color.Primaries.Rec709)
+    r = num.max(0.0, vec.dot(vec.load(m, 0), p))
+    g = num.max(0.0, vec.dot(vec.load(m, 3), p))
+    b = num.max(0.0, vec.dot(vec.load(m, 6), p))
+    top = num.max(r, num.max(g, b))
+    if top <= 1.0e-12 { return vec.V3(1.0, 1.0, 1.0) }
+    return vec.V3(r / top, g / top, b / top)
+}
+
+// ---- transport.h, light.c: what a light sends ----
+
+fn real(w: u64[], at: u64) -> f64 {
+    return fromBits(w[at])
+}
+
+fn sq(x: f64) -> f64 {
+    return x * x
+}
+
+fn root(x: f64) -> f64 {
+    return sqrt(num.max(0.0, x))
+}
+
+fn smooth(low: f64, high: f64, x: f64) -> f64 {
+    if high == low {
+        if x < low { return 0.0 }
+        return 1.0
+    }
+    t = num.clamp01((x - low) / (high - low))
+    return t * t * (3.0 - 2.0 * t)
+}
+
+fn mapAlong(w: u64[], map: u64, x: f64, y: f64) -> f64 {
+    c = tracemap.tapLevel(w, map, x, y, 0.0)
+    return c.r
+}
+
+fn door(half: f64, x: f64) -> f64 {
+    if !(half > 0.0) { return 1.0 }
+    return 1.0 - smooth(half - num.min(0.012, half * 0.1), half, num.abs(x))
+}
+
+fn dark() -> vec.V3 {
+    return vec.V3(0.0, 0.0, 0.0)
+}
+
+fn recordOf(w: u64[], id: u64) -> u64 {
+    return w[17] + id * size
+}
+
+// Radiance that leaves the point p of a panel along `way`.
+fn emitted(w: u64[], id: u64, p: vec.V3, way: vec.V3) -> vec.V3 {
+    at = recordOf(w, id)
+    power = vec.load(w, at + powerAt)
+    kind = w[at + kindAt]
+    if kind == u64(Kind.Studio) || kind == u64(Kind.Softbox) {
+        if w[at + frontAt] != 0 && vec.dot(vec.load(w, at + axisAt), way) <= 0.0 { return dark() }
+        return power
+    }
+    if kind == u64(Kind.Spot) {
+        z = vec.dot(vec.load(w, at + axisAt), way)
+        outer = real(w, at + outerAt)
+        if z <= outer { return dark() }
+        k = smooth(outer, real(w, at + innerAt), z)
+        x = vec.dot(vec.load(w, at + uAt), way) / (z * num.max(1.0e-30, real(w, at + wideAt)))
+        y = vec.dot(vec.load(w, at + vAt), way) / (z * num.max(1.0e-30, real(w, at + highAt)))
+        k = k * door(real(w, at + doorUAt), x) * door(real(w, at + doorVAt), y)
+        if w[at + mapAt] != 0 && k > 0.0 {
+            half = 0.5 * outer / root(1.0 - outer * outer)
+            k = k * mapAlong(w, w[at + mapAt], 0.5 + x * half, 0.5 - y * half)
+        }
+        return vec.mul(power, k)
+    }
+    if kind == u64(Kind.Star) { return lightstar.face(w, at, vec.unit(vec.sub(p, vec.load(w, at + centerAt))), way) }
+    if kind == u64(Kind.Diffuser) || kind == u64(Kind.Silk) {
+        to = vec.sub(p, vec.load(w, at + centerAt))
+        a = num.cos(num.pi() * vec.dot(to, vec.load(w, at + dualUAt)))
+        b = num.cos(num.pi() * vec.dot(to, vec.load(w, at + dualVAt)))
+        return vec.mul(power, a * a * b * b)
+    }
+    return power
+}
+
+// Irradiance from a point at a squared distance, along `way` out of it.
+fn pointFlux(w: u64[], at: u64, way: vec.V3, d2: f64) -> vec.V3 {
+    k = 1.0
+    down = vec.dot(way, vec.load(w, at + axisAt))
+    if real(w, at + outerAt) >= 0.0 { k = smooth(real(w, at + outerAt), real(w, at + innerAt), down) }
+    if w[at + mapAt] != 0 && k > 0.0 {
+        x = vec.dot(way, vec.load(w, at + uAt))
+        y = vec.dot(way, vec.load(w, at + vAt))
+        turn = 0.0
+        if x * x + y * y > 1.0e-12 {
+            turn = num.atan2(y, x) / num.tau()
+            if turn < 0.0 { turn = turn + 1.0 }
+        }
+        k = k * num.max(0.0, mapAlong(w, w[at + mapAt], turn, num.acos(num.clamp(down, -1.0, 1.0)) / num.pi()))
+    }
+    return vec.mul(vec.load(w, at + powerAt), k / (real(w, at + softAt) + d2))
+}
+
+// ---- aperture.h: a panel seen from close by ----
+
+struct Portal {
+    width: f64
+    height: f64
+    x: f64
+    y: f64
+    z: f64
+    warp: f64
+}
+
+// Uniform picks over a near panel give rare, huge values. Close to it the two
+// edges follow their angular size instead. A warp of 0 means a uniform pick.
+fn portal(w: u64[], at: u64, p: vec.V3) -> Portal {
+    wide = real(w, at + wideAt)
+    high = real(w, at + highAt)
+    to = vec.sub(vec.load(w, at + centerAt), p)
+    r2 = 0.25 * num.max(wide * wide, high * high)
+    z = num.abs(vec.dot(vec.load(w, at + axisAt), to))
+    none = Portal(0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+    if z * z >= r2 { return none }
+    u = vec.load(w, at + uAt)
+    v = vec.load(w, at + vAt)
+    if num.abs(vec.dot(u, v)) > 1.0e-5 * real(w, at + areaAt) { return none }
+    a = vec.dot(u, to) / wide
+    b = vec.dot(v, to) / high
+    d2 = z * z + sq(num.max(0.0, num.abs(a) - 0.5 * wide)) + sq(num.max(0.0, num.abs(b) - 0.5 * high))
+    if d2 >= r2 { return none }
+    return Portal(wide, high, a, b, z, num.min(1.0, 1.5 * (1.0 - d2 / r2)))
+}
+
+fn stripX(l: Portal) -> f64 {
+    y = num.max(0.0, num.abs(l.y) - 0.5 * l.height)
+    return l.warp / num.max(0.02 * l.width, sqrt(l.z * l.z + y * y))
+}
+
+fn stripY(l: Portal, x: f64) -> f64 {
+    return l.warp / num.max(0.02 * l.height, sqrt(l.z * l.z + x * x))
+}
+
+struct Edge {
+    x: f64
+    density: f64
+}
+
+// x / (1 + k |x|) comes close to the angular distribution along an edge.
+fn interval(x: f64, w: f64, k: f64, u: f64) -> Edge {
+    a = x - 0.5 * w
+    b = x + 0.5 * w
+    sa = 1.0 + k * num.abs(a)
+    sb = 1.0 + k * num.abs(b)
+    if a >= 0.0 || b <= 0.0 {
+        t = sb + u * (sa - sb)
+        return Edge(a + u * w * (sa / t), t * t / (sa * sb))
+    }
+    low = a / sa
+    delta = b / sb - low
+    q = low + u * delta
+    left = 1.0 - k * num.abs(q)
+    return Edge(num.clamp(q / left, a, b), w * left * left / delta)
+}
+
+fn ratio(x: f64, w: f64, k: f64, v: f64) -> f64 {
+    a = x - 0.5 * w
+    b = x + 0.5 * w
+    sa = 1.0 + k * num.abs(a)
+    sb = 1.0 + k * num.abs(b)
+    j = sa * sb
+    if a < 0.0 && b > 0.0 { j = w / (b / sb - a / sa) }
+    return j / sq(1.0 + k * num.abs(v))
+}
+
+// How much more often than uniform a pick from p lands on p + ray.
+fn portalDensity(w: u64[], at: u64, p: vec.V3, ray: vec.V3) -> f64 {
+    l = portal(w, at, p)
+    if l.warp == 0.0 { return 1.0 }
+    x = vec.dot(ray, vec.load(w, at + uAt)) / l.width
+    y = vec.dot(ray, vec.load(w, at + vAt)) / l.height
+    return ratio(l.x, l.width, stripX(l), x) * ratio(l.y, l.height, stripY(l, x), y)
+}
+
+// ---- scene.c: how often a light is picked ----
+
+// Words of a table: number of lights, share of the dome, chance of a sun or
+// other light without a place, chance of the rest, then offsets.
+const tableCount = 0
+const tableDome = 1
+const tableFar = 2
+const tableNear = 3
+const tablePicked = 4   // Lights that shine at all.
+const tableChance = 5   // Offset: chance of each light.
+const tableList = 6     // Offset: number and running sum of each picked light.
+const tableTree = 7     // Offset of the nodes of a tree, or 0.
+const tableRanks = 8
+const tableMeets = 9    // Offset: panels that rays can meet.
+const tableMeetCount = 10
+const tableSuns = 11    // Offset: suns with a size.
+const tableSunCount = 12
+const tableFarList = 13 // Offset: number and running sum of the lights far away.
+const tableFarCount = 14
+const tableSeeds = 16   // Offset: reservoirs of packages/tracereservoir, or 0.
+const tableProbes = 17  // Offset: probes of packages/traceprobe, or 0.
+const tableCounts = 18  // Offset: samples for each pixel, or 0.
+const tableHead = 24
+
+const treeFrom = 16     // So many lights with a place make a tree worth it.
+
+fn peak(w: u64[], at: u64) -> f64 {
+    return num.max(real(w, at), num.max(real(w, at + 1), real(w, at + 2)))
+}
+
+// Before the distances and shares of all lights are known.
+fn weigh(w: u64[], at: u64) -> f64 {
+    top = peak(w, at + powerAt)
+    if !(top > 0.0) { return 0.0 }
+    k = sqrt(real(w, at + areaAt) * top)
+    kind = w[at + kindAt]
+    if kind == u64(Kind.Diffuser) || kind == u64(Kind.Silk) { return 0.5 * k }
+    if kind != u64(Kind.Spot) { return k }
+    outer = real(w, at + outerAt)
+    open = 2.0 * (1.0 - outer)
+    a = real(w, at + doorUAt)
+    b = real(w, at + doorVAt)
+    if (a > 0.0 || b > 0.0) && outer > 0.0 {
+        r = root(1.0 - outer * outer) / outer
+        x = r
+        y = r
+        if a > 0.0 { x = num.min(a, r) }
+        if b > 0.0 { y = num.min(b, r) }
+        open = num.min(open, 4.0 / num.pi() * num.atan(x * y / sqrt(1.0 + x * x + y * y)))
+    }
+    return k * sqrt(num.max(0.0001, open))
+}
+
+// The table that `sample` reads. `target` is the point in focus. `dome` is the
+// share of the picks for the dome, 0 without one. With `tree` false every point
+// of the scene picks from the same chances.
+fn table(w: u64[], target: vec.V3, dome: f64, tree: bool) -> u64[] {
+    n = w[18]
+    chances = array(n)
+    total = 0.0
+    suns = 0
+    small = 0
+    last = 0
+    stars = 0
+    for i in 0..n {
+        at = recordOf(w, i)
+        k = weigh(w, at)
+        if w[at + kindAt] == u64(Kind.Star) { stars = stars + 1 }
+        chances[i] = floatBits(k)
+        total = total + k
+        if k > 0.0 && w[at + kindAt] == u64(Kind.Sun) {
+            suns = suns + 1
+            if real(w, at + innerAt) > 0.9995 {
+                small = small + 1
+                last = i
+            }
+        }
+    }
+    if n > 1 && suns + stars > 0 {
+        // The same measure for near lights and suns: root of the irradiance.
+        total = 0.0
+        for i in 0..n {
+            at = recordOf(w, i)
+            k = fromBits(chances[i])
+            if w[at + kindAt] != u64(Kind.Sun) {
+                far = vec.length(vec.sub(vec.load(w, at + centerAt), target))
+                k = k / num.max(1.0e-6, num.max(sqrt(real(w, at + areaAt)), far))
+                chances[i] = floatBits(k)
+            }
+            total = total + k
+        }
+        // Strong lights close by must not starve the only small sun.
+        if small == 1 && stars == 0 {
+            rest = total - fromBits(chances[last])
+            least = rest * (0.35 / 0.65)
+            if rest > 0.0 && fromBits(chances[last]) < least {
+                chances[last] = floatBits(least)
+                total = rest + least
+            }
+        }
+    }
+    picked = 0
+    near = 0
+    farSum = 0.0
+    nearSum = 0.0
+    meets = 0
+    disks = 0
+    for i in 0..n {
+        at = recordOf(w, i)
+        k = 0.0
+        if total > 0.0 { k = fromBits(chances[i]) / total }
+        chances[i] = floatBits(k)
+        if k > 0.0 {
+            picked = picked + 1
+            if w[at + kindAt] == u64(Kind.Sun) { farSum = farSum + k } else {
+                near = near + 1
+                nearSum = nearSum + k
+            }
+        }
+        if w[at + kindAt] == u64(Kind.Sun) {
+            if k > 0.0 && real(w, at + innerAt) < 1.0 { disks = disks + 1 }
+        } else if w[at + kindAt] != u64(Kind.Point) && w[at + maskAt] != 0 { meets = meets + 1 }
+    }
+    grown = tree && near >= treeFrom && nearSum > 0.0 && stars == 0
+    head = tableHead + n + picked * 2 + meets + disks + (picked - near) * 2
+    more = 0
+    if grown { more = n + (2 * near - 1) * lighttree.size }
+    t = array(head + more)
+    t[tableCount] = n
+    t[tablePicked] = picked
+    share = dome
+    if picked == 0 && dome > 0.0 { share = 1.0 }
+    t[tableDome] = floatBits(share)
+    t[tableChance] = tableHead
+    t[tableList] = tableHead + n
+    t[tableMeets] = t[tableList] + picked * 2
+    t[tableMeetCount] = meets
+    t[tableSuns] = t[tableMeets] + meets
+    t[tableSunCount] = disks
+    t[tableFarList] = t[tableSuns] + disks
+    t[tableFarCount] = picked - near
+    if farSum > 0.0 { t[tableFar] = floatBits(farSum / (farSum + nearSum)) }
+    t[tableNear] = floatBits((1.0 - share) * (1.0 - fromBits(t[tableFar])))
+    p = t[tableList]
+    m = t[tableMeets]
+    s = t[tableSuns]
+    f = t[tableFarList]
+    sum = 0.0
+    farRun = 0.0
+    for i in 0..n {
+        at = recordOf(w, i)
+        k = fromBits(chances[i])
+        t[tableHead + i] = floatBits(k * (1.0 - share))
+        if k > 0.0 {
+            sum = sum + k
+            t[p] = i
+            t[p + 1] = floatBits(sum)
+            p = p + 2
+        }
+        if w[at + kindAt] == u64(Kind.Sun) {
+            if k > 0.0 {
+                farRun = farRun + k
+                t[f] = i
+                t[f + 1] = floatBits(farRun / farSum)
+                f = f + 2
+                if real(w, at + innerAt) < 1.0 {
+                    t[s] = i
+                    s = s + 1
+                }
+            }
+        } else if w[at + kindAt] != u64(Kind.Point) && w[at + maskAt] != 0 {
+            t[m] = i
+            m = m + 1
+        }
+    }
+    if grown {
+        bounds = array(near * lighttree.size)
+        ids = array(near)
+        j = 0
+        for i in 0..n {
+            if fromBits(chances[i]) > 0.0 && w[recordOf(w, i) + kindAt] != u64(Kind.Sun) {
+                bound(w, recordOf(w, i), mut bounds, j * lighttree.size)
+                ids[j] = i
+                j = j + 1
+            }
+        }
+        t[tableRanks] = head
+        t[tableTree] = head + n
+        lighttree.build(bounds, ids, near, mut t, head + n, head)
+    }
+    return move t
+}
+
+// Half luminance and half peak keeps strong colors well sampled.
+fn energy(c: vec.V3) -> f64 {
+    return 0.5 * (0.2126 * c.x + 0.7152 * c.y + 0.0722 * c.z + num.max(c.x, num.max(c.y, c.z)))
+}
+
+fn bound(w: u64[], at: u64, mut b: u64[], to: u64) {
+    c = vec.load(w, at + centerAt)
+    flux = energy(vec.load(w, at + powerAt))
+    kind = w[at + kindAt]
+    h = vec.V3(real(w, at + radiusAt), real(w, at + radiusAt), real(w, at + radiusAt))
+    vec.store(mut b, to + 7, vec.load(w, at + axisAt))
+    b[to + 14] = 1
+    outer = real(w, at + outerAt)
+    around = 0.5 * num.pi()
+    if kind == u64(Kind.Point) {
+        if outer < 0.0 {
+            vec.store(mut b, to + 7, vec.V3(0.0, 0.0, 1.0))
+            b[to + 10] = floatBits(num.pi())
+            b[to + 13] = 1
+        } else { around = num.min(num.pi(), num.acos(num.clamp(outer, 0.0, 1.0)) + 1.0e-4) }
+    } else {
+        u = vec.load(w, at + uAt)
+        v = vec.load(w, at + vAt)
+        h = vec.V3(0.5 * (num.abs(u.x) + num.abs(v.x)), 0.5 * (num.abs(u.y) + num.abs(v.y)), 0.5 * (num.abs(u.z) + num.abs(v.z)))
+        flux = flux * real(w, at + areaAt)
+        if kind == u64(Kind.Diffuser) || kind == u64(Kind.Silk) { flux = flux * 0.25 }
+        if kind == u64(Kind.Spot) { around = num.min(num.pi(), num.acos(num.clamp(outer, -1.0, 1.0)) + 1.0e-4) } else if w[at + frontAt] == 0 { b[to + 12] = 1 }
+    }
+    vec.store(mut b, to, vec.sub(c, h))
+    vec.store(mut b, to + 3, vec.add(c, h))
+    b[to + 6] = floatBits(num.clamp(flux, 1.0e-20, 1.0e30))
+    b[to + 11] = floatBits(around)
+}
+
+// ---- light.c: picking light ----
+
+// Words of a sample.
+const wayAt = 0         // Towards the light, unit.
+const lightAt = 3       // Radiance, or the irradiance of a source without a size.
+const farAt = 6         // How far the light is.
+const densityAt = 7     // 0: there is no light this way.
+const deltaAt = 8       // Whole: 1 when no other ray can find the source.
+const numberAt = 9      // Whole: the light, or `domeLight`.
+const lastAt = 10       // Whole, set before: 1 when no path goes on from here.
+const sampleSize = 16
+const domeLight = 0xFFFFFFFF
+
+fn besides(n: vec.V3) -> vec.V3 {
+    if num.abs(n.y) < 0.99 { return vec.unit(vec.V3(n.z, 0.0, -n.x)) }
+    return vec.unit(vec.V3(0.0, n.z, -n.y))
+}
+
+// A direction around `axis`: cosine z and turn b.
+fn about(axis: vec.V3, z: f64, b: f64) -> vec.V3 {
+    x = besides(axis)
+    y = vec.cross(axis, x)
+    r = root(1.0 - z * z)
+    return vec.add(vec.mul(axis, z), vec.add(vec.mul(x, r * num.cos(num.tau() * b)), vec.mul(y, r * num.sin(num.tau() * b))))
+}
+
+fn nothing(mut out: u64[]) {
+    out[densityAt] = 0
+    out[numberAt] = domeLight
+    out[deltaAt] = 0
+}
+
+fn send(mut out: u64[], way: vec.V3, power: vec.V3, far: f64, density: f64, delta: bool) {
+    vec.store(mut out, wayAt, way)
+    vec.store(mut out, lightAt, power)
+    out[farAt] = floatBits(far)
+    out[densityAt] = floatBits(density)
+    out[deltaAt] = 0
+    if delta { out[deltaAt] = 1 }
+}
+
+// Pick a light for the point p and a place on it. `select` picks the light and
+// must not fall into the share of the dome, which packages/lightdome samples.
+// `from` and `n` steer the tree: they stay the same for one surface point, so
+// `density` later finds the same chances. n is zero where light may come from
+// both sides.
+fn sample(w: u64[], t: u64[], p: vec.V3, from: vec.V3, n: vec.V3, a: f64, b: f64, select: f64, mut out: u64[]) {
+    nothing(mut out)
+    if t[tablePicked] == 0 { return }
+    share = fromBits(t[tableDome])
+    u = num.clamp((select - share) / (1.0 - share), 0.0, 0.99999999999)
+    id = 0
+    pick = 0.0
+    if t[tableTree] != 0 && u >= fromBits(t[tableFar]) {
+        far = fromBits(t[tableFar])
+        found = lighttree.sample(t, t[tableTree], from, n, (u - far) / (1.0 - far))
+        id = found.light
+        pick = found.chance * fromBits(t[tableNear])
+    } else {
+        list = t[tableList]
+        left = 0
+        right = t[tablePicked] - 1
+        if t[tableTree] != 0 {
+            list = t[tableFarList]
+            right = t[tableFarCount] - 1
+            u = u / fromBits(t[tableFar])
+        }
+        while left < right {
+            mid = (left + right) / 2
+            if fromBits(t[list + mid * 2 + 1]) > u { right = mid } else { left = mid + 1 }
+        }
+        id = t[list + left * 2]
+        pick = fromBits(t[tableHead + id])
+    }
+    if !(pick > 0.0) { return }
+    out[numberAt] = id
+    at = recordOf(w, id)
+    kind = w[at + kindAt]
+    if kind == u64(Kind.Point) {
+        samplePoint(w, at, p, a, b, pick, mut out)
+        return
+    }
+    if kind == u64(Kind.Sun) {
+        cosine = real(w, at + innerAt)
+        way = vec.mul(vec.load(w, at + axisAt), -1.0)
+        power = vec.mul(vec.load(w, at + powerAt), 2.0 / (1.0 + cosine))
+        if cosine >= 1.0 {
+            send(mut out, way, power, 1.0e30, pick, true)
+            return
+        }
+        open = num.tau() * (1.0 - cosine)
+        send(mut out, about(way, 1.0 - a * (1.0 - cosine), b), vec.mul(power, 1.0 / open), 1.0e30, pick / open, false)
+        return
+    }
+    if kind == u64(Kind.Star) {
+        sampleStar(w, at, p, a, b, pick, mut out)
+        return
+    }
+    place = vec.load(w, at + centerAt)
+    l = portal(w, at, p)
+    dense = 1.0
+    if l.warp == 0.0 {
+        place = vec.add(place, vec.add(vec.mul(vec.load(w, at + uAt), a - 0.5), vec.mul(vec.load(w, at + vAt), b - 0.5)))
+    } else {
+        x = interval(l.x, l.width, stripX(l), a)
+        y = interval(l.y, l.height, stripY(l, x.x), b)
+        dense = x.density * y.density
+        place = vec.add(place, vec.add(vec.mul(vec.load(w, at + uAt), (x.x - l.x) / l.width), vec.mul(vec.load(w, at + vAt), (y.x - l.y) / l.height)))
+    }
+    to = vec.sub(place, p)
+    far = vec.length(to)
+    if far < 1.0e-8 { return }
+    way = vec.mul(to, 1.0 / far)
+    back = vec.mul(way, -1.0)
+    if w[at + frontAt] != 0 && vec.dot(vec.load(w, at + axisAt), back) <= 0.0 { return }
+    send(mut out, way, emitted(w, id, place, back), far, dense * pick * far * far / num.max(1.0e-15, num.abs(vec.dot(way, vec.load(w, at + axisAt))) * real(w, at + areaAt)), false)
+}
+
+fn samplePoint(w: u64[], at: u64, p: vec.V3, a: f64, b: f64, pick: f64, mut out: u64[]) {
+    to = vec.sub(vec.load(w, at + centerAt), p)
+    d2 = vec.dot(to, to)
+    r = real(w, at + radiusAt)
+    if !(r > 0.0) {
+        if d2 <= 0.0 { return }
+        far = sqrt(d2)
+        way = vec.mul(to, 1.0 / far)
+        send(mut out, way, pointFlux(w, at, vec.mul(way, -1.0), d2), far, pick, true)
+        return
+    }
+    r2 = r * r
+    if d2 > r2 {
+        s2 = num.clamp01(r2 / d2)
+        h = s2 / (1.0 + root(1.0 - s2))
+        way = about(vec.mul(to, 1.0 / sqrt(d2)), 1.0 - a * h, b)
+        along = vec.dot(to, way)
+        side = vec.sub(to, vec.mul(way, along))
+        far = num.max(0.0, along - root(r2 - vec.dot(side, side)))
+        send(mut out, way, vec.mul(pointFlux(w, at, vec.mul(way, -1.0), d2), 2.0 / (2.0 - h)), far, pick, true)
+        return
+    }
+    z = 1.0 - 2.0 * a
+    ring = root(1.0 - z * z)
+    to = vec.add(to, vec.V3(r * ring * num.cos(num.tau() * b), r * ring * num.sin(num.tau() * b), r * z))
+    far = vec.length(to)
+    if far <= 1.0e-6 { return }
+    way = vec.mul(to, 1.0 / far)
+    send(mut out, way, pointFlux(w, at, vec.mul(way, -1.0), d2), far, pick, true)
+}
+
+fn sampleStar(w: u64[], at: u64, p: vec.V3, a: f64, b: f64, pick: f64, mut out: u64[]) {
+    to = vec.sub(vec.load(w, at + centerAt), p)
+    r = real(w, at + radiusAt)
+    d2 = vec.dot(to, to)
+    if d2 <= r * r { return }
+    h = lightstar.cap(r, d2)
+    if out[lastAt] != 0 && real(w, at + lightstar.capAt) > 0.0 { h = num.min(h, real(w, at + lightstar.capAt)) }
+    way = about(vec.mul(to, 1.0 / sqrt(d2)), 1.0 - a * h, b)
+    along = vec.dot(to, way)
+    side = vec.sub(to, vec.mul(way, along))
+    far = along - root(r * r - vec.dot(side, side))
+    n = vec.mul(vec.sub(vec.mul(way, far), to), 1.0 / r)
+    send(mut out, way, lightstar.face(w, at, n, vec.mul(way, -1.0)), far, pick / num.max(1.0e-20, num.tau() * h), false)
+}
+
+fn chanceOf(t: u64[], id: u64, from: vec.V3, n: vec.V3) -> f64 {
+    if t[tableTree] == 0 { return fromBits(t[tableHead + id]) }
+    return fromBits(t[tableNear]) * lighttree.chanceOf(t, t[tableTree], from, n, t[t[tableRanks] + id])
+}
+
+// The chance that `sample` picks this light for a point, of any kind.
+fn shareOf(w: u64[], t: u64[], id: u64, from: vec.V3, n: vec.V3) -> f64 {
+    if w[recordOf(w, id) + kindAt] == u64(Kind.Sun) { return fromBits(t[tableHead + id]) }
+    if !(fromBits(t[tableHead + id]) > 0.0) { return 0.0 }
+    return chanceOf(t, id, from, n)
+}
+
+// The density with which `sample` finds the panel along a ray that meets it.
+fn density(w: u64[], t: u64[], id: u64, o: vec.V3, way: vec.V3, far: f64, from: vec.V3, n: vec.V3) -> f64 {
+    at = recordOf(w, id)
+    if w[at + kindAt] == u64(Kind.Star) {
+        to = vec.sub(vec.load(w, at + centerAt), o)
+        return fromBits(t[tableHead + id]) / num.max(1.0e-20, num.tau() * lightstar.cap(real(w, at + radiusAt), vec.dot(to, to)))
+    }
+    side = vec.dot(way, vec.load(w, at + axisAt))
+    if w[at + frontAt] != 0 && side >= 0.0 { return 0.0 }
+    pick = chanceOf(t, id, from, n)
+    return pick * far * far / num.max(1.0e-15, num.abs(side) * real(w, at + areaAt)) * portalDensity(w, at, o, vec.mul(way, far))
+}
+
+struct Glow {
+    r: f64
+    g: f64
+    b: f64
+    density: f64
+}
+
+// What a ray that leaves the scene finds in the disk of one sun of the table.
+fn disk(w: u64[], t: u64[], k: u64, way: vec.V3) -> Glow {
+    id = t[t[tableSuns] + k]
+    at = recordOf(w, id)
+    cosine = real(w, at + innerAt)
+    if -vec.dot(way, vec.load(w, at + axisAt)) < cosine { return Glow(0.0, 0.0, 0.0, 0.0) }
+    c = vec.mul(vec.load(w, at + powerAt), 1.0 / (num.pi() * (1.0 - cosine) * (1.0 + cosine)))
+    return Glow(c.x, c.y, c.z, fromBits(t[tableHead + id]) / (num.tau() * (1.0 - cosine)))
+}
+
+struct Met {
+    t: f64
+    light: u64
+    found: bool
+}
+
+// The way along d to the front of a star, or 0.
+fn ball(w: u64[], at: u64, o: vec.V3, d: vec.V3) -> f64 {
+    to = vec.sub(vec.load(w, at + centerAt), o)
+    along = vec.dot(to, d)
+    if along <= 0.0 { return 0.0 }
+    r = real(w, at + radiusAt)
+    side = vec.sub(to, vec.mul(d, along))
+    rest = r * r - vec.dot(side, side)
+    if rest <= 0.0 { return 0.0 }
+    return along - sqrt(rest)
+}
+
+// The nearest panel or star that rays of this mask can meet.
+fn nearest(w: u64[], t: u64[], o: vec.V3, d: vec.V3, limit: f64, mask: u64) -> Met {
+    best = Met(limit, 0, false)
+    list = t[tableMeets]
+    for i in 0..t[tableMeetCount] {
+        id = t[list + i]
+        at = recordOf(w, id)
+        if w[at + maskAt] & mask != 0 {
+            z = vec.load(w, at + axisAt)
+            down = vec.dot(z, d)
+            if w[at + kindAt] == u64(Kind.Star) {
+                far = ball(w, at, o, d)
+                if far > 0.0 && far < best.t { best = Met(far, id, true) }
+            } else if down != 0.0 {
+                to = vec.sub(vec.load(w, at + centerAt), o)
+                far = vec.dot(z, to) / down
+                if far > 0.0 && far < best.t {
+                    p = vec.sub(vec.mul(d, far), to)
+                    if num.abs(vec.dot(p, vec.load(w, at + dualUAt))) <= 0.5 && num.abs(vec.dot(p, vec.load(w, at + dualVAt))) <= 0.5 {
+                        best = Met(far, id, true)
+                    }
+                }
+            }
+        }
+    }
+    return best
+}

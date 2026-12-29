@@ -1,0 +1,1105 @@
+// The air of a fire: gas, heat, smoke and fuel on a fixed grid with a fixed
+// clock. Ports the CPU reference of the plume solver in
+// src/linux/trace/fire/: domain.c, clock.c, flow.c and pressure.c.
+//
+//   f = pyrofire.start(p, jets, bed, 4)
+//   pyrofire.advance(mut f, 1.2)
+//
+// A tick is 1/60 s, or 1/120 s with streams. Each one moves everything along the
+// wind and corrects the error (MacCormack), burns the fuel, then makes the flow
+// keep its volume with 12 pressure passes. Every field derives from the tick
+// before, so the same inputs give the same bits. A jump back starts again from
+// a checkpoint, or from the beginning, and ends in the same bits too.
+//
+// `pyroflame` turns the state into light. The state uses 408 bytes a cell, 536
+// with fuel, and 112 or 176 more for every checkpoint.
+import num
+import pyro
+import pyrobed
+import pyronoise
+import vec
+
+// Words of a fire.
+const NX = 0
+const NY = 1
+const NZ = 2
+const CELLS = 3
+const DT = 4
+const LOW = 5
+const PITCH = 8
+const FUEL = 11
+const ASH = 12
+const HZ = 13
+const TICK = 14
+const JETS = 15
+const ANCHORS = 16
+const STATE = 17
+const SURFACE = 18
+const STATES = 19
+const SCRATCH = 21
+const SAVED = 22
+const TICKS = 23
+const PLUME = 32
+const JET = 80
+const HEAD = 512
+
+// Fields of one state, as multiples of the number of cells: wind and heat,
+// gas (fuel vapor, smoke, reaction, air used up), two maps back to where the
+// gas was, skin (dry, spent, feed, time burning) and flight of the ash.
+const WIND = 0
+const GAS = 4
+const MAP = 8
+const MAP2 = 11
+const SKIN = 14
+const FLIGHT = 18
+// Fields of the scratch space.
+const GUESS = 0
+const MIXED = 4
+const SPIN = 8
+const MOTION = 12
+const RHS = 16
+
+const PERIOD = 48
+const MOST = 8
+const PASSES = 12
+const SOLID = 0.99
+
+// A fire at rest. `jets` holds the streams of `pyro.jet` and may be empty.
+// `anchors` is how many checkpoints to keep for jumps back, up to 8.
+fn start(p: u64[], jets: vector, bed: u64[], anchors: u64) -> u64[] {
+    issue = pyro.problem(p)
+    if issue != "" { fail("pyrofire: " + issue) }
+    n = bed[0] * bed[1] * bed[2]
+    if bed[3] != 4 || bed.len != pyrobed.HEAD + n * 4 { fail("pyrofire: this is not a bed of `pyrobed`") }
+    fields = 14
+    if bed[pyrobed.FUEL] > 0 { fields = 18 }
+    if bed[pyrobed.ASH] > 0 { fields = 22 }
+    keep = anchors
+    if keep > MOST { keep = MOST }
+    f = array(HEAD + n * (4 + 2 * fields + 17 + keep * fields))
+    for i in 0..3 { f[i] = bed[i] }
+    f[CELLS] = n
+    f[HZ] = 60
+    if jets.len > 0 { f[HZ] = 120 }
+    f[DT] = floatBits(1.0 / f64(f[HZ]))
+    vec.store(mut f, LOW, vec.load(bed, 5))
+    vec.store(mut f, PITCH, vec.load(bed, pyrobed.PITCH))
+    f[FUEL] = bed[pyrobed.FUEL]
+    f[ASH] = bed[pyrobed.ASH]
+    f[JETS] = jets.len / pyro.JET
+    f[ANCHORS] = keep
+    f[STATE] = n * fields
+    f[SURFACE] = HEAD
+    f[STATES] = HEAD + n * 4
+    f[STATES + 1] = f[STATES] + n * fields
+    f[SCRATCH] = f[STATES + 1] + n * fields
+    f[SAVED] = f[SCRATCH] + n * 17
+    for i in 0..pyro.PLUME { f[PLUME + i] = p[i] }
+    f[PLUME + pyro.SEED] = p[pyro.SEED] % 65536
+    f[PLUME + pyro.BREAKUP] = floatBits(num.clamp01(fromBits(p[pyro.BREAKUP])))
+    if !(fromBits(p[pyro.BURST]) > 0.0) { f[PLUME + pyro.BREAKUP] = floatBits(0.0) }
+    for i in 0..jets.len { f[JET + i] = jets[i] }
+    for i in 0..n * 4 { f[HEAD + i] = bed[pyrobed.HEAD + i] }
+    return move f
+}
+
+fn get(f: u64[], word: u64) -> f64 {
+    return fromBits(f[PLUME + word])
+}
+
+fn vector3(f: u64[], word: u64) -> vec.V3 {
+    return vec.load(f, PLUME + word)
+}
+
+// Whether the source gives cold smoke instead of fire.
+fn cold(f: u64[]) -> bool {
+    light = vector3(f, pyro.RADIANCE)
+    return num.max(light.x, num.max(light.y, light.z)) == 0.0
+}
+
+// ---- Along the wind ----
+
+fn predict(mut f: u64[], tick: u64) {
+    nx = f[NX]
+    ny = f[NY]
+    nz = f[NZ]
+    n = f[CELLS]
+    plane = nx * ny
+    dt = fromBits(f[DT])
+    px = fromBits(f[PITCH])
+    py = fromBits(f[PITCH + 1])
+    pz = fromBits(f[PITCH + 2])
+    sx = dt / px
+    sy = dt / py
+    sz = dt / pz
+    mx = f64(nx) - 1.0
+    my = f64(ny) - 1.0
+    mz = f64(nz) - 1.0
+    a = f[STATES + (tick - 1 & 1)]
+    b = f[STATES + (tick & 1)]
+    wind = a + n * WIND
+    gas = a + n * GAS
+    map = a + n * MAP
+    map2 = a + n * MAP2
+    toMap = b + n * MAP
+    toMap2 = b + n * MAP2
+    guess = f[SCRATCH] + n * GUESS
+    mixed = f[SCRATCH] + n * MIXED
+    spin = f[SCRATCH] + n * SPIN
+    motion = f[SCRATCH] + n * MOTION
+    keepA = 1.0
+    if tick % 24 == 0 { keepA = 0.0 }
+    keepB = 1.0
+    if tick % 24 == 12 { keepB = 0.0 }
+    for z in 0..nz {
+        for y in 0..ny {
+            for x in 0..nx {
+                i = (z * ny + y) * nx + x
+                i4 = i * 4
+                qx = f64(x)
+                qy = f64(y)
+                qz = f64(z)
+                // The wind half a tick back.
+                cx = qx - 0.5 * sx * fromBits(f[wind + i4])
+                cy = qy - 0.5 * sy * fromBits(f[wind + i4 + 1])
+                cz = qz - 0.5 * sz * fromBits(f[wind + i4 + 2])
+                if cx < 0.0 { cx = 0.0 }
+                if cx > mx { cx = mx }
+                if cy < 0.0 { cy = 0.0 }
+                if cy > my { cy = my }
+                if cz < 0.0 { cz = 0.0 }
+                if cz > mz { cz = mz }
+                ix = u64(cx)
+                iy = u64(cy)
+                iz = u64(cz)
+                gx = cx - f64(ix)
+                gy = cy - f64(iy)
+                gz = cz - f64(iz)
+                dx = 0
+                if ix + 1 < nx { dx = 4 }
+                dy = 0
+                if iy + 1 < ny { dy = nx * 4 }
+                dz = 0
+                if iz + 1 < nz { dz = plane * 4 }
+                at = wind + ((iz * ny + iy) * nx + ix) * 4
+                w0 = (1.0 - gx) * (1.0 - gy)
+                w1 = gx * (1.0 - gy)
+                w2 = (1.0 - gx) * gy
+                w3 = gx * gy
+                hz = 1.0 - gz
+                ox = hz * (w0 * fromBits(f[at]) + w1 * fromBits(f[at + dx]) + w2 * fromBits(f[at + dy]) + w3 * fromBits(f[at + dy + dx])) + gz * (w0 * fromBits(f[at + dz]) + w1 * fromBits(f[at + dz + dx]) + w2 * fromBits(f[at + dz + dy]) + w3 * fromBits(f[at + dz + dy + dx]))
+                at = at + 1
+                oy = hz * (w0 * fromBits(f[at]) + w1 * fromBits(f[at + dx]) + w2 * fromBits(f[at + dy]) + w3 * fromBits(f[at + dy + dx])) + gz * (w0 * fromBits(f[at + dz]) + w1 * fromBits(f[at + dz + dx]) + w2 * fromBits(f[at + dz + dy]) + w3 * fromBits(f[at + dz + dy + dx]))
+                at = at + 1
+                oz = hz * (w0 * fromBits(f[at]) + w1 * fromBits(f[at + dx]) + w2 * fromBits(f[at + dy]) + w3 * fromBits(f[at + dy + dx])) + gz * (w0 * fromBits(f[at + dz]) + w1 * fromBits(f[at + dz + dx]) + w2 * fromBits(f[at + dz + dy]) + w3 * fromBits(f[at + dz + dy + dx]))
+                // Where the gas in this cell comes from.
+                fx = qx - sx * ox
+                fy = qy - sy * oy
+                fz = qz - sz * oz
+                f[motion + i4] = floatBits(fx)
+                f[motion + i4 + 1] = floatBits(fy)
+                f[motion + i4 + 2] = floatBits(fz)
+                f[motion + i4 + 3] = 0
+                tx = (fx - qx) * px
+                ty = (fy - qy) * py
+                tz = (fz - qz) * pz
+                if fx < 0.0 { fx = 0.0 }
+                if fx > mx { fx = mx }
+                if fy < 0.0 { fy = 0.0 }
+                if fy > my { fy = my }
+                if fz < 0.0 { fz = 0.0 }
+                if fz > mz { fz = mz }
+                ix = u64(fx)
+                iy = u64(fy)
+                iz = u64(fz)
+                gx = fx - f64(ix)
+                gy = fy - f64(iy)
+                gz = fz - f64(iz)
+                dx = 0
+                if ix + 1 < nx { dx = 1 }
+                dy = 0
+                if iy + 1 < ny { dy = nx }
+                dz = 0
+                if iz + 1 < nz { dz = plane }
+                j = (iz * ny + iy) * nx + ix
+                hz = 1.0 - gz
+                w0 = (1.0 - gx) * (1.0 - gy) * hz
+                w1 = gx * (1.0 - gy) * hz
+                w2 = (1.0 - gx) * gy * hz
+                w3 = gx * gy * hz
+                w4 = (1.0 - gx) * (1.0 - gy) * gz
+                w5 = gx * (1.0 - gy) * gz
+                w6 = (1.0 - gx) * gy * gz
+                w7 = gx * gy * gz
+                j1 = j + dx
+                j2 = j + dy
+                j3 = j2 + dx
+                j4 = j + dz
+                j5 = j4 + dx
+                j6 = j4 + dy
+                j7 = j6 + dx
+                for k in 0..4 {
+                    o = wind + k
+                    f[guess + i4 + k] = floatBits(w0 * fromBits(f[o + j * 4]) + w1 * fromBits(f[o + j1 * 4]) + w2 * fromBits(f[o + j2 * 4]) + w3 * fromBits(f[o + j3 * 4]) + w4 * fromBits(f[o + j4 * 4]) + w5 * fromBits(f[o + j5 * 4]) + w6 * fromBits(f[o + j6 * 4]) + w7 * fromBits(f[o + j7 * 4]))
+                    o = gas + k
+                    f[mixed + i4 + k] = floatBits(w0 * fromBits(f[o + j * 4]) + w1 * fromBits(f[o + j1 * 4]) + w2 * fromBits(f[o + j2 * 4]) + w3 * fromBits(f[o + j3 * 4]) + w4 * fromBits(f[o + j4 * 4]) + w5 * fromBits(f[o + j5 * 4]) + w6 * fromBits(f[o + j6 * 4]) + w7 * fromBits(f[o + j7 * 4]))
+                }
+                // Two maps back to the start, each reset once in 24 ticks.
+                for k in 0..3 {
+                    t = tx
+                    if k == 1 { t = ty }
+                    if k == 2 { t = tz }
+                    o = map + k
+                    f[toMap + i * 3 + k] = floatBits(keepA * (t + w0 * fromBits(f[o + j * 3]) + w1 * fromBits(f[o + j1 * 3]) + w2 * fromBits(f[o + j2 * 3]) + w3 * fromBits(f[o + j3 * 3]) + w4 * fromBits(f[o + j4 * 3]) + w5 * fromBits(f[o + j5 * 3]) + w6 * fromBits(f[o + j6 * 3]) + w7 * fromBits(f[o + j7 * 3])))
+                    o = map2 + k
+                    f[toMap2 + i * 3 + k] = floatBits(keepB * (t + w0 * fromBits(f[o + j * 3]) + w1 * fromBits(f[o + j1 * 3]) + w2 * fromBits(f[o + j2 * 3]) + w3 * fromBits(f[o + j3 * 3]) + w4 * fromBits(f[o + j4 * 3]) + w5 * fromBits(f[o + j5 * 3]) + w6 * fromBits(f[o + j6 * 3]) + w7 * fromBits(f[o + j7 * 3])))
+                }
+                // The curl of the wind.
+                l = wind + i4
+                r = l
+                if x > 0 { l = l - 4 }
+                if x + 1 < nx { r = r + 4 }
+                d = wind + i4
+                u = d
+                if y > 0 { d = d - nx * 4 }
+                if y + 1 < ny { u = u + nx * 4 }
+                h = wind + i4
+                g = h
+                if z > 0 { h = h - plane * 4 }
+                if z + 1 < nz { g = g + plane * 4 }
+                ax = 0.5 * (fromBits(f[u + 2]) - fromBits(f[d + 2]) - (fromBits(f[g + 1]) - fromBits(f[h + 1])))
+                ay = 0.5 * (fromBits(f[g]) - fromBits(f[h]) - (fromBits(f[r + 2]) - fromBits(f[l + 2])))
+                az = 0.5 * (fromBits(f[r + 1]) - fromBits(f[l + 1]) - (fromBits(f[u]) - fromBits(f[d])))
+                f[spin + i4] = floatBits(ax)
+                f[spin + i4 + 1] = floatBits(ay)
+                f[spin + i4 + 2] = floatBits(az)
+                f[spin + i4 + 3] = floatBits(sqrt(ax * ax + ay * ay + az * az))
+            }
+        }
+    }
+}
+
+// ---- Fuel ----
+
+// Heat, dry and burn the solid fuel of cell i. The result is what it feeds the
+// gas.
+fn kindle(mut f: u64[], tick: u64, i: u64, p: vec.V3, heat: f64, oxygen: f64, dry: f64, age: f64) -> f64 {
+    at = f[SURFACE] + i * 4
+    timber = fromBits(f[at + 1])
+    leaf = fromBits(f[at + 2])
+    extent = timber + leaf
+    if extent <= 0.0 { return 0.0 }
+    n = f[CELLS]
+    from = f[STATES + (tick - 1 & 1)]
+    to = f[STATES + (tick & 1)]
+    skin = from + n * SKIN + i * 4
+    dt = fromBits(f[DT])
+    seed = f64(f[PLUME + pyro.SEED] % 79)
+    green = num.min(1.0, leaf / extent)
+    pre = num.clamp01(fromBits(f[skin]) * num.exp(0.0 - dt * 0.531) + dt * (4.8 + 7.8 * green) * num.max(0.0, heat - 0.306))
+    spent = fromBits(f[skin + 1])
+    burn = fromBits(f[skin + 3])
+    supply = 0.0
+    if burn > 0.0 || age >= fromBits(f[at + 3]) || pre > 0.417 + 0.386 * dry {
+        o = 0.13 * seed
+        patch = pyronoise.noise(4.73 * p.x + o, 4.73 * p.y + o, 4.73 * p.z + o)
+        tau = (3.03 + (0.861 - 3.03) * green) * (0.466 + 0.77 * patch + 0.426 * dry)
+        burn = burn + dt
+        spent = num.clamp01(spent + dt * (0.42 + 0.58 * oxygen) / tau)
+        front = pyronoise.smooth(0.0, 0.096, burn) * (1.0 - pyronoise.smooth(0.428, 1.0, spent))
+        load = pyronoise.smooth(0.008, 0.667, extent)
+        pulse = pyronoise.noise(7.2 * p.x, 7.2 * p.y + age * 3.67, 7.2 * p.z + p.z)
+        supply = front * (0.138 + 0.862 * load) * (0.382 + 1.127 * pulse) * (0.73 + 0.48 * dry) * (0.337 + 0.663 * oxygen)
+    }
+    skin = to + n * SKIN + i * 4
+    f[skin] = floatBits(pre)
+    f[skin + 1] = floatBits(spent)
+    f[skin + 2] = floatBits(supply)
+    f[skin + 3] = floatBits(burn)
+    if f[ASH] > 0 && leaf > 0.0 && spent > 0.562 { fly(mut f, i, from, to) }
+    return supply
+}
+
+fn windAt(f: u64[], wind: u64, p: vec.V3) -> vec.V3 {
+    nx = f[NX]
+    ny = f[NY]
+    x = num.clamp(p.x, 0.0, f64(nx) - 1.0)
+    y = num.clamp(p.y, 0.0, f64(ny) - 1.0)
+    z = num.clamp(p.z, 0.0, f64(f[NZ]) - 1.0)
+    ix = u64(x)
+    iy = u64(y)
+    iz = u64(z)
+    gx = x - f64(ix)
+    gy = y - f64(iy)
+    gz = z - f64(iz)
+    out = vec.V3(0.0, 0.0, 0.0)
+    for k in 0..8 {
+        jx = ix + k % 2
+        jy = iy + k / 2 % 2
+        jz = iz + k / 4
+        if jx < nx && jy < ny && jz < f[NZ] {
+            w = gx
+            if k % 2 == 0 { w = 1.0 - gx }
+            if k / 2 % 2 == 0 { w = w * (1.0 - gy) } else { w = w * gy }
+            if k / 4 == 0 { w = w * (1.0 - gz) } else { w = w * gz }
+            out = vec.add(out, vec.mul(vec.load(f, wind + ((jz * ny + jy) * nx + jx) * 4), w))
+        }
+    }
+    return out
+}
+
+// The ash of a burnt leaf flies with the wind for 1.68 s.
+fn fly(mut f: u64[], i: u64, from: u64, to: u64) {
+    n = f[CELLS]
+    at = from + n * FLIGHT + i * 4
+    moved = vec.load(f, at)
+    time = fromBits(f[at + 3])
+    if time < 1.68 {
+        nx = f[NX]
+        ny = f[NY]
+        dt = fromBits(f[DT])
+        pitch = vec.load(f, PITCH)
+        pos = vec.V3(f64(i % nx), f64(i / nx % ny), f64(i / (nx * ny)))
+        step = vec.V3(dt / pitch.x, dt / pitch.y, dt / pitch.z)
+        where = vec.V3(pos.x + moved.x / pitch.x, pos.y + moved.y / pitch.y, pos.z + moved.z / pitch.z)
+        wind = from + n * WIND
+        mid = vec.add(where, vec.mul(vec.scale(step, windAt(f, wind, where)), 0.5))
+        drift = vec.mul(windAt(f, wind, mid), 0.712)
+        drift = vec.V3(drift.x, drift.y + 0.306 - 0.641 * time, drift.z)
+        next = vec.add(where, vec.scale(step, drift))
+        wx = f64(nx)
+        wy = f64(ny)
+        wz = f64(f[NZ])
+        next = vec.V3(num.clamp(next.x, 0.011 * wx - 0.5, 0.989 * wx - 0.5), num.clamp(next.y, 0.011 * wy - 0.5, 0.989 * wy - 0.5), num.clamp(next.z, 0.011 * wz - 0.5, 0.989 * wz - 0.5))
+        moved = vec.scale(vec.sub(next, pos), pitch)
+        time = time + dt
+    }
+    at = to + n * FLIGHT + i * 4
+    vec.store(mut f, at, moved)
+    f[at + 3] = floatBits(time)
+}
+
+// ---- Sources ----
+
+// One stream over the part of the tick that it emits: 0 from, 3 to, 6 axis,
+// 9 radius, 10 gain, 11 speed. Words 0 and 1 of the list are the count and how
+// far any stream reaches, squared.
+const SWEEP = 12
+
+fn along(f: u64[], j: u64, t: f64) -> vec.V3 {
+    x = t * (1.79 - 0.79 * t)
+    return vec.add(vec.mul(vec.load(f, j + pyro.REACH), x), vec.mul(vec.load(f, j + pyro.BOW), 4.0 * x * (1.0 - x)))
+}
+
+fn sweeps(f: u64[], age: f64, dt: f64) -> u64[] {
+    out = array(2 + f[JETS] * SWEEP)
+    limit = 0.0
+    for i in 0..f[JETS] {
+        j = JET + i * pyro.JET
+        begin = fromBits(f[j + pyro.START])
+        end = fromBits(f[j + pyro.STOP])
+        first = num.max(begin, age - dt)
+        last = num.min(end, age)
+        if last > first {
+            a = (first - begin) / (end - begin)
+            b = (last - begin) / (end - begin)
+            t = (a + b) * 0.5
+            from = along(f, j, a)
+            to = along(f, j, b)
+            size = fromBits(f[j + pyro.JET_RADIUS])
+            round = size * (0.419 + t * (1.089 - 0.508 * t))
+            wick = size * (1.0 - 0.938 * t * (1.45 - 0.45 * t))
+            radius = num.mix(round, wick, fromBits(f[j + pyro.TAPER]))
+            v = vec.mul(vec.sub(to, from), 1.0 / num.max(0.00001, last - first))
+            speed = vec.length(v)
+            at = 2 + out[0] * SWEEP
+            vec.store(mut out, at, from)
+            vec.store(mut out, at + 3, to)
+            vec.store(mut out, at + 6, vec.mul(v, 1.0 / num.max(0.001, speed)))
+            out[at + 9] = floatBits(radius)
+            out[at + 10] = floatBits(fromBits(f[j + pyro.GAIN]) * num.clamp01((1.0 - t) * 3.1) * ((last - first) / dt))
+            out[at + 11] = floatBits(speed)
+            out[0] = out[0] + 1
+            far = num.max(vec.length(from), vec.length(to)) + radius * 1.98
+            limit = num.max(limit, far * far)
+        }
+    }
+    out[1] = floatBits(limit)
+    return move out
+}
+
+// What a source does to a cell: feed, new wind and growth of volume.
+struct Push {
+    feed: f64
+    vx: f64
+    vy: f64
+    vz: f64
+    growth: f64
+}
+
+fn streams(f: u64[], s: u64[], p: vec.V3, wind: vec.V3) -> Push {
+    if s[0] == 0 || vec.dot(p, p) > fromBits(s[1]) { return Push(0.0, wind.x, wind.y, wind.z, 0.0) }
+    o = f64(f[PLUME + pyro.SEED] % 83)
+    burst = get(f, pyro.BURST)
+    gx = 3.91 * p.x + o
+    gy = 3.91 * p.y + o
+    gz = 3.91 * p.z + o
+    coarse = pyronoise.noise(gx, gy, gz) - 0.5
+    fine = pyronoise.noise(gz * 2.718 + coarse * 2.51, gx * 2.718 + coarse * 2.51, gy * 2.718 + coarse * 2.51) - 0.5
+    span = 1.0 + coarse * 0.827 + 0.497 * fine
+    load = 0.0
+    flow = 0.0
+    growth = 0.0
+    impulse = vec.V3(0.0, 0.0, 0.0)
+    for i in 0..s[0] {
+        at = 2 + i * SWEEP
+        a = vec.load(s, at)
+        way = vec.sub(vec.load(s, at + 3), a)
+        u = num.clamp01(vec.dot(vec.sub(p, a), way) / num.max(0.000001, vec.dot(way, way)))
+        r = vec.sub(p, vec.add(a, vec.mul(way, u)))
+        width = fromBits(s[at + 9]) * span
+        q2 = vec.dot(r, r) / num.max(width * width, 1.0e-9)
+        if q2 <= 1.831 {
+            q = sqrt(q2)
+            d = vec.load(s, at + 6)
+            scaled = vec.mul(r, 1.0 / num.max(width, 0.0001))
+            forward = vec.dot(scaled, d)
+            side = vec.sub(scaled, vec.mul(d, forward))
+            off = vec.length(side)
+            field = (1.0 - pyronoise.smooth(0.481, 1.191, q)) * fromBits(s[at + 10])
+            skin = num.exp(-32.0 * (q - 0.699) * (q - 0.699))
+            load = num.max(load, field * (0.31 + 1.48 * skin))
+            core = 1.0 - pyronoise.smooth(0.198, 0.994, off)
+            ring = vec.mul(vec.sub(vec.mul(side, (forward + 0.343) * 1.42), vec.mul(d, off - 0.417)), 0.82)
+            axis = vec.add(vec.add(vec.mul(d, 0.22 + 0.78 * core), ring), vec.mul(scaled, 0.512))
+            carry = num.min(1.41, fromBits(s[at + 11]) / num.max(0.1, burst))
+            impulse = vec.add(impulse, vec.mul(axis, field * carry))
+            flow = flow + field
+            growth = num.max(growth, field * (0.271 + 0.73 * skin))
+        }
+    }
+    v = wind
+    if flow > 0.0 { v = vec.mix(wind, vec.mul(impulse, burst / num.max(1.0, flow)), num.clamp01(79.0 * fromBits(f[DT]) * flow)) }
+    feed = num.min(2.241, load * (1.071 + coarse * 0.71 + fine * 0.455)) * num.min(1.319, burst * 0.288)
+    return Push(feed, v.x, v.y, v.z, growth)
+}
+
+// How far a broken burst reaches along a direction of length one.
+fn reach(f: u64[], ray: vec.V3) -> f64 {
+    seed = f64(f[PLUME + pyro.SEED] % 87)
+    gx = num.sin(4.37 * (ray.y + 0.63 * seed) + 1.32 * num.sin(6.56 * ray.z + seed))
+    gy = num.sin(4.37 * (ray.z + 0.47 * seed) + 1.32 * num.sin(6.56 * ray.x + seed))
+    gz = num.sin(4.37 * (ray.x + 0.16 * seed) + 1.32 * num.sin(6.56 * ray.y + seed))
+    e = gx * 0.39 + gy * 0.27 + gz * 0.34
+    q = pyronoise.noise(3.43 * ray.x + seed + gx * 0.31, 3.43 * ray.y + seed + gy * 0.31, 3.43 * ray.z + seed + gz * 0.31)
+    r = pyronoise.noise(8.45 * ray.x + gx * 0.357 + seed, 8.45 * ray.y + gy * 0.357 + seed, 8.45 * ray.z + gz * 0.357 + seed) - 0.5
+    o = seed * 2.849
+    s = pyronoise.noise(13.17 * ray.x + gx * 0.483 + o, 13.17 * ray.y + gy * 0.483 + o, 13.17 * ray.z + gz * 0.483 + o) - 0.5
+    broad = pyronoise.smooth(-0.42, 0.53, e + 0.858 * (q - 0.5))
+    return 1.0 + (0.389 + 1.064 * num.clamp01(broad + 0.398 * r + 0.173 * s) - 1.0) * get(f, pyro.BREAKUP)
+}
+
+// A burst from the base, over within 0.121 s.
+fn blast(f: u64[], delta: vec.V3, wind: vec.V3, age: f64) -> Push {
+    still = Push(0.0, wind.x, wind.y, wind.z, 0.0)
+    burst = get(f, pyro.BURST)
+    if burst == 0.0 || age >= 0.121 { return still }
+    kick = get(f, pyro.BREAKUP)
+    d = vec.length(delta)
+    r = d / (get(f, pyro.RADIUS) + (0.53 + 0.49 * kick) * burst * age)
+    if r >= 1.73 { return still }
+    dir = vec.mul(delta, 1.0 / sqrt(num.max(1.0e-6, d * d)))
+    o = f64(f[PLUME + pyro.SEED] % 43)
+    angle = pyronoise.noise(dir.x * 2.43 + o, dir.y * 2.43 + o, dir.z * 2.43 + o)
+    drive = 1.0 - pyronoise.smooth(0.021, 0.12, age)
+    front = drive * (1.0 - pyronoise.smooth(0.57, 1.32, r)) * (0.31 + 1.32 * angle)
+    speed = burst * front * pyronoise.smooth(0.018, 0.47, r)
+    up = vec.V3(dir.x, dir.y + 0.224, dir.z)
+    if kick > 0.0 {
+        far = reach(f, dir)
+        relative = r / far
+        stretch = (0.13 + 1.19 * num.clamp01(far - 0.239)) * (1.0 - pyronoise.smooth(0.71, 1.11, relative))
+        front = num.mix(front, drive * (0.275 + 0.928 * pyronoise.smooth(0.08, 0.63, relative)) * stretch, kick)
+        speed = num.mix(speed, burst * drive * stretch * pyronoise.smooth(0.03, 0.46, relative), kick)
+        up = vec.add(up, vec.mul(vec.cross(dir, vec.V3(-0.39, 0.627, 0.481)), kick * (0.357 - 0.756 * angle)))
+    }
+    v = vec.add(wind, vec.mul(up, num.max(0.0, speed - vec.dot(wind, dir)) * 0.723))
+    return Push(front * num.min(1.73, burst * 0.288), v.x, v.y, v.z, 0.0)
+}
+
+// The swirls that the grid is too coarse for.
+fn disturb(f: u64[], p: vec.V3, age: f64, hot: f64, smoke: f64, shade: vec.V3) -> vec.V3 {
+    seed = f[PLUME + pyro.SEED]
+    o = 0.437 * f64(seed % 97)
+    wx = p.x * 9.28 + 0.63 * age + o
+    wy = p.y * 9.28 - 1.94 * age + o
+    wz = p.z * 9.28 + 0.415 * age + o
+    ex = num.cos(wy + 0.65 * num.sin(wz)) - num.sin(wz - 0.544 * num.cos(wy))
+    ey = num.cos(wz + 0.65 * num.sin(wx)) - num.sin(wx - 0.544 * num.cos(wz))
+    ez = num.cos(wx + 0.65 * num.sin(wy)) - num.sin(wy - 0.544 * num.cos(wx))
+    fx = num.sin(2.57 * wz + ex) - num.cos(2.87 * wy)
+    fy = num.sin(2.57 * wx + ey) - num.cos(2.87 * wz)
+    fz = num.sin(2.57 * wy + ez) - num.cos(2.87 * wx)
+    rim = (0.69 - hot) * num.clamp01(4.0 * hot)
+    dose = num.clamp01(1.41 * hot + 0.21 * smoke)
+    rough = get(f, pyro.TURBULENCE)
+    roll = vec.V3(rough * (3.15 * ex + 2.27 * fx) * dose, rough * (12.31 * rim + (3.15 * ey + 2.27 * fy) * dose), rough * (3.15 * ez + 2.27 * fz) * dose)
+    kick = get(f, pyro.BREAKUP)
+    if kick > 0.0 {
+        k = 1.0 / num.max(0.01, get(f, pyro.RADIUS))
+        q = 0.312 * f64(seed % 47)
+        qx = p.x * k + q
+        qy = p.y * k + q
+        qz = p.z * k + q
+        swirl = vec.V3(num.sin(qz * 4.71 + 1.18 * num.cos(qy * 2.92)), num.sin(qx * 4.71 + 1.18 * num.cos(qz * 2.92)), num.sin(qy * 4.71 + 1.18 * num.cos(qx * 2.92)))
+        d = vec.sub(p, vector3(f, pyro.BASE))
+        twist = vec.cross(swirl, vec.mul(d, 1.0 / sqrt(0.1 + vec.dot(d, d))))
+        roll = vec.add(roll, vec.mul(twist, kick * (36.87 * hot + 7.52 * num.min(smoke, 1.0))))
+    }
+    if f[JETS] > 0 {
+        steep = vec.length(shade)
+        shear = vec.cross(vec.mul(shade, 1.0 / sqrt(num.max(1.0e-6, steep * steep))), vec.V3(ex, ey, ez))
+        roll = vec.add(roll, vec.mul(vec.add(vec.mul(shear, 10.72), vec.mul(vec.V3(fx, fy, fz), 6.71)), rough * num.clamp01(6.4 * steep)))
+    }
+    return vec.mul(roll, fromBits(f[DT]))
+}
+
+// ---- Burning ----
+
+fn react(mut f: u64[], tick: u64) {
+    nx = f[NX]
+    ny = f[NY]
+    nz = f[NZ]
+    n = f[CELLS]
+    plane = nx * ny
+    dt = fromBits(f[DT])
+    px = fromBits(f[PITCH])
+    py = fromBits(f[PITCH + 1])
+    pz = fromBits(f[PITCH + 2])
+    sx = dt / px
+    sy = dt / py
+    sz = dt / pz
+    mx = f64(nx) - 1.0
+    my = f64(ny) - 1.0
+    mz = f64(nz) - 1.0
+    a = f[STATES + (tick - 1 & 1)]
+    b = f[STATES + (tick & 1)]
+    wind = a + n * WIND
+    gas = a + n * GAS
+    toGas = b + n * GAS
+    guess = f[SCRATCH] + n * GUESS
+    mixed = f[SCRATCH] + n * MIXED
+    spin = f[SCRATCH] + n * SPIN
+    motion = f[SCRATCH] + n * MOTION
+    rhs = f[SCRATCH] + n * RHS
+    surface = f[SURFACE]
+    seed = f[PLUME + pyro.SEED]
+    base = vector3(f, pyro.BASE)
+    low = vec.load(f, LOW)
+    push = vector3(f, pyro.VELOCITY)
+    radius = get(f, pyro.RADIUS)
+    burst = get(f, pyro.BURST)
+    kick = get(f, pyro.BREAKUP)
+    rough = get(f, pyro.TURBULENCE)
+    age = f64(tick) * dt
+    life = num.clamp(get(f, pyro.HEIGHT) / push.y, 0.072, 5.0)
+    on = 1.0
+    duration = get(f, pyro.DURATION)
+    if duration > 0.0 { on = 1.0 - pyronoise.smooth(0.68, 1.0, age / duration) }
+    limit = num.max(4.9, 1.12 * burst)
+    smoking = cold(f)
+    vaporLoss = num.exp(-0.38 * dt)
+    smokeLoss = num.exp(-0.044 * dt)
+    taps = sweeps(f, age, dt)
+    pilotGain = 1.0 - 0.731 * kick
+    if f[JETS] > 0 { pilotGain = 0.46 * pilotGain }
+    out = array(8)
+    for z in 0..nz {
+        for y in 0..ny {
+            for x in 0..nx {
+                i = (z * ny + y) * nx + x
+                i4 = i * 4
+                f[rhs + i] = 0
+                if fromBits(f[surface + i4]) > SOLID {
+                    for k in 0..4 {
+                        f[motion + i4 + k] = 0
+                        f[toGas + i4 + k] = 0
+                        if f[FUEL] > 0 { f[b + n * SKIN + i4 + k] = 0 }
+                        if f[ASH] > 0 { f[b + n * FLIGHT + i4 + k] = 0 }
+                    }
+                } else {
+                    qx = f64(x)
+                    qy = f64(y)
+                    qz = f64(z)
+                    // The cells that gave this gas bound the correction.
+                    cx = fromBits(f[motion + i4])
+                    cy = fromBits(f[motion + i4 + 1])
+                    cz = fromBits(f[motion + i4 + 2])
+                    if cx < 0.0 { cx = 0.0 }
+                    if cx > mx { cx = mx }
+                    if cy < 0.0 { cy = 0.0 }
+                    if cy > my { cy = my }
+                    if cz < 0.0 { cz = 0.0 }
+                    if cz > mz { cz = mz }
+                    ix = u64(cx)
+                    iy = u64(cy)
+                    iz = u64(cz)
+                    e0 = ((iz * ny + iy) * nx + ix) * 4
+                    e1 = e0
+                    if ix + 1 < nx { e1 = e0 + 4 }
+                    ey = 0
+                    if iy + 1 < ny { ey = nx * 4 }
+                    ez = 0
+                    if iz + 1 < nz { ez = plane * 4 }
+                    e2 = e0 + ey
+                    e3 = e1 + ey
+                    // Follow the guess forward to see how far it is off.
+                    cx = qx + 0.5 * sx * fromBits(f[guess + i4])
+                    cy = qy + 0.5 * sy * fromBits(f[guess + i4 + 1])
+                    cz = qz + 0.5 * sz * fromBits(f[guess + i4 + 2])
+                    if cx < 0.0 { cx = 0.0 }
+                    if cx > mx { cx = mx }
+                    if cy < 0.0 { cy = 0.0 }
+                    if cy > my { cy = my }
+                    if cz < 0.0 { cz = 0.0 }
+                    if cz > mz { cz = mz }
+                    ix = u64(cx)
+                    iy = u64(cy)
+                    iz = u64(cz)
+                    gx = cx - f64(ix)
+                    gy = cy - f64(iy)
+                    gz = cz - f64(iz)
+                    dx = 0
+                    if ix + 1 < nx { dx = 4 }
+                    dy = 0
+                    if iy + 1 < ny { dy = nx * 4 }
+                    dz = 0
+                    if iz + 1 < nz { dz = plane * 4 }
+                    at = guess + ((iz * ny + iy) * nx + ix) * 4
+                    w0 = (1.0 - gx) * (1.0 - gy)
+                    w1 = gx * (1.0 - gy)
+                    w2 = (1.0 - gx) * gy
+                    w3 = gx * gy
+                    hz = 1.0 - gz
+                    ox = hz * (w0 * fromBits(f[at]) + w1 * fromBits(f[at + dx]) + w2 * fromBits(f[at + dy]) + w3 * fromBits(f[at + dy + dx])) + gz * (w0 * fromBits(f[at + dz]) + w1 * fromBits(f[at + dz + dx]) + w2 * fromBits(f[at + dz + dy]) + w3 * fromBits(f[at + dz + dy + dx]))
+                    at = at + 1
+                    oy = hz * (w0 * fromBits(f[at]) + w1 * fromBits(f[at + dx]) + w2 * fromBits(f[at + dy]) + w3 * fromBits(f[at + dy + dx])) + gz * (w0 * fromBits(f[at + dz]) + w1 * fromBits(f[at + dz + dx]) + w2 * fromBits(f[at + dz + dy]) + w3 * fromBits(f[at + dz + dy + dx]))
+                    at = at + 1
+                    oz = hz * (w0 * fromBits(f[at]) + w1 * fromBits(f[at + dx]) + w2 * fromBits(f[at + dy]) + w3 * fromBits(f[at + dy + dx])) + gz * (w0 * fromBits(f[at + dz]) + w1 * fromBits(f[at + dz + dx]) + w2 * fromBits(f[at + dz + dy]) + w3 * fromBits(f[at + dz + dy + dx]))
+                    cx = qx + sx * ox
+                    cy = qy + sy * oy
+                    cz = qz + sz * oz
+                    if cx < 0.0 { cx = 0.0 }
+                    if cx > mx { cx = mx }
+                    if cy < 0.0 { cy = 0.0 }
+                    if cy > my { cy = my }
+                    if cz < 0.0 { cz = 0.0 }
+                    if cz > mz { cz = mz }
+                    ix = u64(cx)
+                    iy = u64(cy)
+                    iz = u64(cz)
+                    gx = cx - f64(ix)
+                    gy = cy - f64(iy)
+                    gz = cz - f64(iz)
+                    dx = 0
+                    if ix + 1 < nx { dx = 4 }
+                    dy = 0
+                    if iy + 1 < ny { dy = nx * 4 }
+                    dz = 0
+                    if iz + 1 < nz { dz = plane * 4 }
+                    j = ((iz * ny + iy) * nx + ix) * 4
+                    hz = 1.0 - gz
+                    w0 = (1.0 - gx) * (1.0 - gy) * hz
+                    w1 = gx * (1.0 - gy) * hz
+                    w2 = (1.0 - gx) * gy * hz
+                    w3 = gx * gy * hz
+                    w4 = (1.0 - gx) * (1.0 - gy) * gz
+                    w5 = gx * (1.0 - gy) * gz
+                    w6 = (1.0 - gx) * gy * gz
+                    w7 = gx * gy * gz
+                    for k in 0..8 {
+                        o = guess + k
+                        v = wind + k
+                        if k > 3 {
+                            o = mixed + k - 4
+                            v = gas + k - 4
+                        }
+                        back = w0 * fromBits(f[o + j]) + w1 * fromBits(f[o + j + dx]) + w2 * fromBits(f[o + j + dy]) + w3 * fromBits(f[o + j + dy + dx]) + w4 * fromBits(f[o + j + dz]) + w5 * fromBits(f[o + j + dz + dx]) + w6 * fromBits(f[o + j + dz + dy]) + w7 * fromBits(f[o + j + dz + dy + dx])
+                        c = fromBits(f[o + i4]) + 0.5 * (fromBits(f[v + i4]) - back)
+                        g = fromBits(f[v + e0])
+                        h = g
+                        t = fromBits(f[v + e1])
+                        if t < g { g = t }
+                        if t > h { h = t }
+                        t = fromBits(f[v + e2])
+                        if t < g { g = t }
+                        if t > h { h = t }
+                        t = fromBits(f[v + e3])
+                        if t < g { g = t }
+                        if t > h { h = t }
+                        if ez > 0 {
+                            t = fromBits(f[v + e0 + ez])
+                            if t < g { g = t }
+                            if t > h { h = t }
+                            t = fromBits(f[v + e1 + ez])
+                            if t < g { g = t }
+                            if t > h { h = t }
+                            t = fromBits(f[v + e2 + ez])
+                            if t < g { g = t }
+                            if t > h { h = t }
+                            t = fromBits(f[v + e3 + ez])
+                            if t < g { g = t }
+                            if t > h { h = t }
+                        }
+                        if c > h { c = h }
+                        if c < g { c = g }
+                        out[k] = floatBits(c)
+                    }
+                    vx = fromBits(out[0])
+                    vy = fromBits(out[1])
+                    vz = fromBits(out[2])
+                    heat = fromBits(out[3])
+                    vapor = fromBits(out[4])
+                    smoke = fromBits(out[5])
+                    glow = fromBits(out[6])
+                    oxygen = 1.0 - num.clamp01(fromBits(out[7]))
+                    wx = low.x + (qx + 0.5) * px
+                    wy = low.y + (qy + 0.5) * py
+                    wz = low.z + (qz + 0.5) * pz
+                    rx = wx - base.x
+                    ry = wy - base.y
+                    rz = wz - base.z
+                    dry = pyronoise.unit(seed + x + 631 * y + 136117 * z)
+                    pilot = 0.0
+                    near = sqrt(rx * rx + ry * ry + rz * rz)
+                    if near < radius { pilot = on * (1.0 - pyronoise.smooth(0.12, 1.0, near / radius)) }
+                    front = 0.0
+                    if f[JETS] > 0 {
+                        if taps[0] > 0 {
+                            w = streams(f, taps, vec.V3(rx, ry, rz), vec.V3(vx, vy, vz))
+                            front = w.feed
+                            vx = w.vx
+                            vy = w.vy
+                            vz = w.vz
+                            f[rhs + i] = floatBits(w.growth)
+                        }
+                    } else if burst > 0.0 && age < 0.121 {
+                        w = blast(f, vec.V3(rx, ry, rz), vec.V3(vx, vy, vz), age)
+                        front = w.feed
+                        vx = w.vx
+                        vy = w.vy
+                        vz = w.vz
+                    }
+                    pilot = pilot * pilotGain
+                    feed = pilot
+                    if f[FUEL] > 0 && !smoking { feed = num.max(pilot, kindle(mut f, tick, i, vec.V3(wx, wy, wz), heat, oxygen, dry, age)) }
+                    feed = feed + front
+                    if pilot > 0.0 {
+                        t = num.clamp01(3.7 * pilot * dt)
+                        g = 0.39 + 0.61 * dry
+                        vx = vx + (push.x * g - vx) * t
+                        vy = vy + (push.y * g - vy) * t
+                        vz = vz + (push.z * g - vz) * t
+                    }
+                    hot = 0.0
+                    if smoking { smoke = smoke + dt * 8.4 * pilot } else if feed != 0.0 || vapor != 0.0 || heat != 0.0 || glow != 0.0 || smoke != 0.0 || oxygen != 1.0 {
+                        vapor = num.min(1.72, vapor + dt * 12.68 * feed)
+                        heat = heat + dt * 7.87 * feed
+                        ignition = pyronoise.smooth(0.139, 0.49, heat + 0.442 * feed)
+                        rate = ignition * pyronoise.smooth(0.088, 0.846, oxygen) * num.min(5.1, 12.35 * vapor)
+                        mass = num.min(vapor, rate * dt)
+                        vapor = (vapor - mass) * vaporLoss
+                        rich = num.clamp01(0.91 * vapor + 0.74 * (1.0 - oxygen))
+                        heat = num.min(1.46, heat + 1.22 * mass) * num.exp(0.0 - dt * (1.21 + 0.68 * heat) / life)
+                        hot = num.max(glow * num.exp(0.0 - dt * (2.41 + 2.45 * oxygen) / life), num.clamp01(mass / (dt * 4.16)))
+                        oxygen = num.clamp01(oxygen - 0.941 * mass + dt * (1.0 - oxygen) * 0.482)
+                        smoke = (smoke + mass * (0.184 + 0.613 * rich)) * num.exp(0.0 - dt * 0.781 * heat * oxygen)
+                        vy = vy + dt * (8.82 * num.min(1.139, heat) - 0.14 * smoke)
+                    }
+                    f[toGas + i4] = floatBits(vapor)
+                    f[toGas + i4 + 1] = floatBits(num.min(6.0, smoke * smokeLoss))
+                    f[toGas + i4 + 2] = floatBits(hot)
+                    f[toGas + i4 + 3] = floatBits(1.0 - oxygen)
+                    // Give back the spin that the grid wears down.
+                    l = i4
+                    r = i4
+                    if x > 0 { l = l - 4 }
+                    if x + 1 < nx { r = r + 4 }
+                    d = i4
+                    u = i4
+                    if y > 0 { d = d - nx * 4 }
+                    if y + 1 < ny { u = u + nx * 4 }
+                    q = i4
+                    p = i4
+                    if z > 0 { q = q - plane * 4 }
+                    if z + 1 < nz { p = p + plane * 4 }
+                    ax = fromBits(f[spin + r + 3]) - fromBits(f[spin + l + 3])
+                    ay = fromBits(f[spin + u + 3]) - fromBits(f[spin + d + 3])
+                    az = fromBits(f[spin + p + 3]) - fromBits(f[spin + q + 3])
+                    t = ax * ax + ay * ay + az * az
+                    if t < 1.0e-7 { t = 1.0e-7 }
+                    t = dt * (17.46 + 6.18 * kick) * rough / sqrt(t)
+                    kx = fromBits(f[spin + i4])
+                    ky = fromBits(f[spin + i4 + 1])
+                    kz = fromBits(f[spin + i4 + 2])
+                    vx = vx + t * (ay * kz - az * ky)
+                    vy = vy + t * (az * kx - ax * kz)
+                    vz = vz + t * (ax * ky - ay * kx)
+                    if hot + smoke > 0.009 {
+                        shade = vec.V3(fromBits(f[guess + r + 3]) - fromBits(f[guess + l + 3]), fromBits(f[guess + u + 3]) - fromBits(f[guess + d + 3]), fromBits(f[guess + p + 3]) - fromBits(f[guess + q + 3]))
+                        more = disturb(f, vec.V3(wx, wy, wz), age, hot, smoke, shade)
+                        vx = vx + more.x
+                        vy = vy + more.y
+                        vz = vz + more.z
+                    }
+                    t = num.exp(0.0 - dt * (0.296 + 5.73 * fromBits(f[surface + i4 + 1]) + 1.06 * fromBits(f[surface + i4 + 2])))
+                    g = vx * vx + vy * vy + vz * vz
+                    g = sqrt(num.max(1.0e-8, g * t * t))
+                    if g > limit { t = t * limit / g }
+                    vx = vx * t
+                    vy = vy * t
+                    vz = vz * t
+                    if x == 0 || x + 1 == nx { vx = 0.0 }
+                    if y == 0 || y + 1 == ny { vy = 0.0 }
+                    if z == 0 || z + 1 == nz { vz = 0.0 }
+                    f[motion + i4] = floatBits(vx)
+                    f[motion + i4 + 1] = floatBits(vy)
+                    f[motion + i4 + 2] = floatBits(vz)
+                    f[motion + i4 + 3] = floatBits(heat)
+                }
+            }
+        }
+    }
+}
+
+// ---- Volume ----
+
+// What the pressure has to undo: the flow out of each cell less the growth of
+// the hot gas and of the source.
+fn divergence(f: u64[], tick: u64, solid: u64[], mut rhs: u64[]) {
+    nx = f[NX]
+    ny = f[NY]
+    nz = f[NZ]
+    n = f[CELLS]
+    plane = nx * ny
+    motion = f[SCRATCH] + n * MOTION
+    from = f[SCRATCH] + n * RHS
+    glow = f[STATES + (tick & 1)] + n * GAS + 2
+    age = fromBits(f[DT]) * f64(tick)
+    drive = 1.0 - pyronoise.smooth(0.021, 0.12, age)
+    burst = get(f, pyro.BURST)
+    kick = get(f, pyro.BREAKUP)
+    wide = get(f, pyro.RADIUS)
+    radius = wide + (0.53 + 0.49 * kick) * burst * age
+    low = vec.load(f, LOW)
+    pitch = vec.load(f, PITCH)
+    base = vector3(f, pyro.BASE)
+    stream = 1.238 * burst * pitch.y / num.max(0.051, wide)
+    for z in 0..nz {
+        for y in 0..ny {
+            for x in 0..nx {
+                i = (z * ny + y) * nx + x
+                i4 = motion + i * 4
+                vx = fromBits(f[i4])
+                vy = fromBits(f[i4 + 1])
+                vz = fromBits(f[i4 + 2])
+                l = vx
+                r = vx
+                if x > 0 { if solid[i - 1] > 0 { l = 0.0 - vx } else { l = fromBits(f[i4 - 4]) } }
+                if x + 1 < nx { if solid[i + 1] > 0 { r = 0.0 - vx } else { r = fromBits(f[i4 + 4]) } }
+                d = vy
+                u = vy
+                if y > 0 { if solid[i - nx] > 0 { d = 0.0 - vy } else { d = fromBits(f[i4 + 1 - nx * 4]) } }
+                if y + 1 < ny { if solid[i + nx] > 0 { u = 0.0 - vy } else { u = fromBits(f[i4 + 1 + nx * 4]) } }
+                h = vz
+                g = vz
+                if z > 0 { if solid[i - plane] > 0 { h = 0.0 - vz } else { h = fromBits(f[i4 + 2 - plane * 4]) } }
+                if z + 1 < nz { if solid[i + plane] > 0 { g = 0.0 - vz } else { g = fromBits(f[i4 + 2 + plane * 4]) } }
+                more = 0.023 * fromBits(f[glow + i * 4])
+                if f[JETS] > 0 { more = more + stream * fromBits(f[from + i]) } else if burst > 0.0 && drive > 0.0 {
+                    p = vec.V3(low.x + (f64(x) + 0.5) * pitch.x - base.x, low.y + (f64(y) + 0.5) * pitch.y - base.y, low.z + (f64(z) + 0.5) * pitch.z - base.z)
+                    far = vec.length(p)
+                    share = 1.0
+                    if kick > 0.0 && far < radius * 1.47 { share = reach(f, vec.mul(p, 1.0 / num.max(1.0e-5, far))) }
+                    more = more + 1.61 * burst * drive * (1.0 - pyronoise.smooth(0.18, 1.0, far / (share * radius))) * share * pitch.y / radius
+                }
+                rhs[i] = floatBits(0.5 * (r - l + u - d + g - h) - more)
+            }
+        }
+    }
+}
+
+// One Jacobi pass. The pressure of a wall is that of the cell next to it.
+fn relax(nx: u64, ny: u64, nz: u64, walls: bool, solid: u64[], rhs: u64[], p: u64[], mut out: u64[]) {
+    plane = nx * ny
+    for z in 0..nz {
+        for y in 0..ny {
+            row = (z * ny + y) * nx
+            down = row
+            if y > 0 { down = row - nx }
+            up = row
+            if y + 1 < ny { up = row + nx }
+            back = row
+            if z > 0 { back = row - plane }
+            front = row
+            if z + 1 < nz { front = row + plane }
+            for x in 0..nx {
+                i = row + x
+                v = fromBits(p[i])
+                a = v
+                if x > 0 { a = fromBits(p[i - 1]) }
+                b = v
+                if x + 1 < nx { b = fromBits(p[i + 1]) }
+                c = fromBits(p[down + x])
+                d = fromBits(p[up + x])
+                e = fromBits(p[back + x])
+                g = fromBits(p[front + x])
+                if walls {
+                    if x > 0 { if solid[i - 1] > 0 { a = v } }
+                    if x + 1 < nx { if solid[i + 1] > 0 { b = v } }
+                    if solid[down + x] > 0 { c = v }
+                    if solid[up + x] > 0 { d = v }
+                    if solid[back + x] > 0 { e = v }
+                    if solid[front + x] > 0 { g = v }
+                    if solid[i] > 0 { out[i] = 0 } else { out[i] = floatBits((b + a + d + c + e + g - fromBits(rhs[i])) / 6.0) }
+                } else {
+                    out[i] = floatBits((b + a + d + c + e + g - fromBits(rhs[i])) * 0.16666666666666666)
+                }
+            }
+        }
+    }
+}
+
+fn project(mut f: u64[], tick: u64, solid: u64[], p: u64[]) {
+    nx = f[NX]
+    ny = f[NY]
+    nz = f[NZ]
+    n = f[CELLS]
+    plane = nx * ny
+    motion = f[SCRATCH] + n * MOTION
+    wind = f[STATES + (tick & 1)] + n * WIND
+    for z in 0..nz {
+        for y in 0..ny {
+            for x in 0..nx {
+                i = (z * ny + y) * nx + x
+                i4 = i * 4
+                if solid[i] > 0 { for k in 0..4 { f[wind + i4 + k] = 0 } } else {
+                    v = fromBits(p[i])
+                    vx = 0.0
+                    if x > 0 && x + 1 < nx {
+                        a = v
+                        if solid[i - 1] == 0 { a = fromBits(p[i - 1]) }
+                        b = v
+                        if solid[i + 1] == 0 { b = fromBits(p[i + 1]) }
+                        vx = fromBits(f[motion + i4]) - 0.5 * (b - a)
+                    }
+                    vy = 0.0
+                    if y > 0 && y + 1 < ny {
+                        a = v
+                        if solid[i - nx] == 0 { a = fromBits(p[i - nx]) }
+                        b = v
+                        if solid[i + nx] == 0 { b = fromBits(p[i + nx]) }
+                        vy = fromBits(f[motion + i4 + 1]) - 0.5 * (b - a)
+                    }
+                    vz = 0.0
+                    if z > 0 && z + 1 < nz {
+                        a = v
+                        if solid[i - plane] == 0 { a = fromBits(p[i - plane]) }
+                        b = v
+                        if solid[i + plane] == 0 { b = fromBits(p[i + plane]) }
+                        vz = fromBits(f[motion + i4 + 2]) - 0.5 * (b - a)
+                    }
+                    f[wind + i4] = floatBits(vx)
+                    f[wind + i4 + 1] = floatBits(vy)
+                    f[wind + i4 + 2] = floatBits(vz)
+                    f[wind + i4 + 3] = f[motion + i4 + 3]
+                }
+            }
+        }
+    }
+}
+
+// ---- The clock ----
+
+// Ticks since the start. A vent without a fire needs no air, because
+// `pyroflame` works its smoke out from the time alone.
+fn ticks(f: u64[], age: f64) -> f64 {
+    if get(f, pyro.TRAIL_SLOPE) > 0.0 && get(f, pyro.SOOT) == 0.0 && cold(f) { return 0.0 }
+    return num.max(0.0, age) * f64(f[HZ])
+}
+
+// The tick that a time needs. The state between two ticks is a blend.
+fn tickOf(f: u64[], age: f64) -> u64 {
+    return u64(num.ceil(ticks(f, age)))
+}
+
+fn copyState(mut f: u64[], from: u64, to: u64) {
+    for i in 0..f[STATE] { f[to + i] = f[from + i] }
+}
+
+fn anchor(f: u64[], k: u64) -> u64 {
+    return f[SAVED] + k * f[STATE]
+}
+
+// Run to the first tick at or after `age` seconds. The tick before it is kept
+// too, for `pyroflame` to blend with.
+fn advance(mut f: u64[], age: f64) {
+    end = tickOf(f, age)
+    if f[TICK] == end { return }
+    // A checkpoint holds one tick and a blend needs the last two, so start
+    // from one before `end`.
+    from = 0
+    if f[TICK] < end { from = f[TICK] }
+    found = MOST
+    for k in 0..f[ANCHORS] {
+        t = f[TICKS + k]
+        if from < t && t < end {
+            from = t
+            found = k
+        }
+    }
+    if found < MOST || from != f[TICK] {
+        for i in 0..f[STATE] * 2 { f[f[STATES] + i] = 0 }
+        if found < MOST { copyState(mut f, anchor(f, found), f[STATES + (from & 1)]) }
+        f[TICK] = from
+    }
+    n = f[CELLS]
+    nx = f[NX]
+    ny = f[NY]
+    nz = f[NZ]
+    solid = array(n)
+    walls = false
+    for i in 0..n {
+        if fromBits(f[f[SURFACE] + i * 4]) > SOLID {
+            solid[i] = 1
+            walls = true
+        }
+    }
+    rhs = array(n)
+    p = array(n)
+    q = array(n)
+    for tick in from + 1..end + 1 {
+        predict(mut f, tick)
+        react(mut f, tick)
+        divergence(f, tick, solid, mut rhs)
+        for i in 0..n { p[i] = 0 }
+        for pass in 0..PASSES / 2 {
+            relax(nx, ny, nz, walls, solid, rhs, p, mut q)
+            relax(nx, ny, nz, walls, solid, rhs, q, mut p)
+        }
+        project(mut f, tick, solid, p)
+        f[TICK] = tick
+        if f[ANCHORS] > 0 && tick % PERIOD == 0 {
+            k = tick / PERIOD % f[ANCHORS]
+            copyState(mut f, f[STATES + (tick & 1)], anchor(f, k))
+            f[TICKS + k] = tick
+        }
+    }
+}
+
+// Cell k of a field of the newest tick.
+fn read(f: u64[], field: u64, i: u64, channel: u64) -> f64 {
+    size = 4
+    if field == MAP || field == MAP2 { size = 3 }
+    return fromBits(f[f[STATES + (f[TICK] & 1)] + f[CELLS] * field + i * size + channel])
+}

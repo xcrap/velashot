@@ -1,0 +1,518 @@
+// Fields of cold vapor, plasma and steam that need no simulation, and their
+// Grids. Ports src/sim/pyro/cryo3d.blood and the exhaust, steam box and exclusion
+// box of plume3d.blood. Upstream evaluates these on the GPU only, so the
+// formulas come from its Metal shaders: pathtrace_cryo, pathtrace_air_medium,
+// pathtrace_aether_trace_phase and pathtrace_aether_light, and the bounds from
+// pathtrace_cryo_mac.m.
+//
+//   q = pyrofield.jet(from, to, 0.02, 0.06, 40.0, 4.0)
+//   g = pyrofield.bake(q, 0.01)
+//   issue = pyrofield.mount(mut d[worldwide.mapRow], mut parts, q, g)
+//   particlevolume.show(mut d, parts, mesh.identity())
+//
+// A baked jet is a Grid with one channel, extinction per scene unit. An exhaust
+// is a flame of `pyroflame`: four channels, light given off and extinction.
+import materialvolume
+import mesh
+import motionbounds
+import num
+import particlebillow
+import particlevolume
+import pyronoise
+import vec
+
+// Cold jets and shells ------------------------------------------------------
+
+const FROM = 0
+const TO = 3
+// How far the middle of a jet leaves the straight line.
+const BOW = 6
+// Core and sheath of a jet. Skin and thickness of a shell.
+const RADIUS = 9
+const WIDTH = 10
+// How much the sheath widens per unit of travel.
+const EXPANSION = 11
+const SIGMA = 12
+const SIGMA_SHEATH = 13
+const TURBULENCE = 14
+// Eddies per scene unit.
+const CURL = 15
+// How torn a jet is, or how far a shell has peeled, from 0 to 1.
+const TEAR = 16
+// The speed that carries the eddies.
+const WIND = 17
+const TIME = 20
+const ALBEDO = 21
+const ANISOTROPY = 24
+const SEED = 25
+const SHELL = 26
+const COLD = 28
+
+fn cold(from: vec.V3, to: vec.V3, radius: f64, width: f64, sigma: f64) -> u64[] {
+    q = array(COLD)
+    vec.store(mut q, FROM, from)
+    vec.store(mut q, TO, to)
+    q[RADIUS] = floatBits(radius)
+    q[WIDTH] = floatBits(width)
+    q[SIGMA] = floatBits(sigma)
+    q[CURL] = floatBits(4.0)
+    vec.store(mut q, ALBEDO, vec.V3(0.94, 0.96, 0.98))
+    q[ANISOTROPY] = floatBits(0.65)
+    return move q
+}
+
+// Vapor blown along a curve from `from` to `to`.
+fn jet(from: vec.V3, to: vec.V3, core: f64, sheath: f64, sigmaCore: f64, sigmaSheath: f64) -> u64[] {
+    q = cold(from, to, core, sheath, sigmaCore)
+    q[SIGMA_SHEATH] = floatBits(sigmaSheath)
+    q[EXPANSION] = floatBits(0.12)
+    q[TURBULENCE] = floatBits(0.7)
+    q[TEAR] = floatBits(0.65)
+    return move q
+}
+
+// Frost vapor around a cylinder. Raise TEAR from 0 to 1 to peel it off.
+fn shell(base: vec.V3, top: vec.V3, radius: f64, thickness: f64, sigma: f64) -> u64[] {
+    q = cold(base, top, radius, thickness, sigma)
+    q[TURBULENCE] = floatBits(0.65)
+    q[SHELL] = 1
+    return move q
+}
+
+fn real(q: u64[], at: u64) -> f64 {
+    return fromBits(q[at])
+}
+
+fn share(q: u64[], at: u64) -> bool {
+    return real(q, at) >= 0.0 && real(q, at) <= 1.0
+}
+
+// Why a jet or a shell cannot be drawn, or "".
+fn problem(q: u64[]) -> string {
+    if q.len < COLD { return "a cold field has 28 words" }
+    for i in 0..SEED { if !mesh.finite(real(q, i)) { return "a cold field needs finite numbers" } }
+    d = vec.sub(vec.load(q, TO), vec.load(q, FROM))
+    if vec.dot(d, d) < 1.0e-12 { return "a cold field needs two different ends" }
+    if !(real(q, RADIUS) > 0.0) || !(real(q, WIDTH) > 0.0) { return "a cold field needs a radius and a width" }
+    if q[SHELL] == 0 && real(q, WIDTH) < real(q, RADIUS) { return "the sheath of a jet holds its core" }
+    if real(q, SIGMA) < 0.0 || real(q, SIGMA_SHEATH) < 0.0 || real(q, EXPANSION) < 0.0 || !(real(q, CURL) > 0.0) { return "a cold field needs an extinction and an expansion of 0 or more and eddies" }
+    if !share(q, TURBULENCE) || !share(q, TEAR) || !share(q, ALBEDO) || !share(q, ALBEDO + 1) || !share(q, ALBEDO + 2) { return "the albedo, turbulence and tear of a cold field are from 0 to 1" }
+    if num.abs(real(q, ANISOTROPY)) > 0.95 { return "the anisotropy of a cold field is from -0.95 to 0.95" }
+    return ""
+}
+
+// How much wider a jet is at its end.
+fn growth(q: u64[]) -> f64 {
+    axis = vec.sub(vec.load(q, TO), vec.load(q, FROM))
+    mid = vec.add(vec.mul(axis, 0.5), vec.load(q, BOW))
+    return real(q, EXPANSION) * (vec.length(mid) + vec.length(vec.sub(axis, mid)))
+}
+
+fn axisOf(v: vec.V3, k: u64) -> f64 {
+    if k == 0 { return v.x }
+    if k == 1 { return v.y }
+    return v.z
+}
+
+fn bounds(q: u64[]) -> motionbounds.Bounds {
+    from = vec.load(q, FROM)
+    axis = vec.sub(vec.load(q, TO), from)
+    width = real(q, WIDTH)
+    out = array(6)
+    if q[SHELL] > 0 {
+        // The ends are planes. Only the way across widens.
+        r = real(q, RADIUS) + width * (2.0 + 5.0 * real(q, TEAR))
+        n = vec.unit(axis)
+        for k in 0..3 {
+            pad = r * sqrt(num.max(0.0, 1.0 - axisOf(n, k) * axisOf(n, k)))
+            a = axisOf(from, k)
+            b = a + axisOf(axis, k)
+            out[k] = floatBits(num.min(a, b) - pad)
+            out[k + 3] = floatBits(num.max(a, b) + pad)
+        }
+    } else {
+        bend = vec.mul(vec.load(q, BOW), 4.0)
+        more = growth(q)
+        for side in 0..2 {
+            sign = 1.5
+            if side == 0 { sign = -1.5 }
+            for k in 0..3 {
+                d = axisOf(axis, k) + sign * more
+                c = axisOf(bend, k)
+                t = 0.0
+                if c != 0.0 { t = num.clamp01(0.5 * (1.0 + d / c)) }
+                edge = axisOf(from, k) + sign * width
+                v = edge + t * (d + (1.0 - t) * c)
+                if side == 0 { out[k] = floatBits(num.min(v, num.min(edge, edge + d))) } else { out[k + 3] = floatBits(num.max(v, num.max(edge, edge + d))) }
+            }
+        }
+    }
+    return motionbounds.bounds(vec.load(out, 0), vec.load(out, 3))
+}
+
+// Slow eddies that the wind carries.
+fn billow(q: vec.V3, t: f64) -> vec.V3 {
+    x = q.x * 1.51 + 0.19 * t
+    y = q.y * 1.51 - 0.14 * t
+    z = q.z * 1.51 + 0.11 * t
+    vx = num.cos(y + 0.73 * num.sin(z)) - num.sin(z - 0.57 * num.cos(y))
+    vy = num.cos(z + 0.73 * num.sin(x)) - num.sin(x - 0.57 * num.cos(z))
+    vz = num.cos(x + 0.73 * num.sin(y)) - num.sin(y - 0.57 * num.cos(x))
+    bx = q.x + vx * 0.46 + 0.13 * t
+    by = q.y + vy * 0.46 - 0.106 * t
+    bz = q.z + vz * 0.46 + 0.048 * t
+    s = 0.13 * t
+    return vec.V3(bx + 0.18 * num.sin(bz * 3.04 + num.cos(by * 2.37 + s)), by + 0.18 * num.sin(bx * 3.04 + num.cos(bz * 2.37 + s)), bz + 0.18 * num.sin(by * 3.04 + num.cos(bx * 2.37 + s)))
+}
+
+fn curve(d: vec.V3, b: vec.V3, t: f64) -> vec.V3 {
+    return vec.mul(vec.add(d, vec.mul(b, 1.0 - t)), t)
+}
+
+// The place on the curve nearest to v, from 0 to 1. It starts from both halves,
+// so an arm that bends back past its outlet is found too.
+fn nearest(d: vec.V3, b: vec.V3, v: vec.V3) -> f64 {
+    if vec.dot(b, b) == 0.0 { return num.clamp01(vec.dot(v, d) / vec.dot(d, d)) }
+    m = vec.add(vec.mul(d, 0.5), vec.mul(b, 0.25))
+    n = vec.sub(d, m)
+    u = 0.5 * num.clamp01(vec.dot(v, m) / num.max(vec.dot(m, m), 1.0e-12))
+    w = 0.5 + 0.5 * num.clamp01(vec.dot(vec.sub(v, m), n) / num.max(vec.dot(n, n), 1.0e-12))
+    a = vec.sub(v, curve(d, b, u))
+    c = vec.sub(v, curve(d, b, w))
+    t = w
+    if vec.dot(a, a) < vec.dot(c, c) { t = u }
+    for k in 0..3 {
+        tangent = vec.add(d, vec.mul(b, 1.0 - 2.0 * t))
+        r = vec.sub(v, curve(d, b, t))
+        h = vec.dot(tangent, tangent) + 2.0 * vec.dot(r, b)
+        if h > 1.0e-12 { t = num.clamp01(t + num.clamp(vec.dot(r, tangent) / h, -0.25, 0.25)) }
+    }
+    return t
+}
+
+fn fraction(x: f64) -> f64 {
+    return x - num.floor(x)
+}
+
+// Extinction at a point. `footprint` is the size of the pixel or cell that will
+// see it: a core with a smaller radius widens and thins out, which keeps the
+// light it takes.
+fn densityAt(q: u64[], more: f64, p: vec.V3, footprint: f64) -> f64 {
+    from = vec.load(q, FROM)
+    axis = vec.sub(vec.load(q, TO), from)
+    v = vec.sub(p, from)
+    solid = q[SHELL] > 0
+    width = real(q, WIDTH)
+    u = 0.0
+    bend = vec.V3(0.0, 0.0, 0.0)
+    if solid { u = vec.dot(v, axis) / vec.dot(axis, axis) } else {
+        bend = vec.mul(vec.load(q, BOW), 4.0)
+        u = nearest(axis, bend, v)
+    }
+    off = vec.sub(v, curve(axis, bend, u))
+    if solid { off = vec.sub(v, vec.mul(axis, u)) }
+    h = vec.length(off)
+    turbulence = real(q, TURBULENCE)
+    tear = real(q, TEAR)
+    grown = more * u
+    outer = width + grown
+    r = real(q, RADIUS) + 0.18 * grown
+    if solid {
+        h = h - r
+        if u < 0.0 || u > 1.0 || h < 0.0 || h > outer * (2.0 + 5.0 * tear) { return 0.0 }
+    } else if h >= 1.5 * num.max(outer, footprint) { return 0.0 }
+    n = 0.0
+    fine = 0.0
+    if turbulence > 0.0 || tear > 0.0 {
+        time = real(q, TIME)
+        k = real(q, CURL)
+        seed = f64(q[SEED] % 65536)
+        wind = vec.load(q, WIND)
+        // The frost of a shell turns with its hull.
+        o = p
+        if solid { o = v }
+        o = vec.V3((o.x - time * wind.x) * k + 97.0 * fraction(seed * 0.618034), (o.y - time * wind.y) * k + 97.0 * fraction(seed * 0.414214), (o.z - time * wind.z) * k + 97.0 * fraction(seed * 0.732051))
+        w = billow(o, 0.63 * time)
+        scale = footprint * k
+        n = (2.0 * pyronoise.plasma(w.x, w.y, w.z) - 1.0) * (1.0 - pyronoise.smooth(0.25, 0.65, scale))
+        s = 1.8 * n
+        fine = (2.0 * pyronoise.plasma(w.x * 3.14 + s, w.y * 3.14 + s, w.z * 3.14 + s) - 1.0) * (1.0 - pyronoise.smooth(0.09, 0.21, scale))
+    }
+    if solid {
+        x = h / outer
+        lip = 1.0 + 0.45 * turbulence * n
+        shard = pyronoise.smooth(-0.18, 0.32, n + 0.56 * fine)
+        attached = (1.0 - pyronoise.smooth(0.05, lip, x)) * (1.0 - tear * shard)
+        lift = 0.85 + 0.54 * n + tear * (1.4 + 3.5 * shard)
+        weight = (0.36 * turbulence + 0.62 * tear) * pyronoise.smooth(0.03, 0.52, n - 0.47 * fine)
+        strand = weight * num.exp(-11.56 * (x - lift) * (x - lift))
+        return real(q, SIGMA) * (attached + strand) * num.max(0.0, 1.0 + turbulence * (0.57 * n + 0.36 * fine))
+    }
+    rc = num.max(r, footprint)
+    rs = num.max(outer, footprint)
+    mixIn = pyronoise.smooth(0.0, 0.25, u)
+    roll = mixIn * turbulence * (0.7 * n + 0.3 * fine)
+    core = real(q, SIGMA) * (r / rc) * (1.0 - pyronoise.smooth(0.1, 1.0, h / (rc * (1.0 + 0.16 * roll))))
+    sheath = real(q, SIGMA_SHEATH) * (outer / rs) * (1.0 - pyronoise.smooth(0.12, 1.0, h / (rs * (1.0 + 0.5 * roll))))
+    sheath = sheath * (0.16 + 0.84 * mixIn) * num.max(0.0, 1.0 + roll + tear * mixIn * fine)
+    return core * (1.0 - pyronoise.smooth(0.4, 1.0, u)) + sheath * (1.0 - pyronoise.smooth(0.72, 1.0, u))
+}
+
+fn density(q: u64[], p: vec.V3, footprint: f64) -> f64 {
+    return densityAt(q, growth(q), p, footprint)
+}
+
+// The field as a Grid with one channel. The cells are cubes with sides of
+// `voxel`, or larger if an axis would need more than 512 of them.
+fn bake(q: u64[], voxel: f64) -> u64[] {
+    issue = problem(q)
+    if issue != "" { fail("pyrofield: " + issue) }
+    if !(voxel > 0.0) { fail("pyrofield: a voxel needs a size") }
+    b = bounds(q)
+    size = motionbounds.size(b)
+    step = num.max(voxel, num.max(size.x, num.max(size.y, size.z)) / 511.0)
+    low = motionbounds.low(b)
+    if q[SHELL] == 0 {
+        // Room for a core that the voxels widen.
+        low = vec.V3(low.x - 1.5 * step, low.y - 1.5 * step, low.z - 1.5 * step)
+        size = vec.V3(size.x + 3.0 * step, size.y + 3.0 * step, size.z + 3.0 * step)
+        step = num.max(step, num.max(size.x, num.max(size.y, size.z)) / 511.0)
+    }
+    g = particlebillow.grid(u64(num.ceil(size.x / step)), u64(num.ceil(size.y / step)), u64(num.ceil(size.z / step)), 1, step, low)
+    more = growth(q)
+    at = particlebillow.GRID_HEAD
+    for z in 0..g[2] {
+        for y in 0..g[1] {
+            for x in 0..g[0] {
+                p = vec.V3(low.x + (f64(x) + 0.5) * step, low.y + (f64(y) + 0.5) * step, low.z + (f64(z) + 0.5) * step)
+                g[at] = floatBits(densityAt(q, more, p, step))
+                at = at + 1
+            }
+        }
+    }
+    return move g
+}
+
+// Store a baked field as a volume of the scene, with its color and phase, for
+// `particlevolume.show`. Each field is a volume of its own. The result is ""
+// or why it does not fit.
+fn mount(mut maps: vector, mut parts: vector, q: u64[], g: u64[]) -> string {
+    if parts.len == 0 { for i in 0..particlevolume.REPORT { push(mut parts, 0) } }
+    peak = 0.0
+    for i in particlebillow.GRID_HEAD..g.len { peak = num.max(peak, fromBits(g[i])) }
+    if peak == 0.0 { return "" }
+    medium = materialvolume.medium()
+    medium[materialvolume.extinction] = floatBits(peak)
+    for i in 0..3 { medium[materialvolume.albedo + i] = q[ALBEDO + i] }
+    medium[materialvolume.forwardG] = q[ANISOTROPY]
+    even = particlebillow.grid(g[0], g[1], g[2], 1, fromBits(g[4]), vec.load(g, 5))
+    for i in particlebillow.GRID_HEAD..g.len { even[i] = floatBits(fromBits(g[i]) / peak) }
+    low = vec.load(g, 5)
+    step = fromBits(g[4])
+    high = vec.V3(low.x + f64(g[0]) * step, low.y + f64(g[1]) * step, low.z + f64(g[2]) * step)
+    v = vector()
+    particlevolume.homogeneous(mut v, low, high, medium)
+    return particlevolume.commit(mut maps, mut parts, v, 0, even, motionbounds.bounds(low, high), step)
+}
+
+// Exhausts ------------------------------------------------------------------
+//
+// A tapered column of plasma. `EX_LIGHT` is the light given off per scene unit
+// at its brightest. With a shear speed it is a cluster of 3, 10 and 20 nozzles
+// inside a cooler sheath.
+
+const EX_FROM = 0
+const EX_AXIS = 3
+const EX_R0 = 6
+const EX_R1 = 7
+const EX_LENGTH = 8
+const EX_LIGHT = 9
+const EX_SIGMA = 12
+// The part of the length before the light fades.
+const EX_CORE = 13
+// Shock cells along the length, or 0.
+const EX_CELLS = 14
+const EX_SHEAR = 15
+const EX_SHEATH = 16
+const EX_SEED = 19
+const EX_TIME = 20
+const EXHAUST = 21
+
+fn exhaust(from: vec.V3, axis: vec.V3, r0: f64, r1: f64, length: f64, glow: vec.V3) -> u64[] {
+    if !(r0 > 0.0) || !(r1 > 0.0) || !(length > 0.0) || !(vec.length(axis) > 0.0) { fail("pyrofield: an exhaust needs an axis, two radii and a length") }
+    e = array(EXHAUST)
+    vec.store(mut e, EX_FROM, from)
+    vec.store(mut e, EX_AXIS, vec.unit(axis))
+    e[EX_R0] = floatBits(r0)
+    e[EX_R1] = floatBits(r1)
+    e[EX_LENGTH] = floatBits(length)
+    vec.store(mut e, EX_LIGHT, glow)
+    e[EX_CORE] = floatBits(0.3)
+    return move e
+}
+
+// The nearest thread of an even ring of `count`.
+fn flute(radius: f64, angle: f64, ring: f64, count: f64, spread: f64) -> f64 {
+    x = angle * (count / num.tau()) + 0.5
+    offset = (x - num.floor(x) - 0.5) * (num.tau() / count)
+    d2 = (radius - ring) * (radius - ring) + 2.0 * radius * ring * (1.0 - num.cos(offset))
+    return num.exp(0.0 - d2 / (spread * spread))
+}
+
+fn plasma(e: u64[], z: f64, q: vec.V3) -> vec.V3 {
+    glow = vec.load(e, EX_LIGHT)
+    core = real(e, EX_CORE)
+    core = 1.0 - pyronoise.smooth(core, num.max(core + 0.0001, 1.0), z)
+    cells = real(e, EX_CELLS)
+    clock = fraction(0.61803399 * f64(e[EX_SEED] % 65536)) - real(e, EX_TIME)
+    speed = real(e, EX_SHEAR)
+    if !(speed > 0.0) {
+        rr = vec.dot(q, q)
+        rim = num.clamp01(1.0 - rr)
+        shock = 1.0
+        if cells > 0.0 { shock = 0.5 + 0.5 * num.cos(num.tau() * (z * cells + clock)) }
+        return vec.mul(glow, rim * rim * core * (shock + (1.0 - shock) * rr))
+    }
+    axis = vec.load(e, EX_AXIS)
+    north = vec.V3(1.0, 0.0, 0.0)
+    if num.abs(axis.y) < 0.95 { north = vec.V3(0.0, 1.0, 0.0) }
+    x = vec.unit(vec.cross(north, axis))
+    px = vec.dot(q, x)
+    py = vec.dot(q, vec.cross(axis, x))
+    r0 = real(e, EX_R0)
+    h = z * real(e, EX_LENGTH) / r0
+    run = h + clock * speed / r0
+    w = run + 0.22 * num.sin(0.91 * run + 1.2 * py)
+    mixIn = pyronoise.smooth(0.0, 1.4, h)
+    vx = px - 0.076 * mixIn * (num.sin(2.2 * w) + 0.53 * num.cos(5.41 * run + 1.7 * py))
+    vy = py - 0.076 * mixIn * (num.cos(2.57 * w) + 0.57 * num.sin(6.19 * run - 1.8 * px))
+    r = sqrt(vx * vx + vy * vy)
+    a = num.atan2(vy, vx + 1.0e-7)
+    twist = 0.09 * num.sin(2.32 * w) + 0.035 * num.sin(5.3 * a - 3.7 * w)
+    spread = 0.104 + 0.018 * num.min(4.0, h)
+    jets = flute(r, a + twist - num.pi() / 20.0, 0.75, 20.0, spread) + flute(r, a - 0.84 * twist, 0.414, 10.0, spread) + flute(r, a + twist, 0.16, 3.0, spread)
+    b = num.tau() * z * cells + 0.22 * num.sin(num.tau() * clock)
+    shock = 1.0
+    if cells > 0.0 { shock = 0.5 + 0.5 * num.cos(b) * num.cos(8.0 * r + 0.7 * num.sin(b)) }
+    breakup = num.sin(5.0 * a + 3.2 * w) + 0.66 * num.cos(9.0 * a - 7.3 * run + 4.0 * r) + 0.42 * num.sin(17.0 * a + 12.1 * w + 5.0 * r)
+    shear = mixIn * pyronoise.smooth(0.46, 0.76, r) * breakup
+    edge = r - 0.070 * shear
+    sharp = num.exp(-0.27 * h)
+    // The shocks fade over the first throat. The threads last in the sheath.
+    hot = num.exp(-1.85 * h) * num.clamp01(0.2 + 0.55 * jets + 0.25 * shock) * (1.0 - pyronoise.smooth(0.24, 0.78, r))
+    shape = 1.0 - pyronoise.smooth(0.39, 1.0, edge)
+    power = shape * shape * (1.0 + sharp * (1.23 * jets + 0.34 * shock - 0.55))
+    power = power + 0.07 * (1.0 - pyronoise.smooth(0.68, 1.0, edge)) * num.max(0.0, 0.7 + shear) + 0.32 * sharp * jets * num.exp(-1.8 * h)
+    power = power * core * (1.0 - pyronoise.smooth(0.925, 1.0, sqrt(px * px + py * py)))
+    return vec.mul(vec.mix(vec.load(e, EX_SHEATH), glow, hot), power)
+}
+
+// Add an exhaust to a flame of `pyroflame`, or to any Grid with four channels.
+// Each cell takes the mean of eight points, so thin threads do not flicker.
+fn pushExhaust(mut g: u64[], e: u64[]) {
+    if g[3] != 4 { fail("pyrofield: an exhaust needs a Grid with four channels") }
+    low = vec.load(g, 5)
+    pitch = pitchOf(g)
+    from = vec.load(e, EX_FROM)
+    axis = vec.load(e, EX_AXIS)
+    length = real(e, EX_LENGTH)
+    r0 = real(e, EX_R0)
+    r1 = real(e, EX_R1)
+    sigma = real(e, EX_SIGMA)
+    margin = vec.length(pitch)
+    for i in 0..g[0] * g[1] * g[2] {
+        c = vec.sub(vec.add(low, vec.scale(pitch, vec.V3(f64(i % g[0]) + 0.5, f64(i / g[0] % g[1]) + 0.5, f64(i / (g[0] * g[1])) + 0.5))), from)
+        h = vec.dot(c, axis)
+        if h > 0.0 - margin && h < length + margin && vec.length(vec.sub(c, vec.mul(axis, h))) < num.max(r0, r1) + margin {
+            sum = vec.V3(0.0, 0.0, 0.0)
+            inside = 0.0
+            for k in 0..8 {
+                v = vec.add(c, vec.scale(pitch, vec.V3(f64(k % 2) * 0.5 - 0.25, f64(k / 2 % 2) * 0.5 - 0.25, f64(k / 4) * 0.5 - 0.25)))
+                t = vec.dot(v, axis)
+                z = t / length
+                if z >= 0.0 && z <= 1.0 {
+                    q = vec.mul(vec.sub(v, vec.mul(axis, t)), 1.0 / num.mix(r0, r1, z))
+                    if vec.dot(q, q) <= 1.0 {
+                        sum = vec.add(sum, plasma(e, z, q))
+                        inside = inside + 0.125
+                    }
+                }
+            }
+            if inside > 0.0 {
+                at = particlebillow.GRID_HEAD + i * 4
+                vec.store(mut g, at, vec.add(vec.load(g, at), vec.mul(sum, 0.125)))
+                g[at + 3] = floatBits(fromBits(g[at + 3]) + inside * sigma)
+            }
+        }
+    }
+}
+
+// Boxes ---------------------------------------------------------------------
+
+// The size of a cell along each axis, whether or not the cells are cubes.
+fn pitchOf(g: u64[]) -> vec.V3 {
+    p = vec.load(g, 8)
+    if p.x > 0.0 && p.y > 0.0 && p.z > 0.0 { return p }
+    size = fromBits(g[4])
+    return vec.V3(size, size, size)
+}
+
+fn overlap(low: f64, pitch: f64, i: u64, center: f64, half: f64) -> f64 {
+    from = num.max(low + pitch * f64(i), center - half)
+    to = num.min(low + pitch * f64(i + 1), center + half)
+    return num.clamp01((to - from) / pitch)
+}
+
+// Add an even box to one channel of a Grid. A cell that the box fills in part
+// takes that part, so a thin sheet that moves keeps its light.
+fn pushBox(mut g: u64[], channel: u64, center: vec.V3, half: vec.V3, amount: f64) {
+    if !(half.x > 0.0) || !(half.y > 0.0) || !(half.z > 0.0) || !(amount >= 0.0) || channel >= g[3] { fail("pyrofield: a box needs a size, an amount of 0 or more and a channel of its Grid") }
+    low = vec.load(g, 5)
+    pitch = pitchOf(g)
+    for z in 0..g[2] {
+        wz = overlap(low.z, pitch.z, z, center.z, half.z)
+        if wz > 0.0 {
+            for y in 0..g[1] {
+                wy = wz * overlap(low.y, pitch.y, y, center.y, half.y)
+                if wy > 0.0 {
+                    for x in 0..g[0] {
+                        at = particlebillow.GRID_HEAD + ((z * g[1] + y) * g[0] + x) * g[3] + channel
+                        g[at] = floatBits(fromBits(g[at]) + amount * wy * overlap(low.x, pitch.x, x, center.x, half.x))
+                    }
+                }
+            }
+        }
+    }
+}
+
+// Cut a turned box out of every channel of a Grid, such as a cabin out of the
+// smoke around it. The values come back over `feather` outside the box.
+fn exclude(mut g: u64[], pose: u64[], half: vec.V3, feather: f64) {
+    x = vec.load(pose, 0)
+    y = vec.load(pose, 3)
+    z = vec.load(pose, 6)
+    dx = vec.cross(y, z)
+    dy = vec.cross(z, x)
+    dz = vec.cross(x, y)
+    det = vec.dot(dx, x)
+    if det == 0.0 || !(half.x > 0.0) || !(half.y > 0.0) || !(half.z > 0.0) { fail("pyrofield: a box to cut out needs a size and a pose that is not flat") }
+    low = vec.sub(vec.load(g, 5), vec.load(pose, 9))
+    pitch = pitchOf(g)
+    // Upstream measures the feather in the box, so scale the box, not the world.
+    sx = vec.length(x)
+    sy = vec.length(y)
+    sz = vec.length(z)
+    for i in 0..g[0] * g[1] * g[2] {
+        p = vec.add(low, vec.scale(pitch, vec.V3(f64(i % g[0]) + 0.5, f64(i / g[0] % g[1]) + 0.5, f64(i / (g[0] * g[1])) + 0.5)))
+        a = num.max(0.0, num.abs(vec.dot(dx, p) / det) * sx - half.x * sx)
+        b = num.max(0.0, num.abs(vec.dot(dy, p) / det) * sy - half.y * sy)
+        c = num.max(0.0, num.abs(vec.dot(dz, p) / det) * sz - half.z * sz)
+        d = sqrt(a * a + b * b + c * c)
+        keep = 1.0
+        if d <= 0.0 { keep = 0.0 } else if d < feather { keep = pyronoise.smooth(0.0, feather, d) }
+        if keep < 1.0 {
+            at = particlebillow.GRID_HEAD + i * g[3]
+            for k in 0..g[3] { g[at + k] = floatBits(fromBits(g[at + k]) * keep) }
+        }
+    }
+}

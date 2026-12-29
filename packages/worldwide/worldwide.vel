@@ -1,0 +1,931 @@
+// Scenes with every feature of upstream's renderer: wide materials, meshes with
+// UVs, colors and tangents, instances that move, balls and all kinds of light.
+// Ports the scene side of src/linux/trace/world.h, scene.c and bvh.c.
+//
+// A draft is a table of `rows` vectors that the caller owns:
+//
+//   d = vectors(worldwide.rows)
+//   gold = worldwide.surface(mut d, spec)
+//   worldwide.place(mut d, m, mesh.identity(), gold)
+//   w = worldwide.build(mut d)
+//
+// The result is a World whose word 13 is not zero, so a reader that only knows
+// plain scenes can refuse it. Its header goes on after the shared words:
+//
+//   13 feature bits, see below   14 object base   15 object count
+//   16 words of a triangle attribute   17 light base   18 light count
+//   19 root of the tree of instances, or 0   20 ball base   21 ball count
+//   22 pose base   23 stored triangles   24 dome base, or 0
+//   25 base of the mists   26 their number   27 base of the panes
+//   28 their number   29 base of a fire, or 0
+import material
+import mesh
+import num
+import vec
+import world
+
+// Rows of a draft.
+const rows = 15
+const soupRow = 0        // Triangles of placed meshes, 20 words each.
+const soupExtraRow = 1   // Their attributes, `extraSize` words each.
+const partRow = 2        // The same for meshes that only instances show.
+const partExtraRow = 3
+const meshRow = 4        // Eight words a stored mesh: first, count, sweeps.
+const objectRow = 5
+const poseRow = 6        // Poses of 12 doubles: three axes and the origin.
+const materialRow = 7
+const lightRow = 8       // Written by packages/light.
+const mapRow = 9         // Written by packages/material.
+const ballRow = 10       // 20 words a ball: a cloud item and its number.
+const domeRow = 11       // Written by packages/lightdome.
+const mistRow = 12       // Written by packages/tracemist.
+const paneRow = 13       // Written by packages/tracepane.
+const fireRow = 14       // Written by packages/tracefire.
+const mistSize = 24
+const paneSize = 48
+
+// Words of a triangle attribute, three corners in a row.
+const extraSize = 64
+const extraUv = 0          // u, v
+const extraColor = 6       // rgb
+const extraTangent = 15    // xyz, sign
+const extraBits = 27       // Whole: which of these the mesh has.
+const extraSource = 28     // xyz, where painted grain sits
+const extraDelta = 37      // Added to roughness and metal.
+const extraClose = 43      // xyz when the shutter closes
+const extraCloseNormal = 52
+const hasUv = 1
+const hasColor = 2
+const hasTangent = 4
+const hasPaint = 8
+const hasSweep = 16
+
+// Words of an object.
+const objectSize = 64
+const objectKind = 0       // 0 placed, 1 an instance of a mesh, 2 a cloud
+const objectMaterial = 1   // Its index, or `perTriangle`.
+const objectMask = 2       // Which rays see it.
+const objectFirst = 3      // First triangle or ball
+const objectCount = 4
+const objectRoot = 5       // Root block of its tree, zero for a placed mesh
+const objectPoses = 6      // First pose
+const objectKeys = 7       // Poses over the shutter: 1, 2, or 9 for a turn
+const objectSweeps = 8     // Whole: 1 when its vertices move
+const objectRoll = 9       // Whole: 1 when grain stays inside a rolling ball
+const objectLongest = 10   // Length of its longest axis
+const objectSpecial = 11   // Whole: 1 when its mask or alpha needs a test
+const objectGroom = 12     // Whole: 1 for hair that packages/worldgroom grew
+const objectInverse = 32   // Rows of the inverse of the first pose, 9 doubles
+const perTriangle = 0xFFFFFFFF
+
+// Words that `build` adds after those of a material.
+const derived = 188        // Whole: what the renderer has to run, below.
+const rock = 189           // Whole: 1 shades bare ground and 2 the Moon.
+const surveyMap = 190      // Whole: finer slopes of a measured body, over a part of it.
+
+// A measured body has no smoke inside, so its numbers use those words.
+const surveyRadius = 163   // Its mean radius and highest relief place more samples
+const surveyRelief = 164   // along its edge.
+const surveyRect = 165     // Left, top, width and height of `surveyMap` in uv.
+const isMasked = 1
+const isWeathered = 2      // Mottle, top or grime
+const isFibrous = 4        // Yarn with lobes off and through its fibers
+const isSheer = 8          // Gaps between yarns, or light straight through
+const isPlain = 16         // No map, grain or mask: the numbers say it all.
+
+// Who asks. Reflections also carry the bit of a private set.
+const primary = 1
+const shadow = 2
+const indirect = 4
+
+// Feature bits in word 13.
+const isWide = 1
+const hasAlpha = 2         // Some map cuts holes.
+const hasMasks = 4         // Some object hides from some rays.
+const hasGlass = 8
+const hasPanes = 16        // Shadow rays pass through something.
+const hasNested = 32
+const hasDispersion = 64
+const hasHoldout = 128
+const hasVolume = 256
+const hasFiber = 512
+const hasSkin = 1024
+const hasMotion = 2048
+
+// How an instance moves between its two poses.
+enum Motion { Straight, Roll, Turn }
+
+fn put(mut v: vector, x: u64) {
+    push(mut v, x)
+}
+
+fn count(v: vector) -> u64 {
+    return v.len
+}
+
+fn word(v: vector, at: u64) -> u64 {
+    return v[at]
+}
+
+fn set(mut v: vector, at: u64, x: u64) {
+    v[at] = x
+}
+
+// Store a material and return its index. An equal one is shared.
+fn surface(mut d: vectors, m: u64[]) -> u64 {
+    fault = material.problem(m)
+    if fault != "" { fail("a material is wrong: " + fault) }
+    ready = material.prepared(m)
+    return material.intern(mut d[materialRow], ready)
+}
+
+// Store a texture and return its map word for a material.
+fn texture(mut d: vectors, t: u64[]) -> u64 {
+    return material.addMap(mut d[mapRow], t)
+}
+
+// Append the triangles of a mesh. `close` is the same mesh when the shutter
+// closes and `paint` comes from materialwear. Either may be empty.
+fn triangles(mut tris: vector, mut extra: vector, m: u64[], close: u64[], paint: u64[], xf: u64[], look: u64, object: u64) {
+    if !mesh.valid(m) { fail("a mesh has a bad size or index") }
+    if close.len > 0 && (close[0] != m[0] || close[1] != m[1]) { fail("the poses of a moving mesh need the same vertices") }
+    if paint.len > 0 && paint[0] != m[0] { fail("a paint needs one entry for each vertex") }
+    bits = 0
+    if m[2] > 0 { bits = hasUv }
+    if m[3] > 0 || paint.len > 0 { bits = bits | hasColor }
+    if m[4] > 0 { bits = bits | hasTangent }
+    if paint.len > 0 { bits = bits | hasPaint }
+    if close.len > 0 { bits = bits | hasSweep }
+    one = array(extraSize)
+    for t in 0..m[1] {
+        for k in 0..3 { vec.append(mut tris, mesh.point(xf, mesh.position(m, mesh.corner(m, t, k)))) }
+        for k in 0..3 { vec.append(mut tris, mesh.turnNormal(xf, mesh.normalAt(m, mesh.corner(m, t, k)))) }
+        push(mut tris, look)
+        push(mut tris, object)
+        for k in 0..3 {
+            i = mesh.corner(m, t, k)
+            uv = mesh.uvAt(m, i)
+            one[extraUv + k * 2] = floatBits(uv.u)
+            one[extraUv + k * 2 + 1] = floatBits(uv.v)
+            tint = mesh.colorAt(m, i)
+            if paint.len > 0 {
+                tint = vec.load(paint, 8 + i * 8)
+                vec.store(mut one, extraSource + k * 3, vec.load(paint, 8 + i * 8 + 3))
+                one[extraDelta + k * 2] = paint[8 + i * 8 + 6]
+                one[extraDelta + k * 2 + 1] = paint[8 + i * 8 + 7]
+            }
+            vec.store(mut one, extraColor + k * 3, tint)
+            if m[4] > 0 {
+                at = m[4] + i * 4
+                vec.store(mut one, extraTangent + k * 4, mesh.turn(xf, vec.load(m, at)))
+                one[extraTangent + k * 4 + 3] = m[at + 3]
+            }
+            if close.len > 0 {
+                vec.store(mut one, extraClose + k * 3, mesh.point(xf, mesh.position(close, i)))
+                vec.store(mut one, extraCloseNormal + k * 3, mesh.turnNormal(xf, mesh.normalAt(close, i)))
+            }
+        }
+        one[extraBits] = bits
+        for x in one { push(mut extra, x) }
+    }
+}
+
+fn pushPose(mut poses: vector, xf: u64[]) {
+    for i in 0..12 { push(mut poses, xf[i]) }
+}
+
+fn invertible(xf: u64[]) -> bool {
+    k = mesh.determinant(xf)
+    return k > 1.0e-30 || k < -1.0e-30
+}
+
+// The rows of the inverse of the axes, into out[at..at + 9].
+fn inverse(xf: u64[], mut out: u64[], at: u64) {
+    x = vec.load(xf, 0)
+    y = vec.load(xf, 3)
+    z = vec.load(xf, 6)
+    k = 1.0 / mesh.determinant(xf)
+    vec.store(mut out, at, vec.mul(vec.cross(y, z), k))
+    vec.store(mut out, at + 3, vec.mul(vec.cross(z, x), k))
+    vec.store(mut out, at + 6, vec.mul(vec.cross(x, y), k))
+}
+
+fn longest(xf: u64[]) -> f64 {
+    return num.max(vec.length(vec.load(xf, 0)), num.max(vec.length(vec.load(xf, 3)), vec.length(vec.load(xf, 6))))
+}
+
+fn object(mut objects: vector, kind: u64, look: u64, first: u64, n: u64, poses: u64, keys: u64, xf: u64[]) -> u64 {
+    if !invertible(xf) { fail("a transform squashes its mesh flat") }
+    o = array(objectSize)
+    o[objectKind] = kind
+    o[objectMaterial] = look
+    o[objectMask] = primary | shadow | indirect
+    o[objectFirst] = first
+    o[objectCount] = n
+    o[objectPoses] = poses
+    o[objectKeys] = keys
+    o[objectLongest] = floatBits(longest(xf))
+    inverse(xf, mut o, objectInverse)
+    id = objects.len / objectSize
+    for x in o { push(mut objects, x) }
+    return id
+}
+
+// Object 0 holds the triangles that `world.place` appends to the soup row.
+fn start(mut d: vectors) {
+    if count(d[objectRow]) > 0 { return }
+    still = mesh.identity()
+    pushPose(mut d[poseRow], still)
+    object(mut d[objectRow], 0, perTriangle, 0, 0, 0, 1, still)
+}
+
+// Put a mesh into the scene for good. This is the fastest way to draw it. The
+// result is the number of the object.
+fn place(mut d: vectors, m: u64[], xf: u64[], look: u64) -> u64 {
+    none = array(0)
+    return placePainted(mut d, m, none, xf, look)
+}
+
+fn placePainted(mut d: vectors, m: u64[], paint: u64[], xf: u64[], look: u64) -> u64 {
+    start(mut d)
+    pose = count(d[poseRow]) / 12
+    pushPose(mut d[poseRow], xf)
+    id = count(d[objectRow]) / objectSize
+    first = count(d[soupRow]) / 20
+    none = array(0)
+    together(mut d, m, none, paint, xf, look, id, soupRow, soupExtraRow)
+    return object(mut d[objectRow], 0, look, first, m[1], pose, 1, xf)
+}
+
+// Put a mesh into the scene whose vertices move while the shutter is open.
+// `close` is the same mesh when it closes.
+fn placeMoving(mut d: vectors, open: u64[], close: u64[], xf: u64[], look: u64) -> u64 {
+    start(mut d)
+    if close.len == 0 { fail("a moving mesh needs a second pose") }
+    id = storeMoving(mut d, open, close)
+    return instance(mut d, id, xf, look)
+}
+
+// The same with only the points of the second pose, three doubles a vertex, as
+// `xpbdsolver.stepShutter` returns them. The normals follow the new shape.
+fn placeSwept(mut d: vectors, open: u64[], points: u64[], xf: u64[], look: u64) -> u64 {
+    if points.len != open[0] * 3 { fail("the second pose needs a point for each vertex") }
+    close = array(open.len)
+    for i in 0..open.len { close[i] = open[i] }
+    for i in 0..points.len { close[8 + i] = points[i] }
+    sum = array(open[0] * 3)
+    for t in 0..open[1] {
+        a = mesh.corner(open, t, 0)
+        b = mesh.corner(open, t, 1)
+        c = mesh.corner(open, t, 2)
+        p = vec.load(points, a * 3)
+        n = vec.cross(vec.sub(vec.load(points, b * 3), p), vec.sub(vec.load(points, c * 3), p))
+        for k in 0..3 {
+            i = mesh.corner(open, t, k) * 3
+            vec.store(mut sum, i, vec.add(vec.load(sum, i), n))
+        }
+    }
+    for i in 0..open[0] {
+        n = vec.load(sum, i * 3)
+        if vec.dot(n, n) > 0.0 { vec.store(mut close, 8 + open[0] * 3 + i * 3, vec.unit(n)) }
+    }
+    return placeMoving(mut d, open, close, xf, look)
+}
+
+// Two rows of one table cannot be borrowed at once, so swap one out.
+fn together(mut d: vectors, m: u64[], close: u64[], paint: u64[], xf: u64[], look: u64, id: u64, row: u64, extraRow: u64) {
+    held = vector()
+    swapRow(mut d[extraRow], mut held)
+    triangles(mut d[row], mut held, m, close, paint, xf, look, id)
+    swapRow(mut d[extraRow], mut held)
+}
+
+// Store a mesh for instances and return its number.
+fn store(mut d: vectors, m: u64[]) -> u64 {
+    none = array(0)
+    return storeWith(mut d, m, none, none)
+}
+
+// A mesh that has another shape when the shutter closes.
+fn storeMoving(mut d: vectors, open: u64[], close: u64[]) -> u64 {
+    none = array(0)
+    return storeWith(mut d, open, close, none)
+}
+
+fn storeWith(mut d: vectors, m: u64[], close: u64[], paint: u64[]) -> u64 {
+    if m[1] == 0 { fail("an instance needs a mesh with triangles") }
+    first = count(d[partRow]) / 20
+    id = count(d[meshRow]) / 8
+    still = mesh.identity()
+    together(mut d, m, close, paint, still, 0, 0, partRow, partExtraRow)
+    put(mut d[meshRow], first)
+    put(mut d[meshRow], m[1])
+    sweeps = 0
+    if close.len > 0 { sweeps = 1 }
+    put(mut d[meshRow], sweeps)
+    for i in 0..5 { put(mut d[meshRow], 0) }
+    return id
+}
+
+// Show a stored mesh.
+fn instance(mut d: vectors, id: u64, xf: u64[], look: u64) -> u64 {
+    start(mut d)
+    pose = count(d[poseRow]) / 12
+    pushPose(mut d[poseRow], xf)
+    return shown(mut d, id, xf, look, pose, 1)
+}
+
+fn shown(mut d: vectors, id: u64, xf: u64[], look: u64, pose: u64, keys: u64) -> u64 {
+    if id * 8 >= count(d[meshRow]) { fail("there is no stored mesh " + text(id)) }
+    at = object(mut d[objectRow], 1, look, word(d[meshRow], id * 8), word(d[meshRow], id * 8 + 1), pose, keys, xf)
+    set(mut d[objectRow], at * objectSize + objectSweeps, word(d[meshRow], id * 8 + 2))
+    // The stored mesh, until `build` finds the root of its tree.
+    set(mut d[objectRow], at * objectSize + objectRoot, id)
+    return at
+}
+
+// The determinant of the pose a share t of the way.
+fn volumeAt(open: u64[], close: u64[], t: f64) -> f64 {
+    xf = array(12)
+    for i in 0..12 { xf[i] = floatBits(num.mix(fromBits(open[i]), fromBits(close[i]), t)) }
+    return mesh.determinant(xf)
+}
+
+// Whether every pose on the straight way between two can be inverted. The
+// determinant is a cubic of the time, so its ends and turning points tell.
+fn crossable(open: u64[], close: u64[]) -> bool {
+    a = volumeAt(open, close, 0.0)
+    e = volumeAt(open, close, 1.0)
+    if num.abs(a) <= 1.0e-12 || num.abs(e) <= 1.0e-12 || a * e < 0.0 { return false }
+    p = volumeAt(open, close, 1.0 / 3.0)
+    q = volumeAt(open, close, 2.0 / 3.0)
+    b = (18.0 * p - 9.0 * q + 2.0 * e - 11.0 * a) * 0.5
+    c = (0.0 - 45.0 * p + 36.0 * q - 9.0 * e + 18.0 * a) * 0.5
+    k = (27.0 * p - 27.0 * q + 9.0 * e - 9.0 * a) * 0.5
+    most = num.max(num.abs(b), num.max(num.abs(c), num.abs(k)))
+    if most <= 1.0e-14 { return true }
+    for side in 0..2 {
+        t = 0.0 - 1.0
+        if num.abs(k) > 1.0e-9 * most {
+            root = c * c - 3.0 * k * b
+            if root >= 0.0 {
+                sign = f64(side) * 2.0 - 1.0
+                t = (sign * sqrt(root) - c) / (3.0 * k)
+            }
+        } else if num.abs(c) > 1.0e-9 * most { t = 0.0 - b / (2.0 * c) }
+        if t > 0.0 && t < 1.0 {
+            // A touch of zero counts, within what rounding leaves.
+            v = volumeAt(open, close, t)
+            if v * a <= 0.0 || num.abs(v) <= 1.0e-9 * num.max(num.abs(a), num.abs(e)) { return false }
+        }
+    }
+    return true
+}
+
+// Show a stored mesh that moves while the shutter is open. Straight moves every
+// vertex along a line, Roll also keeps the grain inside a rolling ball, and
+// Turn swings about an axis with nine poses along the way.
+fn moving(mut d: vectors, id: u64, open: u64[], close: u64[], motion: Motion, look: u64) -> u64 {
+    start(mut d)
+    if !invertible(close) { fail("a transform squashes its mesh flat") }
+    pose = count(d[poseRow]) / 12
+    keys = 2
+    if motion == Motion.Turn {
+        keys = 9
+        turning(mut d[poseRow], open, close)
+    } else {
+        if !crossable(open, close) { fail("a moving mesh turns flat or inside out on its way") }
+        pushPose(mut d[poseRow], open)
+        pushPose(mut d[poseRow], close)
+    }
+    at = shown(mut d, id, open, look, pose, keys)
+    if motion == Motion.Roll { set(mut d[objectRow], at * objectSize + objectRoll, 1) }
+    return at
+}
+
+// Show a cloud of balls from packages/meshops. The transform may turn, move and
+// scale it, but not stretch it.
+fn cloud(mut d: vectors, c: u64[], xf: u64[], look: u64) -> u64 {
+    start(mut d)
+    if c[0] == 0 || c[1] != 19 { fail("a cloud needs balls of 19 words") }
+    x = vec.length(vec.load(xf, 0))
+    y = vec.length(vec.load(xf, 3))
+    z = vec.length(vec.load(xf, 6))
+    if num.abs(x - y) > 0.001 * x || num.abs(x - z) > 0.001 * x { fail("a cloud of balls needs the same scale along each axis") }
+    pose = count(d[poseRow]) / 12
+    pushPose(mut d[poseRow], xf)
+    first = count(d[ballRow]) / 20
+    for i in 0..c[0] {
+        for k in 0..19 { put(mut d[ballRow], c[8 + i * 19 + k]) }
+        put(mut d[ballRow], i)
+    }
+    return object(mut d[objectRow], 2, look, first, c[0], pose, 1, xf)
+}
+
+// Change which rays see an object.
+fn show(mut d: vectors, id: u64, mask: u64) {
+    set(mut d[objectRow], id * objectSize + objectMask, mask)
+}
+
+// ---- Turning between two poses, from math3.h ----
+
+// Scales, a unit quaternion and the handedness of a pose, eight doubles.
+fn parts(xf: u64[]) -> u64[] {
+    x = vec.load(xf, 0)
+    y = vec.load(xf, 3)
+    z = vec.load(xf, 6)
+    sx = vec.length(x)
+    sy = vec.length(y)
+    sz = vec.length(z)
+    if !(sx > 1.0e-8) || !(sy > 1.0e-8) || !(sz > 1.0e-8) { fail("a turning instance needs a transform with size") }
+    a = vec.mul(x, 1.0 / sx)
+    b = vec.mul(y, 1.0 / sy)
+    c = vec.mul(z, 1.0 / sz)
+    if num.abs(vec.dot(a, b)) > 0.01 || num.abs(vec.dot(b, c)) > 0.01 || num.abs(vec.dot(a, c)) > 0.01 { fail("a turning instance needs axes at right angles") }
+    sign = 1.0
+    if vec.dot(a, vec.cross(b, c)) < 0.0 {
+        sign = -1.0
+        a = vec.mul(a, -1.0)
+        sx = -sx
+    }
+    qx = 0.0
+    qy = 0.0
+    qz = 0.0
+    qw = 1.0
+    trace = a.x + b.y + c.z
+    if trace > 0.0 {
+        s = sqrt(trace + 1.0) * 2.0
+        qx = (b.z - c.y) / s
+        qy = (c.x - a.z) / s
+        qz = (a.y - b.x) / s
+        qw = 0.25 * s
+    } else if a.x > b.y && a.x > c.z {
+        s = sqrt(num.max(1.0e-12, 1.0 + a.x - b.y - c.z)) * 2.0
+        qx = 0.25 * s
+        qy = (b.x + a.y) / s
+        qz = (c.x + a.z) / s
+        qw = (b.z - c.y) / s
+    } else if b.y > c.z {
+        s = sqrt(num.max(1.0e-12, 1.0 + b.y - a.x - c.z)) * 2.0
+        qx = (b.x + a.y) / s
+        qy = 0.25 * s
+        qz = (c.y + b.z) / s
+        qw = (c.x - a.z) / s
+    } else {
+        s = sqrt(num.max(1.0e-12, 1.0 + c.z - a.x - b.y)) * 2.0
+        qx = (c.x + a.z) / s
+        qy = (c.y + b.z) / s
+        qz = 0.25 * s
+        qw = (a.y - b.x) / s
+    }
+    k = 1.0 / sqrt(qx * qx + qy * qy + qz * qz + qw * qw)
+    out = array(8)
+    vec.store(mut out, 0, vec.V3(sx, sy, sz))
+    vec.store(mut out, 3, vec.V3(qx * k, qy * k, qz * k))
+    out[6] = floatBits(qw * k)
+    out[7] = floatBits(sign)
+    return move out
+}
+
+fn turning(mut poses: vector, open: u64[], close: u64[]) {
+    a = parts(open)
+    b = parts(close)
+    if a[7] != b[7] { fail("a turning instance cannot turn inside out") }
+    p = vec.load(a, 3)
+    q = vec.load(b, 3)
+    pw = fromBits(a[6])
+    qw = fromBits(b[6])
+    dot = vec.dot(p, q) + pw * qw
+    if dot < 0.0 {
+        q = vec.mul(q, -1.0)
+        qw = -qw
+        dot = -dot
+    }
+    for key in 0..9 {
+        t = f64(key) / 8.0
+        r = vec.V3(0.0, 0.0, 0.0)
+        rw = 1.0
+        if dot > 0.9995 {
+            r = vec.mix(p, q, t)
+            rw = num.mix(pw, qw, t)
+            k = 1.0 / sqrt(vec.dot(r, r) + rw * rw)
+            r = vec.mul(r, k)
+            rw = rw * k
+        } else {
+            angle = num.acos(num.min(1.0, dot))
+            k = 1.0 / num.sin(angle)
+            u = num.sin((1.0 - t) * angle) * k
+            v = num.sin(t * angle) * k
+            r = vec.add(vec.mul(p, u), vec.mul(q, v))
+            rw = pw * u + qw * v
+        }
+        s = vec.mix(vec.load(a, 0), vec.load(b, 0), t)
+        xx = r.x * r.x
+        yy = r.y * r.y
+        zz = r.z * r.z
+        vec.append(mut poses, vec.V3((1.0 - 2.0 * (yy + zz)) * s.x, 2.0 * (r.x * r.y + rw * r.z) * s.x, 2.0 * (r.x * r.z - rw * r.y) * s.x))
+        vec.append(mut poses, vec.V3(2.0 * (r.x * r.y - rw * r.z) * s.y, (1.0 - 2.0 * (xx + zz)) * s.y, 2.0 * (r.y * r.z + rw * r.x) * s.y))
+        vec.append(mut poses, vec.V3(2.0 * (r.x * r.z + rw * r.y) * s.z, 2.0 * (r.y * r.z - rw * r.x) * s.z, (1.0 - 2.0 * (xx + yy)) * s.z))
+        vec.append(mut poses, vec.mix(vec.load(open, 9), vec.load(close, 9), t))
+    }
+}
+
+// ---- Trees ----
+//
+// Every tree has the blocks that `world.walk` reads. The top two bits of a leaf
+// link say what it holds: 0 triangles, 1 objects, 2 balls. The link then has 14
+// bits for the count and 48 for the offset of the first one.
+
+const leafObjects = 0x4000000000000000
+const leafBalls = 0x8000000000000000
+
+fn linkOf(nodes: u64[], node: u64, leaf: u64, words: u64, kind: u64, base: u64) -> u64 {
+    first = nodes[node * 8 + 6]
+    n = nodes[node * 8 + 7]
+    if n > 0 { return kind | (n << 48) | (leaf + first * words) }
+    return base + (first - 1) / 2 * 16
+}
+
+// Append the blocks of a tree over `n` boxes to `wood`, whose first word will be
+// at `base` of the world. `order` receives the items in the order of the leaves.
+// Returns the root block. `nodes` gets the plain nodes too.
+fn plant(boxes: u64[], n: u64, leaf: u64, words: u64, kind: u64, base: u64, mut wood: vector, mut order: u64[], mut plain: vector) -> u64 {
+    nodes = array(n * 16)
+    parents = array(n + 1)
+    bins = array(13 * 8)
+    for i in 0..n { order[i] = i }
+    used = world.split(mut nodes, mut parents, mut order, boxes, mut bins, 0, 1, 0, n, 0)
+    root = base + wood.len
+    blocks = used / 2
+    if used == 1 { blocks = 1 }
+    for i in 0..blocks {
+        for side in 0..2 {
+            node = i * 2 + 1 + side
+            if used == 1 { node = 0 }
+            for k in 0..3 {
+                low = nodes[node * 8 + k]
+                high = nodes[node * 8 + k + 3]
+                // A lone leaf gets a sibling that no ray meets.
+                if used == 1 && side == 1 {
+                    low = floatBits(1.0e300)
+                    high = floatBits(-1.0e300)
+                }
+                push(mut wood, low)
+                push(mut wood, high)
+            }
+        }
+        a = i * 2 + 1
+        b = i * 2 + 2
+        if used == 1 {
+            a = 0
+            b = 0
+        }
+        push(mut wood, linkOf(nodes, a, leaf, words, kind, root))
+        push(mut wood, linkOf(nodes, b, leaf, words, kind, root))
+        parent = 0
+        if i > 0 { parent = root + (parents[i] - 1) / 2 * 16 }
+        push(mut wood, parent)
+        push(mut wood, 0)
+    }
+    for i in 0..used * 8 { push(mut plain, nodes[i]) }
+    return root
+}
+
+// Boxes of triangles that may move, six doubles each.
+fn boxesOf(tris: vector, extra: vector, first: u64, n: u64) -> u64[] {
+    boxes = array(n * 6)
+    for i in 0..n {
+        at = (first + i) * 20
+        more = (first + i) * extraSize
+        sweeps = extra[more + extraBits] & hasSweep != 0
+        for k in 0..3 {
+            low = 1.0e300
+            high = -1.0e300
+            for c in 0..3 {
+                x = fromBits(tris[at + c * 3 + k])
+                low = num.min(low, x)
+                high = num.max(high, x)
+                if sweeps {
+                    x = fromBits(extra[more + extraClose + c * 3 + k])
+                    low = num.min(low, x)
+                    high = num.max(high, x)
+                }
+            }
+            boxes[i * 6 + k] = floatBits(low)
+            boxes[i * 6 + k + 3] = floatBits(high)
+        }
+    }
+    return move boxes
+}
+
+fn copyRow(v: vector, mut w: u64[], at: u64) {
+    for i in 0..v.len { w[at + i] = v[i] }
+}
+
+// Copy triangles and their attributes in the order of the leaves.
+fn settle(tris: vector, extra: vector, order: u64[], first: u64, n: u64, to: u64, more: u64, mut w: u64[]) {
+    for i in 0..n {
+        from = (first + order[i]) * 20
+        for k in 0..20 { w[to + i * 20 + k] = tris[from + k] }
+        if more > 0 {
+            from = (first + order[i]) * extraSize
+            for k in 0..extraSize { w[more + i * extraSize + k] = extra[from + k] }
+        }
+    }
+}
+
+fn anyExtra(extra: vector) -> bool {
+    i = extraBits
+    while i < extra.len {
+        if extra[i] != 0 { return true }
+        i = i + extraSize
+    }
+    return false
+}
+
+// What the materials of a scene ask of the renderer.
+fn features(mats: vector) -> u64 {
+    bits = isWide
+    solids = 0
+    m = array(material.size)
+    for i in 0..mats.len / material.size {
+        for k in 0..material.size { m[k] = mats[i * material.size + k] }
+        ior = fromBits(m[material.ior])
+        if m[material.alphaMap] != 0 { bits = bits | hasAlpha }
+        if ior > 1.0 {
+            bits = bits | hasGlass
+            if fromBits(m[material.thinThickness]) == 0.0 { solids = solids + 1 }
+        }
+        if m[material.priority] > 0 { bits = bits | hasNested | hasGlass }
+        if m[material.transparentShadows] != 0 { bits = bits | hasPanes }
+        if fromBits(m[material.coverWarp]) > 0.0 || fromBits(m[material.coverWeft]) > 0.0 { bits = bits | hasPanes }
+        if fromBits(m[material.dispersion]) > 0.0 { bits = bits | hasDispersion }
+        if m[material.holdout] != 0 { bits = bits | hasHoldout }
+        if m[material.cameraVisible] == 0 || m[material.reflectionSet] != 0 { bits = bits | hasMasks }
+        if m[material.volume] != 0 { bits = bits | hasVolume }
+        if m[material.fiber] != 0 { bits = bits | hasFiber }
+        if material.anySubsurface(m) { bits = bits | hasSkin }
+    }
+    if solids > 1 { bits = bits | hasNested }
+    return bits
+}
+
+// The word `derived` of a material.
+fn derive(m: u64[]) -> u64 {
+    bits = 0
+    if material.masked(m) { bits = isMasked }
+    seasons = material.weather(m)
+    if seasons & (material.weatherMottle | material.weatherTop | material.weatherGrime) != 0 { bits = bits | isWeathered }
+    if fromBits(m[material.fiberThrough]) > 0.0 || fromBits(m[material.fiberSurface]) > 0.0 { bits = bits | isFibrous }
+    if fromBits(m[material.coverWarp]) > 0.0 || fromBits(m[material.coverWeft]) > 0.0 || fromBits(m[material.forwardWeight]) > 0.0 { bits = bits | isSheer }
+    plain = bits & (isMasked | isWeathered) == 0 && m[material.fiber] == 0 && m[material.weaveWarp] == 0 && m[material.fire] < 2
+    for i in material.albedoMap..material.masks { if m[i] != 0 && i != material.alphaMap { plain = false } }
+    for i in 0..4 {
+        // Grain, wear, stains and water.
+        at = material.textureStrength
+        if i == 1 { at = material.wear }
+        if i == 2 { at = material.weathering }
+        if i == 3 { at = material.wetness }
+        if fromBits(m[at]) > 0.0 { plain = false }
+    }
+    if m[surveyMap] != 0 { plain = false }
+    if plain { bits = bits | isPlain }
+    return bits
+}
+
+// The box of a box under a pose.
+fn grow(mut boxes: u64[], at: u64, low: vec.V3, high: vec.V3, poses: vector, pose: u64) {
+    for c in 0..8 {
+        p = low
+        if c & 1 != 0 { p = vec.V3(high.x, p.y, p.z) }
+        if c & 2 != 0 { p = vec.V3(p.x, high.y, p.z) }
+        if c & 4 != 0 { p = vec.V3(p.x, p.y, high.z) }
+        for k in 0..3 {
+            x = fromBits(poses[pose + k]) * p.x + fromBits(poses[pose + 3 + k]) * p.y + fromBits(poses[pose + 6 + k]) * p.z + fromBits(poses[pose + 9 + k])
+            boxes[at + k] = floatBits(num.min(fromBits(boxes[at + k]), x))
+            boxes[at + k + 3] = floatBits(num.max(fromBits(boxes[at + k + 3]), x))
+        }
+    }
+}
+
+// The box that a ball sweeps in the frame of its cloud.
+fn ballBoxes(balls: vector, first: u64, n: u64) -> u64[] {
+    boxes = array(n * 6)
+    for i in 0..n {
+        at = (first + i) * 20
+        r = fromBits(balls[at + 3])
+        stretch = fromBits(balls[at + 8])
+        for k in 0..3 {
+            c = fromBits(balls[at + k])
+            u = fromBits(balls[at + 9 + k])
+            half = r * sqrt(num.max(0.0, 1.0 - u * u) + stretch * stretch * u * u) * 1.00001 + 0.5 * num.abs(fromBits(balls[at + 5 + k])) * 1.000001
+            boxes[i * 6 + k] = floatBits(c - half)
+            boxes[i * 6 + k + 3] = floatBits(c + half)
+        }
+    }
+    return move boxes
+}
+
+fn overall(boxes: u64[], n: u64, high: bool) -> vec.V3 {
+    out = array(3)
+    for k in 0..3 {
+        x = fromBits(boxes[k])
+        if high { x = fromBits(boxes[k + 3]) }
+        for i in 0..n {
+            if high { x = num.max(x, fromBits(boxes[i * 6 + k + 3])) } else { x = num.min(x, fromBits(boxes[i * 6 + k])) }
+        }
+        out[k] = floatBits(x)
+    }
+    return vec.load(out, 0)
+}
+
+fn allBoxes(d: vectors, id: u64) -> u64[] {
+    return boxesOfPart(d[partRow], d[partExtraRow], d[meshRow], id)
+}
+
+fn boxesOfPart(tris: vector, extra: vector, meshes: vector, id: u64) -> u64[] {
+    return boxesOf(tris, extra, meshes[id * 8], meshes[id * 8 + 1])
+}
+
+// The finished scene. The draft keeps its content, so it can grow and build
+// again for the next frame.
+fn build(mut d: vectors) -> u64[] {
+    start(mut d)
+    if count(d[mapRow]) == 0 { for i in 0..material.maxMaps + 1 { put(mut d[mapRow], 0) } }
+    soup = count(d[soupRow]) / 20
+    if count(d[soupExtraRow]) == 0 { for i in 0..soup * extraSize { put(mut d[soupExtraRow], 0) } }
+    if count(d[soupExtraRow]) != soup * extraSize { fail("place every mesh of a wide scene with worldwide.place") }
+    parts = count(d[partRow]) / 20
+    total = soup + parts
+    objects = count(d[objectRow]) / objectSize
+    balls = count(d[ballRow]) / 20
+    looks = count(d[materialRow])
+    if looks % material.size != 0 { fail("a wide scene got a partial material") }
+    full = anyExtra(d[soupExtraRow]) || anyExtra(d[partExtraRow])
+
+    // Everything but the trees has a known place.
+    extraBase = 64 + total * 20
+    objectBase = extraBase
+    if full { objectBase = extraBase + total * extraSize }
+    orderBase = objectBase + objects * objectSize
+    poseBase = orderBase + objects
+    ballBase = poseBase + count(d[poseRow])
+    materialBase = ballBase + balls * 20
+    lightBase = materialBase + looks
+    mapBase = lightBase + count(d[lightRow])
+    domeBase = mapBase + count(d[mapRow])
+    mistBase = domeBase + count(d[domeRow])
+    paneBase = mistBase + count(d[mistRow])
+    fireBase = paneBase + count(d[paneRow])
+    base = (fireBase + count(d[fireRow]) + 1) / 2 * 2
+
+    wood = vector()
+    nodes = vector()
+    skipped = vector()
+    soupOrder = array(soup)
+    soupRoot = 0
+    if soup > 0 {
+        boxes = boxesOf2(d, soup)
+        soupRoot = plant(boxes, soup, 64, 20, 0, base, mut wood, mut soupOrder, mut nodes)
+    }
+    meshes = count(d[meshRow]) / 8
+    partOrder = array(parts)
+    roots = array(meshes)
+    // Overall box of each mesh, then of each cloud below.
+    hulls = array(meshes * 6)
+    for i in 0..meshes {
+        first = word(d[meshRow], i * 8)
+        n = word(d[meshRow], i * 8 + 1)
+        tight = allBoxes(d, i)
+        order = array(n)
+        roots[i] = plant(tight, n, 64 + (soup + first) * 20, 20, 0, base, mut wood, mut order, mut skipped)
+        for k in 0..n { partOrder[first + k] = order[k] }
+        vec.store(mut hulls, i * 6, overall(tight, n, false))
+        vec.store(mut hulls, i * 6 + 3, overall(tight, n, true))
+    }
+
+    bits = features(d[materialRow])
+    ballOrder = array(balls)
+    shownList = vector()
+    around = array(objects * 6)
+    out = array(objects * objectSize)
+    for i in 0..out.len { out[i] = word(d[objectRow], i) }
+    for i in 0..objects {
+        at = i * objectSize
+        for k in 0..3 {
+            around[i * 6 + k] = floatBits(1.0e300)
+            around[i * 6 + k + 3] = floatBits(-1.0e300)
+        }
+        kind = out[at + objectKind]
+        low = vec.V3(0.0, 0.0, 0.0)
+        high = low
+        look = out[at + objectMaterial]
+        if look != perTriangle {
+            if (look + 1) * material.size > looks { fail("object " + text(i) + " has no material " + text(look)) }
+            m = look * material.size
+            if word(d[materialRow], m + material.cameraVisible) == 0 { out[at + objectMask] = out[at + objectMask] & ~primary }
+            if word(d[materialRow], m + material.alphaMap) != 0 || out[at + objectMask] != primary | shadow | indirect { out[at + objectSpecial] = 1 }
+        }
+        if out[at + objectMask] != primary | shadow | indirect { bits = bits | hasMasks }
+        if kind == 1 {
+            id = out[at + objectRoot]
+            out[at + objectRoot] = roots[id]
+            out[at + objectFirst] = soup + out[at + objectFirst]
+            low = vec.load(hulls, id * 6)
+            high = vec.load(hulls, id * 6 + 3)
+            if out[at + objectSweeps] != 0 { bits = bits | hasMotion }
+        }
+        if kind == 2 {
+            first = out[at + objectFirst]
+            n = out[at + objectCount]
+            tight = ballBoxes(d[ballRow], first, n)
+            order = array(n)
+            out[at + objectRoot] = plant(tight, n, ballBase + first * 20, 20, leafBalls, base, mut wood, mut order, mut skipped)
+            for k in 0..n { ballOrder[first + k] = first + order[k] }
+            low = overall(tight, n, false)
+            high = overall(tight, n, true)
+        }
+        keys = out[at + objectKeys]
+        if keys > 1 { bits = bits | hasMotion }
+        if kind > 0 {
+            for key in 0..keys { grow(mut around, i * 6, low, high, d[poseRow], (out[at + objectPoses] + key) * 12) }
+            push(mut shownList, i)
+        }
+    }
+    top = 0
+    shownOrder = array(shownList.len)
+    if shownList.len > 0 {
+        boxes = array(shownList.len * 6)
+        for i in 0..shownList.len {
+            for k in 0..6 { boxes[i * 6 + k] = around[shownList[i] * 6 + k] }
+        }
+        top = plant(boxes, shownList.len, orderBase, 1, leafObjects, base, mut wood, mut shownOrder, mut skipped)
+    }
+
+    nodeBase = base + wood.len
+    w = array(nodeBase + nodes.len)
+    w[0] = 64
+    w[1] = soup
+    w[2] = nodeBase
+    w[3] = nodes.len / 8
+    w[4] = materialBase
+    w[5] = looks / material.size
+    w[8] = soupRoot
+    if full { w[9] = extraBase }
+    w[10] = material.size
+    w[11] = mapBase
+    w[12] = count(d[mapRow])
+    w[13] = bits
+    w[14] = objectBase
+    w[15] = objects
+    w[16] = extraSize
+    w[17] = lightBase
+    w[18] = count(d[lightRow]) / 48
+    w[19] = top
+    w[20] = ballBase
+    w[21] = balls
+    w[22] = poseBase
+    w[23] = total
+    if count(d[domeRow]) > 0 { w[24] = domeBase }
+    w[25] = mistBase
+    w[26] = count(d[mistRow]) / mistSize
+    w[27] = paneBase
+    w[28] = count(d[paneRow]) / paneSize
+    if count(d[fireRow]) > 0 { w[29] = fireBase }
+    spare = 0
+    if full { spare = extraBase }
+    settle(d[soupRow], d[soupExtraRow], soupOrder, 0, soup, 64, spare, mut w)
+    for i in 0..meshes {
+        first = word(d[meshRow], i * 8)
+        n = word(d[meshRow], i * 8 + 1)
+        order = array(n)
+        for k in 0..n { order[k] = partOrder[first + k] }
+        if full { spare = extraBase + (soup + first) * extraSize }
+        settle(d[partRow], d[partExtraRow], order, first, n, 64 + (soup + first) * 20, spare, mut w)
+    }
+    for i in 0..out.len { w[objectBase + i] = out[i] }
+    for i in 0..shownList.len { w[orderBase + i] = shownList[shownOrder[i]] }
+    copyRow(d[poseRow], mut w, poseBase)
+    for i in 0..balls {
+        for k in 0..20 { w[ballBase + i * 20 + k] = word(d[ballRow], ballOrder[i] * 20 + k) }
+    }
+    copyRow(d[materialRow], mut w, materialBase)
+    one = array(material.size)
+    for i in 0..w[5] {
+        for k in 0..material.size { one[k] = w[materialBase + i * material.size + k] }
+        w[materialBase + i * material.size + derived] = derive(one)
+    }
+    copyRow(d[lightRow], mut w, lightBase)
+    copyRow(d[mapRow], mut w, mapBase)
+    copyRow(d[domeRow], mut w, domeBase)
+    copyRow(d[mistRow], mut w, mistBase)
+    copyRow(d[paneRow], mut w, paneBase)
+    copyRow(d[fireRow], mut w, fireBase)
+    copyRow(wood, mut w, base)
+    copyRow(nodes, mut w, nodeBase)
+    return move w
+}
+
+fn boxesOf2(d: vectors, soup: u64) -> u64[] {
+    return boxesOf(d[soupRow], d[soupExtraRow], 0, soup)
+}

@@ -3,12 +3,17 @@
 // the adaptive shutter src/host/capture/shutter.blood, resuming
 // src/host/capture/render_resume.blood and presets src/host/commands/cli.blood.
 import canvas
+import capture
+import capturepng
 import clock
 import encode
 import exr
 import gpu
 import host
+import json
 import loudness
+import mediacopy
+import mediafile
 import net
 import num
 import png
@@ -282,6 +287,7 @@ fn settings(out: string) -> Result<encode.Settings> {
     s.keyframes = countOption("--keyframes", 0, 1, 10000)?
     s.grain = countOption("--film-grain", 0, 0, 50)?
     if proxy(name) && encode.apple(s) { s.draft = true }
+    if transparent() { s = encode.withAlpha(s)? }
     encode.check(s)?
     tail = encode.extension(s.format)
     if !encode.endsWith(out, tail) && !(tail == ".mp4" && encode.endsWith(out, ".mov")) {
@@ -331,17 +337,69 @@ fn adjust(mut knobs: dict, edit: string) -> Result<u64> {
     return success(0)
 }
 
+// A named moment of the film, for --beat, --beats, --strip and the keys of the
+// preview. Call it in `controls`. It lasts until the next one.
+fn beat(mut notes: stringVector, name: string, ms: f64) {
+    if !(ms >= 0.0) { fail("the beat " + name + " needs a time that is not negative") }
+    push(mut notes, "\n" + name + "\n" + short(ms))
+}
+
+// The same at the time that a parameter holds in milliseconds, after --set.
+fn beatAt(mut notes: stringVector, name: string, knob: string) {
+    push(mut notes, "\n" + name + "\n@" + knob)
+}
+
+// Sort the notes of `controls` into help texts, and the names and times of the
+// beats in the order in which they come.
+fn beats(knobs: dict, notes: stringVector, mut helps: stringVector, mut names: stringVector, mut times: vector) {
+    for note in notes {
+        if note.len == 0 || note[0] != '\n' {
+            push(mut helps, note)
+        } else {
+            cut = 1
+            while note[cut] != '\n' { cut = cut + 1 }
+            name = slice(note, 1, cut)
+            at = slice(note, cut + 1, note.len)
+            when = at.value
+            ms = 0.0
+            if when[0] == '@' {
+                key = slice(when, 1, when.len)
+                ms = num.max(knob(knobs, key.value), 0.0)
+            } else {
+                x = number(when)
+                ms = x.value
+            }
+            push(mut names, name.value)
+            push(mut times, u64(ms * 1.0e6 + 0.5))
+            i = times.len - 1
+            while i > 0 && times[i - 1] > times[i] {
+                t = times[i]
+                times[i] = times[i - 1]
+                times[i - 1] = t
+                n = names[i]
+                names[i] = names[i - 1]
+                names[i - 1] = n
+                i = i - 1
+            }
+        }
+    }
+}
+
+fn knobsJson(knobs: dict, notes: stringVector) -> string {
+    line = "["
+    for i in 0..notes.len {
+        if i > 0 { line = line + "," }
+        line = line + "{\"name\":" + jsonQuote(keyAt(knobs, i * 3)) + ",\"value\":" + short(fromBits(valueAt(knobs, i * 3)))
+        line = line + ",\"min\":" + short(fromBits(valueAt(knobs, i * 3 + 1)))
+        line = line + ",\"max\":" + short(fromBits(valueAt(knobs, i * 3 + 2)))
+        line = line + ",\"help\":" + jsonQuote(notes[i]) + "}"
+    }
+    return line + "]"
+}
+
 fn describe(knobs: dict, notes: stringVector) {
     if has("--json") {
-        line = "["
-        for i in 0..notes.len {
-            if i > 0 { line = line + "," }
-            line = line + "{\"name\":" + jsonQuote(keyAt(knobs, i * 3)) + ",\"value\":" + short(fromBits(valueAt(knobs, i * 3)))
-            line = line + ",\"min\":" + short(fromBits(valueAt(knobs, i * 3 + 1)))
-            line = line + ",\"max\":" + short(fromBits(valueAt(knobs, i * 3 + 2)))
-            line = line + ",\"help\":" + jsonQuote(notes[i]) + "}"
-        }
-        print(line + "]")
+        print(knobsJson(knobs, notes))
         return
     }
     if notes.len == 0 { print("This film has no parameters.") }
@@ -349,6 +407,18 @@ fn describe(knobs: dict, notes: stringVector) {
         print(keyAt(knobs, i * 3) + "  " + short(fromBits(valueAt(knobs, i * 3)))
             + "  [" + short(fromBits(valueAt(knobs, i * 3 + 1))) + " to " + short(fromBits(valueAt(knobs, i * 3 + 2))) + "]  " + notes[i])
     }
+}
+
+// What the viewer has to know before it starts workers.
+fn overview(title: string, durationNs: u64, plan: Plan, knobs: dict, notes: stringVector, names: stringVector, times: vector) -> string {
+    line = "{\"title\":" + jsonQuote(title) + ",\"width\":" + text(plan.width) + ",\"height\":" + text(plan.height)
+    line = line + ",\"fps\":" + text(plan.fps) + ",\"frames\":" + text(clock.frameCount(durationNs, plan.fps)) + ",\"durationNs\":" + text(durationNs)
+    line = line + ",\"parameters\":" + knobsJson(knobs, notes) + ",\"beats\":["
+    for i in 0..times.len {
+        if i > 0 { line = line + "," }
+        line = line + "{\"name\":" + jsonQuote(names[i]) + ",\"ns\":" + text(times[i]) + "}"
+    }
+    return line + "]}"
 }
 
 // ---- Frames ----
@@ -560,19 +630,57 @@ fn tapsAt(plan: Plan, s: u64[], frame: u64, rig: u64[], asset: u8[], draw: fn(u6
     return tapsFor(steadyMotion(before, now, after))
 }
 
+// Whether the film keeps its alpha. A painter that fills its background has to
+// leave it out then: `if !film.transparent() { canvas.fill(mut c, sky) }`.
+fn transparent() -> bool {
+    return has("--transparent")
+}
+
+// A clear picture for a painter: a plate with alpha or a black canvas.
+fn blank(width: u64, height: u64, stageH: f64) -> u64[] {
+    if !transparent() {
+        c = canvas.make(width, height, 960.0, stageH)
+        return move c
+    }
+    p = array(8 + width * height * 4)
+    p[0] = width
+    p[1] = height
+    p[2] = floatBits(960.0)
+    p[3] = floatBits(stageH)
+    p[4] = 4
+    return move p
+}
+
+// The finish of a film works on light, so a plate shows it its picture over
+// black and keeps its own alpha.
+fn complete(rig: u64[], mut picture: u64[], finish: fn(u64[], mut u64[])) {
+    if picture[4] != 4 {
+        finish(rig, mut picture)
+        return
+    }
+    c = canvas.make(picture[0], picture[1], fromBits(picture[2]), fromBits(picture[3]))
+    for i in 0..picture[0] * picture[1] {
+        for k in 0..3 { c[8 + i * 3 + k] = picture[8 + i * 4 + k] }
+    }
+    finish(rig, mut c)
+    for i in 0..picture[0] * picture[1] {
+        for k in 0..3 { picture[8 + i * 4 + k] = c[8 + i * 3 + k] }
+    }
+}
+
 // A frame before the finish.
 fn expose(plan: Plan, frame: u64, rig: u64[], asset: u8[], draw: fn(u64[], u8[], Shot, mut u64[])) -> u64[] {
     s = shutter()
     degrees = fromBits(s[1])
     base = clock.frameNs(frame, plan.fps)
     stageH = 960.0 * f64(plan.height) / f64(plan.width)
-    picture = canvas.make(plan.width, plan.height, 960.0, stageH)
+    picture = blank(plan.width, plan.height, stageH)
     taps = tapsAt(plan, s, frame, rig, asset, draw)
     if taps <= 1 {
         open = degrees / 360.0 / f64(plan.fps)
         draw(rig, asset, Shot(frame, base, open, plan.spp, plan.jobs), mut picture)
     } else {
-        tap = canvas.make(plan.width, plan.height, 960.0, stageH)
+        tap = blank(plan.width, plan.height, stageH)
         for k in 0..taps {
             canvas.erase(mut tap)
             draw(rig, asset, Shot(frame, tapAt(base, plan.fps, k, taps, degrees), 0.0, plan.spp, plan.jobs), mut tap)
@@ -584,7 +692,7 @@ fn expose(plan: Plan, frame: u64, rig: u64[], asset: u8[], draw: fn(u64[], u8[],
 
 fn paint(plan: Plan, frame: u64, rig: u64[], asset: u8[], draw: fn(u64[], u8[], Shot, mut u64[]), finish: fn(u64[], mut u64[])) -> u64[] {
     picture = expose(plan, frame, rig, asset, draw)
-    finish(rig, mut picture)
+    complete(rig, mut picture, finish)
     return move picture
 }
 
@@ -602,14 +710,21 @@ fn padded(n: u64) -> string {
     return s
 }
 
+// Under another name first, so that an interrupted run leaves no half of a file.
+fn publish(path: string, file: u8[]) {
+    temp = path + ".velashot-" + text(host.process())
+    host.write(temp, file)
+    if !host.rename(temp, path) { fail("cannot write " + path) }
+}
+
 fn store(path: string, picture: u64[]) {
-    rgb = canvas.toRgb8(picture)
     if endsWith(path, ".ppm") {
+        rgb = canvas.toRgb8(picture)
         file = portable(rgb, picture[0], picture[1])
-        host.write(path, file)
+        publish(path, file)
     } else {
-        file = png.encode(rgb, picture[0], picture[1])
-        host.write(path, file)
+        file = capturepng.picture(picture, has("--deep"))
+        publish(path, file)
     }
 }
 
@@ -644,7 +759,8 @@ fn joined() -> string {
 // Start the workers of one kind of work. Gives a worker its number, and the
 // parent the count. Metal does not survive a fork, so with --gpu this program
 // starts again, comes back here and finds its share on the command line. So
-// does a preview whose film reads pictures, because it calls `setup` again.
+// does every worker of a film with a movie in it, and a preview whose film reads
+// any media, because it calls `setup` again.
 fn enlist(kind: string, workers: u64, mut pids: u64[]) -> u64 {
     if joined() == kind {
         share = option("--worker")
@@ -655,7 +771,7 @@ fn enlist(kind: string, workers: u64, mut pids: u64[]) -> u64 {
     }
     for w in 0..workers {
         share = ""
-        if gpu.chosen() || (kind == "preview" && host.hostPictureUsed() == 1) { share = kind + ":" + text(w) }
+        if gpu.chosen() || host.hasVideo() || (kind == "preview" && host.hasMedia()) { share = kind + ":" + text(w) }
         pid = host.worker(w, share)
         if pid == i64(0) { return w }
         pids[w] = u64(pid)
@@ -685,6 +801,15 @@ fn noteGpu() {
 // Deal frames to worker processes. Every frame depends only on its own time,
 // so the split cannot change a pixel.
 fn batch(folder: string, kind: string, frames: vector, plan: Plan, rig: u64[], asset: u8[], draw: fn(u64[], u8[], Shot, mut u64[]), finish: fn(u64[], mut u64[])) {
+    names = stringVector()
+    for f in frames {
+        if kind == ".ppm" { push(mut names, padded(f - plan.first)) } else { push(mut names, "f" + text(f)) }
+    }
+    pictures(folder, kind, names, frames, plan, rig, asset, draw, finish)
+}
+
+// The same with a name for each file, and with the cameras of --views.
+fn pictures(folder: string, kind: string, names: stringVector, frames: vector, plan: Plan, rig: u64[], asset: u8[], draw: fn(u64[], u8[], Shot, mut u64[]), finish: fn(u64[], mut u64[])) {
     workers = crew(plan, frames.len)
     if workers == 0 { return }
     inner = Plan(plan.width, plan.height, plan.fps, plan.taps, plan.spp, plan.jobs / workers, plan.first, plan.stop)
@@ -695,21 +820,195 @@ fn batch(folder: string, kind: string, frames: vector, plan: Plan, rig: u64[], a
         i = me
         while i < frames.len {
             f = frames[i]
-            name = "f" + text(f)
-            if kind == ".ppm" { name = padded(f - plan.first) }
-            if has("--negative") {
+            path = folder + "/" + names[i]
+            if has("--resume") && option("--stills") != "" && stillReady(path, inner) {
+                host.say("--resume: " + path + kind + " is there")
+            } else if option("--views") != "" {
+                c = sheetOf(inner, f, rig, asset, draw, finish)
+                store(path + kind, c)
+            } else if has("--negative") {
                 picture = expose(inner, f, rig, asset, draw)
-                exr.save(folder + "/" + name + ".exr", picture, exr.halfKind, exr.Packing.Zip)
-                finish(rig, mut picture)
-                store(folder + "/" + name + kind, picture)
+                exr.save(path + ".exr", picture, exr.halfKind, exr.Packing.Zip)
+                complete(rig, mut picture, finish)
+                store(path + kind, picture)
             } else {
-                save(folder + "/" + name + kind, inner, f, rig, asset, draw, finish)
+                save(path + kind, inner, f, rig, asset, draw, finish)
             }
             i = i + workers
         }
         leave(me)
     }
     if !dismiss(workers, pids) { fail("a render worker failed") }
+}
+
+// ---- View sheets: host/capture/view_sheet.blood ----
+
+// Cameras around the point in focus, as yaw:elevation:distance:focus:pupil:lift.
+// Commas part the columns and semicolons the rows. Gives six numbers for each and
+// the number of columns behind them.
+fn views(spec: string) -> Result<u64> {
+    sheet = vector()
+    return readViews(spec, mut sheet)
+}
+
+fn readViews(spec: string, mut sheet: vector) -> Result<u64> {
+    columns = 0
+    inRow = 0
+    count = 0
+    start = 0
+    for i in 0..spec.len + 1 {
+        if i == spec.len || spec[i] == ',' || spec[i] == ';' {
+            if count >= 64 { return failure("--views takes up to 64 cameras") }
+            readView(slice(spec, start, i)?, mut sheet)?
+            count = count + 1
+            inRow = inRow + 1
+            start = i + 1
+            if i == spec.len || spec[i] == ';' {
+                if columns > 0 && columns != inRow { return failure("--views needs the same number of cameras in each row") }
+                columns = inRow
+                inRow = 0
+            }
+        }
+    }
+    return success(columns)
+}
+
+fn readView(item: string, mut sheet: vector) -> Result<u64> {
+    first = sheet.len
+    start = 0
+    for i in 0..item.len + 1 {
+        if i == item.len || item[i] == ':' {
+            if sheet.len >= first + 6 { return failure("a camera of --views is yaw:elevation:distance:focus:pupil:lift, got '" + item + "'") }
+            push(mut sheet, floatBits(number(slice(item, start, i)?)?))
+            start = i + 1
+        }
+    }
+    while sheet.len < first + 6 {
+        k = sheet.len - first
+        // Distance and pupil are factors.
+        if k == 2 || k == 4 { push(mut sheet, floatBits(1.0)) } else { push(mut sheet, floatBits(0.0)) }
+    }
+    if !(fromBits(sheet[first + 2]) > 0.0) || !(fromBits(sheet[first + 4]) >= 0.0) { return failure("--views needs a positive distance and a pupil that is not negative") }
+    return success(0)
+}
+
+// One frame from every camera. Each tile goes through the whole lens, shutter and
+// finish at the size of --size.
+fn sheetOf(plan: Plan, frame: u64, rig: u64[], asset: u8[], draw: fn(u64[], u8[], Shot, mut u64[]), finish: fn(u64[], mut u64[])) -> u64[] {
+    list = vector()
+    read = readViews(option("--views"), mut list)
+    if !read.ok { fail(read.error) }
+    columns = read.value
+    count = list.len / 6
+    rows = count / columns
+    out = canvas.make(plan.width * columns, plan.height * rows, 960.0 * f64(columns), 960.0 * f64(plan.height * rows) / f64(plan.width))
+    for i in 0..count {
+        gpu.look(fromBits(list[i * 6]), fromBits(list[i * 6 + 1]), fromBits(list[i * 6 + 2]), fromBits(list[i * 6 + 5]))
+        gpu.focus(fromBits(list[i * 6 + 3]), fromBits(list[i * 6 + 4]))
+        gpu.note(7, 0)
+        tile = paint(plan, frame, rig, asset, draw, finish)
+        if gpu.noted(7) == 0 { fail("--views needs a film with a 3D scene") }
+        left = i % columns * plan.width
+        top = i / columns * plan.height
+        for y in 0..plan.height {
+            to = 8 + ((top + y) * out[0] + left) * 3
+            from = 8 + y * plan.width * 3
+            for k in 0..plan.width * 3 { out[to + k] = tile[from + k] }
+        }
+    }
+    gpu.look(0.0, 0.0, 1.0, 0.0)
+    gpu.focus(0.0, 1.0)
+    return move out
+}
+
+// ---- Beats and strips: host/viewer/preview.blood ----
+
+// A still at every beat, and one halfway to the next when two frames lie between.
+// Without beats, the start and the middle of the film.
+fn beatStills(durationNs: u64, fps: u64, names: stringVector, times: vector, mut labels: stringVector, mut frames: vector) {
+    step = clock.frameStepNs(fps) * 2
+    count = times.len
+    if count == 0 { count = 1 }
+    last = clock.frameCount(durationNs, fps) - 1
+    for i in 0..count {
+        at = 0
+        name = "start"
+        end = durationNs
+        if times.len > 0 {
+            at = times[i]
+            name = capture.slug(names[i])
+            if i + 1 < times.len { end = times[i + 1] }
+        }
+        for half in 0..2 {
+            if half == 0 || end > at + step {
+                f = clock.frameAt(at + (end - at) / 2 * half, fps)
+                if f > last { f = last }
+                tail = ""
+                if half == 1 { tail = "_mid" }
+                push(mut labels, capture.two(labels.len) + "_" + name + tail)
+                push(mut frames, f)
+            }
+        }
+    }
+}
+
+// The name of the beat at a time, or "" before the first.
+fn beatOver(names: stringVector, times: vector, ns: u64) -> string {
+    found = ""
+    for i in 0..times.len { if times[i] <= ns { found = names[i] } }
+    return found
+}
+
+// A contact sheet with the time, the frame and the beat under every picture.
+fn strip(out: string, title: string, durationNs: u64, names: stringVector, times: vector, plan: Plan, rig: u64[], asset: u8[], draw: fn(u64[], u8[], Shot, mut u64[]), finish: fn(u64[], mut u64[])) -> Result<u64> {
+    ranged = option("--from") != "" || option("--to") != "" || option("--beat") != "" || option("--chunk") != ""
+    count = capture.stripCount(countOption("--frames", 12, 1, 1000)?, plan.first, plan.stop, ranged)
+    cols = countOption("--cols", 4, 1, 1000)?
+    if cols > 8 { cols = 8 }
+    if ranged && cols > count { cols = count }
+    height = capture.tileHeight(plan.width, plan.height)
+    workers = crew(plan, count)
+    inner = Plan(plan.width, plan.height, plan.fps, plan.taps, plan.spp, plan.jobs / workers, plan.first, plan.stop)
+    if inner.jobs == 0 { inner.jobs = 1 }
+    // A sheet of the whole film is a quick look, so its shutter takes one tap.
+    if !ranged { inner.taps = 1 }
+    pids = array(workers)
+    me = enlist("strip", workers, mut pids)
+    if me < workers {
+        i = me
+        while i < count {
+            picture = paint(inner, capture.stripFrame(i, count, plan.first, plan.stop, ranged), rig, asset, draw, finish)
+            rgb = canvas.toRgb8(picture)
+            tile = capture.resized(rgb, plan.width, plan.height, capture.tileWidth * 2, height * 2)
+            host.send(tile)
+            i = i + workers
+        }
+        leave(me)
+    }
+    size = capture.tileWidth * height * 12
+    tiles = heap(count * size)
+    labels = stringVector()
+    span = capture.timecode(durationNs)
+    if ranged { span = "F" + text(plan.first) }
+    if ranged && count > 1 { span = span + "–F" + text(plan.stop - 1) }
+    some = " frames"
+    if count == 1 { some = " frame" }
+    push(mut labels, title)
+    push(mut labels, text(plan.width) + " × " + text(plan.height) + "  ·  " + text(plan.fps) + " fps  ·  " + span + "  ·  " + text(count) + some)
+    for i in 0..count {
+        tile = host.receive(i % workers)
+        if tile.len != size { return failure("a render worker failed") }
+        if !copyBytes(mut tiles, i * size, tile, 0, size) { return failure("tile copy failed") }
+        f = capture.stripFrame(i, count, plan.first, plan.stop, ranged)
+        ns = clock.frameNs(f, plan.fps)
+        push(mut labels, beatOver(names, times, ns))
+        push(mut labels, capture.timecode(ns))
+        push(mut labels, "F" + text(f))
+    }
+    if !dismiss(workers, pids) { return failure("a render worker failed") }
+    drawn = capture.sheet(out, count, cols, height, tiles, labels)
+    if !drawn.ok { return failure(drawn.error) }
+    return success(count)
 }
 
 // ---- Checks ----
@@ -817,6 +1116,7 @@ fn stamp(plan: Plan, layout: u64, rig: u64[], asset: u8[]) -> string {
     for x in rig { h = num.hash(h ^ x) }
     s = shutter()
     for x in s { h = num.hash(h ^ x) }
+    if host.hasVideo() { h = num.hash(h ^ host.hostVideoStamp()) }
     mark = "velashot 1 " + text(plan.width) + "x" + text(plan.height) + " " + text(plan.fps) + " fps, frames " + text(plan.first) + " to " + text(plan.stop) + ", "
     mark = mark + text(plan.taps) + " taps, " + text(plan.spp) + " spp, layout " + text(layout)
     if gpu.chosen() { mark = mark + ", gpu" }
@@ -837,15 +1137,123 @@ fn keep(out: string, plan: Plan, layout: u64, rig: u64[], asset: u8[]) -> string
     host.makeDir(folder)
     now = letters(stamp(plan, layout, rig, asset))
     path = folder + "/settings.txt"
+    checkStamp(folder, path, now, ".raw")
+    return folder
+}
+
+// A stopped run leaves half a movie behind. Its name is in the folder of kept
+// frames, so that the next run can remove that one file, and only that.
+fn unfinished(note: string, out: string, temp: string) {
+    if host.exists(note) {
+        old = readFile(note)
+        head = out + ".velashot-"
+        ours = old.ok
+        if ours { ours = mediacopy.starts(old.value, head) && old.value != temp }
+        if ours { host.remove(old.value) }
+    }
+    now = letters(temp)
+    host.write(note, now)
+}
+
+// Compare the stamp of an older run, or write this one. Pictures without a stamp
+// come from a run that cannot vouch for them.
+fn checkStamp(folder: string, path: string, now: u8[], kind: string) {
     if host.exists(path) {
         data = host.read(path)
         same = data.len == now.len
         for i in 0..data.len { if same && data[i] != now[i] { same = false } }
         if !same { fail("--resume: " + folder + " was made with another film or other settings. Remove it to start again") }
-    } else {
-        host.write(path, now)
+        return
     }
-    return folder
+    there = files(folder)
+    if there.ok {
+        start = 0
+        list = there.value + "\n"
+        for i in 0..list.len {
+            if list[i] == '\n' {
+                one = slice(list, start, i)
+                if finished(one.value, kind) { fail("--resume: " + one.value + " has no settings beside it. Remove it to start again") }
+                start = i + 1
+            }
+        }
+    }
+    host.write(path, now)
+}
+
+// Whether a file is a frame that a run wrote: digits and `kind`, or for ".png" the
+// name of a still, f12.png or f12.exr.
+fn finished(path: string, kind: string) -> bool {
+    start = 0
+    for i in 0..path.len { if path[i] == '/' { start = i + 1 } }
+    stop = path.len
+    if endsWith(path, kind) || (kind == ".png" && endsWith(path, ".exr")) { stop = path.len - 4 } else { return false }
+    if kind == ".png" {
+        if start >= stop || path[start] != 'f' { return false }
+        start = start + 1
+    }
+    if start >= stop { return false }
+    for i in start..stop { if path[i] < '0' || path[i] > '9' { return false } }
+    return true
+}
+
+// ---- Stills that go on: host/capture/render_resume.blood ----
+
+const stillStamp = "/.resume.txt"
+
+// Without --resume the stamp of an older run goes, because it cannot vouch for
+// new files.
+fn stillsBegin(folder: string, plan: Plan, rig: u64[], asset: u8[]) {
+    path = folder + stillStamp
+    if !has("--resume") {
+        host.remove(path)
+        return
+    }
+    layout = 100
+    if has("--deep") { layout = layout + 1 }
+    if has("--negative") { layout = layout + 2 }
+    if transparent() { layout = layout + 4 }
+    now = letters(stamp(plan, layout, rig, asset) + " " + option("--views"))
+    checkStamp(folder, path, now, ".png")
+}
+
+// Whether an earlier run finished this still. A picture without its negative, or
+// the other way around, counts as missing.
+fn stillReady(path: string, plan: Plan) -> bool {
+    w = plan.width
+    h = plan.height
+    if option("--views") != "" {
+        list = vector()
+        read = readViews(option("--views"), mut list)
+        w = w * read.value
+        h = h * (list.len / 6 / read.value)
+    }
+    good = false
+    if host.exists(path + ".png") {
+        data = host.read(path + ".png")
+        good = capturepng.whole(data, w, h, has("--deep"))
+    }
+    if !has("--negative") { return good }
+    dark = false
+    if host.exists(path + ".exr") {
+        head = host.read(path + ".exr")
+        dark = head.len > 4 && head[0] == 0x76 && head[1] == 0x2F && head[2] == 0x31 && head[3] == 1
+    }
+    if good && dark { return true }
+    host.remove(path + ".exr")
+    return false
+}
+
+// A single still with the name of a batch frame ends the promise of that batch.
+fn disown(path: string) {
+    if !finished(path, ".png") { return }
+    folder = "."
+    for i in 0..path.len {
+        if path[i] == '/' {
+            head = slice(path, 0, i)
+            folder = head.value
+        }
+    }
+    host.remove(folder + stillStamp)
 }
 
 // One worker's frames of a movie, in the layout of the encoder. A held frame
@@ -853,7 +1261,9 @@ fn keep(out: string, plan: Plan, layout: u64, rig: u64[], asset: u8[]) -> string
 fn produce(me: u64, workers: u64, folder: string, layout: u64, plan: Plan, rig: u64[], asset: u8[], draw: fn(u64[], u8[], Shot, mut u64[]), finish: fn(u64[], mut u64[])) {
     size = host.hostFrameSize(plan.width, plan.height, layout)
     held = heap(size)
-    raw = array(8 + plan.width * plan.height * 3)
+    channels = 3
+    if transparent() { channels = 4 }
+    raw = array(8 + plan.width * plan.height * channels)
     f = plan.first + me
     while f < plan.stop {
         path = folder + "/" + padded(f) + ".raw"
@@ -865,7 +1275,7 @@ fn produce(me: u64, workers: u64, folder: string, layout: u64, plan: Plan, rig: 
             picture = expose(plan, f, rig, asset, draw)
             if !host.same(picture, raw) {
                 for i in 0..raw.len { raw[i] = picture[i] }
-                finish(rig, mut picture)
+                complete(rig, mut picture, finish)
                 data = encode.frame(picture, layout)
                 if !copyBytes(mut held, 0, data, 0, size) { fail("frame copy failed") }
             }
@@ -893,14 +1303,35 @@ fn movie(out: string, plan: Plan, track: u64[], rig: u64[], asset: u8[], draw: f
     pids = array(workers)
     me = enlist("movie", workers, mut pids)
     if me < workers { produce(me, workers, folder, layout, inner, rig, asset, draw, finish) }
-    opened = encode.open(out, plan.width, plan.height, plan.fps, how.value, track, plan.first, total)
+    copied = option("--audio-copy")
+    target = out
+    chosen = how.value
+    tail = "-" + text(host.process()) + encode.extension(chosen.format)
+    if copied != "" { target = out + ".velashot-video" + tail }
+    opened = encode.open(target, plan.width, plan.height, plan.fps, how.value, track, plan.first, total)
     if !opened.ok { fail(opened.error) }
     m = opened.value
+    if folder != "" { unfinished(folder + "/movie.txt", out, m.temp) }
+    hashes = has("--frame-hashes")
+    if hashes { host.say("frame-format " + encode.layoutName(m.layout)) }
+    last = ""
+    began = net.now()
+    told = began
     for i in 0..total {
+        now = net.now()
+        if now - told >= 2000 {
+            host.say(capture.progress(i, total, now - began))
+            told = now
+        }
         data = host.receive(i % workers)
         if data.len == 0 {
             encode.abort(m)
             fail("a render worker failed")
+        }
+        if hashes {
+            mark = host.sha256(data)
+            if mark == last { mark = "repeat" } else { last = mark }
+            host.say("frame-sha256 " + text(plan.first + i) + " " + mark)
         }
         added = encode.add(m, data)
         if !added.ok {
@@ -911,9 +1342,15 @@ fn movie(out: string, plan: Plan, track: u64[], rig: u64[], asset: u8[], draw: f
     done = encode.close(m)
     if !done.ok { fail(done.error) }
     if !dismiss(workers, pids) { fail("a render worker failed") }
+    if copied != "" {
+        mixed = mediacopy.join(target, copied, out + ".velashot-mux" + tail, out, clock.frameNs(plan.first, plan.fps))
+        host.remove(target)
+        if !mixed.ok { fail(mixed.error) }
+    }
     if folder != "" {
         for f in plan.first..plan.stop { host.remove(folder + "/" + padded(f) + ".raw") }
         host.remove(folder + "/settings.txt")
+        host.remove(folder + "/movie.txt")
         host.remove(folder)
     }
 }
@@ -941,6 +1378,7 @@ fn converse(mut o: u64[], waiting: u64, plan: Plan, knobs: dict, rig: u64[], ass
                 host.sendWords(out)
             }
             Pick { sendPick(o, plan, rig, asset, draw) }
+            Other { sendOther(o, plan.fps) }
         }
         n = host.told(mut o)
     }
@@ -954,6 +1392,9 @@ fn aim(o: u64[]) {
         gpu.note(i, 0)
         if turned { gpu.note(i, o[7 + i]) }
     }
+    gpu.pan(fromBits(o[13]), fromBits(o[14]), fromBits(o[15]))
+    gpu.note(37, o[16])
+    gpu.note(38, 0)
     gpu.note(7, 0)
 }
 
@@ -961,31 +1402,58 @@ fn sendPicture(o: u64[], plan: Plan, rig: u64[], asset: u8[], draw: fn(u64[], u8
     began = net.now()
     aim(o)
     look = Plan(o[3], o[4], plan.fps, plan.taps, plan.spp, o[6], plan.first, plan.stop)
-    if o[5] == 0 {
-        look.taps = 1
-        if look.spp == 0 || look.spp > 4 { look.spp = 4 }
-    }
-    if o[5] == 1 {
+    if o[5] != preview.final { look.taps = 1 }
+    if o[5] == preview.rough && (look.spp == 0 || look.spp > 4) { look.spp = 4 }
+    if o[5] == preview.fair { gpu.note(38, 16) }
+    if o[5] == preview.fine { gpu.note(38, 64) }
+    if o[5] != preview.rough {
         c = expose(look, o[2], rig, asset, draw)
-        finish(rig, mut c)
-        send(o, began, c)
+        complete(rig, mut c, finish)
+        send(o, plan.taps, began, c)
     } else {
         c = canvas.make(o[3], o[4], 960.0, 960.0 * f64(o[4]) / f64(o[3]))
         draw(rig, asset, Shot(o[2], clock.frameNs(o[2], look.fps), 0.5 / f64(look.fps), look.spp, look.jobs), mut c)
         finish(rig, mut c)
-        send(o, began, c)
+        send(o, plan.taps, began, c)
     }
 }
 
-fn send(o: u64[], began: u64, c: u64[]) {
+fn send(o: u64[], taps: u64, began: u64, c: u64[]) {
+    head = array(preview.aHead)
+    for i in 0..6 { head[i] = o[i] }
+    head[3] = c[0]
+    head[4] = c[1]
+    head[6] = gpu.noted(7)
+    head[7] = net.now() - began
+    for i in 0..4 { head[8 + i] = o[7 + i] }
+    for i in 0..3 { head[12 + i] = o[13 + i] }
+    wanted = gpu.noted(39)
+    head[15] = wanted * taps
+    for i in 0..16 { head[16 + i] = gpu.noted(48 + i) }
+    // A step on the way that already has every sample is the final picture.
+    if o[5] == preview.fair || o[5] == preview.fine {
+        if head[6] == 0 || (taps <= 1 && wanted <= gpu.noted(38)) { head[5] = preview.final }
+    }
+    post(head, c)
+}
+
+fn post(head: u64[], c: u64[]) {
     raw = encode.frame(c, u64(encode.Layout.Bgra8))
-    head = preview.aHead * 8
-    out = heap(head + raw.len)
-    for i in 0..6 { preview.putWord(mut out, i, o[i]) }
-    preview.putWord(mut out, 6, gpu.noted(7))
-    preview.putWord(mut out, 7, net.now() - began)
-    if !copyBytes(mut out, head, raw, 0, raw.len) { fail("frame copy failed") }
+    at = preview.aHead * 8
+    out = heap(at + raw.len)
+    for i in 0..preview.aHead { preview.putWord(mut out, i, head[i]) }
+    if !copyBytes(mut out, at, raw, 0, raw.len) { fail("frame copy failed") }
     host.send(out)
+}
+
+// The picture that --compare puts beside the film, at the time of the frame.
+fn sendOther(o: u64[], fps: u64) {
+    c = mediafile.show(option("--compare"), clock.frameNs(o[2], fps), o[3], o[4])
+    head = array(preview.aHead)
+    for i in 0..6 { head[i] = o[i] }
+    head[3] = c[0]
+    head[4] = c[1]
+    post(head, c)
 }
 
 // A small picture is enough to pass the scene and the camera by packages/gpu.
@@ -1000,9 +1468,10 @@ fn sendPick(o: u64[], plan: Plan, rig: u64[], asset: u8[], draw: fn(u64[], u8[],
     gpu.note(4, 1)
     c = canvas.make(width, height, 960.0, 960.0 * f64(o[4]) / f64(o[3]))
     draw(rig, asset, Shot(o[2], clock.frameNs(o[2], plan.fps), 0.0, 1, 1), mut c)
-    out = array(preview.aHead + 22)
+    out = array(preview.aHead + preview.picked)
     for i in 0..6 { out[i] = o[i] }
     for i in 0..22 { out[preview.aHead + i] = gpu.noted(8 + i) }
+    for i in 22..preview.picked { out[preview.aHead + i] = gpu.noted(18 + i) }
     host.sendWords(out)
 }
 
@@ -1023,7 +1492,7 @@ fn retune(mut o: u64[], n: u64, plan: Plan, mut knobs: dict, asset: u8[], setup:
 }
 
 // Open the window and print the parameters that changed in it.
-fn watch(title: string, plan: Plan, total: u64, mut knobs: dict, asset: u8[], setup: fn(dict, u8[]) -> u64[], draw: fn(u64[], u8[], Shot, mut u64[]), finish: fn(u64[], mut u64[]), sound: fn(dict) -> u64[]) -> Result<u64> {
+fn watch(title: string, plan: Plan, total: u64, labels: stringVector, times: vector, mut knobs: dict, asset: u8[], setup: fn(dict, u8[]) -> u64[], draw: fn(u64[], u8[], Shot, mut u64[]), finish: fn(u64[], mut u64[]), sound: fn(dict) -> u64[]) -> Result<u64> {
     frame = plan.first
     if option("--at") != "" {
         frame = frameAt(option("--at"), plan.fps)?
@@ -1032,6 +1501,13 @@ fn watch(title: string, plan: Plan, total: u64, mut knobs: dict, asset: u8[], se
     limit = countOption("--preview-for", 0, 1, 600000)?
     shot = option("--preview-shot")
     if shot == "" && !host.hasScreen() { return failure("--preview needs a screen. Try --preview-shot FILE.png") }
+    beside = option("--compare")
+    movie = 1
+    if beside != "" {
+        file = mediafile.open(beside)?
+        if file.kind == mediafile.Kind.Model { return failure("--compare takes a picture or a movie") }
+        if file.frames > 1 { movie = 2 }
+    }
     workers = crew(plan, 32)
     rig = setup(knobs, asset)
     pids = array(workers + 1)
@@ -1039,7 +1515,7 @@ fn watch(title: string, plan: Plan, total: u64, mut knobs: dict, asset: u8[], se
     me = enlist("preview", workers + 1, mut pids)
     if me <= workers { serve(plan, mut knobs, rig, asset, setup, draw, finish, sound) }
     count = knobs.len / 3
-    s = array(preview.sHead + count * 3)
+    s = array(preview.sHead + count * 3 + times.len * 2)
     p = array(preview.pWords)
     names = stringVector()
     preview.initial(mut s, mut p, frame, total, plan.fps, plan.first, plan.stop)
@@ -1048,6 +1524,13 @@ fn watch(title: string, plan: Plan, total: u64, mut knobs: dict, asset: u8[], se
         push(mut names, keyAt(knobs, i * 3))
         for k in 0..3 { s[preview.sHead + i * 3 + k] = valueAt(knobs, i * 3 + k) }
     }
+    at = array(times.len)
+    for i in 0..times.len {
+        at[i] = times[i]
+        push(mut names, labels[i])
+    }
+    preview.beats(mut s, at)
+    if beside != "" { preview.compare(mut s, mut p, movie, title, mediafile.nameOf(beside)) }
     if has("--no-audio") { s[preview.sMuted] = 1 }
     mode = 1
     if limit > 0 { mode = 2 }
@@ -1066,6 +1549,85 @@ fn watch(title: string, plan: Plan, total: u64, mut knobs: dict, asset: u8[], se
     return success(0)
 }
 
+// ---- Take sources: host/io/take_source.blood ----
+
+fn takePath() -> string {
+    for i in 1..argCount() {
+        if arg(i) == "--take-source" { return arg(i + 2) }
+    }
+    return ""
+}
+
+// Put the values that one request sets over the ones the film starts with.
+fn takeValues(sets: string, knobs: dict, mut next: dict) -> Result<u64> {
+    for i in 0..knobs.len {
+        name = keyAt(knobs, i)
+        next[name] = valueAt(knobs, i)
+    }
+    at = json.skip(sets, 1)
+    while sets[at] != ']' {
+        adjust(mut next, json.stringAt(sets, at)?)?
+        at = json.skip(sets, json.next(sets, at))
+        if sets[at] == ',' { at = json.skip(sets, at + 1) }
+    }
+    return success(0)
+}
+
+// Wait for a request that this film can make: its frame, or `total` after the
+// last one. An edit that does not fit gets an answer and the wait goes on.
+// Anything that is not a request stops the film.
+fn takeNext(total: u64, knobs: dict, mut next: dict) -> Result<u64> {
+    while true {
+        line = host.line(65536)
+        if !line.ok {
+            if line.error == "end" { return success(total) }
+            return failure("take request: " + line.error)
+        }
+        if host.cut() { return failure("unterminated take request") }
+        ask = json.parse(line.value)?
+        frame = digits(json.raw(ask, "frame")?)?
+        sets = json.raw(ask, "sets")?
+        if sets[0] != '[' { return failure("take request: sets is a list of name=value") }
+        done = takeValues(sets, knobs, mut next)
+        why = ""
+        if !done.ok { why = done.error }
+        if why == "" && frame >= total { why = "source frame " + text(frame) + " outside [0," + text(total) + ")" }
+        if why == "" { return success(frame) }
+        host.reply("{\"error\":" + jsonQuote(why) + "}")
+    }
+    return success(total)
+}
+
+// Answer every line of input with a frame in the file, as rows of 8-bit blue,
+// green, red and alpha without a header. The scene is built again only when its
+// parameters change.
+fn takes(plan: Plan, knobs: dict, notes: stringVector, asset: u8[], setup: fn(dict, u8[]) -> u64[], draw: fn(u64[], u8[], Shot, mut u64[]), finish: fn(u64[], mut u64[])) -> Result<u64> {
+    out = takePath()
+    if out == "" { return failure("expected --take-source WxH OUTPUT") }
+    turn = shutter()
+    clocks = ",\"frames\":" + text(plan.stop) + ",\"fps\":" + text(plan.fps) + ",\"samples\":" + text(plan.taps) + ",\"degrees\":" + short(fromBits(turn[1]))
+    next = dict()
+    frame = takeNext(plan.stop, knobs, mut next)?
+    while frame < plan.stop {
+        held = array(knobs.len)
+        for i in 0..knobs.len { held[i] = valueAt(next, i) }
+        rig = setup(next, asset)
+        rebuilt = "true"
+        same = true
+        while same {
+            c = paint(plan, frame, rig, asset, draw, finish)
+            file = encode.frame(c, u64(encode.Layout.Bgra8))
+            publish(out, file)
+            host.reply("{\"frame\":" + text(frame) + clocks + ",\"rebuilt\":" + rebuilt + ",\"params\":" + knobsJson(next, notes) + "}")
+            rebuilt = "false"
+            frame = takeNext(plan.stop, knobs, mut next)?
+            same = frame < plan.stop
+            for i in 0..held.len { if held[i] != valueAt(next, i) { same = false } }
+        }
+    }
+    return success(0)
+}
+
 // ---- Entry ----
 
 fn help(title: string) {
@@ -1073,13 +1635,19 @@ fn help(title: string) {
     print("  --still FILE.png --at f57     One frame")
     print("  --stills DIR --at f0,1.5s     Several frames, written as fN.png")
     print("  --negative                    With --stills, also linear light before the finish")
+    print("  --views -45,0,45;0:30         With --stills, one picture with several cameras")
+    print("  --beats DIR                   A still for every beat and halfway to the next")
+    print("  --strip FILE.png              A contact sheet, with --frames N and --cols N")
+    print("  --transparent  --deep         Stills with alpha or with 16 bits")
     print("  --crop X,Y,W,H@f57 --out FILE Part of a frame, enlarged with --scale 1 to 4")
     print("  --render FILE                 The film, or a part with --from and --to")
     print("  --audio-out FILE.wav          The finished mix")
     print("  --lint                        Check every frame at 480x270 and the mix")
     print("  --preview                     Watch, scrub and change the film in a window")
     print("  --preview-shot FILE.png       A picture of that window at --at")
+    print("  --compare FILE                A picture or movie beside the film in that window")
     print("  --params [--json]             List the parameters")
+    print("  --describe                    Size, length, beats and parameters as JSON")
     print("  --set name=value              Change a parameter. Repeat as needed")
     print("Pictures")
     print("  --size WxH  --fps N           Picture size and frame rate")
@@ -1098,18 +1666,30 @@ fn help(title: string) {
     print("  --backend B                   auto, avfoundation or ffmpeg")
     print("  --crf N  --kbps N             Quality from 0, the best, to 51, or a bit rate")
     print("  --keyframes N  --film-grain N Frames between keyframes, and AV1 grain")
+    print("  --beat NAME  --chunk K/N      One beat of the film, or one of N equal parts")
+    print("  --frame-hashes                SHA-256 of every frame that the encoder gets")
     print("  --resume                      Keep finished frames and go on after a stop")
     print("  --no-audio                    Leave the sound out")
+    print("  --audio-copy FILE             This sound instead, without encoding it again")
+    print("For other programs")
+    print("  --take-source WxH FILE        Write a frame to FILE for every line of input")
 }
 
 fn known(name: string) -> u64 {
+    if name == "--describe" { return 1 }
+    // packages/viewerfile shows a file as if it were a film.
+    if name == "--open" && host.hostNoted(66) == 1 { return 2 }
     if name == "--params" || name == "--json" || name == "--lint" || name == "--help" || name == "--no-audio" || name == "--gpu" { return 1 }
+    if name == "--transparent" || name == "--deep" || name == "--frame-hashes" { return 1 }
+    if name == "--take-source" { return 3 }
+    if name == "--audio-copy" { return 2 }
+    if name == "--beat" || name == "--beats" || name == "--chunk" || name == "--strip" || name == "--cols" || name == "--frames" || name == "--views" { return 2 }
     if name == "--resume" || name == "--draft" || name == "--previs" || name == "--negative" || name == "--preview" { return 1 }
     if name == "--still" || name == "--stills" || name == "--at" || name == "--render" || name == "--crop" || name == "--out" || name == "--scale" { return 2 }
     if name == "--audio-out" || name == "--set" || name == "--size" || name == "--samples" || name == "--fps" { return 2 }
     if name == "--shutter-range" || name == "--shutter-deg" || name == "--shutter-kernel" || name == "--worker" { return 2 }
     if name == "--preset" || name == "--format" || name == "--backend" || name == "--crf" || name == "--kbps" || name == "--keyframes" || name == "--film-grain" { return 2 }
-    if name == "--preview-shot" || name == "--preview-for" { return 2 }
+    if name == "--preview-shot" || name == "--preview-for" || name == "--compare" { return 2 }
     if name == "--spp" || name == "--jobs" || name == "--from" || name == "--to" { return 2 }
     return 0
 }
@@ -1153,6 +1733,20 @@ fn crop(spec: string, plan: Plan, rig: u64[], asset: u8[], draw: fn(u64[], u8[],
     return success(f)
 }
 
+// K/N, from 1.
+fn chunkOf(spec: string, first: u64, stop: u64, fps: u64) -> Result<capture.Range> {
+    wrong = "--chunk looks like 2/4 with 1 to N parts, got '" + spec + "'"
+    slash = spec.len
+    for i in 0..spec.len { if spec[i] == '/' && slash == spec.len { slash = i } }
+    if slash == 0 || slash + 1 >= spec.len { return failure(wrong) }
+    k = digits(slice(spec, 0, slash)?)?
+    n = digits(slice(spec, slash + 1, spec.len)?)?
+    if k == 0 || k > n { return failure(wrong) }
+    r = capture.chunk(first, stop, fps, k, n)
+    if r.first >= r.stop { return failure("--chunk " + spec + " has no frames, because parts meet only every " + text(fps) + " frames") }
+    return success(r)
+}
+
 fn frameList(spec: string, plan: Plan, mut frames: vector) -> Result<u64> {
     start = 0
     for i in 0..spec.len + 1 {
@@ -1179,13 +1773,20 @@ fn perform(title: string, durationNs: u64, film: u64, initial: u64, controls: fn
         return success(0)
     }
     knobs = dict()
-    notes = stringVector()
-    controls(mut knobs, mut notes)
+    written = stringVector()
+    controls(mut knobs, mut written)
     for j in 1..argCount() {
         if arg(j) == "--set" { adjust(mut knobs, arg(j + 1))? }
     }
+    notes = stringVector()
+    names = stringVector()
+    times = vector()
+    beats(knobs, written, mut notes, mut names, mut times)
     if has("--params") {
         describe(knobs, notes)
+        if !has("--json") {
+            for j in 0..times.len { print("beat " + names[j] + "  " + capture.timecode(times[j])) }
+        }
         return success(0)
     }
 
@@ -1227,9 +1828,34 @@ fn perform(title: string, durationNs: u64, film: u64, initial: u64, controls: fn
     total = clock.frameCount(durationNs, fps)
     first = 0
     stop = total
+    if option("--beat") != "" {
+        found = times.len
+        for j in 0..times.len { if names[j] == option("--beat") && found == times.len { found = j } }
+        if found == times.len { return failure("unknown beat '" + option("--beat") + "'. Try --params") }
+        end = durationNs
+        if found + 1 < times.len && times[found + 1] < end { end = times[found + 1] }
+        first = clock.frameAt(times[found], fps)
+        stop = clock.frameCount(end, fps)
+        if stop > total { stop = total }
+        if first >= stop { return failure("the beat '" + option("--beat") + "' has no frames") }
+    }
     if option("--from") != "" { first = frameAt(option("--from"), fps)? }
     if option("--to") != "" { stop = frameAt(option("--to"), fps)? }
     if stop > total || first >= stop { return failure("--from and --to must select frames in 0 to " + text(total)) }
+    if option("--chunk") != "" {
+        piece = chunkOf(option("--chunk"), first, stop, fps)?
+        first = piece.first
+        stop = piece.stop
+    }
+    copied = option("--audio-copy")
+    if copied != "" {
+        if has("--no-audio") { return failure("--audio-copy cannot be combined with --no-audio") }
+        if option("--audio-out") != "" { return failure("--audio-copy cannot be combined with --audio-out") }
+        if movieOut == "" { return failure("--audio-copy requires --render") }
+        how = settings(movieOut)?
+        if how.format == encode.Format.Gif { return failure("--audio-copy is not supported for GIF output") }
+        if joined() == "" { mediacopy.check(copied, clock.frameNs(first, fps))? }
+    }
     samples = taps
     if option("--samples") != "auto" { samples = countOption("--samples", taps, 1, 64)? }
     if has("--lint") { samples = 1 }
@@ -1239,16 +1865,27 @@ fn perform(title: string, durationNs: u64, film: u64, initial: u64, controls: fn
     // Stops here when the shutter options are wrong.
     checked = shutter()
 
+    if has("--describe") {
+        print(overview(title, durationNs, plan, knobs, notes, names, times))
+        return success(0)
+    }
+
     // A restarted worker goes straight to the work it shares.
     part = joined()
+    if option("--take-source") != "" {
+        measure = option("--take-source")
+        inner = Plan(sizeOf(measure, false)?, sizeOf(measure, true)?, fps, samples, spp, jobs, 0, total)
+        asset = assets()
+        return takes(inner, knobs, notes, asset, setup, draw, finish)
+    }
     if window {
         asset = assets()
-        return watch(title, plan, total, mut knobs, asset, setup, draw, finish, sound)
+        return watch(title, plan, total, names, times, mut knobs, asset, setup, draw, finish, sound)
     }
     audioOut = option("--audio-out")
     if part != "" { audioOut = "" }
     if movieOut != "" { settings(movieOut)? }
-    hears = movieOut != "" && !has("--no-audio") && !proxy(look) && part == ""
+    hears = movieOut != "" && copied == "" && !has("--no-audio") && !proxy(look) && part == ""
     if audioOut != "" || hears || (has("--lint") && (part == "" || part == "lint")) {
         track = sound(knobs)
         if audioOut != "" {
@@ -1278,8 +1915,31 @@ fn perform(title: string, durationNs: u64, film: u64, initial: u64, controls: fn
     }
     if movieOut != "" { print(movieOut + "  " + text(stop - first) + " frames in " + text(net.now() - began) + " ms") }
 
+    if option("--beats") != "" {
+        labels = stringVector()
+        moments = vector()
+        beatStills(durationNs, fps, names, times, mut labels, mut moments)
+        asset = assets()
+        rig = setup(knobs, asset)
+        host.makeDir(option("--beats"))
+        pictures(option("--beats"), ".png", labels, moments, Plan(width, height, fps, samples, spp, jobs, 0, total), rig, asset, draw, finish)
+        for j in 0..labels.len { print("F" + text(moments[j]) + "  " + capture.timecode(clock.frameNs(moments[j], fps)) + "  " + option("--beats") + "/" + labels[j] + ".png") }
+    }
+    if option("--strip") != "" {
+        asset = assets()
+        rig = setup(knobs, asset)
+        tiles = strip(option("--strip"), title, durationNs, names, times, plan, rig, asset, draw, finish)?
+        print(option("--strip") + "  " + text(tiles) + " frames in " + text(net.now() - began) + " ms")
+    }
+
     still = option("--still")
     folder = option("--stills")
+    if option("--views") != "" {
+        if still == "" && folder == "" { return failure("--views needs --still or --stills") }
+        if has("--negative") || transparent() || has("--deep") { return failure("--views cannot go with --negative, --transparent or --deep") }
+        views(option("--views"))?
+    }
+    if has("--resume") && movieOut == "" && folder == "" { return failure("--resume needs --render or --stills") }
     if option("--crop") != "" && part == "" {
         asset = assets()
         rig = setup(knobs, asset)
@@ -1297,11 +1957,16 @@ fn perform(title: string, durationNs: u64, film: u64, initial: u64, controls: fn
         rig = setup(knobs, asset)
         if still != "" {
             if frames.len != 1 { return failure("--still takes one frame. Use --stills DIR for several") }
-            save(still, whole, frames[0], rig, asset, draw, finish)
+            disown(still)
+            if option("--views") != "" {
+                sheet = sheetOf(whole, frames[0], rig, asset, draw, finish)
+                store(still, sheet)
+            } else { save(still, whole, frames[0], rig, asset, draw, finish) }
             noteGpu()
             print(still + "  " + text(net.now() - began) + " ms")
         } else {
             host.makeDir(folder)
+            if part == "" { stillsBegin(folder, whole, rig, asset) }
             batch(folder, ".png", frames, whole, rig, asset, draw, finish)
             print(folder + "  " + text(frames.len) + " frames in " + text(net.now() - began) + " ms")
         }

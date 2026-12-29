@@ -1,0 +1,538 @@
+// The renderer for scenes of packages/worldwide. It takes the settings of
+// packages/traceplan and gives a finished canvas, as `trace.render` does for
+// plain scenes. Ports the pixel loop and pt_render of src/linux/trace/
+// integrate.c.
+//
+//   w = worldwide.build(mut d)
+//   o = traceplan.plain()
+//   o[traceplan.samples] = 64
+//   tracewide.render(mut c, w, open, close, o, jobs)
+//
+// `shoot` returns the film before the denoiser, with guides and more layers.
+import bsdfwide
+import gpu
+import host
+import light
+import material
+import lightdome
+import num
+import scan
+import trace
+import tracecrew
+import tracelamp
+import tracelens
+import tracepath
+import tracephoton
+import traceplan
+import traceprobe
+import tracereservoir
+import traceshaft
+import tracestack
+import tracestellar
+import tracesurface
+import tracevolume
+import vec
+import worldcast
+import worldwide
+
+const arena = 1024      // Room for the sums of one pixel
+
+// ---- Before the first ray ----
+
+// Objects with open volumes that a point lies in, for a camera inside smoke.
+fn around(w: u64[], q: vec.V3, mut o: u64[]) {
+    o[traceplan.within] = 0
+    if w[13] & worldwide.hasVolume == 0 { return }
+    crossed = array(64)
+    n = 0
+    a = q
+    d = vec.unit(vec.V3(0.013, 1.0, 0.021))
+    i = 0
+    while i < 64 {
+        h = worldcast.nearest(w, a, d, 1.0e30, worldwide.indirect, 0.5)
+        i = i + 1
+        if !h.found { i = 64 } else {
+            look = worldcast.lookOf(w, h)
+            s = tracesurface.side(w, h, a, d, 0.5)
+            if tracevolume.open(w, look) {
+                known = false
+                for j in 0..n { if crossed[j] == h.object { known = true } }
+                if !known {
+                    crossed[n] = h.object
+                    n = n + 1
+                    if !s.front && o[traceplan.within] < 8 {
+                        o[traceplan.within] = o[traceplan.within] + 1
+                        o[traceplan.within + o[traceplan.within]] = h.object
+                    }
+                }
+            }
+            a = vec.add(a, vec.mul(d, h.t * 1.000001 + 1.0e-6))
+        }
+    }
+}
+
+// The finished plan: settings, cameras and what the scene asks for.
+fn prepare(w: u64[], open: u64[], close: u64[], settings: u64[], wide: u64, high: u64) -> u64[] {
+    if settings.len != traceplan.size { fail("the settings come from traceplan.plain") }
+    o = array(traceplan.size)
+    for i in 0..traceplan.size { o[i] = settings[i] }
+    o[traceplan.width] = wide
+    o[traceplan.height] = high
+    if o[traceplan.samples] == 0 { fail("a render needs at least one sample per pixel") }
+    if o[traceplan.bounces] == 0 { fail("a render needs at least one bounce") }
+    if o[traceplan.denoise] > 8 { fail("the denoiser runs in at most 8 passes") }
+    for i in 0..16 {
+        o[traceplan.openCamera + i] = open[i]
+        o[traceplan.closeCamera + i] = close[i]
+    }
+    if !(fromBits(open[12]) > 0.0) || !(fromBits(close[12]) > 0.0) { fail("a render needs a camera focused in front of its lens") }
+    o[traceplan.splits] = 0
+    o[traceplan.words] = 3
+    if o[traceplan.denoise] > 0 || o[traceplan.layers] != 0 { o[traceplan.splits] = 1 }
+    has = w[13]
+    clear = has & worldwide.hasGlass != 0 && has & worldwide.hasDispersion == 0 && o[traceplan.denoise] > 0 && fromBits(o[traceplan.firefly]) > 0.0 && o[traceplan.photons] == 0 && o[traceplan.past] == 0 && o[traceplan.bounces] >= 4
+    o[traceplan.clearShadows] = 0
+    if clear { o[traceplan.clearShadows] = 1 }
+    o[traceplan.simpleShadows] = 0
+    if !clear && has & (worldwide.hasPanes | worldwide.hasVolume) == 0 { o[traceplan.simpleShadows] = 1 }
+    // Jitter already averages a pixel, so maps only cover what one sample stands
+    // for: two samples along each axis.
+    least = o[traceplan.samples]
+    if fromBits(o[traceplan.adaptive]) > 0.0 && o[traceplan.least] > 0 && o[traceplan.least] < least { least = o[traceplan.least] }
+    if o[traceplan.matteSamples] > 0 && o[traceplan.matteSamples] < least { least = o[traceplan.matteSamples] }
+    o[traceplan.mapPitch] = floatBits(2.0 / sqrt(f64(least)))
+    o[traceplan.lightShare] = 0
+    if w[18] > 0 || lightdome.share(w) > 0.0 { o[traceplan.lightShare] = 1 }
+    o[traceplan.starry] = 0
+    if tracestellar.any(w) {
+        o[traceplan.starry] = 1
+        if tracestellar.moon(w, o) == 0 && o[traceplan.past] == 0 { o[traceplan.starry] = 2 }
+    }
+    around(w, vec.mix(vec.load(open, 0), vec.load(close, 0), 0.5), mut o)
+    return move o
+}
+
+// The table that picks lights, with the bounds of all volumes.
+fn lights(w: u64[], o: u64[]) -> u64[] {
+    a = traceplan.openCamera
+    target = vec.add(vec.load(o, a), vec.mul(vec.load(o, a + 9), fromBits(o[a + 12])))
+    t = light.table(w, target, lightdome.share(w), w[18] >= o[traceplan.treeFrom])
+    return tracevolume.attach(w, t)
+}
+
+// The same with the light that is worked out before the first path.
+fn cached(w: u64[], o: u64[], lut: u64[], counts: u64[], jobs: u64) -> u64[] {
+    plain = lights(w, o)
+    probes = traceprobe.sizeOf(o)
+    seeds = tracereservoir.sizeOf(w, o)
+    if probes + seeds + counts.len == 0 { return move plain }
+    t = array(plain.len + probes + seeds + counts.len)
+    for i in 0..plain.len { t[i] = plain[i] }
+    if probes > 0 { traceprobe.fill(w, o, lut, mut t, plain.len, jobs) }
+    if seeds > 0 { tracereservoir.fill(w, o, lut, mut t, plain.len + probes, jobs) }
+    if counts.len > 0 {
+        t[light.tableCounts] = plain.len + probes + seeds
+        for i in 0..counts.len { t[plain.len + probes + seeds + i] = counts[i] }
+    }
+    return move t
+}
+
+fn shades(w: u64[]) -> u64[] {
+    lut = bsdfwide.table()
+    need = bsdfwide.need(w)
+    for i in 1..bsdfwide.stretches { if need >> i & 1 != 0 { bsdfwide.fill(mut lut, i) } }
+    return move lut
+}
+
+// ---- One pixel ----
+
+// Words of the sums: light, the two brightest samples, guides, extra layers.
+const top = 8
+const guide = 20
+const extra = 40
+
+// Where a layer starts in a pixel of the film.
+fn layerAt(layers: u64, layer: u64) -> u64 {
+    at = 18
+    if layer == traceplan.airLayer { return at }
+    if layers & traceplan.airLayer != 0 { at = at + 9 }
+    if layer == traceplan.matteLayer { return at }
+    if layers & traceplan.matteLayer != 0 { at = at + 3 }
+    if layer == traceplan.groupLayer { return at }
+    if layers & traceplan.groupLayer != 0 { at = at + 24 }
+    if layer == traceplan.placeLayer { return at }
+    if layers & traceplan.placeLayer != 0 { at = at + 3 }
+    if layer == traceplan.starLayer { return at }
+    if layers & traceplan.starLayer != 0 { at = at + 1 }
+    return at
+}
+
+fn plus(mut b: u64[], at: u64, x: f64) {
+    b[at] = floatBits(fromBits(b[at]) + x)
+}
+
+fn finite(x: f64) -> bool {
+    return x > -1.0e300 && x < 1.0e300
+}
+
+fn pixel(w: u64[], t: u64[], lut: u64[], o: u64[], digits: u64[], plate: u64[], mut p: u64[], mut s: u64[], mut r: u64[], mut q: u64[], mut v: u64[], mut l: u64[], mut k: u64[], mut b: u64[], mut film: u64[], to: u64, x: u64, y: u64) {
+    count = o[traceplan.samples]
+    if t[light.tableCounts] != 0 { count = t[t[light.tableCounts] + y * o[traceplan.width] + x] }
+    // Outside the part of a picture that `part` asks for.
+    if count == 0 {
+        if o[traceplan.splits] != 0 { for i in 11..14 { film[to + i] = floatBits(1.0) } }
+        return
+    }
+    seed = num.hash(num.hash2(o[traceplan.seed], y * o[traceplan.width] + x))
+    keeps = o[traceplan.splits] != 0
+    layers = o[traceplan.layers]
+    for i in 0..arena { b[i] = 0 }
+    one = array(6)
+    third = 0.0
+    seen = 0
+    far = 0
+    id = trace.missed()
+    mean = 0.0
+    square = 0.0
+    wobble = fromBits(o[traceplan.adaptive])
+    knee = fromBits(o[traceplan.firefly])
+    n = 0
+    while n < count {
+        tracepath.follow(w, t, lut, o, digits, plate, mut p, mut s, mut r, mut q, mut v, mut l, mut k, seed, n, x, y)
+        for i in 0..3 {
+            c = fromBits(p[tracepath.sum + i])
+            if !finite(c) { c = 0.0 }
+            one[i] = floatBits(c)
+            d = fromBits(p[tracepath.diff + i]) + (c - fromBits(p[tracepath.sumAfter + i])) * fromBits(p[tracepath.diffPart + i])
+            if !finite(d) { d = 0.0 }
+            one[3 + i] = floatBits(num.min(num.max(c, 0.0), num.max(d, 0.0)))
+        }
+        most = trace.peak(one, 0)
+        if most > third {
+            low = top + 6
+            if trace.peak(b, top) <= trace.peak(b, top + 6) { low = top }
+            if most > trace.peak(b, low) {
+                third = trace.peak(b, low)
+                for i in 0..6 { b[low + i] = one[i] }
+            } else { third = most }
+        }
+        trace.add(mut b, one, 0, 1.0)
+        if keeps {
+            here = p[tracepath.id]
+            if n == 0 { id = here }
+            if here != id { id = trace.mixed() }
+            if here != trace.missed() {
+                seen = seen + 1
+                for i in 0..8 { plus(mut b, guide + i, (fromBits(p[tracepath.normal + i]) - fromBits(b[guide + i])) / f64(seen)) }
+                for i in 0..3 { plus(mut b, guide + 9 + i, (fromBits(p[tracepath.local + i]) - fromBits(b[guide + 9 + i])) / f64(seen)) }
+                if p[tracepath.second] != 0 {
+                    far = far + 1
+                    plus(mut b, guide + 8, (fromBits(p[tracepath.second]) - fromBits(b[guide + 8])) / f64(far))
+                }
+            }
+            if layers & traceplan.starLayer != 0 { plus(mut b, extra + 36, fromBits(p[tracepath.meter])) }
+            if layers & traceplan.airLayer != 0 { for i in 0..9 { plus(mut b, extra + i, fromBits(p[tracepath.airLight + i])) } }
+            if layers & traceplan.matteLayer != 0 && p[tracepath.matte] > 0 { plus(mut b, extra + 8 + p[tracepath.matte], 1.0) }
+            if layers & traceplan.groupLayer != 0 { for i in 0..24 { plus(mut b, extra + 12 + i, fromBits(p[tracepath.groups + i])) } }
+        }
+        n = n + 1
+        if wobble > 0.0 {
+            c = trace.lum(fromBits(one[0]), fromBits(one[1]), fromBits(one[2]))
+            d = c - mean
+            mean = mean + d / f64(n)
+            square = square + d * (c - mean)
+            if n >= o[traceplan.least] && n % 4 == 0 && fromBits(p[tracepath.rough]) >= 0.0 {
+                aim = wobble * num.max(0.004, mean)
+                if square <= f64(n - 1) * f64(n) * aim * aim { count = n }
+            }
+        }
+    }
+    if knee > 0.0 && count >= 4 {
+        knee = num.max(knee, 4.0 * third)
+        for i in 0..2 {
+            most = trace.peak(b, top + i * 6)
+            if most > knee {
+                c = knee / most
+                for j in 0..6 { one[j] = b[top + i * 6 + j] }
+                trace.add(mut b, one, 0, c * (2.0 - c))
+                trace.add(mut b, one, 0, -1.0)
+            }
+        }
+    }
+    exposure = fromBits(o[traceplan.exposure])
+    c = exposure / f64(count)
+    if !keeps {
+        for i in 0..3 { film[to + i] = floatBits(num.clamp((fromBits(b[i]) + fromBits(b[4 + i])) * c, 0.0, 65000.0)) }
+        return
+    }
+    for lobe in 0..2 {
+        d = 0.0
+        for i in 0..3 {
+            mean = fromBits(b[lobe * 4 + i]) / f64(count)
+            d = d + mean * mean / 3.0
+            film[to + lobe * 4 + i] = floatBits(mean * exposure)
+        }
+        d = num.max(0.0, fromBits(b[lobe * 4 + 3]) / f64(count) - d)
+        film[to + lobe * 4 + 3] = floatBits(d / num.max(1.0, f64(count) - 1.0) * exposure * exposure)
+    }
+    for i in 0..3 {
+        film[to + 8 + i] = b[guide + i]
+        film[to + 11 + i] = b[guide + 3 + i]
+        if id >= trace.mixed() { film[to + 11 + i] = floatBits(1.0) }
+    }
+    film[to + 14] = b[guide + 6]
+    film[to + 15] = b[guide + 7]
+    if seen == 0 {
+        film[to + 14] = floatBits(60000.0)
+        film[to + 15] = floatBits(-1.0)
+    }
+    film[to + 16] = b[guide + 8]
+    film[to + 17] = id
+    if layers & traceplan.airLayer != 0 {
+        at = to + layerAt(layers, traceplan.airLayer)
+        for i in 0..6 { film[at + i] = floatBits(fromBits(b[extra + i]) * c) }
+        for i in 6..9 { film[at + i] = floatBits(num.clamp01(fromBits(b[extra + i]) / f64(count))) }
+    }
+    if layers & traceplan.matteLayer != 0 {
+        at = to + layerAt(layers, traceplan.matteLayer)
+        for i in 0..3 { film[at + i] = floatBits(num.clamp01(fromBits(b[extra + 9 + i]) / f64(count))) }
+    }
+    if layers & traceplan.groupLayer != 0 {
+        at = to + layerAt(layers, traceplan.groupLayer)
+        for i in 0..24 { film[at + i] = floatBits(fromBits(b[extra + 12 + i]) * c) }
+    }
+    if layers & traceplan.starLayer != 0 { film[to + layerAt(layers, traceplan.starLayer)] = floatBits(fromBits(b[extra + 36]) * c) }
+    if layers & traceplan.placeLayer != 0 {
+        at = to + layerAt(layers, traceplan.placeLayer)
+        for i in 0..3 { film[at + i] = b[guide + 9 + i] }
+    }
+}
+
+// ---- All pixels ----
+
+fn rows(w: u64[], t: u64[], lut: u64[], o: u64[], digits: u64[], plate: u64[], mut film: u64[], base: u64, words: u64, start: u64, step: u64, n: u64, packed: bool) {
+    p = array(tracepath.size)
+    s = array(bsdfwide.size)
+    r = array(bsdfwide.size)
+    q = array(tracestack.size * 2)
+    v = array(16)
+    l = array(tracelamp.lampSize)
+    k = array(64)
+    b = array(arena)
+    span = o[traceplan.width] * words
+    for i in 0..n {
+        y = start + i * step
+        to = base + y * span
+        if packed { to = i * span }
+        for x in 0..o[traceplan.width] { pixel(w, t, lut, o, digits, plate, mut p, mut s, mut r, mut q, mut v, mut l, mut k, mut b, mut film, to + x * words, x, y) }
+    }
+}
+
+// Trace all rows into `film`. Worker n of k takes the rows n, n + k, n + 2k and
+// so on in its own process, so the split never changes a value.
+fn spread(w: u64[], t: u64[], lut: u64[], o: u64[], digits: u64[], plate: u64[], mut film: u64[], base: u64, words: u64, jobs: u64) {
+    high = o[traceplan.height]
+    span = o[traceplan.width] * words
+    count = trace.num64(jobs, high)
+    name = "/tmp/velashot-tracewide-" + text(host.process()) + "-"
+    pids = array(count)
+    for job in 1..count {
+        pid = host.fork()
+        if pid == i64(0) {
+            n = (high - job + count - 1) / count
+            part = array(n * span)
+            rows(w, t, lut, o, digits, plate, mut part, 0, words, job, count, n, true)
+            data = trace.pack(part)
+            host.write(name + text(job), data)
+            host.exit(0)
+        }
+        pids[job] = u64(pid)
+    }
+    rows(w, t, lut, o, digits, plate, mut film, base, words, 0, count, (high + count - 1) / count, false)
+    failed = false
+    for job in 1..count { if !host.wait(i64(pids[job])) { failed = true } }
+    for job in 1..count {
+        if !failed {
+            data = host.read(name + text(job))
+            n = (high - job + count - 1) / count
+            if data.len != n * span * 8 { fail("a render worker wrote a short file") }
+            for i in 0..n {
+                to = base + (job + i * count) * span
+                at = i * span * 8
+                for j in 0..span { film[to + j] = scan.little64(data, at + j * 8) }
+            }
+        }
+        host.remove(name + text(job))
+    }
+    if failed { fail("a render worker failed") }
+}
+
+// The words of a pixel of the film.
+fn wordsOf(o: u64[]) -> u64 {
+    if o[traceplan.denoise] == 0 && o[traceplan.layers] == 0 { return 3 }
+    return layerAt(o[traceplan.layers], 0)
+}
+
+// Trace a picture and return its film: for each pixel the 18 words of
+// packages/trace and then the layers that `traceplan.layers` asks for. `plate` is a
+// canvas behind the scene, or an empty array.
+fn shoot(w: u64[], open: u64[], close: u64[], settings: u64[], plate: u64[], wide: u64, high: u64, jobs: u64) -> u64[] {
+    o = prepare(w, open, close, settings, wide, high)
+    o[traceplan.splits] = 1
+    return expose(w, o, plate, layerAt(o[traceplan.layers], 0), jobs)
+}
+
+// Samples for each pixel of a picture that stands alone, or an empty array when
+// all get the same. `traceplan.matteSamples` caps what no solid glass covers: a
+// ray through the middle of the pixel tells, or two while things move.
+fn quotas(w: u64[], o: u64[], jobs: u64) -> u64[] {
+    if tracestellar.any(w) { return tracestellar.counts(w, o) }
+    none = array(0)
+    full = o[traceplan.samples]
+    cap = o[traceplan.matteSamples]
+    if o[traceplan.past] != 0 || cap == 0 || cap >= full { return move none }
+    wide = o[traceplan.width]
+    high = o[traceplan.height]
+    out = array(wide * high)
+    for i in 0..out.len { out[i] = cap }
+    if w[13] & worldwide.hasGlass == 0 { return move out }
+    moves = w[13] & worldwide.hasMotion != 0
+    for i in 0..16 { if o[traceplan.openCamera + i] != o[traceplan.closeCamera + i] { moves = true } }
+    looks = 1
+    if moves { looks = 2 }
+    crew = tracecrew.open(jobs, high)
+    part = array(tracecrew.count(crew, high) * wide)
+    lens = array(tracelens.size)
+    for i in 0..tracecrew.count(crew, high) {
+        for x in 0..wide {
+            part[i * wide + x] = cap
+            for j in 0..looks {
+                when = 0.5
+                if moves { when = 0.125 + f64(j) * 0.75 }
+                d = tracestellar.sight(o, when, x, tracecrew.row(crew, i), mut lens)
+                hit = worldcast.nearest(w, vec.load(lens, tracelens.eye), d, 1.0e30, 1, when)
+                if hit.found { if fromBits(w[worldcast.lookOf(w, hit) + material.ior]) > 1.0 { part[i * wide + x] = full } }
+            }
+        }
+    }
+    tracecrew.close(crew, part, wide, high, mut out, 0)
+    return move out
+}
+
+fn expose(w: u64[], o: u64[], plate: u64[], words: u64, jobs: u64) -> u64[] {
+    counts = quotas(w, o, jobs)
+    return exposeWith(w, o, plate, counts, words, jobs)
+}
+
+// The same with a number of samples for each pixel in `counts`, unless that is
+// empty.
+fn exposeWith(w: u64[], o: u64[], plate: u64[], counts: u64[], words: u64, jobs: u64) -> u64[] {
+    if w[13] == 0 { fail("tracewide draws scenes of packages/worldwide") }
+    if plate.len > 0 { if plate.len != 8 + o[traceplan.width] * o[traceplan.height] * 3 { fail("the plate behind the scene has another size") } }
+    lut = shades(w)
+    t = cached(w, o, lut, counts, jobs)
+    most = o[traceplan.samples]
+    for n in counts { if n > most { most = n } }
+    digits = trace.net(most)
+    film = array(o[traceplan.width] * o[traceplan.height] * words)
+    spread(w, t, lut, o, digits, plate, mut film, 0, words, jobs)
+    return move film
+}
+
+// Denoise a film of `shoot` into a canvas.
+fn develop(mut c: u64[], film: u64[], o: u64[], jobs: u64) {
+    n = c[0] * c[1]
+    words = film.len / n
+    if o[traceplan.denoise] == 0 {
+        for i in 0..n { for k in 0..3 { c[8 + i * 3 + k] = floatBits(num.clamp(fromBits(film[i * words + k]) + fromBits(film[i * words + 4 + k]), 0.0, 65000.0)) } }
+        return
+    }
+    plain = array(n * 18)
+    for i in 0..n { for k in 0..18 { plain[i * 18 + k] = film[i * words + k] } }
+    none = array(0)
+    passes = o[traceplan.denoise]
+    for pass in 0..passes {
+        if pass + 1 == passes { trace.spread(1 + pass, none, none, o, none, plain, mut c, 8, 3, jobs) } else {
+            next = array(n * 8)
+            trace.spread(1 + pass, none, none, o, none, plain, mut next, 0, 8, jobs)
+            for i in 0..n { for k in 0..8 { plain[i * 18 + k] = next[i * 8 + k] } }
+        }
+    }
+    for i in 8..c.len { c[i] = floatBits(num.clamp(fromBits(c[i]), 0.0, 65000.0)) }
+}
+
+// Render a scene over a picture that the camera sees where nothing else is.
+fn over(mut c: u64[], w: u64[], open: u64[], close: u64[], settings: u64[], plate: u64[], jobs: u64) {
+    o = prepare(w, open, close, settings, c[0], c[1])
+    tune = array(4)
+    lut = array(0)
+    if gpu.render(mut c, w, mut o, lut, lut, tune) { return }
+    counts = quotas(w, o, jobs)
+    finish(mut c, w, o, plate, counts, jobs)
+}
+
+struct Area {
+    left: u64
+    top: u64
+    wide: u64
+    high: u64
+}
+
+fn lesser(a: u64, b: u64) -> u64 {
+    if a < b { return a }
+    return b
+}
+
+// Render only a part of a picture. Its pixels are those of the whole picture and
+// the rest of the canvas stays as it was. A part that starts outside the
+// picture or has no size means all of it. Ports pt_set_region.
+fn part(mut c: u64[], w: u64[], open: u64[], close: u64[], settings: u64[], a: Area, jobs: u64) {
+    if a.left >= c[0] || a.top >= c[1] || a.wide == 0 || a.high == 0 {
+        render(mut c, w, open, close, settings, jobs)
+        return
+    }
+    o = prepare(w, open, close, settings, c[0], c[1])
+    // The denoiser and the blur of the air look this far around a pixel.
+    halo = 2 * ((1 << o[traceplan.denoise]) - 1)
+    if o[traceplan.denoise] > 0 && halo < 4 { halo = 4 }
+    right = lesser(c[0], a.left + lesser(a.wide, c[0]))
+    bottom = lesser(c[1], a.top + lesser(a.high, c[1]))
+    counts = quotas(w, o, jobs)
+    asked = array(c[0] * c[1])
+    for i in 0..asked.len { asked[i] = o[traceplan.samples] }
+    for i in 0..counts.len { asked[i] = counts[i] }
+    for y in 0..c[1] {
+        for x in 0..c[0] {
+            if x + halo < a.left || y + halo < a.top || x >= right + halo || y >= bottom + halo { asked[y * c[0] + x] = 0 }
+        }
+    }
+    all = array(c.len)
+    for i in 0..8 { all[i] = c[i] }
+    none = array(0)
+    finish(mut all, w, o, none, asked, jobs)
+    for y in a.top..bottom { for i in (y * c[0] + a.left) * 3..(y * c[0] + right) * 3 { c[8 + i] = all[8 + i] } }
+}
+
+fn finish(mut c: u64[], w: u64[], o: u64[], plate: u64[], counts: u64[], jobs: u64) {
+    words = wordsOf(o)
+    film = exposeWith(w, o, plate, counts, words, jobs)
+    if words == 3 {
+        for i in 0..film.len { c[8 + i] = film[i] }
+    } else { develop(mut c, film, o, jobs) }
+    if tracephoton.wanted(w, o) {
+        t = lights(w, o)
+        shade = shades(w)
+        tracephoton.over(mut c, w, t, o, shade, jobs)
+    }
+    if traceshaft.shows(w, o) {
+        t = lights(w, o)
+        traceshaft.over(mut c, w, t, o, jobs)
+    }
+}
+
+// Render a scene into a canvas through a camera that moves from `open` to
+// `close`. The picture does not depend on the number of jobs.
+fn render(mut c: u64[], w: u64[], open: u64[], close: u64[], settings: u64[], jobs: u64) {
+    none = array(0)
+    over(mut c, w, open, close, settings, none, jobs)
+}

@@ -80,6 +80,7 @@ Later packages document their functions in `docs/port/`:
 | [look](docs/port/look.md) | `grade*`, `stamp*` |
 | [text](docs/port/text.md) | `font`, `lettering`, `typeset`, `reveal`, `caption` |
 | [bodies](docs/port/bodies.md) | `rigid*`, `deform*`, `fracture*` |
+| [tracer](docs/port/tracer.md) | `trace*`, `bsdf*`, `light*`, `world*` |
 | [fluids](docs/port/fluids.md) | `fluid*`, `liquid*`, `river*`, `wave*` |
 | [character](docs/port/character.md) | `rig*`, `solve*`, `locomotion*`, `skin*` |
 | [cloth](docs/port/cloth.md) | `xpbd*`, `avbd*`. A simulated world is one `vector` |

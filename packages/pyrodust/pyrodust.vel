@@ -1,0 +1,1265 @@
+// Cold, heavy dust of a demolition: a fluid on a staggered grid that stays
+// locked to the world. Ports src/sim/pyro/dust.blood, dust_solver.blood,
+// dust_solver_bounds.blood and dust_export.blood, and the two bridges at the end
+// of src/sim/particles/volume.blood.
+//
+//   c = pyrodust.settings(low, high, 0.05)
+//   s = pyrodust.start(c)
+//   none = vector()
+//   for each frame:
+//       pyrodust.events(mut s, breaks, t0, t1, spec)
+//       pyrodust.track(mut s, world, track, bodies, t0, t1, spec)
+//       pyrodust.step(mut s, t1 - t0, none)
+//       issue = pyrodust.bake(mut d[worldwide.mapRow], mut parts, s, medium, o)
+//
+// Sources sweep along their path, so a fast one leaves an unbroken ribbon. Dust
+// sinks by its weight and by Stokes drift, rolls out over the floor and flows
+// around moving solids. The flow uses clamped MacCormack advection (Selle 2008),
+// advection with reflection (Zehnder 2018), red-black relaxation and vorticity
+// confinement (Fedkiw 2001). Units are metres and seconds.
+import mesh
+import motionbounds
+import noise
+import num
+import particlebillow
+import particlevolume
+import rigid
+import rigidbase
+import seqevent
+import vec
+
+const MOST_CELLS = 16777216
+const MOST_SWEEPS = 4096
+const FASTEST = 250.0
+// 32 pi / 105, the integral of (1 - q2) squared over the unit ball.
+const KERNEL = 0.9574377586655956
+const OMEGA = 1.62
+const HEAVIEST = 8.0
+
+// Settings ------------------------------------------------------------------
+
+const LOW = 0
+const HIGH = 3
+const CELL = 6
+// Downward pull per unit of density, and the sinking speed of the grains.
+const SETTLE = 7
+const DRIFT = 8
+// Damping of the air and loss of the dust, per second.
+const DRAG = 9
+const DECAY = 10
+const VORTICITY = 11
+// Cells per substep, from 0.1 to 4.
+const CFL = 12
+const FLOOR = 13
+// Whole words from here. HAS_FLOOR is 1 when a floor stands at FLOOR.
+const HAS_FLOOR = 14
+const SWEEPS = 15
+const SUBSTEPS = 16
+const REFLECT = 17
+// 1 lets air pass the sides of the box, 0 shuts them.
+const OPEN = 18
+const SETTINGS = 19
+
+fn settings(low: vec.V3, high: vec.V3, cell: f64) -> u64[] {
+    c = array(SETTINGS)
+    vec.store(mut c, LOW, low)
+    vec.store(mut c, HIGH, high)
+    c[CELL] = floatBits(cell)
+    c[SETTLE] = floatBits(2.5)
+    c[DRIFT] = floatBits(0.15)
+    c[DRAG] = floatBits(0.35)
+    c[DECAY] = floatBits(0.0)
+    c[VORTICITY] = floatBits(0.6)
+    c[CFL] = floatBits(1.5)
+    c[FLOOR] = floatBits(0.0)
+    c[HAS_FLOOR] = 1
+    c[SWEEPS] = 32
+    c[SUBSTEPS] = 16
+    c[REFLECT] = 1
+    c[OPEN] = 1
+    return move c
+}
+
+fn axisCells(low: f64, high: f64, h: f64) -> f64 {
+    return num.max(num.ceil(high / h - 1.0e-6) - num.floor(low / h + 1.0e-6), 1.0)
+}
+
+// Why a box of dust cannot start, or "".
+fn problem(c: u64[]) -> string {
+    if c.len < SETTINGS { return "dust needs its settings" }
+    for i in 0..HAS_FLOOR { if !mesh.finite(fromBits(c[i])) { return "the settings of dust need finite numbers" } }
+    low = vec.load(c, LOW)
+    high = vec.load(c, HIGH)
+    if !(high.x > low.x) || !(high.y > low.y) || !(high.z > low.z) { return "dust needs a box" }
+    h = fromBits(c[CELL])
+    if !(h > 0.0) { return "dust needs a cell size above 0" }
+    x = axisCells(low.x, high.x, h)
+    y = axisCells(low.y, high.y, h)
+    z = axisCells(low.z, high.z, h)
+    if x > 512.0 || y > 512.0 || z > 512.0 { return "a box of dust has at most 512 cells along each axis" }
+    if x * y * z > f64(MOST_CELLS) { return "a box of dust has at most 16777216 cells" }
+    if num.abs(low.x / h) > 1.0e9 || num.abs(low.y / h) > 1.0e9 || num.abs(low.z / h) > 1.0e9 { return "a box of dust is too far away" }
+    return ""
+}
+
+// State ---------------------------------------------------------------------
+
+// The first words are the settings. Then come sizes, and where each field starts.
+const NX = 32
+const NY = 33
+const NZ = 34
+const CELLS = 35
+const H = 36
+const ORIGIN = 37
+const TIME = 40
+// 1 when no air passes the bottom of the box.
+const SHUT = 41
+const DENSITY = 42
+const PRESSURE = 43
+const DIVERGENCE = 44
+const SOLID = 45
+// The speed of the solid in each cell, three words.
+const PUSH = 46
+// Which neighbours a cell has: six bits, and how many count from bit 8 on.
+const LINKS = 47
+// Where the air of each cell was when dust first came, one field per axis.
+const REST = 48
+const U = 51
+const V = 52
+const W = 53
+const U0 = 54
+const V0 = 55
+const W0 = 56
+const U1 = 57
+const V1 = 58
+const W1 = 59
+const AHEAD = 60
+const LEAST = 61
+const MOST = 62
+const SPARE = 63
+const HEAD = 64
+
+fn real(s: u64[], at: u64) -> f64 {
+    return fromBits(s[at])
+}
+
+// The center of a cell along one axis.
+fn center(s: u64[], axis: u64, i: u64) -> f64 {
+    return real(s, ORIGIN + axis) + (f64(i) + 0.5) * real(s, H)
+}
+
+fn start(c: u64[]) -> u64[] {
+    issue = problem(c)
+    if issue != "" { fail("pyrodust: " + issue) }
+    h = fromBits(c[CELL])
+    low = vec.load(c, LOW)
+    high = vec.load(c, HIGH)
+    nx = u64(axisCells(low.x, high.x, h))
+    ny = u64(axisCells(low.y, high.y, h))
+    nz = u64(axisCells(low.z, high.z, h))
+    n = nx * ny * nz
+    nu = (nx + 1) * ny * nz
+    nv = nx * (ny + 1) * nz
+    nw = nx * ny * (nz + 1)
+    wide = nu
+    if nv > wide { wide = nv }
+    if nw > wide { wide = nw }
+    s = array(HEAD + 12 * n + 3 * (nu + nv + nw) + 3 * wide)
+    for i in 0..SETTINGS { s[i] = c[i] }
+    s[NX] = nx
+    s[NY] = ny
+    s[NZ] = nz
+    s[CELLS] = n
+    s[H] = floatBits(h)
+    vec.store(mut s, ORIGIN, vec.V3(num.floor(low.x / h + 1.0e-6) * h, num.floor(low.y / h + 1.0e-6) * h, num.floor(low.z / h + 1.0e-6) * h))
+    s[CFL] = floatBits(num.clamp(fromBits(c[CFL]), 0.1, 4.0))
+    if s[SWEEPS] < 4 { s[SWEEPS] = 4 }
+    if s[SWEEPS] > 256 { s[SWEEPS] = 256 }
+    if s[SUBSTEPS] < 1 { s[SUBSTEPS] = 1 }
+    if s[SUBSTEPS] > 64 { s[SUBSTEPS] = 64 }
+    if s[OPEN] == 0 || (s[HAS_FLOOR] == 1 && real(s, FLOOR) >= real(s, ORIGIN + 1) - 1.0e-5 * h) { s[SHUT] = 1 }
+    at = HEAD
+    s[DENSITY] = at
+    s[PRESSURE] = at + n
+    s[DIVERGENCE] = at + 2 * n
+    s[SOLID] = at + 3 * n
+    s[PUSH] = at + 4 * n
+    s[LINKS] = at + 7 * n
+    for k in 0..3 { s[REST + k] = at + (8 + k) * n }
+    s[SPARE] = at + 11 * n
+    at = at + 12 * n
+    for k in 0..3 {
+        s[U + 3 * k] = at
+        s[V + 3 * k] = at + nu
+        s[W + 3 * k] = at + nu + nv
+        at = at + nu + nv + nw
+    }
+    for k in 0..3 { s[AHEAD + k] = at + k * wide }
+    for i in 0..n { anchor(mut s, i) }
+    none = vector()
+    solids(mut s, none)
+    return move s
+}
+
+// Empty air stays where it is, so fresh dust starts with an even pattern.
+fn anchor(mut s: u64[], i: u64) {
+    s[s[REST] + i] = floatBits(center(s, 0, i % s[NX]))
+    s[s[REST + 1] + i] = floatBits(center(s, 1, i / s[NX] % s[NY]))
+    s[s[REST + 2] + i] = floatBits(center(s, 2, i / (s[NX] * s[NY])))
+}
+
+// The mass of all dust: density times volume.
+fn mass(s: u64[]) -> f64 {
+    sum = 0.0
+    for i in s[DENSITY]..s[DENSITY] + s[CELLS] { sum = sum + fromBits(s[i]) }
+    h = real(s, H)
+    return sum * h * h * h
+}
+
+fn densityAt(s: u64[], x: u64, y: u64, z: u64) -> f64 {
+    return fromBits(s[s[DENSITY] + (z * s[NY] + y) * s[NX] + x])
+}
+
+// The wind in the middle of a cell.
+fn windAt(s: u64[], x: u64, y: u64, z: u64) -> vec.V3 {
+    nx = s[NX]
+    ny = s[NY]
+    u = s[U] + (z * ny + y) * (nx + 1) + x
+    v = s[V] + (z * (ny + 1) + y) * nx + x
+    w = s[W] + (z * ny + y) * nx + x
+    return vec.V3(0.5 * (fromBits(s[u]) + fromBits(s[u + 1])), 0.5 * (fromBits(s[v]) + fromBits(s[v + nx])), 0.5 * (fromBits(s[w]) + fromBits(s[w + nx * ny])))
+}
+
+fn capped(v: vec.V3) -> vec.V3 {
+    square = vec.dot(v, v)
+    if !mesh.finite(square) { return vec.V3(0.0, 0.0, 0.0) }
+    if square <= FASTEST * FASTEST { return v }
+    return vec.mul(v, FASTEST / sqrt(square))
+}
+
+// Sources -------------------------------------------------------------------
+
+// A round source that moves from one place to another within `SPAN` seconds.
+// MASS is given per second. PULL from 0 to 1 is how much it drags the air along.
+const FROM = 0
+const TO = 3
+const SPEED0 = 6
+const SPEED1 = 9
+const RADIUS0 = 12
+const RADIUS1 = 13
+const MASS = 14
+const SPAN = 15
+const PULL = 16
+const SOURCE = 17
+
+fn source(from: vec.V3, to: vec.V3, radius: f64, perSecond: f64, span: f64) -> u64[] {
+    a = array(SOURCE)
+    vec.store(mut a, FROM, from)
+    vec.store(mut a, TO, to)
+    a[RADIUS0] = floatBits(radius)
+    a[RADIUS1] = floatBits(radius)
+    a[MASS] = floatBits(perSecond)
+    a[SPAN] = floatBits(span)
+    a[PULL] = floatBits(0.85)
+    return move a
+}
+
+struct Range {
+    from: u64
+    to: u64
+}
+
+fn range(at: f64, radius: f64, origin: f64, h: f64, count: u64) -> Range {
+    low = num.floor((at - radius - origin) / h - 0.5)
+    high = num.ceil((at + radius - origin) / h + 0.5)
+    if high < 0.0 || low >= f64(count) { return Range(0, 0) }
+    return Range(u64(num.clamp(low, 0.0, f64(count))), u64(num.clamp(high, 0.0, f64(count))))
+}
+
+// The kernel (1 - q2) squared of one place. With `scale` 0 it only sums up.
+fn grains(mut s: u64[], p: vec.V3, r: f64, xs: Range, ys: Range, zs: Range, scale: f64) -> f64 {
+    sum = 0.0
+    square = r * r
+    for z in zs.from..zs.to {
+        dz = center(s, 2, z) - p.z
+        for y in ys.from..ys.to {
+            dy = center(s, 1, y) - p.y
+            side = dz * dz + dy * dy
+            if side < square {
+                for x in xs.from..xs.to {
+                    i = (z * s[NY] + y) * s[NX] + x
+                    dx = center(s, 0, x) - p.x
+                    q = (side + dx * dx) / square
+                    if q < 1.0 && s[s[SOLID] + i] == 0 {
+                        t = (1.0 - q) * (1.0 - q)
+                        sum = sum + t
+                        if scale > 0.0 { s[s[DENSITY] + i] = floatBits(fromBits(s[s[DENSITY] + i]) + t * scale) }
+                    }
+                }
+            }
+        }
+    }
+    return sum
+}
+
+// Pull the air of one axis along. Its faces sit half a cell lower.
+fn drag(mut s: u64[], axis: u64, p: vec.V3, speed: f64, r: f64, rate: f64, xs: Range, ys: Range, zs: Range) {
+    h = real(s, H)
+    ex = 0
+    ey = 0
+    ez = 0
+    if axis == 0 { ex = 1 }
+    if axis == 1 { ey = 1 }
+    if axis == 2 { ez = 1 }
+    for z in zs.from..zs.to + ez {
+        dz = center(s, 2, z) - 0.5 * h * f64(ez) - p.z
+        for y in ys.from..ys.to + ey {
+            dy = center(s, 1, y) - 0.5 * h * f64(ey) - p.y
+            for x in xs.from..xs.to + ex {
+                dx = center(s, 0, x) - 0.5 * h * f64(ex) - p.x
+                q = (dz * dz + dy * dy + dx * dx) / (r * r)
+                if q < 1.0 {
+                    at = s[U + axis] + (z * (s[NY] + ey) + y) * (s[NX] + ex) + x
+                    old = fromBits(s[at])
+                    s[at] = floatBits(old + (speed - old) * num.clamp01((1.0 - q) * (1.0 - q) * rate))
+                }
+            }
+        }
+    }
+}
+
+fn stamp(mut s: u64[], p: vec.V3, v: vec.V3, r: f64, amount: f64, rate: f64) {
+    h = real(s, H)
+    xs = range(p.x, r, real(s, ORIGIN), h, s[NX])
+    ys = range(p.y, r, real(s, ORIGIN + 1), h, s[NY])
+    zs = range(p.z, r, real(s, ORIGIN + 2), h, s[NZ])
+    if xs.from >= xs.to || ys.from >= ys.to || zs.from >= zs.to { return }
+    if amount > 0.0 {
+        sum = grains(mut s, p, r, xs, ys, zs, 0.0)
+        if sum > 1.0e-12 {
+            // A source half in a solid does not crowd its mass into the rest.
+            whole = KERNEL * (r / h) * (r / h) * (r / h)
+            grains(mut s, p, r, xs, ys, zs, amount / (num.max(sum, 0.5 * whole) * h * h * h))
+        }
+    }
+    if rate > 0.0 {
+        drag(mut s, 0, p, v.x, r, rate, xs, ys, zs)
+        drag(mut s, 1, p, v.y, r, rate, xs, ys, zs)
+        drag(mut s, 2, p, v.z, r, rate, xs, ys, zs)
+    }
+}
+
+fn positive(x: f64, other: f64) -> f64 {
+    if !mesh.finite(x) { return other }
+    return num.max(x, 0.0)
+}
+
+// Add the dust of a source along its whole way. Sources that are not finite, or
+// have no radius or time, do nothing.
+fn inject(mut s: u64[], a: u64[]) {
+    for i in 0..RADIUS1 + 1 { if !mesh.finite(fromBits(a[i])) { return } }
+    span = fromBits(a[SPAN])
+    if !mesh.finite(span) || span <= 0.0 { return }
+    if fromBits(a[RADIUS0]) <= 0.0 && fromBits(a[RADIUS1]) <= 0.0 { return }
+    rate = positive(fromBits(a[MASS]), 0.0)
+    pull = num.min(positive(fromBits(a[PULL]), 0.0), 1.0)
+    if rate <= 0.0 && pull <= 0.0 { return }
+    h = real(s, H)
+    r0 = num.max(fromBits(a[RADIUS0]), 1.25 * h)
+    r1 = num.max(fromBits(a[RADIUS1]), 1.25 * h)
+    from = vec.load(a, FROM)
+    way = vec.sub(vec.load(a, TO), from)
+    length = vec.length(way)
+    if !mesh.finite(length) { return }
+    steps = u64(num.clamp(num.ceil(length / (0.4 * h)), 1.0, f64(MOST_SWEEPS)))
+    k = f64(steps)
+    // Stamps overlap, so each one pulls a part of the whole.
+    overlap = k
+    if length / k > 1.0e-6 { overlap = num.clamp((r0 + r1) * k / length, 1.0, k) }
+    for i in 0..steps {
+        u = (f64(i) + 0.5) / k
+        v = capped(vec.mix(vec.load(a, SPEED0), vec.load(a, SPEED1), u))
+        stamp(mut s, vec.add(from, vec.mul(way, u)), v, num.mix(r0, r1, u), rate * span / k, pull / overlap)
+    }
+    walls(mut s, 0)
+}
+
+// How breaking and moving things shed dust.
+const RELEASE = 0
+// Mass per square metre of a break, and per newton second of an impact.
+const BREAK_MASS = 1
+const HIT_MASS = 2
+const BREAK_RADIUS = 3
+const BREAK_SPEED = 4
+// Bodies faster than SHED_MIN leave a trail, by the mass per metre.
+const SHED_MIN = 5
+const SHED_RATE = 6
+const SHED_RADIUS = 7
+const SHED_PULL = 8
+// With HAS_STRIKE at 1, breaks throw their dust away from STRIKE.
+const STRIKE = 9
+const HAS_STRIKE = 12
+const SEED = 13
+const SHEDDING = 14
+
+fn shedding() -> u64[] {
+    a = array(SHEDDING)
+    a[RELEASE] = floatBits(0.035)
+    a[BREAK_MASS] = floatBits(2.5)
+    a[HIT_MASS] = floatBits(0.002)
+    a[BREAK_RADIUS] = floatBits(0.08)
+    a[BREAK_SPEED] = floatBits(4.0)
+    a[SHED_MIN] = floatBits(1.2)
+    a[SHED_RATE] = floatBits(0.08)
+    a[SHED_RADIUS] = floatBits(0.06)
+    a[SHED_PULL] = floatBits(0.45)
+    a[SEED] = 1
+    return move a
+}
+
+// The part of an event at `t` that comes free between t0 and t1. The rate starts
+// and ends at zero, and all parts add up to one for any steps.
+fn released(t: f64, length: f64, t0: f64, t1: f64) -> f64 {
+    if !mesh.finite(t) || t1 <= t0 { return 0.0 }
+    if !mesh.finite(length) || length <= 1.0e-5 {
+        if t >= t0 && t < t1 { return 1.0 }
+        return 0.0
+    }
+    a = num.clamp01((t0 - t) / length)
+    b = num.clamp01((t1 - t) / length)
+    return num.max(b * b * b * (10.0 + b * (6.0 * b - 15.0)) - a * a * a * (10.0 + a * (6.0 * a - 15.0)), 0.0)
+}
+
+fn away(p: vec.V3, normal: vec.V3, spec: u64[], key: u64) -> vec.V3 {
+    base = normal
+    if spec[HAS_STRIKE] == 1 {
+        d = vec.sub(p, vec.load(spec, STRIKE))
+        far = vec.length(d)
+        if far > 1.0e-5 { base = vec.add(vec.mul(d, 1.0 / far), vec.mul(normal, 0.35)) }
+    }
+    seed = spec[SEED] ^ key
+    d = vec.add(base, vec.V3(0.35 * noise.toSigned(noise.mix32(seed ^ 17)), 0.30 * noise.toSigned(noise.mix32(seed ^ 31)), 0.35 * noise.toSigned(noise.mix32(seed ^ 47))))
+    far = vec.length(d)
+    if far > 1.0e-6 && mesh.finite(far) { return vec.mul(d, 1.0 / far) }
+    return vec.V3(0.0, 1.0, 0.0)
+}
+
+fn burst(mut s: u64[], p: vec.V3, v: vec.V3, radius: f64, amount: f64, span: f64) {
+    a = source(p, p, radius, amount / span, span)
+    vec.store(mut a, SPEED0, v)
+    vec.store(mut a, SPEED1, v)
+    a[PULL] = floatBits(0.75)
+    inject(mut s, a)
+}
+
+// The dust that a list of packages/seqevent frees between t0 and t1. Breaks,
+// impacts and sheds count.
+fn events(mut s: u64[], list: vector, t0: f64, t1: f64, spec: u64[]) {
+    if !mesh.finite(t0) || !mesh.finite(t1) || t1 <= t0 { return }
+    for i in 0..seqevent.count(list) {
+        e = seqevent.at(list, i)
+        part = released(f64(e.ns) * 1.0e-9, fromBits(spec[RELEASE]), t0, t1)
+        amount = 0.0
+        if e.kind == seqevent.Kind.Fracture { amount = positive(e.a, 0.0) * positive(fromBits(spec[BREAK_MASS]), 0.0) }
+        if e.kind == seqevent.Kind.Impact { amount = positive(e.b, 0.0) * positive(fromBits(spec[HIT_MASS]), 0.0) }
+        if e.kind == seqevent.Kind.Shed { amount = positive(e.a, 0.0) }
+        amount = amount * part
+        if amount > 0.0 {
+            p = seqevent.position(list, i)
+            d = away(p, seqevent.normal(list, i), spec, (e.seed & 0xFFFFFFFF) ^ e.source)
+            v = vec.add(seqevent.velocity(list, i), vec.mul(d, positive(fromBits(spec[BREAK_SPEED]), 0.0)))
+            burst(mut s, p, v, num.max(positive(e.radius, 0.0), positive(fromBits(spec[BREAK_RADIUS]), real(s, H))), amount, t1 - t0)
+        }
+    }
+}
+
+// The dust of a rigid simulation between t0 and t1. Broken glue of `world` bursts
+// and each body in the list `bodies` leaves a trail along its baked `path`.
+fn track(mut s: u64[], world: vector, path: u64[], bodies: vector, t0: f64, t1: f64, spec: u64[]) {
+    if !mesh.finite(t0) || !mesh.finite(t1) || t1 <= t0 { return }
+    span = t1 - t0
+    h = real(s, H)
+    per = positive(fromBits(spec[BREAK_MASS]), 0.0)
+    if per > 0.0 {
+        for i in 0..rigid.glueBreaks(world) {
+            at = rigid.glueBreak(world, i)
+            area = positive(fromBits(world[at + 10]), 0.0)
+            amount = area * per * released(fromBits(world[at]), fromBits(spec[RELEASE]), t0, t1)
+            if amount > 0.0 {
+                p = rigidbase.at(world, at + 3)
+                d = away(p, rigidbase.at(world, at + 6), spec, noise.mix32(world[at + 1] ^ world[at + 2] ^ 0x9E3779B9))
+                burst(mut s, p, vec.mul(d, positive(fromBits(spec[BREAK_SPEED]), 0.0)), num.max(positive(fromBits(spec[BREAK_RADIUS]), h), 0.5 * sqrt(area)), amount, span)
+            }
+        }
+    }
+    rate = positive(fromBits(spec[SHED_RATE]), 0.0)
+    least = positive(fromBits(spec[SHED_MIN]), 0.0)
+    pull = num.min(positive(fromBits(spec[SHED_PULL]), 0.45), 1.0)
+    if rate <= 0.0 { return }
+    for i in 0..bodies.len {
+        b = bodies[i]
+        p = rigid.trackPosition(path, b, t0)
+        q = rigid.trackPosition(path, b, t1)
+        v = rigid.trackVelocity(path, b, t0)
+        w = rigid.trackVelocity(path, b, t1)
+        if !(vec.length(v) > 1.0e-5) && !(vec.length(w) > 1.0e-5) {
+            v = vec.mul(vec.sub(q, p), 1.0 / span)
+            w = v
+        }
+        speed = 0.5 * (vec.length(v) + vec.length(w))
+        if mesh.finite(speed) && speed > least {
+            a = source(p, q, positive(fromBits(spec[SHED_RADIUS]), h), (speed - least) * rate, span)
+            vec.store(mut a, SPEED0, vec.mul(v, pull))
+            vec.store(mut a, SPEED1, vec.mul(w, pull))
+            a[PULL] = floatBits(0.65)
+            inject(mut s, a)
+        }
+    }
+}
+
+// Solids --------------------------------------------------------------------
+
+// A solid that dust flows around, 10 words: kind, center, size and speed.
+const BODY = 10
+
+fn ball(mut list: vector, at: vec.V3, radius: f64, speed: vec.V3) {
+    push(mut list, 0)
+    vec.append(mut list, at)
+    vec.append(mut list, vec.V3(radius, radius, radius))
+    vec.append(mut list, speed)
+}
+
+fn box(mut list: vector, at: vec.V3, half: vec.V3, speed: vec.V3) {
+    push(mut list, 1)
+    vec.append(mut list, at)
+    vec.append(mut list, half)
+    vec.append(mut list, speed)
+}
+
+fn row(list: vector, at: u64) -> vec.V3 {
+    return vec.V3(fromBits(list[at]), fromBits(list[at + 1]), fromBits(list[at + 2]))
+}
+
+fn sound(list: vector, at: u64) -> bool {
+    for k in 1..BODY { if !mesh.finite(fromBits(list[at + k])) { return false } }
+    return fromBits(list[at + 4]) > 0.0 && fromBits(list[at + 5]) > 0.0 && fromBits(list[at + 6]) > 0.0
+}
+
+// Mark the solid cells and squeeze the dust in them into the air beside.
+fn solids(mut s: u64[], list: vector) {
+    nx = s[NX]
+    ny = s[NY]
+    nz = s[NZ]
+    n = s[CELLS]
+    for i in 0..n {
+        flag = 0
+        if s[HAS_FLOOR] == 1 && center(s, 1, i / nx % ny) < real(s, FLOOR) { flag = 1 }
+        s[s[SOLID] + i] = flag
+        for k in 0..3 { s[s[PUSH] + i * 3 + k] = 0 }
+    }
+    h = real(s, H)
+    for o in 0..list.len / BODY {
+        at = o * BODY
+        if sound(list, at) {
+            c = row(list, at + 1)
+            size = row(list, at + 4)
+            v = capped(row(list, at + 7))
+            xs = range(c.x, size.x, real(s, ORIGIN), h, nx)
+            ys = range(c.y, size.y, real(s, ORIGIN + 1), h, ny)
+            zs = range(c.z, size.z, real(s, ORIGIN + 2), h, nz)
+            for z in zs.from..zs.to {
+                for y in ys.from..ys.to {
+                    for x in xs.from..xs.to {
+                        d = vec.V3(center(s, 0, x) - c.x, center(s, 1, y) - c.y, center(s, 2, z) - c.z)
+                        inside = vec.dot(d, d) <= size.x * size.x
+                        if list[at] == 1 { inside = num.abs(d.x) <= size.x && num.abs(d.y) <= size.y && num.abs(d.z) <= size.z }
+                        if inside {
+                            i = (z * ny + y) * nx + x
+                            s[s[SOLID] + i] = 1
+                            vec.store(mut s, s[PUSH] + i * 3, v)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for i in 0..n {
+        x = i % nx
+        y = i / nx % ny
+        z = i / (nx * ny)
+        bits = 0
+        many = 0
+        wall = s[SOLID] + i
+        if s[wall] == 0 {
+            if x > 0 { if s[wall - 1] == 0 { bits = bits | 1 } } else { many = many + s[OPEN] }
+            if x + 1 < nx { if s[wall + 1] == 0 { bits = bits | 2 } } else { many = many + s[OPEN] }
+            if y > 0 { if s[wall - nx] == 0 { bits = bits | 4 } } else { many = many + 1 - s[SHUT] }
+            if y + 1 < ny { if s[wall + nx] == 0 { bits = bits | 8 } } else { many = many + s[OPEN] }
+            if z > 0 { if s[wall - nx * ny] == 0 { bits = bits | 16 } } else { many = many + s[OPEN] }
+            if z + 1 < nz { if s[wall + nx * ny] == 0 { bits = bits | 32 } } else { many = many + s[OPEN] }
+            for k in 0..6 { many = many + (bits >> k & 1) }
+        }
+        s[s[LINKS] + i] = bits | (many << 8)
+    }
+    for i in 0..n { if s[s[SOLID] + i] == 1 && fromBits(s[s[DENSITY] + i]) > 0.0 { squeeze(mut s, i) } }
+}
+
+fn squeeze(mut s: u64[], i: u64) {
+    nx = s[NX]
+    ny = s[NY]
+    x = i % nx
+    y = i / nx % ny
+    z = i / (nx * ny)
+    d = fromBits(s[s[DENSITY] + i])
+    s[s[DENSITY] + i] = 0
+    wall = s[SOLID] + i
+    bits = 0
+    if x > 0 { if s[wall - 1] == 0 { bits = bits | 1 } }
+    if x + 1 < nx { if s[wall + 1] == 0 { bits = bits | 2 } }
+    if y > 0 { if s[wall - nx] == 0 { bits = bits | 4 } }
+    if y + 1 < ny { if s[wall + nx] == 0 { bits = bits | 8 } }
+    if z > 0 { if s[wall - nx * ny] == 0 { bits = bits | 16 } }
+    if z + 1 < s[NZ] { if s[wall + nx * ny] == 0 { bits = bits | 32 } }
+    many = 0
+    for k in 0..6 { many = many + (bits >> k & 1) }
+    if many == 0 { return }
+    part = d / f64(many)
+    for k in 0..6 {
+        if bits >> k & 1 == 1 {
+            to = s[DENSITY] + i
+            if k == 0 { to = to - 1 }
+            if k == 1 { to = to + 1 }
+            if k == 2 { to = to - nx }
+            if k == 3 { to = to + nx }
+            if k == 4 { to = to - nx * ny }
+            if k == 5 { to = to + nx * ny }
+            s[to] = floatBits(fromBits(s[to]) + part)
+        }
+    }
+}
+
+// The faces of one axis at a wall move with it. `gap` is the way to the next
+// cell and `count` the cells of the row.
+fn wallsOf(mut s: u64[], faces: u64, axis: u64, first: u64, gap: u64, face: u64, step: u64, count: u64, shutLow: u64, shutHigh: u64) {
+    wall = s[SOLID]
+    if shutLow == 1 || s[wall + first] == 1 { s[faces + face] = 0 }
+    if shutHigh == 1 || s[wall + first + (count - 1) * gap] == 1 { s[faces + face + count * step] = 0 }
+    for k in 1..count {
+        b = first + k * gap
+        a = b - gap
+        if s[wall + a] == 1 || s[wall + b] == 1 {
+            v = fromBits(s[s[PUSH] + a * 3 + axis])
+            w = fromBits(s[s[PUSH] + b * 3 + axis])
+            if s[wall + a] == 0 { v = w }
+            if s[wall + b] == 0 { w = v }
+            s[faces + face + k * step] = floatBits(0.5 * (v + w))
+        }
+    }
+}
+
+// `set` picks one of three winds: the real one, or a scratch pair.
+fn walls(mut s: u64[], set: u64) {
+    nx = s[NX]
+    ny = s[NY]
+    nz = s[NZ]
+    shut = 1 - s[OPEN]
+    u = s[U + 3 * set]
+    v = s[V + 3 * set]
+    w = s[W + 3 * set]
+    for z in 0..nz {
+        for y in 0..ny { wallsOf(mut s, u, 0, (z * ny + y) * nx, 1, (z * ny + y) * (nx + 1), 1, nx, shut, shut) }
+        for x in 0..nx { wallsOf(mut s, v, 1, z * ny * nx + x, nx, z * (ny + 1) * nx + x, nx, ny, s[SHUT], shut) }
+    }
+    for y in 0..ny {
+        for x in 0..nx { wallsOf(mut s, w, 2, y * nx + x, nx * ny, y * nx + x, nx * ny, nz, shut, shut) }
+    }
+}
+
+// Forces --------------------------------------------------------------------
+
+fn forces(mut s: u64[], dt: f64) {
+    nx = s[NX]
+    ny = s[NY]
+    nz = s[NZ]
+    fall = real(s, SETTLE) * dt
+    if fall > 0.0 {
+        for z in 0..nz {
+            for y in 1..ny {
+                for x in 0..nx {
+                    i = (z * ny + y) * nx + x
+                    if s[s[SOLID] + i] == 0 && s[s[SOLID] + i - nx] == 0 {
+                        at = s[V] + (z * (ny + 1) + y) * nx + x
+                        heavy = num.min(0.5 * (fromBits(s[s[DENSITY] + i - nx]) + fromBits(s[s[DENSITY] + i])), HEAVIEST)
+                        s[at] = floatBits(fromBits(s[at]) - fall * heavy)
+                    }
+                }
+            }
+        }
+    }
+    if real(s, VORTICITY) > 0.0 && nx >= 3 && ny >= 3 && nz >= 3 { confine(mut s, dt) }
+    if real(s, DRAG) > 0.0 {
+        damp = num.exp(0.0 - real(s, DRAG) * dt)
+        for k in 0..3 { for i in s[U + k]..s[U + k] + faceCount(s, k) { s[i] = floatBits(fromBits(s[i]) * damp) } }
+    }
+    walls(mut s, 0)
+}
+
+fn faceCount(s: u64[], axis: u64) -> u64 {
+    if axis == 0 { return (s[NX] + 1) * s[NY] * s[NZ] }
+    if axis == 1 { return s[NX] * (s[NY] + 1) * s[NZ] }
+    return s[NX] * s[NY] * (s[NZ] + 1)
+}
+
+// Give back the small eddies that the grid smears out.
+fn confine(mut s: u64[], dt: f64) {
+    nx = s[NX]
+    ny = s[NY]
+    nz = s[NZ]
+    curl = s[AHEAD]
+    size = s[U0]
+    half = 0.5 / real(s, H)
+    // Three curls share the fields that the advection uses later.
+    for i in 0..s[CELLS] { s[size + i] = 0 }
+    for z in 1..nz - 1 {
+        for y in 1..ny - 1 {
+            for x in 1..nx - 1 {
+                i = (z * ny + y) * nx + x
+                if s[s[SOLID] + i] == 0 {
+                    xp = windAt(s, x + 1, y, z)
+                    xm = windAt(s, x - 1, y, z)
+                    yp = windAt(s, x, y + 1, z)
+                    ym = windAt(s, x, y - 1, z)
+                    zp = windAt(s, x, y, z + 1)
+                    zm = windAt(s, x, y, z - 1)
+                    c = vec.mul(vec.V3(yp.z - ym.z - (zp.y - zm.y), zp.x - zm.x - (xp.z - xm.z), xp.y - xm.y - (yp.x - ym.x)), half)
+                    s[curl + i] = floatBits(c.x)
+                    s[s[LEAST] + i] = floatBits(c.y)
+                    s[s[MOST] + i] = floatBits(c.z)
+                    s[size + i] = floatBits(vec.length(c))
+                }
+            }
+        }
+    }
+    least = 1.0e-5 / real(s, H)
+    gain = 0.5 * real(s, VORTICITY) * real(s, H) * dt
+    for z in 1..nz - 1 {
+        for y in 1..ny - 1 {
+            for x in 1..nx - 1 {
+                i = (z * ny + y) * nx + x
+                if s[s[SOLID] + i] == 0 && fromBits(s[size + i]) > 1.0e-6 {
+                    e = vec.V3((fromBits(s[size + i + 1]) - fromBits(s[size + i - 1])) * half, (fromBits(s[size + i + nx]) - fromBits(s[size + i - nx])) * half, (fromBits(s[size + i + nx * ny]) - fromBits(s[size + i - nx * ny])) * half)
+                    e = vec.mul(e, 1.0 / (vec.length(e) + least))
+                    c = vec.V3(fromBits(s[curl + i]), fromBits(s[s[LEAST] + i]), fromBits(s[s[MOST] + i]))
+                    f = vec.mul(vec.cross(e, c), gain)
+                    u = s[U] + (z * ny + y) * (nx + 1) + x
+                    v = s[V] + (z * (ny + 1) + y) * nx + x
+                    w = s[W] + i
+                    s[u] = floatBits(fromBits(s[u]) + f.x)
+                    s[u + 1] = floatBits(fromBits(s[u + 1]) + f.x)
+                    s[v] = floatBits(fromBits(s[v]) + f.y)
+                    s[v + nx] = floatBits(fromBits(s[v + nx]) + f.y)
+                    s[w] = floatBits(fromBits(s[w]) + f.z)
+                    s[w + nx * ny] = floatBits(fromBits(s[w + nx * ny]) + f.z)
+                }
+            }
+        }
+    }
+}
+
+// Advection -----------------------------------------------------------------
+
+// A field at a place counted in its own nodes, held at its edges.
+fn sample(s: u64[], base: u64, sx: u64, sy: u64, sz: u64, x: f64, y: f64, z: f64) -> f64 {
+    ix = 0
+    fx = 0.0
+    if x > 0.0 {
+        ix = u64(x)
+        if ix + 1 < sx { fx = x - f64(ix) } else { ix = sx - 1 }
+    }
+    iy = 0
+    fy = 0.0
+    if y > 0.0 {
+        iy = u64(y)
+        if iy + 1 < sy { fy = y - f64(iy) } else { iy = sy - 1 }
+    }
+    iz = 0
+    fz = 0.0
+    if z > 0.0 {
+        iz = u64(z)
+        if iz + 1 < sz { fz = z - f64(iz) } else { iz = sz - 1 }
+    }
+    i = base + (iz * sy + iy) * sx + ix
+    dx = 0
+    if fx > 0.0 { dx = 1 }
+    dy = 0
+    if fy > 0.0 { dy = sx }
+    dz = 0
+    if fz > 0.0 { dz = sx * sy }
+    a = fromBits(s[i])
+    b = fromBits(s[i + dy])
+    c = fromBits(s[i + dz])
+    d = fromBits(s[i + dy + dz])
+    a = a + (fromBits(s[i + dx]) - a) * fx
+    b = b + (fromBits(s[i + dy + dx]) - b) * fx
+    c = c + (fromBits(s[i + dz + dx]) - c) * fx
+    d = d + (fromBits(s[i + dy + dz + dx]) - d) * fx
+    a = a + (b - a) * fy
+    c = c + (d - c) * fy
+    return a + (c - a) * fz
+}
+
+// Where the air at p was k seconds per cell ago, by the midpoint rule.
+fn back(s: u64[], set: u64, p: vec.V3, k: f64) -> vec.V3 {
+    nx = s[NX]
+    ny = s[NY]
+    nz = s[NZ]
+    u = s[U + 3 * set]
+    v = s[V + 3 * set]
+    w = s[W + 3 * set]
+    half = 0.5 * k
+    x = p.x - half * sample(s, u, nx + 1, ny, nz, p.x, p.y - 0.5, p.z - 0.5)
+    y = p.y - half * sample(s, v, nx, ny + 1, nz, p.x - 0.5, p.y, p.z - 0.5)
+    z = p.z - half * sample(s, w, nx, ny, nz + 1, p.x - 0.5, p.y - 0.5, p.z)
+    return vec.V3(p.x - k * sample(s, u, nx + 1, ny, nz, x, y - 0.5, z - 0.5), p.y - k * sample(s, v, nx, ny + 1, nz, x - 0.5, y, z - 0.5), p.z - k * sample(s, w, nx, ny, nz + 1, x - 0.5, y - 0.5, z))
+}
+
+// Keep the least and the most of the eight nodes around a place.
+fn limits(mut s: u64[], base: u64, sx: u64, sy: u64, sz: u64, p: vec.V3, at: u64) {
+    x = num.clamp(p.x, 0.0, f64(sx - 1))
+    y = num.clamp(p.y, 0.0, f64(sy - 1))
+    z = num.clamp(p.z, 0.0, f64(sz - 1))
+    i = base + (u64(z) * sy + u64(y)) * sx + u64(x)
+    dx = 0
+    if u64(x) + 1 < sx { dx = 1 }
+    dy = 0
+    if u64(y) + 1 < sy { dy = sx }
+    dz = 0
+    if u64(z) + 1 < sz { dz = sx * sy }
+    low = fromBits(s[i])
+    high = low
+    for k in 1..8 {
+        v = fromBits(s[i + (k & 1) * dx + (k >> 1 & 1) * dy + (k >> 2) * dz])
+        if v < low { low = v }
+        if v > high { high = v }
+    }
+    s[s[LEAST] + at] = floatBits(low)
+    s[s[MOST] + at] = floatBits(high)
+}
+
+// Carry a field along a wind for dt seconds: MacCormack's correction of a step
+// back, held within what was around. `axis` 3 means the middle of the cells.
+fn advect(mut s: u64[], from: u64, to: u64, axis: u64, set: u64, dt: f64) {
+    sx = s[NX]
+    sy = s[NY]
+    sz = s[NZ]
+    ox = 0.5
+    oy = 0.5
+    oz = 0.5
+    if axis == 0 {
+        sx = sx + 1
+        ox = 0.0
+    }
+    if axis == 1 {
+        sy = sy + 1
+        oy = 0.0
+    }
+    if axis == 2 {
+        sz = sz + 1
+        oz = 0.0
+    }
+    k = dt / real(s, H)
+    n = sx * sy * sz
+    ahead = s[AHEAD]
+    for i in 0..n {
+        p = back(s, set, vec.V3(f64(i % sx) + ox, f64(i / sx % sy) + oy, f64(i / (sx * sy)) + oz), k)
+        q = vec.V3(p.x - ox, p.y - oy, p.z - oz)
+        s[ahead + i] = floatBits(sample(s, from, sx, sy, sz, q.x, q.y, q.z))
+        limits(mut s, from, sx, sy, sz, q, i)
+    }
+    for i in 0..n {
+        p = back(s, set, vec.V3(f64(i % sx) + ox, f64(i / sx % sy) + oy, f64(i / (sx * sy)) + oz), 0.0 - k)
+        again = sample(s, ahead, sx, sy, sz, p.x - ox, p.y - oy, p.z - oz)
+        v = fromBits(s[ahead + i]) + 0.5 * (fromBits(s[from + i]) - again)
+        low = fromBits(s[s[LEAST] + i])
+        high = fromBits(s[s[MOST] + i])
+        if v < low { v = low }
+        if v > high { v = high }
+        s[to + i] = floatBits(v)
+    }
+}
+
+// Pressure ------------------------------------------------------------------
+
+fn relax(mut s: u64[], color: u64) {
+    nx = s[NX]
+    ny = s[NY]
+    slab = nx * ny
+    p = s[PRESSURE]
+    d = s[DIVERGENCE]
+    links = s[LINKS]
+    for z in 0..s[NZ] {
+        for y in 0..ny {
+            i = z * slab + y * nx + (z + y + color & 1)
+            stop = z * slab + y * nx + nx
+            while i < stop {
+                l = s[links + i]
+                at = p + i
+                if l == 1599 {
+                    old = fromBits(s[at])
+                    sum = fromBits(s[at - 1]) + fromBits(s[at + 1]) + fromBits(s[at - nx]) + fromBits(s[at + nx]) + fromBits(s[at - slab]) + fromBits(s[at + slab])
+                    s[at] = floatBits(old + OMEGA * ((sum - fromBits(s[d + i])) / 6.0 - old))
+                } else if l > 0 {
+                    sum = 0.0
+                    if l & 1 > 0 { sum = sum + fromBits(s[at - 1]) }
+                    if l & 2 > 0 { sum = sum + fromBits(s[at + 1]) }
+                    if l & 4 > 0 { sum = sum + fromBits(s[at - nx]) }
+                    if l & 8 > 0 { sum = sum + fromBits(s[at + nx]) }
+                    if l & 16 > 0 { sum = sum + fromBits(s[at - slab]) }
+                    if l & 32 > 0 { sum = sum + fromBits(s[at + slab]) }
+                    old = fromBits(s[at])
+                    s[at] = floatBits(old + OMEGA * ((sum - fromBits(s[d + i])) / f64(l >> 8) - old))
+                }
+                i = i + 2
+            }
+        }
+    }
+}
+
+// Take the pressure off the faces of one row, as in `wallsOf`.
+fn pressOff(mut s: u64[], faces: u64, first: u64, gap: u64, face: u64, step: u64, count: u64, shutLow: u64, shutHigh: u64) {
+    wall = s[SOLID]
+    p = s[PRESSURE]
+    last = first + (count - 1) * gap
+    if shutLow == 0 && s[wall + first] == 0 { s[faces + face] = floatBits(fromBits(s[faces + face]) - fromBits(s[p + first])) }
+    if shutHigh == 0 && s[wall + last] == 0 { s[faces + face + count * step] = floatBits(fromBits(s[faces + face + count * step]) + fromBits(s[p + last])) }
+    for k in 1..count {
+        b = first + k * gap
+        if s[wall + b] == 0 && s[wall + b - gap] == 0 {
+            at = faces + face + k * step
+            s[at] = floatBits(fromBits(s[at]) - (fromBits(s[p + b]) - fromBits(s[p + b - gap])))
+        }
+    }
+}
+
+// Take the divergence out of a wind.
+fn project(mut s: u64[], set: u64, sweeps: u64) {
+    walls(mut s, set)
+    nx = s[NX]
+    ny = s[NY]
+    nz = s[NZ]
+    u = s[U + 3 * set]
+    v = s[V + 3 * set]
+    w = s[W + 3 * set]
+    for i in 0..s[CELLS] {
+        s[s[PRESSURE] + i] = 0
+        s[s[DIVERGENCE] + i] = 0
+        if s[s[SOLID] + i] == 0 {
+            y = i / nx % ny
+            z = i / (nx * ny)
+            a = u + i + z * ny + y
+            b = v + i + z * nx
+            s[s[DIVERGENCE] + i] = floatBits(fromBits(s[a + 1]) - fromBits(s[a]) + (fromBits(s[b + nx]) - fromBits(s[b])) + (fromBits(s[w + i + nx * ny]) - fromBits(s[w + i])))
+        }
+    }
+    for k in 0..sweeps {
+        relax(mut s, 0)
+        relax(mut s, 1)
+    }
+    shut = 1 - s[OPEN]
+    for z in 0..nz {
+        for y in 0..ny { pressOff(mut s, u, (z * ny + y) * nx, 1, (z * ny + y) * (nx + 1), 1, nx, shut, shut) }
+        for x in 0..nx { pressOff(mut s, v, z * ny * nx + x, nx, z * (ny + 1) * nx + x, nx, ny, s[SHUT], shut) }
+    }
+    for y in 0..ny {
+        for x in 0..nx { pressOff(mut s, w, y * nx + x, nx * ny, y * nx + x, nx * ny, nz, shut, shut) }
+    }
+    walls(mut s, set)
+}
+
+// Steps ---------------------------------------------------------------------
+
+fn fastest(s: u64[], list: vector) -> f64 {
+    most = num.max(real(s, DRIFT), 0.0)
+    for k in 0..3 {
+        for i in s[U + k]..s[U + k] + faceCount(s, k) {
+            v = fromBits(s[i])
+            if v > most { most = v }
+            if 0.0 - v > most { most = 0.0 - v }
+        }
+    }
+    for o in 0..list.len / BODY {
+        v = vec.length(row(list, o * BODY + 7))
+        if mesh.finite(v) { most = num.max(most, v) }
+    }
+    return num.min(most, FASTEST)
+}
+
+// Let the grains sink through the air, cell by cell.
+fn sink(mut s: u64[], dt: f64) {
+    part = num.clamp(real(s, DRIFT) * dt / real(s, H), 0.0, 0.9)
+    if part <= 0.0 { return }
+    nx = s[NX]
+    ny = s[NY]
+    d = s[DENSITY]
+    wall = s[SOLID]
+    for z in 0..s[NZ] {
+        for x in 0..nx {
+            i = z * nx * ny + x
+            if s[SHUT] == 0 && s[wall + i] == 0 { s[d + i] = floatBits(fromBits(s[d + i]) * (1.0 - part)) }
+            for y in 1..ny {
+                b = i + y * nx
+                if s[wall + b] == 0 && s[wall + b - nx] == 0 {
+                    flux = fromBits(s[d + b]) * part
+                    s[d + b] = floatBits(fromBits(s[d + b]) - flux)
+                    s[d + b - nx] = floatBits(fromBits(s[d + b - nx]) + flux)
+                }
+            }
+        }
+    }
+}
+
+fn swap(mut s: u64[], a: u64, b: u64) {
+    kept = s[a]
+    s[a] = s[b]
+    s[b] = kept
+}
+
+fn substep(mut s: u64[], dt: f64, list: vector) {
+    solids(mut s, list)
+    walls(mut s, 0)
+    forces(mut s, dt)
+    if s[REFLECT] == 1 {
+        half = 0.5 * dt
+        for k in 0..3 { advect(mut s, s[U + k], s[U0 + k], k, 0, half) }
+        for k in 0..3 { for i in 0..faceCount(s, k) { s[s[U1 + k] + i] = s[s[U0 + k] + i] } }
+        sweeps = s[SWEEPS] / 2
+        if sweeps < 6 { sweeps = 6 }
+        project(mut s, 2, sweeps)
+        // Mirror the wind at its projection, which keeps the energy of eddies.
+        for k in 0..3 {
+            for i in 0..faceCount(s, k) { s[s[U0 + k] + i] = floatBits(num.clamp(2.0 * fromBits(s[s[U1 + k] + i]) - fromBits(s[s[U0 + k] + i]), 0.0 - FASTEST, FASTEST)) }
+        }
+        for k in 0..3 { advect(mut s, s[U0 + k], s[U + k], k, 2, half) }
+        project(mut s, 0, s[SWEEPS])
+    } else {
+        for k in 0..3 { advect(mut s, s[U + k], s[U0 + k], k, 0, dt) }
+        project(mut s, 1, s[SWEEPS])
+        for k in 0..3 { swap(mut s, U + k, U0 + k) }
+    }
+    advect(mut s, s[DENSITY], s[SPARE], 3, 0, dt)
+    swap(mut s, DENSITY, SPARE)
+    carry(mut s, dt)
+    sink(mut s, dt)
+    keep = 1.0
+    if real(s, DECAY) > 0.0 { keep = num.exp(0.0 - real(s, DECAY) * dt) }
+    for i in 0..s[CELLS] {
+        d = fromBits(s[s[DENSITY] + i]) * keep
+        if s[s[SOLID] + i] == 1 || !mesh.finite(d) || d <= 0.0 { d = 0.0 }
+        s[s[DENSITY] + i] = floatBits(d)
+        if d < 1.0e-5 { anchor(mut s, i) }
+    }
+}
+
+// The rest places move with the air. All three share one way back.
+fn carry(mut s: u64[], dt: f64) {
+    nx = s[NX]
+    ny = s[NY]
+    nz = s[NZ]
+    k = dt / real(s, H)
+    for i in 0..s[CELLS] {
+        p = back(s, 0, vec.V3(f64(i % nx) + 0.5, f64(i / nx % ny) + 0.5, f64(i / (nx * ny)) + 0.5), k)
+        for a in 0..3 { s[s[AHEAD + a] + i] = floatBits(sample(s, s[REST + a], nx, ny, nz, p.x - 0.5, p.y - 0.5, p.z - 0.5)) }
+    }
+    for a in 0..3 { for i in 0..s[CELLS] { s[s[REST + a] + i] = s[s[AHEAD + a] + i] } }
+}
+
+// Advance the dust by dt seconds, in as many parts as its speed needs. `list`
+// holds solids from `ball` and `box`, or nothing.
+fn step(mut s: u64[], dt: f64, list: vector) {
+    if !mesh.finite(dt) || dt <= 0.0 { return }
+    parts = num.clamp(num.ceil(dt * num.max(fastest(s, list), 1.0e-4) / (real(s, CFL) * real(s, H))), 1.0, f64(s[SUBSTEPS]))
+    for i in 0..u64(parts) { substep(mut s, dt / parts, list) }
+    s[TIME] = floatBits(real(s, TIME) + dt)
+}
+
+// Grids ---------------------------------------------------------------------
+
+// Cells above THRESHOLD and a margin of PAD cells make the box. With UPRES from 2
+// to 4 the Grid gets finer cells, and TURBULENCE up to 2.5 adds the small eddies
+// that the grid could not hold (Kim 2008).
+const THRESHOLD = 0
+const SCALE = 1
+const TURBULENCE = 2
+const PAD = 3
+const UPRES = 4
+const OCTAVES = 5
+const NOISE_SEED = 6
+const EXPORT = 7
+
+fn exporting() -> u64[] {
+    o = array(EXPORT)
+    o[THRESHOLD] = floatBits(1.0e-3)
+    o[SCALE] = floatBits(1.0)
+    o[PAD] = 2
+    o[UPRES] = 1
+    o[OCTAVES] = 3
+    o[NOISE_SEED] = 1
+    return move o
+}
+
+fn upres(o: u64[]) -> u64 {
+    if o[UPRES] < 1 { return 1 }
+    if o[UPRES] > 4 { return 4 }
+    return o[UPRES]
+}
+
+// First and last cell of the box along each axis. All zero when it is empty.
+fn active(s: u64[], o: u64[]) -> u64[] {
+    b = array(6)
+    least = positive(fromBits(o[THRESHOLD]), 1.0e-3)
+    pad = o[PAD]
+    if pad > 16 { pad = 16 }
+    for i in 0..s[CELLS] {
+        if fromBits(s[s[DENSITY] + i]) > least {
+            for k in 0..3 {
+                x = i % s[NX]
+                if k == 1 { x = i / s[NX] % s[NY] }
+                if k == 2 { x = i / (s[NX] * s[NY]) }
+                if b[k + 3] == 0 || x < b[k] { b[k] = x }
+                if x + 1 > b[k + 3] { b[k + 3] = x + 1 }
+            }
+        }
+    }
+    if b[3] == 0 { return move b }
+    for k in 0..3 {
+        if b[k] > pad { b[k] = b[k] - pad } else { b[k] = 0 }
+        b[k + 3] = b[k + 3] + pad
+        if b[k + 3] > s[NX + k] { b[k + 3] = s[NX + k] }
+    }
+    return move b
+}
+
+// How much of the wind is finer than the grid, from 0 to 1.
+fn missing(s: u64[]) -> u64[] {
+    out = array(s[CELLS])
+    if s[NX] < 3 || s[NY] < 3 || s[NZ] < 3 { return move out }
+    for z in 1..s[NZ] - 1 {
+        for y in 1..s[NY] - 1 {
+            for x in 1..s[NX] - 1 {
+                i = (z * s[NY] + y) * s[NX] + x
+                if s[s[SOLID] + i] == 0 {
+                    a = vec.add(vec.add(windAt(s, x - 1, y, z), windAt(s, x + 1, y, z)), vec.add(windAt(s, x, y - 1, z), windAt(s, x, y + 1, z)))
+                    a = vec.mul(vec.add(a, vec.add(windAt(s, x, y, z - 1), windAt(s, x, y, z + 1))), 1.0 / 6.0)
+                    d = vec.length(vec.sub(windAt(s, x, y, z), a))
+                    out[i] = floatBits(d / (d + 0.5))
+                }
+            }
+        }
+    }
+    return move out
+}
+
+fn voxel(s: u64[], energy: u64[], o: u64[], x: f64, y: f64, z: f64) -> f64 {
+    nx = s[NX]
+    ny = s[NY]
+    nz = s[NZ]
+    if energy.len == 0 { return sample(s, s[DENSITY], nx, ny, nz, x, y, z) }
+    e = sample(energy, 0, nx, ny, nz, x, y, z)
+    if e <= 1.0e-5 { return sample(s, s[DENSITY], nx, ny, nz, x, y, z) }
+    rx = sample(s, s[REST], nx, ny, nz, x, y, z)
+    ry = sample(s, s[REST + 1], nx, ny, nz, x, y, z)
+    rz = sample(s, s[REST + 2], nx, ny, nz, x, y, z)
+    seed = (o[NOISE_SEED] ^ 0x517CC1B7) & 0xFFFFFFFF
+    often = 0.5 / real(s, H)
+    size = 1.0
+    all = 0.0
+    wisp = 0.0
+    d = vec.V3(0.0, 0.0, 0.0)
+    octaves = o[OCTAVES]
+    if octaves < 1 { octaves = 1 }
+    if octaves > 5 { octaves = 5 }
+    for k in 0..octaves {
+        px = rx * often + f64(k) * 13.7
+        py = ry * often + f64(k) * 29.3
+        pz = rz * often + f64(k) * 43.1
+        c = noise.curl3(seed, px, py, pz)
+        d = vec.V3(d.x + c.x * size, d.y + c.y * size, d.z + c.z * size)
+        wisp = wisp + noise.perlin3V(seed, px + 7.1, py - 3.9, pz + 11.3) * size
+        all = all + size
+        often = often * 2.0
+        // Kolmogorov's loss per octave, 2 to the power -5/6.
+        size = size * 0.56123102
+    }
+    strength = num.clamp(fromBits(o[TURBULENCE]), 0.0, 2.5) * e
+    d = vec.mul(d, strength * 0.85 / all)
+    far = vec.length(d)
+    if far > 1.25 { d = vec.mul(d, 1.25 / far) }
+    v = sample(s, s[DENSITY], nx, ny, nz, x + d.x, y + d.y, z + d.z)
+    if v <= 0.0 { return 0.0 }
+    // Wear the thin rims, not the dense core or the empty air.
+    return num.max(v + wisp / all * strength * 0.45 * v / ((v + 0.35) * (1.0 + v * 1.8)), 0.0)
+}
+
+// The box around the dust as a Grid with one channel, density from 0 to 1. Its
+// corner is a whole number of cells from the origin of the world, so a cloud
+// that grows does not swim. A Grid without cells means there is no dust.
+fn export(s: u64[], o: u64[]) -> u64[] {
+    b = active(s, o)
+    k = upres(o)
+    scale = positive(fromBits(o[SCALE]), 1.0)
+    h = real(s, H)
+    if b[3] == 0 || scale <= 0.0 { return array(particlebillow.GRID_HEAD) }
+    nx = (b[3] - b[0]) * k
+    ny = (b[4] - b[1]) * k
+    nz = (b[5] - b[2]) * k
+    if nx > 512 || ny > 512 || nz > 512 || nx * ny * nz > 67108864 { fail("pyrodust: a Grid of dust has at most 512 voxels along each axis and 67108864 in all") }
+    first = vec.load(s, ORIGIN)
+    low = vec.V3((num.round(first.x / h) + f64(b[0])) * h, (num.round(first.y / h) + f64(b[1])) * h, (num.round(first.z / h) + f64(b[2])) * h)
+    g = particlebillow.grid(nx, ny, nz, 1, h / f64(k), low)
+    torn = fromBits(o[TURBULENCE]) > 0.0
+    energy = array(0)
+    if torn { return torned(s, o, b, g, scale) }
+    fillGrid(mut g, s, o, b, energy, scale)
+    return move g
+}
+
+fn torned(s: u64[], o: u64[], b: u64[], empty: u64[], scale: f64) -> u64[] {
+    g = array(empty.len)
+    for i in 0..particlebillow.GRID_HEAD { g[i] = empty[i] }
+    energy = missing(s)
+    fillGrid(mut g, s, o, b, energy, scale)
+    return move g
+}
+
+fn fillGrid(mut g: u64[], s: u64[], o: u64[], b: u64[], energy: u64[], scale: f64) {
+    k = upres(o)
+    at = particlebillow.GRID_HEAD
+    for z in 0..g[2] {
+        for y in 0..g[1] {
+            below = s[HAS_FLOOR] == 1 && fromBits(g[6]) + (f64(y) + 0.5) * fromBits(g[4]) < real(s, FLOOR)
+            for x in 0..g[0] {
+                if k == 1 && energy.len == 0 { g[at] = floatBits(num.clamp01(densityAt(s, b[0] + x, b[1] + y, b[2] + z) * scale)) } else if !below {
+                    v = voxel(s, energy, o, f64(b[0]) + (f64(x) + 0.5) / f64(k) - 0.5, f64(b[1]) + (f64(y) + 0.5) / f64(k) - 0.5, f64(b[2]) + (f64(z) + 0.5) / f64(k) - 0.5)
+                    g[at] = floatBits(num.clamp01(v * scale))
+                }
+                at = at + 1
+            }
+        }
+    }
+}
+
+// Store the dust as a volume of the scene for `particlevolume.show`. The result
+// is "" or why it does not fit. Without dust nothing is stored.
+fn bake(mut maps: vector, mut parts: vector, s: u64[], medium: u64[], o: u64[]) -> string {
+    if parts.len == 0 { for i in 0..particlevolume.REPORT { push(mut parts, 0) } }
+    g = export(s, o)
+    live = false
+    for i in particlebillow.GRID_HEAD..g.len { if fromBits(g[i]) >= 0.5 / 255.0 { live = true } }
+    if !live { return "" }
+    h = fromBits(g[4])
+    low = vec.load(g, 5)
+    high = vec.V3(low.x + f64(g[0]) * h, low.y + f64(g[1]) * h, low.z + f64(g[2]) * h)
+    v = vector()
+    particlevolume.homogeneous(mut v, low, high, medium)
+    return particlevolume.commit(mut maps, mut parts, v, 0, g, motionbounds.bounds(low, high), h)
+}
