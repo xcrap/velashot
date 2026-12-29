@@ -2,8 +2,6 @@
 
 The timeline, the project file and the operations on it. A project written by Bloodshot loads here with the same meaning, and the other way round.
 
-This is a first version. The scene manifest, the packing for the renderer, poses, samples, the camera solver, `place` and the overlay are still being ported.
-
 ## Coverage
 
 | Upstream file | State | Notes |
@@ -16,17 +14,22 @@ This is a first version. The scene manifest, the packing for the renderer, poses
 | project/doc/folders, package_write, package_write_seal .blood | done | `projectdocpack` |
 | project/doc/verify_package, verify_package_links .blood | done | `projectdocverify` |
 | project/doc/os_bridge.blood | partial | What saving and packing need. No folder lock |
-| project/doc/manifest, manifest_exr, manifest_scene .blood | not started | |
+| project/doc/manifest, manifest_exr, manifest_scene .blood | done | `projectdocscene`. The placement of pictures is in `projectdocpose`. Surfaces, live plates and movie timestamps come from the caller |
+| project/doc, the five test files | partial | Tests of the parts above. The tests of commands that belong to other packages are not here |
 | project/schema/effects, transform, transition, transition_curves, curve_diff .blood | done | `projectdocfx`, `projectopscut`, `projectopsdiff` |
 | project/schema/generators, particles .blood | done | `projectdocgen` |
 | project/schema/ramp.blood | done | `projectdocramp` |
 | project/schema/varispeed.blood | partial | Decoding the sound and the worker belong to media |
 | project/schema/contract, schema_core, schema_effects, schema_planners .blood | done | `projectdocschema` |
-| project/schema/pose, pose_curves, sample, sample_events, camera, place, overlay .blood | not started | |
+| project/schema/pose, pose_curves .blood | done | `projectdocpose` |
+| project/schema/sample, sample_events .blood | done | `projectdocsample`, `projectdocevents` |
+| project/schema/camera.blood | done | `projectdoccamera`. The caller reads the track file |
+| project/schema/place.blood | done | `projectopsplace` |
+| project/schema/overlay.blood | done | `projectdocoverlay`. The caller runs the film |
 | project/ops/ops_apply_cli.blood | partial | `projectopsfile`. `--preflight` waits for the renderer |
 | project/ops, the other twelve files | done | `projectops`, `projectopscore`, `projectopsprops`, `projectopscut`, `projectopsdiff`, `projectopsundo` |
 | project/cli/help.blood | done | `projectdochelp`, with the verb table of cli/dispatch.blood |
-| project/render/pack*.blood, five files | not started | |
+| project/render/pack*.blood, five files | done | `projectpack`, `projectpackkeys`, `projectpackparticles`, `projectpackfx`, `projectpacklayers` |
 
 ## Functions
 
@@ -211,6 +214,79 @@ look(mut d: vector, what: projectdocvalid.Ask, v: u64, id: string, base: string,
 
 `apply` checks groups and layers but not the media. Run `projectdocvalid.check` on the result before saving it. `projectdocschema.contract(mut d)` is the contract of every field and operation, with examples.
 
+### The scene, in `projectdocscene`
+
+The scene manifest is what the renderer draws from: a map with every default filled in.
+
+```vela
+how = projectdocscene.Scene(start, end, "png", 17, false)    // frames, codec, quality, linear engine
+fonts = dict()
+s = projectdocscene.scene(mut d, doc, summary, how, mut fonts, ask)?
+json = projectdocscene.dumps(mut d, s)?
+```
+
+`fonts` starts empty and remembers font files between scenes. In the map, `comps` holds the scenes of child projects as maps. `dumps` turns them into texts, as upstream does. The comment at the top of the package lists all fields.
+
+The scene asks for what the document cannot tell, through `ask(mut d, what, v, field) -> Result<u64>`:
+
+| `projectdocscene.Need` | `v` | Answer |
+| --- | --- | --- |
+| `Bias` | `{media, rate}` | nanoseconds to move the picture times of a movie by, 0 for none |
+| `Surface` | `{pins}`, those with a mesh | `{pins, surfaces}`, in the same order |
+| `Plates` | `{clips, media}` | `[{index, clip, source}]`, every layer in painting order |
+
+`projectdocscene.alone` answers `Bias` with 0 and refuses the other two.
+
+### Packing for the renderer
+
+The scene calls these. A curve becomes a list of `{at, value, ease}`, and an effect becomes `{kind, args, curves}`.
+
+| Function | Gives |
+| --- | --- |
+| `projectpackkeys.keys(mut d, v, field, low, high)` | the keys of a value, checked |
+| `projectpack.source(mut d, v, field)` | a generator: `generator`, `glyph`, `gradient`, `path` or `particles` |
+| `projectpack.transform(mut d, v, field, rect, duration)` | the eight curves of a clip |
+| `projectpack.splits(mut d, mut rows, doc)` | joins moving paths and texts that go on across a cut |
+| `projectpackfx.effects(mut d, v, field, fitted, box, luts)` | the effects of a clip |
+| `projectpackfx.routes(mut d, clips, start, end)` | which matte each clip reads |
+| `projectpacklayers.compile(mut d, doc, pictures, mut rows, mut places, mut ranks)` | the groups, and the painting order |
+
+### Poses, in `projectdocpose`
+
+| Function | Gives |
+| --- | --- |
+| `at(d, v, frame)` | a checked or packed curve at a frame, in single precision as the renderer reads it |
+| `pose(mut d, clip, w, h, frame, groups)` | the channels of a clip, its `affine`, `corners` and `bounds`, with all its groups |
+| `placement(mut d, clip, media, w, h, local)` | `Placed`: where the picture lies, how it is cropped and what is visible |
+| `active(mut d, doc, summary, t, ask)` | everything on screen at frame `t`, for `inspect --at` |
+
+`projectdocpose.Need` asks for picture times (`Starts`, `Select`) and tracking (`Mesh`, `Surface`, `Points`). The enum documents `v` and the answers. `projectdocpose.alone` refuses all of them.
+
+### Commands
+
+`options` reads the words after the verb and gives a map. The other function does the work. `sample` and `camera` give the whole reply, with `ok` first. `place` gives its plan without `ok`.
+
+| Verb | Functions | Needs from the caller |
+| --- | --- | --- |
+| `sample` | `projectdocsample.options(mut d, args)`, `sample(mut d, doc, summary, how, ask)` | an `ask` for `projectdocpose.Need` |
+| `camera` | `projectdoccamera.options`, `trackFile(path)`, `camera(mut d, track, how)` | the track, read and checked |
+| `place` | `projectopsplace.options`, `plan(mut d, doc, how, look)` | the `look` of `projectdocvalid` |
+
+`projectdocevents.ofMedia` and `resolve` put the events of a source on the time line. `projectdocoverlay` keeps changes to the controls of a film in a take. Its caller gives a function that runs `FILM --params --json`. Nothing calls it yet: upstream uses it for live takes, and its list of films that may give one is empty.
+
+### Samples and time
+
+`tests/projects/` has 14 sample projects of upstream, unchanged, with their license. The tests of these packages read only those.
+
+Measured on a Mac that was also busy with other builds, so these are upper bounds:
+
+| Work on a project with 1,000 clips | Time |
+| --- | --- |
+| read and check, 100 sources and two effects a clip | 8 ms |
+| read and check, 1,000 sources and one effect a clip | 12 ms |
+| the scene of the second project | 16 ms |
+| its text, 1 MB | 4 ms |
+
 ## Differences
 
 - A text that contains the character NUL is shown by `textOf` with U+FFFD in its place. The file keeps it.
@@ -218,11 +294,19 @@ look(mut d: vector, what: projectdocvalid.Ask, v: u64, id: string, base: string,
 - Saving and packing take no lock on the folder. The revision is checked again right before the file appears.
 - A `scale_keys` whose key times overflow is an error here. Upstream stops the program.
 - `init` with a `plate.take/1` or `motion.take/1` answers `not_implemented` until the media package reads them.
+- The scene names the hash of a font only for font collections, as upstream does on a Mac. Upstream does more on other systems.
+- `ffprobe` is found through the search path and has no time limit.
+- The edge distance of `sample` can differ from upstream in the last digit. Upstream uses the `hypot` of the system.
+- `sample` and `place` name only the first unknown argument.
+- Upstream's tests of sequences and speed ramps also check that a lookup allocates no memory. Those checks have no counterpart here.
 - `apply --preflight` and the layout check of text are left to the packages that render and lay out text.
 
 ## Requests
 
 - **mediafolder:** a shared and an exclusive lock on a folder.
+- **projectmedia:** `bias`, `starts` and `select` exist and fit `Need`. The live plates are missing.
+- **Tracking:** `projecttracksurface.bound` and `mesh` exist and fit `projectdocscene.Need.Surface` and `projectdocpose.Need.Mesh`. Still missing are answers for `projectdocpose.Need.Surface` and `Points`, and a reader for track files, for `camera`.
+- **Cleanup:** the check of a plan of `place` (upstream's `proj_cr_check_artwork`), before it is printed.
 - **host:** `realpath`, `readlink` and `fchmod`, which now run small programs, and SHA-256 of a file in parts.
 
 ## Language gaps

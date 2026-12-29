@@ -4,39 +4,118 @@ Everything here runs on macOS. `native/build.sh` compiles `native/mac/*.m` into 
 
 ## Coverage
 
+Paths are below `src/`.
+
+### host/encode
+
 | Upstream file | State |
 | --- | --- |
-| `host/encode/encoder.blood` | done: formats, presets, checks, backends on macOS |
-| `host/encode/encode_ffmpeg.blood` | done for x264, x265, SVT-AV1, VP9, GIF. No nvenc, vaapi or Media Foundation, which are not on macOS |
-| `host/encode/audio_copy.blood` | done: `--audio-copy` and `packages/mediacopy` |
-| `host/encode/velvet_master.blood` | done in `packages/mediavelvet` |
-| `host/viewer/preview.blood`, `player_common.blood` | partial: no beat keys in the window. Films have beats, and `--beats` and `--strip` write their stills |
-| `host/viewer/viewer_hud.blood`, `viewer_inspector.blood` | done in another layout, for one film |
-| `host/viewer/viewer_annotate.blood` | partial: no box around the selected part and no side-by-side comparison |
-| `host/viewer/viewer_orbit.blood`, `viewer_camera.blood` | partial: turn, lift, zoom, ground guard. `gpu.pan` and `gpu.focus` move the camera of a still through `--views`, and the window does not use them yet. No picture that refines sample by sample |
-| `host/viewer/viewer_pick.blood`, `viewer_selection.blood` | partial: the first surface, its material and point. No parts, because a World has none |
-| `host/viewer/viewer_app*.blood`, `viewer_catalog`, `viewer_glb`, `viewer_swizzle`, `viewer_video`, `preview_dump` | not started |
-| `host/capture/shutter.blood` | done in another way. See Differences |
-| `host/capture/shutter_snap.blood` | done in another way, in `--samples auto`. See Differences |
-| `host/capture/render_loop.blood`, `render_window_tests.blood` | done: worker pool, read-ahead, ranges, held frames, `--chunk` and progress. The tests about a cache of layouts have nothing to test here |
-| `host/capture/render_resume.blood`, `render_resume_env.blood`, `render_resume_stage.blood` | done: `--resume` with `--render` and `--stills` |
-| `host/capture/frame_hash.blood` | done: `--frame-hashes`. Held frames are found by comparing pixels |
-| `host/capture/capture_png.blood` | done: stills with 8 or 16 bits, with or without alpha, in `packages/capturepng`. Crops have 8 bits |
-| other files of `host/capture` | beats, strips and camera sheets done in `film` and `packages/capture`. `--around`, `--pad`, `--params-json`, `--dump-layout`, `--scout` and the fingerprints of stills belong to `commands` and `verify` |
-| `host/io/exr_plate.blood`, `mac/linear_exr*.m`, `mac/exr_plate_mac.m` | partial: read and write single pictures. No image sequences, no DWA, PIZ, PXR24 or B44, and no tiles with mip levels |
-| `host/io/media.blood`, `mac/image_mac.m` | done in `packages/picture` |
-| `host/io/video_plate.blood`, `video_source.blood`, `mac/video*.m` | done in `packages/videoin` |
-| `host/io/png16.blood` | done in `packages/capturepng` |
-| `host/io/take_source.blood` | done: `--take-source` |
-| `host/io/audio_files.blood` | done by `wav`, `audio.convert` and `mix.load`. Compressed files load with `videoin.sound` |
-| `host/io/sfz_loader.blood` | done by the `audio` package, in `audiosfz.open` and `load` |
-| `host/io` caches | not started |
-| `host/ffi/pick.blood` | done in `gpu.pick` |
-| other files of `host/ffi` | not started. They drive liquid, particle and puppet kernels |
-| `mac/avwriter*.m` | done in `writer.m`, without piecewise capture |
-| `mac/shaders/canvas_film.metal.inc` | the conversions to video layouts, on the CPU in `frame.c` |
-| `mac/pathtrace_blas_mac.m`, `pathtrace_exec_mac.m`, `pathtrace_ggx`, `pathtrace_light`, `pathtrace_svgf` | the parts that `packages/trace` has. The shader is a port of our CPU tracer, not of upstream's kernels |
-| all other `mac/*.m`, `mac/shaders` and `src/gpu` | not started. The CPU packages cover some of them, such as grades and text |
+| encoder.blood | done: formats, presets, checks, backends on macOS |
+| encode_ffmpeg.blood | done for x264, x265, SVT-AV1, VP9, GIF. No nvenc, vaapi or Media Foundation, which are not on macOS |
+| audio_copy.blood | done: `--audio-copy` and `mediacopy` |
+| velvet_master.blood | done: `mediavelvet` |
+
+### host/capture
+
+| Upstream file | State |
+| --- | --- |
+| shutter.blood, shutter_snap.blood | done in another way, in `film`. See Differences |
+| render_loop.blood, render_window_tests.blood | done: worker pool, read-ahead, ranges, held frames, `--chunk`, progress. The tests about a cache of layouts have nothing to test here |
+| render_resume.blood, render_resume_env.blood, render_resume_stage.blood | done: `--resume` with `--render` and `--stills` |
+| frame_hash.blood | done: `--frame-hashes`. Held frames are found by comparing pixels |
+| capture_png.blood | done: `capturepng`, 8 or 16 bits, with or without alpha. Crops have 8 bits |
+| scout.blood | done: `--scout`, `film.subject` and `capturescout` |
+| golden.blood | done: `./velashot golden` and `capturegolden`, on the arithmetic of `verifygolden` |
+| view_sheet.blood | done: `--views` |
+| scene_reader.blood | done: `--take-source` answers one request after another from a film that stays open. With `--negative` it does not write EXR files; `--stills` does |
+| capture_post.blood, capture_post_bounds.blood, capture_mesh.blood | replaced: a painter draws straight into the canvas and calls the passes of `layer`, `effect`, `stamp` and `gradefilm` itself |
+| seq_render.blood | replaced: `seq` holds the sounds, and the `sound` function of a film plays them with `sfx` and `mix.addVoice` |
+| cinema_packet.blood | done by the `look` agent in `gradelook.params` |
+| shot_install.blood | belongs to `scene/assembly`, which the `tracer` agent ports |
+| verify_scene.blood | partial: `--lint` checks every frame and then the sound. The wide checks are the `verify` packages |
+
+### host/io
+
+| Upstream file | State |
+| --- | --- |
+| video_plate.blood, video_source.blood | done: `videoin`. `tests/videoincolor` checks the color tags |
+| exr_plate.blood | done: `exr` and `mediaexr`. Upstream refuses PIZ, PXR24, B44, DWA and tiles with mip levels, so there was nothing to port. Live plates from a running Blender are left out, because they need its add-on and a socket |
+| png16.blood | done: `capturepng` |
+| media.blood | done: `picture` |
+| take_source.blood | done: `--take-source` |
+| audio_files.blood | done by `wav`, `audio.convert` and `mix.load`. Compressed files load with `videoin.sound` |
+| sfz_loader.blood | done by the `audio` agent in `audiosfz` |
+| asset_cache.blood | done: `mediacache` |
+| material_cache.blood, material_pack.blood, cache_adapter.blood | done: `mediamaterial` |
+
+### host/viewer
+
+| Upstream file | State |
+| --- | --- |
+| preview.blood, player_common.blood | done: `preview`, with beat keys and strips |
+| viewer_hud.blood, viewer_inspector.blood | done in another layout |
+| viewer_annotate.blood | done: pins, strokes, reviews, the box around the selected part, and `--compare` side by side |
+| viewer_orbit.blood, viewer_camera.blood | done: turn, slide, lift, zoom, ground guard, focus on the selection, pictures that get finer |
+| viewer_pick.blood, viewer_selection.blood | done: `gpu.pick`. A part is an object of a wide scene, and in a plain one everything with the same material |
+| viewer_app.blood, viewer_app_input.blood, viewer_app_ui.blood, viewer_catalog.blood | done: `viewer`, without commands from other programs. `worker` and `workercontrol` of the `commands` agent have those |
+| viewer_glb.blood | done: `viewerglb` |
+| viewer_video.blood, viewer_video_tests.blood | done: `viewerfile`, `mediafile`. Movies play without sound, as upstream |
+| viewer_swizzle.blood | not needed: our pictures have one order of channels |
+| preview_dump.blood, preview_dump_tests.blood | partial: `--preview-shot` and `--strip`. `--dump-layout` is missing, because films draw without a tree of boxes |
+
+### host/ffi
+
+| Upstream file | State |
+| --- | --- |
+| service.blood | replaced by `native/*.c`, `native/mac` and the packages above |
+| pick.blood | done: `--pick` and `capturepick`. The light comes from `tracepick` of the `tracer` agent |
+| gpu_host.blood | GPU copy of `stamp`, `layer`, `gradelens`, `gradefilm` |
+| history3d.blood, temporal_merge.blood | GPU packets. `tracetime` does the work on the CPU |
+| liquid_gpu.blood, liquid_surface.blood | GPU copies of `liquidsolver` and `fluidsurface` |
+| particle_gpu.blood, particle_draw.blood | GPU copies of `particle` |
+| puppet.blood | GPU copy of `rigpuppet` and `stagepuppet` |
+
+### mac
+
+| Upstream file | Vela |
+| --- | --- |
+| avwriter_*.m | `writer.m`, `frame.c`, `encode`. Pieces are `encode.piece`. The copy without the CPU is left out: workers send finished frames |
+| video_reader*.m, take_reader | `video.m`, `videoin`. The last one plays the frames of another film: `--take-source` |
+| image*.m, media_shared.m | `picture.m`, `picture` |
+| linear_exr*.m, exr_plate, linear_plate, linear_seq_cache | `exr`, `mediaexr` |
+| linear_camera | `videoin` |
+| linear_writer | `encode`, ProRes 4444. Pixels go in as 16 bits, not as Y416 |
+| linear_render, linear_stack | not here: they belong to the renderer of projects, `projectrender*` |
+| linear_optical | `gradelens.scatter` |
+| plane_track, surface_track, cylinder_track, track_recovery | `mediaplane`, `mediasurface`, `mediacylinder`, `mediarecovery` |
+| project_os | `files.m` with `mediafolder`, `picture.jpeg`, `picture.profile709`, `text.m` with `font` |
+| viewer_mouse | `view.m` |
+| text_anim, text_metrics, text_font_cache, text_face_table | `text.m`, `font`, `typeset` |
+| bloom, cinema, hdr, lens | `gradebloom`, `gradefilm`, `gradeaperture`, `gradelens` |
+| shutter | `film` |
+| layer*, canvas_layer, canvas_mesh, lens_cards* | `layer` |
+| fx_* | `effect` |
+| canvas, canvas_4x, canvas_batch, canvas_encode, canvas_film, canvas_io, canvas_scene3d, metal_shared | `canvas`, `film`, `frame.c`. These manage GPU memory and passes |
+| shader, shader_stamps, shader_ink | `stamp`, `stampink` and the other `stamp` packages |
+| shader_custom, shader_custom_cache, field_history | replaced: Metal text at run time becomes a Vela callback, and a baked field a buffer |
+| particle, puppet, liquid_sim, liquid_surface | `particle`, `rigpuppet`, `liquidsolver`, `fluidsurface` |
+| pathtrace, _exec, _frame, _pipeline, _msl, _kernel, _blas*, _history*, _temporal | `gpu_trace.m` and `trace.metal` for plain scenes. `worldwide`, `tracewide` and `tracetime` for all others |
+| pathtrace_ggx, _surface, _material, _openpbr, _fiber, _subsurface, _procedural, _texture | `bsdfwide`, `bsdffiber`, `tracesurface`, `material`, `traceskin`, `tracegrain`, `tracemap` |
+| pathtrace_light, _studio, _environment, _medium, _air, _corona | `light`, `lighttree`, `lightdome`, `tracevolume`, `traceair`, `tracestellar` |
+| pathtrace_restir, _photon, _probes, _aov, _reveal, _pick, _sampling | `tracereservoir`, `tracephoton`, `traceprobe`, `traceaov`, `tracereveal`, `tracepick`, `trace` |
+| pathtrace_svgf, _resolve | `trace` and `tracetime`, as in the shared filters |
+| pathtrace_groom, _leaf, _spheres* | `worldgroom`, `organicleaf`, `worldcast` |
+| pathtrace_pyro, _fire*, _fluid, _plume*, _aether, _aether_trace, _cryo | `pyrofire`, `pyroflame`, `pyrobed`, `pyroair`, `pyroflare`, `pyrofield`, `tracefire` |
+
+Not ported anywhere, so far as the code shows:
+
+| Upstream file | Why |
+| --- | --- |
+| mac/pathtrace_oidn_mac.m | loads Intel's denoiser when it is installed. `trace` has its own filter |
+| mac/pathtrace_ser_mac.m, the strips | sort rays and cut frames for the GPU. No picture depends on them |
+| mac/pathtrace_chart_mac.m | an instrument for upstream's own tests |
+| mac/pathtrace_sparse*, pathtrace_impact*, `Plume3D.impact` | an experimental solver that also needs recordings from a script outside `src`. `pyroair` refuses such a plume |
+| mac/pathtrace_aether_r5_mac.m | a faster guess at scattered light in smoke. `pyro` only has its name, `NeumannP1` |
 
 ## Command line
 
@@ -45,6 +124,12 @@ Everything here runs on macOS. `native/build.sh` compiles `native/mac/*.m` into 
 | `--gpu` | Trace paths on the GPU. A scene with an unknown feature goes to the CPU with a line that names it. No GPU is an error |
 | `--preview`, `--preview-shot FILE.png` | The window, or a picture of it. `--at`, `--size`, `--set` and `--gpu` work with both |
 | `--preview-for MS` | For checks: open behind other windows, take no focus and close by itself |
+| `--compare FILE` | A picture or movie beside the film in that window |
+| `--describe` | Size, length, beats and parameters as JSON |
+| `--params-json FILE` or `{...}` | Parameters as a JSON object. The order is `BLOODSHOT_PARAMS`, this, `--set` |
+| `--pick X,Y`, `--pick-dist LIST` | What a pixel of the 3D scene shows and which light reaches it. With `--at`, `--size`, `--json`. Needs `./velashot run` |
+| `--scout` | Where the marks of `film.subject` are, with `--from` and `--to`, as JSON |
+| `--around NAME`, `--pad TIME` | With `--render` or `--strip`: the action of `film.action`, and a margin |
 | `--samples auto`, `--shutter-range A..B:N`, `--shutter-deg`, `--shutter-kernel` | The shutter |
 | `--preset`, `--draft`, `--previs`, `--format`, `--backend`, `--crf`, `--kbps`, `--keyframes`, `--film-grain` | Movies |
 | `--resume`, `--negative`, `--crop` with `--out` and `--scale`, `--fps` | Frames |
@@ -57,9 +142,40 @@ Everything here runs on macOS. `native/build.sh` compiles `native/mac/*.m` into 
 | `--audio-copy FILE` | This sound without encoding it again |
 | `--take-source WxH FILE` | For another program: one frame for every line of JSON on standard input |
 
+| Launcher | Meaning |
+| --- | --- |
+| `./velashot view [FILM or FILE...]` | The viewer. Without names it lists the films in the project root |
+| `./velashot golden [FILM] [--update]` | Whether the beats still look as in `goldens/FILM.txt`, and whether two runs give the same bits |
+| `./velashot NAME` | Any tool of `tools/run.sh`, such as `track`, `review` or `qa` |
+
 ## Functions
 
 ```vela
+// film
+fn beat(mut notes: stringVector, name: string, ms: f64)
+fn beatAt(mut notes: stringVector, name: string, knob: string)
+fn action(mut notes: stringVector, knob: string, ms: f64)
+fn transparent() -> bool
+fn scouting() -> bool
+fn subject(name: string, cam: u64[], c: u64[], points: u64[])
+
+// host: rows of one frame in several processes, and lines from other programs
+fn crew(jobs: u64, top: u64, bottom: u64, span: u64) -> u64
+fn crewRow(crew: u64) -> u64
+fn crewJoin(crew: u64, mut data: u64[], base: u64, stride: u64)
+fn args() -> u64
+fn ask(command: string) -> Result
+fn line(limit: u64) -> Result
+fn cut() -> bool
+fn reply(words: string)
+fn say(line: string)
+fn jot(line: string)
+fn jotted() -> string
+fn setting(name: string) -> string
+fn sha256(data: u8[]) -> string
+fn rename(from: string, to: string) -> bool
+fn tryWrite(path: string, data: u8[]) -> Result
+
 // gpu
 fn chosen() -> bool
 fn device() -> Result
@@ -76,6 +192,8 @@ fn load(path: string, use: Use) -> u64[]
 fn read(data: u8[], use: Use, channels: u64) -> u64[]
 fn probe(data: u8[], use: Use) -> Result<Info>
 fn decode(data: u8[], use: Use, mut t: u64[]) -> Result
+fn jpeg(c: u64[], quality: f64) -> Result<Blob>
+fn profile709() -> Result<Blob>
 fn symbol(name: string, points: f64, weight: Weight, scale: f64, tint: texture.Rgba) -> u64[]
 
 // exr
@@ -86,18 +204,21 @@ fn load(path: string, layer: string, stageW: f64, stageH: f64) -> u64[]
 fn encode(c: u64[], kind: u64, packing: Packing) -> u8[]
 fn save(path: string, c: u64[], kind: u64, packing: Packing)
 
+// mediaexr: a still, a pattern such as beauty_%06d.exr, or one path per line
+fn still(path: string, layer: string) -> Result<Sequence>
+fn pattern(spec: string, origin: i64, count: u64, layer: string) -> Result<Sequence>
+fn list(paths: string, layer: string) -> Result<Sequence>
+fn plate(s: Sequence, picture: u64) -> u64[]
+fn present(mut c: u64[], s: Sequence, picture: u64, stops: f64)
+
 // encode
 fn usual(format: Format) -> Settings
 fn open(path: string, width: u64, height: u64, fps: u64, s: Settings, track: u64[], first: u64, frames: u64) -> Result<Movie>
+fn piece(path: string, width: u64, height: u64, fps: u64, s: Settings) -> Result<Movie>
 fn frame(c: u64[], layout: u64) -> u8[]
 fn add(m: Movie, data: u8[]) -> Result
 fn close(m: Movie) -> Result
 fn abort(m: Movie)
-
-// film
-fn beat(mut notes: stringVector, name: string, ms: f64)
-fn beatAt(mut notes: stringVector, name: string, knob: string)
-fn transparent() -> bool
 
 // videoin
 fn load(path: string) -> u64
@@ -112,16 +233,19 @@ fn draw(mut c: u64[], movie: u64, ns: u64, x: f64, y: f64, w: f64, h: f64, alpha
 fn drawClipped(mut c: u64[], movie: u64, ns: u64, x: f64, y: f64, w: f64, h: f64, clipX: f64, clipY: f64, clipW: f64, clipH: f64, alpha: f64)
 fn sound(path: string, rate: u64) -> u64[]
 
-// capturepng
-fn picture(c: u64[], deep: bool) -> u8[]
-fn encode(data: u8[], width: u64, height: u64, channels: u64, deep: bool) -> u8[]
-fn whole(data: u8[], width: u64, height: u64, deep: bool) -> bool
-
-// capture
+// capture, capturepng, capturescout, capturegolden, capturepick
 fn timecode(ns: u64) -> string
 fn slug(name: string) -> string
 fn chunk(first: u64, stop: u64, fps: u64, k: u64, n: u64) -> Range
 fn sheet(path: string, count: u64, cols: u64, height: u64, tiles: u8[], labels: stringVector) -> Result
+fn picture(c: u64[], deep: bool) -> u8[]
+fn encode(data: u8[], width: u64, height: u64, channels: u64, deep: bool) -> u8[]
+fn seen(cam: u64[], aspect: f64, points: u64[]) -> u64[]
+fn record(mut l: u64[], frame: u64, b: u64[], w: f64, h: f64) -> Result<bool>
+fn zoomTo(b: u64[], fill: f64) -> f64
+fn check(film: string, dir: string, path: string, out: string, update: bool) -> Result
+fn probe(w: u64[], plan: u64[], x: u64, y: u64, wide: u64, high: u64) -> u64[]
+fn json(p: u64[], far: vector) -> string
 
 // mediacopy, mediavelvet
 fn join(video: string, sound: string, temp: string, out: string, skipNs: u64) -> Result
@@ -130,21 +254,50 @@ fn mix(sub: f64, gong: f64) -> u64[]
 fn write(path: string, sub: f64, gong: f64)
 fn report(sub: f64, gong: f64) -> string
 
-// host
-fn ask(command: string) -> Result
-fn line(limit: u64) -> Result
-fn reply(words: string)
-fn say(line: string)
-fn sha256(data: u8[]) -> string
-fn rename(from: string, to: string) -> bool
-fn tryWrite(path: string, data: u8[]) -> Result
+// mediacache: start a key, add what the asset depends on, take its name, then store or fetch
+fn root() -> string
+fn start(mut k: byteVector, recipe: string, schema: u64)
+fn number(mut k: byteVector, x: u64)
+fn real(mut k: byteVector, x: f64)
+fn source(mut k: byteVector, path: string) -> Result
+fn name(k: byteVector) -> string
+fn putWords(root: string, name: string, w: u64[]) -> Result
+fn words(root: string, name: string) -> u64[]
+fn putMesh(root: string, name: string, m: u64[]) -> Result
+fn meshOf(root: string, name: string) -> u64[]
+fn prune(root: string, most: u64) -> Result<u64>
+
+// mediamaterial: tiles of materials kept on disk, and folders of scanned maps
+fn swatch(mut maps: vector, folder: string, kind: materialcatalog.Kind, w: u64, h: u64, seed: u64, workers: u64) -> u64[]
+fn bake(mut maps: vector, folder: string, kind: materialcatalog.Kind, w: u64, h: u64, unit: f64, seed: u64, workers: u64) -> u64[]
+fn pack(mut maps: vector, slug: string, mut sw: u64[]) -> Result
+
+// mediafolder: folders held open, so a path cannot change under a program
+fn open(path: string) -> Result<Folder>
+fn names(f: Folder, mut out: stringVector) -> Result
+fn read(f: Folder, name: string, limit: u64) -> Result<Blob>
+fn write(f: Folder, name: string, data: u8[]) -> Result
+fn place(from: Folder, name: string, to: Folder, other: string) -> Result
+fn lineEnds(words: string, mut out: vector) -> Result
+fn characterEnds(words: string, mut out: vector) -> Result
+
+// mediaplane, mediasurface, mediacylinder, mediarecovery: open one, then advance it
+// with every gray frame. The readers of the results are named at the top of each.
+fn open(width: u64, height: u64, region: track2d.Region, reference: u64, polygon: u64[]) -> u64[]
+fn advance(mut t: u64[], frame: u64, gray: u8[]) -> Status
+fn open(width: u64, height: u64, region: track2d.Region, axis: u64) -> u64[]
+fn open(width: u64, height: u64, art: track2d.Region, axis: u64, wall: Wall, gap: u64) -> u64[]
+fn open(gray: u8[], width: u64, height: u64, region: track2d.Region) -> u64[]
+fn advance(mut t: u64[], gray: u8[]) -> track2d.Problem
 ```
 
 `picture.Use` decides about color. `Photo` turns the profile into sRGB and applies the orientation. `Color` keeps the numbers of a color map and marks them sRGB. `Data` keeps the numbers and marks them linear. Call `picture` in `assets` or `setup`, never in a painter, because Apple's frameworks fail in a forked worker.
 
-A film declares its beats in `controls`. `film.beat` takes a time and `film.beatAt` the name of a parameter in milliseconds, so the beat follows the parameter. A film that draws a background leaves it out when `film.transparent()` is true.
+A film declares its beats in `controls`. `film.beat` takes a time and `film.beatAt` the name of a parameter in milliseconds, so the beat follows the parameter. `film.action` says how long the thing lasts that a parameter starts. A film that draws a background leaves it out when `film.transparent()` is true.
 
 Load a movie in `setup` with `videoin.load` and draw it in the painter. A film that opened a movie gets workers that start again instead of forked ones, so its decoder works in each of them.
+
+`host.crew` hands the rows of one frame to several processes and brings the results back. Everything between `crew` and `crewJoin` runs in each of them, so a row must not read what the same loop writes, and nothing but the rows comes back. A crew costs about 15 ms, so it pays for passes above about 30 ms.
 
 ## Differences
 
@@ -155,12 +308,20 @@ Load a movie in `setup` with `videoin.load` and draw it in the painter. A film t
 - **Velvet score.** The quality check is `mediavelvet.report` and not an environment variable. The tail of the track itself is silent too.
 - **Resume.** It keeps converted frames beside the movie, with a stamp of the program, the parameters and the settings.
 - **Dither** is white PCG noise, one value for each pixel and channel.
-- **Preview.** Drafts use one shutter tap and at most four samples, at half size when full size cannot keep up. The camera turns around the point in focus, because our cameras keep no target. Below the ground guard the eye stops at a height of 0.04 while the angle goes on.
+- **Pick.** The report names no `draw_index` and no mesh. A lamp has a `light_index` of its own, because lamps are not objects here.
+- **Scout.** It paints small pictures without tracing them, and `setup` runs in full. Upstream's scout skips the simulations.
+- **Golden.** The tiles are packed with zlib, not zstd, so files of upstream do not fit. "In-process" means one run of the film, whose workers are processes too.
+- **Preview.** Drafts use one shutter tap and at most four samples, at half size when full size cannot keep up. A picture at rest gets finer in three renders, with 16, 64 and all samples, and not sample by sample. The camera turns around the point in focus, because our cameras keep no target. Below the ground guard the eye stops at a height of 0.04 while the angle goes on. The right button slides the camera, and with Shift it lifts it. N hides the names, because L is the loop.
+- **Viewer.** Every film or file runs in a process of its own, so one that fails does not take the window along. The library lists the films in the project root. A GLB gets the exposure and vignette of upstream's studio, without its grain and ambient pool.
+- **EXR.** Relative paths work. Some headers that upstream refuses load here: a wrong line order, a pixel shape that is not square, channels out of order, names that are too long.
 - **Pictures.** They keep 16 bits and the color under transparent pixels, where upstream goes through 8 bits and black. The orientation of a HEIC file is applied too.
+- **Caches.** Files of `mediacache` hold doubles and carry version 2, so upstream's do not load. `mediamaterial` rounds a tile to the stored bits on the first run too, so the first and second runs of a film agree.
+- **Trackers** work in doubles and agree with upstream to about five digits.
+- **Pieces** are written under a temporary name and then renamed.
 
 ## Tests
 
-`./velashot test film host published`, then `videoin videoincolor capture mediacopy`, then `encode exr gpu picture preview`. The launcher runs 6 tests at the same time. `VELASHOT_TEST_JOBS` changes that.
+`./velashot test host film published`, then `capture capturescout capturegolden capturepick videoin videoincolor mediacopy`, then `mediaexr mediafolder mediacache mediamaterial mediaplane mediasurface mediacylinder mediarecovery`, then `encode exr gpu picture preview previewcamera viewer`. The launcher runs 6 tests at the same time. `VELASHOT_TEST_JOBS` changes that.
 
 ## Checked
 
@@ -170,6 +331,10 @@ Load a movie in `setup` with `videoin.load` and draw it in the painter. A film t
 - All eleven formats, with ffprobe: codec, frame count, duration and color tags.
 - An interrupted movie that `--resume` finished: Copper Relay, 40 frames at 1280×720, stopped after 16. The file has the same bytes as one that nobody stopped. `tests/capture.py` repeats this with ProRes, whose files differ only in the time they were made.
 - Movies as input: 13 clips that ffmpeg made with different color tags, against formulas in Python. The mean error is at most 0.00024. Numbered H.264, HEVC and ProRes clips at 59.94 frames per second, read in order, at random and backwards.
+- `--pick` against pictures of `tracewide` and `trace`: the light in the report is within 3 % of the light in the picture, for all kinds of lamps, a dome, a glowing panel and a plain scene.
+- `--scout` on the bowl of Celadon gives the frames that Bloodshot publishes: fastest at 46 and tightest at 92, or 52 and 98 with a later lift.
+- `host.crew` gives the same bits as a plain loop with 1, 4, 10 and 64 workers. A pass of 498 ms at 1080p took 156 ms with 4 workers and about 80 ms with 10.
+- Trackers on moving pictures with known motion: at most 0.10 px off for a plane, 0.38 px for a surface, 0.05 px for a cylinder and 0.06 px after a loss.
 - **Not checked by ear or hand:** audible sound in the preview, and mouse and keys in a real window. The tests feed the same events into the window code, and a silent track drove the audio clock.
 
 ## Requests
@@ -186,10 +351,11 @@ A feature that shows in none of them, such as a new meaning for the first 12 mat
 
 ### Others
 
+- `celadon.vel`: mark the rim, so that `--scout` works on it. In `paint`, after the camera is known: `film.subject("Rim", cam, c, points)` with (∓1.051, 1.275, 0) and (0, 1.275, ∓1.051).
 - `packages/canvas`: `canvas.fill` on a plate, whose word 4 is 4, writes a wrong pattern. It should paint an opaque color.
-- `commands`: `--around`, `--pad`, `--params-json`, `--dump-layout` and `--scout`. `verify`: fingerprints of stills.
 - `packages/meshio`: decode its `encoded` pictures with `picture.decode`. Use `Color` for base color and emission, and `Data` for the rest.
-- `ARCHITECTURE.md`: add `gpu`, `encode`, `exr`, `picture`, `preview`, `videoin`, `capture`, `capturepng`, `mediacopy` and `mediavelvet` to the package table.
+- `ARCHITECTURE.md`: add these to the package table: `viewer`, `viewerfile`, `viewerglb`, `videoin`, `capture`, `capturepng`, `capturescout`, `capturegolden`, `capturepick`, `mediacopy`, `mediavelvet`, `mediaexr`, `mediafile`, `mediafolder`, `mediacache`, `mediamaterial`, `mediaplane`, `mediasurface`, `mediacylinder`, `mediarecovery`.
+- For the agents of `project` and its documents: `mediafolder`, `picture.jpeg`, `picture.profile709` and `encode.piece` are the parts of `project_os_mac.m` and `avwriter_piece_mac.m` that they need.
 
 ## Language gaps
 
@@ -197,3 +363,8 @@ A feature that shows in none of them, such as a new meaning for the first 12 mat
 - **An extern cannot return words.** `extern fn words() -> u64[]` gives `[extern_type] external calls may return u64, i64, an owned string, u8[], Result, Result<u64> or nothing`. The caller makes the array and passes it as `mut`.
 - **A Result cannot hold a buffer.** `Result<u64[]>` gives `[result_type] a Result can carry text, a Blob, a number, a bool, an enum or a struct`. A decoder needs one call for the size and one to fill the buffer.
 - **C code that uses `vx_ok` or `vx_error`** links only into programs that use results themselves. Otherwise the linker reports `Undefined symbols: "_vx_ok"`. Inputs that every program links have to avoid both.
+- **Arguments.** `arg(i)` gives `""` for an empty argument and for one that is missing. `host.args()` counts them.
+- **Results of a call** have no fields and no index: `f(x).width` and `f(x)[0]` need a name first.
+- **`push` into a row of `vectors`** does not compile. A function with a `mut v: vector` parameter does it.
+- **`Blob` in an enum** is not allowed, so an answer that is either bytes or text needs two functions.
+- **Packages behind a symbolic link** are not found, so a stage for tests has to copy them.

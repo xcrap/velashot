@@ -1,0 +1,1100 @@
+// The air of a plume with the choices of `pyro.SOLVER`: an open box, a multigrid
+// pressure solve, flow maps, reflection, curl noise, hot combustion, dust that
+// sinks and solids that move. `pyro.fire` and `pyro.dust` ask for them.
+//
+//   movers = vector()
+//   pyroair.mover(mut movers, pose, half, speed, spin, 0.8)
+//   f = pyroair.start(p, jets, bed, movers)
+//   pyroair.advance(mut f, 1.2)
+//   open = pyroflare.refine(f, tiles, 1.2, 4)
+//
+// Upstream runs this solver on the GPU only and its CPU path refuses these
+// plumes, so the scheme comes from its shaders: pathtrace_aether_sim.metal.inc,
+// pathtrace_aether_sim_flow.metal.inc and pathtrace_aether_pyro.metal.inc, in the
+// order of pathtrace_aether_mac.m and pathtrace_aether_pyro.h.
+//
+// The state is one of `pyrofire` with more words behind it, so `pyroflame` reads
+// it too. Flow maps keep 480 more bytes a cell and no checkpoints: a jump back
+// starts again from the beginning. Everything runs on one core.
+//
+// Give the box sides that come to multiples of 8 cells when you use `multigrid`.
+// Sides are multiples of 4, and with 28 or 36 the coarser grids get an odd side
+// and the plume leans by several cells. Upstream does the same.
+//
+// Methods: flow maps (Sun et al. 2025), advection with reflection (Zehnder et al.
+// 2018), a V-cycle on four grids.
+import mesh
+import num
+import pyro
+import pyrobed
+import pyrofire
+import pyroflame
+import pyronoise
+import pyrotile
+import vec
+
+// A solid box that moves: three axes, center, half size, speed, turning in
+// radians per second and the age at which it stands there.
+const AXES = 0
+const CENTER = 9
+const HALF = 12
+const SPEED = 15
+const SPIN = 18
+const WHEN = 21
+const MOVER = 22
+const MOST_MOVERS = 16
+
+// Fields behind the state, in multiples of the number of cells. The first ones
+// are the work space of the reflection.
+const EARLY = 0
+const HALFWAY = 4
+const FLOWS = 8
+const GASES = 16
+const GAS_GAIN = 24
+const FLOW_GAIN = 40
+const LONG_A = 56
+const LONG_B = 62
+const MAPS = 68
+
+const LEVELS = 4
+const DAMP = 0.8
+const LONG = 144
+
+fn problem(p: u64[]) -> string {
+    issue = pyro.problem(p)
+    if issue != "" { return issue }
+    flags = p[pyro.SOLVER]
+    if flags > 4095 { return "a plume has unknown solver flags" }
+    if flags & (pyro.coupled | pyro.vapor | pyro.impact) > 0 { return "coupled, vapor and impact belong to the light transport of the renderer" }
+    if p[pyro.RENDER] == u64(pyro.Render.SingleScatter) && flags & (pyro.billowing | pyro.wavelets | pyro.steamOnly) > 0 { return "billowing, wavelets and steamOnly need a render other than SingleScatter" }
+    detail = fromBits(p[pyro.CURL])
+    if !(detail >= 0.0 && detail <= 3.0) { return "the curl detail of a plume must be from 0 to 3" }
+    if detail > 0.0 && flags & (pyro.billowing | pyro.wavelets) == 0 { return "curl detail needs billowing or wavelets" }
+    return ""
+}
+
+// Add a box that moves and turns at a steady rate, up to 16. `half` is measured
+// along the axes of the pose, which holds at the age `when`.
+fn mover(mut movers: vector, pose: u64[], half: vec.V3, speed: vec.V3, spin: vec.V3, when: f64) {
+    if movers.len >= MOST_MOVERS * MOVER { fail("pyroair: 16 moving boxes are the most") }
+    size = array(3)
+    for i in 0..3 {
+        a = vec.load(pose, i * 3)
+        long = vec.length(a)
+        if !(long > 0.0) || !mesh.finite(long) { fail("pyroair: a moving box needs a pose with three axes") }
+        size[i] = floatBits(long)
+        // The rows of the inverse of a turn are its axes.
+        vec.append(mut movers, vec.mul(a, 1.0 / long))
+    }
+    vec.append(mut movers, vec.load(pose, 9))
+    vec.append(mut movers, vec.scale(half, vec.load(size, 0)))
+    vec.append(mut movers, speed)
+    vec.append(mut movers, spin)
+    push(mut movers, floatBits(num.max(0.0, when)))
+}
+
+fn start(p: u64[], jets: vector, bed: u64[], movers: vector) -> u64[] {
+    issue = problem(p)
+    if issue != "" { fail("pyroair: " + issue) }
+    if movers.len % MOVER != 0 { fail("pyroair: this is not a list of `mover`") }
+    flags = p[pyro.SOLVER]
+    anchors = 2
+    extra = FLOWS
+    if flags & pyro.flowMap > 0 {
+        anchors = 0
+        extra = MAPS
+    }
+    base = pyrofire.start(p, jets, bed, anchors)
+    n = base[pyrofire.CELLS]
+    f = array(base.len + n * extra + movers.len + n * 4)
+    for i in 0..base.len { f[i] = base[i] }
+    f[pyrofire.FLAGS] = flags
+    f[pyrofire.EXTRA] = base.len
+    f[pyrofire.MOVERS] = movers.len / MOVER
+    f[pyrofire.MOVERS_AT] = base.len + n * extra
+    for i in 0..movers.len { f[f[pyrofire.MOVERS_AT] + i] = movers[i] }
+    return move f
+}
+
+// Make a mesh a solid that moves from the pose `open` to `close` in `shutter`
+// seconds. As upstream, it stays halfway and only its speed reaches the air.
+fn drag(mut f: u64[], m: u64[], open: u64[], close: u64[], shutter: f64) {
+    if f[pyrofire.TICK] > 0 { fail("pyroair: add solids before the first step") }
+    f[pyrofire.DRAGGED] = f[pyrofire.MOVERS_AT] + f[pyrofire.MOVERS] * MOVER
+    low = vec.load(f, pyrofire.LOW)
+    pitch = vec.load(f, pyrofire.PITCH)
+    inverse = vec.V3(1.0 / pitch.x, 1.0 / pitch.y, 1.0 / pitch.z)
+    rate = 1.0 / num.max(shutter, num.max(fromBits(f[pyrofire.DT]), 0.0001))
+    corners = array(18)
+    for t in 0..m[1] {
+        for k in 0..3 {
+            q = mesh.position(m, mesh.corner(m, t, k))
+            a = mesh.point(open, q)
+            b = mesh.point(close, q)
+            vec.store(mut corners, k * 3, vec.scale(vec.sub(vec.mul(vec.add(a, b), 0.5), low), inverse))
+            vec.store(mut corners, 9 + k * 3, vec.mul(vec.sub(b, a), rate))
+        }
+        shell(mut f, corners)
+    }
+}
+
+// Sample one triangle finely enough to reach every cell it crosses.
+fn shell(mut f: u64[], c: u64[]) {
+    a = vec.load(c, 0)
+    u = vec.sub(vec.load(c, 3), a)
+    v = vec.sub(vec.load(c, 6), a)
+    if !(vec.length(vec.cross(u, v)) > 0.0) { return }
+    nx = f64(f[pyrofire.NX])
+    ny = f64(f[pyrofire.NY])
+    nz = f64(f[pyrofire.NZ])
+    reach = num.max(vec.length(vec.sub(u, v)), num.max(vec.length(u), vec.length(v)))
+    m = u64(num.clamp(num.ceil(1.76 * reach), 1.0, f64(pyrobed.SAMPLES)))
+    for i in 0..m + 1 {
+        for j in 0..m - i + 1 {
+            s = f64(i) / f64(m)
+            t = f64(j) / f64(m)
+            p = vec.add(a, vec.add(vec.mul(u, s), vec.mul(v, t)))
+            if p.x >= 0.0 && p.y >= 0.0 && p.z >= 0.0 && p.x < nx && p.y < ny && p.z < nz {
+                k = (u64(p.z) * f[pyrofire.NY] + u64(p.y)) * f[pyrofire.NX] + u64(p.x)
+                f[f[pyrofire.SURFACE] + k * 4] = floatBits(1.0)
+                w = vec.add(vec.mul(vec.load(c, 9), 1.0 - s - t), vec.add(vec.mul(vec.load(c, 12), s), vec.mul(vec.load(c, 15), t)))
+                vec.store(mut f, f[pyrofire.DRAGGED] + k * 4, w)
+                f[f[pyrofire.DRAGGED] + k * 4 + 3] = 1
+            }
+        }
+    }
+}
+
+// ---- Reading fields ----
+
+// The first `count` of `size` channels at the point that `pyroflame.aim` chose.
+fn take(f: u64[], at: u64, size: u64, count: u64, s: u64[], mut o: u64[], to: u64) {
+    a = at + s[0] * size
+    dx = s[1] * size
+    dy = s[2] * size
+    b = a + s[3] * size
+    w0 = fromBits(s[4])
+    w1 = fromBits(s[5])
+    w2 = fromBits(s[6])
+    w3 = fromBits(s[7])
+    w4 = fromBits(s[8])
+    w5 = fromBits(s[9])
+    w6 = fromBits(s[10])
+    w7 = fromBits(s[11])
+    for k in 0..count {
+        i = a + k
+        j = b + k
+        o[to + k] = floatBits(w0 * fromBits(f[i]) + w1 * fromBits(f[i + dx]) + w2 * fromBits(f[i + dy]) + w3 * fromBits(f[i + dy + dx]) + w4 * fromBits(f[j]) + w5 * fromBits(f[j + dx]) + w6 * fromBits(f[j + dy]) + w7 * fromBits(f[j + dy + dx]))
+    }
+}
+
+fn outside(p: vec.V3, nx: u64, ny: u64, nz: u64) -> bool {
+    return p.x < -0.5 || p.y < -0.5 || p.z < -0.5 || p.x > f64(nx) - 0.5 || p.y > f64(ny) - 0.5 || p.z > f64(nz) - 0.5
+}
+
+// Keep the wind out of the walls of a closed box, or out of the floor of an open
+// one. `capped` also stops wind that would come down from above.
+fn fence(v: vec.V3, x: u64, y: u64, z: u64, f: u64[], capped: bool) -> vec.V3 {
+    if f[pyrofire.FLAGS] & pyro.openBounds > 0 {
+        if v.y < 0.0 { if y == 0 || capped && y + 1 == f[pyrofire.NY] { return vec.V3(v.x, 0.0, v.z) } }
+        return v
+    }
+    a = v.x
+    b = v.y
+    c = v.z
+    if x == 0 || x + 1 == f[pyrofire.NX] { a = 0.0 }
+    if y == 0 || y + 1 == f[pyrofire.NY] { b = 0.0 }
+    if z == 0 || z + 1 == f[pyrofire.NZ] { c = 0.0 }
+    return vec.V3(a, b, c)
+}
+
+// The lengths of a tick in cells, times `share`.
+fn stride(f: u64[], share: f64) -> vec.V3 {
+    p = vec.load(f, pyrofire.PITCH)
+    k = share * fromBits(f[pyrofire.DT])
+    return vec.V3(k / p.x, k / p.y, k / p.z)
+}
+
+// Where the matter of the cell at `q` was one step before, in the wind at `at`.
+fn donor(f: u64[], at: u64, i: u64, q: vec.V3, k: vec.V3, mut s: u64[], mut o: u64[]) -> vec.V3 {
+    half = vec.sub(q, vec.mul(vec.scale(k, vec.load(f, at + i * 4)), 0.5))
+    pyroflame.aim(f[0], f[1], f[2], half.x, half.y, half.z, mut s)
+    take(f, at, 4, 3, s, mut o, 0)
+    return vec.sub(q, vec.scale(k, vec.load(o, 0)))
+}
+
+// ---- Flow maps ----
+
+// Fields of the maps: k is 0 or 1 for the two of them, half a cycle apart.
+fn field(f: u64[], which: u64) -> u64 {
+    return f[pyrofire.EXTRA] + f[pyrofire.CELLS] * which
+}
+
+// Before a tick: clear the maps on the first one, and keep the state that a
+// cycle starts from.
+fn remember(mut f: u64[], tick: u64) {
+    n = f[pyrofire.CELLS]
+    from = f[pyrofire.STATES + (tick - 1 & 1)]
+    if tick == 1 { for i in field(f, GAS_GAIN)..field(f, MAPS) { f[i] = 0 } }
+    for k in 0..2 {
+        if tick == 1 || tick % 24 == k * 12 {
+            flow = field(f, FLOWS + k * 4)
+            gas = field(f, GASES + k * 4)
+            for i in 0..n * 4 {
+                f[flow + i] = f[from + i]
+                f[gas + i] = f[from + n * pyrofire.GAS + i]
+            }
+        }
+    }
+}
+
+// The wind of the start of the cycle, carried here as a covector, plus all that
+// was added on the way.
+fn pullBack(f: u64[], map: u64, k: u64, c: vec.V3, back: vec.V3, fresh: bool, old: u64, mut s: u64[], mut o: u64[]) {
+    nx = f[0]
+    ny = f[1]
+    nz = f[2]
+    pyroflame.aim(nx, ny, nz, back.x, back.y, back.z, mut s)
+    take(f, field(f, FLOWS + k * 4), 4, 4, s, mut o, 0)
+    wind = vec.load(o, 0)
+    pitch = vec.load(f, pyrofire.PITCH)
+    mx = f64(nx) - 0.5
+    my = f64(ny) - 0.5
+    mz = f64(nz) - 0.5
+    pyroflame.aim(nx, ny, nz, num.min(c.x + 1.0, mx), c.y, c.z, mut s)
+    take(f, map, 3, 3, s, mut o, 4)
+    pyroflame.aim(nx, ny, nz, num.max(c.x - 1.0, -0.5), c.y, c.z, mut s)
+    take(f, map, 3, 3, s, mut o, 7)
+    jx = vec.mul(vec.sub(vec.load(o, 4), vec.load(o, 7)), 0.5 / pitch.x)
+    pyroflame.aim(nx, ny, nz, c.x, num.min(c.y + 1.0, my), c.z, mut s)
+    take(f, map, 3, 3, s, mut o, 4)
+    pyroflame.aim(nx, ny, nz, c.x, num.max(c.y - 1.0, -0.5), c.z, mut s)
+    take(f, map, 3, 3, s, mut o, 7)
+    jy = vec.mul(vec.sub(vec.load(o, 4), vec.load(o, 7)), 0.5 / pitch.y)
+    pyroflame.aim(nx, ny, nz, c.x, c.y, num.min(c.z + 1.0, mz), mut s)
+    take(f, map, 3, 3, s, mut o, 4)
+    pyroflame.aim(nx, ny, nz, c.x, c.y, num.max(c.z - 1.0, -0.5), mut s)
+    take(f, map, 3, 3, s, mut o, 7)
+    jz = vec.mul(vec.sub(vec.load(o, 4), vec.load(o, 7)), 0.5 / pitch.z)
+    jx = vec.V3(jx.x + 1.0, jx.y, jx.z)
+    jy = vec.V3(jy.x, jy.y + 1.0, jy.z)
+    jz = vec.V3(jz.x, jz.y, jz.z + 1.0)
+    det = vec.dot(jx, vec.cross(jy, jz))
+    if det > 0.28 && det < 3.5 && !fresh { wind = vec.add(vec.mul(wind, 0.18), vec.mul(vec.V3(vec.dot(jx, wind), vec.dot(jy, wind), vec.dot(jz, wind)), 0.82)) }
+    heat = fromBits(o[3])
+    if !fresh {
+        pyroflame.aim(nx, ny, nz, c.x, c.y, c.z, mut s)
+        take(f, field(f, FLOW_GAIN + k * 8 + old * 4), 4, 4, s, mut o, 4)
+        wind = vec.add(wind, vec.load(o, 4))
+        heat = heat + fromBits(o[7])
+    }
+    vec.store(mut o, 0, wind)
+    o[3] = floatBits(num.max(0.0, heat))
+}
+
+// The guess for the wind and the gas from two maps back to the start of their
+// cycles. It replaces `pyrofire.predict`.
+fn trace(mut f: u64[], tick: u64) {
+    nx = f[pyrofire.NX]
+    ny = f[pyrofire.NY]
+    nz = f[pyrofire.NZ]
+    n = f[pyrofire.CELLS]
+    a = f[pyrofire.STATES + (tick - 1 & 1)]
+    b = f[pyrofire.STATES + (tick & 1)]
+    gas = a + n * pyrofire.GAS
+    scratch = f[pyrofire.SCRATCH]
+    guess = scratch + n * pyrofire.GUESS
+    mixed = scratch + n * pyrofire.MIXED
+    spin = scratch + n * pyrofire.SPIN
+    motion = scratch + n * pyrofire.MOTION
+    pitch = vec.load(f, pyrofire.PITCH)
+    unit = vec.V3(1.0 / pitch.x, 1.0 / pitch.y, 1.0 / pitch.z)
+    k = stride(f, 1.0)
+    open = f[pyrofire.FLAGS] & pyro.openBounds > 0
+    sealed = f[pyrofire.FLAGS] & (pyro.advectReflect | pyro.combustion) > 0
+    old = tick - 1 & 1
+    phase = tick % 24
+    w = 0.5 - 0.5 * num.cos(f64(phase) * num.tau() / 24.0)
+    long = tick % LONG
+    mx = f64(nx) - 0.5
+    my = f64(ny) - 0.5
+    mz = f64(nz) - 0.5
+    s = array(pyroflame.STENCIL)
+    o = array(12)
+    e = array(16)
+    for z in 0..nz { for y in 0..ny { for x in 0..nx {
+        i = (z * ny + y) * nx + x
+        q = vec.V3(f64(x), f64(y), f64(z))
+        c = donor(f, a, i, q, k, mut s, mut o)
+        vec.store(mut f, motion + i * 4, c)
+        f[motion + i * 4 + 3] = 0
+        out = open && outside(c, nx, ny, nz)
+        c = vec.V3(num.clamp(c.x, -0.5, mx), num.clamp(c.y, -0.5, my), num.clamp(c.z, -0.5, mz))
+        if out {
+            for j in 0..3 {
+                f[b + n * pyrofire.MAP + i * 3 + j] = 0
+                f[b + n * pyrofire.MAP2 + i * 3 + j] = 0
+                f[field(f, LONG_A + (tick & 1) * 3) + i * 3 + j] = 0
+                f[field(f, LONG_B + (tick & 1) * 3) + i * 3 + j] = 0
+                f[guess + i * 4 + j] = 0
+                if !sealed { f[guess + i * 4 + j] = f[a + i * 4 + j] }
+            }
+            f[guess + i * 4 + 3] = 0
+            for j in 0..4 { f[mixed + i * 4 + j] = 0 }
+        } else {
+            way = vec.scale(vec.sub(c, q), pitch)
+            pyroflame.aim(nx, ny, nz, c.x, c.y, c.z, mut s)
+            take(f, a, 4, 4, s, mut e, 0)
+            take(f, gas, 4, 4, s, mut e, 4)
+            // The short maps, reset once in 24 ticks, 12 ticks apart.
+            rA = way
+            if phase != 0 {
+                take(f, a + n * pyrofire.MAP, 3, 3, s, mut o, 0)
+                rA = vec.add(way, vec.load(o, 0))
+            }
+            rB = way
+            if phase != 12 {
+                take(f, a + n * pyrofire.MAP2, 3, 3, s, mut o, 0)
+                rB = vec.add(way, vec.load(o, 0))
+            }
+            // The long ones for the noise, once in 144 ticks.
+            lA = way
+            if long != 0 {
+                take(f, field(f, LONG_A + old * 3), 3, 3, s, mut o, 0)
+                lA = vec.add(way, vec.load(o, 0))
+            }
+            lB = way
+            if long != LONG / 2 {
+                take(f, field(f, LONG_B + old * 3), 3, 3, s, mut o, 0)
+                lB = vec.add(way, vec.load(o, 0))
+            }
+            vec.store(mut f, field(f, LONG_A + (tick & 1) * 3) + i * 3, lA)
+            vec.store(mut f, field(f, LONG_B + (tick & 1) * 3) + i * 3, lB)
+            vec.store(mut f, b + n * pyrofire.MAP + i * 3, rA)
+            vec.store(mut f, b + n * pyrofire.MAP2 + i * 3, rB)
+            for j in 8..16 { e[j] = 0 }
+            if phase != 0 { take(f, field(f, GAS_GAIN + old * 4), 4, 4, s, mut e, 8) }
+            if phase != 12 { take(f, field(f, GAS_GAIN + 8 + old * 4), 4, 4, s, mut e, 12) }
+            backA = vec.add(q, vec.scale(rA, unit))
+            backB = vec.add(q, vec.scale(rB, unit))
+            pyroflame.aim(nx, ny, nz, backA.x, backA.y, backA.z, mut s)
+            take(f, field(f, GASES), 4, 4, s, mut o, 0)
+            pyroflame.aim(nx, ny, nz, backB.x, backB.y, backB.z, mut s)
+            take(f, field(f, GASES + 4), 4, 4, s, mut o, 4)
+            for j in 0..4 {
+                gA = num.max(0.0, fromBits(o[j]) + fromBits(e[8 + j]))
+                gB = num.max(0.0, fromBits(o[4 + j]) + fromBits(e[12 + j]))
+                g = fromBits(e[4 + j])
+                f[mixed + i * 4 + j] = floatBits(g + (gB + (gA - gB) * w - g) * 0.86)
+            }
+            pullBack(f, a + n * pyrofire.MAP, 0, c, backA, phase == 0, old, mut s, mut o)
+            uA = vec.load(o, 0)
+            hA = fromBits(o[3])
+            pullBack(f, a + n * pyrofire.MAP2, 1, c, backB, phase == 12, old, mut s, mut o)
+            uB = vec.load(o, 0)
+            hB = fromBits(o[3])
+            u = vec.add(uB, vec.mul(vec.sub(uA, uB), w))
+            plain = vec.load(e, 0)
+            most = vec.length(plain) * 1.45 + 0.5
+            fast = vec.length(u)
+            if fast > num.max(most, 2.0) { u = vec.mul(u, most / fast) }
+            vec.store(mut f, guess + i * 4, vec.add(plain, vec.mul(vec.sub(u, plain), 0.78)))
+            heat = fromBits(e[3])
+            f[guess + i * 4 + 3] = floatBits(heat + (hB + (hA - hB) * w - heat) * 0.78)
+        }
+        // The curl of the wind.
+        l = a + i * 4
+        r = l
+        d = l
+        h = l
+        t = l
+        g0 = l
+        if x > 0 { l = l - 4 }
+        if x + 1 < nx { r = r + 4 }
+        if y > 0 { d = d - nx * 4 }
+        if y + 1 < ny { h = h + nx * 4 }
+        if z > 0 { t = t - nx * ny * 4 }
+        if z + 1 < nz { g0 = g0 + nx * ny * 4 }
+        ax = 0.5 * (fromBits(f[h + 2]) - fromBits(f[d + 2]) - (fromBits(f[g0 + 1]) - fromBits(f[t + 1])))
+        ay = 0.5 * (fromBits(f[g0]) - fromBits(f[t]) - (fromBits(f[r + 2]) - fromBits(f[l + 2])))
+        az = 0.5 * (fromBits(f[r + 1]) - fromBits(f[l + 1]) - (fromBits(f[h]) - fromBits(f[d])))
+        vec.store(mut f, spin + i * 4, vec.V3(ax, ay, az))
+        f[spin + i * 4 + 3] = floatBits(sqrt(ax * ax + ay * ay + az * az))
+    } } }
+}
+
+// After a tick: add what it changed to the maps.
+fn collect(mut f: u64[], tick: u64) {
+    nx = f[pyrofire.NX]
+    ny = f[pyrofire.NY]
+    nz = f[pyrofire.NZ]
+    n = f[pyrofire.CELLS]
+    a = f[pyrofire.STATES + (tick - 1 & 1)]
+    b = f[pyrofire.STATES + (tick & 1)]
+    guess = f[pyrofire.SCRATCH] + n * pyrofire.GUESS
+    mixed = f[pyrofire.SCRATCH] + n * pyrofire.MIXED
+    gas = b + n * pyrofire.GAS
+    old = tick - 1 & 1
+    phase = tick % 24
+    k = stride(f, 1.0)
+    s = array(pyroflame.STENCIL)
+    o = array(4)
+    for z in 0..nz { for y in 0..ny { for x in 0..nx {
+        i = (z * ny + y) * nx + x
+        c = donor(f, a, i, vec.V3(f64(x), f64(y), f64(z)), k, mut s, mut o)
+        pyroflame.aim(nx, ny, nz, c.x, c.y, c.z, mut s)
+        for m in 0..4 {
+            // Gas of both maps, then wind of both.
+            at = field(f, GAS_GAIN + m * 8)
+            for j in 0..4 { o[j] = 0 }
+            if phase != (m & 1) * 12 { take(f, at + old * 4 * n, 4, 4, s, mut o, 0) }
+            to = at + (tick & 1) * 4 * n + i * 4
+            for j in 0..4 {
+                more = fromBits(f[gas + i * 4 + j]) - fromBits(f[mixed + i * 4 + j])
+                if m > 1 { more = fromBits(f[b + i * 4 + j]) - fromBits(f[guess + i * 4 + j]) }
+                f[to + j] = floatBits(fromBits(o[j]) + more)
+            }
+        }
+    } } }
+}
+
+// ---- Reflection ----
+
+// Half a tick of the wind `from` in the wind `along`, with the error corrected.
+fn carry(mut f: u64[], from: u64, along: u64, first: u64, to: u64, solid: u64[]) {
+    nx = f[pyrofire.NX]
+    ny = f[pyrofire.NY]
+    nz = f[pyrofire.NZ]
+    open = f[pyrofire.FLAGS] & pyro.openBounds > 0
+    k = stride(f, 0.5)
+    s = array(pyroflame.STENCIL)
+    o = array(4)
+    e = array(4)
+    for z in 0..nz { for y in 0..ny { for x in 0..nx {
+        i = (z * ny + y) * nx + x
+        for j in 0..4 { e[j] = 0 }
+        if solid[i] == 0 {
+            c = donor(f, along, i, vec.V3(f64(x), f64(y), f64(z)), k, mut s, mut o)
+            if !(open && outside(c, nx, ny, nz)) {
+                pyroflame.aim(nx, ny, nz, c.x, c.y, c.z, mut s)
+                take(f, from, 4, 4, s, mut e, 0)
+            }
+            vec.store(mut e, 0, fence(vec.load(e, 0), x, y, z, f, true))
+        }
+        for j in 0..4 { f[first + i * 4 + j] = e[j] }
+    } } }
+    for z in 0..nz { for y in 0..ny { for x in 0..nx {
+        i = (z * ny + y) * nx + x
+        for j in 0..4 { e[j] = f[first + i * 4 + j] }
+        if solid[i] == 0 {
+            q = vec.V3(f64(x), f64(y), f64(z))
+            c = donor(f, along, i, q, k, mut s, mut o)
+            if !outside(c, nx, ny, nz) {
+                p = vec.add(q, vec.mul(vec.scale(k, vec.load(f, along + i * 4)), 0.5))
+                pyroflame.aim(nx, ny, nz, p.x, p.y, p.z, mut s)
+                take(f, along, 4, 3, s, mut o, 0)
+                home = vec.add(q, vec.scale(k, vec.load(o, 0)))
+                if !outside(home, nx, ny, nz) {
+                    pyroflame.aim(nx, ny, nz, home.x, home.y, home.z, mut s)
+                    take(f, first, 4, 4, s, mut o, 0)
+                    // The cells that gave this wind bound the correction.
+                    pyroflame.aim(nx, ny, nz, c.x, c.y, c.z, mut s)
+                    for j in 0..4 {
+                        v = fromBits(e[j]) + 0.5 * (fromBits(f[from + i * 4 + j]) - fromBits(o[j]))
+                        low = 1.0e300
+                        high = -1.0e300
+                        for m in 0..8 {
+                            t = fromBits(f[from + (s[0] + (m & 1) * s[1] + (m >> 1 & 1) * s[2] + (m >> 2) * s[3]) * 4 + j])
+                            if t < low { low = t }
+                            if t > high { high = t }
+                        }
+                        e[j] = floatBits(num.clamp(v, low, high))
+                    }
+                    vec.store(mut e, 0, fence(vec.load(e, 0), x, y, z, f, true))
+                }
+            }
+        }
+        for j in 0..4 { f[to + i * 4 + j] = e[j] }
+    } } }
+}
+
+// Two halves of a tick: carry, take the pressure out, reflect the wind on what
+// that took and carry again. The result replaces the guess for the wind.
+fn mirror(mut f: u64[], tick: u64, solid: u64[], mut g: f64[], tags: u64[], sizes: u64[]) {
+    nx = f[pyrofire.NX]
+    ny = f[pyrofire.NY]
+    nz = f[pyrofire.NZ]
+    n = f[pyrofire.CELLS]
+    wind = f[pyrofire.STATES + (tick - 1 & 1)]
+    early = field(f, EARLY)
+    halfway = field(f, HALFWAY)
+    motion = f[pyrofire.SCRATCH] + n * pyrofire.MOTION
+    guess = f[pyrofire.SCRATCH] + n * pyrofire.GUESS
+    carry(mut f, wind, wind, early, halfway, solid)
+    pressure(mut f, tick, halfway, early, true, solid, mut g, tags, sizes)
+    open = f[pyrofire.FLAGS] & pyro.openBounds > 0
+    most = num.max(12.0, 2.2 * pyrofire.get(f, pyro.BURST))
+    for z in 0..nz { for y in 0..ny { for x in 0..nx {
+        i = (z * ny + y) * nx + x
+        for j in 0..4 { f[motion + i * 4 + j] = 0 }
+        if solid[i] == 0 {
+            p = vec.load(f, early + i * 4)
+            a = vec.load(f, halfway + i * 4)
+            v = vec.sub(vec.mul(p, 2.0), a)
+            if open && (x < 2 || y < 2 || z < 2 || x + 2 >= nx || y + 2 >= ny || z + 2 >= nz) { v = p }
+            limit = num.min(most, sqrt(num.max(vec.dot(a, a), vec.dot(p, p))) + 0.15)
+            fast = vec.length(v)
+            if fast > limit { v = vec.mul(v, limit / fast) }
+            vec.store(mut f, motion + i * 4, fence(v, x, y, z, f, true))
+            f[motion + i * 4 + 3] = floatBits(num.max(0.0, fromBits(f[early + i * 4 + 3])))
+        }
+    } } }
+    carry(mut f, motion, early, halfway, guess, solid)
+}
+
+// ---- Forces ----
+
+// Curl noise of a size that follows the source. With `steamOnly`, cold vapor also
+// hugs the ground and spreads.
+fn stir(mut f: u64[], tick: u64, solid: u64[]) {
+    nx = f[pyrofire.NX]
+    ny = f[pyrofire.NY]
+    nz = f[pyrofire.NZ]
+    n = f[pyrofire.CELLS]
+    dt = fromBits(f[pyrofire.DT])
+    motion = f[pyrofire.SCRATCH] + n * pyrofire.MOTION
+    gas = f[pyrofire.STATES + (tick & 1)] + n * pyrofire.GAS
+    low = vec.load(f, pyrofire.LOW)
+    pitch = vec.load(f, pyrofire.PITCH)
+    base = pyrofire.vector3(f, pyro.BASE)
+    radius = pyrofire.get(f, pyro.RADIUS)
+    rough = pyrofire.get(f, pyro.TURBULENCE)
+    steam = f[pyrofire.FLAGS] & pyro.steamOnly > 0
+    often = 1.45 / num.max(radius * 2.0, 0.25)
+    wide = num.max(radius, 0.25)
+    age = f64(tick) * dt
+    for z in 0..nz { for y in 0..ny { for x in 0..nx {
+        i = (z * ny + y) * nx + x
+        at = motion + i * 4
+        if solid[i] > 0 { for j in 0..4 { f[at + j] = 0 } } else {
+            v = vec.load(f, at)
+            smoke = fromBits(f[gas + i * 4 + 1])
+            hot = fromBits(f[gas + i * 4 + 2])
+            rho = smoke + hot
+            if rho > 0.004 {
+                p = vec.V3(low.x + (f64(x) + 0.5) * pitch.x, low.y + (f64(y) + 0.5) * pitch.y, low.z + (f64(z) + 0.5) * pitch.z)
+                c = pyrotile.curl(vec.V3(p.x * often, p.y * often - age * 0.65, p.z * often))
+                mask = pyronoise.smooth(0.01, 0.28, rho) * (1.25 - 0.55 * pyronoise.smooth(0.55, 1.4, rho))
+                v = vec.add(v, vec.mul(c, dt * rough * radius * 6.8 * mask))
+                if steam {
+                    heat = fromBits(f[at + 3])
+                    hug = pyronoise.smooth(0.04, 0.24, smoke) * (1.0 - pyronoise.smooth(0.18, 0.65, hot)) * (1.0 - pyronoise.smooth(0.30 * wide, 1.75 * wide, num.max(p.y, 0.0)))
+                    vy = v.y - dt * hug * (0.68 * 8.82 * num.min(1.139, heat) + 0.18 + 3.4 * num.max(v.y, 0.0))
+                    rx = p.x - base.x
+                    rz = p.z - base.z
+                    far = sqrt(rx * rx + rz * rz)
+                    if far > 0.001 {
+                        rx = rx / far
+                        rz = rz / far
+                    } else {
+                        rx = 0.0
+                        rz = 0.0
+                    }
+                    l = gas + i * 4 + 1
+                    r = l
+                    q = l
+                    d = l
+                    if x > 0 { l = l - 4 }
+                    if x + 1 < nx { r = r + 4 }
+                    if z > 0 { q = q - nx * ny * 4 }
+                    if z + 1 < nz { d = d + nx * ny * 4 }
+                    gx = fromBits(f[r]) - fromBits(f[l])
+                    gz = fromBits(f[d]) - fromBits(f[q])
+                    v = vec.V3(v.x + dt * hug * (0.28 * rx - 0.55 * gx + 0.95 * (0.31 - v.x)), vy, v.z + dt * hug * (0.28 * rz - 0.55 * gz + 0.95 * (-0.09 - v.z)))
+                }
+            }
+            vec.store(mut f, at, fence(v, x, y, z, f, false))
+        }
+    } } }
+}
+
+// Heavy grains sink at their own speed and rest on the floor and on ledges.
+fn settle(mut f: u64[], tick: u64, solid: u64[]) {
+    nx = f[pyrofire.NX]
+    ny = f[pyrofire.NY]
+    nz = f[pyrofire.NZ]
+    n = f[pyrofire.CELLS]
+    speed = pyrofire.get(f, pyro.SETTLING)
+    dt = fromBits(f[pyrofire.DT])
+    cells = speed * dt / fromBits(f[pyrofire.PITCH + 1])
+    share = num.clamp01(cells)
+    motion = f[pyrofire.SCRATCH] + n * pyrofire.MOTION
+    gas = f[pyrofire.STATES + (tick & 1)] + n * pyrofire.GAS
+    open = f[pyrofire.FLAGS] & pyro.openBounds > 0
+    top = f64(ny)
+    line = array(ny)
+    for z in 0..nz { for x in 0..nx {
+        for y in 0..ny { line[y] = f[gas + ((z * ny + y) * nx + x) * 4 + 1] }
+        for y in 0..ny {
+            i = (z * ny + y) * nx + x
+            if solid[i] > 0 {
+                for j in 0..4 {
+                    f[gas + i * 4 + j] = 0
+                    f[motion + i * 4 + j] = 0
+                }
+            } else {
+                here = fromBits(line[y])
+                left = 0.0
+                above = false
+                if y + 1 < ny { above = solid[i + nx] > 0 }
+                from = f64(y) + cells
+                if above { left = here * (1.0 - share) } else if from + 0.5 <= top {
+                    if from > top - 1.0 { from = top - 1.0 }
+                    j = u64(from)
+                    t = from - f64(j)
+                    left = fromBits(line[j])
+                    if t > 0.0 { left = left + (fromBits(line[j + 1]) - left) * t }
+                } else if !open { left = fromBits(line[ny - 1]) * num.clamp01(1.0 - (from + 0.5 - top)) }
+                rests = y == 0
+                if y > 0 { rests = solid[i - nx] > 0 }
+                if rests { left = num.min(6.0, left + here * share * 0.65) }
+                left = num.max(0.0, left)
+                f[gas + i * 4 + 1] = floatBits(left)
+                v = vec.load(f, motion + i * 4)
+                v = vec.V3(v.x, v.y - dt * num.min(speed * 1.4, 8.0) * num.clamp01(left * 0.35), v.z)
+                vec.store(mut f, motion + i * 4, fence(v, x, y, z, f, true))
+            }
+        }
+    } }
+}
+
+fn swung(v: vec.V3, turn: vec.V3) -> vec.V3 {
+    angle = vec.length(turn)
+    if angle < 0.000001 { return v }
+    k = vec.mul(turn, 1.0 / angle)
+    c = num.cos(angle)
+    return vec.add(vec.add(vec.mul(v, c), vec.mul(vec.cross(k, v), num.sin(angle))), vec.mul(k, vec.dot(k, v) * (1.0 - c)))
+}
+
+fn slowed(v: vec.V3) -> vec.V3 {
+    fast = vec.length(v)
+    if fast > 25.0 { return vec.mul(v, 25.0 / fast) }
+    return v
+}
+
+// Put the moving solids where they are at this tick, with their own speed in the
+// cells they fill and some of it in the cells next to them.
+fn shove(mut f: u64[], tick: u64, still: u64[], mut solid: u64[]) {
+    nx = f[pyrofire.NX]
+    ny = f[pyrofire.NY]
+    n = f[pyrofire.CELLS]
+    motion = f[pyrofire.SCRATCH] + n * pyrofire.MOTION
+    gas = f[pyrofire.STATES + (tick & 1)] + n * pyrofire.GAS
+    low = vec.load(f, pyrofire.LOW)
+    pitch = vec.load(f, pyrofire.PITCH)
+    cell = num.max(pitch.x, num.max(pitch.y, pitch.z))
+    age = f64(tick) * fromBits(f[pyrofire.DT])
+    dragged = f[pyrofire.DRAGGED]
+    count = f[pyrofire.MOVERS]
+    now = array(count * 6 + 1)
+    for m in 0..count {
+        r = f[pyrofire.MOVERS_AT] + m * MOVER
+        t = age - fromBits(f[r + WHEN])
+        vec.store(mut now, m * 6, vec.add(vec.load(f, r + CENTER), vec.mul(vec.load(f, r + SPEED), t)))
+        vec.store(mut now, m * 6 + 3, vec.mul(vec.load(f, r + SPIN), 0.0 - t))
+    }
+    for i in 0..n {
+        solid[i] = still[i]
+        hit = false
+        v = vec.V3(0.0, 0.0, 0.0)
+        near = 0.0
+        halo = v
+        if dragged > 0 {
+            if f[dragged + i * 4 + 3] > 0 {
+                hit = true
+                v = vec.load(f, dragged + i * 4)
+            }
+        }
+        // A cell of a still solid stays one, unless a mesh moves too.
+        if still[i] == 0 || dragged > 0 {
+            p = vec.add(low, vec.scale(pitch, vec.V3(f64(i % nx) + 0.5, f64(i / nx % ny) + 0.5, f64(i / (nx * ny)) + 0.5)))
+            for m in 0..count {
+                r = f[pyrofire.MOVERS_AT] + m * MOVER
+                arm = vec.sub(p, vec.load(now, m * 6))
+                q = swung(arm, vec.load(now, m * 6 + 3))
+                half = vec.load(f, r + HALF)
+                ox = num.max(0.0, num.abs(vec.dot(vec.load(f, r), q)) - half.x)
+                oy = num.max(0.0, num.abs(vec.dot(vec.load(f, r + 3), q)) - half.y)
+                oz = num.max(0.0, num.abs(vec.dot(vec.load(f, r + 6), q)) - half.z)
+                d = ox * ox + oy * oy + oz * oz
+                if d < cell * cell * 2.25 {
+                    pace = vec.add(vec.load(f, r + SPEED), vec.cross(vec.load(f, r + SPIN), arm))
+                    if d <= 0.0 {
+                        hit = true
+                        v = pace
+                    } else if !hit {
+                        w = 1.0 - sqrt(d) / (1.5 * cell)
+                        if w > near {
+                            near = w
+                            halo = pace
+                        }
+                    }
+                }
+            }
+        }
+        at = motion + i * 4
+        if hit || still[i] > 0 {
+            solid[i] = 1
+            for j in 0..4 { f[gas + i * 4 + j] = 0 }
+            f[at + 3] = 0
+            vec.store(mut f, at, slowed(v))
+        } else if near > 0.0 {
+            u = vec.load(f, at)
+            vec.store(mut f, at, vec.add(u, vec.mul(vec.sub(slowed(halo), u), 0.35 * near)))
+        }
+    }
+}
+
+// ---- Pressure ----
+
+// Sizes of the grids, four words each: cells along x, y and z, and where the grid
+// starts. Word 16 is the total.
+fn grids(f: u64[]) -> u64[] {
+    s = array(LEVELS * 4 + 1)
+    nx = f[pyrofire.NX]
+    ny = f[pyrofire.NY]
+    nz = f[pyrofire.NZ]
+    at = 0
+    for l in 0..LEVELS {
+        s[l * 4] = nx
+        s[l * 4 + 1] = ny
+        s[l * 4 + 2] = nz
+        s[l * 4 + 3] = at
+        at = at + nx * ny * nz
+        nx = (nx + 1) / 2
+        ny = (ny + 1) / 2
+        nz = (nz + 1) / 2
+    }
+    s[16] = at
+    return move s
+}
+
+// A coarse cell is solid when five of its eight fine ones are.
+fn coarsen(sizes: u64[], solid: u64[], mut tags: u64[]) {
+    for i in 0..solid.len { tags[i] = solid[i] }
+    for l in 1..LEVELS {
+        nx = sizes[l * 4]
+        ny = sizes[l * 4 + 1]
+        fx = sizes[l * 4 - 4]
+        fy = sizes[l * 4 - 3]
+        fz = sizes[l * 4 - 2]
+        from = sizes[l * 4 - 1]
+        for i in 0..nx * ny * sizes[l * 4 + 2] {
+            sum = 0
+            for k in 0..8 {
+                x = i % nx * 2 + (k & 1)
+                y = i / nx % ny * 2 + (k >> 1 & 1)
+                z = i / (nx * ny) * 2 + (k >> 2)
+                if x >= fx { x = fx - 1 }
+                if y >= fy { y = fy - 1 }
+                if z >= fz { z = fz - 1 }
+                sum = sum + tags[from + (z * fy + y) * fx + x]
+            }
+            tags[sizes[l * 4 + 3] + i] = 0
+            if sum >= 5 { tags[sizes[l * 4 + 3] + i] = 1 }
+        }
+    }
+}
+
+// The sum of the six pressures around cell i, where a solid and the floor give
+// back the own one and open air is zero.
+fn around(g: f64[], p: u64, tags: u64[], nx: u64, ny: u64, nz: u64, at: u64, x: u64, y: u64, z: u64, open: bool) -> f64 {
+    i = at + (z * ny + y) * nx + x
+    v = g[p + i]
+    edge = v
+    if open { edge = 0.0 }
+    sum = 0.0
+    if x > 0 { if tags[i - 1] == 0 { sum = sum + g[p + i - 1] } else { sum = sum + v } } else { sum = sum + edge }
+    if x + 1 < nx { if tags[i + 1] == 0 { sum = sum + g[p + i + 1] } else { sum = sum + v } } else { sum = sum + edge }
+    if y > 0 { if tags[i - nx] == 0 { sum = sum + g[p + i - nx] } else { sum = sum + v } } else { sum = sum + v }
+    if y + 1 < ny { if tags[i + nx] == 0 { sum = sum + g[p + i + nx] } else { sum = sum + v } } else { sum = sum + edge }
+    if z > 0 { if tags[i - nx * ny] == 0 { sum = sum + g[p + i - nx * ny] } else { sum = sum + v } } else { sum = sum + edge }
+    if z + 1 < nz { if tags[i + nx * ny] == 0 { sum = sum + g[p + i + nx * ny] } else { sum = sum + v } } else { sum = sum + edge }
+    return sum
+}
+
+// `g` holds two pressures and the right side of all grids. One damped pass of
+// grid l goes from pressure `from` to the other one.
+fn smooth(sizes: u64[], l: u64, open: bool, tags: u64[], mut g: f64[], from: u64) {
+    nx = sizes[l * 4]
+    ny = sizes[l * 4 + 1]
+    nz = sizes[l * 4 + 2]
+    at = sizes[l * 4 + 3]
+    total = sizes[16]
+    p = from * total
+    q = (1 - from) * total
+    rhs = 2 * total
+    plane = nx * ny
+    for z in 0..nz { for y in 0..ny {
+        row = at + (z * ny + y) * nx
+        inner = y > 0 && y + 1 < ny && z > 0 && z + 1 < nz
+        for x in 0..nx {
+            i = row + x
+            if tags[i] > 0 { g[q + i] = 0.0 } else {
+                v = g[p + i]
+                clear = inner && x > 0 && x + 1 < nx
+                if clear { clear = tags[i - 1] + tags[i + 1] + tags[i - nx] + tags[i + nx] + tags[i - plane] + tags[i + plane] == 0 }
+                sum = 0.0
+                if clear { sum = g[p + i - 1] + g[p + i + 1] + g[p + i - nx] + g[p + i + nx] + g[p + i - plane] + g[p + i + plane] } else { sum = around(g, p, tags, nx, ny, nz, at, x, y, z, open) }
+                g[q + i] = v + ((sum - g[rhs + i]) * 0.16666666666666666 - v) * DAMP
+            }
+        }
+    } }
+}
+
+// What grid l still has wrong becomes the right side of the next one.
+fn restrict(sizes: u64[], l: u64, open: bool, tags: u64[], mut g: f64[]) {
+    fx = sizes[l * 4]
+    fy = sizes[l * 4 + 1]
+    fz = sizes[l * 4 + 2]
+    at = sizes[l * 4 + 3]
+    nx = sizes[l * 4 + 4]
+    ny = sizes[l * 4 + 5]
+    nz = sizes[l * 4 + 6]
+    to = sizes[l * 4 + 7]
+    total = sizes[16]
+    for z in 0..nz { for y in 0..ny { for x in 0..nx {
+        sum = 0.0
+        count = 0.0
+        for k in 0..8 {
+            a = x * 2 + (k & 1)
+            b = y * 2 + (k >> 1 & 1)
+            c = z * 2 + (k >> 2)
+            if a < fx && b < fy && c < fz {
+                i = at + (c * fy + b) * fx + a
+                if tags[i] == 0 {
+                    sum = sum + g[2 * total + i] - (around(g, 0, tags, fx, fy, fz, at, a, b, c, open) - 6.0 * g[i])
+                    count = count + 1.0
+                }
+            }
+        }
+        i = to + (z * ny + y) * nx + x
+        g[2 * total + i] = 0.0
+        if count > 0.0 { g[2 * total + i] = 4.0 * sum / count }
+        g[i] = 0.0
+    } } }
+}
+
+// Add the coarse answer to grid l. The result is in the second pressure.
+fn prolong(sizes: u64[], l: u64, tags: u64[], mut g: f64[]) {
+    nx = sizes[l * 4]
+    ny = sizes[l * 4 + 1]
+    nz = sizes[l * 4 + 2]
+    at = sizes[l * 4 + 3]
+    cx = sizes[l * 4 + 4]
+    cy = sizes[l * 4 + 5]
+    cz = sizes[l * 4 + 6]
+    from = sizes[l * 4 + 7]
+    total = sizes[16]
+    s = array(pyroflame.STENCIL)
+    sx = f64(cx) / f64(nx)
+    sy = f64(cy) / f64(ny)
+    sz = f64(cz) / f64(nz)
+    for z in 0..nz { for y in 0..ny { for x in 0..nx {
+        i = at + (z * ny + y) * nx + x
+        if tags[i] > 0 { g[total + i] = 0.0 } else {
+            pyroflame.aim(cx, cy, cz, (f64(x) + 0.5) * sx - 0.5, (f64(y) + 0.5) * sy - 0.5, (f64(z) + 0.5) * sz - 0.5, mut s)
+            a = from + s[0]
+            b = a + s[3]
+            dx = s[1]
+            dy = s[2]
+            g[total + i] = g[i] + fromBits(s[4]) * g[a] + fromBits(s[5]) * g[a + dx] + fromBits(s[6]) * g[a + dy] + fromBits(s[7]) * g[a + dy + dx] + fromBits(s[8]) * g[b] + fromBits(s[9]) * g[b + dx] + fromBits(s[10]) * g[b + dy] + fromBits(s[11]) * g[b + dy + dx]
+        }
+    } } }
+}
+
+fn cycle(sizes: u64[], open: bool, tags: u64[], mut g: f64[]) {
+    last = LEVELS - 1
+    for l in 0..last {
+        smooth(sizes, l, open, tags, mut g, 0)
+        smooth(sizes, l, open, tags, mut g, 1)
+        restrict(sizes, l, open, tags, mut g)
+    }
+    for k in 0..16 { smooth(sizes, last, open, tags, mut g, k & 1) }
+    for k in 0..last {
+        l = last - 1 - k
+        prolong(sizes, l, tags, mut g)
+        smooth(sizes, l, open, tags, mut g, 1)
+        smooth(sizes, l, open, tags, mut g, 0)
+        smooth(sizes, l, open, tags, mut g, 1)
+    }
+}
+
+// One component of the wind of the neighbour, seen from a cell with `own`.
+fn beside(f: u64[], at: u64, solid: u64[], j: u64, own: f64) -> f64 {
+    if solid[j] > 0 { return 2.0 * fromBits(f[at + j * 4]) - own }
+    return fromBits(f[at + j * 4])
+}
+
+// Make the wind at `from` keep its volume and write it to `to`. The growth of
+// hot gas and of the source is left out when `plain`.
+fn pressure(mut f: u64[], tick: u64, from: u64, to: u64, plain: bool, solid: u64[], mut g: f64[], tags: u64[], sizes: u64[]) {
+    nx = f[pyrofire.NX]
+    ny = f[pyrofire.NY]
+    nz = f[pyrofire.NZ]
+    n = f[pyrofire.CELLS]
+    plane = nx * ny
+    flags = f[pyrofire.FLAGS]
+    open = flags & pyro.openBounds > 0
+    total = sizes[16]
+    gas = f[pyrofire.STATES + (tick & 1)] + n * pyrofire.GAS + 2
+    pulse = f[pyrofire.SCRATCH] + n * pyrofire.RHS
+    gain = 0.023
+    if flags & pyro.combustion > 0 { gain = 0.038 }
+    gain = gain + 0.028 * num.max(pyrofire.get(f, pyro.EXPANSION), 0.0)
+    burst = pyrofire.get(f, pyro.BURST)
+    radius = pyrofire.get(f, pyro.RADIUS)
+    age = f64(tick) * fromBits(f[pyrofire.DT])
+    low = vec.load(f, pyrofire.LOW)
+    pitch = vec.load(f, pyrofire.PITCH)
+    base = pyrofire.vector3(f, pyro.BASE)
+    size = num.max(0.0001, radius + (0.53 + 0.49 * pyrofire.get(f, pyro.BREAKUP)) * burst * age)
+    drive = 1.0 - pyronoise.smooth(0.021, 0.12, age)
+    for z in 0..nz { for y in 0..ny { for x in 0..nx {
+        i = (z * ny + y) * nx + x
+        vx = fromBits(f[from + i * 4])
+        vy = fromBits(f[from + i * 4 + 1])
+        vz = fromBits(f[from + i * 4 + 2])
+        ex = 0.0 - vx
+        ey = 0.0 - vy
+        ez = 0.0 - vz
+        if open {
+            ex = vx
+            ey = vy
+            ez = vz
+        }
+        l = ex
+        r = ex
+        d = 0.0 - vy
+        u = ey
+        h = ez
+        t = ez
+        if x > 0 { l = beside(f, from, solid, i - 1, vx) }
+        if x + 1 < nx { r = beside(f, from, solid, i + 1, vx) }
+        if y > 0 { d = beside(f, from + 1, solid, i - nx, vy) }
+        if y + 1 < ny { u = beside(f, from + 1, solid, i + nx, vy) }
+        if z > 0 { h = beside(f, from + 2, solid, i - plane, vz) }
+        if z + 1 < nz { t = beside(f, from + 2, solid, i + plane, vz) }
+        more = 0.0
+        if !plain {
+            more = gain * fromBits(f[gas + i * 4])
+            if f[pyrofire.JETS] > 0 { more = more + 1.238 * burst * fromBits(f[pulse + i]) * pitch.y / num.max(0.051, radius) } else if burst > 0.0 && age < 0.121 {
+                far = vec.length(vec.sub(vec.add(low, vec.scale(pitch, vec.V3(f64(x) + 0.5, f64(y) + 0.5, f64(z) + 0.5))), base))
+                more = more + 1.61 * burst * drive * (1.0 - pyronoise.smooth(0.18, 1.0, far / size)) * pitch.y / size
+            }
+        }
+        g[2 * total + i] = 0.5 * (r - l + u - d + t - h) - more
+        g[i] = 0.0
+    } } }
+    if flags & pyro.multigrid > 0 {
+        cycle(sizes, open, tags, mut g)
+        cycle(sizes, open, tags, mut g)
+    } else { for k in 0..12 { smooth(sizes, 0, open, tags, mut g, k & 1) } }
+    capped = flags & (pyro.advectReflect | pyro.combustion) > 0
+    for z in 0..nz { for y in 0..ny { for x in 0..nx {
+        i = (z * ny + y) * nx + x
+        v = vec.load(f, from + i * 4)
+        if solid[i] > 0 {
+            vec.store(mut f, to + i * 4, v)
+            f[to + i * 4 + 3] = 0
+        } else {
+            own = g[i]
+            edge = own
+            if open { edge = 0.0 }
+            l = edge
+            r = edge
+            d = own
+            u = edge
+            h = edge
+            t = edge
+            if x > 0 { if solid[i - 1] > 0 { l = own } else { l = g[i - 1] } }
+            if x + 1 < nx { if solid[i + 1] > 0 { r = own } else { r = g[i + 1] } }
+            if y > 0 { if solid[i - nx] > 0 { d = own } else { d = g[i - nx] } }
+            if y + 1 < ny { if solid[i + nx] > 0 { u = own } else { u = g[i + nx] } }
+            if z > 0 { if solid[i - plane] > 0 { h = own } else { h = g[i - plane] } }
+            if z + 1 < nz { if solid[i + plane] > 0 { t = own } else { t = g[i + plane] } }
+            vec.store(mut f, to + i * 4, fence(vec.V3(v.x - 0.5 * (r - l), v.y - 0.5 * (u - d), v.z - 0.5 * (t - h)), x, y, z, f, capped))
+            f[to + i * 4 + 3] = f[from + i * 4 + 3]
+        }
+    } } }
+}
+
+// ---- The clock ----
+
+// Run to the first tick at or after `age` seconds, as `pyrofire.advance`.
+fn advance(mut f: u64[], age: f64) {
+    flags = f[pyrofire.FLAGS]
+    n = f[pyrofire.CELLS]
+    moving = f[pyrofire.MOVERS] > 0 || f[pyrofire.DRAGGED] > 0
+    sinks = pyrofire.get(f, pyro.SETTLING) > 0.0
+    if flags & (pyro.openBounds | pyro.multigrid | pyro.flowMap | pyro.scaleInvariant | pyro.steamOnly | pyro.advectReflect) == 0 && !moving && !sinks {
+        pyrofire.advance(mut f, age)
+        return
+    }
+    end = pyrofire.tickOf(f, age)
+    if f[pyrofire.TICK] == end { return }
+    from = 0
+    if f[pyrofire.TICK] < end { from = f[pyrofire.TICK] }
+    found = pyrofire.MOST
+    for k in 0..f[pyrofire.ANCHORS] {
+        t = f[pyrofire.TICKS + k]
+        if from < t && t < end {
+            from = t
+            found = k
+        }
+    }
+    if found < pyrofire.MOST || from != f[pyrofire.TICK] {
+        for i in 0..f[pyrofire.STATE] * 2 { f[f[pyrofire.STATES] + i] = 0 }
+        if found < pyrofire.MOST { pyrofire.copyState(mut f, pyrofire.anchor(f, found), f[pyrofire.STATES + (from & 1)]) }
+        f[pyrofire.TICK] = from
+    }
+    still = array(n)
+    solid = array(n)
+    for i in 0..n {
+        if fromBits(f[f[pyrofire.SURFACE] + i * 4]) > pyrofire.SOLID { still[i] = 1 }
+        solid[i] = still[i]
+    }
+    sizes = grids(f)
+    tags = array(sizes[16])
+    coarsen(sizes, still, mut tags)
+    g = floats(3 * sizes[16])
+    motion = f[pyrofire.SCRATCH] + n * pyrofire.MOTION
+    for tick in from + 1..end + 1 {
+        if flags & pyro.flowMap > 0 {
+            remember(mut f, tick)
+            trace(mut f, tick)
+        } else { pyrofire.predict(mut f, tick) }
+        if flags & pyro.advectReflect > 0 {
+            if moving { coarsen(sizes, still, mut tags) }
+            back = array(n * 4)
+            for i in 0..n * 4 { back[i] = f[motion + i] }
+            mirror(mut f, tick, still, mut g, tags, sizes)
+            for i in 0..n * 4 { f[motion + i] = back[i] }
+        }
+        pyrofire.react(mut f, tick)
+        if flags & pyro.scaleInvariant > 0 { stir(mut f, tick, still) }
+        if sinks { settle(mut f, tick, still) }
+        if moving {
+            shove(mut f, tick, still, mut solid)
+            coarsen(sizes, solid, mut tags)
+        }
+        pressure(mut f, tick, motion, f[pyrofire.STATES + (tick & 1)], false, solid, mut g, tags, sizes)
+        if flags & pyro.flowMap > 0 { collect(mut f, tick) }
+        f[pyrofire.TICK] = tick
+        if f[pyrofire.ANCHORS] > 0 && tick % pyrofire.PERIOD == 0 {
+            k = tick / pyrofire.PERIOD % f[pyrofire.ANCHORS]
+            pyrofire.copyState(mut f, f[pyrofire.STATES + (tick & 1)], pyrofire.anchor(f, k))
+            f[pyrofire.TICKS + k] = tick
+        }
+    }
+}

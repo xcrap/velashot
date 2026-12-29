@@ -157,3 +157,69 @@ assert len(source) == len(copy) == 60
 for f in (0, 1, 7, 29, 59):
     off = [abs(p - q) for p, q in zip(source[f], copy[f])]
     assert sum(off) / len(off) < 1.2, (f, sum(off) / len(off))
+
+# Parameters: BLOODSHOT_PARAMS, then --params-json, then --set.
+run = os.path.join(stage, 'run')
+def values(*more, setting=""):
+    got = subprocess.run([run, "--params", "--json", *more], env=dict(os.environ, BLOODSHOT_PARAMS=setting),
+                         capture_output=True, text=True, timeout=15)
+    if got.returncode: return got.stderr
+    return {p["name"]: p["value"] for p in json.loads(got.stdout)}
+assert values()["cut"] == 1000
+assert values(setting='{"cut": 500, "clip": 1}')["cut"] == 500
+both = values("--params-json", '{"cut": 600}', setting='{"cut": 500, "clip": 1}')
+assert both["cut"] == 600 and both["clip"] == 1, both
+listed = os.path.join(stage, "params.json")
+open(listed, "w").write('{"cut": 700, "scene": 1}')
+last = values("--set", "cut=+20ms", "--params-json", listed)
+assert last["cut"] == 720 and last["scene"] == 1, last
+for wrong, why in [('{"cut": 9000}', "cut"), ('{"nope": 1}', "nope"), ("missing.json", "missing.json"), ("", "--params-json"), ('{"cut"', "JSON")]:
+    said = values("--params-json", wrong)
+    assert isinstance(said, str) and why in said, (wrong, said)
+
+# --pick leaves the scene of one frame for packages/capturepick.
+def pick(at, *more, scene=os.path.join(stage, "scene")):
+    if os.path.exists(scene): os.remove(scene)
+    got = subprocess.run([run, "--pick", at, "--size", "64x36", *more], env=dict(os.environ, VELASHOT_SCENE=scene),
+                         capture_output=True, text=True, timeout=15)
+    return got, os.path.exists(scene)
+got, kept = pick("20,10", "--set", "scene=1")
+assert got.returncode == 0 and kept, got.stderr
+head = struct.unpack("<7Q", open(os.path.join(stage, "scene"), "rb").read(56))
+assert head[3:] == (20, 10, 64, 36), head
+for at, more, why in [("20,10", [], "needs a film with a 3D scene"), ("64,0", [], "exceeds frame bounds (64x36 px)"),
+                      ("5", [], "expected x,y"), ("5,", [], "expected x,y"), ("5,5", ["--at", "f999999"], "past the last frame")]:
+    got, kept = pick(at, *more)
+    assert got.returncode == 1 and why in got.stderr and not kept, (at, got.stderr)
+print("params and pick ok")
+
+# --scout follows the subjects of the scene.
+def scout(*more):
+    return subprocess.run([run, "--scout", *more], capture_output=True, text=True, timeout=15)
+got = json.loads(scout("--set", "scene=1", "--from", "f2", "--to", "f12").stdout)
+assert [got[k] for k in ("from", "to", "width", "height")] == [2, 12, 1920, 1080], got
+post, = got["subjects"]
+assert post["subject"] == "Post" and post["frames"] == post["in_frame"] == 10 and post["behind_eye"] is False, post
+# One scene unit is 0.05 / 0.024 / 4 frame heights here.
+unit = 0.05 / 0.024 / 4
+assert abs(post["peak_step_px"] - 0.005 * unit * 1080) < 1e-3, post
+assert abs(post["bounds_uv"][3] - (0.5 + 0.5 * unit)) < 1e-5 and abs(post["bounds_uv"][1] - (0.5 - 0.5 * unit)) < 1e-5, post
+got = scout("--set", "clip=0")
+assert got.returncode == 1 and "no film.subject marks" in got.stderr, got
+print("scout ok")
+
+# --around takes the action that starts at `cut`, which lasts 300 ms at 30 frames a second.
+hashes = lambda *more: subprocess.run([run, "--render", os.path.join(stage, "around.mov"), "--size", "64x36", "--frame-hashes", *more], capture_output=True, text=True, timeout=15)
+for more, first, last in [([], 30, 38), (["--pad", "0.1s"], 27, 41), (["--pad", "f3", "--to", "f33"], 27, 32), (["--set", "cut=1900"], 57, 59)]:
+    got = hashes("--around", "cut", *more)
+    numbers = [int(l.split()[1]) for l in got.stderr.splitlines() if l.startswith("frame-sha256")]
+    assert got.returncode == 0 and numbers == list(range(first, last + 1)), (more, got.stderr)
+for more, why in [(["--around", "clip"], "no timed action named"), (["--around", "cut", "--pad", "-10ms"], "--pad expects"),
+                  (["--pad", "1s"], "--pad requires --around"), (["--around", "cut", "--beat", "Intro"], "choose either"),
+                  (["--around", "cut", "--from", "1.5s"], "empty frame range")]:
+    got = hashes(*more)
+    assert got.returncode == 1 and why in got.stderr, (more, got.stderr)
+got = subprocess.run([run, "--still", "x.png", "--around", "cut"], cwd=stage, capture_output=True, text=True, timeout=15)
+assert got.returncode == 1 and "--around requires --render or --strip" in got.stderr, got
+assert {p["name"]: p.get("duration_ms") for p in json.loads(subprocess.check_output([run, "--params", "--json"]))} == {"cut": 300, "clip": None, "scene": None}
+print("around ok")

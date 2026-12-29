@@ -162,6 +162,32 @@ uint64_t vx_ext_hostProcess(void) { return (uint64_t)getpid(); }
 // One line on standard error, where progress does not mix with results.
 void vx_ext_hostSay(const char *line) { fprintf(stderr, "%s\n", line); }
 
+// Lines that one part of this process leaves for another, the oldest first.
+static struct Jot { struct Jot *next; size_t len; char text[]; } *oldest, **newest = &oldest;
+
+void vx_ext_hostJot(const char *line) {
+    size_t n = strlen(line);
+    struct Jot *j = malloc(sizeof *j + n);
+    if (!j) { fprintf(stderr, "out of memory\n"); exit(1); }
+    j->next = NULL;
+    j->len = n;
+    memcpy(j->text, line, n);
+    *newest = j;
+    newest = &j->next;
+}
+
+vx_buffer vx_ext_hostJotted(void) {
+    struct Jot *j = oldest;
+    vx_buffer b = {calloc(1, j ? j->len + 1 : 1), 0};
+    if (!j || !b.data) return b;
+    memcpy(b.data, j->text, j->len);
+    b.length = j->len;
+    oldest = j->next;
+    if (!oldest) newest = &oldest;
+    free(j);
+    return b;
+}
+
 // One line on standard output at once, for a program that waits for it.
 uint64_t vx_ext_hostReply(const char *line) {
     fflush(stdout);

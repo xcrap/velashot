@@ -1,0 +1,547 @@
+// The smoke and light of a `pyroair` plume with its fine detail: lobes of
+// billowing smoke, wavelets, creases and the color of hot soot. Ports `ae_refine`
+// of src/mac/shaders/pathtrace_aether_sim_flow.metal.inc with the detail and the
+// blackbody of pathtrace_aether_pyro.metal.inc. Upstream has these on the GPU
+// only.
+//
+//   tiles = pyrotile.bake()                     once for a film
+//   pyroair.advance(mut f, age)
+//   open = pyroflare.refine(f, tiles, age, 4)
+//
+// The result is the Grid of `pyroflame.refine`: twice the cells of the solver and
+// four channels, light given off as red, green and blue, then extinction.
+// `pyroflame.coals`, `scatter` and `tracefire` take it from there. A plume with
+// `steamOnly` gives no light. Pieces of the Grid are worked out by several
+// processes, and their number never changes a bit.
+import num
+import particlework
+import pyro
+import pyroair
+import pyrofire
+import pyroflame
+import pyronoise
+import pyrotile
+import vec
+
+// The plan that every process reads: words, then fields.
+const NX = 0
+const NY = 1
+const NZ = 2
+const FLAGS = 3
+const LOW = 4
+const PITCH = 7
+const RADIUS = 10
+const SOOT = 11
+const ROUGH = 12
+const DETAIL = 13
+const SEED = 14
+const POWER = 15
+const ENERGY = 18
+const PEAK = 19
+const BRIGHT = 20
+const BLEND = 21
+const COLORS = 24
+const HEAD = 64
+// Fields of the plan, in multiples of the cells: the wind and the gas at this
+// moment, smoke at both ticks, the two maps now and those that show the strain.
+const WIND = 0
+const GAS = 4
+const BEFORE = 8
+const AFTER = 9
+const MAP = 10
+const MAP2 = 13
+const FOLD = 16
+const FOLD2 = 19
+const FIELDS = 22
+// The channel of the gas that holds the smoke.
+const GAS_Y = 1
+
+fn real(p: u64[], at: u64) -> f64 {
+    return fromBits(p[at])
+}
+
+// ---- The color of heat ----
+
+fn bell(nm: f64, center: f64, left: f64, right: f64) -> f64 {
+    k = right
+    if nm < center { k = left }
+    d = (nm - center) * k
+    return num.exp(-0.5 * d * d)
+}
+
+// What the eye makes of one wavelength (Wyman, Sloan and Shirley 2013).
+fn eye(nm: f64) -> vec.V3 {
+    x = 0.362 * bell(nm, 442.0, 0.0624, 0.0374) + 1.056 * bell(nm, 599.8, 0.0264, 0.0323) - 0.065 * bell(nm, 501.1, 0.0490, 0.0382)
+    y = 0.821 * bell(nm, 568.8, 0.0213, 0.0247) + 0.286 * bell(nm, 530.9, 0.0613, 0.0322)
+    z = 1.217 * bell(nm, 437.0, 0.0845, 0.0278) + 0.681 * bell(nm, 459.0, 0.0385, 0.0725)
+    return vec.V3(x, y, z)
+}
+
+fn spectrum(mut p: u64[], at: u64) {
+    for j in 0..9 { vec.store(mut p, at + j * 3, eye(420.0 + f64(j) * 32.5)) }
+}
+
+// Linear red, green and blue of a glowing body, without a scale. `p` holds the
+// nine rows of `spectrum` at `at`.
+fn planck(p: u64[], at: u64, kelvin: f64) -> vec.V3 {
+    k = num.clamp(kelvin, 650.0, 12000.0)
+    x = 0.0
+    y = 0.0
+    z = 0.0
+    for j in 0..9 {
+        um = (420.0 + f64(j) * 32.5) * 0.001
+        b = 1.0 / (um * um * um * um * um * num.max(num.exp(num.min(14387.77 / (um * k), 80.0)) - 1.0, 0.000001))
+        x = x + b * fromBits(p[at + j * 3])
+        y = y + b * fromBits(p[at + j * 3 + 1])
+        z = z + b * fromBits(p[at + j * 3 + 2])
+    }
+    return vec.V3(num.max(0.0, 3.2404542 * x - 1.5371385 * y - 0.4985314 * z), num.max(0.0, 1.8760108 * y - 0.9692660 * x + 0.0415560 * z), num.max(0.0, 0.0556434 * x - 0.2040259 * y + 1.0572252 * z))
+}
+
+fn luma(c: vec.V3) -> f64 {
+    return 0.2126 * c.x + 0.7152 * c.y + 0.0722 * c.z
+}
+
+// The true hue at a strength that follows the peak, soft enough for a picture.
+fn flame(p: u64[], kelvin: f64) -> vec.V3 {
+    raw = planck(p, COLORS, kelvin)
+    y = luma(raw)
+    if y <= 1.0e-20 { return vec.V3(0.0, 0.0, 0.0) }
+    strength = num.pow(num.clamp(y / real(p, BRIGHT), 0.0, 4.0), 0.46)
+    return vec.mul(raw, strength / num.max(num.max(raw.x, raw.y), num.max(raw.z, 1.0e-20)))
+}
+
+// ---- Fields ----
+
+// Channels of a field of the plan at a point in cells.
+fn look(p: u64[], which: u64, size: u64, count: u64, x: f64, y: f64, z: f64, mut s: u64[], mut o: u64[], to: u64) {
+    pyroflame.aim(p[NX], p[NY], p[NZ], x, y, z, mut s)
+    at = HEAD + p[NX] * p[NY] * p[NZ] * which
+    for k in 0..count { o[to + k] = floatBits(pyroflame.one(p, at + k, size, s)) }
+}
+
+fn smoke(p: u64[], which: u64, x: f64, y: f64, z: f64, mut s: u64[]) -> f64 {
+    pyroflame.aim(p[NX], p[NY], p[NZ], x, y, z, mut s)
+    return pyroflame.one(p, HEAD + p[NX] * p[NY] * p[NZ] * which, 1, s)
+}
+
+// Smoke through a smooth cubic spline, from eight straight samples.
+fn spline(p: u64[], x: f64, y: f64, z: f64, mut s: u64[]) -> f64 {
+    ax = num.floor(x)
+    ay = num.floor(y)
+    az = num.floor(z)
+    fx = x - ax
+    fy = y - ay
+    fz = z - az
+    ox = 1.0 - fx
+    oy = 1.0 - fy
+    oz = 1.0 - fz
+    // The first two weights of four, and how the pair splits.
+    bx = (4.0 + 3.0 * fx * fx * fx - 6.0 * fx * fx) / 6.0
+    by = (4.0 + 3.0 * fy * fy * fy - 6.0 * fy * fy) / 6.0
+    bz = (4.0 + 3.0 * fz * fz * fz - 6.0 * fz * fz) / 6.0
+    lx = ox * ox * ox / 6.0 + bx
+    ly = oy * oy * oy / 6.0 + by
+    lz = oz * oz * oz / 6.0 + bz
+    x0 = ax - 1.0 + bx / lx
+    y0 = ay - 1.0 + by / ly
+    z0 = az - 1.0 + bz / lz
+    x1 = ax + 1.0 + fx * fx * fx / 6.0 / (1.0 - lx)
+    y1 = ay + 1.0 + fy * fy * fy / 6.0 / (1.0 - ly)
+    z1 = az + 1.0 + fz * fz * fz / 6.0 / (1.0 - lz)
+    at = GAS_Y
+    a = flat(p, at, x0, y0, z0, mut s) * lx + flat(p, at, x1, y0, z0, mut s) * (1.0 - lx)
+    b = flat(p, at, x0, y1, z0, mut s) * lx + flat(p, at, x1, y1, z0, mut s) * (1.0 - lx)
+    c = flat(p, at, x0, y0, z1, mut s) * lx + flat(p, at, x1, y0, z1, mut s) * (1.0 - lx)
+    d = flat(p, at, x0, y1, z1, mut s) * lx + flat(p, at, x1, y1, z1, mut s) * (1.0 - lx)
+    return (a * ly + b * (1.0 - ly)) * lz + (c * ly + d * (1.0 - ly)) * (1.0 - lz)
+}
+
+fn flat(p: u64[], channel: u64, x: f64, y: f64, z: f64, mut s: u64[]) -> f64 {
+    pyroflame.aim(p[NX], p[NY], p[NZ], x, y, z, mut s)
+    return pyroflame.one(p, HEAD + p[NX] * p[NY] * p[NZ] * GAS + channel, 4, s)
+}
+
+// How strong the detail may be where the gas has been stretched, from 0.64 to 1.
+fn strain(p: u64[], which: u64, x: f64, y: f64, z: f64, mut s: u64[], mut o: u64[]) -> f64 {
+    pitch = vec.load(p, PITCH)
+    look(p, which, 3, 3, x + 1.0, y, z, mut s, mut o, 0)
+    look(p, which, 3, 3, x - 1.0, y, z, mut s, mut o, 3)
+    a = vec.mul(vec.sub(vec.load(o, 0), vec.load(o, 3)), 0.5 / pitch.x)
+    look(p, which, 3, 3, x, y + 1.0, z, mut s, mut o, 0)
+    look(p, which, 3, 3, x, y - 1.0, z, mut s, mut o, 3)
+    b = vec.mul(vec.sub(vec.load(o, 0), vec.load(o, 3)), 0.5 / pitch.y)
+    look(p, which, 3, 3, x, y, z + 1.0, mut s, mut o, 0)
+    look(p, which, 3, 3, x, y, z - 1.0, mut s, mut o, 3)
+    c = vec.mul(vec.sub(vec.load(o, 0), vec.load(o, 3)), 0.5 / pitch.z)
+    a = vec.V3(a.x + 1.0, a.y, a.z)
+    b = vec.V3(b.x, b.y + 1.0, b.z)
+    c = vec.V3(c.x, c.y, c.z + 1.0)
+    xx = vec.dot(a, a) - 1.0
+    yy = vec.dot(b, b) - 1.0
+    zz = vec.dot(c, c) - 1.0
+    xy = vec.dot(a, b)
+    xz = vec.dot(a, c)
+    yz = vec.dot(b, c)
+    much = sqrt(xx * xx + yy * yy + zz * zz + 2.0 * (xy * xy + xz * xz + yz * yz))
+    return 1.0 - 0.36 * pyronoise.smooth(1.6, 6.5, much)
+}
+
+// Blending two noises makes them weaker. This gives it back.
+fn gain(apart: f64, cell: f64, w: f64) -> f64 {
+    alike = num.exp(-2.8 * apart / num.max(cell * cell, 0.0001))
+    return 1.0 / sqrt(num.max(w * w + (1.0 - w) * (1.0 - w) + 2.0 * w * (1.0 - w) * alike, 0.25))
+}
+
+fn turned(v: vec.V3) -> vec.V3 {
+    return vec.V3(0.80 * v.x - 0.36 * v.y + 0.48 * v.z, 0.60 * v.x + 0.48 * v.y - 0.64 * v.z, 0.80 * v.y + 0.60 * v.z)
+}
+
+fn placed(v: vec.V3, size: f64, shift: f64) -> vec.V3 {
+    return vec.V3(v.x / size + shift, v.y / size + shift, v.z / size + shift)
+}
+
+// ---- Wavelets ----
+
+// How much motion the grid is too coarse to hold at a point.
+fn missing(p: u64[], x: f64, y: f64, z: f64, mut s: u64[], mut o: u64[]) -> f64 {
+    look(p, WIND, 4, 3, x, y, z, mut s, mut o, 0)
+    here = vec.load(o, 0)
+    sum = vec.V3(0.0, 0.0, 0.0)
+    shear = 0.0
+    for k in 0..3 {
+        a = 0.0
+        b = 0.0
+        c = 0.0
+        if k == 0 { a = 1.0 }
+        if k == 1 { b = 1.0 }
+        if k == 2 { c = 1.0 }
+        look(p, WIND, 4, 3, x + a, y + b, z + c, mut s, mut o, 0)
+        look(p, WIND, 4, 3, x - a, y - b, z - c, mut s, mut o, 3)
+        high = vec.load(o, 0)
+        low = vec.load(o, 3)
+        sum = vec.add(sum, vec.add(high, low))
+        d = vec.sub(high, low)
+        shear = shear + vec.dot(d, d)
+    }
+    d = vec.sub(here, vec.mul(sum, 1.0 / 6.0))
+    return num.clamp(sqrt((0.5 * vec.dot(d, d) + 0.035 * shear) / real(p, ENERGY)), 0.18, 2.2)
+}
+
+// Four octaves of the wavelet tile along both maps: a shift and a number.
+fn wavelet(tiles: u64[], a: vec.V3, b: vec.V3, w: f64, apart: f64, size: f64, cell: f64, shift: f64, stretch: f64, mut o: u64[], to: u64) {
+    tall = 0.92 - 0.46 * stretch
+    long = num.max(size, 0.001)
+    q = placed(vec.V3(a.x, a.y * tall, a.z), long, shift)
+    r = placed(vec.V3(b.x, b.y * tall, b.z), long, shift)
+    wave = size * 0.125
+    level = 1.0
+    for j in 0..4 { o[to + j] = 0 }
+    for k in 0..4 {
+        if k == 1 { level = 0.5612 }
+        if k == 2 { level = 0.3150 }
+        if k == 3 { level = 0.1768 }
+        fine = pyronoise.smooth(2.2 * cell, 4.8 * cell, wave)
+        if fine > 0.005 {
+            pyrotile.read(tiles, pyrotile.WAVES, 4, 4, q, mut o, to + 4)
+            pyrotile.read(tiles, pyrotile.WAVES, 4, 4, r, mut o, to + 8)
+            share = level * gain(apart, wave, w) * fine
+            for j in 0..4 {
+                v = real(o, to + 8 + j)
+                o[to + j] = floatBits(real(o, to + j) + share * (v + (real(o, to + 4 + j) - v) * w))
+            }
+        }
+        q = turned(q)
+        q = vec.V3(q.x * 2.03 + 0.173, q.y * 2.03 + 0.173, q.z * 2.03 + 0.173)
+        r = turned(r)
+        r = vec.V3(r.x * 2.03 + 0.173, r.y * 2.03 + 0.173, r.z * 2.03 + 0.173)
+        wave = wave * 0.4926
+    }
+}
+
+// ---- Light ----
+
+// Flame sheet, white core and the glowing soot above it, with the extinction that
+// they add as the fourth number.
+fn combust(p: u64[], vapor: f64, used: f64, fuel: f64, heat: f64, rho: f64, wave: f64, mut o: u64[], to: u64) {
+    rough = real(p, ROUGH)
+    peak = real(p, PEAK)
+    r = 2.0 * num.clamp01(0.72 * vapor + 0.38 * used + 0.56 * fuel + 0.24 * rough * wave) - 1.0
+    ws = num.clamp(wave, -1.2, 1.2)
+    sheet = pyronoise.smooth(0.04, 0.38, fuel * (0.45 + 0.90 * num.max(0.0, 1.0 - r * r)) + 0.08 * rough * ws * num.clamp01(fuel * 3.0)) * pyronoise.smooth(0.18, 0.62, heat + 0.12 * ws * rough)
+    core = pyronoise.smooth(0.28, 0.85, fuel) * pyronoise.smooth(0.62, 1.35, heat)
+    lit = sheet * (0.48 + 1.25 * fuel) + core * 1.55
+    soot = pyronoise.smooth(0.12, 0.75, rho) * pyronoise.smooth(0.30, 0.88, heat) * (1.0 - 0.60 * core) * num.clamp(0.72 + 0.38 * ws, 0.15, 1.35)
+    t = num.clamp01(0.06 + 0.46 * num.clamp01(heat * 0.62) + 0.34 * num.clamp01(fuel) + 0.24 * core + 0.10 * rough * ws)
+    c = vec.V3(0.0, 0.0, 0.0)
+    if lit > 0.0 { c = vec.mul(flame(p, 1300.0 + (peak - 1300.0) * t * t * (1.30 - 0.30 * t)), lit * 4.8) }
+    if soot > 0.0 { c = vec.add(c, vec.mul(flame(p, 1150.0 + (num.min(1950.0, peak) - 1150.0) * num.clamp01((heat - 0.28) * 1.15)), soot * 0.85)) }
+    vec.store(mut o, to, vec.scale(vec.load(p, POWER), c))
+    o[to + 3] = floatBits((sheet * 0.32 + core * 0.22) * num.max(0.28 * real(p, SOOT), 0.25))
+}
+
+// The plain flame of a plume without `combustion`.
+fn glow(p: u64[], fuel: f64, heat: f64, mut o: u64[], to: u64) {
+    k = 1.0 / (1250.0 + 1600.0 * num.clamp01(0.18 + 0.48 * heat + 0.42 * fuel))
+    body = num.exp(23587.0 * (1.0 / 2850.0 - k))
+    burns = pyronoise.smooth(0.06, 0.48, fuel) * pyronoise.smooth(0.22, 0.68, heat) * fuel
+    c = vec.mul(vec.V3(1.0, 2.024 * num.exp(-3757.0 * k), 4.12 * num.exp(-9320.0 * k)), body * burns * 3.8)
+    vec.store(mut o, to, vec.scale(vec.load(p, POWER), c))
+    o[to + 3] = floatBits(burns * 0.45 * real(p, SOOT))
+}
+
+// ---- Detail ----
+
+const MEAN = 0.5949
+
+fn lobe(tiles: u64[], a: vec.V3, b: vec.V3, size: f64, shift: f64, fadeA: f64, fadeB: f64, w: f64, up: f64, mut o: u64[]) -> f64 {
+    pyrotile.read(tiles, 0, 2, 2, placed(a, size, shift), mut o, 0)
+    pyrotile.read(tiles, 0, 2, 2, placed(b, size, shift), mut o, 2)
+    x = (MEAN - pyronoise.smooth(0.04, 0.88, real(o, 0))) * fadeA
+    y = (MEAN - pyronoise.smooth(0.04, 0.88, real(o, 2))) * fadeB
+    return (y + (x - y) * w) * up + 0.55 - MEAN
+}
+
+// One layer of cells of the fine grid.
+fn layer(p: u64[], tiles: u64[], iz: u64, mut out: u64[], from: u64) {
+    nx = p[NX]
+    ny = p[NY]
+    nz = p[NZ]
+    flags = p[FLAGS]
+    low = vec.load(p, LOW)
+    pitch = vec.load(p, PITCH)
+    soot = real(p, SOOT)
+    detail = real(p, DETAIL)
+    seed = real(p, SEED)
+    w = real(p, BLEND)
+    power = vec.load(p, POWER)
+    billows = detail > 0.01 && flags & pyro.billowing > 0
+    waves = flags & pyro.wavelets > 0
+    burning = flags & pyro.combustion > 0
+    dim = flags & pyro.steamOnly > 0 || power.x + power.y + power.z <= 0.0001
+    cell = 0.5 * pitch.y
+    radius = num.max(real(p, RADIUS), pitch.y * 4.0)
+    reach = num.min(detail, 1.9)
+    if waves { reach = num.max(reach, 0.9) }
+    reach = num.min(0.55 * radius * reach, pitch.y * f64(ny) * 0.14)
+    s = array(pyroflame.STENCIL)
+    o = array(16)
+    e = array(16)
+    z = f64(iz) * 0.5 - 0.25
+    for iy in 0..ny * 2 { for ix in 0..nx * 2 {
+        at = from + (iy * nx * 2 + ix) * 4
+        for k in 0..4 { out[at + k] = 0 }
+        x = f64(ix) * 0.5 - 0.25
+        y = f64(iy) * 0.5 - 0.25
+        look(p, GAS, 4, 4, x, y, z, mut s, mut e, 0)
+        rho = real(e, 1)
+        fuel = real(e, 2)
+        some = rho + fuel >= 0.0001
+        if !some && (billows || waves) {
+            // Empty here, but lobes from the smoke nearby may reach in.
+            for k in 0..6 {
+                if !some {
+                    a = 0.0
+                    b = 0.0
+                    c = 0.0
+                    far = reach
+                    if k & 1 > 0 { far = 0.0 - reach }
+                    if k < 2 { a = far / pitch.x } else if k < 4 { b = far / pitch.y } else { c = far / pitch.z }
+                    some = smoke(p, BEFORE, x + a, y + b, z + c, mut s) >= 0.00015
+                    if !some { some = smoke(p, AFTER, x + a, y + b, z + c, mut s) >= 0.00015 }
+                }
+            }
+        }
+        if some {
+            look(p, WIND, 4, 4, x, y, z, mut s, mut o, 0)
+            heat = real(o, 3)
+            vapor = real(e, 0)
+            used = real(e, 3)
+            wave = 0.0
+            sx = 0.0
+            sy = 0.0
+            sz = 0.0
+            place = vec.V3(low.x + (x + 0.5) * pitch.x, low.y + (y + 0.5) * pitch.y, low.z + (z + 0.5) * pitch.z)
+            rA = place
+            rB = place
+            if billows || waves {
+                look(p, MAP, 3, 3, x, y, z, mut s, mut o, 0)
+                look(p, MAP2, 3, 3, x, y, z, mut s, mut o, 3)
+                rA = vec.load(o, 0)
+                rB = vec.load(o, 3)
+            }
+            if waves {
+                much = missing(p, x, y, z, mut s, mut o)
+                k = 1.0
+                if detail > 0.01 { k = num.min(detail, 2.0) }
+                k = k * (0.45 + 0.55 * real(p, ROUGH))
+                gap = vec.sub(rA, rB)
+                wavelet(tiles, vec.add(place, rA), vec.add(place, rB), w, vec.dot(gap, gap), num.max(1.15 * radius, 8.0 * cell) * 8.0, cell, seed, num.clamp01(fuel * 1.6), mut o, 0)
+                push = 0.13 * radius * k * num.min(much, 1.5)
+                sx = real(o, 0) * push
+                sy = real(o, 1) * push
+                sz = real(o, 2) * push
+                wave = real(o, 3) * num.min(much, 1.4)
+                look(p, GAS, 4, 4, x - sx / pitch.x, y - sy / pitch.y, z - sz / pitch.z, mut s, mut e, 0)
+                look(p, WIND, 4, 4, x - sx / pitch.x, y - sy / pitch.y, z - sz / pitch.z, mut s, mut o, 0)
+                heat = heat + (real(o, 3) - heat) * 0.85
+                vapor = real(e, 0)
+                used = real(e, 3)
+                rho = num.max(0.0, (rho + (real(e, 1) - rho) * 0.85) * num.clamp(1.0 + 0.34 * k * wave, 0.25, 1.85))
+                fuel = real(e, 2)
+            }
+            if billows {
+                rA = vec.V3(rA.x, num.clamp(rA.y, -0.78 * radius, 0.78 * radius), rA.z)
+                rB = vec.V3(rB.x, num.clamp(rB.y, -0.78 * radius, 0.78 * radius), rB.z)
+                gap = vec.sub(rA, rB)
+                apart = vec.dot(gap, gap)
+                l0 = num.max(1.65 * radius, 10.0 * cell)
+                l1 = num.max(0.56 * radius, 5.5 * cell)
+                l2 = num.max(0.22 * radius, 3.6 * cell)
+                a0 = vec.add(place, rA)
+                b0 = vec.add(place, rB)
+                a1 = turned(a0)
+                b1 = turned(b0)
+                fadeA = strain(p, FOLD, x, y, z, mut s, mut o)
+                fadeB = strain(p, FOLD2, x, y, z, mut s, mut o)
+                pyrotile.read(tiles, 0, 2, 1, placed(a0, l0 * 17.2, seed + 0.53), mut o, 0)
+                pyrotile.read(tiles, 0, 2, 1, placed(b0, l0 * 17.2, seed + 0.53), mut o, 1)
+                patchA = 0.48 + 0.94 * pyronoise.smooth(0.18, 0.78, real(o, 0))
+                patchB = 0.48 + 0.94 * pyronoise.smooth(0.18, 0.78, real(o, 1))
+                patch = patchB + (patchA - patchB) * w
+                big = lobe(tiles, a0, b0, l0 * 8.0, seed, fadeA, fadeB, w, gain(apart, l0, w), mut o)
+                seamA = real(o, 1)
+                seamB = real(o, 3)
+                mid = lobe(tiles, a1, b1, l1 * 8.0, seed + 0.19, fadeA, fadeB, w, gain(apart, l1, w), mut o) * patch
+                seamA = num.min(seamA, real(o, 1) + 0.08)
+                seamB = num.min(seamB, real(o, 3) + 0.08)
+                small = lobe(tiles, turned(a1), turned(b1), l2 * 8.0, seed + 0.31, fadeA, fadeB, w, gain(apart, l2, w), mut o) * patch * 1.15
+                // Push the shell out along the slope of the smoke.
+                xp = spline(p, x + 1.0, y, z, mut s)
+                xm = spline(p, x - 1.0, y, z, mut s)
+                yp = spline(p, x, y + 1.0, z, mut s)
+                ym = spline(p, x, y - 1.0, z, mut s)
+                zp = spline(p, x, y, z + 1.0, mut s)
+                zm = spline(p, x, y, z - 1.0, mut s)
+                normal = vec.V3((xm - xp) * 0.5 / pitch.x, (ym - yp) * 0.5 / pitch.y, (zm - zp) * 0.5 / pitch.z)
+                steep = vec.length(normal)
+                if steep > 0.00001 { normal = vec.mul(normal, 1.0 / steep) } else { normal = vec.V3(0.0, 1.0, 0.0) }
+                thick = 1.0 - num.exp(0.0 - rho * soot * radius)
+                shell = pyronoise.smooth(0.004, 0.14, num.max(thick, 0.08 * (xp + xm + yp + ym + zp + zm))) * (1.0 - pyronoise.smooth(0.84, 0.995, thick))
+                dk = num.min(detail, 1.9)
+                out0 = radius * dk * (0.34 * big + 0.19 * mid + 0.085 * small)
+                moved = spline(p, num.clamp(x - (sx * 0.65 + normal.x * out0) / pitch.x, -0.5, f64(nx) - 0.5), num.clamp(y - (sy * 0.65 + normal.y * out0) / pitch.y, -0.5, f64(ny) - 0.5), num.clamp(z - (sz * 0.65 + normal.z * out0) / pitch.z, -0.5, f64(nz) - 0.5), mut s)
+                carve = big * 0.42 + mid * 0.72 + small * 0.56
+                skin = 1.0 - pyronoise.smooth(0.12, 0.92, moved)
+                rho = num.max(0.0, (rho + (moved - rho) * shell) * num.clamp(1.0 + carve * dk * (0.45 + 0.85 * skin), 0.0, 2.25) - num.max(0.0, 0.0 - carve) * 0.16 * dk * skin)
+                sharp = num.clamp((detail - 0.60) * 0.95, 0.0, 0.96)
+                if sharp > 0.001 {
+                    edge = pyronoise.smooth(0.012, 0.18 - 0.132 * sharp, rho)
+                    rho = rho + (edge * num.max(rho, 0.34 * edge) - rho) * sharp * 0.88
+                }
+                grit = num.clamp01((detail - 1.6) / 1.4)
+                if grit > 0.001 && rho > 0.0 {
+                    l3 = num.max(0.095 * radius, 2.2 * cell)
+                    dust = lobe(tiles, turned(turned(a1)), turned(turned(b1)), l3 * 8.0, seed + 0.71, fadeA, fadeB, w, gain(apart, l3, w), mut o)
+                    edge = 1.0 - pyronoise.smooth(0.06, 0.78, rho)
+                    a = 1.0 - pyronoise.smooth(0.01, 0.14, num.min(seamA, real(o, 1) + 0.05))
+                    b = 1.0 - pyronoise.smooth(0.01, 0.14, num.min(seamB, real(o, 3) + 0.05))
+                    rho = num.max(0.0, rho * num.clamp(1.0 + grit * dust * (0.55 + 0.75 * edge), 0.15, 1.85) - grit * (0.28 * num.max(0.0, 0.0 - dust) + 0.22 * (b + (a - b) * w)) * (0.35 + 0.65 * edge))
+                }
+                fuel = num.max(0.0, fuel * num.clamp(1.0 + (big + 0.4 * mid) * dk, 0.0, 2.0))
+            }
+            sigma = rho * soot
+            if !dim {
+                for k in 0..4 { o[k] = 0 }
+                if burning { if fuel > 0.004 || heat > 0.20 { combust(p, vapor, used, fuel, heat, rho, wave, mut o, 0) } } else if fuel > 0.008 { glow(p, fuel, heat, mut o, 0) }
+                for k in 0..3 { out[at + k] = o[k] }
+                sigma = sigma + real(o, 3)
+            }
+            out[at + 3] = floatBits(sigma)
+        }
+    } }
+}
+
+// The fields of the plan are blends of the last two ticks.
+fn plan(f: u64[], age: f64) -> u64[] {
+    now = pyroflame.instant(f, age)
+    n = f[pyrofire.CELLS]
+    p = array(HEAD + n * FIELDS)
+    for k in 0..3 {
+        p[k] = f[k]
+        p[LOW + k] = f[pyrofire.LOW + k]
+        p[PITCH + k] = f[pyrofire.PITCH + k]
+        p[POWER + k] = f[pyrofire.PLUME + pyro.RADIANCE + k]
+    }
+    flags = f[pyrofire.FLAGS]
+    p[FLAGS] = flags
+    p[RADIUS] = f[pyrofire.PLUME + pyro.RADIUS]
+    p[SOOT] = f[pyrofire.PLUME + pyro.SOOT]
+    p[ROUGH] = f[pyrofire.PLUME + pyro.TURBULENCE]
+    p[DETAIL] = f[pyrofire.PLUME + pyro.CURL]
+    p[SEED] = floatBits(f64(f[pyrofire.PLUME + pyro.SEED] % 257) * 0.137)
+    push = pyrofire.vector3(f, pyro.VELOCITY)
+    p[ENERGY] = floatBits(num.max(0.06, 0.14 * vec.dot(push, push)))
+    kelvin = pyrofire.get(f, pyro.KELVIN)
+    peak = 3400.0
+    if kelvin >= 1200.0 { peak = num.min(kelvin, 8000.0) }
+    p[PEAK] = floatBits(peak)
+    spectrum(mut p, COLORS)
+    p[BRIGHT] = floatBits(num.max(luma(planck(p, COLORS, peak)), 1.0e-12))
+    // The maps for the noise: the long ones of a flow map or the short ones.
+    period = 24
+    mapA0 = now.before + n * pyrofire.MAP
+    mapA1 = now.now + n * pyrofire.MAP
+    mapB0 = now.before + n * pyrofire.MAP2
+    mapB1 = now.now + n * pyrofire.MAP2
+    if flags & pyro.flowMap > 0 {
+        period = 144
+        mapA0 = pyroair.field(f, pyroair.LONG_A + (now.step + 1 & 1) * 3)
+        mapA1 = pyroair.field(f, pyroair.LONG_A + (now.step & 1) * 3)
+        mapB0 = pyroair.field(f, pyroair.LONG_B + (now.step + 1 & 1) * 3)
+        mapB1 = pyroair.field(f, pyroair.LONG_B + (now.step & 1) * 3)
+    }
+    p[BLEND] = floatBits(0.5 - 0.5 * num.cos(now.time * f64(f[pyrofire.HZ]) * num.tau() / f64(period)))
+    t = now.blend
+    ta = t
+    foldA = mapA1
+    if now.step % period == 0 {
+        ta = 0.0
+        foldA = mapA0
+    }
+    tb = t
+    foldB = mapB1
+    if now.step % period == period / 2 {
+        tb = 0.0
+        foldB = mapB0
+    }
+    for i in 0..n * 4 {
+        a = fromBits(f[now.before + i])
+        p[HEAD + n * WIND + i] = floatBits(a + (fromBits(f[now.now + i]) - a) * t)
+        a = fromBits(f[now.before + n * pyrofire.GAS + i])
+        p[HEAD + n * GAS + i] = floatBits(a + (fromBits(f[now.now + n * pyrofire.GAS + i]) - a) * t)
+    }
+    for i in 0..n {
+        p[HEAD + n * BEFORE + i] = f[now.before + n * pyrofire.GAS + i * 4 + 1]
+        p[HEAD + n * AFTER + i] = f[now.now + n * pyrofire.GAS + i * 4 + 1]
+    }
+    for i in 0..n * 3 {
+        a = fromBits(f[mapA0 + i])
+        p[HEAD + n * MAP + i] = floatBits(a + (fromBits(f[mapA1 + i]) - a) * ta)
+        a = fromBits(f[mapB0 + i])
+        p[HEAD + n * MAP2 + i] = floatBits(a + (fromBits(f[mapB1 + i]) - a) * tb)
+        p[HEAD + n * FOLD + i] = f[foldA + i]
+        p[HEAD + n * FOLD2 + i] = f[foldB + i]
+    }
+    return move p
+}
+
+// The Grid of flames and smoke at `age`. Run `pyroair.advance` to it first.
+fn refine(f: u64[], tiles: u64[], age: f64, workers: u64) -> u64[] {
+    if f[pyrofire.PLUME + pyro.RENDER] == u64(pyro.Render.SingleScatter) { return pyroflame.refine(f, age) }
+    if tiles.len != pyrotile.WORDS { fail("pyroflare: this is not the result of pyrotile.bake") }
+    p = plan(f, age)
+    g = pyroflame.grid(f, 2)
+    particlework.spread(p, tiles, f[pyrofire.NZ] * 2, f[pyrofire.NX] * f[pyrofire.NY] * 16, workers, layer, mut g, pyroflame.HEAD)
+    return move g
+}

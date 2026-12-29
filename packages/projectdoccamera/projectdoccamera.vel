@@ -1,0 +1,522 @@
+import num
+import projectdoc
+import projectdoccheck
+import projectdocnum
+import projectdocpath
+import projecttextargs
+
+// The `camera` command: a pinhole camera with a known focal length, fitted to a rectangle of
+// known size that a homography track follows. From Bloodshot's src/project/schema/camera.blood.
+//
+//   how = projectdoccamera.options(mut d, args)?          // the words after "camera"
+//   projectdoccamera.trackFile(P.getText(d, how, "track"))?
+//   reply = projectdoccamera.camera(mut d, track, how)?
+//
+// `track` is the checked track as a map: model, from, to, reference, width, height, and frames
+// of {frame, status, reason, motion}, where `motion` is the 3 x 3 matrix from the reference
+// picture to this one.
+
+const PLAN = "json! track corners:8 size-mm:2 focal-px principal-px:2 from to"
+const IMAGE = "Zero-based pixel centers, +x right, +y down. Fixed pinhole, square pixels, zero skew, no distortion correction."
+const WORLD = "Static rectangle centered at the origin, +X right, +Y toward the far (TL-TR) edge, +Z up."
+const MATRIX = "Blender matrix_world in meters: 4x4 rows, column vectors, local -Z view and +Y up."
+const RESIDUAL = "RMS 2D reprojection distance to the measured homography on a uniform 5x5 rectangle grid including edges. Measures pinhole fit, not tracking accuracy."
+const VALID = "Independent front-facing solution with positive depth. On loss or failed solve, camera_to_world and residual_px are null; no interpolation."
+const DEGENERATE = "degenerate projection"
+const INFINITE = 0x7FF0000000000000
+
+// ---- the command line ----
+
+fn numbers(mut d: vector, names: stringVector, values: stringVector, name: string, count: u64) -> Result<u64> {
+    out = vector()
+    for i in 0..count {
+        given = projecttextargs.nth(names, values, name, count - 1 - i, "")
+        if projectdoc.starts(given, 0, "--") { return failure(projectdoc.usage("argument --" + name + ": expected " + text(count) + " arguments")) }
+        push(mut out, projectdoc.real(mut d, projecttextargs.number(names, values, name, count - 1 - i, 0.0)?))
+    }
+    return success(projectdoc.listed(mut d, out))
+}
+
+// The command line as a map: track, corners (8 numbers), size_mm, focal_px, and when they
+// were given principal_px, from and to.
+fn options(mut d: vector, args: stringVector) -> Result<u64> {
+    for a in args {
+        if projectdoc.starts(a, 0, "--corners=") { return failure(projectdoc.usage("argument --corners: expected 8 arguments")) }
+        if projectdoc.starts(a, 0, "--size-mm=") { return failure(projectdoc.usage("argument --size-mm: expected 2 arguments")) }
+        if projectdoc.starts(a, 0, "--principal-px=") { return failure(projectdoc.usage("argument --principal-px: expected 2 arguments")) }
+    }
+    names = stringVector()
+    values = stringVector()
+    rest = stringVector()
+    projecttextargs.parse(args, PLAN, mut names, mut values, mut rest)?
+    projecttextargs.none(rest)?
+    needed = stringVector()
+    projectdoccheck.eachName("track corners size-mm focal-px", mut needed)
+    for name in needed { if !projecttextargs.has(names, name) { return failure(projectdoc.usage("the following arguments are required: --" + name)) } }
+    out = vector()
+    projectdoc.addText(mut d, mut out, "track", projecttextargs.value(names, values, "track", ""))
+    projectdoc.add(mut d, mut out, "corners", numbers(mut d, names, values, "corners", 8)?)
+    projectdoc.add(mut d, mut out, "size_mm", numbers(mut d, names, values, "size-mm", 2)?)
+    projectdoc.add(mut d, mut out, "focal_px", projectdoc.real(mut d, projecttextargs.number(names, values, "focal-px", 0, 0.0)?))
+    if projecttextargs.has(names, "principal-px") { projectdoc.add(mut d, mut out, "principal_px", numbers(mut d, names, values, "principal-px", 2)?) }
+    if projecttextargs.has(names, "from") { projectdoc.addInt(mut d, mut out, "from", projecttextargs.integer(names, values, "from", 0)?) }
+    if projecttextargs.has(names, "to") { projectdoc.addInt(mut d, mut out, "to", projecttextargs.integer(names, values, "to", 0)?) }
+    return success(projectdoc.made(mut d, out))
+}
+
+fn trackFile(path: string) -> Result<bool> {
+    return projectdoc.require(projectdocpath.isFile(path), "track", "expected a local motion track file")
+}
+
+// ---- vectors ----
+
+struct Three {
+    x: f64
+    y: f64
+    z: f64
+}
+
+// The rounding error of p = x * y, exactly, by splitting both numbers in halves. A fused
+// multiply-add gives the same.
+fn missed(x: f64, y: f64, p: f64) -> f64 {
+    c = 134217729.0 * x
+    xh = c - (c - x)
+    xl = x - xh
+    c = 134217729.0 * y
+    yh = c - (c - y)
+    yl = y - yh
+    return ((xh * yh - p) + xh * yl + xl * yh) + xl * yl
+}
+
+// The exponent e of a positive number m * 2^e with m in 0.5..1.
+fn exponent(x: f64) -> i64 {
+    bits = floatBits(x)
+    e = i64(bits >> 52 & 2047)
+    if e != 0 { return e - 1022 }
+    high = i64(0)
+    rest = bits & 0x000FFFFFFFFFFFFF
+    for k in 0..52 { if rest >> k & 1 == 1 { high = i64(k) } }
+    return high - 1073
+}
+
+fn power(e: i64) -> f64 {
+    if e >= -1022 { return fromBits(u64(e + 1023) << 52) }
+    return fromBits(1 << u64(e + 1074))
+}
+
+// The length of a vector, right to the last digit in nearly every case. The numbers are
+// scaled to 1 and the rounding errors of all steps are kept apart.
+fn length(v: Three) -> f64 {
+    a = floats(3)
+    a[0] = num.abs(v.x)
+    a[1] = num.abs(v.y)
+    a[2] = num.abs(v.z)
+    top = 0.0
+    lost = false
+    for i in 0..3 {
+        if a[i] != a[i] { lost = true }
+        if a[i] > top { top = a[i] }
+    }
+    if top == fromBits(INFINITE) { return top }
+    if lost { return fromBits(0x7FF8000000000000) }
+    if top == 0.0 { return top }
+    e = exponent(top)
+    if e < -1023 {
+        tiny = fromBits(0x0010000000000000)
+        return tiny * length(Three(a[0] / tiny, a[1] / tiny, a[2] / tiny))
+    }
+    scale = power(i64(0) - e)
+    sum = 1.0
+    first = 0.0
+    second = 0.0
+    for i in 0..3 {
+        x = a[i] * scale
+        p = x * x
+        s = sum + p
+        first = first + missed(x, x, p)
+        second = second + ((sum - s) + p)
+        sum = s
+    }
+    h = sqrt((sum - 1.0) + (first + second))
+    p = (0.0 - h) * h
+    s = sum + p
+    first = first + missed(0.0 - h, h, p)
+    second = second + ((sum - s) + p)
+    sum = s
+    return (h + ((sum - 1.0) + (first + second)) / (2.0 * h)) / scale
+}
+
+fn dot(a: Three, b: Three) -> f64 {
+    return a.x * b.x + a.y * b.y + a.z * b.z
+}
+
+fn cross(a: Three, b: Three) -> Three {
+    return Three(a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x)
+}
+
+fn scaled(a: Three, k: f64) -> Three {
+    return Three(k * a.x, k * a.y, k * a.z)
+}
+
+fn unit(v: Three) -> Result<Three> {
+    n = length(v)
+    if n == 0.0 { return failure(DEGENERATE) }
+    return success(Three(v.x / n, v.y / n, v.z / n))
+}
+
+// `v` turned around `omega` by its length.
+fn turned(v: Three, omega: Three) -> Result<Three> {
+    angle = length(omega)
+    if angle == 0.0 { return success(v) }
+    axis = unit(omega)?
+    if angle == fromBits(INFINITE) { return failure("math domain error") }
+    c = num.cos(angle)
+    s = num.sin(angle)
+    along = (1.0 - c) * dot(axis, v)
+    r = cross(axis, v)
+    return success(Three(c * v.x + s * r.x + along * axis.x, c * v.y + s * r.y + along * axis.y, c * v.z + s * r.z + along * axis.z))
+}
+
+// Solves n equations, each a row of n + 1 numbers. The answers end up in the last column.
+fn solve(mut rows: f64[], n: u64) -> Result<bool> {
+    w = n + 1
+    for i in 0..n {
+        pivot = i
+        best = num.abs(rows[i * w + i])
+        for j in i + 1..n {
+            v = num.abs(rows[j * w + i])
+            if v > best {
+                best = v
+                pivot = j
+            }
+        }
+        if pivot != i {
+            for k in 0..w {
+                t = rows[i * w + k]
+                rows[i * w + k] = rows[pivot * w + k]
+                rows[pivot * w + k] = t
+            }
+        }
+        by = rows[i * w + i]
+        if by == 0.0 || !projectdocnum.finite(by) { return failure("singular system") }
+        for k in 0..w { rows[i * w + k] = rows[i * w + k] / by }
+        for j in 0..n {
+            if j != i {
+                f = rows[j * w + i]
+                for k in 0..w { rows[j * w + k] = rows[j * w + k] - f * rows[i * w + k] }
+            }
+        }
+    }
+    return success(true)
+}
+
+// The matrix that takes the rectangle, in meters, to the four corners in the picture. Nine
+// numbers, column after column.
+fn plane(corners: f64[], w: f64, h: f64, mut out: f64[]) -> Result<bool> {
+    rows = floats(72)
+    for i in 0..4 {
+        x = w
+        if i == 0 || i == 3 { x = 0.0 - w }
+        y = h
+        if i >= 2 { y = 0.0 - h }
+        u = corners[2 * i]
+        v = corners[2 * i + 1]
+        a = 18 * i
+        rows[a] = x
+        rows[a + 1] = y
+        rows[a + 2] = 1.0
+        rows[a + 6] = (0.0 - u) * x
+        rows[a + 7] = (0.0 - u) * y
+        rows[a + 8] = u
+        rows[a + 12] = x
+        rows[a + 13] = y
+        rows[a + 14] = 1.0
+        rows[a + 15] = (0.0 - v) * x
+        rows[a + 16] = (0.0 - v) * y
+        rows[a + 17] = v
+    }
+    solve(mut rows, 8)?
+    for c in 0..3 { for r in 0..3 { if r * 3 + c < 8 { out[c * 3 + r] = rows[(r * 3 + c) * 9 + 8] } } }
+    out[8] = 1.0
+    return success(true)
+}
+
+// ---- the fit ----
+
+// A pose is nine numbers: the axes of the rectangle in the space of the camera, and its
+// center.
+fn part(pose: f64[], i: u64) -> Three {
+    return Three(pose[i * 3], pose[i * 3 + 1], pose[i * 3 + 2])
+}
+
+fn keep(mut pose: f64[], i: u64, v: Three) {
+    pose[i * 3] = v.x
+    pose[i * 3 + 1] = v.y
+    pose[i * 3 + 2] = v.z
+}
+
+// The squared distance between the points where they were seen and where this pose puts them.
+// `points` has x, y, u and v of each, and `rows` gets seven numbers for each u and each v: how
+// it changes with the pose, and what is missing. Infinite when a point is behind the camera or
+// the rectangle shows its back.
+fn evaluate(pose: f64[], points: f64[], focal: f64, mut rows: f64[]) -> f64 {
+    a = part(pose, 0)
+    b = part(pose, 1)
+    t = part(pose, 2)
+    if dot(cross(a, b), t) >= 0.0 { return fromBits(INFINITE) }
+    error = 0.0
+    for i in 0..points.len / 4 {
+        x = points[i * 4]
+        y = points[i * 4 + 1]
+        q = Three(x * a.x + y * b.x, x * a.y + y * b.y, x * a.z + y * b.z)
+        px = q.x + t.x
+        py = q.y + t.y
+        pz = q.z + t.z
+        if pz <= 0.0 { return fromBits(INFINITE) }
+        scale = focal / pz
+        du = points[i * 4 + 2] - px * scale
+        dv = points[i * 4 + 3] - py * scale
+        error = error + (du * du + dv * dv)
+        slope(mut rows, i * 14, q, Three(scale, 0.0, ((0.0 - px) * scale) / pz), du)
+        slope(mut rows, i * 14 + 7, q, Three(0.0, scale, ((0.0 - py) * scale) / pz), dv)
+    }
+    return error
+}
+
+fn slope(mut rows: f64[], at: u64, q: Three, g: Three, miss: f64) {
+    r = cross(q, g)
+    rows[at] = r.x
+    rows[at + 1] = r.y
+    rows[at + 2] = r.z
+    rows[at + 3] = g.x
+    rows[at + 4] = g.y
+    rows[at + 5] = g.z
+    rows[at + 6] = miss
+}
+
+// Levenberg and Marquardt's way to the least distance. Changes the pose and gives the distance
+// that is left, on average, in pixels.
+fn refine(mut pose: f64[], points: f64[], focal: f64) -> Result<f64> {
+    count = points.len / 2
+    rows = floats(count * 7)
+    trialRows = floats(count * 7)
+    next = floats(9)
+    error = evaluate(pose, points, focal, mut rows)
+    if !projectdocnum.finite(error) { return failure("invalid depth or facing") }
+    damping = 0.0001
+    done = false
+    normal = floats(42)
+    for round in 0..32 {
+        if error < 0.000000000000000001 { done = true }
+        if done { break }
+        for i in 0..6 {
+            for j in 0..7 {
+                s = 0.0
+                for r in 0..count { s = s + rows[r * 7 + i] * rows[r * 7 + j] }
+                normal[i * 7 + j] = s
+            }
+        }
+        for i in 0..6 { normal[i * 7 + i] = normal[i * 7 + i] * (1.0 + damping) }
+        solve(mut normal, 6)?
+        omega = Three(normal[6], normal[13], normal[20])
+        keep(mut next, 0, turned(part(pose, 0), omega)?)
+        keep(mut next, 1, turned(part(pose, 1), omega)?)
+        t = part(pose, 2)
+        keep(mut next, 2, Three(t.x + normal[27], t.y + normal[34], t.z + normal[41]))
+        trial = evaluate(next, points, focal, mut trialRows)
+        change = error - trial
+        if change > 0.0 {
+            for i in 0..9 { pose[i] = next[i] }
+            error = trial
+            for i in 0..rows.len { rows[i] = trialRows[i] }
+            damping = damping * 0.25
+        } else {
+            damping = damping * 10.0
+        }
+        if num.abs(change) < 0.000000000001 * num.max(1.0, error) { done = true }
+    }
+    if !done { return failure("fit did not converge") }
+    return success(sqrt(error / f64(points.len / 4)))
+}
+
+// The camera for one picture goes to `pose`. `onto` is the plane, `m` the nine numbers of the motion, row
+// after row, and `view` has the half width and half height in meters, the focal length and the
+// principal point.
+fn fit(onto: f64[], m: f64[], view: f64[], mut pose: f64[]) -> Result<f64> {
+    w = view[0]
+    h = view[1]
+    focal = view[2]
+    k = floats(9)
+    for c in 0..3 {
+        u = m[0] * onto[c * 3] + m[1] * onto[c * 3 + 1] + m[2] * onto[c * 3 + 2]
+        v = m[3] * onto[c * 3] + m[4] * onto[c * 3 + 1] + m[5] * onto[c * 3 + 2]
+        z = m[6] * onto[c * 3] + m[7] * onto[c * 3 + 1] + m[8] * onto[c * 3 + 2]
+        k[c * 3] = (u - view[3] * z) / focal
+        k[c * 3 + 1] = (v - view[4] * z) / focal
+        k[c * 3 + 2] = z
+    }
+    a = Three(k[0], k[1], k[2])
+    b = Three(k[3], k[4], k[5])
+    t = Three(k[6], k[7], k[8])
+    points = floats(100)
+    for j in 0..5 {
+        y = ((f64(j) - 2.0) * h) / 2.0
+        for i in 0..5 {
+            x = ((f64(i) - 2.0) * w) / 2.0
+            px = x * a.x + y * b.x + t.x
+            py = x * a.y + y * b.y + t.y
+            pz = x * a.z + y * b.z + t.z
+            if pz * t.z <= 0.0 { return failure("rectangle crosses the projective horizon") }
+            at = (j * 5 + i) * 4
+            points[at] = x
+            points[at + 1] = y
+            points[at + 2] = focal * px / pz
+            points[at + 3] = focal * py / pz
+        }
+    }
+    size = length(a) + length(b)
+    if size == 0.0 { return failure(DEGENERATE) }
+    scale = 2.0 / size
+    if t.z < 0.0 { scale = 0.0 - scale }
+    right = unit(scaled(a, scale))?
+    normal = unit(cross(a, b))?
+    keep(mut pose, 0, right)
+    keep(mut pose, 1, cross(normal, right))
+    keep(mut pose, 2, scaled(t, scale))
+    return refine(mut pose, points, focal)
+}
+
+// ---- the command ----
+
+fn real(mut d: vector, x: f64) -> u64 {
+    return projectdoc.real(mut d, x)
+}
+
+// Four rows that take a point from the camera to the world.
+fn matrix(mut d: vector, pose: f64[]) -> u64 {
+    a = part(pose, 0)
+    b = part(pose, 1)
+    t = part(pose, 2)
+    out = vector()
+    for i in 0..3 {
+        axis = a
+        if i == 1 { axis = b }
+        if i == 2 { axis = cross(a, b) }
+        row = vector()
+        push(mut row, real(mut d, axis.x))
+        push(mut row, real(mut d, 0.0 - axis.y))
+        push(mut row, real(mut d, 0.0 - axis.z))
+        push(mut row, real(mut d, 0.0 - dot(axis, t)))
+        push(mut out, projectdoc.listed(mut d, row))
+    }
+    last = vector()
+    for i in 0..3 { push(mut last, projectdoc.int(mut d, 0)) }
+    push(mut last, projectdoc.int(mut d, 1))
+    push(mut out, projectdoc.listed(mut d, last))
+    return projectdoc.listed(mut d, out)
+}
+
+fn camera(mut d: vector, track: u64, how: u64) -> Result<u64> {
+    projectdoc.require(projectdoc.getText(d, track, "model") == "homography", "track", "expected a homography track")?
+    first = projectdoc.getInt(d, track, "from", 0)
+    last = projectdoc.getInt(d, track, "to", 0)
+    start = projectdoc.getInt(d, how, "from", first)
+    end = projectdoc.getInt(d, how, "to", last)
+    projectdoc.require(first <= start && start < end && end <= last, "range", "expected a nonempty range within [" + text(first) + "," + text(last) + ")")?
+    width = projectdoc.getInt(d, track, "width", 0)
+    height = projectdoc.getInt(d, track, "height", 0)
+    view = floats(5)
+    view[2] = projectdoc.getNumber(d, how, "focal_px", 0.0)
+    view[3] = f64(width - 1) / 2.0
+    view[4] = f64(height - 1) / 2.0
+    given = projectdoc.get(d, how, "principal_px")
+    if given != projectdoc.NONE {
+        view[3] = projectdoc.number(d, projectdoc.item(d, given, 0), 0.0)
+        view[4] = projectdoc.number(d, projectdoc.item(d, given, 1), 0.0)
+    }
+    projectdoc.require(projectdocnum.finite(view[3]) && projectdocnum.finite(view[4]), "principal_px", "expected finite pixel coordinates")?
+    projectdoc.require(projectdocnum.finite(view[2]) && view[2] > 0.0, "focal_px", "expected a positive finite focal length")?
+    size = projectdoc.get(d, how, "size_mm")
+    view[0] = projectdoc.number(d, projectdoc.item(d, size, 0), 0.0) / 2000.0
+    view[1] = projectdoc.number(d, projectdoc.item(d, size, 1), 0.0) / 2000.0
+    projectdoc.require(projectdocnum.finite(view[0]) && view[0] > 0.0 && projectdocnum.finite(view[1]) && view[1] > 0.0, "size_mm", "expected positive finite dimensions")?
+    corners = floats(8)
+    list = projectdoc.get(d, how, "corners")
+    for i in 0..8 { corners[i] = projectdoc.number(d, projectdoc.item(d, list, i), 0.0) }
+    for i in 0..4 {
+        x = corners[2 * i]
+        y = corners[2 * i + 1]
+        projectdoc.require(x >= 0.0 && x <= f64(width - 1) && y >= 0.0 && y <= f64(height - 1), "corners", "expected reference image pixel centers")?
+        a = (i + 3) % 4 * 2
+        b = (i + 1) % 4 * 2
+        projectdoc.require((x - corners[a]) * (corners[b + 1] - y) - (y - corners[a + 1]) * (corners[b] - x) > 0.00000001, "corners", "expected a strictly convex clockwise quad in TL TR BR BL order")?
+    }
+    onto = floats(9)
+    made = plane(corners, view[0], view[1], mut onto)
+    if !made.ok { return failure(projectdoc.broken(made.error)) }
+
+    frames = projectdoc.get(d, track, "frames")
+    seen = vector()
+    m = floats(9)
+    pose = floats(9)
+    if projectdoc.isList(d, frames) {
+        for k in u64(start - first)..u64(end - first) {
+            if k >= projectdoc.count(d, frames) { return failure(projectdoc.broken("the track has fewer frames than its range")) }
+            obs = projectdoc.item(d, frames, k)
+            reason = projectdoc.get(d, obs, "reason")
+            if reason == projectdoc.NONE { reason = projectdoc.NULL }
+            world = projectdoc.NULL
+            rms = projectdoc.NULL
+            if projectdoc.getText(d, obs, "status") == "tracked" {
+                motion = projectdoc.get(d, obs, "motion")
+                for r in 0..3 { for c in 0..3 { m[r * 3 + c] = projectdoc.number(d, projectdoc.item(d, projectdoc.item(d, motion, r), c), 0.0) } }
+                solved = fit(onto, m, view, mut pose)
+                if solved.ok {
+                    world = matrix(mut d, pose)
+                    rms = real(mut d, solved.value)
+                } else {
+                    reason = projectdoc.words(mut d, solved.error)
+                }
+            }
+            row = vector()
+            projectdoc.addInt(mut d, mut row, "frame", projectdoc.getInt(d, obs, "frame", 0))
+            projectdoc.add(mut d, mut row, "valid", projectdoc.flag(world != projectdoc.NULL))
+            projectdoc.add(mut d, mut row, "reason", reason)
+            projectdoc.add(mut d, mut row, "camera_to_world", world)
+            projectdoc.add(mut d, mut row, "residual_px", rms)
+            push(mut seen, projectdoc.made(mut d, row))
+        }
+    }
+    notes = vector()
+    projectdoc.addText(mut d, mut notes, "image", IMAGE)
+    projectdoc.addText(mut d, mut notes, "world", WORLD)
+    projectdoc.addText(mut d, mut notes, "camera_to_world", MATRIX)
+    projectdoc.addText(mut d, mut notes, "residual_px", RESIDUAL)
+    projectdoc.addText(mut d, mut notes, "valid", VALID)
+    pairs = vector()
+    for i in 0..4 { push(mut pairs, two(mut d, corners[2 * i], corners[2 * i + 1])) }
+    known = vector()
+    projectdoc.add(mut d, mut known, "corners", projectdoc.listed(mut d, pairs))
+    projectdoc.add(mut d, mut known, "size_mm", size)
+    projectdoc.add(mut d, mut known, "focal_px", real(mut d, view[2]))
+    projectdoc.add(mut d, mut known, "principal_px", two(mut d, view[3], view[4]))
+    out = vector()
+    projectdoc.add(mut d, mut out, "ok", projectdoc.TRUE)
+    projectdoc.addInt(mut d, mut out, "version", 1)
+    projectdoc.addInt(mut d, mut out, "reference", projectdoc.getInt(d, track, "reference", first))
+    projectdoc.addInt(mut d, mut out, "from", start)
+    projectdoc.addInt(mut d, mut out, "to", end)
+    projectdoc.addInt(mut d, mut out, "width", width)
+    projectdoc.addInt(mut d, mut out, "height", height)
+    projectdoc.add(mut d, mut out, "assumptions", projectdoc.made(mut d, notes))
+    projectdoc.add(mut d, mut out, "calibration", projectdoc.made(mut d, known))
+    projectdoc.add(mut d, mut out, "frames", projectdoc.listed(mut d, seen))
+    return success(projectdoc.made(mut d, out))
+}
+
+fn two(mut d: vector, x: f64, y: f64) -> u64 {
+    out = vector()
+    push(mut out, real(mut d, x))
+    push(mut out, real(mut d, y))
+    return projectdoc.listed(mut d, out)
+}
