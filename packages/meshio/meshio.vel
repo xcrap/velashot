@@ -1,0 +1,2343 @@
+// Reading and writing 3D files: OBJ, glTF and GLB with their pictures, and
+// STL, OBJ and 3MF for printing. Ports Bloodshot's geometry/io.
+//
+// A scene is five growable stores that the caller owns:
+//
+//   meshes    one after another, each after its length. See addMesh, meshAt.
+//   pictures  pictures as bytes. See addPicture, addEncoded.
+//   finishes  materials of 48 words. See finish.
+//   nodes     placed meshes of 18 words. See addNode.
+//   names     the names of the nodes that have one
+//
+// Ids count from 0 in every store. Readers only add to the stores, and add
+// nothing if the file is bad. Functions that can meet a bad file return a
+// Result. Files store 32-bit floats, everything here is a double.
+import color
+import json
+import mesh
+import num
+import png
+import scan
+import vec
+
+// Numbers -------------------------------------------------------------------
+
+// The bits of the nearest 32-bit float, ties to even.
+fn single(x: f64) -> u64 {
+    bits = floatBits(x)
+    sign = bits >> 63 << 31
+    e = bits >> 52 & 0x7FF
+    part = bits & 0xFFFFFFFFFFFFF
+    if e == 0x7FF {
+        if part == 0 { return sign | 0x7F800000 }
+        return sign | 0x7FC00000
+    }
+    if e < 873 { return sign }
+    drop = 29
+    base = 0
+    if e > 896 {
+        base = e - 896 << 23
+    } else {
+        // Too small for a full exponent, so the leading one is stored too.
+        part = part | 1 << 52
+        drop = 926 - e
+    }
+    q = part >> drop
+    rest = part & (1 << drop) - 1
+    half = 1 << drop - 1
+    if rest > half || (rest == half && q & 1 == 1) { q = q + 1 }
+    if base + q >= 0x7F800000 { return sign | 0x7F800000 }
+    return sign | base + q
+}
+
+// The double with the value of a 32-bit float.
+fn wide(bits: u64) -> f64 {
+    sign = bits >> 31 << 63
+    e = bits >> 23 & 0xFF
+    part = bits & 0x7FFFFF
+    if e == 0xFF { return fromBits(sign | 0x7FF << 52 | part << 29) }
+    if e == 0 {
+        // 2^-149 steps.
+        small = f64(part) * fromBits(874 << 52)
+        if sign != 0 { return 0.0 - small }
+        return small
+    }
+    return fromBits(sign | e + 896 << 52 | part << 29)
+}
+
+struct Number {
+    value: f64
+    ok: bool
+}
+
+fn digit(c: u64) -> bool {
+    return c >= '0' && c <= '9'
+}
+
+// Read s[start..stop] as a decimal number, all of it.
+fn decimal(s: string, start: u64, stop: u64) -> Number {
+    bad = Number(0.0, false)
+    at = start
+    negative = false
+    if at < stop && (s[at] == '-' || s[at] == '+') {
+        negative = s[at] == '-'
+        at = at + 1
+    }
+    digits = 0
+    scale = i64(0)
+    mark = false
+    seen = false
+    going = true
+    while going && at < stop {
+        c = s[at]
+        if digit(c) {
+            seen = true
+            // Nineteen digits fit. Later ones only move the point.
+            if digits < 1000000000000000000 {
+                digits = digits * 10 + c - '0'
+                if mark { scale = scale - 1 }
+            } else if !mark {
+                scale = scale + 1
+            }
+            at = at + 1
+        } else if c == '.' && !mark {
+            mark = true
+            at = at + 1
+        } else {
+            going = false
+        }
+    }
+    if !seen { return bad }
+    if at < stop {
+        if s[at] != 'e' && s[at] != 'E' { return bad }
+        at = at + 1
+        down = false
+        if at < stop && (s[at] == '-' || s[at] == '+') {
+            down = s[at] == '-'
+            at = at + 1
+        }
+        if at >= stop { return bad }
+        power = 0
+        while at < stop {
+            if !digit(s[at]) { return bad }
+            if power < 10000 { power = power * 10 + s[at] - '0' }
+            at = at + 1
+        }
+        if down { scale = scale - i64(power) } else { scale = scale + i64(power) }
+    }
+    value = times10(f64(digits), scale)
+    if negative { value = 0.0 - value }
+    return Number(value, true)
+}
+
+// x times a power of ten. One rounding for powers up to 22.
+fn times10(x: f64, power: i64) -> f64 {
+    if x == 0.0 { return x }
+    out = x
+    left = power
+    while left > 0 && mesh.finite(out) {
+        step = i64(22)
+        if left < step { step = left }
+        out = out * tens(u64(step))
+        left = left - step
+    }
+    while left < 0 && out != 0.0 {
+        step = i64(22)
+        if i64(0) - left < step { step = i64(0) - left }
+        out = out / tens(u64(step))
+        left = left + step
+    }
+    return out
+}
+
+// 10^n without rounding, n up to 22.
+fn tens(n: u64) -> f64 {
+    p = 1.0
+    for i in 0..n { p = p * 10.0 }
+    return p
+}
+
+// The shortest decimal that reads back as the same 32-bit float. Zero for
+// anything that is not finite.
+fn amount(x: f64) -> string {
+    bits = single(x)
+    size = bits & 0x7FFFFFFF
+    if size == 0 || size >= 0x7F800000 { return "0" }
+    sign = ""
+    if bits != size { sign = "-" }
+    v = wide(size)
+    // v is between 10^e and 10^(e + 1).
+    e = i64(0)
+    while times10(v, i64(0) - e) >= 10.0 { e = e + 1 }
+    while times10(v, i64(0) - e) < 1.0 { e = e - 1 }
+    count = i64(0)
+    digits = 0
+    found = false
+    while !found {
+        count = count + 1
+        digits = u64(times10(v, count - 1 - e) + 0.5)
+        found = count == 9 || single(times10(f64(digits), e + 1 - count)) == size
+    }
+    if count == 9 && single(times10(f64(digits), e - 8)) != size { return text(wide(bits)) }
+    // Rounding up can add a digit, as in 9.99 to 10.
+    body = text(digits)
+    point = i64(body.len) + e + 1 - count
+    while body.len > 1 && body[body.len - 1] == '0' { body = part(body, 0, body.len - 1) }
+    if point > 21 || point < -6 {
+        out = part(body, 0, 1)
+        if body.len > 1 { out = out + "." + part(body, 1, body.len) }
+        return sign + out + "e" + text(point - 1)
+    }
+    if point <= 0 { return sign + "0." + zeros(u64(i64(0) - point)) + body }
+    whole = u64(point)
+    if whole >= body.len { return sign + body + zeros(whole - body.len) }
+    return sign + part(body, 0, whole) + "." + part(body, whole, body.len)
+}
+
+fn part(s: string, start: u64, stop: u64) -> string {
+    r = slice(s, start, stop)
+    return r.value
+}
+
+fn zeros(count: u64) -> string {
+    out = ""
+    for i in 0..count { out = out + "0" }
+    return out
+}
+
+// Bytes ---------------------------------------------------------------------
+// Little-endian, as in every format here.
+
+fn read16(data: u8[], at: u64) -> u64 {
+    return data[at] | data[at + 1] << 8
+}
+
+fn read32(data: u8[], at: u64) -> u64 {
+    return data[at] | data[at + 1] << 8 | data[at + 2] << 16 | data[at + 3] << 24
+}
+
+fn put16(mut out: byteVector, x: u64) {
+    push(mut out, x & 255)
+    push(mut out, x >> 8 & 255)
+}
+
+fn put32(mut out: byteVector, x: u64) {
+    put16(mut out, x)
+    put16(mut out, x >> 16)
+}
+
+fn putFloat(mut out: byteVector, x: f64) {
+    put32(mut out, single(x))
+}
+
+fn putText(mut out: byteVector, s: string) {
+    for c in s { push(mut out, c) }
+}
+
+fn putBytes(mut out: byteVector, data: u8[]) {
+    for c in data { push(mut out, c) }
+}
+
+fn pad4(mut out: byteVector, filler: u64) {
+    while out.len % 4 != 0 { push(mut out, filler) }
+}
+
+fn packed(v: byteVector) -> Blob {
+    data = heap(v.len)
+    for i in 0..v.len { data[i] = v[i] }
+    return freeze(data)
+}
+
+// Stores --------------------------------------------------------------------
+// Upstream keeps meshes and pictures in one Geometry3D bank. Upstream's `mark`
+// is the length of a store, and `rewind` goes back to it.
+
+fn addMesh(mut meshes: vector, m: u64[]) -> u64 {
+    id = meshCount(meshes)
+    push(mut meshes, m.len)
+    for word in m { push(mut meshes, word) }
+    return id
+}
+
+fn meshCount(meshes: vector) -> u64 {
+    at = 0
+    count = 0
+    while at < meshes.len {
+        at = at + 1 + meshes[at]
+        count = count + 1
+    }
+    return count
+}
+
+// A copy of a mesh in the store. An unknown id gives an empty mesh.
+fn meshAt(meshes: vector, id: u64) -> u64[] {
+    at = 0
+    k = 0
+    while at < meshes.len && k < id {
+        at = at + 1 + meshes[at]
+        k = k + 1
+    }
+    if at >= meshes.len { return array(8) }
+    out = array(meshes[at])
+    for i in 0..out.len { out[i] = meshes[at + 1 + i] }
+    return move out
+}
+
+// Shorten a store to a length it had before, to drop what was added since.
+// False, with nothing changed, if it is shorter already.
+fn rewind(mut store: vector, mark: u64) -> bool {
+    if mark > store.len { return false }
+    while store.len > mark { drop = pop(mut store) }
+    return true
+}
+
+// Words of a finish. All are doubles but the last ones.
+const albedoAt = 0              // linear, three words
+const metallicAt = 3
+const roughnessAt = 4
+const emissionAt = 5            // three words
+const clearcoatAt = 8
+const coatRoughnessAt = 9
+const baseIorAt = 10
+const iorAt = 11                // above 1 for a clear solid, else 0
+const transmissionAt = 12
+const sigmaAt = 13              // absorption per metre, three words
+const thinAt = 16               // thickness of a thin sheet, else 0
+const normalStrengthAt = 17
+const coatNormalStrengthAt = 18
+const occlusionStrengthAt = 19
+const specularAt = 20
+const specularTintAt = 21       // three words
+const fuzzColorAt = 24          // three words
+const fuzzAt = 27
+const fuzzRoughnessAt = 28
+const flipNormalAt = 29         // 1 if the green of normal maps points down
+// Pictures, from `bind`.
+const albedoMap = 32
+const normalMap = 33
+const coatNormalMap = 34
+const roughnessMap = 35
+const metallicMap = 36
+const metalRoughMap = 37        // green roughness, blue metal, as in glTF
+const emissiveMap = 38
+const occlusionMap = 39
+const coatRoughnessMap = 40
+const finishWords = 48
+
+// A material with upstream's Material3D defaults. Set words with `put` and
+// `putRgb`, and pictures with `bind`.
+fn finish() -> u64[] {
+    f = array(finishWords)
+    putRgb(mut f, albedoAt, 0.5, 0.5, 0.5)
+    putRgb(mut f, specularTintAt, 1.0, 1.0, 1.0)
+    putRgb(mut f, fuzzColorAt, 1.0, 1.0, 1.0)
+    put(mut f, roughnessAt, 0.55)
+    put(mut f, coatRoughnessAt, 0.187)
+    put(mut f, baseIorAt, 1.5)
+    put(mut f, transmissionAt, 1.0)
+    put(mut f, normalStrengthAt, 1.0)
+    put(mut f, coatNormalStrengthAt, 1.0)
+    put(mut f, occlusionStrengthAt, 1.0)
+    put(mut f, specularAt, 1.0)
+    put(mut f, fuzzRoughnessAt, 0.5)
+    return move f
+}
+
+fn put(mut f: u64[], at: u64, x: f64) {
+    f[at] = floatBits(x)
+}
+
+fn putRgb(mut f: u64[], at: u64, r: f64, g: f64, b: f64) {
+    vec.store(mut f, at, vec.V3(r, g, b))
+}
+
+// The word for a picture. A wrap is 0 to repeat, 1 to clamp and 2 to mirror.
+fn bind(picture: u64, wrapU: u64, wrapV: u64) -> u64 {
+    return picture + 1 | wrapU << 32 | wrapV << 40
+}
+
+fn addFinish(mut finishes: vector, f: u64[]) -> u64 {
+    for i in 0..finishWords { push(mut finishes, f[i]) }
+    return finishes.len / finishWords - 1
+}
+
+// A copy of a finish in the store.
+fn finishOf(finishes: vector, id: u64) -> u64[] {
+    f = array(finishWords)
+    for i in 0..finishWords { f[i] = finishes[id * finishWords + i] }
+    return move f
+}
+
+// Words of a node.
+const nodeMesh = 0
+const nodeFinish = 1
+const nodeName = 2              // one more than its place in names, or 0
+const nodeSource = 3            // number of the node in the file, or mesh.none
+const nodePart = 4              // which primitive of its mesh in the file
+const nodeSourceMesh = 5        // number of the mesh in the file
+const nodeTurn = 6              // a transform of twelve doubles
+const nodeWords = 18
+
+// Place a mesh. An empty name means none.
+fn addNode(mut nodes: vector, mut names: stringVector, meshId: u64, finishId: u64, xf: u64[], name: string) -> u64 {
+    push(mut nodes, meshId)
+    push(mut nodes, finishId)
+    if name == "" {
+        push(mut nodes, 0)
+    } else {
+        push(mut names, name)
+        push(mut nodes, names.len)
+    }
+    push(mut nodes, mesh.none)
+    push(mut nodes, 0)
+    push(mut nodes, meshId)
+    for i in 0..12 { push(mut nodes, xf[i]) }
+    return nodes.len / nodeWords - 1
+}
+
+fn nodeTransform(nodes: vector, i: u64) -> u64[] {
+    xf = array(12)
+    for k in 0..12 { xf[k] = nodes[i * nodeWords + nodeTurn + k] }
+    return move xf
+}
+
+fn nameOf(nodes: vector, names: stringVector, i: u64) -> string {
+    place = nodes[i * nodeWords + nodeName]
+    if place == 0 { return "" }
+    return names[place - 1]
+}
+
+// Pictures ------------------------------------------------------------------
+// Upstream src/geometry/io/mesh3d_io.blood and the image functions of
+// src/geometry/mesh/mesh3d.blood. A picture is a head of five words (payload
+// words, kind, width, height, bytes) and then its bytes, eight in a word.
+// Rows run from the top left. Sixteen-bit values are little-endian.
+
+const rgba8 = 0         // four bytes per pixel
+const slope16 = 1       // x and y slope from -1 to 1 as two 16-bit values
+const encoded = 2       // a PNG or JPEG file
+const normal16 = 3      // a normal as four 16-bit values
+const hdr16 = 4         // linear light as four 16-bit floats
+const scalar16 = 5      // one 16-bit value
+
+fn pictureCount(pictures: vector) -> u64 {
+    at = 0
+    count = 0
+    while at < pictures.len {
+        at = at + 5 + pictures[at]
+        count = count + 1
+    }
+    return count
+}
+
+// Where a picture starts in the store, or the end if there is none.
+fn pictureAt(pictures: vector, id: u64) -> u64 {
+    at = 0
+    k = 0
+    while at < pictures.len && k < id {
+        at = at + 5 + pictures[at]
+        k = k + 1
+    }
+    return at
+}
+
+fn stride(kind: u64) -> u64 {
+    if kind == normal16 || kind == hdr16 { return 8 }
+    if kind == scalar16 { return 2 }
+    return 4
+}
+
+// Add raw pixels. A side is at most 16384 pixels, and a picture 67,108,864, or
+// half of that with eight bytes per pixel.
+fn addPicture(mut pictures: vector, kind: u64, width: u64, height: u64, data: u8[]) -> Result<u64> {
+    if kind > scalar16 || kind == encoded { return failure("picture: unknown kind") }
+    if width == 0 || height == 0 || width > 16384 || height > 16384 { return failure("picture: wrong size") }
+    most = 67108864
+    if stride(kind) == 8 { most = 33554432 }
+    if width * height > most || data.len != width * height * stride(kind) { return failure("picture: the bytes do not fit the size") }
+    return keepPicture(mut pictures, kind, width, height, data)
+}
+
+// Add a PNG or JPEG file as it is.
+fn addEncoded(mut pictures: vector, data: u8[]) -> Result<u64> {
+    if mimeOf(data) == "" || data.len > 268435456 { return failure("picture: expected a PNG or JPEG within 256 MiB") }
+    return keepPicture(mut pictures, encoded, 0, 0, data)
+}
+
+fn keepPicture(mut pictures: vector, kind: u64, width: u64, height: u64, data: u8[]) -> Result<u64> {
+    id = pictureCount(pictures)
+    if id >= 2048 { return failure("picture: at most 2048 pictures") }
+    push(mut pictures, (data.len + 7) / 8)
+    push(mut pictures, kind)
+    push(mut pictures, width)
+    push(mut pictures, height)
+    push(mut pictures, data.len)
+    word = 0
+    for i in 0..data.len {
+        word = word | data[i] << (i & 7) * 8
+        if i & 7 == 7 || i + 1 == data.len {
+            push(mut pictures, word)
+            word = 0
+        }
+    }
+    return success(id)
+}
+
+// The type of an encoded picture from its first bytes, or "".
+fn mimeOf(data: u8[]) -> string {
+    if data.len < 8 { return "" }
+    if read32(data, 0) == 0x474E5089 && read32(data, 4) == 0x0A1A0A0D { return "image/png" }
+    if data[0] == 255 && data[1] == 216 && data[2] == 255 { return "image/jpeg" }
+    return ""
+}
+
+// The bytes of a picture.
+fn pictureBytes(pictures: vector, id: u64) -> u8[] {
+    at = pictureAt(pictures, id)
+    if at >= pictures.len { return heap(0) }
+    out = heap(pictures[at + 4])
+    for i in 0..out.len { out[i] = pictureByte(pictures, at, i) }
+    return move out
+}
+
+fn pictureByte(pictures: vector, at: u64, i: u64) -> u64 {
+    return pictures[at + 5 + i / 8] >> (i & 7) * 8 & 255
+}
+
+fn picture16(pictures: vector, at: u64, i: u64) -> u64 {
+    return pictures[at + 5 + i / 4] >> (i & 3) * 16 & 0xFFFF
+}
+
+// The head of a .bm16 file: the text BM16, version 1, width, height, channels,
+// each in four bytes. Then 16-bit values. Gives the reason if it is wrong.
+fn bm16Problem(data: u8[], channels: u64) -> string {
+    if data.len < 20 || read32(data, 0) != 0x36314D42 { return "bm16: invalid header or magic" }
+    if read32(data, 4) != 1 { return "bm16: unsupported version " + text(read32(data, 4)) }
+    if read32(data, 16) != channels { return "bm16: expected " + text(channels) + " channels, got " + text(read32(data, 16)) }
+    w = read32(data, 8)
+    h = read32(data, 12)
+    if w == 0 || h == 0 || w > 16384 || h > 16384 { return "bm16: invalid dimensions " + text(w) + "x" + text(h) }
+    most = 67108864
+    if channels == 4 { most = 33554432 }
+    if w * h > most || data.len != 20 + w * h * channels * 2 { return "bm16: payload length mismatch" }
+    return ""
+}
+
+// Add a normal map from a .bm16 file. `flip` turns the green channel over, for
+// maps made for DirectX.
+fn addBm16Normal(mut pictures: vector, data: u8[], flip: bool) -> Result<u64> {
+    problem = bm16Problem(data, 4)
+    if problem != "" { return failure(problem) }
+    out = heap(data.len - 20)
+    for i in 0..out.len {
+        out[i] = data[20 + i]
+        if flip && i & 6 == 2 { out[i] = 255 - out[i] }
+    }
+    return addPicture(mut pictures, normal16, read32(data, 8), read32(data, 12), out)
+}
+
+// Add a height map from a .bm16 file as grey 8-bit pixels.
+fn addBm16Height(mut pictures: vector, data: u8[]) -> Result<u64> {
+    problem = bm16Problem(data, 1)
+    if problem != "" { return failure(problem) }
+    count = (data.len - 20) / 2
+    out = heap(count * 4)
+    for i in 0..count {
+        grey = narrow(read16(data, 20 + i * 2))
+        for k in 0..3 { out[i * 4 + k] = grey }
+        out[i * 4 + 3] = 255
+    }
+    return addPicture(mut pictures, rgba8, read32(data, 8), read32(data, 12), out)
+}
+
+// 16 bits to 8, rounded.
+fn narrow(x: u64) -> u64 {
+    return (x * 255 + 32767) / 65535
+}
+
+// PNG -----------------------------------------------------------------------
+// Upstream src/geometry/io/glb_export_png.blood.
+
+fn unitByte(x: f64) -> u64 {
+    return u64(num.clamp01(x) * 255.0 + 0.5)
+}
+
+// A 16-bit float. Negative, infinite and undefined ones give zero.
+fn halfValue(h: u64) -> f64 {
+    e = h >> 10 & 31
+    m = h & 1023
+    if h & 0x8000 != 0 || e == 31 { return 0.0 }
+    if e == 0 { return f64(m) * fromBits(999 << 52) }
+    return fromBits(e + 1008 << 52 | m << 42)
+}
+
+// Bright light folded into 0 to 1 and coded as sRGB.
+fn toneByte(h: u64) -> u64 {
+    c = halfValue(h)
+    return unitByte(color.encode(c / (1.0 + c)))
+}
+
+// One pixel as r, g, b and a in 32 bits. `flip` turns normals over in y.
+fn pixelOf(pictures: vector, at: u64, i: u64, flip: bool) -> u64 {
+    kind = pictures[at + 1]
+    if kind == rgba8 {
+        p = pictures[at + 5 + i / 2] >> (i & 1) * 32 & 0xFFFFFFFF
+        if flip { p = p ^ 0xFF00 }
+        return p
+    }
+    if kind == normal16 {
+        w = pictures[at + 5 + i]
+        p = w >> 8 & 0xFF | w >> 16 & 0xFF00 | w >> 24 & 0xFF0000 | w >> 32 & 0xFF000000
+        if flip { p = p ^ 0xFF00 }
+        return p
+    }
+    if kind == hdr16 {
+        w = pictures[at + 5 + i]
+        a = unitByte(halfValue(w >> 48))
+        return toneByte(w & 0xFFFF) | toneByte(w >> 16 & 0xFFFF) << 8 | toneByte(w >> 32 & 0xFFFF) << 16 | a << 24
+    }
+    if kind == scalar16 {
+        grey = narrow(picture16(pictures, at, i))
+        return grey * 0x10101 | 0xFF000000
+    }
+    x = f64(picture16(pictures, at, i * 2)) * 2.0 / 65535.0 - 1.0
+    y = f64(picture16(pictures, at, i * 2 + 1)) * 2.0 / 65535.0 - 1.0
+    if flip { y = 0.0 - y }
+    k = 1.0 / sqrt(x * x + y * y + 1.0)
+    return unitByte(x * k * 0.5 + 0.5) | unitByte(y * k * 0.5 + 0.5) << 8 | unitByte(k * 0.5 + 0.5) << 16 | 0xFF000000
+}
+
+// Append pixels, one word each as r, g, b and a from the low byte, as a PNG
+// with alpha. Every row stores differences to the pixel on the left.
+fn appendPng(mut out: byteVector, pixels: u64[], width: u64, height: u64) {
+    row = width * 4 + 1
+    raw = heap(row * height + 8)
+    for y in 0..height {
+        raw[y * row] = 1
+        before = 0
+        for x in 0..width {
+            p = pixels[y * width + x]
+            for k in 0..4 { raw[y * row + 1 + x * 4 + k] = (p >> k * 8) - (before >> k * 8) & 255 }
+            before = p
+        }
+    }
+    stop = row * height
+    table = png.crcTable()
+    data = heap(stop + stop / 8 + stop / 2048 + 160)
+    first = [137, 80, 78, 71, 13, 10, 26, 10]
+    for i in 0..8 { data[i] = first[i] }
+    png.big32(mut data, 16, width)
+    png.big32(mut data, 20, height)
+    data[24] = 8
+    data[25] = 6
+    at = png.chunk(mut data, 8, "IHDR", 13, table)
+    data[at + 8] = 0x78
+    data[at + 9] = 0x9C
+    end = png.deflate(raw, stop, mut data, at + 10)
+    png.big32(mut data, end, png.adler(raw, stop))
+    at = png.chunk(mut data, at, "IDAT", end + 4 - at - 8, table)
+    at = png.chunk(mut data, at, "IEND", 0, table)
+    for i in 0..at { push(mut out, data[i]) }
+}
+
+// OBJ -----------------------------------------------------------------------
+// Upstream src/geometry/io/obj3d.blood. Reads v, vt, vn and f with all four
+// kinds of corners, relative numbers and convex polygons. Corners without a
+// normal get the flat one. Groups and materials are ignored.
+
+// Read an OBJ file into the store and give the id of its mesh.
+fn readObj(s: string, mut meshes: vector) -> Result<u64> {
+    points = vector()
+    uvs = vector()
+    normals = vector()
+    verts = vector()
+    tris = vector()
+    starts = vector()
+    stops = vector()
+    line = 0
+    at = 0
+    while at < s.len {
+        line = line + 1
+        stop = at
+        while stop < s.len && s[stop] != '\n' { stop = stop + 1 }
+        clear(mut starts)
+        clear(mut stops)
+        while at < stop {
+            while at < stop && s[at] <= 32 { at = at + 1 }
+            if at < stop {
+                push(mut starts, at)
+                while at < stop && s[at] > 32 { at = at + 1 }
+                push(mut stops, at)
+            }
+        }
+        at = stop + 1
+        if starts.len > 0 {
+            word = part(s, starts[0], stops[0])
+            if word == "f" {
+                problem = objFace(s, line, starts, stops, points, uvs, normals, mut verts, mut tris)
+                if problem != "" { return failure("OBJ line " + text(line) + ": " + problem) }
+            } else if word == "v" || word == "vt" || word == "vn" {
+                wanted = 3
+                if word == "vt" { wanted = 2 }
+                if starts.len < wanted + 1 { return failure("OBJ line " + text(line) + ": incomplete vertex") }
+                p = vec.V3(0.0, 0.0, 0.0)
+                for i in 1..wanted + 1 {
+                    n = decimal(s, starts[i], stops[i])
+                    if !n.ok { return failure("OBJ line " + text(line) + ": invalid coordinate '" + part(s, starts[i], stops[i]) + "'") }
+                    if !mesh.finite(n.value) { return failure("OBJ line " + text(line) + ": non-finite coordinate") }
+                    if i == 1 { p.x = n.value }
+                    if i == 2 { p.y = n.value }
+                    if i == 3 { p.z = n.value }
+                }
+                if word == "v" { vec.append(mut points, p) }
+                if word == "vn" { vec.append(mut normals, mesh.unitOr(p, vec.V3(0.0, 0.0, 0.0))) }
+                if word == "vt" {
+                    push(mut uvs, floatBits(p.x))
+                    push(mut uvs, floatBits(p.y))
+                }
+            }
+        }
+    }
+    if tris.len == 0 { return failure("OBJ has no faces") }
+    m = mesh.finish(verts, tris)
+    return success(addMesh(mut meshes, m))
+}
+
+// The place in a table for an OBJ number in s[start..stop], or mesh.none.
+fn objIndex(s: string, start: u64, stop: u64, count: u64) -> u64 {
+    if start >= stop || (s[start] != '-' && s[start] != '+' && !digit(s[start])) { return mesh.none }
+    n = scan.integer(s, start)
+    if n.end != stop || n.value == 0 { return mesh.none }
+    if n.value < 0 {
+        if u64(i64(0) - n.value) > count { return mesh.none }
+        return count - u64(i64(0) - n.value)
+    }
+    if u64(n.value) > count { return mesh.none }
+    return u64(n.value) - 1
+}
+
+// Add one face as a fan. Gives the problem, or "".
+fn objFace(s: string, line: u64, starts: vector, stops: vector, points: vector, uvs: vector, normals: vector, mut verts: vector, mut tris: vector) -> string {
+    first = verts.len / 8
+    going = true
+    i = 1
+    while going && i < starts.len {
+        a = starts[i]
+        b = stops[i]
+        if s[a] == '#' {
+            going = false
+        } else {
+            // The corner is point/uv/normal, the last two optional.
+            s1 = b
+            s2 = b
+            slashes = 0
+            for k in a..b {
+                if s[k] == '/' {
+                    if slashes == 0 { s1 = k }
+                    if slashes == 1 { s2 = k }
+                    slashes = slashes + 1
+                }
+            }
+            if slashes > 2 { return "invalid face" }
+            at = objIndex(s, a, s1, points.len / 3)
+            if at == mesh.none { return "index '" + part(s, a, s1) + "' outside table" }
+            p = vec.V3(fromBits(points[at * 3]), fromBits(points[at * 3 + 1]), fromBits(points[at * 3 + 2]))
+            u = 0.0
+            v = 0.0
+            if slashes >= 1 && s2 > s1 + 1 {
+                at = objIndex(s, s1 + 1, s2, uvs.len / 2)
+                if at == mesh.none { return "index '" + part(s, s1 + 1, s2) + "' outside table" }
+                u = fromBits(uvs[at * 2])
+                v = fromBits(uvs[at * 2 + 1])
+            }
+            n = vec.V3(0.0, 0.0, 0.0)
+            if slashes == 2 && b > s2 + 1 {
+                at = objIndex(s, s2 + 1, b, normals.len / 3)
+                if at == mesh.none { return "index '" + part(s, s2 + 1, b) + "' outside table" }
+                n = vec.V3(fromBits(normals[at * 3]), fromBits(normals[at * 3 + 1]), fromBits(normals[at * 3 + 2]))
+            }
+            mesh.vertex(mut verts, p, n, u, v)
+            i = i + 1
+        }
+    }
+    end = verts.len / 8
+    if end < first + 3 { return "expected three or more corners" }
+    // The first triangle of the fan with an area gives the flat normal.
+    flat = vec.V3(0.0, 0.0, 1.0)
+    p = mesh.built(verts, first)
+    found = false
+    for k in first + 2..end {
+        c = vec.cross(vec.sub(mesh.built(verts, k - 1), p), vec.sub(mesh.built(verts, k), p))
+        size = vec.length(c)
+        if !found && mesh.finite(size) && size > 1.0e-9 {
+            flat = vec.mul(c, 1.0 / size)
+            found = true
+        }
+        mesh.triangle(mut tris, first, k - 1, k)
+    }
+    for k in first..end {
+        n = vec.V3(fromBits(verts[k * 8 + 3]), fromBits(verts[k * 8 + 4]), fromBits(verts[k * 8 + 5]))
+        if vec.dot(n, n) == 0.0 {
+            verts[k * 8 + 3] = floatBits(flat.x)
+            verts[k * 8 + 4] = floatBits(flat.y)
+            verts[k * 8 + 5] = floatBits(flat.z)
+        }
+    }
+    return ""
+}
+
+// Writing GLB ---------------------------------------------------------------
+// Upstream src/geometry/io/glb_export.blood. Every node becomes one glTF node
+// with its matrix. Meshes, materials, pictures, textures and samplers that
+// are the same are written once. A mesh without UVs gets zeros.
+
+const floats = 5126
+const words32 = 5125
+
+// The scene as a binary glTF 2.0 file. A scene without nodes gives the
+// smallest valid file. Moving meshes, tangents, occlusion, sheen, specular
+// and coat roughness maps are not written, as in upstream.
+fn glb(meshes: vector, pictures: vector, finishes: vector, nodes: vector, names: stringVector) -> Result<Blob> {
+    bin = byteVector()
+    views = stringVector()
+    accessors = stringVector()
+    images = stringVector()
+    places = stringVector()
+    roots = stringVector()
+    // These four hold their JSON as keys, so equal ones share a number.
+    samplers = dict()
+    textures = dict()
+    materials = dict()
+    entries = dict()
+    imageIds = dict()
+    firstAccessor = wordMap()
+    stored = meshCount(meshes)
+    for i in 0..nodes.len / nodeWords {
+        id = nodes[i * nodeWords + nodeMesh]
+        look = nodes[i * nodeWords + nodeFinish]
+        if id >= stored { return failure("glb: mesh id " + text(id) + " out of range on node " + text(i)) }
+        if look >= finishes.len / finishWords { return failure("glb: finish id " + text(look) + " out of range on node " + text(i)) }
+        xf = nodeTransform(nodes, i)
+        for k in 0..12 {
+            if !mesh.finite(fromBits(xf[k])) { return failure("glb: non-finite transform on node " + text(i)) }
+        }
+        if firstAccessor[id] == 0 {
+            m = meshAt(meshes, id)
+            problem = glbMeshProblem(m)
+            if problem != "" { return failure("glb: mesh " + text(id) + " " + problem) }
+            firstAccessor[id] = glbMesh(m, mut bin, mut views, mut accessors) * 2 + 2
+            if m[3] > 0 { firstAccessor[id] = firstAccessor[id] + 1 }
+        }
+        f = finishOf(finishes, look)
+        material = glbMaterial(pictures, f, mut bin, mut views, mut images, mut imageIds, mut samplers, mut textures)?
+        a = firstAccessor[id] / 2 - 1
+        color = ""
+        last = a + 3
+        if firstAccessor[id] % 2 == 1 {
+            color = ",\"COLOR_0\":" + text(a + 3)
+            last = a + 4
+        }
+        entry = "{\"name\":\"mesh_" + text(id) + "\",\"primitives\":[{\"attributes\":{\"POSITION\":" + text(a) + ",\"NORMAL\":" + text(a + 1)
+        entry = entry + ",\"TEXCOORD_0\":" + text(a + 2) + color + "},\"indices\":" + text(last) + ",\"material\":" + text(internKey(mut materials, material)) + "}]}"
+        name = nameOf(nodes, names, i)
+        if name == "" { name = "part_" + text(i) }
+        place = "{\"name\":" + json.quote(name) + ",\"mesh\":" + text(internKey(mut entries, entry)) + ",\"matrix\":["
+        for k in 0..12 {
+            place = place + amount(fromBits(xf[k]))
+            if k % 3 < 2 { place = place + "," } else if k < 11 { place = place + ",0," }
+        }
+        push(mut places, place + ",1]}")
+        push(mut roots, text(i))
+    }
+
+    doc = "{\"asset\":{\"version\":\"2.0\",\"generator\":\"velashot\"}"
+    if places.len == 0 { return packGlb(doc + "}", bin) }
+    used = stringVector()
+    extensions = stringVector()
+    push(mut extensions, "emissive_strength")
+    push(mut extensions, "ior")
+    push(mut extensions, "transmission")
+    push(mut extensions, "volume")
+    push(mut extensions, "clearcoat")
+    all = joinKeys(materials)
+    for e in extensions {
+        quoted = "\"KHR_materials_" + e + "\""
+        if contains(all, quoted) { push(mut used, quoted) }
+    }
+    if used.len > 0 { doc = doc + ",\"extensionsUsed\":[" + joinText(used, ",") + "]" }
+    doc = doc + ",\"scene\":0,\"scenes\":[{\"nodes\":[" + joinText(roots, ",") + "]}],\"nodes\":[" + joinText(places, ",") + "]"
+    doc = doc + ",\"meshes\":[" + joinKeys(entries) + "],\"materials\":[" + all + "]"
+    if textures.len > 0 { doc = doc + ",\"textures\":[" + joinKeys(textures) + "]" }
+    if images.len > 0 { doc = doc + ",\"images\":[" + joinText(images, ",") + "]" }
+    if samplers.len > 0 { doc = doc + ",\"samplers\":[" + joinKeys(samplers) + "]" }
+    pad4(mut bin, 0)
+    doc = doc + ",\"accessors\":[" + joinText(accessors, ",") + "],\"bufferViews\":[" + joinText(views, ",") + "],\"buffers\":[{\"byteLength\":" + text(bin.len) + "}]}"
+    return packGlb(doc, bin)
+}
+
+fn joinKeys(d: dict) -> string {
+    list = stringVector()
+    for i in 0..d.len { push(mut list, keyAt(d, i)) }
+    return joinText(list, ",")
+}
+
+// Join the JSON and the binary part.
+fn packGlb(doc: string, bin: byteVector) -> Result<Blob> {
+    size = (doc.len + 3) / 4 * 4
+    total = 20 + size
+    if bin.len > 0 { total = total + 8 + bin.len }
+    if total > 0xFFFFFFFF { return failure("glb: output exceeds 4 GiB GLB limit") }
+    out = byteVector()
+    put32(mut out, 0x46546C67)
+    put32(mut out, 2)
+    put32(mut out, total)
+    put32(mut out, size)
+    put32(mut out, 0x4E4F534A)
+    putText(mut out, doc)
+    pad4(mut out, ' ')
+    if bin.len > 0 {
+        put32(mut out, bin.len)
+        put32(mut out, 0x004E4942)
+        for c in bin { push(mut out, c) }
+    }
+    return success(packed(out))
+}
+
+fn glbMeshProblem(m: u64[]) -> string {
+    if !mesh.valid(m) { return "is not valid" }
+    if m[0] == 0 || m[1] == 0 { return "is empty" }
+    for i in 0..m[0] {
+        t = mesh.uvAt(m, i)
+        if !mesh.finiteV(mesh.position(m, i)) || !mesh.finiteV(mesh.normalAt(m, i)) || !mesh.finite(t.u) || !mesh.finite(t.v) { return "contains non-finite vertex attribute" }
+        c = mesh.colorAt(m, i)
+        if m[3] > 0 && !(unitRange(c.x) && unitRange(c.y) && unitRange(c.z)) { return "vertex color outside [0, 1]" }
+    }
+    return ""
+}
+
+fn unitRange(x: f64) -> bool {
+    return x >= 0.0 && x <= 1.0
+}
+
+// Write the streams of a mesh and give its first accessor. Positions, normals
+// and UVs share a view of 32 bytes per vertex.
+fn glbMesh(m: u64[], mut bin: byteVector, mut views: stringVector, mut accessors: stringVector) -> u64 {
+    pad4(mut bin, 0)
+    start = bin.len
+    low = mesh.position(m, 0)
+    high = low
+    for i in 0..m[0] {
+        p = mesh.position(m, i)
+        n = mesh.normalAt(m, i)
+        n2 = vec.dot(n, n)
+        if num.abs(n2 - 1.0) > 1.0e-4 {
+            if n2 > 1.0e-18 { n = vec.mul(n, 1.0 / sqrt(n2)) } else { n = vec.V3(0.0, 1.0, 0.0) }
+        }
+        t = mesh.uvAt(m, i)
+        low = mesh.lowest(low, p)
+        high = mesh.highest(high, p)
+        putPoint(mut bin, p)
+        putPoint(mut bin, n)
+        // glTF counts v from the top.
+        putFloat(mut bin, t.u)
+        putFloat(mut bin, 1.0 - t.v)
+    }
+    view = views.len
+    push(mut views, viewText(start, m[0] * 32, ",\"byteStride\":32,\"target\":34962"))
+    start = bin.len
+    if m[3] > 0 {
+        for i in 0..m[0] { putPoint(mut bin, mesh.colorAt(m, i)) }
+        push(mut views, viewText(start, m[0] * 12, ",\"target\":34962"))
+        start = bin.len
+    }
+    for i in 0..m[1] * 3 { put32(mut bin, mesh.corner(m, 0, i)) }
+    push(mut views, viewText(start, m[1] * 12, ",\"target\":34963"))
+    first = accessors.len
+    box = ",\"min\":" + tripleText(low) + ",\"max\":" + tripleText(high)
+    push(mut accessors, accessorText(view, 0, floats, m[0], "VEC3", box))
+    push(mut accessors, accessorText(view, 12, floats, m[0], "VEC3", ""))
+    push(mut accessors, accessorText(view, 24, floats, m[0], "VEC2", ""))
+    if m[3] > 0 { push(mut accessors, accessorText(view + 1, 0, floats, m[0], "VEC3", "")) }
+    push(mut accessors, accessorText(views.len - 1, 0, words32, m[1] * 3, "SCALAR", ""))
+    return first
+}
+
+// Minus zero becomes zero.
+fn putPoint(mut out: byteVector, p: vec.V3) {
+    putFloat(mut out, p.x + 0.0)
+    putFloat(mut out, p.y + 0.0)
+    putFloat(mut out, p.z + 0.0)
+}
+
+fn viewText(start: u64, size: u64, rest: string) -> string {
+    return "{\"buffer\":0,\"byteOffset\":" + text(start) + ",\"byteLength\":" + text(size) + rest + "}"
+}
+
+fn accessorText(view: u64, start: u64, component: u64, count: u64, kind: string, rest: string) -> string {
+    out = "{\"bufferView\":" + text(view)
+    if start > 0 { out = out + ",\"byteOffset\":" + text(start) }
+    return out + ",\"componentType\":" + text(component) + ",\"count\":" + text(count) + ",\"type\":\"" + kind + "\"" + rest + "}"
+}
+
+fn tripleText(p: vec.V3) -> string {
+    return "[" + amount(p.x) + "," + amount(p.y) + "," + amount(p.z) + "]"
+}
+
+// Zero for numbers that are not finite.
+fn tame(x: f64) -> f64 {
+    if mesh.finite(x) { return x }
+    return 0.0
+}
+
+fn tameRgb(f: u64[], at: u64) -> vec.V3 {
+    return vec.V3(num.max(tame(fromBits(f[at])), 0.0), num.max(tame(fromBits(f[at + 1])), 0.0), num.max(tame(fromBits(f[at + 2])), 0.0))
+}
+
+fn unitRgb(p: vec.V3) -> vec.V3 {
+    return vec.V3(num.clamp01(p.x), num.clamp01(p.y), num.clamp01(p.z))
+}
+
+fn largest(p: vec.V3) -> f64 {
+    return num.max(p.x, num.max(p.y, p.z))
+}
+
+// The JSON of a material. Writes the pictures it needs first.
+fn glbMaterial(pictures: vector, f: u64[], mut bin: byteVector, mut views: stringVector, mut images: stringVector, mut imageIds: dict, mut samplers: dict, mut textures: dict) -> Result {
+    flip = f[flipNormalAt] != 0
+    colorTexture = glbTexture(pictures, f[albedoMap], false, false, mut bin, mut views, mut images, mut imageIds, mut samplers, mut textures)?
+    normalTexture = glbTexture(pictures, f[normalMap], true, flip, mut bin, mut views, mut images, mut imageIds, mut samplers, mut textures)?
+    coatTexture = glbTexture(pictures, f[coatNormalMap], true, flip, mut bin, mut views, mut images, mut imageIds, mut samplers, mut textures)?
+    glowTexture = glbTexture(pictures, f[emissiveMap], false, false, mut bin, mut views, mut images, mut imageIds, mut samplers, mut textures)?
+    roughTexture = glbRoughTexture(pictures, f, mut bin, mut views, mut images, mut imageIds, mut samplers, mut textures)?
+
+    base = unitRgb(tameRgb(f, albedoAt))
+    out = "{\"pbrMetallicRoughness\":{\"baseColorFactor\":[" + amount(base.x) + "," + amount(base.y) + "," + amount(base.z) + ",1],\"metallicFactor\":"
+    out = out + amount(num.clamp01(tame(fromBits(f[metallicAt])))) + ",\"roughnessFactor\":" + amount(num.clamp01(tame(fromBits(f[roughnessAt]))))
+    out = out + textureText(",\"baseColorTexture\"", colorTexture, 1.0) + textureText(",\"metallicRoughnessTexture\"", roughTexture, 1.0) + "}"
+    strength = fromBits(f[normalStrengthAt])
+    if !mesh.finite(strength) { strength = 1.0 }
+    out = out + textureText(",\"normalTexture\"", normalTexture, strength) + textureText(",\"emissiveTexture\"", glowTexture, 1.0)
+
+    glow = tameRgb(f, emissionAt)
+    bright = largest(glow)
+    extra = stringVector()
+    if bright > 1.0 {
+        glow = unitRgb(vec.mul(glow, 1.0 / bright))
+        push(mut extra, "\"KHR_materials_emissive_strength\":{\"emissiveStrength\":" + amount(bright) + "}")
+    }
+    if bright > 0.0 { out = out + ",\"emissiveFactor\":" + tripleText(glow) }
+    thin = num.max(tame(fromBits(f[thinAt])), 0.0)
+    if thin > 0.0 { out = out + ",\"doubleSided\":true" }
+
+    // Only a clear solid transmits, whatever its transmission says.
+    solid = tame(fromBits(f[iorAt]))
+    through = tame(fromBits(f[transmissionAt]))
+    clear = solid > 1.0 && through > 0.0
+    ior = 1.5
+    if tame(fromBits(f[baseIorAt])) > 1.0 { ior = fromBits(f[baseIorAt]) }
+    if clear { ior = solid }
+    if num.abs(ior - 1.5) > 1.0e-5 { push(mut extra, "\"KHR_materials_ior\":{\"ior\":" + amount(ior) + "}") }
+    if clear {
+        push(mut extra, "\"KHR_materials_transmission\":{\"transmissionFactor\":" + amount(num.clamp01(through)) + "}")
+        sigma = tameRgb(f, sigmaAt)
+        most = largest(sigma)
+        if most > 0.0 || thin > 0.0 {
+            thickness = 1.0
+            if thin > 0.0 { thickness = thin }
+            volume = "\"KHR_materials_volume\":{\"thicknessFactor\":" + amount(thickness)
+            if most > 0.0 {
+                distance = 1.0
+                if most > 1.0 { distance = 1.0 / most }
+                left = vec.V3(num.exp(0.0 - sigma.x * distance), num.exp(0.0 - sigma.y * distance), num.exp(0.0 - sigma.z * distance))
+                volume = volume + ",\"attenuationDistance\":" + amount(distance) + ",\"attenuationColor\":" + tripleText(unitRgb(left))
+            }
+            push(mut extra, volume + "}")
+        }
+    }
+    coat = num.clamp01(tame(fromBits(f[clearcoatAt])))
+    if coat > 0.0 || coatTexture > 0 {
+        coatText = "\"KHR_materials_clearcoat\":{\"clearcoatFactor\":" + amount(coat) + ",\"clearcoatRoughnessFactor\":" + amount(num.clamp01(tame(fromBits(f[coatRoughnessAt]))))
+        push(mut extra, coatText + textureText(",\"clearcoatNormalTexture\"", coatTexture, strength) + "}")
+    }
+    if extra.len > 0 { out = out + ",\"extensions\":{" + joinText(extra, ",") + "}" }
+    return success(out + "}")
+}
+
+// A reference to a texture. The number is one too high, 0 for none.
+fn textureText(key: string, texture: u64, scale: f64) -> string {
+    if texture == 0 { return "" }
+    out = key + ":{\"index\":" + text(texture - 1)
+    if scale != 1.0 { out = out + ",\"scale\":" + amount(scale) }
+    return out + "}"
+}
+
+// Give the store position of the picture in a binding, or why there is none.
+fn bound(pictures: vector, word: u64) -> Result<u64> {
+    at = pictureAt(pictures, (word & 0xFFFFFFFF) - 1)
+    if word & 0xFFFFFFFF == 0 || at >= pictures.len || word >> 32 & 0xFF > 2 || word >> 40 > 2 { return failure("glb: picture binding out of range") }
+    return success(at)
+}
+
+// Write a picture as a texture. Gives its number plus one, or 0 for none.
+fn glbTexture(pictures: vector, word: u64, isNormal: bool, flip: bool, mut bin: byteVector, mut views: stringVector, mut images: stringVector, mut imageIds: dict, mut samplers: dict, mut textures: dict) -> Result<u64> {
+    if word == 0 { return success(0) }
+    at = bound(pictures, word)?
+    kind = pictures[at + 1]
+    if !isNormal && kind == slope16 { return failure("glb: RG16 slope map cannot be bound as a non-normal texture") }
+    if !isNormal && kind == normal16 { return failure("glb: RGBA16 normal map cannot be bound as a non-normal texture") }
+    if flip && (kind == encoded || kind == hdr16 || kind == scalar16) { return failure("glb: a flipped normal map requires raw RGBA8, RGBA16, or RG16 pixels") }
+    key = "plain/" + text(word & 0xFFFFFFFF)
+    if flip { key = "flip/" + text(word & 0xFFFFFFFF) }
+    if !hasKey(imageIds, key) {
+        pad4(mut bin, 0)
+        start = bin.len
+        mime = "image/png"
+        if kind == encoded {
+            data = pictureBytes(pictures, (word & 0xFFFFFFFF) - 1)
+            mime = mimeOf(data)
+            putBytes(mut bin, data)
+        } else {
+            pixels = array(pictures[at + 2] * pictures[at + 3])
+            for i in 0..pixels.len { pixels[i] = pixelOf(pictures, at, i, flip) }
+            appendPng(mut bin, pixels, pictures[at + 2], pictures[at + 3])
+        }
+        imageIds[key] = keepImage(start, mime, mut bin, mut views, mut images)
+    }
+    return success(textureOf(imageIds[key], word, mut samplers, mut textures))
+}
+
+fn keepImage(start: u64, mime: string, mut bin: byteVector, mut views: stringVector, mut images: stringVector) -> u64 {
+    push(mut images, "{\"bufferView\":" + text(views.len) + ",\"mimeType\":\"" + mime + "\"}")
+    push(mut views, viewText(start, bin.len - start, ""))
+    pad4(mut bin, 0)
+    return images.len - 1
+}
+
+fn textureOf(image: u64, word: u64, mut samplers: dict, mut textures: dict) -> u64 {
+    out = "{\"source\":" + text(image)
+    u = word >> 32 & 0xFF
+    v = word >> 40
+    if u != 0 || v != 0 {
+        sampler = "{\"wrapS\":" + text(wrapCode(u)) + ",\"wrapT\":" + text(wrapCode(v)) + "}"
+        out = out + ",\"sampler\":" + text(internKey(mut samplers, sampler))
+    }
+    return internKey(mut textures, out + "}") + 1
+}
+
+fn wrapCode(wrap: u64) -> u64 {
+    if wrap == 1 { return 33071 }
+    if wrap == 2 { return 33648 }
+    return 10497
+}
+
+// Roughness and metal maps join in one picture: green roughness, blue metal.
+// A combined map multiplies them. Pictures of other sizes give their nearest
+// pixel.
+fn glbRoughTexture(pictures: vector, f: u64[], mut bin: byteVector, mut views: stringVector, mut images: stringVector, mut imageIds: dict, mut samplers: dict, mut textures: dict) -> Result<u64> {
+    rough = f[roughnessMap]
+    metal = f[metallicMap]
+    both = f[metalRoughMap]
+    if rough == 0 && metal == 0 { return glbTexture(pictures, both, false, false, mut bin, mut views, mut images, mut imageIds, mut samplers, mut textures) }
+    lead = rough
+    if lead == 0 { lead = metal }
+    at = bound(pictures, lead)?
+    roughAt = pictures.len
+    metalAt = pictures.len
+    bothAt = pictures.len
+    if rough != 0 { roughAt = bound(pictures, rough)? }
+    if metal != 0 { metalAt = bound(pictures, metal)? }
+    if both != 0 { bothAt = bound(pictures, both)? }
+    if !isRgba(pictures, roughAt) || !isRgba(pictures, metalAt) || !isRgba(pictures, bothAt) { return failure("glb: repacking metallic/roughness requires raw RGBA8 maps") }
+    key = "orm/" + text(rough & 0xFFFFFFFF) + "/" + text(metal & 0xFFFFFFFF) + "/" + text(both & 0xFFFFFFFF)
+    if !hasKey(imageIds, key) {
+        w = pictures[at + 2]
+        h = pictures[at + 3]
+        pixels = array(w * h)
+        for i in 0..w * h {
+            g = pixelNear(pictures, roughAt, i % w, i / w, w, h) & 255
+            b = pixelNear(pictures, metalAt, i % w, i / w, w, h) & 255
+            p = pixelNear(pictures, bothAt, i % w, i / w, w, h)
+            if both != 0 {
+                g = (g * (p >> 8 & 255) + 127) / 255
+                b = (b * (p >> 16 & 255) + 127) / 255
+            }
+            pixels[i] = 255 | g << 8 | b << 16 | 0xFF000000
+        }
+        pad4(mut bin, 0)
+        start = bin.len
+        appendPng(mut bin, pixels, w, h)
+        imageIds[key] = keepImage(start, "image/png", mut bin, mut views, mut images)
+    }
+    return success(textureOf(imageIds[key], lead, mut samplers, mut textures))
+}
+
+fn isRgba(pictures: vector, at: u64) -> bool {
+    return at == pictures.len || pictures[at + 1] == rgba8
+}
+
+// The pixel for (x, y) of a w by h picture. White without a picture.
+fn pixelNear(pictures: vector, at: u64, x: u64, y: u64, w: u64, h: u64) -> u64 {
+    if at == pictures.len { return 0xFFFFFFFF }
+    return pixelOf(pictures, at, y * pictures[at + 3] / h * pictures[at + 2] + x * pictures[at + 2] / w, false)
+}
+
+// Reading glTF --------------------------------------------------------------
+// Upstream src/geometry/io/gltf3d.blood. One buffer, plain accessors,
+// triangles, PNG and JPEG pictures and the usual material extensions. The
+// JSON stays text, and a place in it is the offset of a value, 0 for none.
+
+// The offset of the next byte that is not space.
+fn solid(s: string, start: u64) -> u64 {
+    at = start
+    while at < s.len && s[at] <= 32 { at = at + 1 }
+    return at
+}
+
+// The offset of every value in the array at `at`. The text must be valid.
+fn listOf(doc: string, at: u64, mut out: vector) -> Result<u64> {
+    clear(mut out)
+    if at == 0 { return success(0) }
+    if doc[at] != '[' { return failure("glTF: expected a list at byte " + text(at)) }
+    i = solid(doc, at + 1)
+    while doc[i] != ']' {
+        push(mut out, i)
+        i = solid(doc, json.next(doc, i))
+        if doc[i] == ',' { i = solid(doc, i + 1) }
+    }
+    return success(out.len)
+}
+
+// The offset of every field of the object at `at`. Nulls count as absent.
+fn fieldsOf(doc: string, at: u64, mut out: dict) -> Result<u64> {
+    if at == 0 { return success(0) }
+    if doc[at] != '{' || json.object(doc, at, mut out) == 0 { return failure("glTF: expected an object at byte " + text(at)) }
+    return success(dropNulls(doc, mut out))
+}
+
+fn dropNulls(doc: string, mut out: dict) -> u64 {
+    for i in 0..out.len {
+        if doc[valueAt(out, i)] == 'n' { out[keyAt(out, i)] = 0 }
+    }
+    return out.len
+}
+
+// A whole number. An absent one gives the fallback.
+fn whole(doc: string, at: u64, fallback: u64) -> Result<u64> {
+    if at == 0 { return success(fallback) }
+    stop = json.next(doc, at)
+    n = 0
+    for i in at..stop {
+        if !digit(doc[i]) || n > 1000000000000000 { return failure("glTF: expected a whole number at byte " + text(at)) }
+        n = n * 10 + doc[i] - '0'
+    }
+    return success(n)
+}
+
+// A whole number that must be there.
+fn needed(doc: string, f: dict, key: string) -> Result<u64> {
+    if f[key] == 0 { return failure("glTF: missing " + key) }
+    return whole(doc, f[key], 0)
+}
+
+// A number that may be absent. Upstream refuses numbers beyond 32-bit floats.
+fn real(doc: string, at: u64, fallback: f64) -> Result<f64> {
+    if at == 0 { return success(fallback) }
+    n = decimal(doc, at, json.next(doc, at))
+    if !n.ok || !mesh.finite(n.value) { return failure("glTF: expected a number at byte " + text(at)) }
+    return success(n.value)
+}
+
+fn isTrue(doc: string, at: u64) -> bool {
+    return at != 0 && doc[at] == 't'
+}
+
+// A list of exactly `count` numbers, as doubles.
+fn realsOf(doc: string, at: u64, count: u64, mut out: vector) -> Result<u64> {
+    list = vector()
+    n = listOf(doc, at, mut list)?
+    if n != count { return failure("glTF: expected " + text(count) + " numbers at byte " + text(at)) }
+    clear(mut out)
+    for i in list { push(mut out, floatBits(real(doc, i, 0.0)?)) }
+    return success(count)
+}
+
+// Put a color of `count` numbers from 0 to 1 into a finish. Absent keeps it.
+fn colorInto(doc: string, at: u64, count: u64, mut f: u64[], word: u64) -> Result<u64> {
+    if at == 0 { return success(0) }
+    c = vector()
+    n = realsOf(doc, at, count, mut c)?
+    for x in c {
+        if !unitRange(fromBits(x)) { return failure("glTF: colour outside [0,1]") }
+    }
+    for i in 0..3 { f[word + i] = c[i] }
+    return success(n)
+}
+
+// A run of numbers in the binary part.
+struct Stream {
+    start: u64
+    step: u64
+    count: u64
+    bytes: u64          // per number: 1, 2 or 4
+    channels: u64
+}
+
+// Check an accessor. `kind` is SCALAR for indices, VEC2 for UVs, VEC3, or
+// COLOR_0 for colors of three or four numbers.
+fn streamOf(doc: string, accessors: vector, views: vector, id: u64, kind: string, size: u64) -> Result<Stream> {
+    if id >= accessors.len { return failure("glTF: accessor index out of range") }
+    a = dict()
+    v = dict()
+    n = fieldsOf(doc, accessors[id], mut a)?
+    view = needed(doc, a, "bufferView")?
+    count = needed(doc, a, "count")?
+    component = needed(doc, a, "componentType")?
+    shift = whole(doc, a["byteOffset"], 0)?
+    shape = json.stringAt(doc, a["type"])?
+    fits = shape == kind
+    if kind == "COLOR_0" { fits = shape == "VEC3" || shape == "VEC4" }
+    if !fits || view >= views.len || count == 0 || count > 16777216 || a["sparse"] != 0 { return failure("glTF: invalid or sparse accessor") }
+    n = fieldsOf(doc, views[view], mut v)?
+    buffer = needed(doc, v, "buffer")?
+    from = whole(doc, v["byteOffset"], 0)?
+    room = needed(doc, v, "byteLength")?
+    gap = whole(doc, v["byteStride"], 0)?
+    normalized = isTrue(doc, a["normalized"])
+    small = component == 5121 || component == 5123
+    bytes = 4
+    if component == 5121 { bytes = 1 }
+    if component == 5123 { bytes = 2 }
+    channels = 3
+    if shape == "SCALAR" { channels = 1 }
+    if shape == "VEC2" { channels = 2 }
+    if shape == "VEC4" { channels = 4 }
+    width = channels * bytes
+    step = gap
+    if gap == 0 { step = width }
+    good = true
+    if kind == "SCALAR" {
+        good = (small || component == words32) && !normalized && gap == 0
+    } else {
+        good = component == floats && !normalized
+        if (kind == "VEC2" || kind == "COLOR_0") && small && normalized { good = true }
+    }
+    if kind == "COLOR_0" && (shift % 4 != 0 || step % 4 != 0) { good = false }
+    if !good || step < width || step > 252 || gap % 4 != 0 { return failure("glTF: invalid component type, normalization or stride") }
+    if buffer != 0 || from > size || room > size - from || shift > room || (count - 1) * step + width > room - shift || (shift + from) % bytes != 0 || shift % bytes != 0 {
+        return failure("glTF: accessor out of bounds or misaligned")
+    }
+    return success(Stream(from + shift, step, count, bytes, channels))
+}
+
+// One number of a stream, small ones scaled to 0..1.
+fn component(data: u8[], s: Stream, i: u64, k: u64) -> f64 {
+    at = s.start + i * s.step + k * s.bytes
+    if s.bytes == 1 { return f64(data[at]) / 255.0 }
+    if s.bytes == 2 { return f64(read16(data, at)) / 65535.0 }
+    return wide(read32(data, at))
+}
+
+fn tripleAt(data: u8[], s: Stream, i: u64) -> vec.V3 {
+    return vec.V3(component(data, s, i, 0), component(data, s, i, 1), component(data, s, i, 2))
+}
+
+fn indexAt(data: u8[], s: Stream, i: u64) -> u64 {
+    at = s.start + i * s.step
+    if s.bytes == 1 { return data[at] }
+    if s.bytes == 2 { return read16(data, at) }
+    return read32(data, at)
+}
+
+// The accessors of a primitive as text.
+fn streamKey(doc: string, a: dict, indices: u64) -> Result {
+    streams = stringVector()
+    push(mut streams, "POSITION")
+    push(mut streams, "NORMAL")
+    push(mut streams, "TEXCOORD_0")
+    push(mut streams, "COLOR_0")
+    key = "-"
+    if indices != 0 { key = text(whole(doc, indices, 0)?) }
+    for s in streams {
+        key = key + "/"
+        if a[s] != 0 { key = key + text(whole(doc, a[s], 0)?) }
+    }
+    return success(key)
+}
+
+// Read a primitive into the store. `bin` starts at its first byte.
+fn readPrimitive(doc: string, bin: u8[], accessors: vector, views: vector, a: dict, indices: u64, mut meshes: vector) -> Result<u64> {
+    points = streamOf(doc, accessors, views, needed(doc, a, "POSITION")?, "VEC3", bin.len)?
+    n = points.count
+    normals = points
+    uvs = points
+    tints = points
+    order = points
+    if a["NORMAL"] != 0 { normals = streamOf(doc, accessors, views, whole(doc, a["NORMAL"], 0)?, "VEC3", bin.len)? }
+    if a["TEXCOORD_0"] != 0 { uvs = streamOf(doc, accessors, views, whole(doc, a["TEXCOORD_0"], 0)?, "VEC2", bin.len)? }
+    if a["COLOR_0"] != 0 { tints = streamOf(doc, accessors, views, whole(doc, a["COLOR_0"], 0)?, "COLOR_0", bin.len)? }
+    if indices != 0 { order = streamOf(doc, accessors, views, whole(doc, indices, 0)?, "SCALAR", bin.len)? }
+    if normals.count != n || uvs.count != n || order.count % 3 != 0 { return failure("glTF: inconsistent primitive counts") }
+    if tints.count != n { return failure("glTF: paint count must match POSITION") }
+    m = mesh.blank(n, order.count / 3, true, a["COLOR_0"] != 0, false)
+    for i in 0..n {
+        p = tripleAt(bin, points, i)
+        axis = vec.V3(0.0, 0.0, 0.0)
+        if a["NORMAL"] != 0 { axis = tripleAt(bin, normals, i) }
+        u = 0.0
+        v = 0.0
+        if a["TEXCOORD_0"] != 0 {
+            u = component(bin, uvs, i, 0)
+            v = 1.0 - component(bin, uvs, i, 1)
+        }
+        if !mesh.finiteV(p) || !mesh.finiteV(axis) || !mesh.finite(u) || !mesh.finite(v) { return failure("glTF: non-finite attribute") }
+        mesh.setPosition(mut m, i, p)
+        mesh.setNormal(mut m, i, mesh.unitOr(axis, axis))
+        m[m[2] + i * 2] = floatBits(u)
+        m[m[2] + i * 2 + 1] = floatBits(v)
+        if a["COLOR_0"] != 0 {
+            for k in 0..tints.channels {
+                c = component(bin, tints, i, k)
+                if !unitRange(c) { return failure("glTF: COLOR_0 outside [0,1]") }
+                if k < 3 { m[m[3] + i * 3 + k] = floatBits(c) }
+            }
+        }
+    }
+    for i in 0..order.count {
+        k = i
+        if indices != 0 { k = indexAt(bin, order, i) }
+        if k >= n { return failure("glTF: index outside primitive") }
+        m[8 + n * 6 + i] = k
+    }
+    if a["NORMAL"] == 0 {
+        sums = array(n * 3)
+        for t in 0..m[1] {
+            f = mesh.face(m, t)
+            for k in 0..3 { mesh.addTo(mut sums, mesh.corner(m, t, k), f) }
+        }
+        for i in 0..n {
+            sum = vec.load(sums, i * 3)
+            mesh.setNormal(mut m, i, mesh.unitOr(sum, sum))
+        }
+    }
+    return success(addMesh(mut meshes, m))
+}
+
+// Bind the texture a material refers to. Its picture is added once.
+fn readTexture(doc: string, bin: u8[], root: dict, views: vector, info: u64, mut pictures: vector, mut seen: wordMap) -> Result<u64> {
+    if info == 0 { return success(0) }
+    t = dict()
+    n = fieldsOf(doc, info, mut t)?
+    list = vector()
+    n = listOf(doc, root["textures"], mut list)?
+    index = needed(doc, t, "index")?
+    if whole(doc, t["texCoord"], 0)? != 0 || index >= list.len { return failure("glTF: invalid texture or unsupported TEXCOORD set") }
+    texture = dict()
+    n = fieldsOf(doc, list[index], mut texture)?
+    source = needed(doc, texture, "source")?
+    n = listOf(doc, root["images"], mut list)?
+    if source >= list.len { return failure("glTF: texture source out of range") }
+    if seen[source] == 0 { seen[source] = readImage(doc, bin, views, list[source], mut pictures)? + 1 }
+    u = 0
+    v = 0
+    if texture["sampler"] != 0 {
+        k = whole(doc, texture["sampler"], 0)?
+        n = listOf(doc, root["samplers"], mut list)?
+        if k >= list.len { return failure("glTF: sampler index out of range") }
+        s = dict()
+        n = fieldsOf(doc, list[k], mut s)?
+        u = readWrap(whole(doc, s["wrapS"], 10497)?)?
+        v = readWrap(whole(doc, s["wrapT"], 10497)?)?
+    }
+    return success(bind(seen[source] - 1, u, v))
+}
+
+fn readWrap(code: u64) -> Result<u64> {
+    if code == 10497 { return success(0) }
+    if code == 33071 { return success(1) }
+    if code == 33648 { return success(2) }
+    return failure("glTF: invalid sampler wrap mode")
+}
+
+fn readImage(doc: string, bin: u8[], views: vector, at: u64, mut pictures: vector) -> Result<u64> {
+    image = dict()
+    n = fieldsOf(doc, at, mut image)?
+    view = needed(doc, image, "bufferView")?
+    if image["uri"] != 0 || view >= views.len { return failure("glTF: expected an embedded image bufferView") }
+    v = dict()
+    n = fieldsOf(doc, views[view], mut v)?
+    from = whole(doc, v["byteOffset"], 0)?
+    size = needed(doc, v, "byteLength")?
+    if needed(doc, v, "buffer")? != 0 || whole(doc, v["byteStride"], 0)? != 0 || size < 8 || size > 268435456 || from > bin.len || size > bin.len - from { return failure("glTF: invalid image view") }
+    data = heap(size)
+    for i in 0..size { data[i] = bin[from + i] }
+    mime = json.stringAt(doc, image["mimeType"])?
+    if mime == "" || mimeOf(data) != mime { return failure("glTF: expected embedded PNG or JPEG with matching MIME type") }
+    return addEncoded(mut pictures, data)
+}
+
+// Absorption that leaves `left` of the light after a distance.
+fn absorption(left: f64, distance: f64) -> f64 {
+    if left >= 1.0 { return 0.0 }
+    s = 0.0 - num.log(num.max(left, 1.0e-30)) / distance
+    if !mesh.finite(s) || s > 1.0e30 { return 1.0e30 }
+    return num.max(s, 0.0)
+}
+
+// Read a material into the store. Textures need UVs.
+fn readMaterial(doc: string, bin: u8[], root: dict, views: vector, at: u64, hasUv: bool, mut pictures: vector, mut seen: wordMap, mut finishes: vector) -> Result<u64> {
+    m = dict()
+    n = fieldsOf(doc, at, mut m)?
+    if m["alphaMode"] != 0 && json.stringAt(doc, m["alphaMode"])? != "OPAQUE" { return failure("glTF: expected OPAQUE coverage (MASK and BLEND not supported)") }
+    f = finish()
+    // What glTF means when it leaves something out.
+    putRgb(mut f, albedoAt, 1.0, 1.0, 1.0)
+    pbr = dict()
+    n = fieldsOf(doc, m["pbrMetallicRoughness"], mut pbr)?
+    n = colorInto(doc, pbr["baseColorFactor"], 4, mut f, albedoAt)?
+    put(mut f, roughnessAt, real(doc, pbr["roughnessFactor"], 1.0)?)
+    put(mut f, metallicAt, real(doc, pbr["metallicFactor"], 1.0)?)
+    n = colorInto(doc, m["emissiveFactor"], 3, mut f, emissionAt)?
+
+    e = dict()
+    n = fieldsOf(doc, m["extensions"], mut e)?
+    x = dict()
+    n = fieldsOf(doc, e["KHR_materials_transmission"], mut x)?
+    through = real(doc, x["transmissionFactor"], 0.0)?
+    y = dict()
+    n = fieldsOf(doc, e["KHR_materials_ior"], mut y)?
+    ior = real(doc, y["ior"], 1.5)?
+    glow = dict()
+    n = fieldsOf(doc, e["KHR_materials_emissive_strength"], mut glow)?
+    strength = real(doc, glow["emissiveStrength"], 1.0)?
+    coat = dict()
+    n = fieldsOf(doc, e["KHR_materials_clearcoat"], mut coat)?
+    if e["KHR_materials_clearcoat"] != 0 {
+        put(mut f, clearcoatAt, real(doc, coat["clearcoatFactor"], 0.0)?)
+        put(mut f, coatRoughnessAt, real(doc, coat["clearcoatRoughnessFactor"], 0.0)?)
+    }
+    gloss = dict()
+    n = fieldsOf(doc, e["KHR_materials_specular"], mut gloss)?
+    put(mut f, specularAt, real(doc, gloss["specularFactor"], 1.0)?)
+    n = colorInto(doc, gloss["specularColorFactor"], 3, mut f, specularTintAt)?
+    if e["KHR_materials_sheen"] != 0 {
+        sheen = dict()
+        n = fieldsOf(doc, e["KHR_materials_sheen"], mut sheen)?
+        putRgb(mut f, fuzzColorAt, 0.0, 0.0, 0.0)
+        n = colorInto(doc, sheen["sheenColorFactor"], 3, mut f, fuzzColorAt)?
+        put(mut f, fuzzRoughnessAt, real(doc, sheen["sheenRoughnessFactor"], 0.0)?)
+        if largest(vec.load(f, fuzzColorAt)) > 0.0 { put(mut f, fuzzAt, 1.0) }
+    }
+    if e["KHR_materials_volume"] != 0 {
+        volume = dict()
+        n = fieldsOf(doc, e["KHR_materials_volume"], mut volume)?
+        thickness = real(doc, volume["thicknessFactor"], 0.0)?
+        if thickness < 0.0 { return failure("glTF: invalid volume thicknessFactor") }
+        putRgb(mut f, sigmaAt, 1.0, 1.0, 1.0)
+        n = colorInto(doc, volume["attenuationColor"], 3, mut f, sigmaAt)?
+        left = vec.load(f, sigmaAt)
+        putRgb(mut f, sigmaAt, 0.0, 0.0, 0.0)
+        if volume["attenuationDistance"] != 0 {
+            d = real(doc, volume["attenuationDistance"], 0.0)?
+            if d <= 0.0 { return failure("glTF: invalid volume attenuationDistance") }
+            putRgb(mut f, sigmaAt, absorption(left.x, d), absorption(left.y, d), absorption(left.z, d))
+        }
+        // The writer marks thin sheets as double-sided.
+        if isTrue(doc, m["doubleSided"]) { put(mut f, thinAt, thickness) }
+    }
+    vec.store(mut f, emissionAt, vec.mul(vec.load(f, emissionAt), strength))
+    put(mut f, transmissionAt, through)
+    put(mut f, baseIorAt, ior)
+    if through > 0.0 { put(mut f, iorAt, ior) }
+
+    normal = dict()
+    n = fieldsOf(doc, m["normalTexture"], mut normal)?
+    put(mut f, normalStrengthAt, real(doc, normal["scale"], 1.0)?)
+    coatNormal = dict()
+    n = fieldsOf(doc, coat["clearcoatNormalTexture"], mut coatNormal)?
+    put(mut f, coatNormalStrengthAt, real(doc, coatNormal["scale"], 1.0)?)
+    if fromBits(f[coatNormalStrengthAt]) < 0.0 { return failure("glTF: invalid clearcoat normal scale") }
+    shade = dict()
+    n = fieldsOf(doc, m["occlusionTexture"], mut shade)?
+    put(mut f, occlusionStrengthAt, real(doc, shade["strength"], 1.0)?)
+    good = ior >= 1.0 && ior <= 3.0 && strength >= 0.0 && unitRange(through)
+    ranged = [roughnessAt, metallicAt, clearcoatAt, coatRoughnessAt, specularAt, occlusionStrengthAt, fuzzRoughnessAt]
+    for word in ranged { good = good && unitRange(fromBits(f[word])) }
+    if !good { return failure("glTF: invalid material") }
+
+    f[albedoMap] = readTexture(doc, bin, root, views, pbr["baseColorTexture"], mut pictures, mut seen)?
+    f[normalMap] = readTexture(doc, bin, root, views, m["normalTexture"], mut pictures, mut seen)?
+    f[coatNormalMap] = readTexture(doc, bin, root, views, coat["clearcoatNormalTexture"], mut pictures, mut seen)?
+    f[coatRoughnessMap] = readTexture(doc, bin, root, views, coat["clearcoatRoughnessTexture"], mut pictures, mut seen)?
+    f[occlusionMap] = readTexture(doc, bin, root, views, m["occlusionTexture"], mut pictures, mut seen)?
+    f[metalRoughMap] = readTexture(doc, bin, root, views, pbr["metallicRoughnessTexture"], mut pictures, mut seen)?
+    f[emissiveMap] = readTexture(doc, bin, root, views, m["emissiveTexture"], mut pictures, mut seen)?
+    for word in albedoMap..finishWords {
+        if f[word] != 0 && !hasUv { return failure("glTF: textured primitive has no TEXCOORD_0") }
+    }
+    return success(addFinish(mut finishes, f))
+}
+
+// The transform of a node in its parent.
+fn readTurn(doc: string, node: dict, mut xf: u64[]) -> Result<u64> {
+    if node["skin"] != 0 { return failure("glTF: a skinned node needs a joint palette") }
+    v = vector()
+    if node["matrix"] != 0 {
+        n = realsOf(doc, node["matrix"], 16, mut v)?
+        if node["translation"] != 0 || node["rotation"] != 0 || node["scale"] != 0 || fromBits(v[3]) != 0.0 || fromBits(v[7]) != 0.0 || fromBits(v[11]) != 0.0 || fromBits(v[15]) != 1.0 {
+            return failure("glTF: expected an affine matrix without TRS")
+        }
+        for i in 0..4 {
+            for k in 0..3 { xf[i * 3 + k] = v[i * 4 + k] }
+        }
+        return success(n)
+    }
+    for i in 0..12 { xf[i] = 0 }
+    for i in 0..3 { put(mut xf, i * 4, 1.0) }
+    if node["rotation"] != 0 {
+        n = realsOf(doc, node["rotation"], 4, mut v)?
+        axis = vec.V3(fromBits(v[0]), fromBits(v[1]), fromBits(v[2]))
+        w = fromBits(v[3])
+        if num.abs(vec.dot(axis, axis) + w * w - 1.0) > 0.001 { return failure("glTF: expected a unit quaternion") }
+        q = mesh.quaternion(axis, w)
+        for i in 0..9 { xf[i] = q[i] }
+    }
+    if node["scale"] != 0 {
+        n = realsOf(doc, node["scale"], 3, mut v)?
+        for i in 0..3 { vec.store(mut xf, i * 3, vec.mul(vec.load(xf, i * 3), fromBits(v[i]))) }
+    }
+    if node["translation"] != 0 {
+        n = realsOf(doc, node["translation"], 3, mut v)?
+        for i in 0..3 { xf[9 + i] = v[i] }
+    }
+    return success(12)
+}
+
+// The meshes of the default scene as words of 14: node, mesh and transform.
+fn placements(doc: string, root: dict, nodes: vector, sourceCount: u64, mut out: vector) -> Result<u64> {
+    scenes = vector()
+    n = listOf(doc, root["scenes"], mut scenes)?
+    which = whole(doc, root["scene"], 0)?
+    if which >= scenes.len { return failure("glTF: no default scene") }
+    scene = dict()
+    n = fieldsOf(doc, scenes[which], mut scene)?
+    children = vector()
+    n = listOf(doc, scene["nodes"], mut children)?
+    // Thirteen words per visit: the node and the transform of its parent.
+    visits = vector()
+    still = mesh.identity()
+    for c in children {
+        push(mut visits, whole(doc, c, 0)?)
+        for word in still { push(mut visits, word) }
+    }
+    seen = wordMap()
+    own = array(12)
+    parent = array(12)
+    at = 0
+    while at < visits.len {
+        node = visits[at]
+        for i in 0..12 { parent[i] = visits[at + 1 + i] }
+        at = at + 13
+        if node >= nodes.len || seen[node] != 0 { return failure("glTF: invalid node reference or repeated parent") }
+        seen[node] = 1
+        f = dict()
+        n = fieldsOf(doc, nodes[node], mut f)?
+        n = readTurn(doc, f, mut own)?
+        world = mesh.compose(parent, own)
+        d = mesh.determinant(world)
+        if !mesh.finite(d) || num.abs(d) < 1.0e-12 || !mesh.finiteV(vec.load(world, 9)) { return failure("glTF: unusable world transform") }
+        if f["mesh"] != 0 {
+            index = whole(doc, f["mesh"], 0)?
+            if index >= sourceCount { return failure("glTF: mesh index out of range") }
+            push(mut out, node)
+            push(mut out, index)
+            for word in world { push(mut out, word) }
+        }
+        n = listOf(doc, f["children"], mut children)?
+        for c in children {
+            push(mut visits, whole(doc, c, 0)?)
+            for word in world { push(mut visits, word) }
+        }
+    }
+    return success(out.len / 14)
+}
+
+// Check the frame of a .glb and give the offset of its binary part. The JSON
+// is at byte 20, up to 8 bytes before that offset.
+fn glbFrame(data: u8[]) -> Result<u64> {
+    if data.len < 28 || read32(data, 0) != 0x46546C67 || read32(data, 4) != 2 || read32(data, 8) != data.len || read32(data, 16) != 0x4E4F534A { return failure("glTF: invalid GLB 2.0 header") }
+    end = 20 + read32(data, 12)
+    if end % 4 != 0 || end + 8 > data.len || read32(data, end + 4) != 0x004E4942 { return failure("glTF: missing BIN chunk") }
+    size = read32(data, end)
+    if size % 4 != 0 || end + 8 + size != data.len { return failure("glTF: invalid BIN size") }
+    return success(end + 8)
+}
+
+// Read a .glb file into the stores and give the number of nodes added. With
+// `place` they are the default scene. Without it, every primitive of the file
+// becomes one node at the origin, for use as a library.
+fn readGlb(data: u8[], place: bool, mut meshes: vector, mut pictures: vector, mut finishes: vector, mut nodes: vector, mut names: stringVector) -> Result<u64> {
+    start = glbFrame(data)?
+    raw = heap(start - 28)
+    for i in 0..raw.len { raw[i] = data[20 + i] }
+    doc = scan.asText(raw)?
+    bin = heap(data.len - start)
+    for i in 0..bin.len { bin[i] = data[start + i] }
+    return readDocument(doc, "", bin, place, mut meshes, mut pictures, mut finishes, mut nodes, mut names)
+}
+
+// Read the default scene of a .gltf file. The caller loads the binary file and
+// passes the name the document must use for it.
+fn readGltf(doc: string, uri: string, bin: u8[], mut meshes: vector, mut pictures: vector, mut finishes: vector, mut nodes: vector, mut names: stringVector) -> Result<u64> {
+    if uri == "" { return failure("glTF: missing, mismatched or short external buffer") }
+    return readDocument(doc, uri, bin, true, mut meshes, mut pictures, mut finishes, mut nodes, mut names)
+}
+
+fn readDocument(doc: string, uri: string, bin: u8[], place: bool, mut meshes: vector, mut pictures: vector, mut finishes: vector, mut nodes: vector, mut names: stringVector) -> Result<u64> {
+    root = dict()
+    read = json.index(doc, mut root)
+    if !read.ok { return failure("glTF: invalid JSON") }
+    n = dropNulls(doc, mut root)
+    asset = dict()
+    n = fieldsOf(doc, root["asset"], mut asset)?
+    buffers = vector()
+    n = listOf(doc, root["buffers"], mut buffers)?
+    if json.stringAt(doc, asset["version"])? != "2.0" || buffers.len != 1 { return failure("glTF: expected one 2.0 buffer") }
+    buffer = dict()
+    n = fieldsOf(doc, buffers[0], mut buffer)?
+    size = needed(doc, buffer, "byteLength")?
+    if uri == "" {
+        if buffer["uri"] != 0 || size > bin.len || bin.len - size > 3 { return failure("glTF: expected one embedded 2.0 buffer") }
+    } else {
+        named = json.stringAt(doc, buffer["uri"])
+        if named.value != uri || size > bin.len { return failure("glTF: missing, mismatched or short external buffer") }
+    }
+    used = heap(size)
+    for i in 0..size { used[i] = bin[i] }
+
+    views = vector()
+    accessors = vector()
+    materials = vector()
+    sources = vector()
+    n = listOf(doc, root["bufferViews"], mut views)?
+    n = listOf(doc, root["accessors"], mut accessors)?
+    n = listOf(doc, root["materials"], mut materials)?
+    n = listOf(doc, root["meshes"], mut sources)?
+    docNodes = vector()
+    placed = vector()
+    n = listOf(doc, root["nodes"], mut docNodes)?
+    if place { n = placements(doc, root, docNodes, sources.len, mut placed)? }
+
+    // Load everything into stores of our own first. Numbers count on from the
+    // caller's stores.
+    newMeshes = vector()
+    newPictures = vector()
+    newFinishes = vector()
+    seen = wordMap()
+    shared = dict()
+    // Four words per primitive: mesh, finish, number of the source mesh and
+    // place in it. `firsts` gives the first primitive of each source mesh.
+    parts = vector()
+    firsts = vector()
+    for i in 0..sources.len {
+        push(mut firsts, parts.len / 4)
+        source = dict()
+        n = fieldsOf(doc, sources[i], mut source)?
+        prims = vector()
+        n = listOf(doc, source["primitives"], mut prims)?
+        for k in 0..prims.len {
+            prim = dict()
+            n = fieldsOf(doc, prims[k], mut prim)?
+            if whole(doc, prim["mode"], 4)? != 4 { return failure("glTF: TRIANGLES required") }
+            a = dict()
+            n = fieldsOf(doc, prim["attributes"], mut a)?
+            look = 0
+            if prim["material"] != 0 {
+                which = whole(doc, prim["material"], 0)?
+                if which >= materials.len { return failure("glTF: material index out of range") }
+                look = readMaterial(doc, used, root, views, materials[which], a["TEXCOORD_0"] != 0, mut newPictures, mut seen, mut newFinishes)?
+            } else {
+                f = finish()
+                putRgb(mut f, albedoAt, 1.0, 1.0, 1.0)
+                put(mut f, roughnessAt, 1.0)
+                put(mut f, metallicAt, 1.0)
+                look = addFinish(mut newFinishes, f)
+            }
+            // Primitives with the same streams share a mesh.
+            key = streamKey(doc, a, prim["indices"])?
+            if !hasKey(shared, key) { shared[key] = readPrimitive(doc, used, accessors, views, a, prim["indices"], mut newMeshes)? }
+            push(mut parts, shared[key])
+            push(mut parts, look)
+            push(mut parts, i)
+            push(mut parts, k)
+        }
+    }
+    push(mut firsts, parts.len / 4)
+    if parts.len == 0 { return failure("glTF: no triangles") }
+
+    pictureBase = pictureCount(pictures)
+    if pictureBase + pictureCount(newPictures) > 2048 { return failure("picture: at most 2048 pictures") }
+    meshBase = meshCount(meshes)
+    finishBase = finishes.len / finishWords
+    for i in 0..newFinishes.len {
+        word = newFinishes[i]
+        if i % finishWords >= albedoMap && word != 0 { word = word + pictureBase }
+        push(mut finishes, word)
+    }
+    for word in newMeshes { push(mut meshes, word) }
+    for word in newPictures { push(mut pictures, word) }
+    count = nodes.len / nodeWords
+    if place {
+        for i in 0..placed.len / 14 {
+            f = dict()
+            n = fieldsOf(doc, docNodes[placed[i * 14]], mut f)?
+            named = json.stringAt(doc, f["name"])
+            xf = array(12)
+            for k in 0..12 { xf[k] = placed[i * 14 + 2 + k] }
+            source = placed[i * 14 + 1]
+            for p in firsts[source]..firsts[source + 1] {
+                id = addNode(mut nodes, mut names, meshBase + parts[p * 4], finishBase + parts[p * 4 + 1], xf, named.value)
+                nodes[id * nodeWords + nodeSource] = placed[i * 14]
+                nodes[id * nodeWords + nodePart] = parts[p * 4 + 3]
+                nodes[id * nodeWords + nodeSourceMesh] = source
+            }
+        }
+    } else {
+        still = mesh.identity()
+        for p in 0..parts.len / 4 {
+            id = addNode(mut nodes, mut names, meshBase + parts[p * 4], finishBase + parts[p * 4 + 1], still, "")
+            nodes[id * nodeWords + nodePart] = parts[p * 4 + 3]
+            nodes[id * nodeWords + nodeSourceMesh] = parts[p * 4 + 2]
+        }
+    }
+    return success(nodes.len / nodeWords - count)
+}
+
+// Print audit ---------------------------------------------------------------
+// Upstream src/geometry/io/print_audit.blood. A printable mesh in the unit
+// and axes of a slicer, with its corners welded, and what is wrong with it.
+// Numbers are rounded to 32-bit floats, as they are in the files.
+
+enum Unit { Millimeters, Meters, Inches }
+
+struct Print {
+    unit: Unit
+    scale: f64          // 0 turns meters into the unit
+    zUp: bool           // (x, y, z) becomes (x, -z, y). Else y stays up
+    seated: bool        // the lowest point goes to 0
+    weld: f64           // grid for equal corners, in the unit. 0 is exact
+    overhang: f64       // degrees from vertical, 0 to 90
+    normals: bool       // in OBJ files
+    uvs: bool           // in OBJ files
+}
+
+fn printing() -> Print {
+    return Print(Unit.Millimeters, 0.0, true, true, 0.0, 45.0, true, false)
+}
+
+struct Audit {
+    vertices: u64
+    triangles: u64      // without the degenerate ones
+    degenerate: u64
+    boundary: u64       // edges of one triangle
+    tangled: u64        // edges of three or more
+    flipped: u64        // edges of two that run the same way
+    parts: u64
+    watertight: bool    // no defect at all, and a positive volume
+}
+
+struct Body {
+    volume: f64
+    area: f64
+    x: f64              // center of mass, 0 without a volume
+    y: f64
+    z: f64
+    overhang: f64       // share of the area off the bed that faces down
+}
+
+// The nearest 32-bit float, without a minus zero.
+fn rounded(x: f64) -> f64 {
+    return wide(single(x)) + 0.0
+}
+
+fn roundedV(p: vec.V3) -> vec.V3 {
+    return vec.V3(rounded(p.x), rounded(p.y), rounded(p.z))
+}
+
+fn turnUp(o: Print, p: vec.V3) -> vec.V3 {
+    if o.zUp { return vec.V3(p.x, 0.0 - p.z, p.y) }
+    return p
+}
+
+fn upOf(o: Print, p: vec.V3) -> f64 {
+    if o.zUp { return p.z }
+    return p.y
+}
+
+fn unitName(unit: Unit) -> string {
+    match unit {
+        Millimeters { return "millimeter" }
+        Meters { return "meter" }
+        Inches { return "inch" }
+    }
+}
+
+fn printScale(o: Print) -> Result<f64> {
+    if !mesh.finite(o.weld) || o.weld < 0.0 { return failure("print: weld must be finite and not negative") }
+    if !(o.overhang >= 0.0 && o.overhang <= 90.0) { return failure("print: overhang must be within 0..=90") }
+    if !mesh.finite(o.scale) || o.scale < 0.0 { return failure("print: scale must be finite and not negative") }
+    if o.scale > 0.0 { return success(o.scale) }
+    if o.unit == Unit.Meters { return success(1.0) }
+    if o.unit == Unit.Inches { return success(1.0 / 0.0254) }
+    return success(1000.0)
+}
+
+// The number of three words among those seen so far. `list` holds four words
+// for each: the three and the next with the same hash.
+fn numberOf(mut heads: wordMap, mut list: vector, a: u64, b: u64, c: u64) -> u64 {
+    key = mesh.cellKey(a, b, c)
+    at = heads[key]
+    while at > 0 {
+        if list[at * 4 - 4] == a && list[at * 4 - 3] == b && list[at * 4 - 2] == c { return at - 1 }
+        at = list[at * 4 - 1]
+    }
+    push(mut list, a)
+    push(mut list, b)
+    push(mut list, c)
+    push(mut list, heads[key])
+    heads[key] = list.len / 4
+    return list.len / 4 - 1
+}
+
+fn numberOfV(mut heads: wordMap, mut list: vector, p: vec.V3) -> u64 {
+    return numberOf(mut heads, mut list, floatBits(p.x), floatBits(p.y), floatBits(p.z))
+}
+
+// A grid number with halves away from zero.
+fn gridOf(x: f64, size: f64) -> u64 {
+    if x < 0.0 { return floatBits(0.0 - num.floor(0.5 - x / size)) }
+    return floatBits(num.floor(x / size + 0.5))
+}
+
+fn vectorPoint(v: vector, i: u64) -> vec.V3 {
+    return vec.V3(fromBits(v[i * 3]), fromBits(v[i * 3 + 1]), fromBits(v[i * 3 + 2]))
+}
+
+fn pushPoint(mut v: vector, p: vec.V3) {
+    push(mut v, floatBits(p.x))
+    push(mut v, floatBits(p.y))
+    push(mut v, floatBits(p.z))
+}
+
+fn crossOf(a: vec.V3, b: vec.V3, c: vec.V3) -> vec.V3 {
+    return vec.cross(vec.sub(b, a), vec.sub(c, a))
+}
+
+// Fill in the welded points, three corners per triangle, and the vertex of
+// the mesh behind each corner. Gives the number of triangles left out because
+// they have no area.
+fn prepare(m: u64[], o: Print, mut points: vector, mut corners: vector, mut sources: vector) -> Result<u64> {
+    factor = printScale(o)?
+    if !mesh.valid(m) { return failure("print: the sizes, offsets or indices of the mesh are wrong") }
+    moved = array(m[0] * 3)
+    for i in 0..m[0] {
+        p = mesh.position(m, i)
+        if !mesh.finiteV(p) { return failure("print: non-finite position at vertex " + text(i)) }
+        q = roundedV(vec.mul(turnUp(o, p), factor))
+        if !mesh.finiteV(q) { return failure("print: scaled position overflows at vertex " + text(i)) }
+        vec.store(mut moved, i * 3, q)
+    }
+    heads = wordMap()
+    list = vector()
+    raw = vector()
+    used = wordMap()
+    degenerate = 0
+    three = array(3)
+    for t in 0..m[1] {
+        for k in 0..3 {
+            p = vec.load(moved, mesh.corner(m, t, k) * 3)
+            if o.weld == 0.0 {
+                three[k] = numberOfV(mut heads, mut list, p)
+            } else {
+                if num.max(num.abs(p.x), num.max(num.abs(p.y), num.abs(p.z))) / o.weld > 4.0e18 { return failure("print: weld is too small for the size of the mesh") }
+                three[k] = numberOf(mut heads, mut list, gridOf(p.x, o.weld), gridOf(p.y, o.weld), gridOf(p.z, o.weld))
+            }
+            if three[k] * 3 == raw.len { pushPoint(mut raw, p) }
+        }
+        a = vectorPoint(raw, three[0])
+        b = vectorPoint(raw, three[1])
+        c = vectorPoint(raw, three[2])
+        size = vec.length(crossOf(a, b, c))
+        ab = mesh.distance(a, b)
+        ac = mesh.distance(a, c)
+        bc = mesh.distance(b, c)
+        edge = num.max(ab, num.max(ac, bc))
+        same = three[0] == three[1] || three[1] == three[2] || three[2] == three[0]
+        if same || !mesh.finite(size) || size <= 1.0e-12 * edge * edge {
+            degenerate = degenerate + 1
+        } else {
+            for k in 0..3 {
+                if used[three[k]] == 0 {
+                    pushPoint(mut points, vectorPoint(raw, three[k]))
+                    used[three[k]] = points.len / 3
+                }
+                push(mut corners, used[three[k]] - 1)
+                push(mut sources, mesh.corner(m, t, k))
+            }
+        }
+    }
+    if o.seated && points.len > 0 {
+        axis = 1
+        if o.zUp { axis = 2 }
+        low = fromBits(points[axis])
+        for i in 0..points.len / 3 { low = num.min(low, fromBits(points[i * 3 + axis])) }
+        for i in 0..points.len / 3 {
+            up = rounded(fromBits(points[i * 3 + axis]) - low)
+            if !mesh.finite(up) { return failure("print: seating overflows") }
+            points[i * 3 + axis] = floatBits(up)
+        }
+    }
+    return success(degenerate)
+}
+
+fn boxOf(points: vector) -> mesh.Box {
+    if points.len == 0 { return mesh.Box(0.0, 0.0, 0.0, 0.0, 0.0, 0.0) }
+    low = vectorPoint(points, 0)
+    high = low
+    for i in 0..points.len / 3 {
+        low = mesh.lowest(low, vectorPoint(points, i))
+        high = mesh.highest(high, vectorPoint(points, i))
+    }
+    return mesh.Box(low.x, low.y, low.z, high.x, high.y, high.z)
+}
+
+fn bodyOf(points: vector, corners: vector, o: Print) -> Body {
+    if corners.len == 0 { return Body(0.0, 0.0, 0.0, 0.0, 0.0, 0.0) }
+    box = boxOf(points)
+    middle = vec.V3(0.5 * (box.lx + box.hx), 0.5 * (box.ly + box.hy), 0.5 * (box.lz + box.hz))
+    bed = upOf(o, vec.V3(box.lx, box.ly, box.lz))
+    bed = bed + 1.0e-6 * num.max(1.0, upOf(o, vec.V3(box.hx, box.hy, box.hz)) - bed)
+    steep = num.sin(o.overhang * num.pi() / 180.0)
+    volume = 0.0
+    sum = vec.V3(0.0, 0.0, 0.0)
+    area = 0.0
+    free = 0.0
+    hanging = 0.0
+    for t in 0..corners.len / 3 {
+        p = vectorPoint(points, corners[t * 3])
+        q = vectorPoint(points, corners[t * 3 + 1])
+        r = vectorPoint(points, corners[t * 3 + 2])
+        a = vec.sub(p, middle)
+        b = vec.sub(q, middle)
+        c = vec.sub(r, middle)
+        n = crossOf(a, b, c)
+        size = vec.length(n)
+        area = area + 0.5 * size
+        v = vec.dot(a, n)
+        volume = volume + v
+        sum = vec.add(sum, vec.mul(vec.add(vec.add(a, b), c), v))
+        if upOf(o, p) > bed || upOf(o, q) > bed || upOf(o, r) > bed {
+            free = free + 0.5 * size
+            if upOf(o, n) < 0.0 - steep * size { hanging = hanging + 0.5 * size }
+        }
+    }
+    center = vec.V3(0.0, 0.0, 0.0)
+    if volume != 0.0 { center = roundedV(vec.add(middle, vec.mul(sum, 1.0 / (4.0 * volume)))) }
+    if free > 0.0 { hanging = hanging / free }
+    return Body(volume / 6.0, area, center.x, center.y, center.z, hanging)
+}
+
+// The size of the printed mesh, in its unit and axes.
+fn printBox(m: u64[], o: Print) -> Result<mesh.Box> {
+    points = vector()
+    corners = vector()
+    sources = vector()
+    n = prepare(m, o, mut points, mut corners, mut sources)?
+    return success(boxOf(points))
+}
+
+// Volume, area, center of mass and overhang of the printed mesh.
+fn printBody(m: u64[], o: Print) -> Result<Body> {
+    points = vector()
+    corners = vector()
+    sources = vector()
+    n = prepare(m, o, mut points, mut corners, mut sources)?
+    return success(bodyOf(points, corners, o))
+}
+
+fn rootOf(mut parents: u64[], start: u64) -> u64 {
+    root = start
+    while parents[root] != root { root = parents[root] }
+    at = start
+    while at != root {
+        next = parents[at]
+        parents[at] = root
+        at = next
+    }
+    return root
+}
+
+// Look for everything that would spoil a print.
+fn audit(m: u64[], o: Print) -> Result<Audit> {
+    points = vector()
+    corners = vector()
+    sources = vector()
+    degenerate = prepare(m, o, mut points, mut corners, mut sources)?
+    count = corners.len / 3
+    // Three words per edge: its first triangle, and how many run each way.
+    places = wordMap()
+    edges = vector()
+    parents = array(count)
+    for t in 0..count { parents[t] = t }
+    parts = count
+    for t in 0..count {
+        for k in 0..3 {
+            a = corners[t * 3 + k]
+            b = corners[t * 3 + (k + 1) % 3]
+            key = a << 32 | b
+            way = 1
+            if b < a {
+                key = b << 32 | a
+                way = 2
+            }
+            if places[key] == 0 {
+                push(mut edges, t)
+                push(mut edges, 0)
+                push(mut edges, 0)
+                places[key] = edges.len / 3
+            }
+            at = places[key] * 3 - 3
+            edges[at + way] = edges[at + way] + 1
+            one = rootOf(mut parents, edges[at])
+            two = rootOf(mut parents, t)
+            if one != two {
+                parents[two] = one
+                parts = parts - 1
+            }
+        }
+    }
+    boundary = 0
+    tangled = 0
+    flipped = 0
+    for i in 0..edges.len / 3 {
+        total = edges[i * 3 + 1] + edges[i * 3 + 2]
+        if total == 1 { boundary = boundary + 1 }
+        if total == 2 && edges[i * 3 + 1] != 1 { flipped = flipped + 1 }
+        if total > 2 { tangled = tangled + 1 }
+    }
+    body = bodyOf(points, corners, o)
+    watertight = boundary + tangled + flipped + degenerate == 0 && body.volume > 0.0
+    return success(Audit(points.len / 3, count, degenerate, boundary, tangled, flipped, parts, watertight))
+}
+
+// Print files ---------------------------------------------------------------
+// Upstream src/geometry/io/print_export.blood.
+
+fn printNormal(a: vec.V3, b: vec.V3, c: vec.V3) -> vec.V3 {
+    n = crossOf(a, b, c)
+    size = vec.length(n)
+    if !mesh.finite(size) || size == 0.0 { return vec.V3(0.0, 0.0, 1.0) }
+    return roundedV(vec.mul(n, 1.0 / size))
+}
+
+// A mesh as a binary STL file: 84 bytes and 50 for every triangle.
+fn stl(m: u64[], o: Print) -> Result<Blob> {
+    points = vector()
+    corners = vector()
+    sources = vector()
+    n = prepare(m, o, mut points, mut corners, mut sources)?
+    if corners.len == 0 { return failure("STL: the mesh has no triangles with an area") }
+    out = byteVector()
+    // It must not start with "solid", the mark of the text format.
+    putText(mut out, "velashot binary STL")
+    while out.len < 80 { push(mut out, 0) }
+    put32(mut out, corners.len / 3)
+    for t in 0..corners.len / 3 {
+        a = vectorPoint(points, corners[t * 3])
+        b = vectorPoint(points, corners[t * 3 + 1])
+        c = vectorPoint(points, corners[t * 3 + 2])
+        putPoint(mut out, printNormal(a, b, c))
+        putPoint(mut out, a)
+        putPoint(mut out, b)
+        putPoint(mut out, c)
+        put16(mut out, 0)
+    }
+    return success(packed(out))
+}
+
+fn pointAt(data: u8[], at: u64) -> vec.V3 {
+    return vec.V3(wide(read32(data, at)), wide(read32(data, at + 4)), wide(read32(data, at + 8)))
+}
+
+// Read a binary STL file into the store. Every triangle gets three vertices
+// of its own, with the normal of the file, or its real one if that is zero.
+fn readStl(data: u8[], mut meshes: vector) -> Result<u64> {
+    if data.len < 84 { return failure("STL: shorter than its header of 84 bytes") }
+    count = read32(data, 80)
+    if count == 0 { return failure("STL: no triangles") }
+    if data.len != 84 + count * 50 { return failure("STL: the size does not match the number of triangles") }
+    m = mesh.blank(count * 3, count, true, false, false)
+    for t in 0..count {
+        at = 84 + t * 50
+        n = pointAt(data, at)
+        a = pointAt(data, at + 12)
+        b = pointAt(data, at + 24)
+        c = pointAt(data, at + 36)
+        if !mesh.finiteV(n) || !mesh.finiteV(a) || !mesh.finiteV(b) || !mesh.finiteV(c) { return failure("STL: non-finite number in triangle " + text(t)) }
+        size = vec.length(n)
+        if size > 0.0 { n = roundedV(vec.mul(n, 1.0 / size)) } else { n = printNormal(a, b, c) }
+        mesh.setPosition(mut m, t * 3, a)
+        mesh.setPosition(mut m, t * 3 + 1, b)
+        mesh.setPosition(mut m, t * 3 + 2, c)
+        for k in 0..3 {
+            mesh.setNormal(mut m, t * 3 + k, n)
+            m[8 + count * 18 + t * 3 + k] = t * 3 + k
+        }
+    }
+    return success(addMesh(mut meshes, m))
+}
+
+fn putRow(mut out: byteVector, start: string, a: f64, b: f64) {
+    putText(mut out, start + " " + amount(a) + " " + amount(b))
+}
+
+// A mesh as an OBJ text with welded points, and the normals and UVs asked for.
+fn obj(m: u64[], o: Print) -> Result {
+    points = vector()
+    corners = vector()
+    sources = vector()
+    n = prepare(m, o, mut points, mut corners, mut sources)?
+    if corners.len == 0 { return failure("OBJ: the mesh has no triangles with an area") }
+    uvs = o.uvs && m[2] > 0
+    uvHeads = wordMap()
+    uvList = vector()
+    uvRefs = vector()
+    normalHeads = wordMap()
+    normalList = vector()
+    normalRefs = vector()
+    for i in 0..corners.len {
+        s = sources[i]
+        if uvs {
+            t = mesh.uvAt(m, s)
+            if !mesh.finite(t.u) || !mesh.finite(t.v) { return failure("OBJ: non-finite UV at vertex " + text(s)) }
+            push(mut uvRefs, numberOf(mut uvHeads, mut uvList, floatBits(rounded(t.u)), floatBits(rounded(t.v)), 0) + 1)
+        }
+        if o.normals {
+            axis = mesh.normalAt(m, s)
+            if !mesh.finiteV(axis) { return failure("OBJ: non-finite normal at vertex " + text(s)) }
+            size = vec.length(axis)
+            if size > 0.0 {
+                axis = roundedV(vec.mul(turnUp(o, axis), 1.0 / size))
+            } else {
+                f = i / 3 * 3
+                axis = printNormal(vectorPoint(points, corners[f]), vectorPoint(points, corners[f + 1]), vectorPoint(points, corners[f + 2]))
+            }
+            push(mut normalRefs, numberOfV(mut normalHeads, mut normalList, axis) + 1)
+        }
+    }
+    out = byteVector()
+    up = "Y"
+    if o.zUp { up = "Z" }
+    putText(mut out, "# velashot OBJ (unit=" + unitName(o.unit) + ", up=" + up + ")\n")
+    for i in 0..points.len / 3 {
+        p = vectorPoint(points, i)
+        putRow(mut out, "v", p.x, p.y)
+        putText(mut out, " " + amount(p.z) + "\n")
+    }
+    for i in 0..uvList.len / 4 {
+        putRow(mut out, "vt", fromBits(uvList[i * 4]), fromBits(uvList[i * 4 + 1]))
+        putText(mut out, "\n")
+    }
+    for i in 0..normalList.len / 4 {
+        putRow(mut out, "vn", fromBits(normalList[i * 4]), fromBits(normalList[i * 4 + 1]))
+        putText(mut out, " " + amount(fromBits(normalList[i * 4 + 2])) + "\n")
+    }
+    for i in 0..corners.len {
+        if i % 3 == 0 { putText(mut out, "f") }
+        putText(mut out, " " + text(corners[i] + 1))
+        if uvs { putText(mut out, "/" + text(uvRefs[i])) }
+        if o.normals {
+            if !uvs { putText(mut out, "/") }
+            putText(mut out, "/" + text(normalRefs[i]))
+        }
+        if i % 3 == 2 { putText(mut out, "\n") }
+    }
+    data = packed(out)
+    return scan.asText(data)
+}
+
+// Add a stored file to a ZIP archive. `directory` collects the entries that
+// follow the files.
+fn zipEntry(mut out: byteVector, mut directory: byteVector, name: string, body: Blob, table: u64[]) {
+    start = out.len
+    // Version 20, UTF-8 names, no compression, midnight on 1 January 1980.
+    head = byteVector()
+    put16(mut head, 20)
+    put16(mut head, 0x0800)
+    put16(mut head, 0)
+    put16(mut head, 0)
+    put16(mut head, 0x0021)
+    put32(mut head, png.crc(body, 0, body.len, table))
+    put32(mut head, body.len)
+    put32(mut head, body.len)
+    put16(mut head, name.len)
+    put16(mut head, 0)
+    put32(mut out, 0x04034B50)
+    for c in head { push(mut out, c) }
+    putText(mut out, name)
+    putBytes(mut out, body)
+    put32(mut directory, 0x02014B50)
+    put16(mut directory, 20)
+    for c in head { push(mut directory, c) }
+    for i in 0..10 { push(mut directory, 0) }
+    put32(mut directory, start)
+    putText(mut directory, name)
+}
+
+// A mesh as a 3MF file: a ZIP archive with the model as XML.
+fn threeMf(m: u64[], o: Print) -> Result<Blob> {
+    points = vector()
+    corners = vector()
+    sources = vector()
+    n = prepare(m, o, mut points, mut corners, mut sources)?
+    if corners.len == 0 { return failure("3MF: the mesh has no triangles with an area") }
+    xml = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+    package = "http://schemas.openxmlformats.org/package/2006/"
+    types = byteVector()
+    putText(mut types, xml + "<Types xmlns=\"" + package + "content-types\">\n")
+    putText(mut types, "  <Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/>\n")
+    putText(mut types, "  <Default Extension=\"model\" ContentType=\"application/vnd.ms-package.3dmanufacturing-3dmodel+xml\"/>\n</Types>\n")
+    relations = byteVector()
+    putText(mut relations, xml + "<Relationships xmlns=\"" + package + "relationships\">\n")
+    putText(mut relations, "  <Relationship Target=\"/3D/3dmodel.model\" Id=\"rel0\" Type=\"http://schemas.microsoft.com/3dmanufacturing/2013/01/3dmodel\"/>\n</Relationships>\n")
+    model = byteVector()
+    putText(mut model, xml + "<model unit=\"" + unitName(o.unit) + "\" xml:lang=\"en-US\" xmlns=\"http://schemas.microsoft.com/3dmanufacturing/core/2015/02\">\n")
+    putText(mut model, "  <resources>\n    <object id=\"1\" type=\"model\">\n      <mesh>\n        <vertices>\n")
+    for i in 0..points.len / 3 {
+        p = vectorPoint(points, i)
+        putText(mut model, "          <vertex x=\"" + amount(p.x) + "\" y=\"" + amount(p.y) + "\" z=\"" + amount(p.z) + "\"/>\n")
+    }
+    putText(mut model, "        </vertices>\n        <triangles>\n")
+    for t in 0..corners.len / 3 {
+        putText(mut model, "          <triangle v1=\"" + text(corners[t * 3]) + "\" v2=\"" + text(corners[t * 3 + 1]) + "\" v3=\"" + text(corners[t * 3 + 2]) + "\"/>\n")
+    }
+    putText(mut model, "        </triangles>\n      </mesh>\n    </object>\n  </resources>\n  <build>\n    <item objectid=\"1\"/>\n  </build>\n</model>\n")
+
+    out = byteVector()
+    directory = byteVector()
+    table = png.crcTable()
+    zipEntry(mut out, mut directory, "[Content_Types].xml", packed(types), table)
+    zipEntry(mut out, mut directory, "_rels/.rels", packed(relations), table)
+    zipEntry(mut out, mut directory, "3D/3dmodel.model", packed(model), table)
+    start = out.len
+    size = directory.len
+    if start + size > 0xFFFFFFFF { return failure("3MF: the archive exceeds 4 GiB") }
+    for c in directory { push(mut out, c) }
+    put32(mut out, 0x06054B50)
+    put32(mut out, 0)
+    put16(mut out, 3)
+    put16(mut out, 3)
+    put32(mut out, size)
+    put32(mut out, start)
+    put16(mut out, 0)
+    return success(packed(out))
+}
