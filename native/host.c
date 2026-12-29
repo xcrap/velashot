@@ -386,6 +386,75 @@ void vx_ext_hostShelfKeep(const uint64_t *key, uint64_t n, const uint64_t *data,
     }
 }
 
+// The raw light of neighboring frames, which packages/tracewindow keeps from one call of
+// the painter to the next. Nothing leaves on its own, because a window needs all of them.
+enum { RAWS = 128 };
+static struct { uint64_t key[KEY], *data, n; } raws[RAWS];
+
+static int rawFind(const uint64_t *key, uint64_t n) {
+    for (int i = 0; n == KEY && i < RAWS; i++)
+        if (raws[i].data && !memcmp(raws[i].key, key, sizeof raws[i].key)) return i;
+    return -1;
+}
+
+static void rawFree(int i) {
+    free(raws[i].data);
+    raws[i].data = NULL;
+}
+
+// Replaces what has the same key. Keeps nothing when the memory or the table is full.
+void vx_ext_hostRawKeep(const uint64_t *key, uint64_t n, const uint64_t *data, uint64_t len) {
+    if (n != KEY) return;
+    int at = rawFind(key, n);
+    if (at >= 0 && raws[at].n != len) rawFree(at);
+    if (!len) return;
+    for (int i = 0; at < 0 && i < RAWS; i++) if (!raws[i].data) at = i;
+    if (at < 0) return;
+    if (!raws[at].data && !(raws[at].data = len > SIZE_MAX / 8 ? NULL : malloc(len * 8))) return;
+    memcpy(raws[at].key, key, sizeof raws[at].key);
+    memcpy(raws[at].data, data, len * 8);
+    raws[at].n = len;
+}
+
+uint64_t vx_ext_hostRawSize(const uint64_t *key, uint64_t n) {
+    const int i = rawFind(key, n);
+    return i < 0 ? 0 : raws[i].n;
+}
+
+uint64_t vx_ext_hostRawTake(const uint64_t *key, uint64_t n, uint64_t *data, uint64_t len) {
+    const int i = rawFind(key, n);
+    if (i < 0 || raws[i].n != len) return 0;
+    memcpy(data, raws[i].data, len * 8);
+    return 1;
+}
+
+// Free all whose first word of the key is not in `times`.
+void vx_ext_hostRawDrop(const uint64_t *times, uint64_t n) {
+    for (int i = 0; i < RAWS; i++) {
+        if (!raws[i].data) continue;
+        bool wanted = false;
+        for (uint64_t k = 0; k < n && !wanted; k++) wanted = times[k] == raws[i].key[0];
+        if (!wanted) rawFree(i);
+    }
+}
+
+// One list of words that packages/film keeps for this process: the window of
+// --temporal-merge.
+static uint64_t *listed, listedCount;
+
+void vx_ext_hostListKeep(const uint64_t *words, uint64_t n) {
+    free(listed);
+    listed = n ? malloc(n * 8) : NULL;
+    listedCount = listed ? n : 0;
+    if (listed) memcpy(listed, words, n * 8);
+}
+
+uint64_t vx_ext_hostListSize(void) { return listedCount; }
+
+void vx_ext_hostListTake(uint64_t *words, uint64_t n) {
+    if (n == listedCount && n) memcpy(words, listed, n * 8);
+}
+
 // The path without links, "." and "..", empty when something on the way is missing.
 vx_buffer vx_ext_hostRealPath(const char *path) {
     char *real = realpath(path, NULL);
@@ -518,3 +587,24 @@ vx_buffer vx_ext_hostErrorText(uint64_t why) {
     char *words = strdup(strerror((int)why));
     return (vx_buffer){(uint8_t *)words, words ? strlen(words) : 0};
 }
+
+// ---- Stopping ----
+
+// The first signal that asked this program to stop, or 0.
+static volatile sig_atomic_t stopped;
+
+static void stop(int signal) {
+    if (!stopped) stopped = signal;
+}
+
+// From now on SIGINT, SIGTERM and SIGHUP leave only a note, each of them once. A second
+// one of the same kind ends the program at once. Waiting calls go on after the signal.
+void vx_ext_hostStopWatch(void) {
+    struct sigaction a = {.sa_handler = stop, .sa_flags = SA_RESETHAND};
+    sigemptyset(&a.sa_mask);
+    sigaction(SIGINT, &a, NULL);
+    sigaction(SIGTERM, &a, NULL);
+    sigaction(SIGHUP, &a, NULL);
+}
+
+uint64_t vx_ext_hostStopped(void) { return (uint64_t)stopped; }

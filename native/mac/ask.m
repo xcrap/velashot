@@ -94,6 +94,8 @@ vx_result vx_ext_hostAskWithin(const char *command, uint64_t limit, uint64_t kee
 vx_result vx_ext_hostAsk(const char *command) { return vx_ext_hostAskWithin(command, UINT64_MAX, 600); }
 
 static bool lineCut;
+// See hostCalled in native/pool.c.
+extern uint64_t host_ahead;
 
 // The next line of standard input without its line feed. Text after the last
 // line feed is a line too. Fails with "end" after the last one. A line over
@@ -116,12 +118,14 @@ vx_result vx_ext_hostLine(uint64_t limit) {
             if (stop) {
                 NSData *line = skip ? nil : [NSData dataWithBytes:bytes + from length:end - from];
                 from = end + 1;
+                host_ahead = held.length - from;
                 return skip ? vx_error("the line is too long") : words(line);
             }
             // Keep the part that has come, or nothing of a line that is too long.
             [held replaceBytesInRange:NSMakeRange(0, skip ? end : from) withBytes:NULL length:0];
             from = 0;
             seen = held.length;
+            host_ahead = 0;
             char part[65536];
             ssize_t got = read(0, part, sizeof part);
             if (got < 0 && errno == EINTR) continue;

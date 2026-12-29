@@ -1,0 +1,710 @@
+// The light of one to four frames around the current one, moved to where their
+// surfaces are now and averaged before the denoiser. Every frame is a picture of
+// its own, so nothing that a merge made ever goes into another one. Ports
+// src/mac/shaders/pathtrace_merge.metal.inc and
+// src/mac/pathtrace_history_merge_mac.m.
+//
+//   raw = tracemerge.plain(w, 640, 360)       // or tracemergewide.scene
+//   ...                                       // camera, plan and guides
+//   tracemerge.fill(mut raw, film, 18, guides)
+//   tracemerge.finish(mut film, 18, raw, order, jobs)
+//
+// packages/tracewindow holds the raw frames in between and says which belong
+// together. `finish` puts the merged light into the film, for the denoiser.
+//
+// A surface is followed by its triangle and the place on it, which serves
+// things that move, turn and bend alike. World arrays hold triangles in the order
+// of their trees, so `build` of packages/world and packages/worldwide adds the
+// authored order at the end of the array while a window is open.
+import num
+import tracecrew
+import tracewindow
+import vec
+
+// ---- A raw frame ----
+
+const wideAt = 0
+const highAt = 1
+const usableAt = 2       // 0 in a frame that has to stand alone
+const lightAt = 3        // Digest of all that has to be the same in every frame
+const planAt = 4         // Digest of this one picture
+const trianglesAt = 5
+const objectsAt = 6
+const rangedAt = 7       // 1 when the film holds distances instead of depths
+const lensAt = 8
+const objectBase = 24
+const triangleBase = 25
+const pixelBase = 26
+const head = 32
+
+// The camera at half time, through the middle of its lens.
+const eye = 0
+const right = 3
+const up = 6
+const forward = 9
+const slope = 12         // Half the frame height at a distance of one
+const shiftX = 13        // Frame widths to the right
+const shiftY = 14        // Frame heights up
+
+// An object, 16 words: how it is stored, its first triangle in authored order,
+// their number and what it is, then its pose at half time.
+const objectSize = 16
+const kindAt = 0         // 0 for corners in the world, 1 for corners in its frame
+const firstAt = 1
+const manyAt = 2
+const tagAt = 3
+const poseAt = 4
+const isSoup = 1         // Many things in one: each triangle counts by itself.
+const isGroom = 2        // Hair merges only while it stands still.
+const isLamp = 4         // Its shape has to stay.
+const isStill = 8        // A box of smoke. Moving it is a cut.
+
+// A triangle, 10 words: corners at half time, then one word with its material, from
+// bit 32 on how it hangs on the one before, and from bit 48 on what it is.
+const triangleSize = 10
+
+// A guide, 6 words. `label` is the surface id that the film needs here.
+const guideSize = 6
+const plainMark = 1      // Merge here
+const guardMark = 2      // A lamp or glass, which keeps itself and what touches it
+
+// A pixel, 15 words. Numbers go in pairs, with 32 bits each.
+const pixelSize = 15
+const loneMark = 0
+
+const sky = 0xFFFFFFFF   // Targets of a mirror that are no object
+const lampTarget = 0x40000000
+
+fn real(p: u64[], at: u64) -> f64 {
+    return fromBits(p[at])
+}
+
+fn put(mut p: u64[], at: u64, x: f64) {
+    p[at] = floatBits(x)
+}
+
+// Two doubles in one word, with 20 bits of fraction each. Upstream keeps halves.
+fn both(a: u64, b: u64) -> u64 {
+    return a & 0xFFFFFFFF00000000 | b >> 32
+}
+
+fn first(x: u64) -> f64 {
+    return fromBits(x & 0xFFFFFFFF00000000)
+}
+
+fn second(x: u64) -> f64 {
+    return fromBits(x << 32)
+}
+
+fn lum(c: vec.V3) -> f64 {
+    return 0.2126 * c.x + 0.7152 * c.y + 0.0722 * c.z
+}
+
+fn digest(seed: u64, a: u64[], at: u64, n: u64) -> u64 {
+    h = seed
+    for i in 0..n { h = (h ^ a[at + i]) * 0x9E3779B97F4A7C15 ^ h >> 29 }
+    return num.hash(h)
+}
+
+// The authored number of a stored triangle. A World that was built once for all
+// frames has the same order in each of them.
+fn authored(w: u64[], triangle: u64) -> u64 {
+    all = w[1]
+    if w[13] != 0 { all = w[23] }
+    at = tracewindow.signed(w, all)
+    if at == 0 { return triangle }
+    return w[at + triangle]
+}
+
+// Room for a frame. The caller fills in the rest of the header, the objects and
+// the triangles, then calls `hang`.
+fn blank(wide: u64, high: u64, objects: u64, triangles: u64) -> u64[] {
+    pixels = head + objects * objectSize + triangles * triangleSize
+    raw = array(pixels + wide * high * pixelSize)
+    raw[wideAt] = wide
+    raw[highAt] = high
+    raw[usableAt] = 1
+    raw[trianglesAt] = triangles
+    raw[objectsAt] = objects
+    raw[objectBase] = head
+    raw[triangleBase] = head + objects * objectSize
+    raw[pixelBase] = pixels
+    return move raw
+}
+
+// A frame that no other can use, and that uses no other.
+fn alone(wide: u64, high: u64) -> u64[] {
+    raw = blank(wide, high, 0, 0)
+    raw[usableAt] = 0
+    return move raw
+}
+
+fn unmoved(mut raw: u64[], at: u64) {
+    vec.store(mut raw, at + poseAt, vec.V3(1.0, 0.0, 0.0))
+    vec.store(mut raw, at + poseAt + 3, vec.V3(0.0, 1.0, 0.0))
+    vec.store(mut raw, at + poseAt + 6, vec.V3(0.0, 0.0, 1.0))
+    vec.store(mut raw, at + poseAt + 9, vec.V3(0.0, 0.0, 0.0))
+}
+
+// Note which corners each triangle shares with the one before it in its object.
+// Bending a mesh keeps that, and another way to divide it does not.
+fn hang(mut raw: u64[]) {
+    done = array(raw[trianglesAt])
+    for o in 0..raw[objectsAt] {
+        rec = raw[objectBase] + o * objectSize
+        first = raw[rec + firstAt]
+        for t in 1..raw[rec + manyAt] {
+            if done[first + t] == 0 {
+                done[first + t] = 1
+                at = raw[triangleBase] + (first + t) * triangleSize
+                bits = 0
+                for j in 0..3 {
+                    for k in 0..3 { if same(raw, at + j * 3, raw, at - triangleSize + k * 3, 3) { bits = bits | 1 << j * 3 + k } }
+                }
+                raw[at + 9] = raw[at + 9] | bits << 32
+            }
+        }
+    }
+}
+
+// A scene of packages/world: one object with triangles of any material. The caller
+// adds the camera and what the plan says about the light.
+fn plain(w: u64[], wide: u64, high: u64) -> u64[] {
+    raw = blank(wide, high, 1, w[1])
+    raw[lightAt] = digest(w[1], w, w[4], w[5] * 16) ^ digest(w[7], w, w[6], w[7] * 16) * 3
+    if tracewindow.signed(w, w[1]) == 0 { raw[lightAt] = raw[lightAt] ^ digest(1, w, w[0], w[1] * 20) }
+    raw[head + manyAt] = w[1]
+    raw[head + tagAt] = isSoup
+    unmoved(mut raw, head)
+    for i in 0..w[1] {
+        from = w[0] + i * 20
+        to = raw[triangleBase] + authored(w, i) * triangleSize
+        for k in 0..9 { raw[to + k] = w[from + k] }
+        m = w[4] + w[from + 18] * 16
+        raw[to + 9] = w[from + 18]
+        if real(w, m + 9) + real(w, m + 10) + real(w, m + 11) > 0.0 { raw[to + 9] = raw[to + 9] | isLamp << 48 }
+    }
+    hang(mut raw)
+    return move raw
+}
+
+// Put the light of a film and the guides of its pixels together.
+fn fill(mut raw: u64[], film: u64[], words: u64, guides: u64[]) {
+    base = raw[pixelBase]
+    for i in 0..raw[wideAt] * raw[highAt] {
+        to = base + i * pixelSize
+        p = i * words
+        g = i * guideSize
+        raw[to] = both(film[p], film[p + 1])
+        raw[to + 1] = both(film[p + 2], film[p + 4])
+        raw[to + 2] = both(film[p + 5], film[p + 6])
+        raw[to + 3] = both(film[p + 3], film[p + 7])
+        raw[to + 4] = both(film[p + 8], film[p + 9])
+        raw[to + 5] = both(film[p + 10], film[p + 14])
+        raw[to + 6] = both(film[p + 11], film[p + 12])
+        raw[to + 7] = both(film[p + 13], film[p + 15])
+        id = film[p + 17]
+        mark = guides[g] >> 32
+        // Samples that saw something else than the middle of the pixel.
+        if mark == plainMark && guides[g] & 0xFFFFFFFF != id { mark = loneMark }
+        raw[to + 8] = both(film[p + 16], 0)
+        raw[to + 9] = id << 32 | mark
+        for k in 0..5 { raw[to + 10 + k] = guides[g + 1 + k] }
+    }
+    // The mean of the pixels around, or -1 where it cannot be trusted.
+    s = array(8)
+    for y in 0..raw[highAt] {
+        for x in 0..raw[wideAt] {
+            to = base + (y * raw[wideAt] + x) * pixelSize
+            n = around(raw, x, y, raw[to + 9] >> 32, mut s)
+            mean = -1.0
+            if n >= 3 { mean = lum(vec.load(s, 0)) }
+            raw[to + 8] = raw[to + 8] & 0xFFFFFFFF00000000 | floatBits(mean) >> 32
+        }
+    }
+}
+
+fn color(raw: u64[], p: u64) -> vec.V3 {
+    return vec.V3(num.clamp(first(raw[p]) + second(raw[p + 1]), 0.0, 65000.0), num.clamp(second(raw[p]) + first(raw[p + 2]), 0.0, 65000.0), num.clamp(first(raw[p + 1]) + second(raw[p + 2]), 0.0, 65000.0))
+}
+
+// merge_stats: mean and deviation of the pixels around that show the same thing, and
+// how many there are. None next to a lamp or glass, or where one pixel stands out.
+fn around(raw: u64[], x: u64, y: u64, id: u64, mut s: u64[]) -> u64 {
+    mx = 0.0
+    my = 0.0
+    mz = 0.0
+    qx = 0.0
+    qy = 0.0
+    qz = 0.0
+    peak = 0.0
+    n = 0
+    for j in 0..3 {
+        for i in 0..3 {
+            if x + i >= 1 && y + j >= 1 && x + i <= raw[wideAt] && y + j <= raw[highAt] {
+                q = raw[pixelBase] + ((y + j - 1) * raw[wideAt] + x + i - 1) * pixelSize
+                mark = raw[q + 9] & 0xFFFFFFFF
+                if mark == guardMark { return 0 }
+                c = color(raw, q)
+                peak = num.max(peak, lum(c))
+                if mark != loneMark && raw[q + 9] >> 32 == id {
+                    mx = mx + c.x
+                    my = my + c.y
+                    mz = mz + c.z
+                    qx = qx + c.x * c.x
+                    qy = qy + c.y * c.y
+                    qz = qz + c.z * c.z
+                    n = n + 1
+                }
+            }
+        }
+    }
+    k = 1.0
+    if n > 1 { k = 1.0 / f64(n) }
+    mx = mx * k
+    my = my * k
+    mz = mz * k
+    put(mut s, 0, mx)
+    put(mut s, 1, my)
+    put(mut s, 2, mz)
+    put(mut s, 3, sqrt(num.max(0.0, qx * k - mx * mx)))
+    put(mut s, 4, sqrt(num.max(0.0, qy * k - my * my)))
+    put(mut s, 5, sqrt(num.max(0.0, qz * k - mz * mz)))
+    if peak > num.max(2.0, 6.0 * lum(vec.load(s, 0))) || peak > 16.0 { return 0 }
+    return n
+}
+
+// Upstream's hash of the way that light takes from a mirror or through glass.
+fn hash32(x: u64) -> u64 {
+    a = x & 0xFFFFFFFF
+    a = (a ^ a >> 16) * 0x7FEB352D & 0xFFFFFFFF
+    a = (a ^ a >> 15) * 0x846CA68B & 0xFFFFFFFF
+    return a ^ a >> 16
+}
+
+fn smooth(a: f64, b: f64, x: f64) -> f64 {
+    k = num.clamp01((x - a) / (b - a))
+    return k * k * (3.0 - 2.0 * k)
+}
+
+// ---- Which frames go together ----
+
+fn cornerOf(raw: u64[], at: u64, triangle: u64) -> u64 {
+    return raw[triangleBase] + (raw[at + firstAt] + triangle) * triangleSize
+}
+
+// Whether a triangle kept its shape, so it only moved and turned.
+fn keeps(a: u64[], at: u64, b: u64[], to: u64) -> bool {
+    for k in 0..3 {
+        j = (k + 1) % 3 * 3
+        u = vec.length(vec.sub(vec.load(a, at + j), vec.load(a, at + k * 3)))
+        v = vec.length(vec.sub(vec.load(b, to + j), vec.load(b, to + k * 3)))
+        if num.abs(u - v) > 0.000001 * (u + v) + 0.0000000001 { return false }
+    }
+    return true
+}
+
+fn moved(raw: u64[], at: u64, p: vec.V3) -> vec.V3 {
+    x = vec.load(raw, at + poseAt)
+    y = vec.load(raw, at + poseAt + 3)
+    z = vec.load(raw, at + poseAt + 6)
+    o = vec.load(raw, at + poseAt + 9)
+    return vec.V3(o.x + x.x * p.x + y.x * p.y + z.x * p.z, o.y + x.y * p.x + y.y * p.y + z.y * p.z, o.z + x.z * p.x + y.z * p.y + z.z * p.z)
+}
+
+fn same(a: u64[], at: u64, b: u64[], to: u64, n: u64) -> bool {
+    for i in 0..n { if a[at + i] != b[to + i] { return false } }
+    return true
+}
+
+// merge_compatible: word 0 is 1 when the light, the sky and the materials of both
+// frames are the same, so that only things and the camera moved. Then 1 for each
+// object whose triangles can be followed, 0 for one that has other triangles.
+fn joins(now: u64[], old: u64[]) -> u64[] {
+    out = array(1 + now[objectsAt])
+    if now[usableAt] == 0 || old[usableAt] == 0 { return move out }
+    if now[wideAt] != old[wideAt] || now[highAt] != old[highAt] || now[lightAt] != old[lightAt] || now[objectsAt] != old[objectsAt] { return move out }
+    good = true
+    for i in 0..now[objectsAt] {
+        a = now[objectBase] + i * objectSize
+        b = old[objectBase] + i * objectSize
+        whole = now[a + manyAt] == old[b + manyAt]
+        soup = now[a + tagAt] & isSoup != 0
+        if !whole && soup { good = false }
+        posed = same(now, a + poseAt, old, b + poseAt, 12)
+        for t in 0..now[a + manyAt] {
+            if good {
+                p = cornerOf(now, a, t)
+                tag = now[a + tagAt] | now[p + 9] >> 48
+                if !whole {
+                    if tag & (isLamp | isStill) != 0 { good = false }
+                } else {
+                    q = cornerOf(old, b, t)
+                    tag = tag | old[q + 9] >> 48
+                    alike = now[p + 9] == old[q + 9]
+                    if tag & isLamp != 0 { good = alike && keeps(now, p, old, q) }
+                    if good && tag & isStill != 0 { good = alike && posed && same(now, p, old, q, 9) }
+                    if !alike && !soup { whole = false }
+                }
+            }
+        }
+        if whole && now[a + tagAt] & isGroom != 0 { whole = rests(now, a, old, b) }
+        if whole { out[1 + i] = 1 }
+    }
+    if good { out[0] = 1 }
+    return move out
+}
+
+// Whether hair moves only with its object.
+fn rests(now: u64[], a: u64, old: u64[], b: u64) -> bool {
+    stands = same(now, a + poseAt, old, b + poseAt, 12)
+    for t in 0..now[a + manyAt] {
+        p = cornerOf(now, a, t)
+        q = cornerOf(old, b, t)
+        if now[a + kindAt] == 1 || stands {
+            if !same(now, p, old, q, 9) { return false }
+        } else if !keeps(now, p, old, q) { return false }
+    }
+    return true
+}
+
+// ---- Following a surface ----
+
+// A triangle in the world: two edges, their normal and the first corner, so that
+// it has the pose of whatever it belongs to.
+fn stand(raw: u64[], object: u64, triangle: u64, mut f: u64[], to: u64) {
+    at = raw[objectBase] + object * objectSize
+    p = cornerOf(raw, at, triangle)
+    a = vec.load(raw, p)
+    b = vec.load(raw, p + 3)
+    c = vec.load(raw, p + 6)
+    if raw[at + kindAt] == 1 {
+        a = moved(raw, at, a)
+        b = moved(raw, at, b)
+        c = moved(raw, at, c)
+    }
+    x = vec.sub(b, a)
+    y = vec.sub(c, a)
+    z = vec.cross(x, y)
+    vec.store(mut f, to, x)
+    vec.store(mut f, to + 3, y)
+    vec.store(mut f, to + 6, vec.mul(z, 1.0 / sqrt(num.max(1.0e-300, vec.length(z)))))
+    vec.store(mut f, to + 9, a)
+}
+
+fn place(f: u64[], at: u64, u: f64, v: f64) -> vec.V3 {
+    return vec.add(vec.load(f, at + 9), vec.add(vec.mul(vec.load(f, at), u), vec.mul(vec.load(f, at + 3), v)))
+}
+
+// Whether both frames have that triangle, as one that can be followed.
+fn follows(now: u64[], old: u64[], flags: u64[], object: u64, triangle: u64) -> bool {
+    if flags[1 + object] == 0 { return false }
+    a = now[objectBase] + object * objectSize
+    b = old[objectBase] + object * objectSize
+    if triangle >= now[a + manyAt] || triangle >= old[b + manyAt] { return false }
+    return now[cornerOf(now, a, triangle) + 9] == old[cornerOf(old, b, triangle) + 9]
+}
+
+fn stiff(now: u64[], old: u64[], object: u64, triangle: u64) -> bool {
+    a = cornerOf(now, now[objectBase] + object * objectSize, triangle)
+    b = cornerOf(old, old[objectBase] + object * objectSize, triangle)
+    return keeps(now, a, old, b)
+}
+
+// film_axis: the way through a place in the picture, with a depth of one.
+fn axis(raw: u64[], x: f64, y: f64) -> vec.V3 {
+    w = f64(raw[wideAt])
+    h = f64(raw[highAt])
+    k = 2.0 * real(raw, lensAt + slope) / h
+    a = (x - 0.5 * w + real(raw, lensAt + shiftX) * w) * k
+    b = (0.5 * h - y + real(raw, lensAt + shiftY) * h) * k
+    return vec.add(vec.load(raw, lensAt + forward), vec.add(vec.mul(vec.load(raw, lensAt + right), a), vec.mul(vec.load(raw, lensAt + up), b)))
+}
+
+// project_point: pixel and depth. Whole numbers are the middles of pixels.
+fn project(raw: u64[], p: vec.V3) -> vec.V3 {
+    to = vec.sub(p, vec.load(raw, lensAt + eye))
+    z = vec.dot(to, vec.load(raw, lensAt + forward))
+    w = f64(raw[wideAt])
+    h = f64(raw[highAt])
+    k = 0.5 * h / (real(raw, lensAt + slope) * num.max(0.00000001, z))
+    return vec.V3(0.5 * (w - 1.0) - real(raw, lensAt + shiftX) * w + vec.dot(to, vec.load(raw, lensAt + right)) * k, 0.5 * (h - 1.0) + real(raw, lensAt + shiftY) * h - vec.dot(to, vec.load(raw, lensAt + up)) * k, z)
+}
+
+fn inside(raw: u64[], p: vec.V3) -> bool {
+    return p.z > 0.00000001 && p.x >= -0.5 && p.y >= -0.5 && p.x < f64(raw[wideAt]) - 0.5 && p.y < f64(raw[highAt]) - 0.5
+}
+
+// The point that a mirror shows: a triangle and a place on it, or three numbers for
+// a lamp or a way into the sky.
+fn echo(raw: u64[], p: u64, f: u64[], at: u64) -> vec.V3 {
+    if raw[p + 12] & lampTarget != 0 { return vec.V3(second(raw[p + 13]), first(raw[p + 14]), second(raw[p + 14])) }
+    return place(f, at, first(raw[p + 14]), second(raw[p + 14]))
+}
+
+// virtual_pixel: where the older camera sees that picture. `f` holds the triangle
+// of the surface now and then, and `g` the one that it shows. Glass never gets here,
+// because it keeps its own light.
+fn image(now: u64[], old: u64[], p: u64, f: u64[], g: u64[], world: vec.V3, incoming: vec.V3) -> vec.V3 {
+    travel = first(now[p + 13])
+    if now[p + 12] & sky == sky { return project(old, vec.add(world, vec.mul(incoming, travel))) }
+    then = echo(now, p, g, 12)
+    front = place(f, 0, first(now[p + 11]), second(now[p + 11]))
+    offset = vec.sub(vec.add(front, vec.mul(incoming, travel)), echo(now, p, g, 0))
+    // A point and its picture lie across the plane of the mirror. Upstream falls
+    // back on the shading normal, which differs only where both nearly touch.
+    n = vec.load(f, 6)
+    if vec.dot(offset, offset) > 1.0e-16 { n = offset }
+    n = vec.unit(n)
+    x = vec.load(f, 12)
+    y = vec.load(f, 15)
+    z = vec.load(f, 18)
+    m = vec.mul(vec.cross(y, z), vec.dot(vec.load(f, 0), n))
+    m = vec.add(m, vec.mul(vec.cross(z, x), vec.dot(vec.load(f, 3), n)))
+    m = vec.unit(vec.add(m, vec.mul(vec.cross(x, y), vec.dot(vec.load(f, 6), n))))
+    return project(old, vec.sub(then, vec.mul(m, 2.0 * vec.dot(vec.sub(then, world), m))))
+}
+
+// merge_gloss: how far a mirror image agrees with the surface it lies on. The light of
+// a pixel is never dragged along with a reflection.
+fn gloss(now: u64[], old: u64[], flags: u64[], p: u64, q: u64, f: u64[], mut g: u64[], world: vec.V3, rough: f64, incoming: vec.V3, at: vec.V3) -> f64 {
+    sign = now[p + 12] >> 32
+    other = old[q + 12] >> 32
+    if sign == 0 && other == 0 {
+        if rough < 0.24 { return 0.0 }
+        return 1.0
+    }
+    if sign == 0 || other == 0 || (sign ^ other) & 0xFFFFFF != 0 || now[p + 12] & 0xFFFFFFFF != old[q + 12] & 0xFFFFFFFF { return 0.0 }
+    travel = first(now[p + 13])
+    if !(travel > 0.0) || num.abs(travel - first(old[q + 13])) > 0.02 * travel + 0.0002 { return 0.0 }
+    target = now[p + 12] & 0xFFFFFFFF
+    if target & lampTarget == 0 {
+        // A plain scene is one object, and its targets are materials.
+        t = target
+        if now[rangedAt] != 0 { t = 0 }
+        a = now[p + 13] & 0xFFFFFFFF
+        b = old[q + 13] & 0xFFFFFFFF
+        // What bends has no pose to follow.
+        if t >= now[objectsAt] { return 0.0 }
+        if !follows(now, old, flags, t, a) { return 0.0 }
+        if !stiff(now, old, t, a) { return 0.0 }
+        if b >= old[old[objectBase] + t * objectSize + manyAt] { return 0.0 }
+        stand(now, t, a, mut g, 0)
+        stand(old, t, a, mut g, 12)
+        stand(old, t, b, mut g, 24)
+    }
+    seen = image(now, old, p, f, g, world, incoming)
+    if !inside(old, seen) { return 0.0 }
+    dx = seen.x - at.x
+    dy = seen.y - at.y
+    slip = sqrt(dx * dx + dy * dy)
+    if target == sky {
+        if vec.dot(echo(now, p, g, 0), echo(old, q, g, 0)) < 0.99999 { return 0.0 }
+    } else {
+        size = 2.0 * real(old, lensAt + slope) * seen.z / f64(old[highAt])
+        if vec.length(vec.sub(echo(now, p, g, 12), echo(old, q, g, 24))) > 1.2 * size + 0.0001 { return 0.0 }
+    }
+    return num.clamp01(1.0 - slip / num.mix(0.35, 1.25, num.clamp01(rough * 2.0)))
+}
+
+// ---- The average ----
+
+// Words of a pixel of the average: both lobes, their variances, the weight.
+const mixSize = 9
+
+// resolve_merge and resolve_merge_deform for one pixel and one other frame, `apart`
+// frames away. Adds to mix[to..to + 9].
+fn blend(now: u64[], old: u64[], flags: u64[], x: u64, y: u64, apart: f64, mut f: u64[], mut g: u64[], mut s: u64[], mut mix: u64[], to: u64) {
+    p = now[pixelBase] + (y * now[wideAt] + x) * pixelSize
+    id = now[p + 9] >> 32
+    rough = second(now[p + 7])
+    n = vec.V3(first(now[p + 4]), second(now[p + 4]), first(now[p + 5]))
+    if now[p + 9] & 0xFFFFFFFF != plainMark || rough < 0.0 || vec.dot(n, n) < 0.9 { return }
+    if second(now[p + 8]) < 0.0 { return }
+    object = now[p + 10] >> 32
+    triangle = now[p + 10] & 0xFFFFFFFF
+    if !follows(now, old, flags, object, triangle) { return }
+    stand(old, object, triangle, mut f, 12)
+    world = place(f, 12, first(now[p + 11]), second(now[p + 11]))
+    at = project(old, world)
+    if !inside(old, at) { return }
+    q = old[pixelBase] + (u64(at.y + 0.5) * old[wideAt] + u64(at.x + 0.5)) * pixelSize
+    if old[q + 9] >> 32 != id || old[q + 9] & 0xFFFFFFFF != plainMark { return }
+    n = vec.unit(n)
+    m = vec.V3(first(old[q + 4]), second(old[q + 4]), first(old[q + 5]))
+    if vec.dot(m, m) < 0.9 { return }
+    flat = n
+    if stiff(now, old, object, triangle) {
+        if vec.dot(n, m) < 0.96 { return }
+    } else {
+        flat = vec.unit(m)
+        least = 0.9
+        if rough < 0.35 { least = 0.96 }
+        if vec.dot(n, flat) < least { return }
+    }
+    if num.abs(rough - second(old[q + 7])) > 0.06 { return }
+    if num.abs(first(now[p + 6]) - first(old[q + 6])) > 0.06 || num.abs(second(now[p + 6]) - second(old[q + 6])) > 0.06 || num.abs(first(now[p + 7]) - first(old[q + 7])) > 0.06 { return }
+    ray = axis(old, num.floor(at.x + 0.5) + 0.5, num.floor(at.y + 0.5) + 0.5)
+    deep = second(old[q + 5])
+    if old[rangedAt] != 0 { deep = deep / vec.length(ray) }
+    if num.abs(deep - at.z) > 0.02 * at.z + 0.0002 { return }
+    if num.abs(vec.dot(vec.sub(vec.mul(ray, deep), vec.sub(world, vec.load(old, lensAt + eye))), flat)) > 0.004 * at.z + 0.0002 { return }
+    stand(now, object, triangle, mut f, 0)
+    incoming = vec.unit(axis(now, f64(x) + 0.5, f64(y) + 0.5))
+    trust = gloss(now, old, flags, p, q, f, mut g, world, rough, incoming, at)
+    if trust <= 0.0 { return }
+    then = second(old[q + 8])
+    if then < 0.0 { return }
+    around(now, x, y, id, mut s)
+    mean = vec.load(s, 0)
+    here = lum(mean)
+    change = num.abs(then - here) / (0.01 + then + here)
+    if change > 0.35 { return }
+    k = trust * (1.0 - change) / (1.0 + 0.1 * apart * apart)
+    c = color(old, q)
+    dx = within(c.x, mean.x, real(s, 3))
+    dy = within(c.y, mean.y, real(s, 4))
+    dz = within(c.z, mean.z, real(s, 5))
+    // Both lobes shrink or grow alike, so their sum is what upstream merges.
+    share(mut mix, to, c.x, dx, second(old[q + 1]), k)
+    share(mut mix, to + 1, c.y, dy, first(old[q + 2]), k)
+    share(mut mix, to + 2, c.z, dz, second(old[q + 2]), k)
+    put(mut mix, to + 6, first(old[q + 3]) * k * k)
+    put(mut mix, to + 7, second(old[q + 3]) * k * k)
+    put(mut mix, to + 8, k)
+}
+
+fn within(x: f64, mean: f64, sigma: f64) -> f64 {
+    span = 1.5 * sigma + 0.015 * mean + 0.0005
+    return num.clamp(x, mean - span, mean + span)
+}
+
+fn share(mut mix: u64[], to: u64, all: f64, aim: f64, glossy: f64, k: f64) {
+    part = 0.0
+    if all > 0.0 { part = num.clamp(glossy / all, 0.0, 1.0) * aim }
+    put(mut mix, to, (aim - part) * k)
+    put(mut mix, to + 3, part * k)
+}
+
+// Add one other frame to the average.
+fn join(mut mix: u64[], now: u64[], old: u64[], flags: u64[], apart: f64, jobs: u64) {
+    wide = now[wideAt]
+    high = now[highAt]
+    crew = tracecrew.open(jobs, high)
+    n = tracecrew.count(crew, high)
+    part = array(n * wide * mixSize)
+    f = array(24)
+    g = array(36)
+    s = array(8)
+    for i in 0..n { for x in 0..wide { blend(now, old, flags, x, tracecrew.row(crew, i), apart, mut f, mut g, mut s, mut part, (i * wide + x) * mixSize) } }
+    more = array(wide * high * mixSize)
+    tracecrew.close(crew, part, wide * mixSize, high, mut more, 0)
+    for i in 0..mix.len { put(mut mix, i, real(mix, i) + real(more, i)) }
+}
+
+// Put the light of the center into the average, with a weight of one.
+fn center(mut mix: u64[], now: u64[]) {
+    for i in 0..now[wideAt] * now[highAt] {
+        p = now[pixelBase] + i * pixelSize
+        to = i * mixSize
+        c = color(now, p)
+        share(mut mix, to, c.x, c.x, second(now[p + 1]), 1.0)
+        share(mut mix, to + 1, c.y, c.y, first(now[p + 2]), 1.0)
+        share(mut mix, to + 2, c.z, c.z, second(now[p + 2]), 1.0)
+        put(mut mix, to + 6, first(now[p + 3]))
+        put(mut mix, to + 7, second(now[p + 3]))
+        put(mut mix, to + 8, 1.0)
+    }
+}
+
+// The film of a raw frame, as good as it is kept. Every picture goes through this,
+// so it does not matter whether its raw light was traced now or before.
+fn restore(mut film: u64[], words: u64, raw: u64[]) {
+    for i in 0..raw[wideAt] * raw[highAt] {
+        p = raw[pixelBase] + i * pixelSize
+        to = i * words
+        put(mut film, to, first(raw[p]))
+        put(mut film, to + 1, second(raw[p]))
+        put(mut film, to + 2, first(raw[p + 1]))
+        put(mut film, to + 3, first(raw[p + 3]))
+        put(mut film, to + 4, second(raw[p + 1]))
+        put(mut film, to + 5, first(raw[p + 2]))
+        put(mut film, to + 6, second(raw[p + 2]))
+        put(mut film, to + 7, second(raw[p + 3]))
+        put(mut film, to + 8, first(raw[p + 4]))
+        put(mut film, to + 9, second(raw[p + 4]))
+        put(mut film, to + 10, first(raw[p + 5]))
+        put(mut film, to + 11, first(raw[p + 6]))
+        put(mut film, to + 12, second(raw[p + 6]))
+        put(mut film, to + 13, first(raw[p + 7]))
+        put(mut film, to + 14, second(raw[p + 5]))
+        put(mut film, to + 15, second(raw[p + 7]))
+        put(mut film, to + 16, first(raw[p + 8]))
+        film[to + 17] = raw[p + 9] >> 32
+    }
+}
+
+// Merge the frames that packages/tracewindow holds for scene `order` into the film of
+// the center. Returns how many frames took part.
+fn finish(mut film: u64[], words: u64, now: u64[], number: u64, jobs: u64) -> u64 {
+    restore(mut film, words, now)
+    middle = tracewindow.middle()
+    low = middle
+    high = middle
+    if now[usableAt] != 0 {
+        // Another light or another scene is a cut like any other.
+        going = true
+        while going && low > 0 {
+            old = tracewindow.take(low - 1, number)
+            going = fits(now, old)
+            if going { low = low - 1 }
+        }
+        going = true
+        while going && high + 1 < tracewindow.count() {
+            old = tracewindow.take(high + 1, number)
+            going = fits(now, old)
+            if going { high = high + 1 }
+        }
+    }
+    used = high - low + 1
+    tracewindow.tell(used)
+    if used == 1 { return 1 }
+    // One order of addition for every way to get here.
+    mix = array(now[wideAt] * now[highAt] * mixSize)
+    for i in low..high + 1 {
+        if i == middle {
+            more = array(mix.len)
+            center(mut more, now)
+            for k in 0..mix.len { put(mut mix, k, real(mix, k) + real(more, k)) }
+        } else {
+            old = tracewindow.take(i, number)
+            flags = joins(now, old)
+            apart = f64(i) - f64(middle)
+            join(mut mix, now, old, flags, apart, jobs)
+        }
+    }
+    apply(mut film, words, mix)
+    return used
+}
+
+fn fits(now: u64[], old: u64[]) -> bool {
+    if old.len < head { return false }
+    flags = joins(now, old)
+    return flags[0] != 0
+}
+
+// Pixels that no other frame has helped keep their light bit for bit.
+fn apply(mut film: u64[], words: u64, mix: u64[]) {
+    for i in 0..mix.len / mixSize {
+        at = i * mixSize
+        k = real(mix, at + 8)
+        if k > 1.0 {
+            for j in 0..3 {
+                put(mut film, i * words + j, real(mix, at + j) / k)
+                put(mut film, i * words + 4 + j, real(mix, at + 3 + j) / k)
+            }
+            put(mut film, i * words + 3, real(mix, at + 6) / (k * k))
+            put(mut film, i * words + 7, real(mix, at + 7) / (k * k))
+        }
+    }
+}

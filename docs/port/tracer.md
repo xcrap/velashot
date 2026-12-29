@@ -1,6 +1,6 @@
 # tracer
 
-The path tracer for scenes with every feature of upstream's CPU renderer. Run `./velashot test world trace bsdf camera light published worldcast worldwide bsdfwide lightdome tracesolid tracesurface tracelens tracewide worldgroom worldrod tracemist tracepane tracefire tracephoton tracereservoir traceprobe tracetime tracestellar traceaov tracereveal tracepick scene scenemodel scenerig camerasupport cameraframe cameracrane tracemap traceweather bsdfcloth tracethin traceball traceskin traceair tracevolume tracelamp tracemask tracefuzz tracefilter tracematte tracescene tracesample tracemirror scenepane scenesurvey tracesteam`.
+The path tracer for scenes with every feature of upstream's CPU renderer. Run `./velashot test world trace bsdf camera light published worldcast worldwide bsdfwide lightdome tracesolid tracesurface tracelens tracewide worldgroom worldrod tracemist tracepane tracefire tracephoton tracereservoir traceprobe tracetime tracestellar traceaov tracereveal tracepick scene scenemodel scenerig camerasupport cameraframe cameracrane tracemap traceweather bsdfcloth tracethin traceball traceskin traceair tracevolume tracelamp tracemask tracefuzz tracefilter tracematte tracescene tracesample tracemirror scenepane scenesurvey tracesteam tracewindow tracemerge`. `run --gpu` on `tests/tracemerge.vel` checks the merge on the graphics chip.
 
 Two renderers live side by side:
 
@@ -41,6 +41,7 @@ Paths are below `src/`. In the first table they start at `linux/trace/`.
 | reveal.h | done | In `tracereveal` |
 | pick.h | done | In `tracepick`. `capturepick`, of another agent, does the `--pick` option and the reports |
 | scene_validate.h | done | `material.problems` checks materials. Lights, panes, mists, shells, transforms, cameras and plans are checked by the functions that make them |
+| host/ffi/temporal_merge.blood, mac/pathtrace_history_merge_mac.m, mac/shaders/pathtrace_merge.metal.inc (below `src/`) | done | In `tracewindow`, `tracemerge` and `tracemergewide`, for both renderers, on the CPU and the GPU. See "Frames that share their light" |
 | chart.c | left out | An instrument for upstream's own tests of the air estimator. No picture uses it |
 | packet4.h | left out | Groups of four rays only save time with vector instructions, which Vela does not offer |
 
@@ -86,7 +87,8 @@ Numbers from upstream's tests in `host/tests/`:
 | shot (`scene/assembly`), shot_install | ported, without the files that shot_install reads |
 | pathtrace_blood_card | not ported. It compares gates of the fluid packages. Here, `published` and `tracescene` check that a plain wall returns its albedo |
 | pathtrace_transport, plume, sparse, multi_plume, cryo, pyro_stier | not here. The smoke of Metal belongs to the `matter` package |
-| pathtrace_ties, deform, dynmesh, temporal_merge, temporal_cloth, overrides, post, oidn, wgpu, sync, blas | not applicable. They test the buffers, queues and options of Metal, wgpu and OIDN |
+| temporal_merge, pathtrace_temporal_merge, pathtrace_temporal_cloth | ported in `tracewindow` and `tracemerge`, with upstream's scenes and limits. Its parts for meshes in banks and captured windows have no counterpart. `film` tests the option |
+| pathtrace_ties, deform, dynmesh, overrides, post, oidn, wgpu, sync, blas | not applicable. They test the buffers, queues and options of Metal, wgpu and OIDN |
 
 These parts of ported tests are missing, each for a reason:
 
@@ -214,6 +216,28 @@ The layers follow in this order. `tracewide.layerAt(layers, layer)` gives the fi
 
 `traceplan.plain()` returns 192 words with upstream's defaults. `packages/traceplan/traceplan.vel` names and explains each word: sampling, sky, lens, reservoirs, history, fog, air and probes. The first 64 words have the layout of `trace.render`.
 
+## Frames that share their light
+
+`--temporal-merge 1` or `2` averages a frame with one or two frames on each side, moved to where their surfaces are now, before the denoiser. The parts:
+
+- `tracewindow` chooses the frames, holds their raw light in the store of `host` and tells the renderer what to do. It uses the host notes 96 to 119. `film` calls it.
+- `tracemerge` is the average. It follows a surface by its triangle and the place on it, so one way serves things that move, turn and bend.
+- `trace.render` and `tracewide.render`, `over` and `overWith` look at `tracewindow.stage()`: 0 renders as always, 1 keeps the raw light and leaves the canvas alone, 2 merges. The denoiser then works on the average.
+
+While a window is open, `world.build` and `worldwide.build` add words after the last node, which no header word points to: for each stored triangle its number before the trees were made, then the number of triangles and `tracewindow.mark`. A renderer can ignore them. Without a window a World is the same as before, bit for bit.
+
+These keep the frame's own light: lamps in view, glass, and the pixels beside them; hair that moves; a mesh with other triangles; a surface that turns by more than 25 degrees in a frame. A scene with a sphere cloud, a plate behind it or `traceplan.past` is not merged at all. Other light, sky, materials, maps, bounces or exposure, and a box of smoke that moves or changes, are a cut.
+
+Measured on the CPU at 64 by 48 (first line) and 96 by 54, without the denoiser. The error is against many samples, the shimmer is the change between frames of a still scene:
+
+| Scene | One frame | Three | Five |
+| --- | --- | --- | --- |
+| Room, 16 samples, error | 0.0061 | 0.0041 | 0.0038 |
+| Room, shimmer | 0.0087 | 0.0034 | 0.0023 |
+| Turning box under a moving camera, 16 samples, error | 0.036 | 0.027 | 0.024 |
+
+Soft shadows that move lag behind a little, because a surface keeps its place while its light changes. In cloth that slides over a wall, the denoised picture was not better with the merge: errors of 0.0026 with five frames and 0.0023 with one, at 8 samples. The merge pays off in still or noisy parts.
+
 ## Wide scenes on the GPU
 
 With `--gpu`, `packages/gpuwide` draws scenes of `worldwide` with a translation of `tracewide.pixel` and all it calls. After a change there, run `python3 native/mac/shaders/translate.py` from the repository root and commit `wide.metal` with it. [gpuwide.md](gpuwide.md) has the details.
@@ -252,6 +276,7 @@ A scene is a draft, `d = vectors(worldwide.rows)`, that the functions below fill
 | `tracewide.part(..., plan, area, jobs)` | only a part, bit for bit as in the whole picture |
 | `tracewide.shoot(w, open, close, plan, plate, wide, high, jobs)`, `develop(mut c, film, plan, jobs)` | the raw film, and the denoiser |
 | `tracetime.record`, `start`, `add`, `finish` | pictures that share the light of earlier frames |
+| `tracewindow.open(radius, loops, frame, ns, fps, durationNs, cuts)`, `wants`, `raw`, `center`, `close`, `forget`, `merged` | frames that share their light, for the runner of a film |
 | `traceaov.wanted`, `render`, `plate`, `save` | auxiliary outputs |
 | `tracereveal.wave(pass, center, radius)`, `render(mut c, w, open, close, plan, wave, jobs)`, `over(mut c, w, plan, film, wave, jobs)` | a wave that shows wires, clay, normals, albedo, roughness or depth |
 | `tracecrew.open`, `count`, `row`, `close`, `gather` | share rows of any picture between processes |
@@ -300,6 +325,9 @@ A scene is a draft, `d = vectors(worldwide.rows)`, that the functions below fill
 - Boxes without mist act on what the camera sees. Shafts of light still lose light in the whole mist, as in upstream. A box that moves ends the light that frames share. Upstream has these boxes only in Metal.
 - A map of two channels in `material.normalMap` or `scene.detail` holds x and y of the normal over its z. `texture.toSlope` gives slopes, whose x has the other sign: use `texture.slopeToNormal` or `toNormal` for `normalMap`, and turn the sign for `detail`.
 - `light.point` takes a softening of 0. Upstream asks for more than 0.
+- The frames of a merge go through our own denoiser. Upstream allows the merge only with Intel's denoiser or none. The variances of the lobes are those of the average, where upstream keeps those of the frame. At 8 samples in the room our way is 8 to 13 % closer with three denoiser passes.
+- The merge follows triangles instead of points in the frame of an object, and numbers are kept with 32 bits instead of 16.
+- `filterGlossy` softens opaque surfaces only, as in upstream's Linux renderer. Its Metal renderer also softens clear glass.
 - Between two poses the lamps of a rig stand still, as upstream's do.
 - Stars are exact balls, not meshes. They light no fog and no shafts, and the tree of lights stays off with a star in the scene. A sample cap for matte surfaces does not apply then either.
 - Shadows of the two-lobe scattering in hair and the pigment of single strands follow the Metal shaders, which have more than the CPU file.

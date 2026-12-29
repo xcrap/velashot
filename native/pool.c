@@ -15,6 +15,7 @@
 #include <stdbool.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -222,6 +223,24 @@ uint64_t vx_ext_hostWorkerTold(uint64_t *words, uint64_t len) {
     return n;
 }
 
+// Which line can stop a picture that is being drawn: 0 none, 1 standard input, 2 the
+// orders of this worker.
+static uint64_t caller;
+
+// How much of standard input hostLine has read ahead.
+uint64_t host_ahead;
+
+void vx_ext_hostCallOn(uint64_t line) { caller = line; }
+
+// Whether something waits on that line. The end of the line is not a call. A fork has the
+// same line, so every process that draws a part of the picture sees the call by itself.
+uint64_t vx_ext_hostCalled(void) {
+    if (!caller) return 0;
+    if (caller == 1 && host_ahead) return 1;
+    int fd = caller == 1 ? 0 : orders, n = 0;
+    return fd >= 0 && !ioctl(fd, FIONREAD, &n) && n > 0;
+}
+
 static void hang_up(Lane *l) {
     close(l->fd);
     if (l->orders >= 0) close(l->orders);
@@ -395,9 +414,10 @@ uint64_t vx_ext_hostCrewJoin(uint64_t id, uint64_t *data, uint64_t len, uint64_t
 }
 
 // A few words that one part of this process leaves for another. See gpu.vel.
-static uint64_t notes[128];
-void vx_ext_hostNote(uint64_t i, uint64_t value) { if (i < 128) notes[i] = value; }
-uint64_t vx_ext_hostNoted(uint64_t i) { return i < 128 ? notes[i] : 0; }
+enum { NOTES = 192 };
+static uint64_t notes[NOTES];
+void vx_ext_hostNote(uint64_t i, uint64_t value) { if (i < NOTES) notes[i] = value; }
+uint64_t vx_ext_hostNoted(uint64_t i) { return i < NOTES ? notes[i] : 0; }
 
 // Whether two buffers hold the same words.
 uint64_t vx_ext_hostSame(const uint64_t *a, uint64_t n, const uint64_t *b, uint64_t m) {

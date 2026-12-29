@@ -103,7 +103,7 @@ for y in range(54):
         assert abs(light(two[y][x * 3]) - mean) < 0.012, (x, y)
 for flag, value, why in (
     ('--trace-detail', '3', '--trace-detail must be 1 or 2'), ('--trace-detail', '4294967297', '--trace-detail must be 1 or 2'),
-    ('--temporal-merge', '3', 'temporal merge radius must be 0, 1 or 2'), ('--temporal-merge', '1', 'is not there yet'),
+    ('--temporal-merge', '3', 'temporal merge radius must be 0, 1 or 2'),
 ):
     assert why in film('--still', f'{out}/no.png', flag, value, code=1).stderr, (flag, value)
 film('--still', f'{out}/zero.png', '--at', 'f3', '--trace-detail', '1', '--temporal-merge', '0', *flat, *small)

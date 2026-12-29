@@ -19,6 +19,8 @@ import gpu
 import host
 import num
 import scan
+import tracemerge
+import tracewindow
 import vec
 import world
 
@@ -1035,6 +1037,10 @@ fn render(mut c: u64[], w: u64[], open: u64[], close: u64[], o: Options, jobs: u
     tune[1] = floatBits(normalSpread())
     tune[2] = floatBits(depthSpread())
     tune[3] = floatBits(coverage())
+    if tracewindow.stage() != 0 {
+        merged(mut c, w, mut plan, lut, digits, tune, jobs)
+        return
+    }
     if gpu.render(mut c, w, mut plan, lut, digits, tune) { return }
     n = c[0] * c[1]
     if o.denoise == 0 {
@@ -1045,14 +1051,149 @@ fn render(mut c: u64[], w: u64[], open: u64[], close: u64[], o: Options, jobs: u
     none = array(0)
     film = array(n * 18)
     spread(0, w, lut, plan, digits, none, mut film, 0, 18, jobs)
-    for pass in 0..o.denoise {
-        if pass + 1 == o.denoise { spread(1 + pass, w, lut, plan, digits, film, mut c, 8, 3, jobs) } else {
+    smooth(mut c, mut film, plan, jobs)
+}
+
+// All passes of the denoiser, from a film into the canvas.
+fn smooth(mut c: u64[], mut film: u64[], plan: u64[], jobs: u64) {
+    n = c[0] * c[1]
+    none = array(0)
+    for pass in 0..plan[6] {
+        if pass + 1 == plan[6] { spread(1 + pass, none, none, plan, none, film, mut c, 8, 3, jobs) } else {
             next = array(n * 8)
-            spread(1 + pass, w, lut, plan, digits, film, mut next, 0, 8, jobs)
+            spread(1 + pass, none, none, plan, none, film, mut next, 0, 8, jobs)
             for i in 0..n {
                 for k in 0..8 { film[i * 18 + k] = next[i * 8 + k] }
             }
         }
     }
     for i in 8..c.len { c[i] = floatBits(num.clamp(fromBits(c[i]), 0.0, 65000.0)) }
+}
+
+// ---- Frames that share their light, for packages/tracewindow ----
+
+// Keep the raw light of a frame, or merge the frame itself with its neighbors.
+fn merged(mut c: u64[], w: u64[], mut plan: u64[], lut: u64[], digits: u64[], tune: u64[], jobs: u64) {
+    number = tracewindow.next()
+    i = tracewindow.slot()
+    passes = plan[6]
+    plan[4] = tracewindow.seed(plan[4], i)
+    plan[10] = 18
+    key = tracemerge.digest(passes, plan, 0, plan.len)
+    raw = kept(w, mut plan, lut, digits, tune, key, i, number, jobs)
+    if tracewindow.stage() == 1 { return }
+    film = array(c[0] * c[1] * 18)
+    tracemerge.finish(mut film, 18, raw, number, jobs)
+    plan[6] = passes
+    if passes > 0 { smooth(mut c, mut film, plan, jobs) } else {
+        for p in 0..c[0] * c[1] { for k in 0..3 { c[8 + p * 3 + k] = floatBits(num.clamp(fromBits(film[p * 18 + k]) + fromBits(film[p * 18 + 4 + k]), 0.0, 65000.0)) } }
+    }
+}
+
+// The raw frame of an earlier painting, or a new one.
+fn kept(w: u64[], mut plan: u64[], lut: u64[], digits: u64[], tune: u64[], key: u64, i: u64, number: u64, jobs: u64) -> u64[] {
+    held = tracewindow.take(i, number)
+    if held.len > 0 { if held[tracemerge.planAt] == key { return move held } }
+    film = array(plan[0] * plan[1] * 18)
+    // The graphics processor wants a plan with a denoiser, and stops before it.
+    if plan[6] == 0 { plan[6] = 1 }
+    if !gpu.film(mut film, w, mut plan, lut, digits, tune) {
+        none = array(0)
+        spread(0, w, lut, plan, digits, none, mut film, 0, 18, jobs)
+    }
+    raw = tracemerge.plain(w, plan[0], plan[1])
+    raw[tracemerge.planAt] = key
+    raw[tracemerge.rangedAt] = 1
+    // Bounces, exposure and sky, as upstream compares them.
+    h = tracemerge.digest(plan[3], plan, 7, 3)
+    raw[tracemerge.lightAt] = raw[tracemerge.lightAt] ^ num.hash2(h, plan[5])
+    axis = primary(plan, f64(plan[0]) * 0.5, f64(plan[1]) * 0.5, 0.5, 0.0, 0.0)
+    f = vec.V3(axis.dx, axis.dy, axis.dz)
+    r = vec.mix(vec.load(plan, 19), vec.load(plan, 35), 0.5)
+    r = vec.unit(vec.sub(r, vec.mul(f, vec.dot(r, f))))
+    at = tracemerge.lensAt
+    vec.store(mut raw, at + tracemerge.eye, vec.V3(axis.ox, axis.oy, axis.oz))
+    vec.store(mut raw, at + tracemerge.right, r)
+    vec.store(mut raw, at + tracemerge.up, vec.cross(r, f))
+    vec.store(mut raw, at + tracemerge.forward, f)
+    raw[at + tracemerge.slope] = floatBits(num.mix(fromBits(plan[29]), fromBits(plan[45]), 0.5))
+    guides = array(plan[0] * plan[1] * tracemerge.guideSize)
+    for y in 0..plan[1] { for x in 0..plan[0] { guide(w, plan, raw, mut guides, (y * plan[0] + x) * tracemerge.guideSize, x, y) } }
+    tracemerge.fill(mut raw, film, 18, guides)
+    tracewindow.keep(i, number, raw)
+    return move raw
+}
+
+struct Facing {
+    gx: f64
+    gy: f64
+    gz: f64
+    nx: f64
+    ny: f64
+    nz: f64
+}
+
+// The flat and the smooth normal of a triangle, as `path` sees them.
+fn facing(w: u64[], h: world.Hit, d: vec.V3) -> Facing {
+    at = w[0] + h.triangle * 20
+    a = vec.load(w, at)
+    g = vec.unit(vec.cross(vec.sub(vec.load(w, at + 3), a), vec.sub(vec.load(w, at + 6), a)))
+    v = vec.mul(d, -1.0)
+    n = vec.add(vec.mul(vec.load(w, at + 9), 1.0 - h.u - h.v), vec.add(vec.mul(vec.load(w, at + 12), h.u), vec.mul(vec.load(w, at + 15), h.v)))
+    n = vec.unit(n)
+    if vec.dot(g, n) < 0.0 { g = vec.mul(g, -1.0) }
+    if vec.dot(g, v) < 0.0 {
+        g = vec.mul(g, -1.0)
+        n = vec.mul(n, -1.0)
+    }
+    n = valid(g, v, n)
+    return Facing(g.x, g.y, g.z, n.x, n.y, n.z)
+}
+
+// What the middle of a pixel shows through a pinhole at half time, and what a smooth
+// surface there reflects. Ports seed_di and virtual_guide of
+// src/mac/shaders/pathtrace_restir.metal.inc.
+fn guide(w: u64[], plan: u64[], raw: u64[], mut out: u64[], to: u64, x: u64, y: u64) {
+    d = vec.unit(tracemerge.axis(raw, f64(x) + 0.5, f64(y) + 0.5))
+    o = vec.load(raw, tracemerge.lensAt + tracemerge.eye)
+    h = world.nearest(w, o, d, 1.0e30)
+    if !h.found { return }
+    look = w[w[0] + h.triangle * 20 + 18]
+    m = w[4] + look * 16
+    out[to] = look | tracemerge.plainMark << 32
+    if fromBits(w[m + 9]) + fromBits(w[m + 10]) + fromBits(w[m + 11]) > 0.0 {
+        out[to] = look | tracemerge.guardMark << 32
+        return
+    }
+    out[to + 1] = tracemerge.authored(w, h.triangle)
+    out[to + 2] = tracemerge.both(floatBits(h.u), floatBits(h.v))
+    rough = fromBits(w[m + 4])
+    if fromBits(w[m + 6]) > 0.2 { rough = num.min(rough, fromBits(w[m + 7])) }
+    if plan[3] < 2 || rough >= 0.42 { return }
+    sure = u64(255.0 * (1.0 - 0.56 * tracemerge.smooth(0.06, 0.42, rough))) << 24
+    s = facing(w, h, d)
+    e = 1.0e-6 * (1.0 + num.abs(o.x) + num.abs(o.y) + num.abs(o.z) + h.t)
+    o = vec.add(vec.add(o, vec.mul(d, h.t)), vec.mul(vec.V3(s.gx, s.gy, s.gz), e))
+    n = vec.V3(s.nx, s.ny, s.nz)
+    d = vec.sub(d, vec.mul(n, 2.0 * vec.dot(d, n)))
+    glow = lamp(w, o, d)
+    h = world.nearest(w, o, d, glow.t)
+    if !h.found && !glow.found {
+        out[to + 3] = (tracemerge.hash32(367 ^ 0xFFFFFFFF) & 0xFFFFFF | sure) << 32 | tracemerge.sky
+        out[to + 4] = tracemerge.both(floatBits(60000.0), floatBits(d.x))
+        out[to + 5] = tracemerge.both(floatBits(d.y), floatBits(d.z))
+        return
+    }
+    if !h.found {
+        target = tracemerge.lampTarget | glow.index
+        p = vec.add(o, vec.mul(d, glow.t))
+        out[to + 3] = (tracemerge.hash32(367 ^ tracemerge.hash32(target)) & 0xFFFFFF | sure) << 32 | target
+        out[to + 4] = tracemerge.both(floatBits(num.min(glow.t, 59000.0)), floatBits(p.x))
+        out[to + 5] = tracemerge.both(floatBits(p.y), floatBits(p.z))
+        return
+    }
+    look = w[w[0] + h.triangle * 20 + 18]
+    out[to + 3] = (tracemerge.hash32(367 ^ tracemerge.hash32(look) ^ look) & 0xFFFFFF | sure) << 32 | look
+    out[to + 4] = floatBits(num.min(h.t, 59000.0)) & 0xFFFFFFFF00000000 | tracemerge.authored(w, h.triangle)
+    out[to + 5] = tracemerge.both(floatBits(h.u), floatBits(h.v))
 }
