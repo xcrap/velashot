@@ -1,0 +1,1138 @@
+import host
+import linalg
+import projectdocnum
+import scan
+
+// The project document in memory, its JSON text, its errors and the checks every field
+// goes through.
+//
+// ---- the tree ----
+//
+// One vector, called `d` everywhere, holds every value of every document of a session.
+// `begin(mut d)` starts it. A value is its position in the vector, a plain u64:
+//
+//   0 NONE     there is no such value, which `get` answers for a missing field
+//   1 NULL     2 FALSE     3 TRUE
+//
+// Values never change once written. An edit writes new nodes and shares the old ones, so
+// keeping a copy of a document is keeping one number, and undo is going back to it.
+// `with`, `without`, `placed`, `put` and `dropped` return the changed copy.
+//
+// A node starts with a word that holds its kind in the low 8 bits and a count above them:
+//   Int     the value in the next word        Float   its bits in the next word
+//   Text    count bytes, eight to a word      Big     the digits of a larger integer
+//   List    count values                      Map     count pairs of key node and value
+// Maps keep the order of their fields.
+//
+// Reading:  kind count item keyNode valueOf get has getText getInt getFlag number text
+// Building: int real words flag, `add` and `made` for maps, `listed` for lists
+//
+// ---- errors ----
+//
+// A failure carries a code, the path of the field, a message and extra JSON members. They
+// travel in the text of the Result, split by tabs. `problem(error)` takes them apart and
+// `errorReply` gives the JSON that the command line prints.
+
+enum Kind { None, Null, Bool, Int, Big, Float, Text, List, Map }
+
+const NONE = 0
+const NULL = 1
+const FALSE = 2
+const TRUE = 3
+const MAX_DEPTH = 512
+const MAX_FRAME = 9007199254740991
+const AUDIO_OFFSET_MAX = 480000
+const IDENT = "use a stable ID of 1..128 letters, digits, dots, dashes or underscores"
+const FRACTION = "expected a positive integer or fraction string"
+const BLENDS = "normal multiply screen overlay add difference soft_light darken lighten matte"
+const BLEND_LIST = "normal, multiply, screen, overlay, add, difference, soft_light, darken, lighten, matte"
+
+struct Problem {
+    code: string
+    field: string
+    message: string
+    extra: string
+}
+
+fn begin(mut d: vector) {
+    clear(mut d)
+    push(mut d, 0)
+    push(mut d, u64(Kind.Null))
+    push(mut d, u64(Kind.Bool))
+    push(mut d, u64(Kind.Bool) | 256)
+}
+
+fn kind(d: vector, v: u64) -> Kind {
+    return Kind(d[v] & 255)
+}
+
+// Items of a list, fields of a map, bytes of a text.
+fn count(d: vector, v: u64) -> u64 {
+    return d[v] >> 8
+}
+
+fn isMap(d: vector, v: u64) -> bool {
+    return d[v] & 255 == u64(Kind.Map)
+}
+
+fn isList(d: vector, v: u64) -> bool {
+    return d[v] & 255 == u64(Kind.List)
+}
+
+fn isText(d: vector, v: u64) -> bool {
+    return d[v] & 255 == u64(Kind.Text)
+}
+
+fn isBool(d: vector, v: u64) -> bool {
+    return v == FALSE || v == TRUE
+}
+
+// A whole number that fits an i64.
+fn isInt(d: vector, v: u64) -> bool {
+    return d[v] & 255 == u64(Kind.Int)
+}
+
+fn isWhole(d: vector, v: u64) -> bool {
+    return isInt(d, v) || kind(d, v) == Kind.Big
+}
+
+fn isNumber(d: vector, v: u64) -> bool {
+    return isWhole(d, v) || kind(d, v) == Kind.Float
+}
+
+// Missing, or present as null.
+fn isNothing(v: u64) -> bool {
+    return v <= NULL
+}
+
+fn item(d: vector, v: u64, i: u64) -> u64 {
+    return d[v + 1 + i]
+}
+
+fn keyNode(d: vector, v: u64, i: u64) -> u64 {
+    return d[v + 1 + 2 * i]
+}
+
+fn valueOf(d: vector, v: u64, i: u64) -> u64 {
+    return d[v + 2 + 2 * i]
+}
+
+fn keyOf(d: vector, v: u64, i: u64) -> string {
+    return textOf(d, d[v + 1 + 2 * i])
+}
+
+fn byteAt(d: vector, v: u64, i: u64) -> u64 {
+    return (d[v + 1 + (i >> 3)] >> ((i & 7) << 3)) & 255
+}
+
+// The text of a node. A NUL, which a Vela string cannot hold, reads as U+FFFD.
+fn textOf(d: vector, v: u64) -> string {
+    n = d[v] >> 8
+    k = d[v] & 255
+    if k != u64(Kind.Text) && k != u64(Kind.Big) { return "" }
+    b = heap(n)
+    nul = false
+    for i in 0..n {
+        c = (d[v + 1 + (i >> 3)] >> ((i & 7) << 3)) & 255
+        b[i] = c
+        if c == 0 { nul = true }
+    }
+    if nul {
+        out = byteVector()
+        for c in b { if c == 0 { pushRune(mut out, 65533) } else { push(mut out, c) } }
+        return asString(out)
+    }
+    r = scan.asText(b)
+    return r.value
+}
+
+fn asString(b: byteVector) -> string {
+    h = heap(b.len)
+    for i in 0..b.len { h[i] = b[i] }
+    r = scan.asText(h)
+    return r.value
+}
+
+fn is(d: vector, v: u64, s: string) -> bool {
+    if d[v] != (s.len << 8 | u64(Kind.Text)) { return false }
+    w = 0
+    for i in 0..s.len {
+        if i & 7 == 0 { w = d[v + 1 + (i >> 3)] }
+        if (w >> ((i & 7) << 3)) & 255 != s[i] { return false }
+    }
+    return true
+}
+
+// Whether two nodes hold the same text.
+fn sameText(d: vector, a: u64, b: u64) -> bool {
+    if d[a] != d[b] { return false }
+    for i in 0..((d[a] >> 8) + 7) >> 3 { if d[a + 1 + i] != d[b + 1 + i] { return false } }
+    return true
+}
+
+// Whether the text is one of the names in a list split by spaces.
+fn among(d: vector, v: u64, names: string) -> bool {
+    n = d[v] >> 8
+    if d[v] & 255 != u64(Kind.Text) || n == 0 { return false }
+    at = 0
+    while at < names.len {
+        i = 0
+        while i < n && at + i < names.len && names[at + i] == byteAt(d, v, i) && names[at + i] != ' ' { i = i + 1 }
+        if i == n && (at + i == names.len || names[at + i] == ' ') { return true }
+        while at < names.len && names[at] != ' ' { at = at + 1 }
+        at = at + 1
+    }
+    return false
+}
+
+// The position of a field, or the number of fields when there is none.
+fn find(d: vector, v: u64, key: string) -> u64 {
+    n = d[v] >> 8
+    if d[v] & 255 != u64(Kind.Map) { return 0 }
+    for i in 0..n { if is(d, d[v + 1 + 2 * i], key) { return i } }
+    return n
+}
+
+fn get(d: vector, v: u64, key: string) -> u64 {
+    if d[v] & 255 != u64(Kind.Map) { return NONE }
+    n = d[v] >> 8
+    for i in 0..n { if is(d, d[v + 1 + 2 * i], key) { return d[v + 2 + 2 * i] } }
+    return NONE
+}
+
+// The field whose name is the text of another node.
+fn getBy(d: vector, v: u64, key: u64) -> u64 {
+    if d[v] & 255 != u64(Kind.Map) { return NONE }
+    n = d[v] >> 8
+    for i in 0..n { if sameText(d, d[v + 1 + 2 * i], key) { return d[v + 2 + 2 * i] } }
+    return NONE
+}
+
+fn has(d: vector, v: u64, key: string) -> bool {
+    return get(d, v, key) != NONE
+}
+
+// "" when the field is missing or not text.
+fn getText(d: vector, v: u64, key: string) -> string {
+    return textOf(d, get(d, v, key))
+}
+
+fn textOr(d: vector, v: u64, key: string, other: string) -> string {
+    t = get(d, v, key)
+    if !isText(d, t) { return other }
+    return textOf(d, t)
+}
+
+fn whole(d: vector, v: u64, other: i64) -> i64 {
+    if !isInt(d, v) { return other }
+    return i64(d[v + 1])
+}
+
+fn getInt(d: vector, v: u64, key: string, other: i64) -> i64 {
+    return whole(d, get(d, v, key), other)
+}
+
+fn getFlag(d: vector, v: u64, key: string, other: bool) -> bool {
+    f = get(d, v, key)
+    if f == TRUE { return true }
+    if f == FALSE { return false }
+    return other
+}
+
+fn number(d: vector, v: u64, other: f64) -> f64 {
+    match kind(d, v) {
+        Int { return f64(i64(d[v + 1])) }
+        Float { return fromBits(d[v + 1]) }
+        Big { return projectdocnum.read(textOf(d, v)) }
+        None, Null, Bool, Text, List, Map { return other }
+    }
+}
+
+fn getNumber(d: vector, v: u64, key: string, other: f64) -> f64 {
+    return number(d, get(d, v, key), other)
+}
+
+// False for null, false, zero and anything empty.
+fn truthy(d: vector, v: u64) -> bool {
+    match kind(d, v) {
+        None, Null { return false }
+        Bool { return v == TRUE }
+        Int { return d[v + 1] != 0 }
+        Float { return fromBits(d[v + 1]) != 0.0 }
+        Big { return true }
+        Text, List, Map { return count(d, v) > 0 }
+    }
+}
+
+fn typeIs(d: vector, v: u64, name: string) -> bool {
+    return is(d, get(d, v, "type"), name)
+}
+
+// The place of the row whose text field `key` is `id`, or the length of the list.
+fn rowWith(d: vector, list: u64, key: string, id: string) -> u64 {
+    if !isList(d, list) { return 0 }
+    n = count(d, list)
+    for i in 0..n { if is(d, get(d, item(d, list, i), key), id) { return i } }
+    return n
+}
+
+// ---- building ----
+
+fn int(mut d: vector, n: i64) -> u64 {
+    at = d.len
+    push(mut d, u64(Kind.Int))
+    push(mut d, u64(n))
+    return at
+}
+
+fn real(mut d: vector, x: f64) -> u64 {
+    at = d.len
+    push(mut d, u64(Kind.Float))
+    push(mut d, floatBits(x))
+    return at
+}
+
+fn flag(b: bool) -> u64 {
+    if b { return TRUE }
+    return FALSE
+}
+
+fn words(mut d: vector, s: string) -> u64 {
+    at = d.len
+    push(mut d, s.len << 8 | u64(Kind.Text))
+    w = 0
+    for i in 0..s.len {
+        w = w | (s[i] << ((i & 7) << 3))
+        if i & 7 == 7 {
+            push(mut d, w)
+            w = 0
+        }
+    }
+    if s.len & 7 != 0 { push(mut d, w) }
+    return at
+}
+
+fn packed(mut d: vector, k: Kind, b: byteVector) -> u64 {
+    at = d.len
+    push(mut d, b.len << 8 | u64(k))
+    w = 0
+    for i in 0..b.len {
+        w = w | (b[i] << ((i & 7) << 3))
+        if i & 7 == 7 {
+            push(mut d, w)
+            w = 0
+        }
+    }
+    if b.len & 7 != 0 { push(mut d, w) }
+    return at
+}
+
+fn listed(mut d: vector, items: vector) -> u64 {
+    at = d.len
+    push(mut d, items.len << 8 | u64(Kind.List))
+    for x in items { push(mut d, x) }
+    return at
+}
+
+// Collects a field for `made`. Adding a name again changes its value in place.
+fn add(mut d: vector, mut pairs: vector, key: string, value: u64) {
+    for i in 0..pairs.len / 2 {
+        if is(d, pairs[2 * i], key) {
+            pairs[2 * i + 1] = value
+            return
+        }
+    }
+    push(mut pairs, words(mut d, key))
+    push(mut pairs, value)
+}
+
+fn addText(mut d: vector, mut pairs: vector, key: string, value: string) {
+    add(mut d, mut pairs, key, words(mut d, value))
+}
+
+fn addInt(mut d: vector, mut pairs: vector, key: string, value: i64) {
+    add(mut d, mut pairs, key, int(mut d, value))
+}
+
+// Collects a field of another map unless it is missing there.
+fn addFrom(mut d: vector, mut pairs: vector, v: u64, key: string) {
+    value = get(d, v, key)
+    if value != NONE { add(mut d, mut pairs, key, value) }
+}
+
+fn made(mut d: vector, pairs: vector) -> u64 {
+    at = d.len
+    push(mut d, (pairs.len / 2) << 8 | u64(Kind.Map))
+    for x in pairs { push(mut d, x) }
+    return at
+}
+
+fn emptyMap(mut d: vector) -> u64 {
+    push(mut d, u64(Kind.Map))
+    return d.len - 1
+}
+
+fn emptyList(mut d: vector) -> u64 {
+    push(mut d, u64(Kind.List))
+    return d.len - 1
+}
+
+// The fields of a map, to change with `add` and write with `made`.
+fn pairsOf(d: vector, v: u64, mut pairs: vector) {
+    clear(mut pairs)
+    if isMap(d, v) { for i in 0..2 * count(d, v) { push(mut pairs, d[v + 1 + i]) } }
+}
+
+fn itemsOf(d: vector, v: u64, mut items: vector) {
+    clear(mut items)
+    if isList(d, v) { for i in 0..count(d, v) { push(mut items, d[v + 1 + i]) } }
+}
+
+// A copy of the map with one field set. A new field goes last.
+fn with(mut d: vector, v: u64, key: string, value: u64) -> u64 {
+    pairs = vector()
+    pairsOf(d, v, mut pairs)
+    add(mut d, mut pairs, key, value)
+    return made(mut d, pairs)
+}
+
+fn without(mut d: vector, v: u64, key: string) -> u64 {
+    if !isMap(d, v) { return emptyMap(mut d) }
+    pairs = vector()
+    for i in 0..count(d, v) {
+        k = keyNode(d, v, i)
+        if !is(d, k, key) {
+            push(mut pairs, k)
+            push(mut pairs, valueOf(d, v, i))
+        }
+    }
+    return made(mut d, pairs)
+}
+
+// `over` laid on `base`. Names of base keep their places.
+fn merged(mut d: vector, base: u64, over: u64) -> u64 {
+    pairs = vector()
+    pairsOf(d, base, mut pairs)
+    if isMap(d, over) {
+        for i in 0..count(d, over) {
+            k = keyNode(d, over, i)
+            place = pairs.len / 2
+            for j in 0..pairs.len / 2 { if sameText(d, pairs[2 * j], k) { place = j } }
+            if place == pairs.len / 2 {
+                push(mut pairs, k)
+                push(mut pairs, 0)
+            }
+            pairs[2 * place + 1] = valueOf(d, over, i)
+        }
+    }
+    return made(mut d, pairs)
+}
+
+// Copies of a list: one item set, one put in before i, one taken out.
+fn placed(mut d: vector, v: u64, i: u64, value: u64) -> u64 {
+    items = vector()
+    itemsOf(d, v, mut items)
+    items[i] = value
+    return listed(mut d, items)
+}
+
+fn put(mut d: vector, v: u64, i: u64, value: u64) -> u64 {
+    items = vector()
+    n = 0
+    if isList(d, v) { n = count(d, v) }
+    for j in 0..n {
+        if j == i { push(mut items, value) }
+        push(mut items, item(d, v, j))
+    }
+    if i >= n { push(mut items, value) }
+    return listed(mut d, items)
+}
+
+fn dropped(mut d: vector, v: u64, i: u64) -> u64 {
+    items = vector()
+    for j in 0..count(d, v) { if j != i { push(mut items, item(d, v, j)) } }
+    return listed(mut d, items)
+}
+
+// Copies a value into another tree. A long session copies the documents it still needs
+// into a fresh vector to let go of the rest.
+fn graft(d: vector, v: u64, mut out: vector) -> u64 {
+    match kind(d, v) {
+        None, Null, Bool { return v }
+        Int, Float {
+            push(mut out, d[v])
+            push(mut out, d[v + 1])
+            return out.len - 2
+        }
+        Text, Big {
+            at = out.len
+            for i in 0..1 + ((count(d, v) + 7) >> 3) { push(mut out, d[v + i]) }
+            return at
+        }
+        List, Map {
+            n = count(d, v)
+            if isMap(d, v) { n = 2 * n }
+            parts = vector()
+            for i in 0..n { push(mut parts, graft(d, d[v + 1 + i], mut out)) }
+            at = out.len
+            push(mut out, d[v])
+            for x in parts { push(mut out, x) }
+            return at
+        }
+    }
+}
+
+// ---- equality ----
+
+fn exactInt(n: i64, x: f64) -> bool {
+    if !projectdocnum.finite(x) || f64(n) != x { return false }
+    if n >= -9007199254740992 && n <= 9007199254740992 { return true }
+    return x < 9223372036854775807.0 && i64(x) == n
+}
+
+// Python's ==: 1, 1.0 and true are equal, and the order of fields does not matter.
+fn equal(d: vector, a: u64, b: u64) -> bool {
+    if a == b && kind(d, a) != Kind.Float { return true }
+    match kind(d, a) {
+        None, Null { return false }
+        Text, Big { return sameText(d, a, b) }
+        Bool, Int {
+            n = i64(d[a] >> 8)
+            if isInt(d, a) { n = i64(d[a + 1]) }
+            match kind(d, b) {
+                Bool { return n == i64(d[b] >> 8) }
+                Int { return n == i64(d[b + 1]) }
+                Float { return exactInt(n, fromBits(d[b + 1])) }
+                None, Null, Big, Text, List, Map { return false }
+            }
+        }
+        Float {
+            match kind(d, b) {
+                Bool, Int { return equal(d, b, a) }
+                Float { return fromBits(d[a + 1]) == fromBits(d[b + 1]) }
+                None, Null, Big, Text, List, Map { return false }
+            }
+        }
+        List {
+            if d[a] != d[b] { return false }
+            for i in 0..count(d, a) { if !equal(d, item(d, a, i), item(d, b, i)) { return false } }
+            return true
+        }
+        Map {
+            if d[a] != d[b] { return false }
+            for i in 0..count(d, a) {
+                other = getBy(d, b, keyNode(d, a, i))
+                if other == NONE { return false }
+                if !equal(d, valueOf(d, a, i), other) { return false }
+            }
+            return true
+        }
+    }
+}
+
+// Whether both would be written as the same JSON text, or with `loose` the same text once
+// the fields are sorted.
+fn alike(d: vector, a: u64, b: u64, loose: bool) -> bool {
+    if a == b { return a != NONE }
+    if d[a] != d[b] { return false }
+    match kind(d, a) {
+        None, Null, Bool { return false }
+        Int, Float { return d[a + 1] == d[b + 1] }
+        Text, Big { return sameText(d, a, b) }
+        List {
+            for i in 0..count(d, a) { if !alike(d, item(d, a, i), item(d, b, i), loose) { return false } }
+            return true
+        }
+        Map {
+            for i in 0..count(d, a) {
+                other = valueOf(d, b, i)
+                if loose {
+                    other = getBy(d, b, keyNode(d, a, i))
+                } else if !sameText(d, keyNode(d, a, i), keyNode(d, b, i)) {
+                    return false
+                }
+                if other == NONE { return false }
+                if !alike(d, valueOf(d, a, i), other, loose) { return false }
+            }
+            return true
+        }
+    }
+}
+
+// ---- problems ----
+
+fn escaped(s: string) -> string {
+    out = byteVector()
+    for c in s {
+        if c == '\t' {
+            push(mut out, "\\t")
+        } else if c == '\\' {
+            push(mut out, "\\\\")
+        } else {
+            push(mut out, c)
+        }
+    }
+    return asString(out)
+}
+
+fn plainText(s: string) -> bool {
+    for c in s { if c == '\t' || c == '\\' { return false } }
+    return true
+}
+
+fn guarded(s: string) -> string {
+    if plainText(s) { return s }
+    return escaped(s)
+}
+
+// The text of an error. `extra` is a JSON object with more members, or "".
+fn trouble(code: string, field: string, message: string, extra: string) -> string {
+    s = code + "\t" + guarded(field) + "\t" + guarded(message)
+    if extra != "" { s = s + "\t" + guarded(extra) }
+    return s
+}
+
+fn invalid(field: string, message: string) -> string {
+    return trouble("invalid", field, message, "")
+}
+
+fn broken(message: string) -> string {
+    return trouble("failed", "", message, "")
+}
+
+// For work that belongs to a part of the studio that is not there yet.
+fn delegate(message: string) -> string {
+    return trouble("not_implemented", "", message, "")
+}
+
+fn usage(message: string) -> string {
+    return trouble("usage", "command", message + "; see velashot project --help", "")
+}
+
+fn require(ok: bool, field: string, message: string) -> Result<bool> {
+    if !ok { return failure(invalid(field, message)) }
+    return success(true)
+}
+
+// Takes an error apart. Text without the tabs is a plain failure.
+fn problem(error: string) -> Problem {
+    parts = stringVector()
+    b = byteVector()
+    i = 0
+    while i < error.len {
+        c = error[i]
+        if c == '\t' {
+            push(mut parts, asString(b))
+            clear(mut b)
+        } else if c == '\\' && i + 1 < error.len && (error[i + 1] == 't' || error[i + 1] == '\\') {
+            i = i + 1
+            if error[i] == 't' { push(mut b, '\t') } else { push(mut b, '\\') }
+        } else {
+            push(mut b, c)
+        }
+        i = i + 1
+    }
+    push(mut parts, asString(b))
+    if parts.len < 3 { return Problem("failed", "", error, "") }
+    extra = ""
+    if parts.len > 3 { extra = parts[3] }
+    return Problem(parts[0], parts[1], parts[2], extra)
+}
+
+fn codeOf(error: string) -> string {
+    p = problem(error)
+    return p.code
+}
+
+// {"ok":false,"code":...,"field":...,"message":...} and the extra members.
+fn errorReply(error: string) -> string {
+    p = problem(error)
+    d = vector()
+    begin(mut d)
+    pairs = vector()
+    add(mut d, mut pairs, "ok", FALSE)
+    addText(mut d, mut pairs, "code", p.code)
+    if p.code != "failed" || p.field != "" { addText(mut d, mut pairs, "field", p.field) }
+    addText(mut d, mut pairs, "message", p.message)
+    all = made(mut d, pairs)
+    if p.extra != "" {
+        more = parse(mut d, p.extra)
+        if more.ok { all = merged(mut d, all, more.value) }
+    }
+    r = encode(d, all)
+    return r.value
+}
+
+// ---- project/doc/json.blood: parsing ----
+//
+// Strips one byte order mark, refuses a field given twice, NaN and infinities, and keeps
+// whole numbers past 64 bits as their digits.
+
+struct Step {
+    value: u64
+    at: u64
+}
+
+fn space(s: string, at: u64) -> u64 {
+    i = at
+    while i < s.len && (s[i] == ' ' || s[i] == '\t' || s[i] == '\n' || s[i] == '\r') { i = i + 1 }
+    return i
+}
+
+fn starts(s: string, at: u64, word: string) -> bool {
+    if at + word.len > s.len { return false }
+    for i in 0..word.len { if s[at + i] != word[i] { return false } }
+    return true
+}
+
+// Whether the text begins with a byte order mark.
+fn marked(s: string) -> bool {
+    return s.len >= 3 && s[0] == 239 && s[1] == 187 && s[2] == 191
+}
+
+fn hexValue(c: u64) -> i64 {
+    if c >= '0' && c <= '9' { return i64(c - '0') }
+    if c >= 'a' && c <= 'f' { return i64(c - 'a' + 10) }
+    if c >= 'A' && c <= 'F' { return i64(c - 'A' + 10) }
+    return -1
+}
+
+fn hex4(s: string, at: u64) -> i64 {
+    if at + 4 > s.len { return -1 }
+    n = i64(0)
+    for i in 0..4 {
+        h = hexValue(s[at + i])
+        if h < 0 { return -1 }
+        n = n * 16 + h
+    }
+    return n
+}
+
+fn pushRune(mut b: byteVector, c: u64) {
+    if c < 128 {
+        push(mut b, c)
+    } else if c < 2048 {
+        push(mut b, 192 | c >> 6)
+        push(mut b, 128 | c & 63)
+    } else if c < 65536 {
+        push(mut b, 224 | c >> 12)
+        push(mut b, 128 | (c >> 6) & 63)
+        push(mut b, 128 | c & 63)
+    } else {
+        push(mut b, 240 | c >> 18)
+        push(mut b, 128 | (c >> 12) & 63)
+        push(mut b, 128 | (c >> 6) & 63)
+        push(mut b, 128 | c & 63)
+    }
+}
+
+fn expecting(s: string, at: u64) -> string {
+    start = 0
+    if marked(s) { start = 3 }
+    line = 1
+    column = 1
+    chars = 0
+    for i in start..at {
+        if i < s.len && s[i] & 192 != 128 {
+            chars = chars + 1
+            column = column + 1
+            if s[i] == '\n' {
+                line = line + 1
+                column = 1
+            }
+        }
+    }
+    return broken("Expecting value: line " + text(line) + " column " + text(column) + " (char " + text(chars) + ")")
+}
+
+fn parseText(s: string, start: u64, mut d: vector) -> Result<Step> {
+    if start >= s.len || s[start] != '"' { return failure(broken("Expecting string")) }
+    b = byteVector()
+    at = start + 1
+    while at < s.len {
+        c = s[at]
+        if c == '"' {
+            v = packed(mut d, Kind.Text, b)
+            return success(Step(v, at + 1))
+        }
+        if c < 32 { return failure(broken("Invalid control character in JSON string")) }
+        at = at + 1
+        if c != '\\' {
+            push(mut b, c)
+        } else {
+            if at >= s.len { return failure(broken("Unterminated string")) }
+            e = s[at]
+            at = at + 1
+            if e == '"' || e == '\\' || e == '/' {
+                push(mut b, e)
+            } else if e == 'b' {
+                push(mut b, 8)
+            } else if e == 'f' {
+                push(mut b, 12)
+            } else if e == 'n' {
+                push(mut b, 10)
+            } else if e == 'r' {
+                push(mut b, 13)
+            } else if e == 't' {
+                push(mut b, 9)
+            } else if e == 'u' {
+                one = hex4(s, at)
+                if one < 0 { return failure(broken("Invalid \\uXXXX escape")) }
+                at = at + 4
+                rune = u64(one)
+                if rune >= 55296 && rune <= 57343 {
+                    lone = broken("Unpaired UTF-16 surrogate in JSON string")
+                    if rune >= 56320 || !starts(s, at, "\\u") { return failure(lone) }
+                    two = hex4(s, at + 2)
+                    if two < 0 { return failure(broken("Invalid \\uXXXX escape")) }
+                    if two < 56320 || two > 57343 { return failure(lone) }
+                    at = at + 6
+                    rune = 65536 + ((rune - 55296) << 10) + u64(two) - 56320
+                }
+                pushRune(mut b, rune)
+            } else {
+                return failure(broken("Invalid \\escape in JSON string"))
+            }
+        }
+    }
+    return failure(broken("Unterminated string"))
+}
+
+fn digits(s: string, at: u64) -> u64 {
+    i = at
+    while i < s.len && s[i] >= '0' && s[i] <= '9' { i = i + 1 }
+    return i
+}
+
+// A whole number, or its digits when it does not fit an i64.
+fn wholeNode(mut d: vector, s: string) -> u64 {
+    if s == "-0" { return int(mut d, 0) }
+    at = 0
+    if s[0] == '-' { at = 1 }
+    if s.len - at <= 19 {
+        n = 0
+        for i in at..s.len { n = n * 10 + s[i] - '0' }
+        if at == 1 && n <= 9223372036854775808 { return int(mut d, i64(0) - i64(n)) }
+        if at == 0 && n < 9223372036854775808 { return int(mut d, i64(n)) }
+    }
+    b = byteVector()
+    push(mut b, s)
+    return packed(mut d, Kind.Big, b)
+}
+
+fn parseNumber(s: string, start: u64, mut d: vector) -> Result<Step> {
+    at = start
+    if s[at] == '-' {
+        at = at + 1
+        if starts(s, at, "Infinity") { return failure(broken("not a JSON number: -Infinity")) }
+    }
+    end = digits(s, at)
+    if end == at { return failure(expecting(s, at)) }
+    if s[at] == '0' { end = at + 1 }
+    at = end
+    broad = false
+    if at < s.len && s[at] == '.' {
+        broad = true
+        end = digits(s, at + 1)
+        if end == at + 1 { return failure(broken("Expecting digit after decimal point")) }
+        at = end
+    }
+    if at < s.len && (s[at] == 'e' || s[at] == 'E') {
+        broad = true
+        at = at + 1
+        if at < s.len && (s[at] == '+' || s[at] == '-') { at = at + 1 }
+        end = digits(s, at)
+        if end == at { return failure(broken("Expecting exponent digit")) }
+        at = end
+    }
+    token = slice(s, start, at)?
+    if !broad { return success(Step(wholeNode(mut d, token), at)) }
+    return success(Step(real(mut d, projectdocnum.read(token)), at))
+}
+
+fn parseValue(s: string, start: u64, depth: u64, mut d: vector) -> Result<Step> {
+    if depth > MAX_DEPTH { return failure(broken("maximum JSON nesting depth exceeded")) }
+    at = space(s, start)
+    if at >= s.len { return failure(expecting(s, at)) }
+    c = s[at]
+    if c == '"' { return parseText(s, at, mut d) }
+    if c == '{' {
+        pairs = vector()
+        at = space(s, at + 1)
+        if at < s.len && s[at] == '}' { return success(Step(emptyMap(mut d), at + 1)) }
+        while true {
+            at = space(s, at)
+            if at >= s.len || s[at] != '"' {
+                return failure(broken("Expecting property name enclosed in double quotes"))
+            }
+            key = parseText(s, at, mut d)?
+            at = space(s, key.at)
+            if at >= s.len || s[at] != ':' { return failure(broken("Expecting ':' delimiter")) }
+            value = parseValue(s, at + 1, depth + 1, mut d)?
+            k = key.value
+            for i in 0..pairs.len / 2 {
+                if sameText(d, pairs[2 * i], k) { return failure(invalid(textOf(d, k), "duplicate JSON field")) }
+            }
+            push(mut pairs, k)
+            push(mut pairs, value.value)
+            at = space(s, value.at)
+            if at >= s.len { return failure(broken("Expecting ',' delimiter or '}'")) }
+            if s[at] == '}' { return success(Step(made(mut d, pairs), at + 1)) }
+            if s[at] != ',' { return failure(broken("Expecting ',' delimiter")) }
+            at = at + 1
+        }
+    }
+    if c == '[' {
+        items = vector()
+        at = space(s, at + 1)
+        if at < s.len && s[at] == ']' { return success(Step(emptyList(mut d), at + 1)) }
+        while true {
+            value = parseValue(s, at, depth + 1, mut d)?
+            push(mut items, value.value)
+            at = space(s, value.at)
+            if at >= s.len { return failure(broken("Expecting ',' delimiter or ']'")) }
+            if s[at] == ']' { return success(Step(listed(mut d, items), at + 1)) }
+            if s[at] != ',' { return failure(broken("Expecting ',' delimiter")) }
+            at = at + 1
+        }
+    }
+    if starts(s, at, "true") { return success(Step(TRUE, at + 4)) }
+    if starts(s, at, "false") { return success(Step(FALSE, at + 5)) }
+    if starts(s, at, "null") { return success(Step(NULL, at + 4)) }
+    if starts(s, at, "NaN") { return failure(broken("not a JSON number: NaN")) }
+    if starts(s, at, "Infinity") { return failure(broken("not a JSON number: Infinity")) }
+    if c == '-' || (c >= '0' && c <= '9') { return parseNumber(s, at, mut d) }
+    return failure(expecting(s, at))
+}
+
+// Reads JSON text into the tree and gives its top value.
+fn parse(mut d: vector, s: string) -> Result<u64> {
+    at = 0
+    if marked(s) { at = 3 }
+    top = parseValue(s, at, 0, mut d)?
+    if space(s, top.at) != s.len { return failure(broken("Extra data")) }
+    return success(top.value)
+}
+
+// ---- project/doc/json_write.blood ----
+//
+// Text as Python's json.dumps writes it. Floats keep their shortest exact spelling.
+
+// How to write: fields in order of their names, other letters as \u escapes, and spaces
+// per level, where 0 keeps everything on one line.
+struct Style {
+    sorted: bool
+    ascii: bool
+    indent: u64
+}
+
+// -1, 0 or 1 by the bytes, which is the order of Unicode characters too.
+fn compareText(d: vector, a: u64, b: u64) -> i64 {
+    na = count(d, a)
+    nb = count(d, b)
+    n = na
+    if nb < n { n = nb }
+    for i in 0..n {
+        x = byteAt(d, a, i)
+        y = byteAt(d, b, i)
+        if x < y { return -1 }
+        if x > y { return 1 }
+    }
+    if na < nb { return -1 }
+    if na > nb { return 1 }
+    return 0
+}
+
+// The places of the fields in the order of their names.
+fn sortedFields(d: vector, v: u64, mut places: vector) {
+    clear(mut places)
+    n = count(d, v)
+    for i in 0..n { push(mut places, i) }
+    // Merges runs of growing width.
+    other = vector()
+    for i in 0..n { push(mut other, 0) }
+    width = 1
+    while width < n {
+        low = 0
+        while low < n {
+            middle = low + width
+            if middle > n { middle = n }
+            high = low + 2 * width
+            if high > n { high = n }
+            i = low
+            j = middle
+            for k in low..high {
+                left = j >= high
+                if i < middle && j < high {
+                    left = compareText(d, keyNode(d, v, places[i]), keyNode(d, v, places[j])) <= 0
+                }
+                if left {
+                    other[k] = places[i]
+                    i = i + 1
+                } else {
+                    other[k] = places[j]
+                    j = j + 1
+                }
+            }
+            low = high
+        }
+        for i in 0..n { places[i] = other[i] }
+        width = 2 * width
+    }
+}
+
+fn hexDigit(n: u64) -> u64 {
+    if n < 10 { return n + '0' }
+    return n + 'a' - 10
+}
+
+fn writeUnit(mut out: byteVector, unit: u64) {
+    push(mut out, "\\u")
+    for i in 0..4 { push(mut out, hexDigit((unit >> (12 - 4 * i)) & 15)) }
+}
+
+fn writeText(d: vector, v: u64, ascii: bool, mut out: byteVector) {
+    push(mut out, '"')
+    n = count(d, v)
+    i = 0
+    while i < n {
+        c = byteAt(d, v, i)
+        i = i + 1
+        if c == '"' {
+            push(mut out, "\\\"")
+        } else if c == '\\' {
+            push(mut out, "\\\\")
+        } else if c == 8 {
+            push(mut out, "\\b")
+        } else if c == 12 {
+            push(mut out, "\\f")
+        } else if c == 10 {
+            push(mut out, "\\n")
+        } else if c == 13 {
+            push(mut out, "\\r")
+        } else if c == 9 {
+            push(mut out, "\\t")
+        } else if c < 32 {
+            writeUnit(mut out, c)
+        } else if c < 127 || !ascii {
+            push(mut out, c)
+        } else {
+            rune = c
+            more = 0
+            if c >= 240 {
+                rune = c & 7
+                more = 3
+            } else if c >= 224 {
+                rune = c & 15
+                more = 2
+            } else if c >= 192 {
+                rune = c & 31
+                more = 1
+            }
+            for k in 0..more {
+                rune = rune << 6 | (byteAt(d, v, i) & 63)
+                i = i + 1
+            }
+            if rune < 65536 {
+                writeUnit(mut out, rune)
+            } else {
+                writeUnit(mut out, 55296 + ((rune - 65536) >> 10))
+                writeUnit(mut out, 56320 + ((rune - 65536) & 1023))
+            }
+        }
+    }
+    push(mut out, '"')
+}
+
+fn newLine(style: Style, level: u64, mut out: byteVector) {
+    if style.indent == 0 { return }
+    push(mut out, '\n')
+    for i in 0..level * style.indent { push(mut out, ' ') }
+}
+
+fn writeValue(d: vector, v: u64, style: Style, level: u64, mut out: byteVector) -> Result<bool> {
+    match kind(d, v) {
+        None { return failure(broken("no JSON value")) }
+        Null { push(mut out, "null") }
+        Bool { if v == TRUE { push(mut out, "true") } else { push(mut out, "false") } }
+        Int { push(mut out, text(i64(d[v + 1]))) }
+        Big { push(mut out, textOf(d, v)) }
+        Float {
+            x = fromBits(d[v + 1])
+            if !projectdocnum.finite(x) {
+                return failure(broken("Out of range float values are not JSON compliant"))
+            }
+            push(mut out, projectdocnum.write(x))
+        }
+        Text { writeText(d, v, style.ascii, mut out) }
+        List {
+            n = count(d, v)
+            push(mut out, '[')
+            for i in 0..n {
+                if i > 0 { push(mut out, ',') }
+                newLine(style, level + 1, mut out)
+                writeValue(d, item(d, v, i), style, level + 1, mut out)?
+            }
+            if n > 0 { newLine(style, level, mut out) }
+            push(mut out, ']')
+        }
+        Map {
+            n = count(d, v)
+            places = vector()
+            if style.sorted { sortedFields(d, v, mut places) }
+            push(mut out, '{')
+            for k in 0..n {
+                i = k
+                if style.sorted { i = places[k] }
+                if k > 0 { push(mut out, ',') }
+                newLine(style, level + 1, mut out)
+                writeText(d, keyNode(d, v, i), style.ascii, mut out)
+                push(mut out, ':')
+                if style.indent > 0 { push(mut out, ' ') }
+                writeValue(d, valueOf(d, v, i), style, level + 1, mut out)?
+            }
+            if n > 0 { newLine(style, level, mut out) }
+            push(mut out, '}')
+        }
+    }
+    return success(true)
+}
+
+// Sorted fields, no spaces, ASCII only. Revisions are taken from this text.
+fn canonical(d: vector, v: u64) -> Result {
+    out = byteVector()
+    writeValue(d, v, Style(true, true, 0), 0, mut out)?
+    return success(asString(out))
+}
+
+// One line in the order of the document. Replies on the command line use it.
+fn encode(d: vector, v: u64) -> Result {
+    out = byteVector()
+    writeValue(d, v, Style(false, true, 0), 0, mut out)?
+    return success(asString(out))
+}
+
+// Two spaces a level, letters kept as they are. Project files are saved this way.
+fn pretty(d: vector, v: u64) -> Result {
+    out = byteVector()
+    writeValue(d, v, Style(false, false, 2), 0, mut out)?
+    return success(asString(out))
+}
+
+fn sha256(s: string) -> string {
+    b = heap(s.len)
+    for i in 0..s.len { b[i] = s[i] }
+    return host.sha256(b)
+}
+
+// The name of this state of a document: SHA-256 of its canonical text, in hex.
+fn revision(d: vector, v: u64) -> Result {
+    s = canonical(d, v)?
+    return success(sha256(s))
+}
+
+fn fingerprint(path: string) -> Result {
+    if !host.exists(path) { return failure(broken("cannot read file: " + path)) }
+    b = host.read(path)
+    return success(host.sha256(b))
+}

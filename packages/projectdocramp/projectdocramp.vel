@@ -1,0 +1,837 @@
+import host
+import linalg
+import projectdoc
+import projectdoccheck
+
+// ---- project/schema/ramp.blood ----
+//
+// The footage clock of a clip with speed keys, as exact fractions.
+//
+// A compiled ramp is one vector that `compile` fills:
+//   0 offset   1 duration   2 keys n   3, 4 source end as top and bottom   5-7 zero
+//   8          n keys of four words: frame, speed top, speed bottom, hold
+//   8 + 4 n    n - 1 segments of five words: start, a, b, c, scale
+// On a segment the source frame is (c + x (b + x a)) / scale at x frames after its start.
+
+const HEAD = 8
+const KEY = 4
+const SEGMENT = 5
+const I64_LIMIT = 9223372036854775808
+const GRID = "timestamps do not cover an exact zero-origin project-rate grid"
+const PACKETS = "ffprobe\n-v\nerror\n-protocol_whitelist\nfile\n-select_streams\nv\n-show_entries\npacket=pts,duration:stream=time_base,start_pts,duration_ts:stream_disposition=attached_pic\n-of\ncompact\n"
+const SOUND = "ffprobe\n-v\nerror\n-protocol_whitelist\nfile\n-select_streams\na:0\n-show_entries\nstream=codec_name,profile,sample_rate,channels,channel_layout,start_pts,duration_ts,time_base,initial_padding\n-of\njson\n"
+
+struct Segment {
+    start: i64
+    a: i64
+    b: i64
+    c: i64
+    scale: i64
+}
+
+struct Key {
+    at: i64
+    top: i64
+    bottom: i64
+    hold: bool
+}
+
+// The first sound stream of a file in 48 kHz samples.
+struct Sound {
+    aac: bool
+    first: i64
+    end: i64
+    padding: i64
+}
+
+fn keys(r: vector) -> u64 {
+    return r[2]
+}
+
+fn keyOf(r: vector, i: u64) -> Key {
+    p = HEAD + KEY * i
+    return Key(i64(r[p]), i64(r[p + 1]), i64(r[p + 2]), r[p + 3] == 1)
+}
+
+fn segment(r: vector, i: u64) -> Segment {
+    p = HEAD + KEY * r[2] + SEGMENT * i
+    return Segment(i64(r[p]), i64(r[p + 1]), i64(r[p + 2]), i64(r[p + 3]), i64(r[p + 4]))
+}
+
+fn offset(r: vector) -> i64 {
+    return i64(r[0])
+}
+
+fn duration(r: vector) -> i64 {
+    return i64(r[1])
+}
+
+fn sourceEnd(r: vector) -> linalg.Ratio {
+    return linalg.Ratio(i64(r[3]), i64(r[4]))
+}
+
+fn fits(w: linalg.Wide) -> bool {
+    return w.high == 0 && w.low < I64_LIMIT
+}
+
+// The least common multiple, or 0 when it does not fit.
+fn common(a: u64, b: u64) -> u64 {
+    if a == 0 || b == 0 { return 0 }
+    w = linalg.wideProduct(a / linalg.gcd(a, b), b)
+    if !fits(w) { return 0 }
+    return w.low
+}
+
+// Turns the keys in `r` into segments. False when a fraction does not fit 64 bits.
+fn bend(mut r: vector, first: i64) -> bool {
+    origin = projectdoccheck.whole(first)
+    n = r[2]
+    for i in 0..n - 1 {
+        k = keyOf(r, i)
+        next = keyOf(r, i + 1)
+        length = u64(next.at - k.at)
+        if next.at <= k.at || origin.top < 0 { return false }
+        u = linalg.Ratio(k.top, k.bottom)
+        v = linalg.Ratio(next.top, next.bottom)
+        if k.hold { v = u }
+        bendScale = 1
+        if !k.hold {
+            diff = linalg.ratioDifference(v, u)
+            if !diff.ok { return false }
+            step = diff.value
+            if step.top != 0 {
+                twice = length * 2
+                w = linalg.wideProduct(u64(step.bottom), twice / linalg.gcd(linalg.magnitude(step.top), twice))
+                if !fits(w) { return false }
+                bendScale = w.low
+            }
+        }
+        both = common(u64(origin.bottom), u64(u.bottom))
+        scale = common(both, bendScale)
+        if scale == 0 { return false }
+        b = linalg.wideProduct(linalg.magnitude(u.top), scale / u64(u.bottom))
+        end = linalg.wideDivide(linalg.wideProduct(linalg.magnitude(v.top), scale), u64(v.bottom))
+        if !fits(b) || end.over || end.rest != 0 || end.quotient >= I64_LIMIT { return false }
+        c = linalg.wideProduct(u64(origin.top), scale / u64(origin.bottom))
+        area = linalg.wideProduct((b.low + end.quotient) / 2, length)
+        if !fits(c) || !fits(area) || c.low + area.low >= I64_LIMIT { return false }
+        finish = i64(c.low + area.low)
+        a = (i64(end.quotient) - i64(b.low)) / i64(length * 2)
+        push(mut r, u64(k.at))
+        push(mut r, u64(a))
+        push(mut r, b.low)
+        push(mut r, c.low)
+        push(mut r, scale)
+        q = linalg.ratio(finish, i64(scale))
+        if !q.ok { return false }
+        origin = q.value
+    }
+    r[3] = u64(origin.top)
+    r[4] = u64(origin.bottom)
+    return true
+}
+
+fn timeFits(end: linalg.Ratio, rate: linalg.Ratio) -> bool {
+    if end.top < 0 { return true }
+    left = linalg.wideProduct(u64(end.top), 1000000000 * u64(rate.bottom))
+    p = linalg.wideProduct(u64(end.bottom), u64(rate.top))
+    return p.high != 0 || left.high < p.low
+}
+
+// a * n + b in 128 bits, or all ones when it does not fit.
+fn wideStep(a: linalg.Wide, n: u64, b: u64) -> linalg.Wide {
+    full = linalg.Wide(~0, ~0)
+    low = linalg.wideProduct(a.low, n)
+    high = linalg.wideProduct(a.high, n)
+    if high.high != 0 || high.low + low.high < low.high { return full }
+    w = linalg.Wide(high.low + low.high, low.low + b)
+    if w.low < b {
+        w.high = w.high + 1
+        if w.high == 0 { return full }
+    }
+    return w
+}
+
+// Whether a * b stays below 2^(64 + bits).
+fn below(a: linalg.Wide, b: linalg.Wide, bits: u64) -> bool {
+    if a.high != 0 && b.high != 0 { return false }
+    wide = a
+    n = b.low
+    if b.high != 0 {
+        wide = b
+        n = a.low
+    }
+    low = linalg.wideProduct(wide.low, n)
+    high = linalg.wideProduct(wide.high, n)
+    if high.high != 0 || high.low + low.high < low.high { return false }
+    return (high.low + low.high) >> bits == 0
+}
+
+// Sound that follows the ramp is resampled with whole numbers. Its keys must keep them in
+// range.
+fn soundFits(r: vector, at: i64, rate: linalg.Ratio, field: string) -> Result<bool> {
+    top = 48000 * u64(rate.bottom)
+    bottom = u64(rate.top)
+    g = linalg.gcd(top, bottom)
+    p = top / g
+    q = bottom / g
+    clockRange = projectdoc.invalid(field, "varispeed exceeds the exact mixer clock")
+    if at < 0 || i64(r[1]) < 0 { return failure(clockRange) }
+    if !linalg.wideLess(linalg.wideProduct(u64(at) + r[1], p), linalg.wideProduct(9007199254740991, q)) { return failure(clockRange) }
+    k = linalg.wideProduct(2 * p, 2 * p)
+    pq = linalg.wideProduct(p, q)
+    for i in 0..r[2] - 1 {
+        s = segment(r, i)
+        next = keyOf(r, i + 1)
+        length = u64(next.at - s.start)
+        inner = wideStep(linalg.Wide(0, linalg.magnitude(s.a)), length, u64(s.b))
+        reach = wideStep(inner, length, u64(s.c))
+        if !below(reach, k, 61) || !below(pq, linalg.Wide(0, u64(s.scale)), 59) {
+            return failure(projectdoc.invalid(field, "varispeed overflows the sample clock; simplify the fractions"))
+        }
+    }
+    return success(true)
+}
+
+// Reads and compiles `clip.ramp`. `field` is the path of the clip.
+fn compile(d: vector, clip: u64, duration: i64, rate: linalg.Ratio, field: string, mut r: vector) -> Result<bool> {
+    clear(mut r)
+    projectdoc.require(!projectdoc.has(d, clip, "speed"), field + ".speed", "choose a constant speed or a ramp, not both")?
+    f = field + ".ramp"
+    ramp = projectdoc.get(d, clip, "ramp")
+    if ramp == projectdoc.NONE { return failure(projectdoc.invalid(f, "missing required field")) }
+    projectdoccheck.fields(d, ramp, f, "keys", "offset sound")?
+    sounding = projectdoc.has(d, ramp, "sound")
+    audio = projectdoc.get(d, clip, "audio")
+    if sounding {
+        projectdoc.require(projectdoc.is(d, projectdoc.get(d, ramp, "sound"), "varispeed"), f + ".sound", "expected varispeed")?
+        projectdoc.require(audio == projectdoc.TRUE, field + ".audio", "varispeed requires explicit audio:true")?
+    } else {
+        projectdoc.require(audio == projectdoc.FALSE, field + ".audio", "speed ramps require explicit audio:false or audio:true with ramp.sound:\"varispeed\"")?
+    }
+    start = projectdoccheck.integerOr(d, ramp, f, "offset", 0, projectdoc.MAX_FRAME, 0)?
+    list = projectdoc.get(d, ramp, "keys")
+    n = 0
+    if projectdoc.isList(d, list) { n = projectdoc.count(d, list) }
+    projectdoc.require(n >= 2 && n <= 256, f + ".keys", "expected 2..256 speed keys")?
+    for i in 0..HEAD { push(mut r, 0) }
+    r[0] = u64(start)
+    r[1] = u64(duration)
+    r[2] = n
+    last = i64(-1)
+    for i in 0..n {
+        key = projectdoc.item(d, list, i)
+        path = f + ".keys[" + text(i) + "]"
+        projectdoccheck.fields(d, key, path, "at speed", "hold")?
+        at = projectdoccheck.integerAt(d, key, path, "at", 0, 2147483647)?
+        projectdoc.require((i > 0 || at == 0) && at > last, path + ".at", "start at zero and increase strictly")?
+        last = at
+        speed = projectdoccheck.ratio(d, projectdoc.get(d, key, "speed"), path + ".speed", linalg.Ratio(1, 16), projectdoccheck.whole(16))?
+        hold = projectdoccheck.flagAt(d, key, path, "hold", "expected true or false", false)?
+        push(mut r, u64(at))
+        push(mut r, u64(speed.top))
+        push(mut r, u64(speed.bottom))
+        if hold { push(mut r, 1) } else { push(mut r, 0) }
+    }
+    projectdoc.require(start <= last && duration <= last - start, f, "ramp offset + duration exceeds the final key; extend the curve first")?
+    from = projectdoccheck.integer(d, projectdoc.get(d, clip, "in"), "in", 0, projectdoc.MAX_FRAME)?
+    projectdoc.require(bend(mut r, from), f, "speed ramp overflows the native clock; simplify the fractions")?
+    projectdoc.require(timeFits(sourceEnd(r), rate), f, "ramp source time exceeds the native clock")?
+    if sounding { soundFits(r, projectdoc.getInt(d, clip, "at", 0), rate, f + ".sound")? }
+    return success(true)
+}
+
+// The exact source frame at a frame of the clip, counted from its start. The end counts.
+fn sourceAt(r: vector, local: i64) -> Result<linalg.Ratio> {
+    if local < 0 || local > duration(r) { return failure(projectdoc.broken("frame outside the ramp window")) }
+    t = offset(r) + local
+    low = 0
+    high = r[2] - 1
+    while low < high {
+        middle = (low + high) / 2
+        k = keyOf(r, middle)
+        if k.at <= t { low = middle + 1 } else { high = middle }
+    }
+    if low == 0 { return failure(projectdoc.broken("frame outside the ramp window")) }
+    s = segment(r, low - 1)
+    x = t - s.start
+    q = linalg.ratio(s.c + x * (s.b + x * s.a), s.scale)
+    if !q.ok { return failure(projectdoc.broken("speed ramp fraction overflow")) }
+    return success(q.value)
+}
+
+// The frame of the clip that shows exactly this source position.
+fn frameOf(r: vector, source: linalg.Ratio) -> Result<i64> {
+    low = i64(0)
+    high = duration(r)
+    while low < high {
+        middle = low + (high - low) / 2
+        q = sourceAt(r, middle)?
+        if linalg.ratioCompare(q, source) < 0 { low = middle + 1 } else { high = middle }
+    }
+    q = sourceAt(r, low)?
+    if linalg.ratioCompare(q, source) != 0 { return failure(projectdoc.broken("source position is off the ramp window's frame grid")) }
+    return success(low)
+}
+
+// ---- what ffprobe says about the footage ----
+
+fn trimmed(s: string) -> string {
+    a = 0
+    b = s.len
+    while a < b && (s[a] == ' ' || (s[a] >= 9 && s[a] <= 13)) { a = a + 1 }
+    while b > a && (s[b - 1] == ' ' || (s[b - 1] >= 9 && s[b - 1] <= 13)) { b = b - 1 }
+    r = slice(s, a, b)
+    return r.value
+}
+
+// A whole number as Python's int() reads it.
+fn pyInt(raw: string) -> Result<i64> {
+    s = trimmed(raw)
+    at = 0
+    negative = false
+    if s.len > 0 && (s[0] == '-' || s[0] == '+') {
+        negative = s[0] == '-'
+        at = 1
+    }
+    bad = projectdoc.broken("invalid literal for int() with base 10: '" + raw + "'")
+    if !projectdoccheck.digitsOnly(s, at, s.len) { return failure(bad) }
+    while at + 1 < s.len && s[at] == '0' { at = at + 1 }
+    if s.len - at > 19 { return failure(bad) }
+    n = 0
+    for i in at..s.len { n = n * 10 + s[i] - '0' }
+    if negative && n <= I64_LIMIT { return success(i64(0) - i64(n)) }
+    if n >= I64_LIMIT { return failure(bad) }
+    return success(i64(n))
+}
+
+// A whole number from JSON: a number, or text that holds one.
+fn jsonInt(d: vector, v: u64) -> Result<i64> {
+    if projectdoc.isInt(d, v) { return success(projectdoc.whole(d, v, 0)) }
+    if projectdoc.kind(d, v) == projectdoc.Kind.Float { return success(i64(projectdoc.number(d, v, 0.0))) }
+    return pyInt(projectdoc.textOf(d, v))
+}
+
+fn jsonRatio(d: vector, v: u64) -> Result<linalg.Ratio> {
+    if projectdoc.isInt(d, v) { return success(projectdoccheck.whole(projectdoc.whole(d, v, 0))) }
+    s = projectdoc.textOf(d, v)
+    if projectdoc.kind(d, v) == projectdoc.Kind.Float { s = projectdoc.encode(d, v)? }
+    q = linalg.parseRatio(s)
+    if !q.ok { return failure(projectdoc.broken("Invalid literal for Fraction: '" + s + "'")) }
+    return success(q.value)
+}
+
+// The value of name=value in a line of ffprobe's compact form, or a failure without one.
+fn field(line: string, name: string) -> Result {
+    at = 0
+    while at < line.len {
+        end = at
+        while end < line.len && line[end] != '|' { end = end + 1 }
+        if projectdoc.starts(line, at, name + "=") && at + name.len < end { return slice(line, at + name.len + 1, end) }
+        at = end + 1
+    }
+    return failure(projectdoc.broken("'" + name + "'"))
+}
+
+// Proves from ffprobe's list of packets that every picture sits on an exact grid of the
+// project rate, and counts them. Pictures may come out of order within 32.
+fn gridFrames(list: string, rate: linalg.Ratio) -> Result<i64> {
+    ragged = projectdoc.broken("irregular, shifted or duplicate picture timestamps")
+    stream = ""
+    step = i64(0)
+    expected = i64(0)
+    waiting = vector()
+    at = 0
+    while at < list.len {
+        end = at
+        while end < list.len && list[end] != 10 { end = end + 1 }
+        row = slice(list, at, end)?
+        line = trimmed(row)
+        at = end + 1
+        if projectdoc.starts(line, 0, "stream") {
+            attached = field(line, "disposition:attached_pic")
+            if stream != "" || !attached.ok { return failure(projectdoc.broken("requires one unambiguous video stream")) }
+            if attached.value != "0" { return failure(projectdoc.broken("requires one unambiguous video stream")) }
+            stream = line
+        } else if projectdoc.starts(line, 0, "packet") {
+            pts = pyInt(field(line, "pts")?)?
+            length = pyInt(field(line, "duration")?)?
+            if step == 0 { step = length }
+            if step <= 0 || length != step || pts < expected || pts % step != 0 { return failure(ragged) }
+            for w in waiting { if w == u64(pts) { return failure(ragged) } }
+            push(mut waiting, u64(pts))
+            found = true
+            while found {
+                found = false
+                for i in 0..waiting.len {
+                    if !found && waiting[i] == u64(expected) {
+                        waiting[i] = waiting[waiting.len - 1]
+                        found = true
+                    }
+                }
+                if found {
+                    pop(mut waiting)
+                    expected = expected + step
+                }
+            }
+            if waiting.len > 32 { return failure(projectdoc.broken("missing picture or unsupported reorder depth")) }
+        }
+    }
+    if stream == "" || step <= 0 || waiting.len > 0 { return failure(projectdoc.broken(GRID)) }
+    if field(stream, "start_pts")? != "0" { return failure(projectdoc.broken(GRID)) }
+    if pyInt(field(stream, "duration_ts")?)? != expected { return failure(projectdoc.broken(GRID)) }
+    base = linalg.parseRatio(field(stream, "time_base")?)
+    if !base.ok { return failure(projectdoc.broken("Invalid literal for Fraction")) }
+    one = linalg.ratioProduct(projectdoccheck.whole(step), base.value)
+    if one.ok { one = linalg.ratioProduct(one.value, rate) }
+    if !one.ok { return failure(projectdoc.broken(GRID)) }
+    if !projectdoccheck.isOne(one.value) { return failure(projectdoc.broken(GRID)) }
+    return success(expected / step)
+}
+
+// One line for a program: a path must not look like more arguments.
+fn pathLine(path: string) -> Result {
+    for c in path { if c == 10 { return failure(projectdoc.broken("a path cannot contain a line break")) } }
+    return success(path)
+}
+
+fn grid(path: string, rate: linalg.Ratio) -> Result<i64> {
+    out = host.ask(PACKETS + pathLine(path)?)
+    if !out.ok { return failure(projectdoc.broken("cannot read video packet timestamps")) }
+    return gridFrames(out.value, rate)
+}
+
+// Reads ffprobe's JSON about the first sound stream.
+fn soundOf(mut d: vector, reply: string) -> Result<Sound> {
+    data = projectdoc.parse(mut d, reply)?
+    streams = projectdoc.get(d, data, "streams")
+    if !projectdoc.isList(d, streams) || !projectdoc.truthy(d, streams) { return failure(projectdoc.broken("missing audio stream")) }
+    track = projectdoc.item(d, streams, 0)
+    codec = projectdoc.getText(d, track, "codec_name")
+    aac = codec == "aac" && projectdoc.is(d, projectdoc.get(d, track, "profile"), "LC")
+    layout = projectdoc.get(d, track, "channel_layout")
+    ok = (aac || projectdoc.starts(codec, 0, "pcm_")) && projectdoc.is(d, projectdoc.get(d, track, "sample_rate"), "48000")
+    ok = ok && projectdoc.getNumber(d, track, "channels", 0.0) == 2.0 && (layout == projectdoc.NONE || projectdoc.is(d, layout, "stereo"))
+    if !ok { return failure(projectdoc.broken("expected 48 kHz stereo PCM or AAC-LC")) }
+    wrong = projectdoc.broken("missing or invalid audio timing")
+    base = jsonRatio(d, projectdoc.get(d, track, "time_base"))
+    start = jsonInt(d, projectdoc.get(d, track, "start_pts"))
+    length = jsonInt(d, projectdoc.get(d, track, "duration_ts"))
+    padding = i64(0)
+    if projectdoc.has(d, track, "initial_padding") {
+        pad = jsonInt(d, projectdoc.get(d, track, "initial_padding"))
+        if !pad.ok { return failure(wrong) }
+        padding = pad.value
+    }
+    if !base.ok || !start.ok || !length.ok { return failure(wrong) }
+    unit = linalg.ratioProduct(projectdoccheck.whole(48000), base.value)
+    if !unit.ok { return failure(wrong) }
+    tick = unit.value
+    first = linalg.ratioProduct(projectdoccheck.whole(start.value), tick)
+    span = linalg.ratioProduct(projectdoccheck.whole(length.value), tick)
+    if !first.ok || !span.ok { return failure(wrong) }
+    end = linalg.ratioSum(first.value, span.value)
+    if !end.ok { return failure(wrong) }
+    a = first.value
+    b = end.value
+    ok = tick.top > 0 && a.bottom == 1 && b.bottom == 1 && a.top >= 0 && a.top < b.top && b.top <= projectdoc.MAX_FRAME && padding >= 0
+    if !ok { return failure(projectdoc.broken("expected an integral nonnegative sample range")) }
+    return success(Sound(aac, a.top, b.top, padding))
+}
+
+fn sound(mut d: vector, path: string) -> Result<Sound> {
+    out = host.ask(SOUND + pathLine(path)?)
+    if !out.ok { return failure(projectdoc.broken("cannot probe audio stream")) }
+    return soundOf(mut d, out.value)
+}
+
+// ---- the ramp against its source ----
+//
+// `media` is a media record of projectdocvalid.
+
+fn sourcePath(d: vector, media: u64) -> string {
+    json = projectdoc.get(d, media, "json")
+    if projectdoc.has(d, json, "path") { return projectdoc.getText(d, json, "path") }
+    if projectdoc.getFlag(d, media, "is_comp", false) || projectdoc.getFlag(d, media, "is_generator", false) || projectdoc.getFlag(d, media, "is_lut", false) { return "" }
+    return projectdoc.getText(d, media, "path")
+}
+
+fn sameRate(d: vector, media: u64, name: string, rate: linalg.Ratio) -> Result<bool> {
+    json = projectdoc.get(d, media, "json")
+    v = projectdoc.get(d, json, name)
+    if v == projectdoc.NONE { v = projectdoc.get(d, media, "rate") }
+    if projectdoc.is(d, v, "") || v == projectdoc.NONE { return failure(projectdoc.broken("'" + name + "'")) }
+    q = jsonRatio(d, v)?
+    return success(linalg.ratioCompare(q, rate) == 0)
+}
+
+fn movieFrames(d: vector, media: u64, rate: linalg.Ratio) -> Result<i64> {
+    if !sameRate(d, media, "rate", rate)? { return failure(projectdoc.broken("source and project rates differ")) }
+    if !sameRate(d, media, "nominal_rate", rate)? { return failure(projectdoc.broken("source and project rates differ")) }
+    return grid(sourcePath(d, media), rate)
+}
+
+fn secondsMatch(s: string, rate: linalg.Ratio, frames: i64) -> bool {
+    a = linalg.parseRatio(s)
+    if !a.ok { return false }
+    b = linalg.ratioProduct(a.value, rate)
+    if !b.ok { return false }
+    return linalg.ratioCompare(b.value, projectdoccheck.whole(frames)) == 0
+}
+
+// Checks the ramp of a clip against its footage. Leaves the ramp in `r` and gives the
+// number of pictures in the source.
+fn against(mut d: vector, clip: u64, media: u64, rate: linalg.Ratio, field: string, mut r: vector) -> Result<i64> {
+    compile(d, clip, projectdoc.getInt(d, clip, "duration", 0), rate, field, mut r)?
+    f = field + ".ramp"
+    json = projectdoc.get(d, media, "json")
+    shown = projectdoc.getFlag(d, clip, "video", true) && projectdoc.getFlag(d, media, "video", false)
+    path = sourcePath(d, media)
+    known = projectdoc.get(d, media, "frames")
+    frames = i64(0)
+    if projectdoc.truthy(d, projectdoc.get(d, json, "exr_sequence")) || projectdoc.has(d, json, "take") {
+        projectdoc.require(shown, f, "speed ramps require enabled video footage")?
+        frames = projectdoc.whole(d, known, 0)
+        projectdoc.require(frames > 0, f, "invalid take frame count")?
+        s = projectdoc.textOr(d, json, "rate", projectdoc.getText(d, media, "rate"))
+        if s != "" && s != "0/1" {
+            q = linalg.parseRatio(s)
+            if !q.ok { return failure(projectdoc.broken("Invalid literal for Fraction: '" + s + "'")) }
+            projectdoc.require(linalg.ratioCompare(q.value, rate) == 0, f, "ramp requires matching-rate take (" + linalg.ratioText(rate) + ")")?
+        }
+    } else {
+        projectdoc.require(shown && path != "" && !projectdoc.getFlag(d, media, "still", false), f, "speed ramps require enabled movie footage")?
+        n = movieFrames(d, media, rate)
+        if !n.ok {
+            p = projectdoc.problem(n.error)
+            return failure(projectdoc.invalid(f, "ramp requires matching-rate CFR footage (" + linalg.ratioText(rate) + "): " + p.message))
+        }
+        frames = n.value
+        ok = (projectdoc.isNothing(known) || projectdoc.whole(d, known, -1) == frames) && secondsMatch(projectdoc.getText(d, media, "seconds"), rate, frames)
+        projectdoc.require(ok, f, "source duration and frame count disagree with the CFR timestamps")?
+    }
+    end = sourceEnd(r)
+    if linalg.ratioCompare(end, projectdoccheck.whole(frames)) > 0 {
+        extra = "{\"clip\":" + projectdoc.encode(d, projectdoc.get(d, clip, "id"))? + "}"
+        return failure(projectdoc.trouble("source_bounds", f, "ramp ends at source frame " + linalg.ratioText(end) + ", past " + text(frames), extra))
+    }
+    if projectdoc.has(d, projectdoc.get(d, clip, "ramp"), "sound") {
+        projectdoc.require(projectdoc.getFlag(d, media, "audio", false), f + ".sound", "varispeed requires a source audio stream")?
+        heard = sound(mut d, path)
+        if !heard.ok {
+            p = projectdoc.problem(heard.error)
+            return failure(projectdoc.invalid(f + ".sound", "varispeed: " + p.message))
+        }
+    }
+    return success(frames)
+}
+
+// The ramp as the renderer reads it: offset, source_frames and keys of at, num, den, hold.
+fn pack(mut d: vector, r: vector, frames: i64) -> u64 {
+    items = vector()
+    for i in 0..keys(r) {
+        k = keyOf(r, i)
+        one = vector()
+        projectdoc.addInt(mut d, mut one, "at", k.at)
+        projectdoc.addInt(mut d, mut one, "num", k.top)
+        projectdoc.addInt(mut d, mut one, "den", k.bottom)
+        projectdoc.add(mut d, mut one, "hold", projectdoc.flag(k.hold))
+        push(mut items, projectdoc.made(mut d, one))
+    }
+    out = vector()
+    projectdoc.addInt(mut d, mut out, "offset", offset(r))
+    projectdoc.addInt(mut d, mut out, "source_frames", frames)
+    projectdoc.add(mut d, mut out, "keys", projectdoc.listed(mut d, items))
+    return projectdoc.made(mut d, out)
+}
+
+// ---- project/schema/varispeed.blood ----
+//
+// Which stretch of which source the sound of each ramp needs, and proof that the decoder
+// delivered it without a gap.
+//
+// `plan` fills two vectors. A window is a clip inside the mixed range, a batch is a file
+// with its windows. Positions are 48 kHz samples.
+//   windows   10 words: clip index, begin, end, origin frame, support low and high,
+//             low, high, batch, 0
+//   batches   8 words: media index, low, high, seek seconds, allowance, stream first,
+//             stream end, aac
+
+const HZ = 48000
+const PAD = 770
+const WINDOW = 10
+const BATCH = 8
+const JITTER = i64(48)
+
+fn samplesOf(frame: linalg.Ratio, rate: linalg.Ratio) -> Result<linalg.Ratio> {
+    s = linalg.ratio(rate.bottom * HZ, rate.top)
+    if !s.ok { return failure(projectdoc.broken("rational overflow")) }
+    a = linalg.ratioProduct(frame, s.value)
+    if !a.ok { return failure(projectdoc.broken("rational overflow")) }
+    return success(a.value)
+}
+
+fn sameKeys(a: vector, b: vector) -> bool {
+    if a.len == 0 || b.len == 0 || a[2] != b[2] { return false }
+    for i in 0..KEY * a[2] { if a[HEAD + i] != b[HEAD + i] { return false } }
+    return true
+}
+
+// Clips with sound that follows a ramp, by track and time. `starts` marks where a take
+// begins: clips that continue one another on the same curve are one take.
+fn takes(d: vector, doc: u64, rate: linalg.Ratio, mut order: vector, mut starts: vector) -> Result<bool> {
+    clear(mut order)
+    clear(mut starts)
+    clips = projectdoc.get(d, doc, "clips")
+    for i in 0..projectdoc.count(d, clips) {
+        c = projectdoc.item(d, clips, i)
+        if projectdoc.has(d, c, "ramp") && projectdoc.truthy(d, projectdoc.get(d, c, "audio")) { push(mut order, i) }
+    }
+    for i in 1..order.len {
+        j = i
+        while j > 0 && earlier(d, clips, order[j], order[j - 1]) {
+            t = order[j]
+            order[j] = order[j - 1]
+            order[j - 1] = t
+            j = j - 1
+        }
+    }
+    before = vector()
+    r = vector()
+    for i in 0..order.len {
+        c = projectdoc.item(d, clips, order[i])
+        compile(d, c, projectdoc.getInt(d, c, "duration", 0), rate, "clip", mut r)?
+        joined = false
+        if i > 0 {
+            p = projectdoc.item(d, clips, order[i - 1])
+            joined = projectdoc.getInt(d, p, "track", 0) == projectdoc.getInt(d, c, "track", 0) && projectdoc.getText(d, p, "src") == projectdoc.getText(d, c, "src")
+            joined = joined && projectdoc.getInt(d, p, "in", 0) == projectdoc.getInt(d, c, "in", 0)
+            joined = joined && projectdoc.getInt(d, p, "at", 0) - offset(before) == projectdoc.getInt(d, c, "at", 0) - offset(r)
+            joined = joined && projectdoc.getInt(d, p, "at", 0) + projectdoc.getInt(d, p, "duration", 0) == projectdoc.getInt(d, c, "at", 0)
+            joined = joined && sameKeys(before, r)
+        }
+        if joined { push(mut starts, 0) } else { push(mut starts, 1) }
+        clear(mut before)
+        for w in r { push(mut before, w) }
+    }
+    return success(true)
+}
+
+fn earlier(d: vector, clips: u64, a: u64, b: u64) -> bool {
+    x = projectdoc.item(d, clips, a)
+    y = projectdoc.item(d, clips, b)
+    if projectdoc.getInt(d, x, "track", 0) != projectdoc.getInt(d, y, "track", 0) { return projectdoc.getInt(d, x, "track", 0) < projectdoc.getInt(d, y, "track", 0) }
+    if projectdoc.getInt(d, x, "at", 0) != projectdoc.getInt(d, y, "at", 0) { return projectdoc.getInt(d, x, "at", 0) < projectdoc.getInt(d, y, "at", 0) }
+    return a < b
+}
+
+fn edgeSample(d: vector, clip: u64, rate: linalg.Ratio, last: bool) -> Result<i64> {
+    r = vector()
+    compile(d, clip, projectdoc.getInt(d, clip, "duration", 0), rate, "clip", mut r)?
+    at = i64(0)
+    if last { at = duration(r) }
+    s = samplesOf(sourceAt(r, at)?, rate)?
+    return success(linalg.ratioRound(s))
+}
+
+// Plans the sound of all ramps in frames start to end. `media` is the list of records.
+fn plan(mut d: vector, doc: u64, media: u64, rate: linalg.Ratio, start: i64, end: i64, mut windows: vector, mut batches: vector) -> Result<bool> {
+    clear(mut windows)
+    clear(mut batches)
+    order = vector()
+    starts = vector()
+    takes(d, doc, rate, mut order, mut starts)?
+    clips = projectdoc.get(d, doc, "clips")
+    r = vector()
+    total = i64(0)
+    work = i64(0)
+    low0 = i64(0)
+    high0 = i64(0)
+    for i in 0..order.len {
+        clip = projectdoc.item(d, clips, order[i])
+        if starts[i] == 1 {
+            j = i
+            while j + 1 < order.len && starts[j + 1] == 0 { j = j + 1 }
+            low0 = edgeSample(d, clip, rate, false)?
+            high0 = edgeSample(d, projectdoc.item(d, clips, order[j]), rate, true)?
+        }
+        at = projectdoc.getInt(d, clip, "at", 0)
+        compile(d, clip, projectdoc.getInt(d, clip, "duration", 0), rate, "clip", mut r)?
+        begin = at
+        if start > at { begin = start }
+        finish = at + duration(r)
+        if end < finish { finish = end }
+        if begin < finish {
+            left = linalg.ratioRound(samplesOf(projectdoccheck.whole(begin), rate)?)
+            right = linalg.ratioRound(samplesOf(projectdoccheck.whole(finish), rate)?)
+            low = linalg.ratioFloor(samplesOf(sourceAt(r, begin - at)?, rate)?) - PAD
+            high = linalg.ratioCeil(samplesOf(sourceAt(r, finish - at)?, rate)?) + PAD
+            if low0 > low { low = low0 }
+            if high0 < high { high = high0 }
+            row = projectdoc.rowWith(d, media, "id", projectdoc.getText(d, clip, "src"))
+            path = projectdoc.getText(d, projectdoc.item(d, media, row), "path")
+            batch = batches.len / BATCH
+            for b in 0..batches.len / BATCH { if projectdoc.getText(d, projectdoc.item(d, media, batches[BATCH * b]), "path") == path { batch = b } }
+            if batch == batches.len / BATCH {
+                push(mut batches, row)
+                push(mut batches, u64(low))
+                push(mut batches, u64(high))
+                for k in 3..BATCH { push(mut batches, 0) }
+            }
+            if low < i64(batches[BATCH * batch + 1]) { batches[BATCH * batch + 1] = u64(low) }
+            if high > i64(batches[BATCH * batch + 2]) { batches[BATCH * batch + 2] = u64(high) }
+            push(mut windows, order[i])
+            push(mut windows, u64(left))
+            push(mut windows, u64(right))
+            push(mut windows, u64(at - offset(r)))
+            push(mut windows, u64(low0))
+            push(mut windows, u64(high0))
+            push(mut windows, u64(low))
+            push(mut windows, u64(high))
+            push(mut windows, batch)
+            push(mut windows, 0)
+            total = total + right - left
+            peak = projectdoccheck.whole(1)
+            for k in 0..keys(r) {
+                one = keyOf(r, k)
+                q = linalg.Ratio(one.top, one.bottom)
+                if linalg.ratioCompare(q, peak) > 0 { peak = q }
+            }
+            weighted = linalg.ratioProduct(projectdoccheck.whole(right - left), peak)
+            if !weighted.ok { return failure(projectdoc.broken("rational overflow")) }
+            work = work + linalg.ratioCeil(weighted.value)
+            if windows.len / WINDOW > 16 || batches.len / BATCH > 8 {
+                return failure(projectdoc.broken("varispeed: at most 16 stems from 8 sources per mix window"))
+            }
+            if total > 5760000 || work > 14400000 {
+                return failure(projectdoc.broken("varispeed: mix exceeds 120 stem seconds or 300 speed-weighted seconds"))
+            }
+        }
+    }
+    decoded = i64(0)
+    for b in 0..batches.len / BATCH {
+        p = BATCH * b
+        s = sound(mut d, projectdoc.getText(d, projectdoc.item(d, media, batches[p]), "path"))?
+        decoded = decoded + budget(mut batches, p, s)
+        if decoded > 14400000 { return failure(projectdoc.broken("varispeed: combined continuous decode exceeds 300 seconds")) }
+    }
+    return success(true)
+}
+
+// Fits a batch to its stream and gives the samples that decoding it takes.
+fn budget(mut batches: vector, p: u64, s: Sound) -> i64 {
+    low = i64(batches[p + 1])
+    high = i64(batches[p + 2])
+    if s.first > low { low = s.first }
+    if s.end < high { high = s.end }
+    seek = i64(0)
+    if !s.aac && low >= HZ { seek = low / HZ - 1 }
+    from = (seek - 4) * HZ
+    if s.first > from { from = s.first }
+    allowance = high - from + 16384
+    batches[p + 1] = u64(low)
+    batches[p + 2] = u64(high)
+    batches[p + 3] = u64(seek)
+    batches[p + 4] = u64(allowance)
+    batches[p + 5] = u64(s.first)
+    batches[p + 6] = u64(s.end)
+    if s.aac { batches[p + 7] = 1 }
+    if low < high { return allowance + s.padding }
+    return 0
+}
+
+fn numberAfter(s: string, at: u64) -> Result<i64> {
+    end = at
+    if end < s.len && s[end] == '-' { end = end + 1 }
+    first = end
+    while end < s.len && s[end] >= '0' && s[end] <= '9' { end = end + 1 }
+    if end == first { return failure("no number") }
+    if end < s.len && isWord(s[end]) { return failure("no number") }
+    return pyInt(slice(s, at, end)?)
+}
+
+fn isWord(c: u64) -> bool {
+    return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_'
+}
+
+struct Heard {
+    at: i64
+    count: i64
+}
+
+// One line of ffmpeg's ashowinfo filter: where the block starts and how long it is.
+fn blockOf(line: string) -> Result<Heard> {
+    for i in 0..line.len {
+        if projectdoc.starts(line, i, "pts:") {
+            clean = i == 0
+            if i > 0 { clean = !isWord(line[i - 1]) }
+            at = numberAfter(line, i + 4)
+            end = i + 4
+            while end < line.len && line[end] != ' ' { end = end + 1 }
+            if clean && at.ok && end < line.len {
+                stereo = false
+                count = i64(-1)
+                for j in end + 1..line.len {
+                    if projectdoc.starts(line, j, "channels:2 ") { stereo = true }
+                    if stereo && projectdoc.starts(line, j, "rate:48000 nb_samples:") {
+                        n = numberAfter(line, j + 22)
+                        if n.ok { count = n.value }
+                    }
+                }
+                if count >= 0 { return success(Heard(at.value, count)) }
+            }
+        }
+    }
+    return failure(projectdoc.broken("varispeed: cannot verify decoded 48 kHz stereo timestamps"))
+}
+
+// Checks ffmpeg's log against batch p. AAC in Matroska rounds times to a millisecond, so
+// its blocks may stray by 48 samples, but never add up to a drift.
+fn verify(log: string, batches: vector, batch: u64) -> Result<bool> {
+    p = BATCH * batch
+    seek = i64(batches[p + 3])
+    first = i64(batches[p + 5])
+    jitter = i64(0)
+    if batches[p + 7] == 1 { jitter = JITTER }
+    expected = i64(0)
+    last = i64(0)
+    blocks = 0
+    at = 0
+    while at < log.len {
+        end = at
+        while end < log.len && log[end] != 10 { end = end + 1 }
+        if projectdoc.starts(log, at, "[ashowinfo@ramp ") {
+            b = blockOf(slice(log, at, end)?)?
+            slack = jitter
+            if blocks == 0 {
+                expected = first
+                if seek != 0 { expected = b.at } else { slack = i64(0) }
+                if b.at < first || b.at > i64(batches[p + 1]) {
+                    return failure(projectdoc.broken("varispeed: decoder missed the start of the source window"))
+                }
+            }
+            off = b.at - expected
+            if off < 0 { off = i64(0) - off }
+            if (blocks > 0 && b.at <= last) || off > slack || b.count <= 0 {
+                return failure(projectdoc.broken("varispeed: discontinuous audio at sample " + text(expected) + ", got " + text(b.at)))
+            }
+            last = b.at
+            expected = expected + b.count
+            blocks = blocks + 1
+        }
+        at = end + 1
+    }
+    if blocks == 0 || expected < i64(batches[p + 2]) {
+        return failure(projectdoc.broken("varispeed: incomplete audio or decoder preroll exceeded its budget"))
+    }
+    return success(true)
+}
+
+// The ffmpeg filter that checks a batch, and with `cut` also delivers it.
+fn filterOf(batches: vector, batch: u64, cut: bool) -> string {
+    p = BATCH * batch
+    s = "asettb=1/48000,atrim=end_sample=" + text(i64(batches[p + 4])) + ",ashowinfo@ramp"
+    if !cut { return s }
+    if batches[p + 7] == 1 { s = s + ",asetpts=N+STARTPTS" }
+    return s + ",atrim=start_pts=" + text(i64(batches[p + 1])) + ":end_pts=" + text(i64(batches[p + 2]))
+}

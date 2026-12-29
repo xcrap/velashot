@@ -1,0 +1,658 @@
+// Reading, writing and starting project files. From Bloodshot's src/project/doc/save.blood and
+// the file reader of src/project/cli/cli_io.blood.
+//
+//     doc = S.read(mut d, "cut.json")?
+//     base = S.checkBase(d, doc, revision)?
+//     S.save(mut d, doc, S.outputPath("next.json"), summary, false, "", "", inputs)?
+//
+// A file appears whole or not at all: it is written into a private folder beside the output
+// and moved there in one step. Links and files the project itself uses are never replaced.
+import scan
+import host
+import linalg
+import mediafolder
+import projectdoc
+import projectdoccheck
+import projectdocpath
+import projectdocvalid
+
+const MOST_FRAMES = 100000
+const MOST_DIGITS = 12
+const MEDIA_ENDS = "mov mp4 m4a 3gp 3g2 mj2 matroska webm avi mpegts mpeg mp3 wav aiff flac aac ogg caf m4v aif mkv ts mpg png jpg exr cube"
+const OTHER_ENDS = "jpeg webp tif tiff bmp gif opus mxf w64 hdr heic heif avif dpx"
+
+// ---- reading ----
+
+// Whether an ending without its dot belongs to a media file a package may carry.
+fn mediaEnding(end: string) -> bool {
+    names = stringVector()
+    projectdoccheck.eachName(MEDIA_ENDS, mut names)
+    for n in names { if n == end { return true } }
+    return false
+}
+
+fn knownEnding(end: string) -> bool {
+    if mediaEnding(end) { return true }
+    names = stringVector()
+    projectdoccheck.eachName(OTHER_ENDS, mut names)
+    for n in names { if n == end { return true } }
+    return false
+}
+
+fn letters(data: u8[], at: u64, word: string) -> bool {
+    if data.len < at + word.len { return false }
+    for i in 0..word.len { if data[at + i] != word[i] { return false } }
+    return true
+}
+
+// Whether the first bytes are those of a sound or a movie.
+fn looksLikeMedia(data: u8[]) -> bool {
+    if letters(data, 0, "RIFF") && (letters(data, 8, "WAVE") || letters(data, 8, "AVI ")) { return true }
+    if letters(data, 0, "FORM") && (letters(data, 8, "AIFF") || letters(data, 8, "AIFC")) { return true }
+    return letters(data, 4, "ftyp") || letters(data, 0, "OggS") || letters(data, 0, "fLaC") || letters(data, 0, "ID3")
+}
+
+fn hasZero(data: u8[]) -> bool {
+    for i in 0..data.len { if i < 512 && data[i] == 0 { return true } }
+    return false
+}
+
+// A JSON file as a document. A media file given by mistake is named as such.
+fn read(mut d: vector, path: string) -> Result<u64> {
+    end = projectdocvalid.lower(projectdocpath.suffix(path))
+    if end.len > 1 {
+        if knownEnding(projectdocpath.cut(end, 1, end.len)) { return failure(projectdoc.usage("expected a project JSON file, not a media file: " + path)) }
+    }
+    if !host.exists(path) {
+        if projectdocpath.isFolder(path) { return failure(projectdoc.broken("[Errno 21] Is a directory: '" + path + "'")) }
+        return failure(projectdoc.broken("[Errno 2] No such file or directory: '" + path + "'"))
+    }
+    data = host.read(path)
+    words = scan.asText(data)
+    if end != ".json" {
+        if words.ok && looksLikeMedia(data) { return failure(projectdoc.usage("expected a project JSON file, not a media file: " + path)) }
+        if !words.ok || hasZero(data) { return failure(projectdoc.usage("expected a project JSON file, not a binary or media file: " + path)) }
+    }
+    if !words.ok { return failure(projectdoc.broken("invalid UTF-8 in project JSON file: " + path)) }
+    s = words.value
+    marked = data.len >= 3
+    if marked { marked = data[0] == 239 && data[1] == 187 && data[2] == 191 }
+    if marked { s = projectdocpath.cut(s, 3, s.len) }
+    return projectdoc.parse(mut d, s)
+}
+
+// Fails when the project is not the state the caller edited. Answers with its revision.
+fn checkBase(d: vector, doc: u64, expected: string) -> Result {
+    now = projectdoc.revision(d, doc)?
+    if expected != "" && expected != now {
+        return failure(projectdoc.trouble("stale_revision", "base", "inspect the current revision before applying this edit", "{\"expected\":" + projectdocvalid.quoted(expected) + ",\"actual\":\"" + now + "\"}"))
+    }
+    return success(now)
+}
+
+fn outputPath(path: string) -> string {
+    return projectdocpath.absolute(path)
+}
+
+// ---- file names of picture sequences, from project/plate/exr_input.blood ----
+
+// `##` in a frame pattern means `%`.
+fn unescaped(s: string) -> string {
+    b = byteVector()
+    i = 0
+    while i < s.len {
+        push(mut b, s[i])
+        if projectdoc.starts(s, i, "%%") { i = i + 1 }
+        i = i + 1
+    }
+    return projectdoc.asString(b)
+}
+
+// Whether a %d, %4d ... stands somewhere.
+fn hasNumber(s: string) -> bool {
+    for i in 0..s.len {
+        if s[i] == '%' {
+            j = i + 1
+            while j < s.len && s[j] >= '0' && s[j] <= '9' { j = j + 1 }
+            if j < s.len && s[j] == 'd' { return true }
+        }
+    }
+    return false
+}
+
+// Where the number stands in a frame pattern and how many digits it has at least.
+struct Slot {
+    from: u64
+    to: u64
+    digits: u64
+}
+
+fn slotOf(pattern: string, field: string) -> Result<Slot> {
+    projectdoc.require(pattern.len > 0, field, "expected a frame pattern")?
+    projectdoc.require(!projectdocpath.isAbsolute(pattern), field, "expected a path relative to the project")?
+    if contains(pattern, "#") {
+        runs = 0
+        from = 0
+        to = 0
+        for i in 0..pattern.len {
+            if pattern[i] == '#' {
+                fresh = i == 0
+                if !fresh { fresh = pattern[i - 1] != '#' }
+                if fresh { runs = runs + 1 }
+                if fresh && runs == 1 { from = i }
+                if runs == 1 { to = i + 1 }
+            }
+        }
+        projectdoc.require(runs == 1 && to - from <= MOST_DIGITS, field, "expected one run of 1..12 '#' marks")?
+        projectdoc.require(!hasNumber(pattern), field, "use one frame pattern style")?
+        projectdoc.require(contains(projectdocpath.lastName(pattern), "#"), field, "place the '#' run in the file name")?
+        return success(Slot(from, to, to - from))
+    }
+    found = false
+    slot = Slot(0, 0, 0)
+    i = 0
+    while i < pattern.len {
+        if pattern[i] == '%' && projectdoc.starts(pattern, i, "%%") {
+            i = i + 2
+        } else if pattern[i] == '%' {
+            j = i + 1
+            while j < pattern.len && pattern[j] >= '0' && pattern[j] <= '9' { j = j + 1 }
+            closed = j < pattern.len
+            if closed { closed = pattern[j] == 'd' }
+            n = j - i - 1
+            wide = 0
+            fits = n == 0
+            if n == 2 || n == 3 {
+                fits = pattern[i + 1] == '0' && pattern[i + 2] != '0'
+                for k in i + 1..j { wide = wide * 10 + pattern[k] - '0' }
+                fits = fits && wide <= MOST_DIGITS
+            }
+            projectdoc.require(closed && fits && !found, field, "expected exactly one %d, %04d or %010d frame specifier of up to 12 digits")?
+            found = true
+            slot = Slot(i, j + 1, wide)
+            i = j + 1
+        } else {
+            i = i + 1
+        }
+    }
+    projectdoc.require(found, field, "expected a %d, %04d or %010d frame specifier")?
+    return success(slot)
+}
+
+fn frameName(pattern: string, slot: Slot, number: i64) -> string {
+    size = u64(number)
+    sign = ""
+    if number < 0 {
+        size = 0 - size
+        sign = "-"
+    }
+    digits = text(size)
+    b = byteVector()
+    push(mut b, unescaped(projectdocpath.cut(pattern, 0, slot.from)))
+    push(mut b, sign)
+    for i in digits.len..slot.digits { push(mut b, '0') }
+    push(mut b, digits)
+    push(mut b, unescaped(projectdocpath.cut(pattern, slot.to, pattern.len)))
+    return projectdoc.asString(b)
+}
+
+fn isSequence(d: vector, v: u64) -> bool {
+    return projectdoc.isMap(d, v) && projectdoc.typeIs(d, v, "exr_sequence")
+}
+
+// ---- moving a document to another folder ----
+
+fn located(mut d: vector, base: string, name: string, out: string, loose: bool) -> Result<u64> {
+    whole = projectdocpath.joined(base, name)
+    way = projectdocpath.real(whole)
+    path = way.value
+    if !way.ok {
+        if !loose { return failure(way.error) }
+        // A pattern names no file by itself; its folder is there.
+        path = projectdocpath.joined(projectdocpath.real(projectdocpath.parent(whole))?, projectdocpath.lastName(whole))
+    }
+    if out != "" { path = projectdocpath.portable(path, out) }
+    return success(projectdoc.words(mut d, path))
+}
+
+fn moved(mut d: vector, v: u64, key: string, base: string, out: string) -> Result<u64> {
+    path = located(mut d, base, projectdoc.getText(d, v, key), out, key == "pattern")?
+    return success(projectdoc.with(mut d, v, key, path))
+}
+
+fn movedSequence(mut d: vector, v: u64, base: string, out: string) -> Result<u64> {
+    spec = v
+    files = projectdoc.get(d, v, "files")
+    if projectdoc.isList(d, files) {
+        items = vector()
+        for i in 0..projectdoc.count(d, files) {
+            push(mut items, located(mut d, base, projectdoc.textOf(d, projectdoc.item(d, files, i)), out, false)?)
+        }
+        spec = projectdoc.with(mut d, spec, "files", projectdoc.listed(mut d, items))
+    }
+    if projectdoc.has(d, v, "pattern") { spec = moved(mut d, spec, "pattern", base, out)? }
+    if projectdoc.has(d, v, "manifest") { spec = moved(mut d, spec, "manifest", base, out)? }
+    if projectdoc.has(d, v, "camera") { spec = moved(mut d, spec, "camera", base, out)? }
+    return success(spec)
+}
+
+fn movedSource(mut d: vector, v: u64, base: string, out: string) -> Result<u64> {
+    if projectdoc.isText(d, v) { return located(mut d, base, projectdoc.textOf(d, v), out, false) }
+    if !projectdoc.isMap(d, v) { return success(v) }
+    if projectdoc.typeIs(d, v, "stream_plate") { return moved(mut d, v, "blend", base, out) }
+    if isSequence(d, v) { return movedSequence(mut d, v, base, out) }
+    if projectdocvalid.isComp(d, v) { return moved(mut d, v, "path", base, out) }
+    if projectdocvalid.fontFile(d, v) != "" { return moved(mut d, v, "font", base, out) }
+    return success(v)
+}
+
+// The document with every path in it spelled for a file at `out` instead of the folder
+// `base`; from the root when `out` is "".
+fn relocate(mut d: vector, doc: u64, base: string, out: string) -> Result<u64> {
+    media = projectdoc.get(d, doc, "media")
+    pairs = vector()
+    if projectdoc.isMap(d, media) {
+        for i in 0..projectdoc.count(d, media) {
+            push(mut pairs, projectdoc.keyNode(d, media, i))
+            push(mut pairs, movedSource(mut d, projectdoc.valueOf(d, media, i), base, out)?)
+        }
+    }
+    clips = projectdoc.get(d, doc, "clips")
+    items = vector()
+    if projectdoc.isList(d, clips) {
+        for i in 0..projectdoc.count(d, clips) {
+            c = projectdoc.item(d, clips, i)
+            pin = projectdoc.get(d, c, "pin")
+            if projectdoc.truthy(d, pin) { c = projectdoc.with(mut d, c, "pin", moved(mut d, pin, "path", base, out)?) }
+            push(mut items, c)
+        }
+    }
+    next = projectdoc.with(mut d, doc, "media", projectdoc.made(mut d, pairs))
+    return success(projectdoc.with(mut d, next, "clips", projectdoc.listed(mut d, items)))
+}
+
+// ---- the files a project uses ----
+
+fn once(path: string, mut out: stringVector) {
+    if path == "" { return }
+    for p in out { if p == path { return } }
+    push(mut out, path)
+}
+
+fn mediaFiles(d: vector, media: u64, mut out: stringVector) {
+    for i in 0..projectdoc.count(d, media) {
+        m = projectdoc.item(d, media, i)
+        json = projectdoc.get(d, m, "json")
+        once(projectdoc.getText(d, m, "path"), mut out)
+        once(projectdoc.getText(d, projectdoc.get(d, json, "font"), "path"), mut out)
+        if projectdoc.getFlag(d, json, "exr_sequence", false) {
+            files = projectdoc.get(d, json, "frame_paths")
+            for k in 0..projectdoc.count(d, files) { once(projectdocpath.clean(projectdoc.textOf(d, projectdoc.item(d, files, k))), mut out) }
+            once(projectdoc.getText(d, json, "camera"), mut out)
+            once(projectdoc.getText(d, json, "manifest"), mut out)
+        }
+    }
+}
+
+fn pinFiles(d: vector, pins: u64, mut out: stringVector) {
+    for i in 0..projectdoc.count(d, pins) { once(projectdoc.getText(d, projectdoc.valueOf(d, pins, i), "path"), mut out) }
+}
+
+// Every file behind a checked project, from its summary.
+fn dependencies(d: vector, summary: u64, mut out: stringVector) {
+    mediaFiles(d, projectdoc.get(d, summary, "media"), mut out)
+    children = projectdoc.get(d, summary, "children")
+    for i in 0..projectdoc.count(d, children) {
+        child = projectdoc.item(d, children, i)
+        once(projectdoc.getText(d, child, "path"), mut out)
+        mediaFiles(d, projectdoc.get(d, child, "media"), mut out)
+        pinFiles(d, projectdoc.get(d, child, "pins"), mut out)
+    }
+}
+
+fn sequenceFiles(d: vector, v: u64, base: string, mut out: stringVector) {
+    files = projectdoc.get(d, v, "files")
+    if projectdoc.isList(d, files) {
+        for i in 0..projectdoc.count(d, files) {
+            name = projectdoc.textOf(d, projectdoc.item(d, files, i))
+            if name != "" { once(projectdocvalid.joined(base, name), mut out) }
+        }
+    }
+    manifest = projectdoc.getText(d, v, "manifest")
+    if manifest != "" { once(projectdocvalid.joined(base, manifest), mut out) }
+    camera = projectdoc.getText(d, v, "camera")
+    if camera != "" { once(projectdocvalid.joined(base, camera), mut out) }
+    pattern = projectdoc.get(d, v, "pattern")
+    count = projectdoc.getInt(d, v, "count", 0)
+    if projectdoc.isText(d, pattern) && projectdoc.isInt(d, projectdoc.get(d, v, "count")) && count > 0 && count <= MOST_FRAMES {
+        spec = projectdoc.textOf(d, pattern)
+        slot = slotOf(spec, "frame")
+        if slot.ok {
+            for i in 0..u64(count) { push(mut out, projectdocvalid.joined(base, frameName(spec, slot.value, projectdoc.getInt(d, v, "frame_origin", 0) + i64(i)))) }
+        }
+    }
+}
+
+// The files a document names itself, read without opening any media.
+fn authoredPaths(mut d: vector, doc: u64, base: string, child: bool, mut out: stringVector) -> Result<bool> {
+    media = projectdoc.get(d, doc, "media")
+    if projectdoc.isMap(d, media) {
+        for i in 0..projectdoc.count(d, media) {
+            v = projectdoc.valueOf(d, media, i)
+            font = projectdocvalid.fontFile(d, v)
+            if projectdoc.isText(d, v) {
+                once(projectdocpath.real(projectdocpath.joined(base, projectdoc.textOf(d, v)))?, mut out)
+            } else if font != "" {
+                once(projectdocpath.real(projectdocpath.joined(base, font))?, mut out)
+            } else if projectdoc.isMap(d, v) && projectdoc.typeIs(d, v, "stream_plate") {
+                once(projectdocpath.real(projectdocpath.joined(base, projectdoc.getText(d, v, "blend")))?, mut out)
+            } else if isSequence(d, v) {
+                sequenceFiles(d, v, base, mut out)
+            } else if projectdocvalid.isComp(d, v) && projectdoc.isText(d, projectdoc.get(d, v, "path")) {
+                path = projectdocpath.real(projectdocpath.joined(base, projectdoc.getText(d, v, "path")))?
+                once(path, mut out)
+                if !child && host.exists(path) {
+                    about = mediafolder.infoOf(path)?
+                    projectdoc.require(about.size <= projectdocvalid.COMP_BYTES, "media", "child project exceeds 16 MiB")?
+                    old = read(mut d, path)?
+                    fits = projectdoc.isMap(d, old) && projectdoc.isMap(d, projectdoc.get(d, old, "media")) && projectdoc.isList(d, projectdoc.get(d, old, "clips"))
+                    projectdoc.require(fits, "media", "expected a child project")?
+                    authoredPaths(mut d, old, projectdocpath.parent(path), true, mut out)?
+                }
+            }
+        }
+    }
+    clips = projectdoc.get(d, doc, "clips")
+    if projectdoc.isList(d, clips) {
+        for i in 0..projectdoc.count(d, clips) {
+            pin = projectdoc.get(d, projectdoc.item(d, clips, i), "pin")
+            if projectdoc.truthy(d, pin) && projectdoc.isText(d, projectdoc.get(d, pin, "path")) {
+                once(projectdocpath.real(projectdocpath.joined(base, projectdoc.getText(d, pin, "path")))?, mut out)
+            }
+        }
+    }
+    return success(true)
+}
+
+// ---- writing ----
+
+fn occupied() -> string {
+    return projectdoc.trouble("exists", "out", "use another output or pass --replace explicitly", "")
+}
+
+fn guarded(out: string) -> string {
+    return projectdoc.trouble("protected_output", "out", "refusing to replace an input or symlink: " + out, "")
+}
+
+// A new private folder beside an output, for a file that is not finished.
+fn stageName(parent: mediafolder.Folder, folder: string, out: string) -> Result {
+    seed = projectdocpath.cut(projectdoc.sha256(out), 0, 12)
+    for i in 0..1000 {
+        name = ".motion-" + text(host.process()) + "-" + seed + "-" + text(i)
+        done = mediafolder.make(parent, name)
+        if done.ok {
+            projectdocpath.setMode(projectdocpath.joined(folder, name), "700")
+            return success(name)
+        }
+        if mediafolder.trouble(done.error) != mediafolder.Trouble.Exists { return failure(projectdoc.broken("cannot create temporary directory in " + folder)) }
+    }
+    return failure(projectdoc.broken("cannot create temporary directory in " + folder))
+}
+
+// Writes the document to `out`, a path from the root. `inputs` are files that must not be
+// replaced, next to those in `summary` (or NONE). With a path in `guard`, the project there
+// must still be at `revision` when the file appears.
+fn save(mut d: vector, doc: u64, out: string, summary: u64, replace: bool, guard: string, revision: string, inputs: stringVector) -> Result<bool> {
+    protected = stringVector()
+    if summary != projectdoc.NONE { dependencies(d, summary, mut protected) }
+    for p in inputs { push(mut protected, p) }
+    if projectdocpath.isLink(out) { return failure(guarded(out)) }
+    there = projectdocpath.isThere(out)
+    path = projectdocpath.realOr(out)
+    for p in protected {
+        if p == path || p == out { return failure(guarded(out)) }
+        if there { if projectdocpath.sameFile(out, p) { return failure(guarded(out)) } }
+    }
+    if !replace && there { return failure(occupied()) }
+    parent = projectdocpath.parent(out)
+    if host.hostMakeDir(parent) == 0 { return failure(projectdoc.broken("cannot create output directory: " + parent)) }
+    folder = projectdocpath.real(parent)?
+    words = projectdoc.pretty(d, doc)?
+    data = projectdocpath.buffer(words + "\n")
+    way = mediafolder.open(folder)
+    if !way.ok { return failure(projectdoc.broken("cannot lock output directory: " + parent)) }
+    outside = way.value
+    made = stageName(outside, folder, out)
+    if !made.ok {
+        mediafolder.close(outside)
+        return failure(made.error)
+    }
+    done = staged(mut d, outside, folder, made.value, projectdocpath.lastName(out), data, replace, guard, revision)
+    gone = mediafolder.dropFolder(outside, made.value)
+    mediafolder.close(outside)
+    return done
+}
+
+fn staged(mut d: vector, outside: mediafolder.Folder, folder: string, stage: string, name: string, data: u8[], replace: bool, guard: string, revision: string) -> Result<bool> {
+    temporary = "output" + projectdocpath.suffix(name)
+    path = projectdocpath.joined(projectdocpath.joined(folder, stage), temporary)
+    way = mediafolder.inside(outside, stage)
+    if !way.ok { return failure(projectdoc.broken("cannot write temporary output: " + path)) }
+    inside = way.value
+    done = published(mut d, outside, inside, folder, temporary, path, name, data, replace, guard, revision)
+    if !done.ok { gone = mediafolder.drop(inside, temporary) }
+    mediafolder.close(inside)
+    return done
+}
+
+fn published(mut d: vector, outside: mediafolder.Folder, inside: mediafolder.Folder, folder: string, temporary: string, path: string, name: string, data: u8[], replace: bool, guard: string, revision: string) -> Result<bool> {
+    out = projectdocpath.joined(folder, name)
+    wrote = mediafolder.write(inside, temporary, data)
+    if !wrote.ok { return failure(projectdoc.broken("cannot write temporary output: " + path)) }
+    // A new file is private; a replaced one keeps who may read it.
+    bits = "600"
+    old = mediafolder.info(outside, name)
+    if replace && old.ok {
+        entry = old.value
+        if entry.kind == mediafolder.Kind.File { bits = projectdocpath.octal(entry.mode) }
+    }
+    if !projectdocpath.setMode(path, bits) { return failure(projectdoc.broken("cannot preserve output permissions: " + out)) }
+    if guard != "" { checkBase(d, read(mut d, guard)?, revision)? }
+    if replace {
+        if !host.rename(path, out) { return failure(projectdoc.broken("cannot replace output: " + out)) }
+        return success(true)
+    }
+    placed = mediafolder.place(inside, temporary, outside, name)
+    if placed.ok { return success(true) }
+    if mediafolder.trouble(placed.error) == mediafolder.Trouble.Exists { return failure(occupied()) }
+    return failure(projectdoc.broken("cannot create output: " + out))
+}
+
+// ---- replies ----
+
+// What every command says about the project it leaves: revision, frames, rate, size, clips
+// and markers.
+fn state(mut d: vector, doc: u64, mut reply: vector) -> Result<bool> {
+    projectdoc.addText(mut d, mut reply, "revision", projectdoc.revision(d, doc)?)
+    projectdoc.addInt(mut d, mut reply, "frames", projectdoccheck.extent(d, doc))
+    projectdoc.add(mut d, mut reply, "rate", projectdoc.get(d, doc, "rate"))
+    projectdoc.add(mut d, mut reply, "size", projectdoc.get(d, doc, "size"))
+    projectdoc.addInt(mut d, mut reply, "clips", i64(projectdoc.count(d, projectdoc.get(d, doc, "clips"))))
+    names = stringVector()
+    frames = vector()
+    projectdoccheck.markerFrames(d, doc, mut names, mut frames)?
+    pairs = vector()
+    for i in 0..names.len { projectdoc.addInt(mut d, mut pairs, names[i], i64(frames[i])) }
+    projectdoc.add(mut d, mut reply, "markers", projectdoc.made(mut d, pairs))
+    return success(true)
+}
+
+// The same with "ok" in front and the resolved glow, as `inspect` starts.
+fn about(mut d: vector, doc: u64) -> Result<u64> {
+    reply = vector()
+    projectdoc.add(mut d, mut reply, "ok", projectdoc.TRUE)
+    state(mut d, doc, mut reply)?
+    glow = projectdoc.get(d, doc, "optical_glow")
+    if glow != projectdoc.NONE { projectdoc.add(mut d, mut reply, "optical_glow", projectdoccheck.opticalGlow(mut d, glow)?) }
+    return success(projectdoc.made(mut d, reply))
+}
+
+// The one line a command prints. `reply` is a map of what it found.
+fn answer(mut d: vector, reply: u64) -> Result {
+    first = vector()
+    projectdoc.add(mut d, mut first, "ok", projectdoc.TRUE)
+    return projectdoc.encode(d, projectdoc.merged(mut d, projectdoc.made(mut d, first), reply))
+}
+
+// ---- a new project ----
+
+// How `start` lays out its clips. `still` is how many frames a picture stays, or -1 for three
+// seconds; `onlyMedia` leaves the timeline empty; `pictureClock` counts pictures instead of
+// time; `tail` keeps a last picture that ends inside a frame.
+struct Start {
+    replace: bool
+    rate: string
+    width: i64
+    height: i64
+    still: i64
+    onlyMedia: bool
+    pictureClock: bool
+    tail: bool
+}
+
+fn overflow(what: string) -> string {
+    return projectdoc.broken(what + " overflow")
+}
+
+fn covered(mut d: vector, info: u64, path: string, rate: linalg.Ratio, how: Start, look: scoped fn(mut vector, projectdocvalid.Ask, u64, string, string, string) -> Result<u64>) -> Result<i64> {
+    video = projectdoc.getFlag(d, info, "video", false)
+    if projectdoc.getFlag(d, info, "still", false) {
+        if how.still > 0 { return success(how.still) }
+        three = linalg.ratioProduct(projectdoccheck.whole(3), rate)
+        if !three.ok { return failure(overflow("still duration")) }
+        return success(linalg.ratioRound(three.value))
+    }
+    comp = projectdoc.getFlag(d, info, "is_comp", false)
+    if !comp && how.pictureClock && video { return success(projectdoc.whole(d, look(mut d, projectdocvalid.Ask.Pictures, info, "", "", path)?, 0)) }
+    if !comp && how.tail && video {
+        pack = vector()
+        projectdoc.add(mut d, mut pack, "media", info)
+        projectdoc.addText(mut d, mut pack, "rate", linalg.ratioText(rate))
+        more = look(mut d, projectdocvalid.Ask.Tail, projectdoc.made(mut d, pack), "", "", path)?
+        if more != projectdoc.NONE { return success(projectdoc.whole(d, more, 0)) }
+    }
+    seconds = linalg.parseRatio(projectdoc.getText(d, info, "seconds"))
+    if !seconds.ok { return failure(projectdoc.broken("invalid media duration")) }
+    if comp {
+        // A comp picture is found in whole nanoseconds, so its length is too.
+        ticks = linalg.ratioProduct(seconds.value, projectdoccheck.whole(1000000000))
+        if !ticks.ok { return failure(overflow("comp duration")) }
+        cut = linalg.ratioProduct(projectdoccheck.whole(linalg.ratioTrunc(ticks.value)), rate)
+        if !cut.ok { return failure(overflow("comp duration")) }
+        frames = linalg.ratioQuotient(cut.value, projectdoccheck.whole(1000000000))
+        if !frames.ok { return failure(overflow("comp duration")) }
+        return success(linalg.ratioCeil(frames.value))
+    }
+    whole = linalg.ratioProduct(seconds.value, rate)
+    if !whole.ok { return failure(overflow("media duration")) }
+    return success(linalg.ratioFloor(whole.value))
+}
+
+fn probed(mut d: vector, path: string, mut children: vector, look: scoped fn(mut vector, projectdocvalid.Ask, u64, string, string, string) -> Result<u64>) -> Result<u64> {
+    named = projectdoc.words(mut d, path)
+    if !projectdocvalid.endsWith(projectdocvalid.lower(path), ".json") { return look(mut d, projectdocvalid.Ask.File, named, path, "", path) }
+    about = mediafolder.infoOf(path)
+    if about.ok && host.exists(path) {
+        entry = about.value
+        if entry.size <= projectdocvalid.COMP_BYTES {
+            doc = read(mut d, path)?
+            if projectdoc.is(d, projectdoc.get(d, doc, "schema"), "motion.take/1") { return failure(projectdoc.delegate("live take source")) }
+        }
+    }
+    pairs = vector()
+    projectdoc.addText(mut d, mut pairs, "type", "comp")
+    projectdoc.add(mut d, mut pairs, "path", named)
+    return projectdocvalid.comp(mut d, path, projectdoc.made(mut d, pairs), "", path, mut children, look)
+}
+
+// Lays files end to end in a new project at `outRaw` and answers with the reply of `init`.
+// `look` opens media, see projectdocvalid.
+fn start(mut d: vector, inputs: stringVector, outRaw: string, how: Start, look: scoped fn(mut vector, projectdocvalid.Ask, u64, string, string, string) -> Result<u64>) -> Result<u64> {
+    out = outputPath(outRaw)
+    if inputs.len == 1 {
+        source = projectdocpath.real(inputs[0])?
+        if projectdocvalid.lower(projectdocpath.suffix(source)) == ".json" && source != out && host.exists(source) {
+            take = read(mut d, source)
+            if take.ok {
+                if projectdoc.is(d, projectdoc.get(d, take.value, "schema"), "plate.take/1") { return failure(projectdoc.delegate("a plate take needs the media package")) }
+            }
+        }
+    }
+    rate = projectdoccheck.ratioText(how.rate, "rate", projectdoccheck.whole(1), projectdoccheck.whole(240))?
+    projectdoc.require(how.still == -1 || how.still >= 1 && how.still <= projectdoc.MAX_FRAME, "still-frames", "expected a positive duration in frames")?
+    sources = stringVector()
+    comps = stringVector()
+    for name in inputs {
+        path = projectdocpath.real(name)?
+        push(mut sources, path)
+        if projectdocvalid.lower(projectdocpath.suffix(path)) == ".json" { once(path, mut comps) }
+    }
+    projectdoc.require(comps.len <= 4, "input", "use at most four distinct child projects")?
+    known = dict()
+    children = vector()
+    media = vector()
+    clips = vector()
+    at = i64(0)
+    for i in 0..sources.len {
+        path = sources[i]
+        info = known[path]
+        if info == 0 {
+            info = probed(mut d, path, mut children, look)?
+            known[path] = info
+        }
+        name = "src" + text(i + 1)
+        link = projectdocpath.portable(path, out)
+        comp = projectdoc.getFlag(d, info, "is_comp", false)
+        if comp {
+            source = vector()
+            projectdoc.addText(mut d, mut source, "type", "comp")
+            projectdoc.addText(mut d, mut source, "path", link)
+            projectdoc.add(mut d, mut media, name, projectdoc.made(mut d, source))
+        } else {
+            projectdoc.addText(mut d, mut media, name, link)
+        }
+        if !how.onlyMedia && !projectdoc.getFlag(d, info, "is_lut", false) {
+            count = covered(mut d, info, path, rate, how, look)?
+            projectdoc.require(count != 0, path, "source shorter than one project frame")?
+            clip = vector()
+            projectdoc.addText(mut d, mut clip, "id", "clip" + text(i + 1))
+            projectdoc.addText(mut d, mut clip, "src", name)
+            projectdoc.addInt(mut d, mut clip, "track", 0)
+            projectdoc.addInt(mut d, mut clip, "at", at)
+            projectdoc.addInt(mut d, mut clip, "in", 0)
+            projectdoc.addInt(mut d, mut clip, "duration", count)
+            if comp { projectdoc.add(mut d, mut clip, "audio", projectdoc.FALSE) }
+            moving = projectdoc.getFlag(d, info, "video", false) && !projectdoc.getFlag(d, info, "still", false)
+            if !comp && how.pictureClock && moving { projectdoc.addText(mut d, mut clip, "clock", "pictures") }
+            push(mut clips, projectdoc.made(mut d, clip))
+            at = at + count
+        }
+    }
+    size = vector()
+    push(mut size, projectdoc.int(mut d, how.width))
+    push(mut size, projectdoc.int(mut d, how.height))
+    whole = vector()
+    projectdoc.addInt(mut d, mut whole, "version", 1)
+    projectdoc.add(mut d, mut whole, "size", projectdoc.listed(mut d, size))
+    projectdoc.addText(mut d, mut whole, "rate", how.rate)
+    projectdoc.add(mut d, mut whole, "media", projectdoc.made(mut d, media))
+    projectdoc.add(mut d, mut whole, "clips", projectdoc.listed(mut d, clips))
+    doc = projectdoc.made(mut d, whole)
+    summary = projectdocvalid.check(mut d, doc, projectdocpath.parent(out), look)?
+    save(mut d, doc, out, summary, how.replace, "", "", sources)?
+    reply = vector()
+    state(mut d, doc, mut reply)?
+    projectdoc.addText(mut d, mut reply, "out", out)
+    projectdoc.add(mut d, mut reply, "project", doc)
+    return success(projectdoc.made(mut d, reply))
+}

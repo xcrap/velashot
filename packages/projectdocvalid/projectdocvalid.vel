@@ -1,0 +1,1139 @@
+import scan
+import host
+import linalg
+import projectdoc
+import projectdoccheck
+import projectdocfx
+import projectdocgen
+import projectdocpath
+import projectdocramp
+
+// Checks a whole project and gathers what its media are.
+//
+// `check` answers with a node of the same tree the document lives in, the summary:
+//
+//   { rate, width, height,          the canvas; rate as text, "30000/1001"
+//     media: [record, ...],         generators, comps and sequences first, then files
+//     children: [child, ...],       each distinct child project once
+//     pins: { clip id: pin },       tracking pins, packed
+//     needs_layout }                some text has to be laid out before drawing
+//
+// A media record has: id, video, audio, still, is_generator, is_comp, is_lut, width,
+// height, rotation, frames (null when unknown), rate, seconds, path, sha256, font_sha256,
+// needs_layout, sar_num, sar_den, and json: what the manifest later says about it.
+// A child has: path, doc, media, rate, width, height, pins.
+//
+// The validator never opens a media file by itself. It asks through a callback, so that
+// the package that reads media stays apart from the package that knows the document:
+//
+//   look(mut d, what, v, id, base, field) -> Result<u64>
+
+enum Ask {
+    // v: the path as authored. Gives a media record for a file.
+    File
+    // v: the source object. Each gives a media record.
+    Take
+    Plate
+    Sequence
+    // v: a text source with its own font. Gives {font, sha256}.
+    Face
+    // v: the pin object. Gives the pin, packed.
+    Pin
+    // v: {doc, media, pins}. Gives the pins, bound to the pictures they follow.
+    Bind
+    // v: a media record. Gives how many pictures a movie has, as a number.
+    Pictures
+    // v: {clip, media, rate}. The project samples that a movie whose last picture ends
+    // inside a frame still covers, or NONE when it ends on a frame.
+    Tail
+}
+
+const COMP_BYTES = 16777216
+const MAX_GROUPS = 4096
+const MAX_DEPTH = 64
+const CLIP_KEYS = "id src at in duration track"
+const CLIP_OPTIONS = "clock speed ramp audio video audio_offset_samples gain_db fade_in fade_out opacity rect fit fit_align effects transform blend pin parent matte matte_visible curve_handles"
+const GROUP_KEYS = "parent transform isolate blend shutter"
+const EVENT_KEYS = "sub_frame_ppm sample_offset tags world_pos_mm uv_ppm intensity_ppm meta"
+
+// ---- paths ----
+
+// Collapses ".", ".." and repeated slashes, as POSIX does. Does not follow links.
+fn normal(path: string) -> string {
+    if path == "" { return "." }
+    lead = ""
+    if path[0] == '/' { lead = "/" }
+    if path.len >= 2 && path[0] == '/' && path[1] == '/' && (path.len == 2 || path[2] != '/') { lead = "//" }
+    parts = stringVector()
+    at = 0
+    while at <= path.len {
+        end = at
+        while end < path.len && path[end] != '/' { end = end + 1 }
+        r = slice(path, at, end)
+        part = r.value
+        if part == ".." && parts.len > 0 && parts[parts.len - 1] != ".." {
+            pop(mut parts)
+        } else if part != "" && part != "." && (part != ".." || lead == "") {
+            push(mut parts, part)
+        }
+        at = end + 1
+    }
+    b = byteVector()
+    push(mut b, lead)
+    for i in 0..parts.len {
+        if i > 0 { push(mut b, '/') }
+        push(mut b, parts[i])
+    }
+    if b.len == 0 { return "." }
+    return projectdoc.asString(b)
+}
+
+// The file a project in the folder `base` means, without links when it is there.
+fn joined(base: string, path: string) -> string {
+    whole = projectdocpath.joined(base, path)
+    way = projectdocpath.real(whole)
+    if way.ok { return way.value }
+    return normal(whole)
+}
+
+fn folderOf(path: string) -> string {
+    cut = 0
+    for i in 0..path.len { if path[i] == '/' { cut = i + 1 } }
+    if cut == 0 { return "." }
+    if cut == 1 { return "/" }
+    r = slice(path, 0, cut - 1)
+    return r.value
+}
+
+fn isComp(d: vector, v: u64) -> bool {
+    return projectdoc.isMap(d, v) && projectdoc.typeIs(d, v, "comp")
+}
+
+fn lower(s: string) -> string {
+    b = byteVector()
+    for c in s { if c >= 'A' && c <= 'Z' { push(mut b, c + 32) } else { push(mut b, c) } }
+    return projectdoc.asString(b)
+}
+
+fn endsWith(s: string, end: string) -> bool {
+    if s.len < end.len { return false }
+    return projectdoc.starts(s, s.len - end.len, end)
+}
+
+// The font file a text source names, or "" for an installed or built-in face.
+fn fontFile(d: vector, v: u64) -> string {
+    if !projectdoc.isMap(d, v) || !projectdoc.typeIs(d, v, "text") { return "" }
+    name = projectdoc.getText(d, v, "font")
+    small = lower(name)
+    if endsWith(small, ".ttf") || endsWith(small, ".otf") { return name }
+    return ""
+}
+
+// ---- media records ----
+
+// A media record. `json` is the part that goes to the manifest; the picture size, frames,
+// rate and the rest are read from it.
+fn record(mut d: vector, id: string, json: u64, path: string) -> u64 {
+    out = vector()
+    projectdoc.addText(mut d, mut out, "id", id)
+    projectdoc.add(mut d, mut out, "video", projectdoc.flag(projectdoc.truthy(d, projectdoc.get(d, json, "video"))))
+    projectdoc.add(mut d, mut out, "audio", projectdoc.flag(projectdoc.truthy(d, projectdoc.get(d, json, "audio"))))
+    projectdoc.add(mut d, mut out, "still", projectdoc.flag(projectdoc.truthy(d, projectdoc.get(d, json, "still"))))
+    projectdoc.add(mut d, mut out, "is_generator", projectdoc.flag(projectdoc.has(d, json, "generator")))
+    projectdoc.add(mut d, mut out, "is_comp", projectdoc.flag(projectdoc.has(d, json, "comp")))
+    projectdoc.add(mut d, mut out, "is_lut", projectdoc.flag(projectdoc.has(d, json, "lut")))
+    projectdoc.addInt(mut d, mut out, "width", projectdoc.getInt(d, json, "width", 0))
+    projectdoc.addInt(mut d, mut out, "height", projectdoc.getInt(d, json, "height", 0))
+    projectdoc.addInt(mut d, mut out, "rotation", projectdoc.getInt(d, json, "rotation", 0))
+    frames = projectdoc.get(d, json, "frames")
+    if !projectdoc.isWhole(d, frames) { frames = projectdoc.NULL }
+    projectdoc.add(mut d, mut out, "frames", frames)
+    projectdoc.addText(mut d, mut out, "rate", projectdoc.getText(d, json, "rate"))
+    projectdoc.addText(mut d, mut out, "seconds", projectdoc.getText(d, json, "seconds"))
+    projectdoc.addText(mut d, mut out, "path", path)
+    projectdoc.addText(mut d, mut out, "sha256", projectdoc.getText(d, json, "sha256"))
+    projectdoc.addText(mut d, mut out, "font_sha256", "")
+    projectdoc.add(mut d, mut out, "needs_layout", projectdoc.FALSE)
+    projectdoc.addInt(mut d, mut out, "sar_num", projectdoc.getInt(d, json, "sar_num", 1))
+    projectdoc.addInt(mut d, mut out, "sar_den", projectdoc.getInt(d, json, "sar_den", 1))
+    projectdoc.add(mut d, mut out, "json", json)
+    return projectdoc.made(mut d, out)
+}
+
+fn shape(d: vector, media: u64) -> projectdoccheck.Shape {
+    return projectdoccheck.Shape(projectdoc.getInt(d, media, "width", 0), projectdoc.getInt(d, media, "height", 0), projectdoc.getInt(d, media, "rotation", 0), projectdoc.getInt(d, media, "sar_num", 1), projectdoc.getInt(d, media, "sar_den", 1))
+}
+
+// The record of a media ID in a summary or a child, or NONE.
+fn mediaOf(d: vector, summary: u64, id: string) -> u64 {
+    list = projectdoc.get(d, summary, "media")
+    row = projectdoc.rowWith(d, list, "id", id)
+    if row >= projectdoc.count(d, list) { return projectdoc.NONE }
+    return projectdoc.item(d, list, row)
+}
+
+fn childOf(d: vector, summary: u64, path: string) -> u64 {
+    list = projectdoc.get(d, summary, "children")
+    row = projectdoc.rowWith(d, list, "path", path)
+    if row >= projectdoc.count(d, list) { return projectdoc.NONE }
+    return projectdoc.item(d, list, row)
+}
+
+fn pinOf(d: vector, summary: u64, clip: string) -> u64 {
+    return projectdoc.get(d, projectdoc.get(d, summary, "pins"), clip)
+}
+
+fn width(d: vector, summary: u64) -> i64 {
+    return projectdoc.getInt(d, summary, "width", 0)
+}
+
+fn height(d: vector, summary: u64) -> i64 {
+    return projectdoc.getInt(d, summary, "height", 0)
+}
+
+// Answers for a project whose files cannot be opened: every file is a movie of a day with
+// a sound stream, every font is the one that was asked for, and takes, plates and
+// sequences are refused. Enough to check the document itself.
+fn unseen(mut d: vector, what: Ask, v: u64, id: string, base: string, field: string) -> Result<u64> {
+    if what == Ask.File {
+        name = projectdoc.textOf(d, v)
+        out = vector()
+        small = lower(name)
+        if endsWith(small, ".cube") {
+            projectdoc.addText(mut d, mut out, "lut", joined(base, name))
+        } else {
+            still = endsWith(small, ".png") || endsWith(small, ".jpg") || endsWith(small, ".jpeg")
+            projectdoc.addText(mut d, mut out, "path", joined(base, name))
+            projectdoc.add(mut d, mut out, "video", projectdoc.TRUE)
+            projectdoc.add(mut d, mut out, "audio", projectdoc.flag(!still))
+            projectdoc.add(mut d, mut out, "still", projectdoc.flag(still))
+            projectdoc.addInt(mut d, mut out, "width", 1920)
+            projectdoc.addInt(mut d, mut out, "height", 1080)
+            projectdoc.addText(mut d, mut out, "seconds", "86400")
+        }
+        json = projectdoc.made(mut d, out)
+        return success(record(mut d, id, json, joined(base, name)))
+    }
+    if what == Ask.Bind { return success(projectdoc.get(d, v, "pins")) }
+    if what == Ask.Tail { return success(projectdoc.NONE) }
+    if what == Ask.Face {
+        face = vector()
+        projectdoc.addText(mut d, mut face, "postscript", projectdoc.getText(d, v, "font"))
+        font = projectdoc.made(mut d, face)
+        out = vector()
+        projectdoc.add(mut d, mut out, "font", font)
+        projectdoc.addText(mut d, mut out, "sha256", projectdoc.getText(d, v, "font_sha256"))
+        return success(projectdoc.made(mut d, out))
+    }
+    if what == Ask.Pin {
+        projectdocfx.pinClock(d, v, field)?
+        return success(v)
+    }
+    return failure(projectdoc.delegate(field + ": this source needs a media reader"))
+}
+
+// ---- child projects, from project/media/probe.blood ----
+
+fn overflow(what: string) -> string {
+    return projectdoc.broken(what + " overflow")
+}
+
+// The frame of a child project that shows at a time: the latest whose start in whole
+// nanoseconds is not after it.
+fn compPicture(rate: string, seconds: linalg.Ratio) -> Result<i64> {
+    r = linalg.parseRatio(rate)
+    if !r.ok { return failure(projectdoc.broken("invalid child comp rate")) }
+    fps = r.value
+    t = linalg.ratioProduct(seconds, projectdoccheck.whole(1000000000))
+    if !t.ok { return failure(overflow("comp timestamp")) }
+    ns = linalg.ratioTrunc(t.value)
+    if ns >= 0 {
+        w = linalg.wideProduct(u64(ns) + 1, u64(fps.top))
+        if w.low == 0 { w.high = w.high - 1 }
+        w.low = w.low - 1
+        q = linalg.wideDivide(w, 1000000000 * u64(fps.bottom))
+        if q.over || q.quotient >= 9223372036854775808 { return failure(overflow("comp frame index")) }
+        return success(i64(q.quotient))
+    }
+    below = linalg.ratioProduct(projectdoccheck.whole(ns + 1), fps)
+    if !below.ok { return failure(overflow("comp frame index")) }
+    b = below.value
+    q = linalg.ratio(b.top - 1, b.bottom * 1000000000)
+    if !q.ok { return failure(overflow("comp frame index")) }
+    return success(linalg.ratioFloor(q.value))
+}
+
+fn comp(mut d: vector, id: string, v: u64, base: string, field: string, mut children: vector, look: scoped fn(mut vector, Ask, u64, string, string, string) -> Result<u64>) -> Result<u64> {
+    projectdoccheck.fields(d, v, field, "type path", "")?
+    named = projectdoc.get(d, v, "path")
+    name = projectdoc.textOf(d, named)
+    projectdoc.require(projectdoc.isText(d, named) && projectdocgen.nonblank(name) && !projectdocgen.hasNul(d, named), field + ".path", "expected a child JSON path")?
+    path = joined(base, name)
+    for c in children {
+        if projectdoc.is(d, projectdoc.get(d, c, "path"), path) {
+            known = projectdoc.get(d, c, "record")
+            renamed = projectdoc.words(mut d, id)
+            return success(projectdoc.with(mut d, known, "id", renamed))
+        }
+    }
+    projectdoc.require(children.len < 4, field, "use at most four distinct child projects")?
+    projectdoc.require(host.exists(path), field, "expected a child project: " + path)?
+    data = host.read(path)
+    projectdoc.require(data.len <= COMP_BYTES, field, "child project exceeds 16 MiB")?
+    words = scan.asText(data)
+    if !words.ok { return failure(projectdoc.trouble("invalid_comp", field, path + ": invalid UTF-8", "")) }
+    parsed = projectdoc.parse(mut d, words.value)
+    if !parsed.ok { return failure(inside(parsed.error, field, path)) }
+    doc = parsed.value
+    checked = validate(mut d, doc, folderOf(path), true, look)
+    if !checked.ok { return failure(inside(checked.error, field, path)) }
+    val = checked.value
+    w = width(d, val)
+    h = height(d, val)
+    frames = projectdoccheck.extent(d, doc)
+    projectdoc.require(w * h <= projectdoccheck.FOUR_K, field, "child canvas exceeds the 4K pixel budget")?
+    seen = false
+    if frames > 0 {
+        clips = projectdoc.get(d, doc, "clips")
+        for i in 0..projectdoc.count(d, clips) {
+            if !seen {
+                c = projectdoc.item(d, clips, i)
+                if projectdoc.getFlag(d, c, "video", true) { seen = projectdoc.getFlag(d, mediaOf(d, val, projectdoc.getText(d, c, "src")), "video", false) }
+            }
+        }
+    }
+    projectdoc.require(seen, field, "child project needs a visual clip")?
+    projectdoc.require(!projectdoc.has(d, doc, "optical_glow"), field, "child project must use the Metal renderer")?
+    rate = projectdoccheck.rateOf(d, doc)?
+    seconds = linalg.ratioQuotient(projectdoccheck.whole(frames), rate)
+    if !seconds.ok { return failure(overflow("child comp duration")) }
+    out = vector()
+    projectdoc.addText(mut d, mut out, "comp", path)
+    projectdoc.add(mut d, mut out, "video", projectdoc.TRUE)
+    projectdoc.add(mut d, mut out, "audio", projectdoc.FALSE)
+    projectdoc.add(mut d, mut out, "alpha_capable", projectdoc.TRUE)
+    projectdoc.addInt(mut d, mut out, "rotation", 0)
+    projectdoc.addInt(mut d, mut out, "width", w)
+    projectdoc.addInt(mut d, mut out, "height", h)
+    projectdoc.addInt(mut d, mut out, "frames", frames)
+    projectdoc.addText(mut d, mut out, "rate", projectdoc.getText(d, doc, "rate"))
+    projectdoc.addText(mut d, mut out, "seconds", linalg.ratioText(seconds.value))
+    projectdoc.addText(mut d, mut out, "sha256", host.sha256(data))
+    json = projectdoc.made(mut d, out)
+    info = record(mut d, id, json, path)
+    info = projectdoc.with(mut d, info, "needs_layout", projectdoc.get(d, val, "needs_layout"))
+    child = vector()
+    projectdoc.addText(mut d, mut child, "path", path)
+    projectdoc.add(mut d, mut child, "doc", doc)
+    projectdoc.addFrom(mut d, mut child, val, "media")
+    projectdoc.addFrom(mut d, mut child, val, "rate")
+    projectdoc.addFrom(mut d, mut child, val, "width")
+    projectdoc.addFrom(mut d, mut child, val, "height")
+    projectdoc.addFrom(mut d, mut child, val, "pins")
+    projectdoc.add(mut d, mut child, "record", info)
+    push(mut children, projectdoc.made(mut d, child))
+    return success(info)
+}
+
+// An error of a child project, told as an error of the media entry that names it.
+fn inside(error: string, field: string, path: string) -> string {
+    p = projectdoc.problem(error)
+    if p.code == "not_implemented" { return error }
+    return projectdoc.trouble("invalid_comp", field, path + ": " + p.message, "")
+}
+
+// How a child project's frames fall on whole nanoseconds, from project/doc/comps_nest.blood.
+fn compTiming(mut d: vector, source: u64) -> Result<u64> {
+    r = linalg.parseRatio(projectdoc.getText(d, source, "rate"))
+    if !r.ok { return failure(projectdoc.broken("invalid child comp rate")) }
+    if !projectdoc.isWhole(d, projectdoc.get(d, source, "frames")) { return failure(projectdoc.broken("child comp timing requires a frame count")) }
+    count = projectdoc.getInt(d, source, "frames", 0)
+    step = linalg.ratioQuotient(projectdoccheck.whole(1000000000), r.value)
+    if !step.ok { return failure(overflow("comp timing")) }
+    end = linalg.ratioProduct(step.value, projectdoccheck.whole(count))
+    if !end.ok { return failure(overflow("comp timing")) }
+    length = linalg.ratioTrunc(end.value)
+    shortest = linalg.ratioTrunc(step.value)
+    longest = shortest
+    if length > shortest * count { longest = shortest + 1 }
+    out = vector()
+    projectdoc.addInt(mut d, mut out, "count", count)
+    projectdoc.addInt(mut d, mut out, "duration_ns", length)
+    projectdoc.addInt(mut d, mut out, "min_duration_ns", shortest)
+    projectdoc.addInt(mut d, mut out, "max_duration_ns", longest)
+    projectdoc.add(mut d, mut out, "first_duration_change", projectdoc.NULL)
+    projectdoc.addText(mut d, mut out, "selection", "Hold the latest child frame start at or before source time. Inspect comp_frame.")
+    return success(projectdoc.made(mut d, out))
+}
+
+// ---- groups, from project/doc/groups.blood ----
+
+// Orders 0, 1, ... by their keys, equal ones as they are. The keys are signed.
+fn ranked(keys: vector, mut order: vector) {
+    clear(mut order)
+    n = keys.len
+    small = n < 1048576
+    for k in keys { if k >= 8796093022208 { small = false } }
+    if small {
+        for i in 0..n { push(mut order, keys[i] << 20 | i) }
+        sort(mut order)
+        for i in 0..n { order[i] = order[i] & 1048575 }
+        return
+    }
+    for i in 0..n {
+        push(mut order, i)
+        j = i
+        while j > 0 && i64(keys[order[j]]) < i64(keys[order[j - 1]]) {
+            t = order[j]
+            order[j] = order[j - 1]
+            order[j - 1] = t
+            j = j - 1
+        }
+    }
+}
+
+// The groups from `name` up to one that has none, or up to one in `known`, outermost first.
+fn chain(d: vector, groups: u64, name: string, field: string, known: dict, mut out: stringVector) -> Result<bool> {
+    clear(mut out)
+    seen = dict()
+    up = stringVector()
+    now = name
+    where = field
+    going = true
+    while going {
+        projectdoccheck.identifierText(now, where)?
+        g = projectdoc.get(d, groups, now)
+        projectdoc.require(g != projectdoc.NONE, where, "unknown group ID: " + now)?
+        if hasKey(known, now) {
+            going = false
+        } else {
+            projectdoc.require(!hasKey(seen, now), where, "group parent cycle through " + now)?
+            seen[now] = 1
+            push(mut up, now)
+            path = "groups." + now
+            projectdoccheck.fields(d, g, path, "", GROUP_KEYS)?
+            v = projectdoc.get(d, g, "parent")
+            if v == projectdoc.NONE {
+                going = false
+            } else {
+                where = path + ".parent"
+                now = projectdoccheck.identifier(d, v, where)?
+            }
+        }
+    }
+    for i in 0..up.len { push(mut out, up[up.len - 1 - i]) }
+    return success(true)
+}
+
+// Checks the groups and the order in which isolated ones are painted. `videos` has the
+// media IDs with a picture.
+fn layers(d: vector, doc: u64, clips: u64, w: i64, h: i64, videos: dict) -> Result<bool> {
+    names = stringVector()
+    ranks = dict()
+    return ordered(d, doc, clips, w, h, videos, mut names, mut ranks)
+}
+
+// The same, for the renderer too: `names` gets the groups, every parent before its children.
+// `ranks` gets the painting rank of each clip that is shown, when clips of an isolated group
+// and others lie between each other. It starts empty and stays so when the tracks alone give the order.
+fn ordered(d: vector, doc: u64, clips: u64, w: i64, h: i64, videos: dict, mut names: stringVector, mut ranks: dict) -> Result<bool> {
+    groups = projectdoc.get(d, doc, "groups")
+    total = 0
+    if groups != projectdoc.NONE {
+        if !projectdoc.isMap(d, groups) { return failure(projectdoc.invalid("groups", "expected a map of group IDs to groups")) }
+        total = projectdoc.count(d, groups)
+        projectdoc.require(total <= MAX_GROUPS, "groups", "expected at most 4096 groups")?
+        for i in 0..total { projectdoccheck.identifierText(projectdoc.keyOf(d, groups, i), "groups")? }
+    }
+    depths = dict()
+    clear(mut names)
+    line = stringVector()
+    places = vector()
+    if total > 0 { projectdoc.sortedFields(d, groups, mut places) }
+    for p in places {
+        start = projectdoc.keyOf(d, groups, p)
+        if !hasKey(depths, start) {
+            chain(d, groups, start, "groups", depths, mut line)?
+            for name in line {
+                depth = 1
+                parent = projectdoc.get(d, projectdoc.get(d, groups, name), "parent")
+                if projectdoc.isText(d, parent) { depth = depths[projectdoc.textOf(d, parent)] + 1 }
+                projectdoc.require(depth <= MAX_DEPTH, "groups." + name + ".parent", "expected at most 64 groups in a parent chain")?
+                depths[name] = depth
+                push(mut names, name)
+            }
+        }
+    }
+    count = projectdoc.count(d, clips)
+    for i in 0..count {
+        v = projectdoc.get(d, projectdoc.item(d, clips, i), "parent")
+        if !projectdoc.isNothing(v) {
+            path = "clips[" + text(i) + "].parent"
+            name = projectdoccheck.identifier(d, v, path)?
+            projectdoc.require(hasKey(depths, name), path, "unknown group ID: " + name)?
+        }
+    }
+    if names.len == 0 { return success(true) }
+    // `owner` maps a group to 1 + the place of the isolated group that holds it.
+    owner = dict()
+    canvas = projectdoccheck.Box(0.0, 0.0, f64(w), f64(h))
+    isolated = 0
+    for i in 0..names.len {
+        name = names[i]
+        g = projectdoc.get(d, groups, name)
+        field = "groups." + name
+        projectdoccheck.flagAt(d, g, field, "shutter", "expected a boolean", false)?
+        alone = projectdoccheck.flagAt(d, g, field, "isolate", "expected a boolean", false)?
+        parent = projectdoc.getText(d, g, "parent")
+        if alone {
+            projectdoc.require(parent == "" || !hasKey(owner, parent), field + ".isolate", "nested isolation is not supported")?
+            projectdoccheck.choiceAt(d, g, field, "blend", projectdoc.BLENDS, "use one of: " + projectdoc.BLEND_LIST, "normal")?
+            owner[name] = i + 1
+            isolated = isolated + 1
+        } else {
+            projectdoc.require(!projectdoc.has(d, g, "blend"), field + ".blend", "requires isolate:true")?
+            if parent != "" { if hasKey(owner, parent) { owner[name] = owner[parent] } }
+        }
+        t = projectdoc.get(d, g, "transform")
+        if t != projectdoc.NONE {
+            projectdocfx.transform(d, t, field + ".transform", canvas, projectdoc.MAX_FRAME)?
+            projectdoc.require(alone || !projectdoc.has(d, t, "opacity"), field + ".transform.opacity", "requires isolate:true")?
+        }
+    }
+    if isolated == 0 { return success(true) }
+    projectdoc.require(w * h <= projectdoccheck.FOUR_K, "size", "isolated canvas exceeds the 4K pixel limit (3840 x 2160)")?
+    // A matte has to stay on its side of an isolated group.
+    scope = dict()
+    for i in 0..count {
+        c = projectdoc.item(d, clips, i)
+        scope[projectdoc.getText(d, c, "id")] = owner[projectdoc.getText(d, c, "parent")] + 1
+    }
+    producers = dict()
+    for i in 0..count {
+        c = projectdoc.item(d, clips, i)
+        m = projectdoc.get(d, c, "matte")
+        if !projectdoc.isNothing(m) {
+            field = "clips[" + text(i) + "].matte.clip"
+            name = projectdoccheck.identifier(d, projectdoc.get(d, m, "clip"), field)?
+            projectdoc.require(hasKey(scope, name), field, "unknown matte clip '" + name + "'")?
+            projectdoc.require(scope[name] == scope[projectdoc.getText(d, c, "id")], field, "matte crosses an isolation boundary")?
+            producers[name] = 1
+        }
+    }
+    return paintOrder(d, clips, owner, producers, videos, names.len, mut ranks)
+}
+
+// Clips of an isolated group are drawn together, so whatever else overlaps them in time
+// has to lie wholly above or wholly below.
+fn paintOrder(d: vector, clips: u64, owner: dict, producers: dict, videos: dict, groups: u64, mut ranks: dict) -> Result<bool> {
+    keys = vector()
+    order = vector()
+    count = projectdoc.count(d, clips)
+    for i in 0..count { push(mut keys, u64(projectdoc.getInt(d, projectdoc.item(d, clips, i), "track", 0))) }
+    ranked(keys, mut order)
+    units = array(groups + count + 1)
+    many = 0
+    before = ~0
+    mixed = false
+    rows = vector()
+    starts = vector()
+    ofUnit = vector()
+    for i in order {
+        c = projectdoc.item(d, clips, i)
+        id = projectdoc.getText(d, c, "id")
+        shown = projectdoc.getFlag(d, c, "video", true) && projectdoc.getNumber(d, c, "opacity", 1.0) != 0.0 && hasKey(videos, projectdoc.getText(d, c, "src"))
+        if hasKey(producers, id) && !projectdoc.getFlag(d, c, "matte_visible", false) { shown = false }
+        if shown {
+            slot = owner[projectdoc.getText(d, c, "parent")]
+            if slot == 0 { slot = groups + 1 + i }
+            fresh = units[slot] == 0
+            if fresh {
+                many = many + 1
+                units[slot] = many
+            }
+            unit = units[slot] - 1
+            if !fresh && unit != before { mixed = true }
+            before = unit
+            push(mut rows, i)
+            push(mut ofUnit, unit)
+            push(mut starts, u64(projectdoc.getInt(d, c, "at", 0)))
+        }
+    }
+    if !mixed { return success(true) }
+    ranked(starts, mut order)
+    edges = wordMap()
+    above = vector()
+    waiting = array(many)
+    active = vector()
+    kept = vector()
+    for s in order {
+        c = projectdoc.item(d, clips, rows[s])
+        at = i64(starts[s])
+        track = projectdoc.getInt(d, c, "track", 0)
+        clear(mut kept)
+        for a in active {
+            o = projectdoc.item(d, clips, rows[a])
+            if projectdoc.getInt(d, o, "at", 0) + projectdoc.getInt(d, o, "duration", 0) > at { push(mut kept, a) }
+        }
+        clear(mut active)
+        for a in kept { push(mut active, a) }
+        projectdoc.require(active.len < 64, "clips", "Metal allows 64 simultaneous video layers; exceeded at f" + text(at))?
+        for a in active {
+            if ofUnit[a] != ofUnit[s] {
+                low = ofUnit[a]
+                high = ofUnit[s]
+                if track < projectdoc.getInt(d, projectdoc.item(d, clips, rows[a]), "track", 0) {
+                    low = ofUnit[s]
+                    high = ofUnit[a]
+                }
+                edge = low << 32 | high
+                if !hasKey(edges, edge) {
+                    edges[edge] = 1
+                    push(mut above, edge)
+                    waiting[high] = waiting[high] + 1
+                }
+            }
+        }
+        push(mut active, s)
+    }
+    // Equal ranks do not exist: units that could go first go in the order they were met here,
+    // each after those below it.
+    under = array(many + 1)
+    for e in above { under[(e & 0xFFFFFFFF) + 1] = under[(e & 0xFFFFFFFF) + 1] + 1 }
+    for u in 0..many { under[u + 1] = under[u + 1] + under[u] }
+    lower = array(above.len + 1)
+    filled = array(many + 1)
+    for e in above {
+        u = e & 0xFFFFFFFF
+        lower[under[u] + filled[u]] = e >> 32
+        filled[u] = filled[u] + 1
+    }
+    met = array(many + 1)
+    line = vector()
+    for u in 0..many {
+        if met[u] == 0 {
+            met[u] = 1
+            push(mut line, u)
+        }
+        for k in under[u]..under[u + 1] {
+            if met[lower[k]] == 0 {
+                met[lower[k]] = 1
+                push(mut line, lower[k])
+            }
+        }
+    }
+    sort(mut above)
+    first = array(many + 1)
+    for e in above { first[(e >> 32) + 1] = first[(e >> 32) + 1] + 1 }
+    for u in 0..many { first[u + 1] = first[u + 1] + first[u] }
+    queue = vector()
+    for u in line { if waiting[u] == 0 { push(mut queue, u) } }
+    head = 0
+    while head < queue.len {
+        u = queue[head]
+        head = head + 1
+        for e in first[u]..first[u + 1] {
+            v = above[e] & 0xFFFFFFFF
+            waiting[v] = waiting[v] - 1
+            if waiting[v] == 0 { push(mut queue, v) }
+        }
+    }
+    rank = array(many + 1)
+    for i in 0..queue.len { rank[queue[i]] = i }
+    for i in 0..rows.len { ranks[projectdoc.getText(d, projectdoc.item(d, clips, rows[i]), "id")] = rank[ofUnit[i]] }
+    return projectdoc.require(queue.len == many, "clips", "interleaved isolated groups: use contiguous tracks in painter order")
+}
+
+// ---- events, from project/doc/groups.blood ----
+
+// Checks one event and gives its ID. `pictures` is -1 when the source has no known length.
+fn event(d: vector, e: u64, field: string, pictures: i64) -> Result {
+    projectdoccheck.fields(d, e, field, "id kind picture", EVENT_KEYS)?
+    id = projectdoccheck.identifierAt(d, e, field, "id")?
+    kind = projectdoc.getText(d, e, "kind")
+    n = projectdocgen.letters(kind)
+    projectdoc.require(projectdoc.isText(d, projectdoc.get(d, e, "kind")) && n >= 1 && n <= 64 && projectdocgen.printable(kind), field + ".kind", "expected 1..64 printable characters")?
+    picture = projectdoccheck.integerAt(d, e, field, "picture", 0, projectdoc.MAX_FRAME)?
+    if pictures >= 0 { projectdoc.require(picture < pictures, field + ".picture", "expected a picture in 0.." + text(pictures - 1))? }
+    projectdoccheck.integerOr(d, e, field, "sub_frame_ppm", 0, 999999, 0)?
+    projectdoccheck.integerOr(d, e, field, "sample_offset", i64(0) - i64(projectdoc.AUDIO_OFFSET_MAX), projectdoc.AUDIO_OFFSET_MAX, 0)?
+    tags = projectdoc.get(d, e, "tags")
+    if tags != projectdoc.NONE {
+        if !projectdoc.isList(d, tags) { return failure(projectdoc.invalid(field + ".tags", "expected an array of strings")) }
+        projectdoc.require(projectdoc.count(d, tags) <= 32, field + ".tags", "expected at most 32 tags")?
+        seen = dict()
+        for i in 0..projectdoc.count(d, tags) {
+            path = field + ".tags[" + text(i) + "]"
+            t = projectdoc.item(d, tags, i)
+            s = projectdoc.textOf(d, t)
+            n = projectdocgen.letters(s)
+            projectdoc.require(projectdoc.isText(d, t) && n >= 1 && n <= 64, path, "expected a string of 1..64 characters")?
+            projectdoc.require(!hasKey(seen, s), path, "duplicate tag: " + s)?
+            seen[s] = 1
+        }
+    }
+    where = projectdoc.get(d, e, "world_pos_mm")
+    if where != projectdoc.NONE { wholes(d, where, field + ".world_pos_mm", 3, -1000000000000, 1000000000000, "expected [x,y,z] in millimetres")? }
+    uv = projectdoc.get(d, e, "uv_ppm")
+    if uv != projectdoc.NONE { wholes(d, uv, field + ".uv_ppm", 2, 0, 1000000, "expected [u,v] in parts per million")? }
+    if projectdoc.has(d, e, "intensity_ppm") { projectdoccheck.integerAt(d, e, field, "intensity_ppm", 0, 1000000)? }
+    meta = projectdoc.get(d, e, "meta")
+    if meta != projectdoc.NONE {
+        path = field + ".meta"
+        if !projectdoc.isMap(d, meta) { return failure(projectdoc.invalid(path, "expected a flat object")) }
+        projectdoc.require(projectdoc.count(d, meta) <= 16, path, "expected at most 16 entries")?
+        for i in 0..projectdoc.count(d, meta) {
+            k = projectdoc.keyOf(d, meta, i)
+            projectdoc.require(k != "", path, "expected nonempty string keys")?
+            v = projectdoc.valueOf(d, meta, i)
+            projectdoc.require(projectdoc.isText(d, v) || projectdoc.isInt(d, v) || projectdoc.isBool(d, v), path + "." + k, "expected a string, integer or boolean; floats and NaN are not allowed")?
+        }
+    }
+    return success(id)
+}
+
+fn wholes(d: vector, v: u64, path: string, n: u64, low: i64, high: i64, shape: string) -> Result<bool> {
+    ok = projectdoc.isList(d, v)
+    if ok { ok = projectdoc.count(d, v) == n }
+    projectdoc.require(ok, path, shape)?
+    for i in 0..n { projectdoccheck.integer(d, projectdoc.item(d, v, i), path + "[" + text(i) + "]", low, high)? }
+    return success(true)
+}
+
+fn events(d: vector, list: u64, field: string, pictures: i64) -> Result<bool> {
+    if !projectdoc.isList(d, list) { return failure(projectdoc.invalid(field, "expected an array of events")) }
+    projectdoc.require(projectdoc.count(d, list) <= 10000, field, "expected at most 10000 events")?
+    seen = dict()
+    for i in 0..projectdoc.count(d, list) {
+        path = field + "[" + text(i) + "]"
+        id = event(d, projectdoc.item(d, list, i), path, pictures)?
+        projectdoc.require(!hasKey(seen, id), path + ".id", "duplicate event ID: " + id)?
+        seen[id] = 1
+    }
+    return success(true)
+}
+
+// ---- the document, from project/doc/document.blood ----
+
+fn quoted(s: string) -> string {
+    return "\"" + s + "\""
+}
+
+fn outOfSource(field: string, message: string, clip: string) -> string {
+    return projectdoc.trouble("source_bounds", field, message, "{\"clip\":" + quoted(clip) + "}")
+}
+
+fn tooLong(field: string, message: string, clip: string, asked: i64, available: i64) -> string {
+    most = available
+    if most < 0 { most = i64(0) }
+    return projectdoc.trouble("source_bounds", field, message, "{\"clip\":" + quoted(clip) + ",\"requested\":" + text(asked) + ",\"max_duration\":" + text(most) + "}")
+}
+
+// Whether a child project covers a clip, sampled at the start of every frame.
+fn compBounds(d: vector, clip: u64, i: u64, source: u64, rate: linalg.Ratio, speed: linalg.Ratio) -> Result<bool> {
+    length = projectdoccheck.whole(projectdoc.getInt(d, clip, "duration", 1) - 1)
+    start = projectdoccheck.whole(projectdoc.getInt(d, clip, "in", 0))
+    way = linalg.ratioProduct(speed, length)
+    if !way.ok { return failure(overflow("comp sample bounds")) }
+    last = linalg.ratioSum(start, way.value)
+    if !last.ok { return failure(overflow("comp sample bounds")) }
+    latest = start
+    if speed.top > 0 { latest = last.value }
+    seconds = linalg.ratioQuotient(latest, rate)
+    if !seconds.ok { return failure(overflow("comp sample bounds")) }
+    picture = compPicture(projectdoc.getText(d, source, "rate"), seconds.value)?
+    end = last.value
+    if picture >= projectdoc.getInt(d, source, "frames", 0) || end.top < 0 {
+        return failure(outOfSource("clips[" + text(i) + "].duration", "sample outside child project", projectdoc.getText(d, clip, "id")))
+    }
+    return success(true)
+}
+
+// Whether a movie or a sequence covers a clip, from project/media/probe_media.blood.
+fn movieBounds(mut d: vector, clip: u64, i: u64, source: u64, rate: linalg.Ratio, speed: linalg.Ratio, look: scoped fn(mut vector, Ask, u64, string, string, string) -> Result<u64>) -> Result<bool> {
+    path = "clips[" + text(i) + "]"
+    id = projectdoc.getText(d, clip, "id")
+    start = projectdoc.getInt(d, clip, "in", 0)
+    length = projectdoc.getInt(d, clip, "duration", 1)
+    sequence = projectdoc.truthy(d, projectdoc.get(d, projectdoc.get(d, source, "json"), "exr_sequence"))
+    frames = projectdoc.getInt(d, source, "frames", 0)
+    left = projectdoccheck.whole(frames - start)
+    if projectdoc.textOr(d, clip, "clock", "time") == "pictures" {
+        if !sequence { left = projectdoccheck.whole(projectdoc.whole(d, look(mut d, Ask.Pictures, source, id, "", path + ".clock")?, 0) - start) }
+    } else if projectdoc.has(d, clip, "ramp") || projectdoc.getFlag(d, source, "is_generator", false) || projectdoc.getFlag(d, source, "still", false) {
+        return success(true)
+    } else if !sequence {
+        seconds = linalg.parseRatio(projectdoc.getText(d, source, "seconds"))
+        if !seconds.ok { return failure(projectdoc.broken("invalid media duration")) }
+        whole = linalg.ratioProduct(seconds.value, rate)
+        if !whole.ok { return failure(overflow("media duration")) }
+        rest = linalg.ratioDifference(whole.value, projectdoccheck.whole(start))
+        if !rest.ok { return failure(overflow("media duration")) }
+        left = rest.value
+    }
+    past = id + " runs past " + projectdoc.getText(d, clip, "src") + "; reduce duration or source in"
+    if speed.top <= 0 {
+        if sequence && start >= frames { return failure(outOfSource(path + ".in", "first picture is beyond the take", id)) }
+        if !sequence && left.top <= 0 { return failure(outOfSource(path + ".in", "first picture is beyond the movie", id)) }
+        if speed.top == 0 { return success(true) }
+        q = linalg.ratioQuotient(projectdoccheck.whole(start), linalg.Ratio(i64(0) - speed.top, speed.bottom))
+        if !q.ok { return failure(overflow("movie bounds")) }
+        available = linalg.ratioFloor(q.value) + 1
+        if length > available { return failure(tooLong(path + ".duration", id + " reverses before frame zero; shorten it or increase source in", id, length, available)) }
+        return success(true)
+    }
+    q = linalg.ratioQuotient(left, speed)
+    if !q.ok { return failure(overflow("movie bounds")) }
+    available = linalg.ratioFloor(q.value)
+    if projectdoccheck.isOne(speed) && length > available && left.bottom != 1 {
+        pack = vector()
+        projectdoc.add(mut d, mut pack, "clip", clip)
+        projectdoc.add(mut d, mut pack, "media", source)
+        projectdoc.addText(mut d, mut pack, "rate", linalg.ratioText(rate))
+        tail = look(mut d, Ask.Tail, projectdoc.made(mut d, pack), id, "", path + ".duration")?
+        if tail != projectdoc.NONE { available = projectdoc.whole(d, tail, 0) - start }
+    }
+    if length > available { return failure(tooLong(path + ".duration", past, id, length, available)) }
+    return success(true)
+}
+
+// Checks a project next to the folder `base` it lives in, and answers with its summary.
+fn check(mut d: vector, doc: u64, base: string, look: scoped fn(mut vector, Ask, u64, string, string, string) -> Result<u64>) -> Result<u64> {
+    return validate(mut d, doc, base, false, look)
+}
+
+fn validate(mut d: vector, doc: u64, base: string, child: bool, look: scoped fn(mut vector, Ask, u64, string, string, string) -> Result<u64>) -> Result<u64> {
+    projectdoccheck.fields(d, doc, "$", "version rate size media clips", "markers groups shutter_deg shutter_samples optical_glow events")?
+    glow = projectdoc.get(d, doc, "optical_glow")
+    if glow != projectdoc.NONE { projectdoccheck.opticalGlow(mut d, glow)? }
+    if projectdoc.has(d, doc, "shutter_deg") { projectdoccheck.integer(d, projectdoc.get(d, doc, "shutter_deg"), "shutter_deg", 0, 360)? }
+    if projectdoc.has(d, doc, "shutter_samples") { projectdoccheck.integer(d, projectdoc.get(d, doc, "shutter_samples"), "shutter_samples", 1, 16)? }
+    projectdoc.require(projectdoc.has(d, doc, "shutter_deg") == projectdoc.has(d, doc, "shutter_samples"), "shutter", "set both shutter_deg and shutter_samples")?
+    projectdoccheck.integer(d, projectdoc.get(d, doc, "version"), "version", 1, 1)?
+    rate = projectdoccheck.rateOf(d, doc)?
+    size = projectdoc.get(d, doc, "size")
+    ok = projectdoc.isList(d, size)
+    if ok { ok = projectdoc.count(d, size) == 2 }
+    projectdoc.require(ok, "size", "expected [width,height]")?
+    w = projectdoccheck.integer(d, projectdoc.item(d, size, 0), "size", 16, 7680)?
+    projectdoc.require(w % 2 == 0, "size", "even dimensions required")?
+    h = projectdoccheck.integer(d, projectdoc.item(d, size, 1), "size", 16, 7680)?
+    projectdoc.require(h % 2 == 0, "size", "even dimensions required")?
+    media = projectdoc.get(d, doc, "media")
+    if !projectdoc.isMap(d, media) { return failure(projectdoc.invalid("media", "expected a map of IDs to file paths or generators")) }
+    records = vector()
+    files = vector()
+    children = vector()
+    // `known` maps a media ID to 1 + its record, or to `later` while it waits to be opened.
+    known = dict()
+    later = 4294967295
+    layout = false
+    plates = false
+    for i in 0..projectdoc.count(d, media) {
+        name = projectdoccheck.identifierText(projectdoc.keyOf(d, media, i), "media")?
+        v = projectdoc.valueOf(d, media, i)
+        field = "media." + name
+        info = projectdoc.NONE
+        if isComp(d, v) {
+            projectdoc.require(!child, field, "only one level of child compositions is supported")?
+            info = comp(mut d, name, v, base, field, mut children, look)?
+            if projectdoc.getFlag(d, info, "needs_layout", false) { layout = true }
+        } else if projectdoc.isMap(d, v) && projectdoc.typeIs(d, v, "take") {
+            projectdoc.require(!child, field, "place live takes in the parent timeline")?
+            info = look(mut d, Ask.Take, v, name, base, field)?
+        } else if projectdoc.isMap(d, v) && projectdoc.typeIs(d, v, "stream_plate") {
+            projectdoc.require(!child, field, "live sources require a top-level linear timeline")?
+            info = look(mut d, Ask.Plate, v, name, base, field)?
+            plates = true
+        } else if projectdoc.isMap(d, v) && projectdoc.typeIs(d, v, "exr_sequence") {
+            info = look(mut d, Ask.Sequence, v, name, base, field)?
+        } else if projectdoc.isMap(d, v) {
+            info = generator(mut d, v, name, base, field, look)?
+            if projectdoc.getFlag(d, info, "needs_layout", false) { layout = true }
+        } else {
+            projectdoc.require(projectdoc.isText(d, v) && projectdoc.count(d, v) > 0 && !projectdocgen.hasNul(d, v), field, "expected a file path")?
+            push(mut files, i)
+            known[name] = later
+        }
+        if info != projectdoc.NONE {
+            push(mut records, info)
+            known[name] = records.len
+        }
+    }
+    if plates {
+        pack = vector()
+        projectdoc.add(mut d, mut pack, "media", projectdoc.listed(mut d, records))
+        look(mut d, Ask.Plate, projectdoc.made(mut d, pack), "", base, "media")?
+    }
+    projectdocgen.textPaths(d, media)?
+    clips = projectdoc.get(d, doc, "clips")
+    if !projectdoc.isList(d, clips) { return failure(projectdoc.invalid("clips", "expected an array")) }
+    count = projectdoc.count(d, clips)
+    ids = dict()
+    pins = vector()
+    pinned = dict()
+    for i in 0..count {
+        c = projectdoc.item(d, clips, i)
+        key = "clips[" + text(i) + "]"
+        projectdoccheck.fields(d, c, key, CLIP_KEYS, CLIP_OPTIONS)?
+        projectdoccheck.choiceAt(d, c, key, "blend", projectdoc.BLENDS, "use one of: " + projectdoc.BLEND_LIST, "normal")?
+        id = projectdoccheck.identifierAt(d, c, key, "id")?
+        projectdoc.require(!hasKey(ids, id), key + ".id", "duplicate clip ID: " + id)?
+        ids[id] = 1
+        src = projectdoccheck.identifierAt(d, c, key, "src")?
+        projectdoc.require(hasKey(known, src), key + ".src", "unknown media ID: " + src)?
+        timed = known[src] == later
+        picture = timed
+        if !timed {
+            info = records[known[src] - 1]
+            timed = projectdoc.truthy(d, projectdoc.get(d, projectdoc.get(d, info, "json"), "exr_sequence"))
+            picture = timed || projectdoc.getFlag(d, info, "is_comp", false)
+        }
+        clipFields(d, c, key, media, w, h, timed, picture)?
+        pin = projectdoc.get(d, c, "pin")
+        if !projectdoc.isNothing(pin) {
+            packed = look(mut d, Ask.Pin, pin, id, base, key + ".pin")?
+            mesh = projectdoc.get(d, packed, "mesh")
+            if projectdoc.truthy(d, mesh) {
+                projectdoc.require(projectdoc.getInt(d, mesh, "width", 0) == w && projectdoc.getInt(d, mesh, "height", 0) == h, key + ".pin", "surface tracking pixels must match the project canvas")?
+            }
+            projectdoc.add(mut d, mut pins, id, packed)
+            pinned[id] = 1
+        }
+        clipShape(d, c, key, w, h, picture)?
+    }
+    markers = stringVector()
+    frames = vector()
+    projectdoccheck.markerFrames(d, doc, mut markers, mut frames)?
+    tracks(d, clips)?
+    for i in files {
+        name = projectdoc.keyOf(d, media, i)
+        info = look(mut d, Ask.File, projectdoc.valueOf(d, media, i), name, base, "media." + name)?
+        push(mut records, info)
+        known[name] = records.len
+    }
+    all = projectdoc.get(d, doc, "events")
+    if all != projectdoc.NONE {
+        if !projectdoc.isMap(d, all) { return failure(projectdoc.invalid("events", "expected a map of media IDs to event arrays")) }
+        for i in 0..projectdoc.count(d, all) {
+            name = projectdoccheck.identifierText(projectdoc.keyOf(d, all, i), "events")?
+            field = "events." + name
+            projectdoc.require(hasKey(known, name), field, "unknown media ID: " + name)?
+            own = projectdoc.get(d, media, name)
+            projectdoc.require(!projectdoc.isMap(d, own) || !projectdoc.has(d, own, "events"), field, "events are defined both inline and in the project events map; keep one")?
+            info = records[known[name] - 1]
+            most = i64(-1)
+            if !projectdoc.getFlag(d, info, "still", false) { most = projectdoc.getInt(d, info, "frames", -1) }
+            events(d, projectdoc.valueOf(d, all, i), field, most)?
+        }
+    }
+    r = vector()
+    for i in 0..count {
+        c = projectdoc.item(d, clips, i)
+        source = records[known[projectdoc.getText(d, c, "src")] - 1]
+        speed = againstSource(mut d, c, i, source, media, rate, w, h, hasKey(pinned, projectdoc.getText(d, c, "id")), mut r)?
+        stack = projectdoc.get(d, c, "effects")
+        for j in 0..projectdoc.count(d, stack) {
+            fx = projectdoc.item(d, stack, j)
+            if projectdoc.typeIs(d, fx, "lut") {
+                at = known[projectdoc.getText(d, fx, "src")]
+                ok = at > 0
+                if ok { ok = projectdoc.getFlag(d, records[at - 1], "is_lut", false) }
+                projectdoc.require(ok, "clips[" + text(i) + "].effects[" + text(j) + "].src", "expected the media ID of a .cube file")?
+            }
+        }
+        quiet = projectdoc.getFlag(d, source, "is_generator", false) || projectdoc.getFlag(d, source, "still", false)
+        if projectdoc.textOr(d, c, "clock", "time") == "pictures" || !quiet {
+            if projectdoc.getFlag(d, source, "is_comp", false) {
+                compBounds(d, c, i, source, rate, speed)?
+            } else {
+                movieBounds(mut d, c, i, source, rate, speed, look)?
+            }
+        }
+    }
+    videos = dict()
+    for m in records { if projectdoc.getFlag(d, m, "video", false) { videos[projectdoc.getText(d, m, "id")] = 1 } }
+    projectdocfx.mattes(d, media, clips, videos)?
+    layers(d, doc, clips, w, h, videos)?
+    list = projectdoc.listed(mut d, records)
+    bound = projectdoc.made(mut d, pins)
+    if pins.len > 0 {
+        pack = vector()
+        projectdoc.add(mut d, mut pack, "doc", doc)
+        projectdoc.add(mut d, mut pack, "media", list)
+        projectdoc.add(mut d, mut pack, "pins", bound)
+        bound = look(mut d, Ask.Bind, projectdoc.made(mut d, pack), "", base, "clips")?
+    }
+    out = vector()
+    projectdoc.addText(mut d, mut out, "rate", linalg.ratioText(rate))
+    projectdoc.addInt(mut d, mut out, "width", w)
+    projectdoc.addInt(mut d, mut out, "height", h)
+    projectdoc.add(mut d, mut out, "media", list)
+    projectdoc.add(mut d, mut out, "children", projectdoc.listed(mut d, children))
+    projectdoc.add(mut d, mut out, "pins", bound)
+    projectdoc.add(mut d, mut out, "needs_layout", projectdoc.flag(layout))
+    return success(projectdoc.made(mut d, out))
+}
+
+fn generator(mut d: vector, v: u64, name: string, base: string, field: string, look: scoped fn(mut vector, Ask, u64, string, string, string) -> Result<u64>) -> Result<u64> {
+    projectdocgen.source(d, v, field)?
+    out = vector()
+    projectdoc.add(mut d, mut out, "video", projectdoc.TRUE)
+    projectdoc.add(mut d, mut out, "audio", projectdoc.FALSE)
+    projectdoc.add(mut d, mut out, "generator", v)
+    layout = projectdoc.has(d, v, "animator") || projectdoc.has(d, v, "tracking_em") || projectdoc.has(d, v, "text_path")
+    sha = ""
+    if projectdoc.typeIs(d, v, "text") && !projectdocgen.isBuiltinFont(projectdoc.textOr(d, v, "font", "system")) {
+        face = look(mut d, Ask.Face, v, name, base, field + ".font")?
+        sha = projectdoc.getText(d, face, "sha256")
+        want = projectdoc.getText(d, v, "font_sha256")
+        if want != "" && want != sha {
+            shown = projectdoc.getText(d, projectdoc.get(d, face, "font"), "postscript")
+            return failure(projectdoc.trouble("font_mismatch", field + ".font_sha256", "expected " + want + ", found " + sha + " for " + shown, ""))
+        }
+        projectdoc.addFrom(mut d, mut out, face, "font")
+        layout = true
+    }
+    json = projectdoc.made(mut d, out)
+    info = record(mut d, name, json, "")
+    if layout { info = projectdoc.with(mut d, info, "needs_layout", projectdoc.TRUE) }
+    if sha != "" {
+        digest = projectdoc.words(mut d, sha)
+        info = projectdoc.with(mut d, info, "font_sha256", digest)
+    }
+    return success(info)
+}
+
+// The time, sound and clock of a clip.
+fn clipFields(d: vector, c: u64, key: string, media: u64, w: i64, h: i64, timed: bool, picture: bool) -> Result<bool> {
+    projectdoccheck.integerAt(d, c, key, "at", 0, projectdoc.MAX_FRAME)?
+    projectdoccheck.integerAt(d, c, key, "in", 0, projectdoc.MAX_FRAME)?
+    length = projectdoccheck.integerAt(d, c, key, "duration", 1, projectdoc.MAX_FRAME)?
+    projectdoccheck.curveHandles(d, c, key)?
+    rise = projectdoccheck.integerOr(d, c, key, "fade_in", 0, length, 0)?
+    fall = projectdoccheck.integerOr(d, c, key, "fade_out", 0, length, 0)?
+    projectdoc.require(rise + fall <= length, key + ".fade_out", "fade_in + fade_out cannot exceed the clip duration")?
+    projectdoccheck.integerAt(d, c, key, "track", 0, 65535)?
+    speed = projectdoccheck.speedOf(d, c, key)?
+    video = projectdoccheck.flagAt(d, c, key, "video", "expected true or false", true)?
+    projectdoccheck.flagAt(d, c, key, "audio", "expected true or false", true)?
+    if projectdoc.has(d, c, "audio_offset_samples") {
+        projectdoccheck.integerAt(d, c, key, "audio_offset_samples", i64(0) - i64(projectdoc.AUDIO_OFFSET_MAX), projectdoc.AUDIO_OFFSET_MAX)?
+        projectdoc.require(projectdoccheck.isOne(speed) && !projectdoc.has(d, c, "ramp"), key + ".audio_offset_samples", "requires speed 1 without a ramp")?
+    }
+    clock = projectdoccheck.choiceAt(d, c, key, "clock", "time pictures", "expected time or pictures", "time")?
+    if clock == "pictures" {
+        projectdoc.require(timed, key + ".clock", "expected a movie, live take or EXR sequence source")?
+        projectdoc.require(projectdoccheck.isOne(speed), key + ".speed", "picture clock requires speed 1")?
+        projectdoc.require(!projectdoc.has(d, c, "ramp"), key + ".ramp", "picture clock does not support ramps")?
+    }
+    if speed.top <= 0 {
+        projectdoc.require(projectdoc.get(d, c, "audio") == projectdoc.FALSE, key + ".audio", "freeze and reverse require explicit audio:false")?
+        projectdoc.require(video && picture, key + ".speed", "freeze and reverse require an enabled movie or comp")?
+    }
+    if projectdoccheck.isAdjustment(d, media, c) { projectdoccheck.adjustment(d, c, key, w, h, speed)? }
+    return success(true)
+}
+
+// The level, place and animation of a clip.
+fn clipShape(d: vector, c: u64, key: string, w: i64, h: i64, picture: bool) -> Result<bool> {
+    v = projectdoc.get(d, c, "gain_db")
+    projectdoc.require(v == projectdoc.NONE || projectdoccheck.within(d, v, -120.0, 36.0), key + ".gain_db", "expected -120..36")?
+    v = projectdoc.get(d, c, "opacity")
+    projectdoc.require(v == projectdoc.NONE || projectdoccheck.within(d, v, 0.0, 1.0), key + ".opacity", "expected 0..1")?
+    fit = projectdoccheck.choiceAt(d, c, key, "fit", "contain cover stretch", "use contain, cover or stretch", "contain")?
+    align = projectdoc.get(d, c, "fit_align")
+    if align != projectdoc.NONE {
+        path = key + ".fit_align"
+        ok = projectdoc.isList(d, align)
+        if ok { ok = projectdoc.count(d, align) == 2 }
+        projectdoc.require(ok, path, "expected [x,y]")?
+        projectdoc.require(fit == "cover" || !projectdoccheck.keyedFit(d, c), path, "keyed alignment requires cover")?
+        for i in 0..2 { projectdocfx.curve(d, projectdoc.item(d, align, i), path + "[" + text(i) + "]", 0.0, 1.0)? }
+        projectdoc.require(fit != "stretch" && picture && projectdoc.getFlag(d, c, "video", true), path, "requires a fitted video, image or comp")?
+    }
+    rect = projectdoc.get(d, c, "rect")
+    if rect != projectdoc.NONE {
+        ok = projectdoc.isList(d, rect)
+        if ok { ok = projectdoc.count(d, rect) == 4 }
+        projectdoc.require(ok, key + ".rect", "use [x,y,width,height]")?
+        for i in 0..4 {
+            low = i64(2)
+            if i < 2 { low = -15360 }
+            n = projectdoccheck.integer(d, projectdoc.item(d, rect, i), key + ".rect", low, 15360)?
+            projectdoc.require(n % 2 == 0, key + ".rect", "use even pixel coordinates and dimensions")?
+        }
+    }
+    t = projectdoc.get(d, c, "transform")
+    if t != projectdoc.NONE {
+        projectdocfx.transform(d, t, key + ".transform", projectdoccheck.clipRect(d, c, w, h), projectdoc.getInt(d, c, "duration", 0))?
+        projectdoccheck.curveTimes(d, c, t, projectdocfx.CHANNELS, key + ".transform")?
+    }
+    return success(true)
+}
+
+// Two clips on one track cannot overlap.
+fn tracks(d: vector, clips: u64) -> Result<bool> {
+    n = projectdoc.count(d, clips)
+    starts = vector()
+    order = vector()
+    for i in 0..n { push(mut starts, u64(projectdoc.getInt(d, projectdoc.item(d, clips, i), "at", 0))) }
+    ranked(starts, mut order)
+    last = wordMap()
+    for i in order {
+        c = projectdoc.item(d, clips, i)
+        track = u64(projectdoc.getInt(d, c, "track", 0))
+        if hasKey(last, track) {
+            b = projectdoc.item(d, clips, last[track])
+            if i64(starts[i]) < projectdoc.getInt(d, b, "at", 0) + projectdoc.getInt(d, b, "duration", 0) {
+                return failure(projectdoc.trouble("overlap", projectdoc.getText(d, c, "id"), "overlaps " + projectdoc.getText(d, b, "id") + " on track " + text(track) + "; use another track", ""))
+            }
+        }
+        last[track] = i
+    }
+    return success(true)
+}
+
+// What a clip asks of its source. Gives the speed of the clip.
+fn againstSource(mut d: vector, c: u64, i: u64, source: u64, media: u64, rate: linalg.Ratio, w: i64, h: i64, pinned: bool, mut r: vector) -> Result<linalg.Ratio> {
+    key = "clips[" + text(i) + "]"
+    video = projectdoc.getFlag(d, source, "video", false)
+    audio = projectdoc.getFlag(d, source, "audio", false)
+    if projectdoc.getInt(d, c, "audio_offset_samples", 0) != 0 { projectdoc.require(audio, key + ".audio_offset_samples", "source has no audio stream")? }
+    projectdoc.require(!projectdoc.getFlag(d, source, "is_lut", false), key + ".src", "use a .cube source in a lut effect, not as a clip")?
+    if projectdoc.has(d, c, "fit_align") {
+        projectdoc.require(video && projectdoc.getInt(d, source, "rotation", 0) % 90 == 0, key + ".fit_align", "requires video or image with quarter-turn orientation")?
+    }
+    if projectdoc.has(d, c, "ramp") {
+        projectdoc.require(!projectdoc.getFlag(d, source, "is_comp", false), key + ".ramp", "use scalar speed for a child composition")?
+        projectdocramp.against(mut d, c, source, rate, key, mut r)?
+    }
+    speed = projectdoccheck.speedOf(d, c, key)?
+    if speed.top <= 0 { projectdoc.require(video && !projectdoc.getFlag(d, source, "still", false), key + ".speed", "freeze and reverse require a movie, not a still")? }
+    seen = projectdoc.getFlag(d, c, "video", true)
+    heard = projectdoc.getFlag(d, c, "audio", true)
+    if projectdoccheck.needsMetal(d, c)? { projectdoc.require(video && seen, key, "effects, mattes, tracking, transforms and blending require an enabled video stream")? }
+    projectdoc.require((audio && !seen && !heard) || (video && seen) || (audio && heard), key, "no enabled stream available on this source")?
+    stack = projectdoc.get(d, c, "effects")
+    many = projectdoc.count(d, stack)
+    if stack != projectdoc.NONE {
+        box = projectdoccheck.Box(0.0, 0.0, 0.0, 0.0)
+        if video { box = projectdoccheck.visibleRect(d, c, projectdoc.getFlag(d, source, "is_generator", false), shape(d, source), w, h) }
+        projectdocfx.effects(d, stack, key + ".effects", video, box)?
+        over = projectdoccheck.isAdjustment(d, media, c)
+        for j in 0..many {
+            fx = projectdoc.item(d, stack, j)
+            kind = projectdoc.getText(d, fx, "type")
+            path = key + ".effects[" + text(j) + "]"
+            projectdoccheck.curveTimes(d, c, fx, projectdocfx.curveNames(kind), path)?
+            if over {
+                projectdoc.require(projectdoc.among(d, projectdoc.get(d, fx, "type"), "grade hsl_secondary invert lut blur film_grain luma_key"), path + ".type", "adjustments support grade, hsl_secondary, invert, lut, blur, film_grain and luma_key")?
+                projectdoc.require(kind != "luma_key" || !projectdoc.getFlag(d, fx, "matte", false), path + ".matte", "adjustments cannot output a luma key matte")?
+            }
+        }
+        projectdoc.require(!pinned || many < 16, key + ".effects", "at most 15 effects alongside a tracking pin")?
+    }
+    pin = projectdoc.get(d, c, "pin")
+    if projectdoc.has(d, pin, "after_effects") { projectdoccheck.integer(d, projectdoc.get(d, pin, "after_effects"), key + ".pin.after_effects", 0, i64(many))? }
+    return success(speed)
+}

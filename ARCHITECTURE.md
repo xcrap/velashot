@@ -84,6 +84,7 @@ Later packages document their functions in `docs/port/`:
 | [fluids](docs/port/fluids.md) | `fluid*`, `liquid*`, `river*`, `wave*` |
 | [character](docs/port/character.md) | `rig*`, `solve*`, `locomotion*`, `skin*` |
 | [cloth](docs/port/cloth.md) | `xpbd*`, `avbd*`. A simulated world is one `vector` |
+| [edit](docs/port/edit.md) | `edit*`, `projectdoc*`, `projectops*` |
 | [native](docs/port/native.md) | `film`, `host`, `gpu`, `encode`, `exr`, `picture`, `preview` |
 
 ## Rules for every package
