@@ -395,9 +395,9 @@ uint64_t vx_ext_hostCrewJoin(uint64_t id, uint64_t *data, uint64_t len, uint64_t
 }
 
 // A few words that one part of this process leaves for another. See gpu.vel.
-static uint64_t notes[72];
-void vx_ext_hostNote(uint64_t i, uint64_t value) { if (i < 72) notes[i] = value; }
-uint64_t vx_ext_hostNoted(uint64_t i) { return i < 72 ? notes[i] : 0; }
+static uint64_t notes[128];
+void vx_ext_hostNote(uint64_t i, uint64_t value) { if (i < 128) notes[i] = value; }
+uint64_t vx_ext_hostNoted(uint64_t i) { return i < 128 ? notes[i] : 0; }
 
 // Whether two buffers hold the same words.
 uint64_t vx_ext_hostSame(const uint64_t *a, uint64_t n, const uint64_t *b, uint64_t m) {
