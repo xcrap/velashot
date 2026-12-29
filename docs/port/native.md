@@ -84,7 +84,7 @@ Paths are below `src/`.
 | image*.m, media_shared.m | `picture.m`, `picture` |
 | linear_exr*.m, exr_plate, linear_plate, linear_seq_cache | `exr`, `mediaexr`, `mediastream` |
 | plate_wire*.h and project/plate/plate_wire*.blood | `medialive`. The other files of `project/plate` are `platelive`, `platefreeze` and more of the `media` agent |
-| linear_camera | `videoin` |
+| linear_camera | `videoin.readScene`, and `projecthostlinear` for the checks |
 | linear_writer | `encode`, ProRes 4444. Pixels go in as 16 bits, not as Y416 |
 | linear_render, linear_stack | not here: they belong to the renderer of projects, `projectrender*` |
 | linear_optical | `gradelens.scatter` |
@@ -259,6 +259,7 @@ fn tags(movie: u64) -> Tags
 fn frameAt(movie: u64, ns: u64) -> u64
 fn startOf(movie: u64, frame: u64) -> u64
 fn read(movie: u64, ns: u64, upright: bool, mut c: u64[]) -> Result<u64>
+fn readScene(movie: u64, ns: u64, upright: bool, mut c: u64[]) -> Result<u64>
 fn plate(movie: u64, ns: u64) -> u64[]
 fn draw(mut c: u64[], movie: u64, ns: u64, x: f64, y: f64, w: f64, h: f64, alpha: f64)
 fn drawClipped(mut c: u64[], movie: u64, ns: u64, x: f64, y: f64, w: f64, h: f64, clipX: f64, clipY: f64, clipW: f64, clipH: f64, alpha: f64)
@@ -331,6 +332,10 @@ A film declares its beats in `controls`. `film.beat` takes a time and `film.beat
 
 Load a movie in `setup` with `videoin.load` and draw it in the painter. A film that opened a movie gets workers that start again instead of forked ones, so its decoder works in each of them.
 
+`videoin.readScene` is `videoin.read` with the light of the scene: the exact inverse of the Rec. 709 camera curve, as in upstream's `linear_camera`, with values below 0 and above 1. It takes opaque pictures with ten bits and Rec. 709 tags and refuses all others.
+
+`videoin.sound` gives the same bits every time for AAC and HE-AAC too. AVAssetReader alone does not: its samples differ by about 1e-6 from run to run, and by 5e-5 for HE-AAC. So `video.m` decodes such a file a second time with AudioConverter and takes those samples where both agree. HE-AAC with parametric stereo (version 2) can still differ in some runs.
+
 The launcher builds a film only when something changed: a module that it uses, the native half, or the compiler. It compares checksums and not dates, because a file that is moved into place can be older than the film. The list is `.build/.FILM.parts`, and deleting it forces a build. An up-to-date film starts after about 0.4 s instead of 3.5 s on a busy Mac.
 
 `--lint` of a film that uses `packages/stage` runs the 2D rules of `verify` on what the stage draws, at the real size, frame rate and shutter of the film. Then it looks at the pixels at 480x270 for broken values and one-frame pops, and checks the sound with upstream's limits: -24 to -12 LUFS, a true peak of at most -1 dBTP and no clipped sample. Each finding is one line with its time, its frames, the rule, the item and the reason. `--json` prints upstream's report on one line. `groups` in it holds the same lines, and `pixels` the second check. Any other film gets the pixel check and a warning when the mix clips, and a line says that the 2D rules did not run.
@@ -372,7 +377,7 @@ A film that draws a live stream opens it without asking anybody. Drawing asks th
 - **Dither** is white PCG noise, one value for each pixel and channel.
 - **Finer pictures.** `--trace-detail 2` of upstream traces only the 3D scene at twice the size, on Metal, and ignores the flag elsewhere. Here text and shapes are painted at twice the size too, and it works with and without `--gpu`.
 - **Sessions.** Every picture is the one that `--still` gives, with the shutter of the film. Upstream takes one tap. `--samples 1` does the same here. A request for a part of the picture gets the whole one, and the answer says so.
-- **Times of stills.** Several processes paint at once, so the times of the pictures add up to more than `elapsed_ns`. `--jobs 1` gives one after another. `meshes`, `vertices` and `triangles` are zero until `packages/gpu` leaves the counts, see Requests.
+- **Times of stills.** Several processes paint at once, so the times of the pictures add up to more than `elapsed_ns`. `--jobs 1` gives one after another. `meshes`, `vertices` and `triangles` are those of the largest scene in the pictures. They are zero for a film without one, and a vertex counts once for every triangle that has it, because scenes store corners and not vertices.
 - **Export of a scene.** An object that was placed is one node, and instances of one mesh share it. A plain scene has no objects, so its nodes are the materials. Lamps, light cards, balls, panes and smoke stay out, and hair is refused, as upstream.
 - **Pick.** The report names no `draw_index` and no mesh. A lamp has a `light_index` of its own, because lamps are not objects here.
 - **Scout.** It paints small pictures without tracing them, and `setup` runs in full. Upstream's scout skips the simulations.
@@ -399,6 +404,8 @@ A film that draws a live stream opens it without asking anybody. Drawing asks th
 - All eleven formats, with ffprobe: codec, frame count, duration and color tags.
 - An interrupted movie that `--resume` finished: Copper Relay, 40 frames at 1280×720, stopped after 16. The file has the same bytes as one that nobody stopped. `tests/capture.py` repeats this with ProRes, whose files differ only in the time they were made.
 - Movies as input: 13 clips that ffmpeg made with different color tags, against formulas in Python. The mean error is at most 0.00024. Numbered H.264, HEVC and ProRes clips at 59.94 frames per second, read in order, at random and backwards.
+- `videoin.readScene` on three 10-bit HEVC clips from ffmpeg, 4:2:0, 4:2:2 and full range, against the formula in Python: at most 3e-7 off, for light from -0.17 to 3.3.
+- `videoin.sound` in 40 new processes on seven clips of up to 5.5 s: AAC in stereo, mono and 5.1, with a late start, with a cut, at 44.1 kHz, and HE-AAC. Every clip gave the same bits 40 times. HE-AAC version 2 gave three results in nine runs.
 - `--pick` against pictures of `tracewide` and `trace`: the light in the report is within 3 % of the light in the picture, for all kinds of lamps, a dome, a glowing panel and a plain scene.
 - `--scout` on the bowl of Celadon gives the frames that Bloodshot publishes: fastest at 46 and tightest at 92, or 52 and 98 with a later lift.
 - `host.crew` gives the same bits as a plain loop with 1, 4, 10 and 64 workers. A pass of 498 ms at 1080p took 156 ms with 4 workers and about 80 ms with 10.
@@ -424,7 +431,6 @@ A feature that shows in none of them, such as a new meaning for the first 12 mat
 
 ### Others
 
-- `packages/gpu`: leave the objects, corners and triangles of a scene in notes 77 to 79 of `packages/host`, for `--stills --json`. A line that `gpu.render` prints goes to standard output, where it stands in the way of JSON. `host.say` would put it on standard error.
 - `packages/tracewide` and `packages/trace`: a way to render the raw samples of a frame without the denoiser, and to denoise a sum of them. `--temporal-merge` needs it: upstream adds the samples of one or two frames on each side, moved to where their surfaces are now, before it denoises. `film` can then hand over the neighboring frames. Upstream does this on Metal only.
 - `ARCHITECTURE.md`: add these to the package table: `viewer`, `viewerfile`, `viewerglb`, `videoin`, `capture`, `capturepng`, `capturescout`, `capturegolden`, `capturepick`, `mediacopy`, `mediavelvet`, `mediaexr`, `mediafile`, `mediafolder`, `mediacache`, `mediamaterial`, `mediaplane`, `mediasurface`, `mediacylinder`, `mediarecovery`, `medialive`, `mediastream`, `capturelayout`, `capturerecord`, `capturelint`, `captureglb`.
 - For the agents of `project` and its documents: `mediafolder`, `picture.jpeg`, `picture.profile709` and `encode.piece` are the parts of `project_os_mac.m` and `avwriter_piece_mac.m` that they need.

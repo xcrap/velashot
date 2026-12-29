@@ -9,6 +9,7 @@
 // primaries of the file.
 #import "mac.h"
 @import AVFoundation;
+@import AudioToolbox;
 @import CoreMedia;
 @import CoreVideo;
 @import VideoToolbox;
@@ -721,10 +722,18 @@ static inline float bend(const float *curve, float x) {
     return curve[i] + (curve[i + 1] - curve[i]) * (at - (float)i);
 }
 
+// The light of a scene for a Rec. 709 signal, as in linear_camera.metal.inc of
+// bloodshot: below black and above white it goes on.
+static inline float scene_of(float v) {
+    const float x = fabsf(v);
+    return copysignf(x < 0.081242858f ? x / 4.5f : powf((x + 0.099296827f) / 1.099296827f, 1 / 0.45f), v);
+}
+
 // Turn a decoded picture into the pixels a film takes: a canvas or a plate of
 // ARCHITECTURE.md with the size of the turned picture, or with `bytes` the
-// numbers of the file as BGRA with eight bits, without turning.
-static bool convert(VelashotVideo *v, CVPixelBufferRef from, uint64_t *canvas, uint8_t *bytes, uint32_t turn, NSString **why) {
+// numbers of the file as BGRA with eight bits, without turning. `scene` gives the
+// light of the scene instead of that of a display, for opaque Rec. 709 with ten bits.
+static bool convert(VelashotVideo *v, CVPixelBufferRef from, uint64_t *canvas, uint8_t *bytes, uint32_t turn, bool scene, NSString **why) {
     static Curve cached;
     NSDictionary *tags = CFBridgingRelease(CVBufferCopyAttachments(from, kCVAttachmentMode_ShouldPropagate));
     NSString *curve = tags[(id)kCVImageBufferTransferFunctionKey], *named = tags[(id)kCVImageBufferYCbCrMatrixKey], *mode = tags[(id)kCVImageBufferAlphaChannelModeKey];
@@ -737,6 +746,7 @@ static bool convert(VelashotVideo *v, CVPixelBufferRef from, uint64_t *canvas, u
     if (matrix == 7) kr = 0.212f, kb = 0.087f;
     if (matrix == 9 || matrix == 10) kr = 0.2627f, kb = 0.0593f;
     const float kg = 1 - kr - kb;
+    if (scene && (!curve || !named || transfer != 1 || matrix != 1 || v->primaries != 1 || v->alpha || v->gbr)) return no(why, @"the light of the scene needs an opaque picture with Rec. 709 tags");
     if (!cached.made || cached.transfer != transfer) {
         for (int i = 0; i <= CURVE; i++) cached.curve[i] = (float)light_of((double)i / CURVE, transfer);
         cached.curve[CURVE + 1] = cached.curve[CURVE];
@@ -749,7 +759,7 @@ static bool convert(VelashotVideo *v, CVPixelBufferRef from, uint64_t *canvas, u
     if (wide) for (int i = 0; i < 9; i++) g[i / 3][i % 3] = (float)gamut.x[i / 3][i % 3];
     if (CVPixelBufferLockBaseAddress(from, kCVPixelBufferLock_ReadOnly)) return no(why, @"the decoded picture cannot be read");
     Planes s;
-    const bool good = open_planes(from, &s) && s.w == v->width && s.h == v->height;
+    const bool open = open_planes(from, &s), good = open && s.w == v->width && s.h == v->height && !(scene && (s.bytes != 2 || !s.base[1]));
     const size_t w = v->width, h = v->height, cw = (w + (size_t)s.across - 1) / (size_t)s.across, ch = (h + (size_t)s.down - 1) / (size_t)s.down;
     float *room = good ? malloc((w * 8 + cw * 6) * sizeof(float)) : NULL;
     if (room) {
@@ -815,7 +825,7 @@ static bool convert(VelashotVideo *v, CVPixelBufferRef from, uint64_t *canvas, u
                 float c[3];
                 const float cover = v->alpha ? alpha[x] : 1;
                 const float undo = premultiplied && cover > 0 && cover < 1 ? 1 / cover : 1;
-                for (int k = 0; k < 3; k++) c[k] = bend(cached.curve, rgb[x * 3 + k] * undo);
+                for (int k = 0; k < 3; k++) c[k] = scene ? scene_of(rgb[x * 3 + k]) : bend(cached.curve, rgb[x * 3 + k] * undo);
                 if (transfer == 18) {
                     // The curve of a display with 1000 candelas, over white.
                     const float seen = 0.2627f * c[0] + 0.678f * c[1] + 0.0593f * c[2];
@@ -841,7 +851,7 @@ static bool convert(VelashotVideo *v, CVPixelBufferRef from, uint64_t *canvas, u
     }
     free(room);
     CVPixelBufferUnlockBaseAddress(from, kCVPixelBufferLock_ReadOnly);
-    return room || no(why, @"the decoded picture has an unknown layout");
+    return room || no(why, scene && open ? @"the light of the scene needs ten bits" : @"the decoded picture has an unknown layout");
 }
 
 // ---- Calls from Vela ----
@@ -943,7 +953,7 @@ uint64_t vx_ext_hostVideoStarts(uint64_t handle, uint64_t *starts, uint64_t n) {
     }
 }
 
-static vx_count read_picture(uint64_t handle, uint64_t ns, uint64_t *canvas, uint8_t *bytes, uint64_t n, uint64_t turned) {
+static vx_count read_picture(uint64_t handle, uint64_t ns, uint64_t *canvas, uint8_t *bytes, uint64_t n, uint64_t turned, bool scene) {
     @autoreleasepool {
         NSString *why = nil;
         VelashotVideo *v = video(handle, &why);
@@ -961,7 +971,7 @@ static vx_count read_picture(uint64_t handle, uint64_t ns, uint64_t *canvas, uin
                     v->failed = true;
                     ok = false;
                 }
-                ok = ok && convert(v, from, canvas, bytes, turn, &why);
+                ok = ok && convert(v, from, canvas, bytes, turn, scene, &why);
             } @catch (NSException *e) {
                 v->failed = true;
                 ok = no(&why, e.reason ?: e.name);
@@ -975,18 +985,174 @@ static vx_count read_picture(uint64_t handle, uint64_t ns, uint64_t *canvas, uin
 // Fill a canvas, or a plate with alpha, with the picture at a time. Gives its
 // number from 0.
 vx_count vx_ext_hostVideoRead(uint64_t handle, uint64_t ns, uint64_t turned, uint64_t *canvas, uint64_t n) {
-    return read_picture(handle, ns, canvas, NULL, n, turned);
+    return read_picture(handle, ns, canvas, NULL, n, turned, false);
+}
+
+// The same with the light of the scene, without a limit on either side.
+vx_count vx_ext_hostVideoScene(uint64_t handle, uint64_t ns, uint64_t turned, uint64_t *canvas, uint64_t n) {
+    return read_picture(handle, ns, canvas, NULL, n, turned, true);
 }
 
 // The numbers of the file in eight bits: blue, green, red, alpha.
 vx_count vx_ext_hostVideoBytes(uint64_t handle, uint64_t ns, uint8_t *out, uint64_t n) {
-    return read_picture(handle, ns, NULL, out, n, 0);
+    return read_picture(handle, ns, NULL, out, n, 0, false);
 }
 
 // ---- Sound ----
 
 static NSMutableData *heard;
 static uint64_t heardRate;
+
+// The packets of a track as they are in the file.
+typedef struct {
+    NSMutableData *bytes, *list;
+    uint32_t next, channels;
+} Packets;
+
+static OSStatus hand_over(AudioConverterRef converter, UInt32 *count, AudioBufferList *out, AudioStreamPacketDescription **told, void *from) {
+    (void)converter;
+    static AudioStreamPacketDescription one;
+    Packets *p = from;
+    const bool more = p->next < p->list.length / sizeof one;
+    if (more) one = ((const AudioStreamPacketDescription *)p->list.bytes)[p->next++];
+    out->mBuffers[0] = (AudioBuffer){p->channels, more ? one.mDataByteSize : 0, more ? (char *)p->bytes.mutableBytes + one.mStartOffset : NULL};
+    if (more) one.mStartOffset = 0;
+    if (told) *told = &one;
+    *count = more;
+    return noErr;
+}
+
+static Packets packets_of(AVAsset *asset, AVAssetTrack *track) {
+    Packets p = {[NSMutableData data], [NSMutableData data], 0, 0};
+    AVAssetReader *reader = [AVAssetReader assetReaderWithAsset:asset error:nil];
+    AVAssetReaderTrackOutput *output = [AVAssetReaderTrackOutput assetReaderTrackOutputWithTrack:track outputSettings:nil];
+    output.alwaysCopiesSampleData = NO;
+    if (!reader || ![reader canAddOutput:output]) return p;
+    [reader addOutput:output];
+    if (![reader startReading]) return p;
+    for (CMSampleBufferRef part; (part = [output copyNextSampleBuffer]); CFRelease(part)) {
+        CMBlockBufferRef block = CMSampleBufferGetDataBuffer(part);
+        const size_t size = block ? CMBlockBufferGetDataLength(block) : 0, was = p.bytes.length;
+        if (!size) continue;
+        p.bytes.length += size;
+        CMBlockBufferCopyDataBytes(block, 0, size, (char *)p.bytes.mutableBytes + was);
+        const AudioStreamPacketDescription *told = NULL;
+        size_t room = 0;
+        const CMItemCount count = CMSampleBufferGetNumSamples(part);
+        if (CMSampleBufferGetAudioStreamPacketDescriptionsPtr(part, &told, &room) || room < (size_t)count * sizeof *told) told = NULL;
+        SInt64 at = 0;
+        for (CMItemCount i = 0; i < count; i++) {
+            AudioStreamPacketDescription one = told ? told[i] : (AudioStreamPacketDescription){at, 0, (UInt32)CMSampleBufferGetSampleSize(part, i)};
+            if (count == 1 && !one.mDataByteSize) one = (AudioStreamPacketDescription){0, 0, (UInt32)size};
+            at += one.mDataByteSize;
+            if (one.mStartOffset < 0 || (uint64_t)one.mStartOffset + one.mDataByteSize > size) return p;
+            one.mStartOffset += (SInt64)was;
+            [p.list appendBytes:&one length:sizeof one];
+        }
+    }
+    return p;
+}
+
+// The samples of both decoders, their frames, and how far they may differ.
+typedef struct {
+    float *a;
+    const float *b;
+    int64_t count, have;
+    float by;
+} Match;
+
+static bool close_by(const Match *m, int64_t i, int64_t at) {
+    return i < m->count && at >= 0 && at < m->have && fabsf(m->a[i * 2] - m->b[at * 2]) < m->by && fabsf(m->a[i * 2 + 1] - m->b[at * 2 + 1]) < m->by;
+}
+
+static int64_t alike(const Match *m, int64_t first, int64_t n, int64_t from) {
+    int64_t good = 0;
+    for (int64_t i = first; i < first + n; i++) good += close_by(m, i, i + from);
+    return good;
+}
+
+// The frame of the second decoder where 512 frames from `i` on are, nearest to a guess.
+static int64_t search(const Match *m, int64_t i, int64_t guess) {
+    const int64_t most = llabs(guess) + m->have;
+    for (int64_t d = 0; d <= most; d++)
+        for (int side = 0; side < 2; side++) {
+            const int64_t at = side ? guess - d : guess + d;
+            int k = 0;
+            while (k < 512 && close_by(m, i + k, at + k)) k++;
+            if (k == 512) return at;
+        }
+    return -1;
+}
+
+static void replace(Match *m, int64_t first, int64_t n, int64_t from) {
+    for (int64_t i = first; i < first + n; i++)
+        if (close_by(m, i, i + from))
+            for (int k = 0; k < 2; k++) m->a[i * 2 + k] = m->b[(i + from) * 2 + k];
+}
+
+// AVAssetReader decodes AAC a little differently from run to run, and now and then it leaves
+// out the last frames. AudioConverter always does the same. So take the samples of this
+// second decoder where they are the same but for that: up to about 1e-6 for plain AAC and
+// 5e-5 for HE-AAC. With more than two channels the reader's mix is 0.0008 dB louder. The
+// reader still says when each sample sounds. `parts` has the first frame and the length of
+// every piece in `all`, and what `all` has after the last one is missing.
+static void steady(NSMutableData *all, NSData *parts, AVAsset *asset, AVAssetTrack *track, CMAudioFormatDescriptionRef form, const AudioStreamBasicDescription *own) {
+    Packets p = packets_of(asset, track);
+    p.channels = own->mChannelsPerFrame;
+    const AudioStreamBasicDescription want = {own->mSampleRate, kAudioFormatLinearPCM, kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked, 8, 1, 8, 2, 32, 0};
+    AudioConverterRef converter;
+    if (AudioConverterNew(own, &want, &converter)) return;
+    size_t size = 0;
+    const void *cookie = CMAudioFormatDescriptionGetMagicCookie(form, &size);
+    if (size) AudioConverterSetProperty(converter, kAudioConverterDecompressionMagicCookie, (UInt32)size, cookie);
+    const AudioChannelLayout *seats = CMAudioFormatDescriptionGetChannelLayout(form, &size), pair = {.mChannelLayoutTag = kAudioChannelLayoutTag_Stereo};
+    if (own->mChannelsPerFrame > 2 && seats) {
+        AudioConverterSetProperty(converter, kAudioConverterInputChannelLayout, (UInt32)size, seats);
+        AudioConverterSetProperty(converter, kAudioConverterOutputChannelLayout, sizeof pair, &pair);
+    }
+    const UInt32 raw = kConverterPrimeMethod_None;
+    AudioConverterSetProperty(converter, kAudioConverterPrimeMethod, sizeof raw, &raw);
+    NSMutableData *mine = [NSMutableData data];
+    // The last bit of a sample depends on where in memory it goes, so that is a whole page.
+    enum { PIECE = 4096 };
+    float *some;
+    if (posix_memalign((void **)&some, 16384, PIECE * 8)) abort();
+    for (;;) {
+        AudioBufferList list = {1, {{2, PIECE * 8, some}}};
+        UInt32 n = PIECE;
+        const OSStatus state = AudioConverterFillComplexBuffer(converter, hand_over, &p, &n, &list, NULL);
+        [mine appendBytes:some length:n * 8];
+        if (state || !n) break;
+    }
+    free(some);
+    AudioConverterDispose(converter);
+    const bool plain = own->mFormatID == kAudioFormatMPEG4AAC && own->mChannelsPerFrame <= 2;
+    Match m = {all.mutableBytes, mine.bytes, (int64_t)(all.length / 8), (int64_t)(mine.length / 8), plain ? 2e-6f : 2e-4f};
+    const int64_t *piece = parts.bytes, count = (int64_t)(parts.length / 16);
+    // Frame 0 of the file is frame `from` of the second decoder. A file with cuts has
+    // another number for every part.
+    int64_t from = 1024, waiting = 0;
+    bool known = false;
+    for (int64_t k = 0, searches = 0; k < count; k++) {
+        const int64_t first = piece[k * 2], n = piece[k * 2 + 1];
+        if (!known || alike(&m, first, n, from) * 2 < n) {
+            int64_t loud = first, found = -1;
+            while (loud < first + n && loud < m.count && fabsf(m.a[loud * 2]) < m.by * 100) loud++;
+            if (loud + 512 <= first + n && searches < 16) {
+                searches++;
+                found = search(&m, loud, loud + from);
+            }
+            if (found >= 0) {
+                from = found - loud;
+                known = true;
+            }
+        }
+        // Quiet pieces wait for the first one with a sound.
+        for (; known && waiting <= k; waiting++) replace(&m, piece[waiting * 2], piece[waiting * 2 + 1], from);
+    }
+    for (int64_t i = count ? piece[count * 2 - 2] + piece[count * 2 - 1] : m.count; known && i < m.count && i + from < m.have; i++)
+        memcpy(m.a + i * 2, m.b + (i + from) * 2, 8);
+}
 
 // Decode the first sound track of a movie or sound file to stereo at its own
 // rate. `info` gets the frames and the rate, or zeros without a sound track.
@@ -1009,7 +1175,9 @@ vx_result vx_ext_hostSoundOpen(const char *path, uint64_t *info, uint64_t n) {
         info[0] = info[1] = 0;
         if (!track) return trouble ? mac_fail(@"%@", mac_reason(trouble)) : mac_ok();
         CMAudioFormatDescriptionRef form = (__bridge CMAudioFormatDescriptionRef)track.formatDescriptions.firstObject;
-        const AudioStreamBasicDescription *own = form ? CMAudioFormatDescriptionGetStreamBasicDescription(form) : NULL;
+        // HE-AAC calls itself plain AAC at half the rate for old players.
+        const AudioFormatListItem *best = form ? CMAudioFormatDescriptionGetRichestDecodableFormat(form) : NULL;
+        const AudioStreamBasicDescription *own = best ? &best->mASBD : form ? CMAudioFormatDescriptionGetStreamBasicDescription(form) : NULL;
         const double rate = own ? own->mSampleRate : 0;
         if (!(rate >= 8000 && rate <= 192000)) return mac_fail(@"the sound needs 8000 to 192000 samples a second");
         NSError *error = nil;
@@ -1023,7 +1191,7 @@ vx_result vx_ext_hostSoundOpen(const char *path, uint64_t *info, uint64_t n) {
         if (![reader canAddOutput:output]) return mac_fail(@"macOS cannot decode this sound");
         [reader addOutput:output];
         if (![reader startReading]) return mac_fail(@"%@", mac_reason(reader.error));
-        NSMutableData *all = [NSMutableData data];
+        NSMutableData *all = [NSMutableData data], *parts = [NSMutableData data];
         for (CMSampleBufferRef part; (part = [output copyNextSampleBuffer]); CFRelease(part)) {
             CMBlockBufferRef block = CMSampleBufferGetDataBuffer(part);
             const size_t size = block ? CMBlockBufferGetDataLength(block) & ~(size_t)7 : 0;
@@ -1042,8 +1210,16 @@ vx_result vx_ext_hostSoundOpen(const char *path, uint64_t *info, uint64_t n) {
                 CFRelease(part);
                 return mac_fail(@"the sound cannot be read");
             }
+            const int64_t piece[2] = {(int64_t)(start / 8), (int64_t)(bytes / 8)};
+            [parts appendBytes:piece length:sizeof piece];
         }
         if (reader.status != AVAssetReaderStatusCompleted) return mac_fail(@"the sound is damaged: %@", mac_reason(reader.error));
+        // The reader sometimes stops a packet too early or too late.
+        const double whole = CMTimeGetSeconds(CMTimeRangeGetEnd(track.timeRange)) * rate, had = (double)(all.length / 8);
+        if (fabs(whole - had) <= 4096 && had > 0) all.length = (NSUInteger)llround(whole) * 8;
+        const uint32_t codec = own->mFormatID;
+        if (all.length && (codec == kAudioFormatMPEG4AAC || codec == kAudioFormatMPEG4AAC_HE || codec == kAudioFormatMPEG4AAC_HE_V2 || codec == kAudioFormatMPEG4AAC_LD || codec == kAudioFormatMPEG4AAC_ELD))
+            steady(all, parts, asset, track, form, own);
         heard = all;
         heardRate = (uint64_t)llround(rate);
         info[0] = all.length / 8;

@@ -65,6 +65,7 @@ assert list(doc) == ['meshes', 'vertices', 'triangles', 'open_ns', 'elapsed_ns',
 assert [p['frame'] for p in doc['pictures']] == [1, 12, 10], doc
 assert [p['t_ns'] for p in doc['pictures']] == [50000000, 600000000, 500000000]
 assert all(p['read_ns'] > 0 and p['png_ns'] > 0 for p in doc['pictures'])
+assert doc['meshes'] == 2 and doc['triangles'] > 500 and doc['vertices'] == 3 * doc['triangles'], doc
 assert 0 < doc['open_ns'] < doc['elapsed_ns'] and max(p['read_ns'] + p['png_ns'] for p in doc['pictures']) < doc['elapsed_ns']
 for name in ('f1.png', 'f10.png', 'f12.png'):
     assert same(f'{out}/plain/{name}', f'{out}/timed/{name}'), name

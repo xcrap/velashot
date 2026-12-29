@@ -1,5 +1,6 @@
 """Check the light that packages/videoin gives against the raw numbers of ffmpeg."""
 import json
+import math
 import os
 import struct
 import subprocess
@@ -42,7 +43,6 @@ def light(x, transfer):
         p = x ** (1 / 78.84375)
         return (max(p - 0.8359375, 0) / (18.8515625 - 18.6875 * p)) ** (1 / 0.1593017578125) * 10000 / 203
     if transfer == 18:
-        import math
         a, b, c = 0.17883277, 0.28466892, 0.55991073
         return x * x / 3 if x <= 0.5 else (math.exp((x - c) / a) + b) / 12
     return x / 12.92 if x <= 0.04045 else ((x + 0.055) / 1.055) ** 2.4
@@ -124,3 +124,47 @@ for line in out.splitlines():
     assert mean < (0.004 if 'prores' in name else 0.0005) and worst < (0.06 if 'prores' in name else 0.004), name
     count += 1
 assert count == 13, count
+
+
+def scene(v):
+    x = abs(v)
+    return math.copysign(x / 4.5 if x < 0.081242858 else ((x + 0.099296827) / 1.099296827) ** (1 / 0.45), v)
+
+
+scenes = 0
+for line in out.splitlines():
+    words = line.split()
+    if len(words) != 3 or words[1] != 'scene':
+        continue
+    name, full = words[0], words[2] == 'pc'
+    path = os.path.join(stage, name)
+    plate = struct.unpack('<8Q%dd' % (W * H * 4), open(path + '.light', 'rb').read())[8:]
+    form = json.loads(subprocess.check_output(['ffprobe', '-v', 'error', '-show_streams', '-of', 'json', path]))['streams'][0]['pix_fmt']
+    raw = subprocess.check_output(['ffmpeg', '-v', 'error', '-i', path, '-f', 'rawvideo', '-pix_fmt', form, '-'])
+    down = 1 if '422' in form else 2
+    cw, ch = W // 2, H // down
+    size = W * H + 2 * cw * ch
+    f = struct.unpack('<%dH' % (len(raw) // 2), raw)[2 * size:3 * size]
+    worst, low, high = 0, 0, 0
+    for y in range(0, H, 3):
+        for x in range(W):
+            c = []
+            for plane in range(2):
+                base = W * H + plane * cw * ch
+                u, v = min(x / 2, cw - 1), min(max(y / 2 - 0.25, 0), ch - 1) if down == 2 else y
+                i, j = int(u), int(v)
+                i1, j1 = min(i + 1, cw - 1), min(j + 1, ch - 1)
+                a = f[base + j * cw + i] * (1 - u + i) + f[base + j * cw + i1] * (u - i)
+                b = f[base + j1 * cw + i] * (1 - u + i) + f[base + j1 * cw + i1] * (u - i)
+                c.append((a * (1 - v + j) + b * (v - j) - 512) / (1023 if full else 896))
+            l = f[y * W + x] / 1023 if full else (f[y * W + x] - 64) / 876
+            want = [scene(v) for v in (l + 1.5748 * c[1], l - 0.187324273 * c[0] - 0.468124273 * c[1], l + 1.8556 * c[0])]
+            at = (y * W + x) * 4
+            assert plate[at + 3] == 1, name
+            for k in range(3):
+                worst = max(worst, abs(plate[at + k] - want[k]) / max(1, abs(want[k])))
+                low, high = min(low, plate[at + k]), max(high, plate[at + k])
+    print('%-16s scene: worst %.7f from %.3f to %.3f' % (name, worst, low, high))
+    assert worst < 2e-6 and low < -0.05 and high > 1.3, name
+    scenes += 1
+assert scenes == 3, scenes

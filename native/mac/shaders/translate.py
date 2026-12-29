@@ -282,10 +282,9 @@ class Parser:
 # ---- Meaning ----
 
 # Words of the path state that hold 64-bit random keys, and where the upper half goes.
-# The path's own state grows by that word; the walk through a volume has 64 words and
-# uses the first `walkSize`.
-WIDE_SLOTS = {('tracepath', 'key'): ('size', 0), ('tracevolume', 'key'): ('walkSize', 23)}
-GROWS = {('tracepath', 'size'): 1}
+# Each goes behind the words that the package counts, which grow by one.
+WIDE_SLOTS = {('tracepath', 'key'): 'size', ('tracevolume', 'key'): 'walkSize'}
+GROWS = {('tracepath', 'size'): 1, ('tracevolume', 'walkSize'): 1}
 # How far the corners behind a surface point reach. A ray that leaves the point
 # starts that much further out, because a float is as coarse as its corners are far.
 TOUCH = {('tracesurface', 'read'): 'max(peak(abs(b)), peak(abs(c)))', ('tracesurface', 'ball'): 'radius'}
@@ -465,11 +464,7 @@ class Translator:
         r = self.resolve(mod, i) if i[0] in ('name', 'field') else None
         if not r or r[0] != 'const' or r[1:] not in WIDE_SLOTS:
             return None
-        name, more = WIDE_SLOTS[r[1:]]
-        at = int(self.module(r[1])['consts'][name][1]) + more
-        if r[1] == 'tracevolume' and at != 63:
-            raise SystemExit('tracevolume.walkSize has changed: check where its key goes')
-        return at
+        return int(self.module(r[1])['consts'][WIDE_SLOTS[r[1:]]][1])
 
     def widths(self):
         self.wides = {(k, '=') for k in (('num', 'hash'), ('num', 'hash2'), ('num', 'mix64'))}

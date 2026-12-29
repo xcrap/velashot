@@ -288,6 +288,7 @@ struct Kept {
 };
 static_assert(sizeof(Kept) <= WIDE_STATE * 4, "wide_abi.h: a pixel needs more room between batches");
 static_assert(tracewide_arena == WIDE_SUMS, "wide_abi.h: the sums of a pixel have another size");
+static_assert(tracevolume_walkSize <= 64, "the scratch array k is too short for a walk through a volume");
 
 kernel void WIDE_NAME(constant WideParams &e [[buffer(0)]], device const uint *words [[buffer(1)]], constant Rays &rays [[buffer(2)]],
                       device const uint *t [[buffer(3)]], device const uint *lut [[buffer(4)]], constant uint *plan [[buffer(5)]],

@@ -1,6 +1,6 @@
 // Made by translate.py from wide_core.metal and the packages below. Do not edit:
 // change those and run it again.
-// from b447022a595518abe7b0cef41d7af2ff8496ab0e: bsdf bsdfcloth bsdffiber bsdffuzz bsdfwide light lightdome lightstar lighttree material materialvolume num pyronoise pyrotile scene texture trace traceair tracefire tracegrain tracelamp tracelens tracemap tracemist tracepane tracepath traceplan traceprobe tracereservoir traceskin tracesmokebox tracesmokefine tracesmokejet tracesmokelamp tracesmokelobe tracesmokemany tracesmokewalk tracesmokewet tracestack tracestellar tracesurface traceveil tracevolume traceweather tracewide vec world worldcast worldwide
+// from 8b1e2509838b1c6d391723f106552b7c38333ca2: bsdf bsdfcloth bsdffiber bsdffuzz bsdfwide light lightdome lightstar lighttree material materialvolume num pyronoise pyrotile scene texture trace traceair tracefire tracegrain tracelamp tracelens tracemap tracemist tracepane tracepath traceplan traceprobe tracereservoir traceskin tracesmokebox tracesmokefine tracesmokejet tracesmokelamp tracesmokelobe tracesmokemany tracesmokewalk tracesmokewet tracestack tracestellar tracesurface traceveil tracevolume traceweather tracewide vec world worldcast worldwide
 
 // The part of the wide path tracer that is written by hand: numbers, random
 // keys, ray casts through Metal's structures. wide_paths.metal follows it, made
@@ -898,7 +898,7 @@ constant uint tracevolume_scatterScale = 21u;
 constant uint tracevolume_simpleScatters = 6u;
 constant uint tracevolume_stride = 3u;
 constant uint tracevolume_table = 23u;
-constant uint tracevolume_walkSize = 40u;
+constant uint tracevolume_walkSize = 40u + 1u;
 constant uint tracewide_extra = 40u;
 constant uint tracewide_arena = tracewide_extra + 40u;
 constant uint tracewide_guide = 20u;
@@ -6466,7 +6466,7 @@ static void tracevolume_begin(D_ d, W_ w, T_ t, uint object, uint look, float ti
     d[tracevolume_glows] = 0u;
     d[tracevolume_scatterScale] = word_of(scale);
     d[tracevolume_rateScale] = word_of(rates);
-    set_word64(d, tracevolume_key, 63u, k);
+    set_word64(d, tracevolume_key, 40u, k);
     for (uint a = 0u; a < 3u; a++) {
         float size = float(w[from + a]) * 0.125f;
         float half_ = real_of(w[look + material_volumeHalf + a]);
@@ -6500,8 +6500,8 @@ static float tracevolume_largest(float a, float b, float c) {
 
 template <typename D_, typename W_, typename T_>
 far_call static bool tracevolume_advance(D_ d, W_ w, T_ t, uint look) {
-    set_word64(d, tracevolume_key, 63u, num_hash(word64(d, tracevolume_key, 63u) + 0x9E3779B97F4A7C15ul));
-    float tau = 0.0f - num_log(1.0f - num_unit(word64(d, tracevolume_key, 63u)) * 0.9999999999f);
+    set_word64(d, tracevolume_key, 40u, num_hash(word64(d, tracevolume_key, 40u) + 0x9E3779B97F4A7C15ul));
+    float tau = 0.0f - num_log(1.0f - num_unit(word64(d, tracevolume_key, 40u)) * 0.9999999999f);
     float far = real_of(d[tracevolume_reach]);
     while (tau >= (real_of(d[tracevolume_end]) - real_of(d[tracevolume_now])) * real_of(d[tracevolume_rate])) {
         if (real_of(d[tracevolume_end]) >= far) {
@@ -6642,8 +6642,8 @@ far_call static float3 tracevolume_left(W_ w, T_ t, uint object, uint look, floa
                 return float3(0.0f, 0.0f, 0.0f);
             }
             if (best < roulette) {
-                set_word64(d, tracevolume_key, 63u, num_hash(word64(d, tracevolume_key, 63u) + 0x6a09e667u));
-                if (uint(word64(d, tracevolume_key, 63u) & 3u) != 0u) {
+                set_word64(d, tracevolume_key, 40u, num_hash(word64(d, tracevolume_key, 40u) + 0x6a09e667u));
+                if (uint(word64(d, tracevolume_key, 40u) & 3u) != 0u) {
                     return float3(0.0f, 0.0f, 0.0f);
                 }
                 r = r * 4.0f;
@@ -9144,8 +9144,8 @@ static float tracevolume_simpler(W_ w, uint look, uint scatters) {
 
 template <typename D_>
 static float tracepath_roll(D_ d) {
-    set_word64(d, tracevolume_key, 63u, num_hash(word64(d, tracevolume_key, 63u) + 0x9E3779B97F4A7C15ul));
-    return num_unit(word64(d, tracevolume_key, 63u));
+    set_word64(d, tracevolume_key, 40u, num_hash(word64(d, tracevolume_key, 40u) + 0x9E3779B97F4A7C15ul));
+    return num_unit(word64(d, tracevolume_key, 40u));
 }
 
 template <typename W_>
@@ -14164,6 +14164,7 @@ struct Kept {
 };
 static_assert(sizeof(Kept) <= WIDE_STATE * 4, "wide_abi.h: a pixel needs more room between batches");
 static_assert(tracewide_arena == WIDE_SUMS, "wide_abi.h: the sums of a pixel have another size");
+static_assert(tracevolume_walkSize <= 64, "the scratch array k is too short for a walk through a volume");
 
 kernel void WIDE_NAME(constant WideParams &e [[buffer(0)]], device const uint *words [[buffer(1)]], constant Rays &rays [[buffer(2)]],
                       device const uint *t [[buffer(3)]], device const uint *lut [[buffer(4)]], constant uint *plan [[buffer(5)]],
