@@ -11,7 +11,7 @@ tests = [line.split()[1] for line in lines if re.fullmatch(r"ok\s+\w+", line)]
 details = [s for s in lines if not re.match(r"^(ok\s|Missing \.build/)", s)]
 summary = []
 if tests:
-    summary.append(f"{len(tests)} tests returned ok. See skip checks below.")
+    summary.append("Returned ok before checking for skips: " + ", ".join(tests))
 if run.returncode:
     summary.extend(details[:45])
     if len(details) > 45:
