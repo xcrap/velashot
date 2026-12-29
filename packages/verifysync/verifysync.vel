@@ -1,0 +1,221 @@
+// Whether a loop joins without a step, and how far two sounds lie apart. Ported from
+// Bloodshot's src/verify/audio: audio_sync.blood.
+//
+// A track is a u64[] as in the audio packages and a signal is a u64[] of doubles
+// without a header, as audio.mono returns it.
+import audio
+import audioqa
+import commands
+import loudness
+import num
+
+const undefined = 0x7FF8000000000000
+
+// ---- Loops ----
+
+struct Loop {
+    ok: bool
+    // Step of each channel from the last frame to the first, and how far that step
+    // is from the slopes on both sides.
+    left: f64
+    right: f64
+    slope: f64
+    // Level of the first and the last 20 ms in dBFS.
+    startDb: f64
+    endDb: f64
+    // Frames of crossfade that would mend the loop, 0 when it is clean or too short.
+    fade: u64
+}
+
+fn levelOf(t: u64[], from: u64, to: u64) -> f64 {
+    if to <= from { return -120.0 }
+    sum = 0.0
+    for i in 8 + 2 * from..8 + 2 * to {
+        x = audio.finiteOr0(fromBits(t[i]))
+        sum = sum + 0.5 * x * x
+    }
+    return loudness.level(sqrt(sum / f64(to - from)))
+}
+
+// Largest step when the last `size` frames fade into the first with equal power.
+fn fadedStep(t: u64[], size: u64) -> f64 {
+    tail = t[0] - size
+    most = 0.0
+    for c in 0..2 {
+        before = fromBits(t[8 + 2 * (tail - 1) + c])
+        for i in 0..size {
+            a = f64(i + 1) / f64(size + 1) * 0.5 * num.pi()
+            x = fromBits(t[8 + 2 * (tail + i) + c]) * num.cos(a) + fromBits(t[8 + 2 * i + c]) * num.sin(a)
+            most = num.max(most, num.abs(x - before))
+            before = x
+        }
+        most = num.max(most, num.abs(fromBits(t[8 + 2 * size + c]) - before))
+    }
+    return most
+}
+
+// Judge the step from the end of a loop to its start. The levels on both sides must
+// match within 6 dB, unless a quiet tail runs smoothly into an attack on beat one.
+fn loop(t: u64[]) -> Loop {
+    n = t[0]
+    if n < 2 { return Loop(false, 0.0, 0.0, 0.0, -120.0, -120.0, 0) }
+    none = fromBits(undefined)
+    wrap = floats(2)
+    slope = 0.0
+    beside = 0.0
+    tailSlope = 0.0
+    for c in 0..2 {
+        first = fromBits(t[8 + c])
+        last = fromBits(t[6 + 2 * n + c])
+        if first - first != 0.0 || last - last != 0.0 { return Loop(false, none, none, none, none, none, 0) }
+        rise = fromBits(t[10 + c]) - first
+        fall = last - fromBits(t[4 + 2 * n + c])
+        wrap[c] = first - last
+        slope = num.max(slope, num.abs(wrap[c] - 0.5 * (rise + fall)))
+        beside = num.max(beside, num.max(num.abs(rise), num.abs(fall)))
+        tailSlope = num.max(tailSlope, num.abs(fall))
+    }
+    width = t[1] * 20 / 1000
+    if width > n / 2 { width = n / 2 }
+    if width == 0 { width = 1 }
+    start = levelOf(t, 0, width)
+    end = levelOf(t, n - width, n)
+    step = num.max(num.abs(wrap[0]), num.abs(wrap[1]))
+    silent = start <= -90.0 && end <= -90.0
+    level = silent || num.abs(start - end) <= 6.0
+    if !level && start > end {
+        short = t[1] / 1000
+        if short > width { short = width }
+        if short == 0 { short = 1 }
+        smooth = step <= num.max(0.01, 1.25 * tailSlope) && slope <= 0.01
+        level = short < width && smooth && start - levelOf(t, 0, short) >= 3.0
+    }
+    ok = step <= num.max(0.05, 1.25 * beside) && slope <= 0.05 && level
+    fade = 0
+    if !ok && n >= 64 {
+        best = 1.0e9
+        size = 16
+        while size <= 2048 && size <= n / 4 && size + 1 < n {
+            s = fadedStep(t, size)
+            if s < best {
+                best = s
+                fade = size
+            }
+            if s <= 0.02 { break }
+            size = size * 2
+        }
+    }
+    return Loop(ok, num.abs(wrap[0]), num.abs(wrap[1]), slope, start, end, fade)
+}
+
+fn asJson(l: Loop) -> string {
+    a = "{\"ok\":" + commands.yes(l.ok) + ",\"wrap_delta_l\":" + audioqa.number(l.left, 5) + ",\"wrap_delta_r\":" + audioqa.number(l.right, 5)
+    a = a + ",\"wrap_slope_delta\":" + audioqa.number(l.slope, 5) + ",\"rms_start_db\":" + audioqa.number(l.startDb, 2)
+    return a + ",\"rms_end_db\":" + audioqa.number(l.endDb, 2) + ",\"best_xfade_samples\":" + text(l.fade) + "}"
+}
+
+// ---- Two sounds against each other ----
+
+// How much the level rises in every hop, smoothed over three.
+fn attacks(x: u64[], hop: u64, rate: u64) -> f64[] {
+    n = (x.len + hop - 1) / hop
+    raw = floats(n)
+    release = num.exp(-f64(hop) / (0.010 * f64(rate)))
+    before = 0.0
+    for i in 0..n {
+        to = (i + 1) * hop
+        if to > x.len { to = x.len }
+        sum = 0.0
+        for j in i * hop..to {
+            v = audio.finiteOr0(fromBits(x[j]))
+            sum = sum + v * v
+        }
+        level = sqrt(sum / f64(to - i * hop))
+        if level <= before { level = level + release * (before - level) }
+        raw[i] = num.max(level - before, 0.0)
+        before = level
+    }
+    out = floats(n)
+    for i in 0..n {
+        out[i] = 0.5 * raw[i]
+        if i > 0 { out[i] = out[i] + 0.25 * raw[i - 1] }
+        if i + 1 < n { out[i] = out[i] + 0.25 * raw[i + 1] }
+    }
+    return move out
+}
+
+// Product of `a` with `b` moved `lag` hops earlier.
+fn product(a: f64[], b: f64[], lag: i64) -> f64 {
+    skipA = 0
+    skipB = 0
+    if lag < 0 { skipA = u64(-lag) } else { skipB = u64(lag) }
+    sum = 0.0
+    if skipA >= a.len || skipB >= b.len { return sum }
+    n = a.len - skipA
+    if b.len - skipB < n { n = b.len - skipB }
+    for i in 0..n { sum = sum + a[skipA + i] * b[skipB + i] }
+    return sum
+}
+
+fn fourths(x: f64[]) -> f64[] {
+    out = floats((x.len + 3) / 4)
+    for i in 0..x.len { out[i / 4] = out[i / 4] + x[i] }
+    return move out
+}
+
+fn energy(x: f64[]) -> f64 {
+    sum = 0.0
+    for v in x { sum = sum + v * v }
+    return sum
+}
+
+fn bestLag(a: f64[], b: f64[], from: i64, to: i64) -> i64 {
+    best = from
+    most = -1.0
+    lag = from
+    while lag <= to {
+        v = product(a, b, lag)
+        if v > most {
+            most = v
+            best = lag
+        }
+        lag = lag + 1
+    }
+    return best
+}
+
+// How many milliseconds the attacks of `got` come after those of `reference`, up to
+// `most` either way. 0 for silence.
+fn offsetMs(reference: u64[], got: u64[], rate: u64, most: f64) -> f64 {
+    if reference.len == 0 || got.len == 0 || most - most != 0.0 || !(most > 0.0) { return 0.0 }
+    // Half a millisecond for each hop, and a parabola between hops.
+    hop = rate / 2000
+    if hop == 0 { hop = 1 }
+    unit = f64(hop) * 1000.0 / f64(rate)
+    reach = i64(num.floor(most / unit + 0.5))
+    if reach < 1 { reach = i64(1) }
+    a = attacks(reference, hop, rate)
+    b = attacks(got, hop, rate)
+    if !(energy(a) > 1.0e-18) || !(energy(b) > 1.0e-18) { return 0.0 }
+    from = -reach
+    to = reach
+    if reach > 128 {
+        coarseA = fourths(a)
+        coarseB = fourths(b)
+        far = (reach + 3) / 4
+        near = bestLag(coarseA, coarseB, -far, far)
+        if near * 4 - 8 > from { from = near * 4 - 8 }
+        if near * 4 + 8 < to { to = near * 4 + 8 }
+    }
+    best = bestLag(a, b, from, to)
+    top = product(a, b, best)
+    if !(top > 0.0) { return 0.0 }
+    more = 0.0
+    if best > -reach && best < reach {
+        low = product(a, b, best - 1)
+        high = product(a, b, best + 1)
+        bend = low - 2.0 * top + high
+        if bend < -1.0e-18 { more = num.clamp(0.5 * (low - high) / bend, -0.5, 0.5) }
+    }
+    return (f64(best) + more) * unit
+}

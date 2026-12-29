@@ -1,0 +1,631 @@
+// Looks at flowing water in numbers. `flow gauge` reads diagnostic plates at places of
+// a survey, and `flow strip` slices lines across a movie into a picture of space over
+// time. Ported from Bloodshot's tools/flow.blood, flow_strip.blood and flow_png.blood.
+//
+// Pictures come through packages/picture and movies through packages/videoin, where
+// upstream has its own PNG reader and ffmpeg.
+import capturepng
+import commands
+import decimal
+import host
+import mediafolder
+import num
+import picture
+import scan
+import videoin
+
+enum Kind { Water, Heights, Arrival, Surface }
+
+const usage = "usage: velashot flow <gauge|strip> [options]\n  gauge  Read ungraded flow diagnostic PNG plates in survey coordinates (JSONL).\n  strip  Sample one or more lines across a movie into a space-time PNG.\n"
+const gaugeUsage = "usage: velashot flow gauge --domain X Y EXTENT --station NAME X Y [--station ...] [--radius R]\n                  [--heights | --arrival | --surface] PLATE [PLATE ...]\n"
+const stripUsage = "usage: velashot flow strip MOVIE --line X0 Y0 X1 Y1 [--line ...] --out OUT.png\n                  [--width N] [--scale N] [--survey LENS.tsv [--origin N] [--z Z]]\n"
+
+const MOST_SIDE = 16384
+
+// ---- Rounding ----
+
+// The product of x and 1000 is p + low, exactly.
+fn low1000(x: f64, p: f64) -> f64 {
+    c = 134217729.0 * x
+    a = c - (c - x)
+    b = x - a
+    // 1000 has few digits, so both parts multiply without rounding.
+    return (a * 1000.0 - p) + b * 1000.0
+}
+
+// Three places as Python rounds them, by the exact value of x between 0 and 1.
+fn three(x: f64) -> f64 {
+    p = x * 1000.0
+    low = low1000(x, p)
+    whole = num.floor(p)
+    if p - whole == 0.5 && low > 0.0 { return (whole + 1.0) / 1000.0 }
+    if p - whole == 0.5 && low < 0.0 { return whole / 1000.0 }
+    return commands.even(p) / 1000.0
+}
+
+// Three places as NumPy rounds them.
+fn near(x: f64) -> f64 { return commands.even(x * 1000.0) / 1000.0 }
+
+// The 10th, 50th and 90th percentile with linear interpolation. None without values.
+fn quantiles(values: vector) -> string {
+    if values.len == 0 { return "[]" }
+    keys = vector()
+    for v in values { push(mut keys, order(fromBits(v))) }
+    sort(mut keys)
+    last = f64(keys.len - 1)
+    list = stringVector()
+    for k in 0..3 {
+        p = 0.1
+        if k == 1 { p = 0.5 }
+        if k == 2 { p = 0.9 }
+        v = p * last
+        a = value(keys[u64(num.floor(v))])
+        b = value(keys[u64(num.ceil(v))])
+        t = v - num.floor(v)
+        x = a + (b - a) * t
+        if t >= 0.5 { x = b - (b - a) * (1.0 - t) }
+        push(mut list, decimal.write(near(x)))
+    }
+    return "[" + joinText(list, ", ") + "]"
+}
+
+// The bits of a double in an order that a sort of whole numbers keeps.
+fn order(x: f64) -> u64 {
+    b = floatBits(x)
+    if b >> 63 == 1 { return ~b }
+    return b | 0x8000000000000000
+}
+
+fn value(k: u64) -> f64 {
+    if k >> 63 == 1 { return fromBits(k & 0x7FFFFFFFFFFFFFFF) }
+    return fromBits(~k)
+}
+
+// ---- Arguments ----
+
+fn realOf(raw: string, label: string) -> Result<f64> {
+    n = commands.number(commands.trim(raw))
+    if !n.ok { return failure("invalid float for " + label + ": " + raw) }
+    return n
+}
+
+fn wholeOf(raw: string, label: string) -> Result<i64> {
+    n = commands.signed(commands.trim(raw))
+    if !n.ok { return failure("invalid int for " + label + ": " + raw) }
+    return n
+}
+
+fn finite(x: f64) -> bool { return x - x == 0.0 }
+
+// Without doubled slashes and single dots.
+fn cleanPath(raw: string) -> string {
+    head = ""
+    if commands.starts(raw, "/") { head = "/" }
+    if commands.starts(raw, "//") && !commands.starts(raw, "///") { head = "//" }
+    all = stringVector()
+    commands.split(raw, "/", mut all)
+    kept = stringVector()
+    for p in all { if p != "" && p != "." { push(mut kept, p) } }
+    s = head + joinText(kept, "/")
+    if s == "" { return "." }
+    return s
+}
+
+fn joined(folder: string, name: string) -> string {
+    if folder == "." { return name }
+    if commands.ends(folder, "/") { return folder + name }
+    return folder + "/" + name
+}
+
+// ---- Gauge ----
+
+// The plain bytes of a square PNG with eight bits: red, green and blue of every pixel.
+// `size` gets the length of a side.
+fn plate(path: string, mut size: u64[], mut out: byteVector) -> Result<bool> {
+    if !host.exists(path) { return failure(path + ": not found") }
+    data = host.read(path)
+    square = "expected a square PNG: " + path
+    if data.len < 33 { return failure(square) }
+    if data[0] != 137 || data[1] != 'P' || data[2] != 'N' || data[3] != 'G' { return failure(square) }
+    w = data[16] << 24 | data[17] << 16 | data[18] << 8 | data[19]
+    h = data[20] << 24 | data[21] << 16 | data[22] << 8 | data[23]
+    if w != h { return failure(square) }
+    plain = "expected a plain 8-bit PNG: " + path
+    if w == 0 || w > MOST_SIDE || data[24] != 8 || data[28] != 0 { return failure(plain) }
+    info = picture.probe(data, picture.Use.Data)
+    if !info.ok { return failure(plain) }
+    t = picture.read(data, picture.Use.Data, 4)
+    size[0] = w
+    for i in 0..w * h {
+        for c in 0..3 { push(mut out, u64(fromBits(t[8 + i * 4 + c]) * 255.0 + 0.5)) }
+    }
+    return success(true)
+}
+
+// The samples of a plate around a place, three bytes each.
+fn around(p: byteVector, n: u64, x: f64, y: f64, domain: u64[], name: string, mut out: vector) -> Result<bool> {
+    side = f64(n)
+    k = side / fromBits(domain[2])
+    u = (x - fromBits(domain[0])) * k
+    v = (y - fromBits(domain[1])) * k
+    if !(u >= 0.0 && u < side && v >= 0.0 && v < side) { return failure(name + " outside survey domain") }
+    r = fromBits(domain[3]) * k
+    reach = num.max(1.0, r)
+    i0 = 0
+    if u - reach > 0.0 { i0 = u64(u - reach) }
+    j0 = 0
+    if v - reach > 0.0 { j0 = u64(v - reach) }
+    i1 = n
+    if u + reach < side { i1 = u64(num.ceil(u + reach)) }
+    j1 = n
+    if v + reach < side { j1 = u64(num.ceil(v + reach)) }
+    for j in j0..j1 {
+        dy = f64(j) + 0.5 - v
+        for i in i0..i1 {
+            dx = f64(i) + 0.5 - u
+            if dx * dx + dy * dy <= r * r { for c in 0..3 { push(mut out, u64(p[(j * n + i) * 3 + c])) } }
+        }
+    }
+    if out.len == 0 { for c in 0..3 { push(mut out, u64(p[(u64(v) * n + u64(u)) * 3 + c])) } }
+    return success(true)
+}
+
+// The reading at a station as JSON.
+fn reading(s: vector, kind: Kind) -> string {
+    n = s.len / 3
+    hits = 0
+    a = vector()
+    b = vector()
+    c = vector()
+    for i in 0..n {
+        red = f64(s[3 * i])
+        green = f64(s[3 * i + 1])
+        blue = f64(s[3 * i + 2])
+        match kind {
+            Arrival {
+                code = red * 65536.0 + green * 256.0 + blue
+                if code > 0.0 {
+                    hits = hits + 1
+                    push(mut a, floatBits((code - 1.0) / 1000.0))
+                }
+            }
+            Surface {
+                if blue > 0.0 {
+                    hits = hits + 1
+                    push(mut a, floatBits((red - 128.0) / 100.0))
+                    push(mut b, floatBits(green / 255.0))
+                    push(mut c, floatBits(blue / 16.0))
+                }
+            }
+            Heights {
+                bed = red * 0.5 - 16.0
+                push(mut a, floatBits(bed))
+                push(mut b, floatBits(bed + green / 8.0))
+                if blue > 0.0 {
+                    hits = hits + 1
+                    push(mut c, floatBits(blue / 8.0 - 16.0))
+                }
+            }
+            Water {
+                if red > 0.0 {
+                    hits = hits + 1
+                    push(mut a, floatBits(red / 16.0))
+                    push(mut b, floatBits(green * 2.0))
+                    push(mut c, floatBits(blue / 255.0))
+                }
+            }
+        }
+    }
+    share = decimal.write(three(f64(hits) / f64(n)))
+    match kind {
+        Arrival { return "{\"reached\": " + share + ", \"arrival_s\": " + quantiles(a) + "}" }
+        Surface { return "{\"wet\": " + share + ", \"wave\": " + quantiles(a) + ", \"foam\": " + quantiles(b) + ", \"depth\": " + quantiles(c) + "}" }
+        Heights { return "{\"wet\": " + share + ", \"basement\": " + quantiles(a) + ", \"top\": " + quantiles(b) + ", \"stage\": " + quantiles(c) + "}" }
+        Water { return "{\"wet\": " + share + ", \"depth\": " + quantiles(a) + ", \"speed\": " + quantiles(b) + ", \"air\": " + quantiles(c) + "}" }
+    }
+}
+
+fn chosen(now: Kind, want: Kind) -> Result<Kind> {
+    if now != Kind.Water && now != want { return failure("--heights, --arrival and --surface are mutually exclusive") }
+    return success(want)
+}
+
+// The name of an option and its value after an equals sign.
+fn nameOf(raw: string) -> string { return commands.cut(raw, 0, commands.find(raw, "=", 0)) }
+
+fn plain(raw: string) -> Result<bool> {
+    if commands.find(raw, "=", 0) < raw.len { return failure(nameOf(raw) + " does not take an inline value") }
+    return success(true)
+}
+
+// The value of an option, which is behind its equals sign or the next argument.
+fn valueOf(args: stringVector, i: u64) -> Result<string> {
+    raw = args[i]
+    eq = commands.find(raw, "=", 0)
+    if eq < raw.len { return success(commands.after(raw, eq + 1)) }
+    if i + 1 >= args.len { return failure("missing value for " + raw) }
+    return success(args[i + 1])
+}
+
+fn step(raw: string) -> u64 {
+    if commands.find(raw, "=", 0) < raw.len { return 0 }
+    return 1
+}
+
+fn gauge(args: stringVector, mut out: stringVector) -> Result<bool> {
+    plates = stringVector()
+    names = stringVector()
+    places = vector()
+    domain = array(4)
+    placed = false
+    kind = Kind.Water
+    words = false
+    i = 1
+    while i < args.len {
+        raw = args[i]
+        name = nameOf(raw)
+        if words || !commands.starts(raw, "-") || raw == "-" { push(mut plates, raw) }
+        else if raw == "--" { words = true }
+        else if name == "-h" || name == "--help" {
+            push(mut out, gaugeUsage)
+            return success(true)
+        }
+        else if name == "--heights" {
+            plain(raw)?
+            kind = chosen(kind, Kind.Heights)?
+        }
+        else if name == "--arrival" {
+            plain(raw)?
+            kind = chosen(kind, Kind.Arrival)?
+        }
+        else if name == "--surface" {
+            plain(raw)?
+            kind = chosen(kind, Kind.Surface)?
+        }
+        else if name == "--radius" {
+            domain[3] = floatBits(realOf(valueOf(args, i)?, "--radius")?)
+            i = i + step(raw)
+        }
+        else if name == "--domain" {
+            plain(raw)?
+            if i + 3 >= args.len { return failure("--domain requires X Y EXTENT") }
+            for k in 0..3 { domain[k] = floatBits(realOf(args[i + 1 + k], "--domain")?) }
+            placed = true
+            i = i + 3
+        }
+        else if name == "--station" {
+            plain(raw)?
+            if i + 3 >= args.len { return failure("--station requires NAME X Y") }
+            push(mut names, args[i + 1])
+            push(mut places, floatBits(realOf(args[i + 2], "--station")?))
+            push(mut places, floatBits(realOf(args[i + 3], "--station")?))
+            i = i + 3
+        }
+        else { return failure("unknown option: " + raw) }
+        i = i + 1
+    }
+    if plates.len == 0 { return failure("at least one plate is required") }
+    if !placed { return failure("--domain is required") }
+    if names.len == 0 { return failure("--station is required") }
+    all = fromBits(domain[0]) + fromBits(domain[1]) + fromBits(domain[2]) + fromBits(domain[3])
+    if !finite(all) || !(fromBits(domain[2]) > 0.0) || fromBits(domain[3]) < 0.0 { return failure("use finite coordinates, positive extent and nonnegative radius") }
+    for s in 0..names.len {
+        for t in s + 1..names.len { if names[s] == names[t] { return failure("each station must have a distinct name") } }
+    }
+    for raw in plates {
+        source = cleanPath(raw)
+        paths = stringVector()
+        listed(source, mut paths)?
+        for path in paths {
+            size = array(1)
+            p = byteVector()
+            plate(path, mut size, mut p)?
+            parts = stringVector()
+            for s in 0..names.len {
+                seen = vector()
+                around(p, size[0], fromBits(places[2 * s]), fromBits(places[2 * s + 1]), domain, names[s], mut seen)?
+                push(mut parts, jsonQuote(names[s]) + ": " + reading(seen, kind))
+            }
+            push(mut out, "{\"plate\": " + jsonQuote(path) + ", \"stations\": {" + joinText(parts, ", ") + "}}\n")
+        }
+    }
+    return success(true)
+}
+
+// A file, or the PNG files of a folder in the order of their names.
+fn listed(source: string, mut paths: stringVector) -> Result<bool> {
+    f = mediafolder.open(source)
+    if !f.ok {
+        push(mut paths, source)
+        return success(true)
+    }
+    all = stringVector()
+    done = mediafolder.names(f.value, mut all)
+    mediafolder.close(f.value)
+    if !done.ok { return failure(source + ": " + done.error) }
+    for name in all { if commands.ends(name, ".png") { push(mut paths, joined(source, name)) } }
+    if paths.len == 0 { return failure("no plates in " + source) }
+    return success(true)
+}
+
+// ---- Strip ----
+
+// The seven numbers of each frame of a survey: centre x and y, width, azimuth,
+// elevation, focal length and roll, in degrees.
+const POSE = 7
+
+fn survey(path: string, mut poses: vector) -> Result<bool> {
+    if !host.exists(path) { return failure(path + ": not found") }
+    data = host.read(path)
+    words = scan.asText(data)
+    if !words.ok { return failure("invalid UTF-8 in survey: " + path) }
+    rows = stringVector()
+    commands.lines(words.value, mut rows)
+    wanted = stringVector()
+    commands.words("frame x y width azimuth elevation focal", mut wanted)
+    columns = array(8)
+    header = false
+    for row in rows {
+        if row == "" { continue }
+        fields = stringVector()
+        commands.split(row, "\t", mut fields)
+        if !header {
+            for r in 0..7 {
+                columns[r] = ~0
+                for j in 0..fields.len { if fields[fields.len - 1 - j] == wanted[r] { columns[r] = fields.len - 1 - j } }
+                if columns[r] == ~0 { return failure("missing survey column: " + wanted[r]) }
+            }
+            columns[7] = ~0
+            for j in 0..fields.len { if fields[fields.len - 1 - j] == "roll_deg" { columns[7] = fields.len - 1 - j } }
+            header = true
+            continue
+        }
+        at = poses.len / POSE
+        wrong = "invalid survey at frame " + text(at)
+        for r in 0..7 { if columns[r] >= fields.len { return failure(wrong) } }
+        ok = wholeOf(fields[columns[0]], "frame")? == i64(at)
+        v = array(POSE)
+        for r in 0..6 { v[r] = floatBits(realOf(fields[columns[r + 1]], wanted[r + 1])?) }
+        if columns[7] != ~0 {
+            if columns[7] >= fields.len { return failure(wrong) }
+            v[6] = floatBits(realOf(fields[columns[7]], "roll_deg")?)
+        }
+        for x in v { if !finite(fromBits(x)) { ok = false } }
+        if !ok || !(fromBits(v[2]) > 0.0) || !(fromBits(v[5]) > 0.0) { return failure(wrong) }
+        for x in v { push(mut poses, x) }
+    }
+    if poses.len == 0 { return failure("empty survey") }
+    return success(true)
+}
+
+// How many samples a line has, from its end up to its start.
+fn samplesOf(lines: vector, i: u64) -> u64 {
+    dx = fromBits(lines[4 * i + 2]) - fromBits(lines[4 * i])
+    dy = fromBits(lines[4 * i + 3]) - fromBits(lines[4 * i + 1])
+    return u64(commands.even(sqrt(dx * dx + dy * dy))) + 1
+}
+
+// The places of the samples of all lines, x and y of `width` neighbours each.
+fn places(lines: vector, width: u64, w: u64, h: u64, tracked: bool, mut out: vector) -> Result<bool> {
+    half = f64(width - 1) / 2.0
+    for l in 0..lines.len / 4 {
+        x0 = fromBits(lines[4 * l])
+        y0 = fromBits(lines[4 * l + 1])
+        x1 = fromBits(lines[4 * l + 2])
+        y1 = fromBits(lines[4 * l + 3])
+        n = sqrt((x1 - x0) * (x1 - x0) + (y1 - y0) * (y1 - y0))
+        if !(n >= 2.0 && n <= 65536.0) { return failure("a line must cover 2–65536 samples") }
+        if !tracked && !(x0 >= 0.0 && x1 >= 0.0 && y0 >= 0.0 && y1 >= 0.0 && x0 < f64(w) && x1 < f64(w) && y0 < f64(h) && y1 < f64(h)) { return failure("line leaves the frame") }
+        samples = samplesOf(lines, l)
+        for k in 0..samples {
+            bx = x1 + f64(k) * ((x0 - x1) / f64(samples - 1))
+            by = y1 + f64(k) * ((y0 - y1) / f64(samples - 1))
+            if k + 1 == samples {
+                bx = x0
+                by = y0
+            }
+            for s in 0..width {
+                side = (f64(s) - half) / n
+                push(mut out, floatBits(bx + (y0 - y1) * side))
+                push(mut out, floatBits(by + (x1 - x0) * side))
+            }
+        }
+    }
+    return success(true)
+}
+
+fn clamped(x: f64, most: u64) -> u64 {
+    r = commands.even(x)
+    if r <= 0.0 { return 0 }
+    if r >= f64(most) { return most }
+    return u64(r)
+}
+
+// The six sines and cosines of a pose.
+fn turns(poses: vector, at: u64) -> u64[] {
+    t = array(6)
+    for k in 0..3 {
+        from = 3
+        if k == 1 { from = 4 }
+        if k == 2 { from = 6 }
+        a = fromBits(poses[at + from]) * (num.pi() / 180.0)
+        t[2 * k] = floatBits(num.cos(a))
+        t[2 * k + 1] = floatBits(num.sin(a))
+    }
+    return move t
+}
+
+// Adds the color that the camera sees at a place of the map, with bilinear samples.
+fn observe(frame: u8[], w: u64, h: u64, x: f64, y: f64, z: f64, poses: vector, at: u64, trig: u64[], mut sum: u64[]) {
+    dx = x - fromBits(poses[at])
+    dy = y - fromBits(poses[at + 1])
+    ca = fromBits(trig[0])
+    sa = fromBits(trig[1])
+    ce = fromBits(trig[2])
+    se = fromBits(trig[3])
+    side = dx * ca + dy * sa
+    ahead = dx * sa - dy * ca
+    span = fromBits(poses[at + 2]) + (ahead * ce - z * se) / fromBits(poses[at + 5])
+    if !(span > 0.0) { return }
+    mostU = f64(w - 1)
+    mostV = f64(h - 1)
+    scale = f64(w) / num.max(span, 0.000001)
+    down = (0.0 - ahead) * se - z * ce
+    u = mostU / 2.0 + scale * (side * fromBits(trig[4]) + down * fromBits(trig[5]))
+    v = mostV / 2.0 + scale * (down * fromBits(trig[4]) - side * fromBits(trig[5]))
+    if !(u >= 0.0 && u <= mostU && v >= 0.0 && v <= mostV) { return }
+    i = u64(u)
+    j = u64(v)
+    right = i
+    if i + 1 < w { right = i + 1 }
+    below = j
+    if j + 1 < h { below = j + 1 }
+    fx = u - f64(i)
+    fy = v - f64(j)
+    for c in 0..3 {
+        top = (1.0 - fx) * f64(frame[(j * w + i) * 4 + 2 - c]) + fx * f64(frame[(j * w + right) * 4 + 2 - c])
+        low = (1.0 - fx) * f64(frame[(below * w + i) * 4 + 2 - c]) + fx * f64(frame[(below * w + right) * 4 + 2 - c])
+        sum[c] = floatBits(fromBits(sum[c]) + (1.0 - fy) * top + fy * low)
+    }
+}
+
+// The lines of a movie side by side in time, `scale` pixels for each picture, with four
+// dark rows between them. `z` is the height of the water in the survey.
+fn sheet(movie: u64, lines: vector, width: u64, scale: u64, poses: vector, origin: u64, z: f64, path: string) -> Result<bool> {
+    facts = videoin.words(movie)
+    w = facts[0]
+    h = facts[1]
+    spots = vector()
+    tracked = poses.len > 0
+    places(lines, width, w, h, tracked, mut spots)?
+    starts = videoin.starts(movie)
+    count = lines.len / 4
+    rows = 4 * (count - 1)
+    for l in 0..count { rows = rows + samplesOf(lines, l) }
+    if starts.len * scale * rows > 268435456 { return failure("the picture would be too large") }
+    outW = starts.len * scale
+    page = heap(outW * rows * 3)
+    for i in 0..page.len { page[i] = 19 }
+    frame = heap(w * h * 4)
+    for f in 0..starts.len {
+        if tracked && origin + f >= poses.len / POSE { return failure("no survey for film frame " + text(origin + f)) }
+        got = host.hostVideoBytes(movie, starts[f], mut frame)
+        if !got.ok { return failure("decoder failed: " + got.error) }
+        at = POSE * (origin + f)
+        spot = 0
+        y = 0
+        for l in 0..count {
+            trig = array(6)
+            if tracked {
+                seen = turns(poses, at)
+                for k in 0..6 { trig[k] = seen[k] }
+            }
+            samples = samplesOf(lines, l)
+            for k in 0..samples {
+                sum = array(3)
+                for s in 0..width {
+                    x = fromBits(spots[spot])
+                    v = fromBits(spots[spot + 1])
+                    spot = spot + 2
+                    if tracked { observe(frame, w, h, x, v, z, poses, at, trig, mut sum) } else {
+                        p = (clamped(v, h - 1) * w + clamped(x, w - 1)) * 4
+                        for c in 0..3 { sum[c] = floatBits(fromBits(sum[c]) + f64(u64(frame[p + 2 - c]))) }
+                    }
+                }
+                for c in 0..3 {
+                    code = clamped(fromBits(sum[c]) / f64(width), 255)
+                    for d in 0..scale { page[((y + k) * outW + f * scale + d) * 3 + c] = code }
+                }
+            }
+            y = y + samples + 4
+        }
+    }
+    data = capturepng.encode(page, outW, rows, 3, false)
+    done = commands.publish(path, data)
+    if !done.ok { return failure(done.error) }
+    return success(true)
+}
+
+fn strip(args: stringVector, mut out: stringVector) -> Result<bool> {
+    movie = stringVector()
+    lines = vector()
+    width = i64(3)
+    scale = i64(3)
+    origin = i64(0)
+    z = 0.0
+    surveyPath = ""
+    path = ""
+    words = false
+    i = 1
+    while i < args.len {
+        raw = args[i]
+        name = nameOf(raw)
+        if words || !commands.starts(raw, "-") || raw == "-" {
+            if movie.len > 0 { return failure("unexpected argument: " + raw) }
+            push(mut movie, raw)
+        }
+        else if raw == "--" { words = true }
+        else if name == "-h" || name == "--help" {
+            push(mut out, stripUsage)
+            return success(true)
+        }
+        else if name == "--line" {
+            plain(raw)?
+            if i + 4 >= args.len { return failure("--line requires X0 Y0 X1 Y1") }
+            for k in 0..4 { push(mut lines, floatBits(realOf(args[i + 1 + k], "--line")?)) }
+            i = i + 4
+        }
+        else if commands.listed("--width --scale --origin --z --survey --out", name) {
+            v = valueOf(args, i)?
+            if name == "--width" { width = wholeOf(v, name)? }
+            if name == "--scale" { scale = wholeOf(v, name)? }
+            if name == "--origin" { origin = wholeOf(v, name)? }
+            if name == "--z" { z = realOf(v, name)? }
+            if name == "--survey" { surveyPath = v }
+            if name == "--out" { path = v }
+            i = i + step(raw)
+        }
+        else { return failure("unknown option: " + raw) }
+        i = i + 1
+    }
+    if movie.len == 0 { return failure("movie path is required") }
+    if lines.len == 0 { return failure("--line is required") }
+    if path == "" { return failure("--out is required") }
+    if width < 1 || width > 256 || scale < 1 || scale > 32 { return failure("width must be 1–256 and scale must be 1–32") }
+    if origin < 0 || !finite(z) { return failure("origin must be nonnegative and height finite") }
+    if surveyPath == "" && (origin != 0 || z != 0.0) { return failure("--origin and --z require --survey") }
+    poses = vector()
+    if surveyPath != "" { survey(surveyPath, mut poses)? }
+    m = videoin.open(movie[0])
+    if !m.ok { return failure(m.error) }
+    source = m.value
+    if source.width > MOST_SIDE || source.height > MOST_SIDE { return failure("invalid video size " + text(source.width) + "x" + text(source.height)) }
+    r = sheet(source.movie, lines, u64(width), u64(scale), poses, u64(origin), z, path)
+    videoin.close(source.movie)
+    return r
+}
+
+// ---- The command ----
+
+fn flow(args: stringVector, mut out: stringVector) -> Result<bool> {
+    if args[0] == "-h" || args[0] == "--help" || args[0] == "help" {
+        push(mut out, usage)
+        return success(true)
+    }
+    if args[0] == "gauge" { return gauge(args, mut out) }
+    if args[0] == "strip" { return strip(args, mut out) }
+    return failure("unknown subcommand '" + args[0] + "' (expected gauge or strip)")
+}
+
+// The exit status, 0 or 2. The text for standard output and standard error has its line
+// ends.
+fn run(args: stringVector, mut out: stringVector, mut err: stringVector) -> u64 {
+    if args.len == 0 {
+        push(mut err, usage)
+        return 2
+    }
+    r = flow(args, mut out)
+    if r.ok { return 0 }
+    push(mut err, "flow: error: " + r.error + "\n")
+    return 2
+}

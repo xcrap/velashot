@@ -1,0 +1,324 @@
+// Whether cuts in the picture meet their sounds. Ported from Bloodshot's
+// src/host/qa: qa_sync.blood and the cue check of qa_cli_extra.blood.
+//
+//   report = qasync.check(changes, 24.0, track, 150.0)
+//
+// `changes` holds for each frame how far the picture moved from the one before, as
+// the mean difference in linear light, 0 for the first. A track is a u64[] as in the
+// audio packages.
+import audio
+import measure
+import num
+import verifysync
+
+const undefined = 0x7FF8000000000000
+const leastCut = 0.08
+const leastOnset = 1.0e-3
+const mostWorst = 5
+const cueMs = 150.0
+
+// A report is a u64[] of doubles: these fields, then four for each of the worst
+// matches, see enum Match. Offsets are undefined without a match.
+enum Field { WindowMs, Cuts, Matched, Median, Ninetieth, Worst }
+
+enum Match { Frame, Cut, Onset, Offset }
+
+fn get(r: u64[], field: Field) -> f64 {
+    return fromBits(r[u64(field)])
+}
+
+fn count(r: u64[], field: Field) -> u64 {
+    return u64(get(r, field))
+}
+
+fn paired(r: u64[], i: u64, field: Match) -> f64 {
+    return fromBits(r[Field.len + i * Match.len + u64(field)])
+}
+
+fn median(x: f64[]) -> f64 {
+    if x.len == 0 { return 0.0 }
+    if x.len % 2 == 1 { return x[x.len / 2] }
+    return 0.5 * (x[x.len / 2 - 1] + x[x.len / 2])
+}
+
+fn part(list: vector) -> f64[] {
+    out = floats(list.len)
+    for i in 0..list.len { out[i] = fromBits(list[i]) }
+    return move out
+}
+
+// The first frames after hard cuts: a peak that stands out from four frames on
+// either side.
+fn cuts(changes: f64[], mut out: vector) {
+    n = changes.len
+    for f in 1..n {
+        v = changes[f]
+        if v - v != 0.0 || v < leastCut { continue }
+        before = 0.0
+        after = 0.0
+        if f > 1 { before = changes[f - 1] }
+        if f + 1 < n { after = changes[f + 1] }
+        if v < before || v < after || (f > 1 && v == before) { continue }
+        near = vector()
+        from = 1
+        if f > 4 { from = f - 4 }
+        for k in from..f + 5 {
+            if k >= n { break }
+            if k != f && changes[k] - changes[k] == 0.0 { push(mut near, floatBits(changes[k])) }
+        }
+        raw = part(near)
+        sorted = measure.ordered(raw)
+        if v >= 2.5 * median(sorted) + 0.05 { push(mut out, f) }
+    }
+}
+
+// Both channels as one signal that opposite phases cannot cancel.
+fn folded(t: u64[]) -> u64[] {
+    x = array(t[0])
+    for i in 0..t[0] {
+        l = audio.finiteOr0(fromBits(t[8 + 2 * i]))
+        r = audio.finiteOr0(fromBits(t[9 + 2 * i]))
+        x[i] = floatBits(sqrt(0.5 * (l * l + r * r)))
+    }
+    return move x
+}
+
+fn hopOf(rate: u64) -> u64 {
+    if rate < 2000 { return 1 }
+    return rate / 1000
+}
+
+// Hops of a length in seconds, at least one.
+fn hops(s: f64, hop: f64) -> u64 {
+    n = u64(s / hop + 0.5)
+    if n == 0 { return 1 }
+    return n
+}
+
+// When sounds begin, in seconds: rises that stand out from 50 ms around them and are
+// the largest within 30 ms.
+fn onsets(t: u64[]) -> f64[] {
+    if t[0] == 0 { return floats(0) }
+    hop = hopOf(t[1])
+    x = folded(t)
+    env = verifysync.attacks(x, hop, t[1])
+    n = env.len
+    top = 0.0
+    sums = floats(n + 1)
+    for i in 0..n {
+        top = num.max(top, env[i])
+        sums[i + 1] = sums[i] + env[i]
+    }
+    if !(top >= leastOnset) { return floats(0) }
+    second = f64(hop) / f64(t[1])
+    around = hops(0.050, second)
+    apart = hops(0.030, second)
+    least = num.max(leastOnset, 0.05 * top)
+    found = vector()
+    for i in 0..n {
+        v = env[i]
+        if v < least { continue }
+        from = 0
+        if i > around { from = i - around }
+        to = i + around + 1
+        if to > n { to = n }
+        if v < num.max(least, (sums[to] - sums[from]) / f64(to - from) * 2.0 + 0.01 * top) { continue }
+        first = 0
+        if i > apart { first = i - apart }
+        peak = true
+        for k in first..i {
+            if env[k] >= v { peak = false }
+        }
+        last = i + apart + 1
+        if last > n { last = n }
+        for k in i + 1..last {
+            if env[k] > v { peak = false }
+        }
+        if peak { push(mut found, floatBits(f64(i) * second)) }
+    }
+    return part(found)
+}
+
+fn nearest(times: f64[], s: f64) -> f64 {
+    low = 0
+    high = times.len
+    while low < high {
+        middle = low + (high - low) / 2
+        if times[middle] < s { low = middle + 1 } else { high = middle }
+    }
+    if low == 0 { return times[0] }
+    if low >= times.len { return times[times.len - 1] }
+    if num.abs(s - times[low - 1]) <= num.abs(times[low] - s) { return times[low - 1] }
+    return times[low]
+}
+
+// Pair every cut with the nearest onset within `windowMs`. A negative offset means
+// the cut comes before its sound.
+fn check(changes: f64[], fps: f64, t: u64[], windowMs: f64) -> u64[] {
+    rate = 60.0
+    if fps - fps == 0.0 && fps > 0.0 { rate = fps }
+    found = vector()
+    cuts(changes, mut found)
+    times = onsets(t)
+    frames = vector()
+    offsets = vector()
+    sizes = vector()
+    for f in found {
+        if times.len == 0 { break }
+        ms = (f64(f) / rate - nearest(times, f64(f) / rate)) * 1000.0
+        if num.abs(ms) > windowMs { continue }
+        push(mut frames, f)
+        push(mut offsets, floatBits(ms))
+        push(mut sizes, floatBits(num.abs(ms)))
+    }
+    many = frames.len
+    keep = many
+    if keep > mostWorst { keep = mostWorst }
+    out = array(Field.len + keep * Match.len)
+    out[u64(Field.WindowMs)] = floatBits(windowMs)
+    out[u64(Field.Cuts)] = floatBits(f64(found.len))
+    out[u64(Field.Matched)] = floatBits(f64(many))
+    out[u64(Field.Median)] = undefined
+    out[u64(Field.Ninetieth)] = undefined
+    out[u64(Field.Worst)] = floatBits(f64(keep))
+    if many > 0 {
+        raw = part(offsets)
+        sorted = measure.ordered(raw)
+        out[u64(Field.Median)] = floatBits(median(sorted))
+        rawSizes = part(sizes)
+        ranked = measure.ordered(rawSizes)
+        rank = u64(num.ceil(0.9 * f64(many)))
+        if rank > many { rank = many }
+        out[u64(Field.Ninetieth)] = floatBits(ranked[rank - 1])
+    }
+    // The largest first, the earlier frame first when two are alike.
+    used = array(many)
+    for i in 0..keep {
+        best = many
+        for k in 0..many {
+            if used[k] == 0 && (best == many || fromBits(sizes[k]) > fromBits(sizes[best])) { best = k }
+        }
+        used[best] = 1
+        at = Field.len + i * Match.len
+        cut = f64(frames[best]) / rate
+        out[at] = floatBits(f64(frames[best]))
+        out[at + 1] = floatBits(cut)
+        out[at + 2] = floatBits(nearest(times, cut))
+        out[at + 3] = offsets[best]
+    }
+    return move out
+}
+
+fn number(x: f64, places: u64) -> string {
+    if x - x != 0.0 { return "null" }
+    return measure.fixed(x, places)
+}
+
+fn asJson(r: u64[]) -> string {
+    a = "{\"window_ms\":" + number(get(r, Field.WindowMs), 1) + ",\"cuts\":" + text(count(r, Field.Cuts)) + ",\"matched\":" + text(count(r, Field.Matched))
+    a = a + ",\"median_offset_ms\":" + number(get(r, Field.Median), 2) + ",\"p90_abs_offset_ms\":" + number(get(r, Field.Ninetieth), 2) + ",\"worst\":["
+    for i in 0..count(r, Field.Worst) {
+        if i > 0 { a = a + "," }
+        a = a + "{\"frame\":" + text(u64(paired(r, i, Match.Frame))) + ",\"cut_s\":" + number(paired(r, i, Match.Cut), 4)
+        a = a + ",\"onset_s\":" + number(paired(r, i, Match.Onset), 4) + ",\"offset_ms\":" + number(paired(r, i, Match.Offset), 2) + "}"
+    }
+    return a + "]}"
+}
+
+fn msText(x: f64) -> string {
+    if x - x != 0.0 { return "n/a" }
+    return measure.fixed(x, 2) + "ms"
+}
+
+fn summary(r: u64[]) -> string {
+    a = "sync: cuts=" + text(count(r, Field.Cuts)) + " matched=" + text(count(r, Field.Matched)) + " (window=+-" + number(get(r, Field.WindowMs), 1) + "ms)"
+    a = a + " median=" + msText(get(r, Field.Median)) + " p90_abs=" + msText(get(r, Field.Ninetieth))
+    if count(r, Field.Worst) == 0 { return a }
+    return a + " worst=f" + text(u64(paired(r, 0, Match.Frame))) + "@" + msText(paired(r, 0, Match.Offset))
+}
+
+// ---- Named cues ----
+
+struct Cue {
+    ms: f64
+    // The frame with the largest step in brightness within 150 ms.
+    hasVideo: bool
+    frame: u64
+    videoMs: f64
+    step: f64
+    // The largest rise of the sound within 150 ms.
+    hasAudio: bool
+    audioMs: f64
+    onset: f64
+}
+
+// The rises that cue() looks through, one for each millisecond.
+fn rises(t: u64[]) -> f64[] {
+    if t[0] == 0 { return floats(0) }
+    x = array(t[0])
+    for i in 0..t[0] { x[i] = floatBits(0.5 * (audio.finiteOr0(fromBits(t[8 + 2 * i])) + audio.finiteOr0(fromBits(t[9 + 2 * i])))) }
+    return verifysync.attacks(x, hopOf(t[1]), t[1])
+}
+
+// What happens around `s` seconds in the brightness of each frame, 0 to 1, and in
+// the rises of a track with `rate` samples a second.
+fn cue(s: f64, lumas: f64[], fps: f64, env: f64[], rate: u64) -> Cue {
+    c = Cue(s * 1000.0, false, 0, 0.0, 0.0, false, 0.0, 0.0)
+    far = cueMs + 1.0
+    for f in 1..lumas.len {
+        ms = f64(f) * (1000.0 / fps)
+        away = num.abs(ms - c.ms)
+        if away > cueMs { continue }
+        d = num.abs(lumas[f] - lumas[f - 1])
+        if !c.hasVideo || d > c.step || (d == c.step && away < far) {
+            c.hasVideo = true
+            c.frame = f
+            c.videoMs = ms
+            c.step = d
+            far = away
+        }
+    }
+    far = cueMs + 1.0
+    hopMs = f64(hopOf(rate)) * 1000.0 / f64(rate)
+    for i in 0..env.len {
+        ms = f64(i) * hopMs
+        away = num.abs(ms - c.ms)
+        if away > cueMs { continue }
+        if !c.hasAudio || env[i] > c.onset || (env[i] == c.onset && away < far) {
+            c.hasAudio = true
+            c.audioMs = ms
+            c.onset = env[i]
+            far = away
+        }
+    }
+    return c
+}
+
+fn met(c: Cue) -> bool {
+    return c.hasVideo && c.hasAudio && c.step > 0.0 && c.onset > 0.0
+}
+
+// How long the sound comes after the picture, undefined when one is missing.
+fn delta(c: Cue) -> f64 {
+    if !met(c) { return fromBits(undefined) }
+    return c.audioMs - c.videoMs
+}
+
+fn cueJson(name: string, c: Cue) -> string {
+    a = "{\"name\":" + jsonQuote(name) + ",\"cue_ms\":" + number(c.ms, 2) + ",\"window_ms\":" + number(cueMs, 1)
+    if c.hasVideo {
+        a = a + ",\"video_frame\":" + text(c.frame) + ",\"video_ms\":" + number(c.videoMs, 2) + ",\"video_luma_delta\":" + number(c.step, 4)
+    } else { a = a + ",\"video_frame\":null,\"video_ms\":null,\"video_luma_delta\":null" }
+    if c.hasAudio { a = a + ",\"audio_ms\":" + number(c.audioMs, 2) + ",\"audio_onset\":" + number(c.onset, 5) } else {
+        a = a + ",\"audio_ms\":null,\"audio_onset\":null"
+    }
+    return a + ",\"delta_ms\":" + number(delta(c), 2) + "}"
+}
+
+fn cueSummary(name: string, c: Cue) -> string {
+    video = "none"
+    if c.hasVideo { video = "f" + text(c.frame) + "@" + number(c.videoMs, 1) + "ms" }
+    sound = "none"
+    if c.hasAudio { sound = number(c.audioMs, 1) + "ms" }
+    return "cue " + name + " (" + number(c.ms, 1) + "ms): video=" + video + " audio=" + sound + " delta=" + msText(delta(c))
+}

@@ -1,0 +1,576 @@
+// Pins artwork to a track that `./velashot track` wrote. Ported from Bloodshot's
+// src/host/tracking/track_pin.blood, track_pin_json.blood and track_clone.blood.
+//
+//   fn setup(knobs: dict, asset: u8[]) -> u64[] {
+//       return commandspin.load("sign.track.json", 0.5)
+//   }
+//   fn draw(rig: u64[], asset: u8[], shot: film.Shot, mut c: u64[]) {
+//       quad = array(8)
+//       pose = commandspin.at(rig, sourceFrame, commandspin.Policy.Hold, mut quad)
+//       if pose.ok {
+//           p = pose.value
+//           if p.shown { fx = commandspin.effect(quad, shape.Box(0.0, 0.0, 640.0, 360.0)) }
+//       }
+//   }
+//
+// The file is read once. Times are pictures of the source movie, so the same pin
+// serves footage that runs backwards, stands still or changes speed.
+import commands
+import effect
+import json
+import motiontime
+import num
+import scan
+import shape
+import space
+import track2d
+
+// What to do on a loss or weak support: hold the last usable pose, skip the layer
+// or answer with an error. Outside the track Hold and Hide both skip.
+enum Policy { Hold, Hide, Error }
+
+// Moves the picture itself on the tracked plane, to cover something with what lies
+// `dx`, `dy` pixels away in the reference picture. `smooth` is the width in frames
+// of a filter over the motion, from 0 to 12.
+struct Clone {
+    dx: f64
+    dy: f64
+    smooth: f64
+}
+
+// `confidence` is that of the current picture, even while an older pose is held.
+// `observation` and `fraction` say which picture the corners belong to.
+struct Pose {
+    shown: bool
+    held: bool
+    observation: u64
+    fraction: f64
+    confidence: f64
+}
+
+// Pin `u64[]`. 0 first frame, 1 end frame, 2 width, 3 height, 4 model, 5-8 region,
+// 9 reference frame. Then KEY words for each frame: the observation of
+// packages/track2d, the x and y of the four corners from the top left clockwise,
+// and one more than the index of the last usable frame up to this one, or 0.
+const FIRST = 0
+const END = 1
+const WIDTH = 2
+const HEIGHT = 3
+const MODEL = 4
+const REGION = 5
+const REFERENCE = 9
+const HEAD = 16
+const KEY = 25
+const CORNERS = 16
+const GOOD = 24
+
+const MOST_BYTES = 67108864
+const MOST_FRAMES = 100000
+const LAST_FRAME = 2147483647
+// ui.MAX_LAYOUT_F32
+const FAR = 1.0e30
+
+// ---- Names ----
+
+fn modelName(m: track2d.Model) -> string {
+    match m {
+        Translation { return "translation" }
+        Similarity { return "similarity" }
+        Affine { return "affine" }
+        Homography { return "homography" }
+    }
+}
+
+fn modelOf(name: string) -> Result<track2d.Model> {
+    if name == "translation" { return success(track2d.Model.Translation) }
+    if name == "similarity" { return success(track2d.Model.Similarity) }
+    if name == "affine" { return success(track2d.Model.Affine) }
+    if name == "homography" { return success(track2d.Model.Homography) }
+    return failure("invalid_model")
+}
+
+fn lossName(l: track2d.Loss) -> string {
+    match l {
+        None { return "" }
+        NoFeatures { return "no_features" }
+        TooFewPoints { return "too_few_points" }
+        Degenerate { return "degenerate" }
+        WeakConsensus { return "weak_consensus" }
+        OutsideFrame { return "outside_frame" }
+    }
+}
+
+fn lossOf(name: string) -> Result<track2d.Loss> {
+    if name == "no_features" { return success(track2d.Loss.NoFeatures) }
+    if name == "too_few_points" { return success(track2d.Loss.TooFewPoints) }
+    if name == "degenerate" { return success(track2d.Loss.Degenerate) }
+    if name == "weak_consensus" { return success(track2d.Loss.WeakConsensus) }
+    if name == "outside_frame" { return success(track2d.Loss.OutsideFrame) }
+    return failure("unknown track loss: " + name)
+}
+
+// ---- Corners ----
+
+// Whether four corners make a strictly convex shape, in either direction.
+fn convex(quad: u64[]) -> bool {
+    h = space.quadToRect(quad, space.Rect(0.0, 0.0, 1.0, 1.0))
+    return h.len == 9
+}
+
+// The corners of a region at the edges of its pixels.
+fn cornersOf(x: f64, y: f64, w: f64, h: f64) -> u64[] {
+    q = array(8)
+    q[0] = floatBits(x)
+    q[1] = floatBits(y)
+    q[2] = floatBits(x + w)
+    q[3] = floatBits(y)
+    q[4] = floatBits(x + w)
+    q[5] = floatBits(y + h)
+    q[6] = floatBits(x)
+    q[7] = floatBits(y + h)
+    return move q
+}
+
+// Moves four corners and writes them at `at`. The tracker counts pixel centres from
+// zero, and a picture has them at 0.5. The whole shape has to lie on one side of the
+// horizon.
+fn project(t: track2d.Transform, quad: u64[], frame: u64, mut out: u64[], at: u64) -> Result<bool> {
+    name = "track frame " + text(frame)
+    positive = false
+    moved = array(8)
+    for j in 0..4 {
+        x = fromBits(quad[2 * j]) - 0.5
+        y = fromBits(quad[2 * j + 1]) - 0.5
+        side = t.p * x + t.q * y + 1.0 > 0.0
+        b = track2d.project(t, x, y)
+        if !b.ok { return failure(name + ": undefined corner") }
+        if (j != 0 && positive != side) || num.abs(b.x) > FAR || num.abs(b.y) > FAR { return failure(name + ": unbounded pin") }
+        positive = side
+        moved[2 * j] = floatBits(b.x + 0.5)
+        moved[2 * j + 1] = floatBits(b.y + 0.5)
+    }
+    if !convex(moved) { return failure(name + ": collapsed pin") }
+    for j in 0..8 { out[at + j] = moved[j] }
+    return success(true)
+}
+
+// ---- Reading a track ----
+
+fn finite(x: f64) -> bool { return x - x == 0.0 }
+
+fn identity(t: track2d.Transform) -> bool {
+    return t.a == 1.0 && t.d == 1.0 && t.b == 0.0 && t.c == 0.0 && t.tx == 0.0 && t.ty == 0.0 && t.p == 0.0 && t.q == 0.0
+}
+
+// The motion of a frame from its three rows. `v` gets the nine numbers.
+fn matrix(doc: string, k: u64, model: track2d.Model, frame: u64, mut v: u64[]) -> Result<bool> {
+    name = "track frame " + text(frame)
+    rows = vector()
+    commands.items(doc, k, mut rows)
+    if doc[k] != '[' || rows.len != 3 { return failure(name + ": expected three motion rows") }
+    for i in 0..3 {
+        row = vector()
+        commands.items(doc, rows[i], mut row)
+        if row.len != 3 { return failure(name + ": expected three columns") }
+        for j in 0..3 {
+            if !commands.isNumber(doc, row[j]) { return failure("invalid track JSON at byte " + text(row[j]) + " (motion)") }
+            n = commands.number(commands.raw(doc, row[j]))
+            if !n.ok { return failure(name + ": non-finite motion") }
+            if !finite(n.value) { return failure(name + ": non-finite motion") }
+            v[3 * i + j] = floatBits(n.value)
+        }
+    }
+    t = transform(v)
+    det = t.a * (t.d - t.ty * t.q) - t.b * (t.c - t.ty * t.p) + t.tx * (t.c * t.q - t.d * t.p)
+    ok = fromBits(v[8]) == 1.0 && finite(det) && det != 0.0
+    match model {
+        Translation { ok = ok && t.a == 1.0 && t.d == 1.0 && t.b == 0.0 && t.c == 0.0 && t.p == 0.0 && t.q == 0.0 }
+        Similarity { ok = ok && t.a == t.d && t.b == 0.0 - t.c && t.p == 0.0 && t.q == 0.0 }
+        Affine { ok = ok && t.p == 0.0 && t.q == 0.0 }
+        Homography { ok = ok }
+    }
+    if !ok { return failure(name + ": singular or inconsistent motion") }
+    return success(true)
+}
+
+fn transform(v: u64[]) -> track2d.Transform {
+    return track2d.Transform(fromBits(v[0]), fromBits(v[1]), fromBits(v[2]), fromBits(v[3]), fromBits(v[4]), fromBits(v[5]), fromBits(v[6]), fromBits(v[7]))
+}
+
+fn offsetOf(fields: dict, doc: string, name: string) -> u64 {
+    if !hasKey(fields, name) { return 0 }
+    k = fields[name]
+    if doc[k] == 'n' { return 0 }
+    return k
+}
+
+// A whole number of a record, or the largest u64 when it is something else.
+fn count(doc: string, k: u64) -> u64 {
+    if !commands.isNumber(doc, k) { return ~0 }
+    n = commands.whole(commands.raw(doc, k))
+    if !n.ok { return ~0 }
+    return n.value
+}
+
+fn real(doc: string, k: u64) -> f64 {
+    if !commands.isNumber(doc, k) { return fromBits(0x7FF8000000000000) }
+    n = commands.number(commands.raw(doc, k))
+    if !n.ok { return fromBits(0x7FF8000000000000) }
+    return n.value
+}
+
+// Reads one frame of the list into the words of an observation at `at`.
+fn observe(doc: string, record: u64, frame: u64, model: track2d.Model, pin: u64[], mut seen: u64[]) -> Result<bool> {
+    name = "track frame " + text(frame)
+    fields = dict()
+    if json.object(doc, record, mut fields) == 0 { return failure("invalid track JSON at byte " + text(record) + " (frames)") }
+    matches = count(doc, offsetOf(fields, doc, "matches"))
+    inliers = count(doc, offsetOf(fields, doc, "inliers"))
+    confidence = real(doc, offsetOf(fields, doc, "confidence"))
+    if count(doc, offsetOf(fields, doc, "frame")) != frame || matches == ~0 || inliers > matches || !(confidence >= 0.0 && confidence <= 1.0) {
+        return failure(name + ": invalid index, support or confidence")
+    }
+    motion = offsetOf(fields, doc, "motion")
+    center = offsetOf(fields, doc, "center")
+    rmsAt = offsetOf(fields, doc, "rms_px")
+    reason = commands.textOf(doc, record, "reason", "")
+    status = commands.textOf(doc, record, "status", "")
+    if status == "lost" {
+        if reason == "" { return failure(name + ": missing loss reason") }
+        if confidence != 0.0 || motion != 0 || rmsAt != 0 || center != 0 { return failure(name + ": inconsistent loss") }
+        loss = lossOf(reason)?
+        track2d.putLost(mut seen, 0, loss, matches, inliers)
+        return success(false)
+    }
+    if status != "tracked" || reason != "" || inliers == 0 || confidence == 0.0 { return failure(name + ": invalid status or support") }
+    if motion == 0 { return failure(name + ": missing motion") }
+    if center == 0 { return failure(name + ": missing center") }
+    if rmsAt == 0 { return failure(name + ": missing RMS") }
+    v = array(9)
+    matrix(doc, motion, model, frame, mut v)?
+    t = transform(v)
+    c = track2d.project(t, f64(pin[REGION]) + 0.5 * f64(pin[REGION + 2]), f64(pin[REGION + 1]) + 0.5 * f64(pin[REGION + 3]))
+    if !c.ok { return failure(name + ": invalid projection") }
+    rms = real(doc, rmsAt)
+    x = commands.numberOf(doc, center, "x", -1.0)
+    y = commands.numberOf(doc, center, "y", -1.0)
+    if !(rms >= 0.0 && finite(rms) && c.x >= 0.0 && c.x < f64(pin[WIDTH]) && c.y >= 0.0 && c.y < f64(pin[HEIGHT]) && num.abs(x - c.x) < 1.0e-5 && num.abs(y - c.y) < 1.0e-5) {
+        return failure(name + ": invalid RMS or inconsistent center")
+    }
+    track2d.putTracked(mut seen, 0, t, c, rms, matches, inliers, confidence)
+    return success(true)
+}
+
+fn noClone() -> Clone { return Clone(0.0, 0.0, 0.0) }
+
+fn cloning(c: Clone) -> bool { return c.dx != 0.0 || c.dy != 0.0 || c.smooth != 0.0 }
+
+// Reads the JSON of a track into `out`, whose words are those of a pin. Frames below
+// `least` confidence count as weak. `corners` are the x and y of four places in the
+// reference picture, in the order top left, top right, bottom right, bottom left, and
+// none for the corners of the tracked region. A clone takes no corners.
+fn parse(doc: string, least: f64, corners: u64[], clone: Clone, mut out: vector) -> Result<bool> {
+    clear(mut out)
+    good = json.parse(doc)
+    if !good.ok { return failure("invalid track JSON: " + good.error) }
+    root = commands.skipSpace(doc, 0)
+    if doc[root] != '{' { return failure("invalid track JSON at byte " + text(root) + " ()") }
+    fields = dict()
+    if json.object(doc, root, mut fields) == 0 { return failure("invalid track JSON at byte " + text(root) + " ()") }
+    fault = missing(doc, fields)
+    if fault != "" { return failure("invalid track JSON at byte " + text(root) + " (" + fault + ")") }
+
+    pin = array(HEAD)
+    pin[FIRST] = count(doc, fields["from"])
+    pin[END] = count(doc, fields["to"])
+    pin[WIDTH] = count(doc, fields["width"])
+    pin[HEIGHT] = count(doc, fields["height"])
+    first = pin[FIRST]
+    records = vector()
+    commands.items(doc, fields["frames"], mut records)
+    if count(doc, fields["version"]) != 1 || first >= pin[END] || pin[END] > LAST_FRAME || pin[END] - first > MOST_FRAMES || records.len != pin[END] - first || pin[WIDTH] > 8192 || pin[HEIGHT] > 8192 {
+        return failure("invalid track version, frame range or dimensions")
+    }
+    named = offsetOf(fields, doc, "reference") != 0
+    pin[REFERENCE] = first
+    if named { pin[REFERENCE] = count(doc, fields["reference"]) }
+    if pin[REFERENCE] < first || pin[REFERENCE] >= pin[END] { return failure("track reference outside frame range") }
+    seedLost = named && commands.textOf(doc, records[pin[REFERENCE] - first], "status", "") == "lost"
+    model = modelOf(commands.textOf(doc, root, "model", ""))?
+    pin[MODEL] = u64(model)
+    roi = fields["roi"]
+    pin[REGION] = commands.wholeOf(doc, roi, "x", ~0)
+    pin[REGION + 1] = commands.wholeOf(doc, roi, "y", ~0)
+    pin[REGION + 2] = commands.wholeOf(doc, roi, "w", 0)
+    pin[REGION + 3] = commands.wholeOf(doc, roi, "h", 0)
+    if !track2d.fits(track2d.Region(pin[REGION], pin[REGION + 1], pin[REGION + 2], pin[REGION + 3]), pin[WIDTH], pin[HEIGHT]) { return failure("track ROI outside source") }
+
+    quad = cornersOf(f64(pin[REGION]), f64(pin[REGION + 1]), f64(pin[REGION + 2]), f64(pin[REGION + 3]))
+    if corners.len != 0 {
+        if corners.len != 8 { return failure("invalid track pin confidence threshold or reference corners") }
+        for i in 0..8 { quad[i] = corners[i] }
+    }
+    if !(least >= 0.0 && least <= 1.0) || !convex(quad) { return failure("invalid track pin confidence threshold or reference corners") }
+
+    for w in pin { push(mut out, w) }
+    last = 0
+    seen = array(track2d.OBSERVATION)
+    where = array(8)
+    for i in 0..records.len {
+        frame = first + i
+        tracked = observe(doc, records[i], frame, model, pin, mut seen)?
+        for j in 0..8 { where[j] = quad[j] }
+        if tracked {
+            t = track2d.motionAt(seen, 0)
+            // Every motion is relative to the reference and never to the frame before.
+            if seedLost { return failure("track has motion but reference is lost") }
+            if frame == pin[REFERENCE] && !identity(t) {
+                seed = "first"
+                if named { seed = "reference" }
+                return failure("track frame " + text(frame) + ": " + seed + " motion must be identity")
+            }
+            if !cloning(clone) { project(t, quad, frame, mut where, 0)? }
+            if fromBits(seen[3]) >= least { last = i + 1 }
+        }
+        for w in seen { push(mut out, w) }
+        for w in where { push(mut out, w) }
+        push(mut out, last)
+    }
+    if cloning(clone) {
+        if corners.len != 0 { return failure("pin.clone: omit pin.surface") }
+        return clonePin(clone, mut out)
+    }
+    return success(true)
+}
+
+// The first field of a document that is missing or of the wrong kind.
+fn missing(doc: string, fields: dict) -> string {
+    names = stringVector()
+    commands.words("version from to width height", mut names)
+    for n in names {
+        if count(doc, offsetOf(fields, doc, n)) == ~0 { return n }
+    }
+    at = offsetOf(fields, doc, "model")
+    if at == 0 { return "model" }
+    if doc[at] != '"' { return "model" }
+    at = offsetOf(fields, doc, "roi")
+    if at == 0 { return "roi" }
+    if doc[at] != '{' { return "roi" }
+    at = offsetOf(fields, doc, "frames")
+    if at == 0 { return "frames" }
+    if doc[at] != '[' { return "frames" }
+    return ""
+}
+
+fn words(v: vector) -> u64[] {
+    out = array(v.len)
+    for i in 0..v.len { out[i] = v[i] }
+    return move out
+}
+
+// Reads a file, at most 64 MiB, for `parse`.
+fn read(path: string) -> Result<string> {
+    data = readBlob(path)
+    if !data.ok { return failure("cannot read track file " + path) }
+    b = data.value
+    if b.len > MOST_BYTES { return failure("expected a local track file up to 64 MiB") }
+    all = heap(b.len)
+    copyBytes(mut all, 0, b, 0, b.len)
+    s = scan.asText(all)
+    if !s.ok { return failure("invalid UTF-8 in track file " + path) }
+    return s
+}
+
+// The pin of a track file. For `setup`, where a file that cannot be used stops the
+// film. `least` is the confidence from 0 to 1 below which a frame counts as weak.
+fn load(path: string, least: f64) -> u64[] {
+    none = array(0)
+    return loadWith(path, least, none, noClone())
+}
+
+// `load` for artwork on four corners of the reference picture, or for a clone.
+fn loadWith(path: string, least: f64, corners: u64[], clone: Clone) -> u64[] {
+    s = read(path)
+    if !s.ok { fail(s.error) }
+    v = vector()
+    r = parse(s.value, least, corners, clone, mut v)
+    if !r.ok { fail(path + ": " + r.error) }
+    return words(v)
+}
+
+// ---- Clones ----
+
+// In the reference picture the donor moves by T. In another one its pixels have moved
+// by H already, so the warp is H T H^-1. `smooth` works on this without the constant T.
+fn residual(patch: Clone, t: track2d.Transform, frame: u64, mut all: u64[], at: u64) -> Result<bool> {
+    x = t.a * patch.dx + t.b * patch.dy
+    y = t.c * patch.dx + t.d * patch.dy
+    z = t.p * patch.dx + t.q * patch.dy
+    u = t.c * t.q - t.d * t.p
+    v = t.b * t.p - t.a * t.q
+    w = t.a * t.d - t.b * t.c
+    det = t.tx * u + t.ty * v + w
+    r = w - patch.dx * u - patch.dy * v
+    scale = det + z * r
+    if !finite(scale) || det == 0.0 || num.abs(scale) <= 1.0e-12 * num.abs(det) { return failure("pin.clone: singular offset at frame " + text(frame)) }
+    track2d.putTransform(mut all, at, track2d.Transform((det + x * u) / scale, x * v / scale, (x * r - det * patch.dx) / scale,
+        y * u / scale, (det + y * v) / scale, (y * r - det * patch.dy) / scale, z * u / scale, z * v / scale))
+    return success(true)
+}
+
+// Replaces the corners of every frame with those of the whole picture, moved.
+fn clonePin(patch: Clone, mut pin: vector) -> Result<bool> {
+    w = f64(pin[WIDTH])
+    h = f64(pin[HEIGHT])
+    if !(num.abs(patch.dx) < w && num.abs(patch.dy) < h && patch.smooth >= 0.0 && patch.smooth <= 12.0) { return failure("pin.clone: expected overlapping images and smoothing in 0..12") }
+    first = pin[FIRST]
+    n = pin[END] - first
+    quad = cornersOf(patch.dx, patch.dy, w, h)
+    radius = u64(num.ceil(3.0 * patch.smooth))
+    weights = array(37)
+    weights[0] = floatBits(1.0)
+    for i in 1..radius + 1 {
+        d = f64(i) / patch.smooth
+        weights[i] = floatBits(num.exp(-0.5 * d * d))
+    }
+    all = array(8 * n)
+    for i in 0..n {
+        at = HEAD + KEY * i
+        if pin[at + GOOD] == i + 1 {
+            o = array(8)
+            for j in 0..8 { o[j] = pin[at + 8 + j] }
+            residual(patch, track2d.transformAt(o, 0), first + i, mut all, 8 * i)?
+        }
+    }
+    // The ends of each run of good frames repeat, so a bad one never leaks across a
+    // gap, and the reference picture stays where the artist put it.
+    start = 0
+    where = array(8)
+    while start < n {
+        if pin[HEAD + KEY * start + GOOD] != start + 1 {
+            start = start + 1
+        } else {
+            end = start + 1
+            while end < n && pin[HEAD + KEY * end + GOOD] == end + 1 { end = end + 1 }
+            for i in start..end {
+                if first + i == pin[REFERENCE] {
+                    for j in 0..8 { where[j] = quad[j] }
+                } else {
+                    t = smoothed(all, weights, radius, start, end, i)
+                    project(t, quad, first + i, mut where, 0)?
+                }
+                for j in 0..8 { pin[HEAD + KEY * i + CORNERS + j] = where[j] }
+            }
+            start = end
+        }
+    }
+    return success(true)
+}
+
+fn smoothed(all: u64[], weights: u64[], radius: u64, start: u64, end: u64, i: u64) -> track2d.Transform {
+    sum = array(8)
+    total = 0.0
+    for k in 0..radius * 2 + 1 {
+        j = i + k
+        if j < start + radius { j = start + radius }
+        j = j - radius
+        if j > end - 1 { j = end - 1 }
+        off = radius - k
+        if k > radius { off = k - radius }
+        weight = fromBits(weights[off])
+        total = total + weight
+        for axis in 0..8 { sum[axis] = floatBits(fromBits(sum[axis]) + fromBits(all[8 * j + axis]) * weight) }
+    }
+    for axis in 0..8 { sum[axis] = floatBits(fromBits(sum[axis]) / total) }
+    return track2d.transformAt(sum, 0)
+}
+
+// ---- Reading a pin ----
+
+// Whether a frame has a usable observation of its own.
+fn measured(pin: u64[], frame: u64) -> bool {
+    if frame < pin[FIRST] || frame >= pin[END] { return false }
+    i = frame - pin[FIRST]
+    return pin[HEAD + KEY * i + GOOD] == i + 1
+}
+
+// What the tracker saw in a frame of the track, for track2d.sampleAt and motionAt at
+// word 0. Empty outside the track.
+fn anchor(pin: u64[], frame: u64) -> u64[] {
+    if frame < pin[FIRST] || frame >= pin[END] { return array(0) }
+    out = array(track2d.OBSERVATION)
+    at = HEAD + KEY * (frame - pin[FIRST])
+    for i in 0..out.len { out[i] = pin[at + i] }
+    return move out
+}
+
+fn hidden() -> Pose { return Pose(false, false, 0, 0.0, 0.0) }
+
+fn lost(pin: u64[], at: u64, policy: Policy, cause: string, mut quad: u64[]) -> Result<Pose> {
+    match policy {
+        Error { return failure(cause) }
+        Hide { return success(hidden()) }
+        Hold {
+            if pin[at + GOOD] == 0 { return success(hidden()) }
+            j = pin[at + GOOD] - 1
+            for k in 0..8 { quad[k] = pin[HEAD + KEY * j + CORNERS + k] }
+            return success(Pose(true, true, pin[FIRST] + j, 0.0, fromBits(pin[at + 3])))
+        }
+    }
+}
+
+// Hold never looks ahead or outside the track, and nothing is interpolated across a
+// gap. A good frame lasts until the next one when that is missing.
+fn sample(pin: u64[], frame: u64, fraction: f64, policy: Policy, mut quad: u64[]) -> Result<Pose> {
+    if frame < pin[FIRST] || frame >= pin[END] {
+        if policy == Policy.Error { return failure("outside the track") }
+        return success(hidden())
+    }
+    name = "track frame " + text(frame)
+    i = frame - pin[FIRST]
+    at = HEAD + KEY * i
+    if pin[at] != 0 { return lost(pin, at, policy, name + ": lost (" + lossName(track2d.Loss(pin[at])) + ")", mut quad) }
+    if pin[at + GOOD] != i + 1 { return lost(pin, at, policy, name + ": low confidence", mut quad) }
+    confidence = fromBits(pin[at + 3])
+    for k in 0..8 { quad[k] = pin[at + CORNERS + k] }
+    next = at + KEY
+    if !(fraction > 0.0) || next >= pin.len { return success(Pose(true, false, frame, 0.0, confidence)) }
+    if pin[next + GOOD] != i + 2 { return success(Pose(true, false, frame, 0.0, confidence)) }
+    // The corners and not the matrices, whose mean would give other speeds to places
+    // that lie at other depths.
+    for k in 0..8 {
+        a = fromBits(pin[at + CORNERS + k])
+        b = fromBits(pin[next + CORNERS + k])
+        quad[k] = floatBits(a + (b - a) * fraction)
+    }
+    if !convex(quad) { return lost(pin, at, policy, name + ": folds before the next frame", mut quad) }
+    return success(Pose(true, false, frame, fraction, confidence + (fromBits(pin[next + 3]) - confidence) * fraction))
+}
+
+// The four corners at a picture of the source, counted from 0, with a fraction between
+// two of them. `quad` gets the x and y of the top left, top right, bottom right and
+// bottom left corner in pixels of the source. Without `shown` it says nothing.
+fn at(pin: u64[], sourceFrame: f64, policy: Policy, mut quad: u64[]) -> Result<Pose> {
+    if !finite(sourceFrame) { return failure("invalid time") }
+    if sourceFrame < 0.0 || sourceFrame >= f64(pin[END]) {
+        if policy == Policy.Error { return failure("outside the track") }
+        return success(hidden())
+    }
+    whole = u64(sourceFrame)
+    return sample(pin, whole, sourceFrame - f64(whole), policy, mut quad)
+}
+
+// The same at a time of a source with a constant rate.
+fn atNs(pin: u64[], ns: u64, rate: motiontime.Rate, policy: Policy, mut quad: u64[]) -> Result<Pose> {
+    if rate.num == 0 || rate.den == 0 { return failure("invalid time") }
+    frame = motiontime.frameAt(rate, ns)
+    if frame < pin[FIRST] || frame >= pin[END] { return sample(pin, frame, 0.0, policy, mut quad) }
+    a = motiontime.frameNs(rate, frame)
+    b = motiontime.frameNs(rate, frame + 1)
+    return sample(pin, frame, f64(ns - a) / f64(b - a), policy, mut quad)
+}
+
+// The effect that pins the part `source` of a layer to the corners from `at`.
+fn effect(quad: u64[], source: shape.Box) -> u64[] {
+    return effect.cornerPinFx(source, quad)
+}

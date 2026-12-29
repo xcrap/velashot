@@ -1,0 +1,496 @@
+// A film that stays open for another program: one JSON command per line comes in and
+// one JSON line goes out. From src/host/commands/session.blood and
+// session_proto.blood, with the rectangles of session_region.blood.
+//
+//   {"cmd":"params"}
+//   {"cmd":"set","name":"gloss","value":0.4}   or "values":{...}
+//   {"cmd":"undo"}
+//   {"cmd":"render","at":"f12","out":"a.png","spp":64}
+//   {"cmd":"quit"}
+//
+// `serve` runs it. `bind` declares the controls of the film with commandsparams, and
+// `picture` paints one frame with their values into a canvas.
+import canvas
+import capturepng
+import clock
+import commands
+import commandsparams
+import encode
+import exr
+import host
+import json
+import net
+
+const LINE = 65536
+const UNDO = 64
+const PAD = 8
+const MOST_PAD = 4096
+const SPP = 1024
+
+// ---- Requests ----
+
+enum Verb { Params, Set, Undo, Render, Quit }
+
+// Where the value of a field starts, 0 without it. The line is a checked object.
+fn field(line: string, name: string) -> u64 {
+    fields = dict()
+    if json.object(line, 0, mut fields) == 0 { return 0 }
+    return fields[name]
+}
+
+fn raw(line: string, at: u64) -> string {
+    return commands.cut(line, at, json.next(line, at))
+}
+
+fn verb(line: string) -> Result<Verb> {
+    s = line
+    if commands.ends(s, "\r") { s = commands.cut(s, 0, s.len - 1) }
+    if s == "" { return failure("empty request line") }
+    whole = json.parse(s)
+    if !whole.ok { return failure("invalid JSON: " + whole.error) }
+    fields = dict()
+    object = json.index(s, mut fields)
+    if !object.ok { return failure("expected a JSON object") }
+    if !hasKey(fields, "cmd") { return failure("missing required string field 'cmd'") }
+    if s[fields["cmd"]] != '"' { return failure("field 'cmd' must be a string") }
+    name = json.stringAt(s, fields["cmd"])?
+    if name == "params" { return success(Verb.Params) }
+    if name == "set" { return success(Verb.Set) }
+    if name == "undo" { return success(Verb.Undo) }
+    if name == "render" { return success(Verb.Render) }
+    if name == "quit" { return success(Verb.Quit) }
+    return failure("unknown cmd " + jsonQuote(name))
+}
+
+fn wholeAt(line: string, at: u64, name: string) -> Result<u64> {
+    c = line[at]
+    if c != '-' && (c < '0' || c > '9') { return failure("field '" + name + "' must be a non-negative integer") }
+    r = commands.whole(raw(line, at))
+    if !r.ok && contains(r.error, "too large") { return failure("field '" + name + "' overflows u64") }
+    if !r.ok { return failure("field '" + name + "' must be a non-negative integer") }
+    return r
+}
+
+// ---- Edits ----
+
+// The value of a JSON field as the text that --set takes. Each kind of control has one
+// JSON type, so a number in quotes is an error here.
+fn typed(book: stringVector, i: u64, line: string, at: u64) -> Result {
+    name = "parameter " + jsonQuote(book[i * commandsparams.FIELDS + commandsparams.NAME])
+    kind = book[i * commandsparams.FIELDS + commandsparams.KIND]
+    c = line[at]
+    number = c == '-' || (c >= '0' && c <= '9')
+    s = raw(line, at)
+    if kind == "float" {
+        if !number { return failure(name + " expects a JSON number (float)") }
+        return success(s)
+    }
+    if kind == "integer" {
+        if !number { return failure(name + " expects a JSON integer") }
+        return success(s)
+    }
+    if kind == "bool" {
+        if s != "true" && s != "false" { return failure(name + " expects a JSON boolean") }
+        return success(s)
+    }
+    if kind == "time" {
+        if number {
+            r = commands.whole(s)
+            if !r.ok { return failure(name + " expects whole milliseconds") }
+            return success(s + "ms")
+        }
+        if c == '"' { return json.stringAt(line, at) }
+        return failure(name + " expects whole milliseconds or a string like \"250ms\"")
+    }
+    if kind == "vec3" {
+        if c != '[' { return failure(name + " expects a 3-number JSON array") }
+        n = 0
+        good = true
+        k = commands.skipSpace(line, at + 1)
+        while line[k] != ']' {
+            if line[k] != '-' && (line[k] < '0' || line[k] > '9') { good = false }
+            n = n + 1
+            k = commands.skipSpace(line, json.next(line, k))
+            if line[k] == ',' { k = commands.skipSpace(line, k + 1) }
+        }
+        if n != 3 { return failure(name + " expects a 3-number JSON array") }
+        if !good { return failure(name + " array items must be numbers") }
+        return success(s)
+    }
+    if c != '"' { return failure(name + " expects a JSON string (" + kind + ")") }
+    return json.stringAt(line, at)
+}
+
+// The edits in a "set" command, in order.
+fn edits(line: string, book: stringVector, mut out: stringVector) -> Result<bool> {
+    name = field(line, "name")
+    value = field(line, "value")
+    all = field(line, "values")
+    n = commandsparams.count(book)
+    if all > 0 && (name > 0 || value > 0) { return failure("set accepts either name+value or values, not both") }
+    if all > 0 {
+        if line[all] != '{' { return failure("field 'values' must be a JSON object") }
+        fields = dict()
+        json.object(line, all, mut fields)
+        if fields.len == 0 { return failure("field 'values' must not be empty") }
+        for k in 0..fields.len {
+            key = keyAt(fields, k)
+            i = commandsparams.place(book, key)
+            if i == n { return failure("unknown parameter " + jsonQuote(key)) }
+            push(mut out, key + "=" + typed(book, i, line, valueAt(fields, k))?)
+        }
+        return success(true)
+    }
+    if name == 0 { return failure("set requires 'name' and 'value' (or 'values')") }
+    if value == 0 { return failure("set requires 'value' alongside 'name'") }
+    if line[name] != '"' { return failure("field 'name' must be a string") }
+    key = json.stringAt(line, name)?
+    i = commandsparams.place(book, key)
+    if i == n { return failure("unknown parameter " + jsonQuote(key)) }
+    push(mut out, key + "=" + typed(book, i, line, value)?)
+    return success(true)
+}
+
+// The values of a book as edits, one for each control. They stay short however often a
+// value changes, and moving a time by "+50ms" works on the last one.
+fn held(book: stringVector, mut out: stringVector) {
+    for i in 0..commandsparams.count(book) {
+        k = i * commandsparams.FIELDS
+        name = book[k + commandsparams.NAME]
+        v = book[k + commandsparams.VALUE]
+        kind = book[k + commandsparams.KIND]
+        if kind == "time" { v = v + "ms" }
+        if kind == "color" || kind == "text" || kind == "choice" { v = commandsparams.words(book, name) }
+        push(mut out, name + "=" + v)
+    }
+}
+
+fn restore(list: string, mut out: stringVector) {
+    at = commands.skipSpace(list, 1)
+    while list[at] != ']' {
+        r = json.stringAt(list, at)
+        push(mut out, r.value)
+        at = json.next(list, at)
+        if list[at] == ',' { at = at + 1 }
+    }
+}
+
+// Bind the controls again with other edits. The book changes only when all is well.
+fn rebind(list: stringVector, bind: fn(stringVector, mut stringVector) -> Result<bool>, mut book: stringVector) -> Result<bool> {
+    next = stringVector()
+    bind(list, mut next)?
+    commandsparams.check(next, list)?
+    clear(mut book)
+    for s in next { push(mut book, s) }
+    return success(true)
+}
+
+// ---- Replies ----
+
+fn broken(why: string) -> string {
+    return "{\"ok\":false,\"error\":" + jsonQuote(why) + "}"
+}
+
+// The same with the names that would have been right.
+fn refused(why: string, book: stringVector) -> string {
+    names = stringVector()
+    for i in 0..commandsparams.count(book) { push(mut names, book[i * commandsparams.FIELDS + commandsparams.NAME]) }
+    return "{\"ok\":false,\"error\":" + jsonQuote(why) + ",\"valid\":" + commands.quoted(names) + "}"
+}
+
+fn values(book: stringVector) -> string {
+    return "{\"ok\":true,\"params\":" + commandsparams.list(book) + "}"
+}
+
+// Answer "set". `undo` keeps the values before the last 64 changes.
+fn set(line: string, bind: fn(stringVector, mut stringVector) -> Result<bool>, mut book: stringVector, mut undo: stringVector) -> string {
+    list = stringVector()
+    held(book, mut list)
+    before = commands.quoted(list)
+    r = edits(line, book, mut list)
+    if r.ok && book.len == 0 { return refused("film has no live editable parameters", book) }
+    if r.ok { r = rebind(list, bind, mut book) }
+    if !r.ok { return refused(r.error, book) }
+    push(mut undo, before)
+    if undo.len > UNDO {
+        kept = stringVector()
+        for i in 1..undo.len { push(mut kept, undo[i]) }
+        clear(mut undo)
+        for s in kept { push(mut undo, s) }
+    }
+    return values(book)
+}
+
+fn back(bind: fn(stringVector, mut stringVector) -> Result<bool>, mut book: stringVector, mut undo: stringVector) -> string {
+    if undo.len == 0 { return broken("nothing to undo") }
+    list = stringVector()
+    restore(undo[undo.len - 1], mut list)
+    r = rebind(list, bind, mut book)
+    if !r.ok { return broken(r.error) }
+    kept = stringVector()
+    for i in 0..undo.len - 1 { push(mut kept, undo[i]) }
+    clear(mut undo)
+    for s in kept { push(mut undo, s) }
+    return values(book)
+}
+
+// ---- Rectangles ----
+
+struct Rect {
+    x: u64
+    y: u64
+    w: u64
+    h: u64
+}
+
+fn area(r: Rect) -> u64 {
+    return r.w * r.h
+}
+
+fn isFull(r: Rect, width: u64, height: u64) -> bool {
+    return r.x == 0 && r.y == 0 && r.w == width && r.h == height
+}
+
+fn union(a: Rect, b: Rect) -> Rect {
+    x = least(a.x, b.x)
+    y = least(a.y, b.y)
+    right = a.x + a.w
+    if b.x + b.w > right { right = b.x + b.w }
+    low = a.y + a.h
+    if b.y + b.h > low { low = b.y + b.h }
+    return Rect(x, y, right - x, low - y)
+}
+
+fn least(a: u64, b: u64) -> u64 {
+    if a < b { return a }
+    return b
+}
+
+// A rectangle grown by `pad` pixels and cut at the edges of the picture.
+fn padded(r: Rect, pad: u64, width: u64, height: u64) -> Rect {
+    x = 0
+    y = 0
+    if r.x > pad { x = r.x - pad }
+    if r.y > pad { y = r.y - pad }
+    return Rect(x, y, least(width, r.x + r.w + pad) - x, least(height, r.y + r.h + pad) - y)
+}
+
+// ---- Render requests ----
+
+enum Part { Whole, Rect, Object }
+
+struct Render {
+    at: string
+    out: string
+    part: Part
+    object: u64
+    pad: u64
+    spp: u64
+}
+
+// Read "render". `box` gets x, y, w and h of "rect". `spp` is 0 without one, and `pad`
+// is what the kind of part usually takes.
+fn render(line: string, width: u64, height: u64, mut box: u64[]) -> Result<Render> {
+    at = "f0"
+    k = field(line, "at")
+    if k > 0 {
+        if line[k] != '"' { return failure("field 'at' must be a timestamp string (e.g. \"f0\" or \"1.5s\")") }
+        at = json.stringAt(line, k)?
+    }
+    k = field(line, "out")
+    if k == 0 { return failure("render requires 'out' path (.png or .exr)") }
+    if line[k] != '"' { return failure("field 'out' must be a string") }
+    out = json.stringAt(line, k)?
+    if !commands.ends(out, ".png") && !commands.ends(out, ".exr") { return failure("field 'out' must end with .png or .exr") }
+    r = Render(at, out, Part.Whole, 0, 0, 0)
+    k = field(line, "rect")
+    if k > 0 {
+        if line[k] != '[' { return failure("field 'rect' must be [x, y, w, h]") }
+        list = vector()
+        i = commands.skipSpace(line, k + 1)
+        while line[i] != ']' {
+            push(mut list, i)
+            i = commands.skipSpace(line, json.next(line, i))
+            if line[i] == ',' { i = commands.skipSpace(line, i + 1) }
+        }
+        if list.len != 4 { return failure("field 'rect' must have 4 integers [x, y, w, h]") }
+        for j in 0..4 { box[j] = wholeAt(line, list[j], "rect[" + text(j) + "]")? }
+        if box[2] == 0 || box[3] == 0 || box[0] >= width || box[1] >= height || box[2] > width - box[0] || box[3] > height - box[1] {
+            return failure("rect [" + text(box[0]) + "," + text(box[1]) + "," + text(box[2]) + "," + text(box[3]) + "] is empty or exceeds frame bounds (" + text(width) + "x" + text(height) + ")")
+        }
+        r.part = Part.Rect
+    }
+    k = field(line, "object")
+    if k > 0 {
+        r.object = wholeAt(line, k, "object")?
+        if r.part == Part.Rect { return failure("specify either 'rect' or 'object', not both") }
+        r.part = Part.Object
+        r.pad = PAD
+    }
+    k = field(line, "pad")
+    if k > 0 {
+        r.pad = wholeAt(line, k, "pad")?
+        if r.pad > MOST_PAD { return failure("field 'pad' must be in 0..=" + text(MOST_PAD)) }
+    }
+    k = field(line, "spp")
+    if k > 0 {
+        r.spp = wholeAt(line, k, "spp")?
+        if r.spp < 1 || r.spp > SPP { return failure("field 'spp' must be in 1..=" + text(SPP)) }
+    }
+    return success(r)
+}
+
+// Why a request for a part gets the whole frame, "" when it asked for that. The path
+// tracer of Velashot always traces a whole frame.
+fn whole(r: Render) -> string {
+    if r.part == Part.Whole { return "" }
+    if commands.ends(r.out, ".exr") { return "exr_requires_full" }
+    return "region_unsupported_on_platform"
+}
+
+// ---- What changed ----
+
+// Compare two pictures of four bytes a pixel in `box`, and copy the new part over the
+// old one. The answer has the changed pixels, the box around them as x, y, w and h,
+// and the mean, root mean square and largest difference in steps of 255, as f64 bits.
+fn splice(mut old: u8[], new: u8[], width: u64, height: u64, box: Rect, known: bool) -> u64[] {
+    r = array(8)
+    x0 = width
+    y0 = height
+    x1 = 0
+    y1 = 0
+    sum = 0
+    squares = 0
+    most = 0
+    for y in box.y..box.y + box.h {
+        for x in box.x..box.x + box.w {
+            o = (y * width + x) * 4
+            here = 0
+            for c in 0..4 {
+                a = old[o + c]
+                b = new[o + c]
+                d = a - b
+                if b > a { d = b - a }
+                if d > here { here = d }
+                if c < 3 {
+                    sum = sum + d
+                    squares = squares + d * d
+                }
+                old[o + c] = b
+            }
+            if here > most { most = here }
+            if here > 0 {
+                r[0] = r[0] + 1
+                x0 = least(x0, x)
+                y0 = least(y0, y)
+                if x > x1 { x1 = x }
+                if y > y1 { y1 = y }
+            }
+        }
+    }
+    if !known {
+        for i in 0..8 { r[i] = 0 }
+        return move r
+    }
+    if r[0] > 0 {
+        r[1] = x0
+        r[2] = y0
+        r[3] = x1 - x0 + 1
+        r[4] = y1 - y0 + 1
+    }
+    n = f64(width * height * 3)
+    r[5] = floatBits(f64(sum) / n)
+    r[6] = floatBits(sqrt(f64(squares) / n))
+    r[7] = floatBits(f64(most))
+    return move r
+}
+
+// The answer to "render". `ms` is the time it took.
+fn report(frame: u64, r: Render, d: u64[], width: u64, height: u64, ms: f64) -> string {
+    s = "{\"ok\":true,\"frame\":" + text(frame) + ",\"mode\":\"full\""
+    why = whole(r)
+    if why != "" { s = s + ",\"fallback_reason\":" + jsonQuote(why) }
+    s = s + ",\"traced_rect\":[0,0," + text(width) + "," + text(height) + "],\"traced_pct\":100.00"
+    s = s + ",\"changed\":" + commands.yes(d[0] > 0) + ",\"changed_pixels\":" + text(d[0])
+    s = s + ",\"changed_pct\":" + commands.fixed(100.0 * f64(d[0]) / f64(width * height), 4)
+    box = "null"
+    if d[0] > 0 { box = "[" + text(d[1]) + "," + text(d[2]) + "," + text(d[3]) + "," + text(d[4]) + "]" }
+    s = s + ",\"bbox\":" + box
+    s = s + ",\"mae\":" + commands.fixed(fromBits(d[5]), 4) + ",\"rmse\":" + commands.fixed(fromBits(d[6]), 4) + ",\"max_diff\":" + commands.fixed(fromBits(d[7]), 4)
+    return s + ",\"elapsed_ms\":" + commands.fixed(ms, 2) + ",\"may_be_stale_outside\":false,\"stale_reasons\":[],\"out\":" + jsonQuote(r.out) + "}"
+}
+
+// ---- The loop ----
+
+struct Film {
+    width: u64
+    height: u64
+    fps: u64
+    durationNs: u64
+}
+
+fn paint(line: string, f: Film, book: stringVector, picture: fn(stringVector, u64, u64, mut u64[]), mut last: u8[], known: bool) -> Result {
+    began = net.now()
+    box = array(4)
+    r = render(line, f.width, f.height, mut box)?
+    ns = commands.time(r.at, f.fps)?
+    frame = clock.frameAt(ns, f.fps)
+    total = clock.frameCount(f.durationNs, f.fps)
+    if frame >= total { return failure("frame " + text(frame) + " is outside [0," + text(total) + ")") }
+    c = canvas.make(f.width, f.height, 960.0, 960.0 * f64(f.height) / f64(f.width))
+    picture(book, ns, r.spp, mut c)
+    if commands.ends(r.out, ".exr") {
+        file = exr.encode(c, 1, exr.Packing.Zip)
+        commands.publish(r.out, file)?
+    } else {
+        file = capturepng.picture(c, false)
+        commands.publish(r.out, file)?
+    }
+    now = encode.frame(c, u64(encode.Layout.Bgra8))
+    d = splice(mut last, now, f.width, f.height, Rect(0, 0, f.width, f.height), known)
+    return success(report(frame, r, d, f.width, f.height, f64(net.now() - began)))
+}
+
+// Answer commands from standard input until "quit" or the end of the input.
+// `picture` gets the controls, the time in nanoseconds, the path samples, 0 for the
+// film's own, and a canvas.
+fn serve(f: Film, sets: stringVector, bind: fn(stringVector, mut stringVector) -> Result<bool>, picture: fn(stringVector, u64, u64, mut u64[])) -> Result<bool> {
+    book = stringVector()
+    rebind(sets, bind, mut book)?
+    undo = stringVector()
+    last = heap(f.width * f.height * 4)
+    known = false
+    while true {
+        got = host.line(LINE)
+        if !got.ok && got.error == "end" { return success(true) }
+        if !got.ok {
+            // A line that cannot be read gets an answer, and the next one is read.
+            why = got.error
+            if why == "the line is too long" { why = "request line exceeds " + text(LINE) + " bytes" }
+            host.reply(broken(why))
+            if got.error != "the line is too long" && got.error != "expected UTF-8 text" { return success(true) }
+        } else {
+            line = got.value
+            v = verb(line)
+            if !v.ok { host.reply(broken(v.error)) } else {
+                match v.value {
+                    Params { host.reply(values(book)) }
+                    Set { host.reply(set(line, bind, mut book, mut undo)) }
+                    Undo { host.reply(back(bind, mut book, mut undo)) }
+                    Render {
+                        done = paint(line, f, book, picture, mut last, known)
+                        if done.ok {
+                            known = true
+                            host.reply(done.value)
+                        } else { host.reply(broken(done.error)) }
+                    }
+                    Quit {
+                        host.reply("{\"ok\":true}")
+                        return success(true)
+                    }
+                }
+            }
+        }
+    }
+    return success(true)
+}

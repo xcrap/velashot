@@ -1,0 +1,558 @@
+// Whether a finished soundtrack is fit to deliver: loudness, peaks, offset, clicks,
+// stereo, hard cuts at its ends and jumps in the hiss of its quiet parts. Ported
+// from Bloodshot's src/verify/audio: audio_qa.blood.
+//
+//   report = verifyaudio.check(track, verifyaudio.gate(), verifyaudio.rules())
+//   if !verifyaudio.passed(report) { print(verifyaudio.summary(report)) }
+//
+// A track is a u64[] as in the audio packages. A report is a u64[] of doubles: the
+// report of packages/audioqa first, which audioqa.get reads, then the fields below.
+import audio
+import audioqa
+import commands
+import loudness
+import num
+
+const undefined = 0x7FF8000000000000
+const mostClicks = 64
+
+// The loudness a film must keep. The same limits as src/audio/meter.blood.
+struct Gate {
+    low: f64
+    high: f64
+    peak: f64
+    clipped: u64
+}
+
+fn gate() -> Gate {
+    return Gate(-24.0, -12.0, -1.0, 0)
+}
+
+struct Rules {
+    // Largest offset of either channel, 0 to 1.
+    offset: f64
+    clicks: u64
+    // Least correlation of left and right unless the track is silent.
+    correlation: f64
+    // Most side signal under 120 Hz in dBFS. 0 allows any.
+    subSide: f64
+    // A loop checks the step at its wrap and may begin and end loud.
+    looped: bool
+    seam: f64
+    // Whether a hard cut at the start or the end is meant.
+    hardIn: bool
+    hardOut: bool
+}
+
+fn rules() -> Rules {
+    return Rules(0.005, 0, 0.15, 0.0, false, 0.05, false, false)
+}
+
+// The first and last `ms` of a track must stay under these levels in dBFS.
+struct Edge {
+    ms: u64
+    rms: f64
+    peak: f64
+}
+
+fn edge() -> Edge {
+    return Edge(20, -45.0, -45.0)
+}
+
+struct Hiss {
+    ms: u64
+    // One-pole high-pass that leaves hiss and room tone.
+    cutoff: f64
+    // Only windows at or under this level count as quiet.
+    quiet: f64
+    // Levels under this one are not heard and count as this one.
+    floor: f64
+    step: f64
+    // Quiet windows in a row that make a steady floor, and how far they may differ.
+    windows: u64
+    spread: f64
+}
+
+fn hiss() -> Hiss {
+    return Hiss(100, 4000.0, -38.0, -60.0, 6.0, 3, 4.0)
+}
+
+enum Field {
+    Finite, OffsetL, OffsetR, StartRms, StartPeak, StartCut, EndRms, EndPeak, EndCut, HissStep,
+    LoudOk, PeakOk, ClippedOk, OffsetOk, ClicksOk, StereoOk, SubSideOk, SeamOk, StartOk, EndOk, HissOk,
+    Passed, Clicks, Steps
+}
+
+// Fields of a jump in the hiss.
+enum Step { Ms, From, To, Size }
+
+fn at(field: Field) -> u64 {
+    return audioqa.Field.len + u64(field)
+}
+
+fn get(report: u64[], field: Field) -> f64 {
+    return fromBits(report[at(field)])
+}
+
+fn yes(report: u64[], field: Field) -> bool {
+    return get(report, field) == 1.0
+}
+
+fn passed(report: u64[]) -> bool {
+    return yes(report, Field.Passed)
+}
+
+// How many clicks have a time, 64 at most, and where click `i` is in milliseconds.
+fn clicks(report: u64[]) -> u64 {
+    return u64(get(report, Field.Clicks))
+}
+
+fn clickMs(report: u64[], i: u64) -> f64 {
+    return fromBits(report[audioqa.Field.len + Field.len + i])
+}
+
+fn steps(report: u64[]) -> u64 {
+    return u64(get(report, Field.Steps))
+}
+
+fn step(report: u64[], i: u64, field: Step) -> f64 {
+    return fromBits(report[audioqa.Field.len + Field.len + clicks(report) + i * Step.len + u64(field)])
+}
+
+fn put(mut report: u64[], field: Field, x: f64) {
+    report[at(field)] = floatBits(x)
+}
+
+fn mark(mut report: u64[], field: Field, ok: bool) -> bool {
+    put(mut report, field, 0.0)
+    if ok { put(mut report, field, 1.0) }
+    return ok
+}
+
+// Where the clicks are that audioqa counts, in milliseconds.
+fn clickTimes(t: u64[], looped: bool, mut out: vector) {
+    n = t[0]
+    if n < 2 { return }
+    slope = audioqa.calm
+    for i in 1..n {
+        d = audioqa.stepOf(t, i - 1, i)
+        if audioqa.isClick(d, slope) {
+            push(mut out, floatBits(f64(i) * 1000.0 / f64(t[1])))
+            if out.len >= mostClicks { return }
+        }
+        slope = audioqa.nextSlope(d, slope)
+    }
+    if looped && audioqa.isClick(audioqa.stepOf(t, n - 1, 0), slope) { push(mut out, floatBits(f64(n) * 1000.0 / f64(t[1]))) }
+}
+
+struct Loud {
+    rms: f64
+    peak: f64
+}
+
+fn edgeLevel(t: u64[], from: u64, to: u64) -> Loud {
+    if to <= from { return Loud(-120.0, -120.0) }
+    sum = 0.0
+    top = 0.0
+    for i in 8 + 2 * from..8 + 2 * to {
+        x = fromBits(t[i])
+        sum = sum + x * x
+        if x > top { top = x }
+        if -x > top { top = -x }
+    }
+    return Loud(loudness.level(sqrt(0.5 * sum / f64(to - from))), loudness.level(top))
+}
+
+// ---- Jumps in the hiss of quiet parts ----
+
+// Whether a signal repeats itself at some lag. Hiss stays under a correlation of
+// about 0.32 over 1024 samples; tones, pads and shimmers lie above 0.63.
+fn repeats(y: f64[], least: u64, most: u64) -> bool {
+    if most < least || y.len <= most + least { return false }
+    for lag in least..most + 1 {
+        both = 0.0
+        now = 0.0
+        then = 0.0
+        for i in lag..y.len {
+            a = y[i]
+            b = y[i - lag]
+            both = both + a * b
+            now = now + a * a
+            then = then + b * b
+        }
+        if now > 0.0 && then > 0.0 && both * both > 0.55 * 0.55 * now * then { return true }
+    }
+    return false
+}
+
+// Whether the high part of the window at frame `base` is a quiet tone rather than
+// hiss, on every channel that sounds.
+fn tonal(t: u64[], base: u64, width: u64, alpha: f64) -> bool {
+    warm = 64
+    if width <= warm { return false }
+    size = width - warm
+    if size > 1024 { size = 1024 }
+    least = t[1] / 3000
+    if least < 4 { least = 4 }
+    most = t[1] / 100
+    if most < least { most = least }
+    if most > size / 2 { most = size / 2 }
+    if size < least * 4 || most < least { return false }
+    left = floats(size)
+    right = floats(size)
+    xl = 0.0
+    xr = 0.0
+    yl = 0.0
+    yr = 0.0
+    powerL = 0.0
+    powerR = 0.0
+    for j in 0..warm + size {
+        l = fromBits(t[8 + 2 * (base + j)])
+        r = fromBits(t[9 + 2 * (base + j)])
+        yl = alpha * (yl + l - xl)
+        yr = alpha * (yr + r - xr)
+        xl = l
+        xr = r
+        if j >= warm {
+            left[j - warm] = yl
+            right[j - warm] = yr
+            powerL = powerL + yl * yl
+            powerR = powerR + yr * yr
+        }
+    }
+    top = num.max(powerL, powerR)
+    if top <= 0.0 { return false }
+    if powerL > top * 0.01 && !repeats(left, least, most) { return false }
+    return powerR <= top * 0.01 || repeats(right, least, most)
+}
+
+// The largest change between neighbours when windows `from` to `to` are all quiet
+// and move one way in steps within the limit, otherwise -1. Without this a slow fade
+// adds up to one false jump.
+fn ramp(db: f64[], quiet: u64[], from: u64, to: u64, rising: bool, h: Hiss) -> f64 {
+    if to <= from { return -1.0 }
+    most = 0.0
+    for m in from..to {
+        if quiet[m] == 0 || quiet[m + 1] == 0 { return -1.0 }
+        a = num.max(db[m], h.floor)
+        b = num.max(db[m + 1], h.floor)
+        if a <= h.floor && b <= h.floor { continue }
+        if rising && b < a { return -1.0 }
+        if !rising && b > a { return -1.0 }
+        size = num.abs(b - a)
+        if size > h.step { return -1.0 }
+        most = num.max(most, size)
+    }
+    return most
+}
+
+fn crossesLoud(quiet: u64[], from: u64, to: u64) -> bool {
+    for m in from..to + 1 {
+        if quiet[m] == 0 { return true }
+    }
+    return false
+}
+
+// The same for a fall across a loud part that ends in a smooth fade from the level
+// `before` it, otherwise -1.
+fn fadeOut(db: f64[], quiet: u64[], from: u64, to: u64, before: f64, h: Hiss) -> f64 {
+    if to <= from || !crossesLoud(quiet, from, to) { return -1.0 }
+    start = num.max(before, h.floor)
+    tail = num.max(db[to], h.floor)
+    if tail <= h.floor && start - tail <= h.step { return num.max(0.0, start - tail) }
+    most = 0.0
+    m = to
+    while m > from {
+        a = num.max(db[m - 1], h.floor)
+        b = num.max(db[m], h.floor)
+        if a > h.floor || b > h.floor {
+            if b > a || a - b > h.step { return -1.0 }
+            most = num.max(most, a - b)
+        }
+        if start - a <= h.step { return num.max(most, start - a) }
+        m = m - 1
+    }
+    return -1.0
+}
+
+// The same for a rise that begins with a smooth fade up to the level `after` it.
+fn fadeIn(db: f64[], quiet: u64[], from: u64, to: u64, after: f64, h: Hiss) -> f64 {
+    if to <= from || !crossesLoud(quiet, from, to) { return -1.0 }
+    goal = num.max(after, h.floor)
+    head = num.max(db[from], h.floor)
+    if head <= h.floor && goal - head <= h.step { return num.max(0.0, goal - head) }
+    most = 0.0
+    for m in from..to {
+        a = num.max(db[m], h.floor)
+        b = num.max(db[m + 1], h.floor)
+        if a > h.floor || b > h.floor {
+            if b < a || b - a > h.step { return -1.0 }
+            most = num.max(most, b - a)
+        }
+        if goal - b <= h.step { return num.max(most, goal - b) }
+    }
+    return -1.0
+}
+
+// Coefficient of y = alpha * (y + x - x before).
+fn highPass(cutoff: f64, rate: u64) -> f64 {
+    hz = num.min(cutoff, f64(rate) * 0.49)
+    if cutoff <= 10.0 { hz = 10.0 }
+    rc = 1.0 / (2.0 * num.pi() * hz)
+    return rc / (rc + 1.0 / f64(rate))
+}
+
+// The level of the hiss in every window of `width` frames, and whether it is quiet.
+// The quietest 5 ms of a window count: hiss is the same in all of them, while dry
+// clicks leave silence between them. Windows with a crest over 18 dB are clicks.
+fn hissLevels(t: u64[], width: u64, alpha: f64, h: Hiss, mut db: f64[], mut quiet: u64[]) {
+    part = t[1] / 200
+    if part < 64 { part = 64 }
+    parts = width >= part * 2
+    xl = 0.0
+    xr = 0.0
+    yl = 0.0
+    yr = 0.0
+    for w in 0..db.len {
+        sum = 0.0
+        top = 0.0
+        high = 0.0
+        some = 0.0
+        many = 0
+        least = -1.0
+        for j in 0..width {
+            l = fromBits(t[8 + 2 * (w * width + j)])
+            r = fromBits(t[9 + 2 * (w * width + j)])
+            yl = alpha * (yl + l - xl)
+            yr = alpha * (yr + r - xr)
+            xl = l
+            xr = r
+            top = num.max(top, num.max(num.abs(l), num.abs(r)))
+            sum = sum + 0.5 * (l * l + r * r)
+            e = 0.5 * (yl * yl + yr * yr)
+            high = high + e
+            some = some + e
+            many = many + 1
+            if many == part {
+                if least < 0.0 || some < least { least = some }
+                some = 0.0
+                many = 0
+            }
+        }
+        level = loudness.level(sqrt(sum / f64(width)))
+        power = high / f64(width)
+        if parts && least >= 0.0 { power = least / f64(part) }
+        db[w] = loudness.level(sqrt(power))
+        clicking = level > h.floor && loudness.level(top) - level > 18.0
+        quiet[w] = 0
+        if level <= h.quiet && !clicking { quiet[w] = 1 }
+    }
+}
+
+// Jumps between steady floors of quiet parts, four doubles each, see enum Step.
+// Returns the largest change that was seen, also when it is within the limit.
+fn hissSteps(t: u64[], h: Hiss, mut out: vector) -> f64 {
+    width = t[1] * h.ms / 1000
+    if width < 8 || t[0] < width * 2 { return 0.0 }
+    alpha = highPass(h.cutoff, t[1])
+    count = t[0] / width
+    db = floats(count)
+    quiet = array(count)
+    hissLevels(t, width, alpha, h, mut db, mut quiet)
+    k = h.windows
+    if k == 0 { k = 1 }
+    if count < k { return 0.0 }
+    known = false
+    last = 0
+    before = -120.0
+    most = 0.0
+    for i in 0..count - k + 1 {
+        low = 120.0
+        high = -120.0
+        sum = 0.0
+        silent = true
+        for j in i..i + k {
+            if quiet[j] == 0 { silent = false }
+            low = num.min(low, db[j])
+            high = num.max(high, db[j])
+            sum = sum + db[j]
+        }
+        if !silent { continue }
+        // Windows that are all under the audible floor count as steady silence.
+        if high > h.floor && high - low > h.spread { continue }
+        now = sum / f64(k)
+        heard = num.max(now, h.floor)
+        was = num.max(before, h.floor)
+        fresh = !known || num.abs(heard - was) > h.spread
+        if heard > h.floor && fresh && tonal(t, i * width, width, alpha) { continue }
+        if known && (heard > h.floor || was > h.floor) {
+            change = num.abs(heard - was)
+            if change > h.step {
+                from = last + k - 1
+                eased = ramp(db, quiet, from, i, heard > was, h)
+                if eased < 0.0 && heard > was { eased = fadeIn(db, quiet, from, i, now, h) }
+                if eased < 0.0 && heard <= was { eased = fadeOut(db, quiet, from, i, before, h) }
+                if eased >= 0.0 { change = eased }
+            }
+            most = num.max(most, change)
+            if change > h.step {
+                push(mut out, floatBits(f64(i * width * 1000 / t[1])))
+                push(mut out, floatBits(before))
+                push(mut out, floatBits(now))
+                push(mut out, floatBits(now - before))
+            }
+        }
+        last = i
+        before = now
+        known = true
+    }
+    return most
+}
+
+// ---- The whole check ----
+
+fn check(t: u64[], g: Gate, r: Rules) -> u64[] {
+    return checkWith(t, g, r, edge(), hiss())
+}
+
+fn checkWith(t: u64[], g: Gate, r: Rules, e: Edge, h: Hiss) -> u64[] {
+    sound = audioqa.judge(t, 0.5 * (g.low + g.high), num.abs(0.5 * (g.high - g.low)), g.peak, r.looped, r.seam)
+    n = t[0]
+    times = vector()
+    jumps = vector()
+    if n == 0 || !audio.allFinite(t) {
+        out = joined(sound, times, jumps)
+        level = -120.0
+        offset = 0.0
+        if n > 0 {
+            level = fromBits(undefined)
+            offset = level
+        }
+        put(mut out, Field.OffsetL, offset)
+        put(mut out, Field.OffsetR, offset)
+        put(mut out, Field.StartRms, level)
+        put(mut out, Field.StartPeak, level)
+        put(mut out, Field.EndRms, level)
+        put(mut out, Field.EndPeak, level)
+        if n == 0 { put(mut out, Field.Finite, 1.0) }
+        return move out
+    }
+    if audioqa.get(sound, audioqa.Field.Clicks) > 0.0 { clickTimes(t, r.looped, mut times) }
+    most = hissSteps(t, h, mut jumps)
+    out = joined(sound, times, jumps)
+    put(mut out, Field.Finite, 1.0)
+    put(mut out, Field.HissStep, most)
+    left = 0.0
+    right = 0.0
+    for i in 0..n {
+        left = left + fromBits(t[8 + 2 * i])
+        right = right + fromBits(t[9 + 2 * i])
+    }
+    left = left / f64(n)
+    right = right / f64(n)
+    put(mut out, Field.OffsetL, left)
+    put(mut out, Field.OffsetR, right)
+    size = t[1] * e.ms / 1000
+    if size == 0 { size = 1 }
+    if size > n { size = n }
+    first = edgeLevel(t, 0, size)
+    final = edgeLevel(t, n - size, n)
+    put(mut out, Field.StartRms, first.rms)
+    put(mut out, Field.StartPeak, first.peak)
+    put(mut out, Field.EndRms, final.rms)
+    put(mut out, Field.EndPeak, final.peak)
+    asked = !r.looped && e.ms > 0
+    startCut = asked && !r.hardIn && (first.rms > e.rms || first.peak > e.peak)
+    endCut = asked && !r.hardOut && (final.rms > e.rms || final.peak > e.peak)
+    ok = !mark(mut out, Field.StartCut, startCut)
+    ok = !mark(mut out, Field.EndCut, endCut) && ok
+    lufs = audioqa.get(sound, audioqa.Field.Lufs)
+    ok = mark(mut out, Field.LoudOk, lufs >= g.low && lufs <= g.high) && ok
+    ok = mark(mut out, Field.PeakOk, audioqa.get(sound, audioqa.Field.TruePeak) <= g.peak) && ok
+    ok = mark(mut out, Field.ClippedOk, u64(audioqa.get(sound, audioqa.Field.Clipped)) <= g.clipped) && ok
+    ok = mark(mut out, Field.OffsetOk, num.abs(left) <= r.offset && num.abs(right) <= r.offset) && ok
+    ok = mark(mut out, Field.ClicksOk, u64(audioqa.get(sound, audioqa.Field.Clicks)) <= r.clicks) && ok
+    silent = audioqa.get(sound, audioqa.Field.Rms) <= -90.0
+    ok = mark(mut out, Field.StereoOk, silent || audioqa.get(sound, audioqa.Field.Correlation) >= r.correlation) && ok
+    ok = mark(mut out, Field.SubSideOk, audioqa.get(sound, audioqa.Field.SubSide) <= r.subSide) && ok
+    ok = mark(mut out, Field.SeamOk, !r.looped || audioqa.get(sound, audioqa.Field.SeamOk) == 1.0) && ok
+    ok = mark(mut out, Field.StartOk, !startCut) && ok
+    ok = mark(mut out, Field.EndOk, !endCut) && ok
+    ok = mark(mut out, Field.HissOk, jumps.len == 0) && ok
+    ok = mark(mut out, Field.Passed, ok)
+    return move out
+}
+
+fn joined(sound: u64[], times: vector, jumps: vector) -> u64[] {
+    head = sound.len + Field.len
+    out = array(head + times.len + jumps.len)
+    for i in 0..sound.len { out[i] = sound[i] }
+    for i in 0..times.len { out[head + i] = times[i] }
+    for i in 0..jumps.len { out[head + times.len + i] = jumps[i] }
+    put(mut out, Field.Clicks, f64(times.len))
+    put(mut out, Field.Steps, f64(jumps.len / Step.len))
+    return move out
+}
+
+// ---- Reports as text ----
+
+fn part(name: string, value: string) -> string {
+    return ",\"" + name + "\":" + value
+}
+
+fn told(r: u64[], field: audioqa.Field, places: u64) -> string {
+    return audioqa.number(audioqa.get(r, field), places)
+}
+
+fn mine(r: u64[], field: Field, places: u64) -> string {
+    return audioqa.number(get(r, field), places)
+}
+
+fn truth(r: u64[], field: Field) -> string {
+    return commands.yes(yes(r, field))
+}
+
+fn end(r: u64[], name: string, rms: Field, peak: Field, cut: Field) -> string {
+    return ",\"" + name + "\":{\"rms_dbfs\":" + mine(r, rms, 2) + part("peak_dbfs", mine(r, peak, 2)) + part("chop", truth(r, cut)) + "}"
+}
+
+// The report on one line of JSON with upstream's names. An undefined number is null.
+fn asJson(r: u64[]) -> string {
+    a = "{\"passed\":" + truth(r, Field.Passed) + part("finite", truth(r, Field.Finite))
+    a = a + part("sample_rate", told(r, audioqa.Field.Rate, 0)) + part("frames", told(r, audioqa.Field.Frames, 0))
+    a = a + part("duration_ms", told(r, audioqa.Field.Ms, 0)) + part("integrated_lufs", told(r, audioqa.Field.Lufs, 2))
+    a = a + part("max_momentary_lufs", told(r, audioqa.Field.Momentary, 2)) + part("true_peak_dbtp", told(r, audioqa.Field.TruePeak, 2))
+    a = a + part("lra_lu", told(r, audioqa.Field.Range, 2)) + part("rms_dbfs", told(r, audioqa.Field.Rms, 2))
+    a = a + part("peak_dbfs", told(r, audioqa.Field.Peak, 2)) + part("crest_factor_db", told(r, audioqa.Field.Crest, 2))
+    a = a + part("sub_side_db", told(r, audioqa.Field.SubSide, 2)) + part("stereo_correlation", told(r, audioqa.Field.Correlation, 4))
+    a = a + part("dc_offset", told(r, audioqa.Field.Dc, 5)) + part("dc_offset_l", mine(r, Field.OffsetL, 5))
+    a = a + part("dc_offset_r", mine(r, Field.OffsetR, 5)) + part("click_count", told(r, audioqa.Field.Clicks, 0)) + ",\"click_times_ms\":["
+    for i in 0..clicks(r) {
+        if i > 0 { a = a + "," }
+        a = a + audioqa.number(clickMs(r, i), 2)
+    }
+    a = a + "]" + part("max_step", told(r, audioqa.Field.Step, 4)) + part("clipped_samples", told(r, audioqa.Field.Clipped, 0))
+    a = a + part("seam_delta", told(r, audioqa.Field.Seam, 5)) + part("seam_ok", truth(r, Field.SeamOk))
+    a = a + end(r, "sof", Field.StartRms, Field.StartPeak, Field.StartCut) + end(r, "eof", Field.EndRms, Field.EndPeak, Field.EndCut)
+    a = a + part("max_hf_step_db", mine(r, Field.HissStep, 2)) + ",\"hf_floor_steps\":["
+    for i in 0..steps(r) {
+        if i > 0 { a = a + "," }
+        a = a + "{\"at_ms\":" + audioqa.number(step(r, i, Step.Ms), 0) + part("from_dbfs", audioqa.number(step(r, i, Step.From), 2))
+        a = a + part("to_dbfs", audioqa.number(step(r, i, Step.To), 2)) + part("step_db", audioqa.number(step(r, i, Step.Size), 2)) + "}"
+    }
+    a = a + "],\"checks\":{\"lufs\":" + truth(r, Field.LoudOk) + part("true_peak", truth(r, Field.PeakOk)) + part("clipping", truth(r, Field.ClippedOk))
+    a = a + part("dc", truth(r, Field.OffsetOk)) + part("clicks", truth(r, Field.ClicksOk)) + part("stereo_corr", truth(r, Field.StereoOk))
+    a = a + part("sub_side", truth(r, Field.SubSideOk)) + part("seam", truth(r, Field.SeamOk)) + part("sof_chop", truth(r, Field.StartOk))
+    return a + part("eof_chop", truth(r, Field.EndOk)) + part("hf_floor", truth(r, Field.HissOk)) + "}}"
+}
+
+fn summary(r: u64[]) -> string {
+    tag = "FAIL"
+    if passed(r) { tag = "PASS" }
+    a = "audio_qa " + tag + ": LUFS=" + told(r, audioqa.Field.Lufs, 2) + " dBTP=" + told(r, audioqa.Field.TruePeak, 2)
+    a = a + " LRA=" + told(r, audioqa.Field.Range, 2) + " crest=" + told(r, audioqa.Field.Crest, 2)
+    a = a + " corr=" + told(r, audioqa.Field.Correlation, 3) + " sub_side=" + told(r, audioqa.Field.SubSide, 1) + "dB"
+    a = a + " dc=(" + mine(r, Field.OffsetL, 4) + "," + mine(r, Field.OffsetR, 4) + ")"
+    a = a + " clicks=" + told(r, audioqa.Field.Clicks, 0) + " seam=" + told(r, audioqa.Field.Seam, 4)
+    return a + " sof_chop=" + truth(r, Field.StartCut) + " eof_chop=" + truth(r, Field.EndCut) + " hf_steps=" + text(steps(r))
+}

@@ -1,0 +1,717 @@
+// Follows a point, a plane or a bending surface through a movie and answers with one
+// line of JSON, which packages/commandspin reads. `./velashot track` runs it. Ported
+// from Bloodshot's src/host/tracking/track_cli.blood, track_mask.blood,
+// track_surface.blood and track_decode.blood. The trackers are in packages/track2d,
+// mediaplane, mediarecovery, mediasurface and mediacylinder.
+//
+// Upstream reads grey frames from ffmpeg. Here packages/videoin decodes, so there is
+// no seek index: every picture is asked for by its own time.
+import commands
+import commandspin
+import decimal
+import host
+import json
+import mediacylinder
+import mediafolder
+import mediaplane
+import mediarecovery
+import mediasurface
+import scan
+import track2d
+import videoin
+
+enum Engine { Points, Plane, Recovery, Surface, Cylinder }
+
+struct Answer {
+    line: string
+    code: u64
+}
+
+// A run in words: 0 first frame, 1 end frame, 2 reference frame, 3 whether it was
+// named, 4 engine, 5 model, 6 vertices a side, 7-10 region, 11-19 wall, 20-21 size of
+// the picture.
+const START = 0
+const END = 1
+const HERO = 2
+const NAMED = 3
+const ENGINE = 4
+const MODEL = 5
+const AXIS = 6
+const REGION = 7
+const WALL = 11
+const WIDTH = 20
+const HEIGHT = 21
+const WORDS = 24
+
+const LAST_FRAME = 2147483647
+// The most grey bytes that may wait for the walk back, and the largest picture that
+// can be walked back at all, 4096 by 2160.
+const BUDGET = 536870912
+const LARGEST = 8847360
+const MOST_JSON = 67108861
+
+const values = "--input --from --to --reference --roi --model --grid --wall --mask"
+const flags = "--recover --adaptive --help -h"
+
+fn usage() -> string {
+    return "usage: velashot track --input FILE --to N --roi x,y,w,h [options]\n" +
+        "\n" +
+        "Follow a region of a movie and print one line of JSON.\n" +
+        "\n" +
+        "  --input FILE     Local video file (first video stream, encoded orientation)\n" +
+        "  --from N         Zero-based first source frame, inclusive (default 0)\n" +
+        "  --to N           Zero-based end source frame, exclusive (up to 100000 frames per run)\n" +
+        "  --reference N    Absolute picture at which the ROI is drawn (default --from)\n" +
+        "  --roi x,y,w,h    Source rectangle for placement; also the initial search area unless --mask is supplied\n" +
+        "  --model NAME     translation | similarity | affine | homography | surface | cylinder (default similarity)\n" +
+        "  --grid N         Surface or cylinder: vertices per axis, 5 or 9 (default 9)\n" +
+        "  --wall LIST      Cylinder only: top_x,top_y,radius,bottom_x,bottom_y,radius[,degrees,interior,max_gap]\n" +
+        "  --mask FILE      Local v1 JSON file of include and subtract polygons in source pixels\n" +
+        "  --recover        Homography only: verify against the reference and require two consecutive matches to recover (min ROI max(96, 22*ceil(max(W,H)/256)) px per side; 330x330 at 4K)\n" +
+        "  --adaptive       Homography only: follow a textured surface with alternate reference frames\n"
+}
+
+// ---- Errors ----
+// An error is its exit status, a digit, and the line of JSON.
+
+fn quote(s: string) -> string { return json.quote(s) }
+
+// A mistake in the request, which ends with 2.
+fn wrong(code: string) -> string { return "2{\"error\":" + quote(code) + "}" }
+
+// A failure of a file or of the tracker, which ends with 1.
+fn broken(code: string) -> string { return "1{\"error\":" + quote(code) + "}" }
+
+fn explained(code: string, message: string) -> string {
+    return "2{\"error\":" + quote(code) + ",\"message\":" + quote(message) + "}"
+}
+
+fn tooSmall(label: string, w: u64, h: u64, side: u64, width: u64, height: u64) -> string {
+    message = label + " requires ROI at least " + text(side) + "x" + text(side) + " px for " + text(width) + "x" + text(height) + " frame (got " + text(w) + "x" + text(h) + ")"
+    return "2{\"error\":\"invalid_roi\",\"message\":" + quote(message) + ",\"min_width\":" + text(side) + ",\"min_height\":" + text(side) + "}"
+}
+
+// ---- The request ----
+
+fn real(s: string) -> Result<f64> {
+    n = commands.number(commands.trim(s))?
+    if n - n != 0.0 { return failure("not finite") }
+    return success(n)
+}
+
+// Two sections of the wall, then the angle of the rim, the part of the half width that
+// is good to look at and the longest gap in frames.
+fn wall(raw: string, mut o: u64[]) -> Result<bool> {
+    parts = stringVector()
+    commands.split(raw, ",", mut parts)
+    if parts.len < 6 || parts.len > 9 { return failure(wrong("invalid_wall")) }
+    o[WALL + 6] = floatBits(0.0)
+    o[WALL + 7] = floatBits(0.81)
+    o[WALL + 8] = floatBits(5.0)
+    for i in 0..parts.len {
+        n = real(parts[i])
+        if !n.ok { return failure(wrong("invalid_wall")) }
+        o[WALL + i] = floatBits(n.value)
+    }
+    return success(true)
+}
+
+// The region x,y,w,h in whole pixels.
+fn region(raw: string, mut o: u64[]) -> Result<bool> {
+    if commands.find(raw, "@", 0) < raw.len { return failure(explained("invalid_roi", "ROI must be x,y,w,h without an @time suffix")) }
+    parts = stringVector()
+    commands.split(raw, ",", mut parts)
+    shape = explained("invalid_roi", "ROI must be four non-negative integers x,y,w,h with positive width and height")
+    if parts.len != 4 { return failure(shape) }
+    for i in 0..4 {
+        n = commands.whole(commands.trim(parts[i]))
+        if !n.ok { return failure(shape) }
+        o[REGION + i] = n.value
+    }
+    if o[REGION + 2] == 0 || o[REGION + 3] == 0 { return failure(explained("invalid_roi", "ROI width and height must be greater than 0")) }
+    return success(true)
+}
+
+// Which tracker the options ask for.
+fn engine(found: dict, texts: stringVector, mut o: u64[]) -> Result<bool> {
+    model = commands.option(found, texts, "--model", "similarity")
+    recover = hasKey(found, "--recover")
+    masked = hasKey(found, "--mask")
+    if hasKey(found, "--adaptive") {
+        if model != "homography" { return failure(wrong("adaptive_requires_homography")) }
+        if recover { return failure(wrong("adaptive_incompatible_with_recover")) }
+    }
+    if hasKey(found, "--wall") && model != "cylinder" { return failure(wrong("wall_requires_cylinder")) }
+    if model == "surface" || model == "cylinder" {
+        if masked || recover { return failure(wrong("surface_incompatible_with_mask_or_recover")) }
+        count = o[END] - o[START]
+        if count < 2 || count > 10000 { return failure(wrong("invalid_range")) }
+        o[AXIS] = 9
+        if hasKey(found, "--grid") {
+            n = commands.whole(commands.option(found, texts, "--grid", ""))
+            if !n.ok { return failure(usageError("--grid needs a whole number")) }
+            o[AXIS] = n.value
+        }
+        if o[AXIS] != 5 && o[AXIS] != 9 { return failure(wrong("invalid_grid")) }
+        if model == "surface" {
+            o[ENGINE] = u64(Engine.Surface)
+            return success(true)
+        }
+        if !hasKey(found, "--wall") { return failure(wrong("cylinder_requires_wall")) }
+        o[ENGINE] = u64(Engine.Cylinder)
+        return wall(commands.option(found, texts, "--wall", ""), mut o)
+    }
+    if hasKey(found, "--grid") { return failure(wrong("grid_requires_surface")) }
+    m = commandspin.modelOf(model)
+    if !m.ok { return failure(wrong(m.error)) }
+    o[MODEL] = u64(m.value)
+    if recover && m.value != track2d.Model.Homography { return failure(wrong("recover_requires_homography")) }
+    if recover && masked { return failure(wrong("recover_incompatible_with_mask")) }
+    o[ENGINE] = u64(Engine.Points)
+    if recover { o[ENGINE] = u64(Engine.Recovery) }
+    if hasKey(found, "--adaptive") { o[ENGINE] = u64(Engine.Plane) }
+    return success(true)
+}
+
+fn usageError(why: string) -> string {
+    return "2{\"error\":\"invalid_arguments\",\"detail\":" + quote("error: " + why + "\n\n" + usage()) + "}"
+}
+
+fn whole(found: dict, texts: stringVector, name: string, usual: u64) -> Result<u64> {
+    if !hasKey(found, name) { return success(usual) }
+    n = commands.whole(commands.option(found, texts, name, ""))
+    if !n.ok { return failure(usageError(name + " needs a whole number")) }
+    return n
+}
+
+// Reads the request without looking at the movie. `o` has WORDS words.
+fn request(found: dict, texts: stringVector, mut o: u64[]) -> Result<bool> {
+    needed = stringVector()
+    commands.words("--input --to --roi", mut needed)
+    for name in needed {
+        if !hasKey(found, name) { return failure(usageError(name + " is required")) }
+    }
+    o[START] = whole(found, texts, "--from", 0)?
+    o[END] = whole(found, texts, "--to", 0)?
+    if o[START] >= o[END] || o[END] > LAST_FRAME || o[END] - o[START] > 100000 { return failure(wrong("invalid_range")) }
+    o[HERO] = whole(found, texts, "--reference", o[START])?
+    if hasKey(found, "--reference") { o[NAMED] = 1 }
+    if o[HERO] < o[START] || o[HERO] >= o[END] { return failure(wrong("invalid_reference")) }
+    region(commands.option(found, texts, "--roi", ""), mut o)?
+    return engine(found, texts, mut o)
+}
+
+fn regionOf(o: u64[]) -> track2d.Region { return track2d.Region(o[REGION], o[REGION + 1], o[REGION + 2], o[REGION + 3]) }
+
+// The word for the model in messages and in the answer.
+fn nameOf(o: u64[]) -> string {
+    match Engine(o[ENGINE]) {
+        Surface { return "surface" }
+        Cylinder { return "cylinder" }
+        else { return commandspin.modelName(track2d.Model(o[MODEL])) }
+    }
+}
+
+// Whether the region suits a picture of this size. The answer is empty when it does.
+fn regionFault(o: u64[], w: u64, h: u64) -> string {
+    r = regionOf(o)
+    size = text(w) + "x" + text(h)
+    if !track2d.fits(r, w, h) {
+        if r.width == 0 || r.height == 0 { return explained("roi_out_of_bounds", "ROI " + text(r.width) + "x" + text(r.height) + " must have positive width and height for " + size + " frame") }
+        return explained("roi_out_of_bounds", "ROI " + text(r.x) + "," + text(r.y) + "," + text(r.width) + "," + text(r.height) + " extends outside " + size + " frame")
+    }
+    e = Engine(o[ENGINE])
+    if e == Engine.Plane {
+        if r.width < 64 || r.height < 64 { return tooSmall("--adaptive", r.width, r.height, 64, w, h) }
+        if w < 96 || h < 96 || w * h > 16777216 { return broken("unsupported_dimensions") }
+    }
+    if e == Engine.Recovery {
+        side = mediarecovery.leastSide(w, h)
+        if r.width < side || r.height < side { return tooSmall("--recover", r.width, r.height, side, w, h) }
+    }
+    if e == Engine.Surface || e == Engine.Cylinder {
+        if w * h > 16777216 { return broken("unsupported_dimensions") }
+        label = "--model " + nameOf(o)
+        // A surface ends on the centre of a pixel, and not at its edge.
+        span = 128
+        if e == Engine.Cylinder { span = o[AXIS] - 1 }
+        if r.width < span || r.height < span { return tooSmall(label, r.width, r.height, span, w, h) }
+        if r.x + r.width >= w || r.y + r.height >= h {
+            return explained("roi_out_of_bounds", label + " requires ROI corner (" + text(r.x + r.width) + "," + text(r.y + r.height) + ") inside " + size + " frame pixel centers")
+        }
+    }
+    return ""
+}
+
+// Whether the pictures before the reference can be walked back. The answer is empty
+// when they can.
+fn budgetFault(o: u64[], w: u64, h: u64, budget: u64) -> string {
+    if o[HERO] == o[START] { return "" }
+    if w * h > LARGEST || w * h > budget { return wrong("reference_budget_exceeded") }
+    return ""
+}
+
+// The local file of a request.
+fn local(input: string) -> Result<string> {
+    if input == "" || input == "-" || commands.find(input, "://", 0) < input.len || commands.starts(input, "pipe:") || commands.starts(input, "file:") {
+        return failure(wrong("local_file_required"))
+    }
+    info = mediafolder.infoOf(input)
+    if !info.ok { return failure(broken("input_unavailable")) }
+    if !host.exists(input) { return failure(wrong("local_file_required")) }
+    return success(input)
+}
+
+// ---- Masks ----
+
+fn maskFault(at: u64, detail: string) -> string {
+    return wrong("invalid mask at byte " + text(at) + " (" + detail + ")")
+}
+
+// Each name exactly once and nothing else. Zero, or the byte of the mistake plus one.
+fn strayField(doc: string, object: u64, names: string, mut fields: dict) -> string {
+    if doc[object] != '{' { return maskFault(object, "expected an object") }
+    if json.object(doc, object, mut fields) == 0 { return maskFault(object, "unknown or repeated field") }
+    // A repeated name counts once in the dictionary, so count the values here.
+    seen = 0
+    i = commands.skipSpace(doc, object + 1)
+    while doc[i] != '}' {
+        k = json.stringAt(doc, i)
+        if !commands.listed(names, k.value) { return maskFault(i, "unknown or repeated field") }
+        seen = seen + 1
+        i = commands.skipSpace(doc, json.next(doc, i))
+        i = commands.skipSpace(doc, i + 1)
+        i = commands.skipSpace(doc, json.next(doc, i))
+        if doc[i] == ',' { i = commands.skipSpace(doc, i + 1) }
+    }
+    if seen != fields.len { return maskFault(object, "unknown or repeated field") }
+    wanted = stringVector()
+    commands.words(names, mut wanted)
+    if seen != wanted.len { return maskFault(object, "missing field") }
+    return ""
+}
+
+fn wholeAt(doc: string, k: u64) -> Result<u64> {
+    if !commands.isNumber(doc, k) { return failure(maskFault(k, "expected a whole number")) }
+    n = commands.whole(commands.raw(doc, k))
+    if !n.ok { return failure(maskFault(k, "expected a whole number")) }
+    return n
+}
+
+// One key of a polygon. Its corners go to `points`, and the frame is the answer.
+fn maskKey(doc: string, entry: u64, w: u64, h: u64, room: u64, mut points: vector) -> Result<u64> {
+    fields = dict()
+    stray = strayField(doc, entry, "at value", mut fields)
+    if stray != "" { return failure(stray) }
+    frame = wholeAt(doc, fields["at"])?
+    if doc[fields["value"]] != '[' { return failure(maskFault(fields["value"], "expected a list")) }
+    pairs = vector()
+    commands.items(doc, fields["value"], mut pairs)
+    for pair in pairs {
+        if doc[pair] != '[' { return failure(maskFault(pair, "expected in-bounds [x,y]")) }
+        both = vector()
+        commands.items(doc, pair, mut both)
+        if both.len == 0 { return failure(maskFault(pair, "missing x")) }
+        x = wholeAt(doc, both[0])?
+        if both.len == 1 { return failure(maskFault(pair, "missing y")) }
+        y = wholeAt(doc, both[1])?
+        if both.len > 2 || x > w || y > h { return failure(maskFault(pair, "expected in-bounds [x,y]")) }
+        if points.len / 2 >= room { return failure(maskFault(pair, "vertex limit")) }
+        push(mut points, floatBits(f64(x)))
+        push(mut points, floatBits(f64(y)))
+    }
+    return success(frame)
+}
+
+// One polygon with all its keys, added to `v`. The answer is its number of corners.
+fn maskRing(doc: string, ring: u64, w: u64, h: u64, room: u64, subtract: bool, mut keys: u64[], mut v: vector) -> Result<u64> {
+    fields = dict()
+    stray = strayField(doc, ring, "keys", mut fields)
+    if stray != "" { return failure(stray) }
+    if doc[fields["keys"]] != '[' { return failure(maskFault(fields["keys"], "expected a list")) }
+    entries = vector()
+    commands.items(doc, fields["keys"], mut entries)
+    if entries.len == 0 { return failure(maskFault(ring, "empty key list")) }
+    track2d.polygon(mut v, subtract)
+    winding = 0.0
+    corners = 0
+    last = 0
+    for i in 0..entries.len {
+        entry = entries[i]
+        if i >= 256 { return failure(maskFault(entry, "key limit")) }
+        points = vector()
+        frame = maskKey(doc, entry, w, h, room, mut points)?
+        if frame >= LAST_FRAME || (i > 0 && frame <= last) { return failure(maskFault(entry, "frame order or range")) }
+        p = commandspin.words(points)
+        area = track2d.maskArea(p, 0, points.len / 2)
+        if area == 0.0 { return failure(maskFault(entry, "expected a simple polygon")) }
+        if i > 0 && (points.len != corners || winding * area <= 0.0) { return failure(maskFault(entry, "vertex count or winding changed")) }
+        winding = area
+        corners = points.len
+        last = frame
+        track2d.key(mut v, frame)
+        for j in 0..points.len / 2 { track2d.corner(mut v, fromBits(points[2 * j]), fromBits(points[2 * j + 1])) }
+    }
+    keys[0] = keys[0] + entries.len
+    return success(corners / 2)
+}
+
+// The polygons of a mask in the pixels of a picture, for packages/track2d.
+fn mask(doc: string, w: u64, h: u64, mut v: vector) -> Result<bool> {
+    clear(mut v)
+    good = json.parse(doc)
+    if !good.ok { return failure(wrong("invalid mask at byte 0 (" + good.error + ")")) }
+    root = commands.skipSpace(doc, 0)
+    fields = dict()
+    stray = strayField(doc, root, "version include subtract", mut fields)
+    if stray != "" { return failure(stray) }
+    version = wholeAt(doc, fields["version"])?
+    if version != 1 { return failure(maskFault(fields["version"], "version must be 1")) }
+    polygons = 0
+    edges = 0
+    includes = 0
+    keys = array(1)
+    names = stringVector()
+    commands.words("include subtract", mut names)
+    for name in names {
+        k = fields[name]
+        if doc[k] != '[' { return failure(maskFault(k, "expected a list")) }
+        rings = vector()
+        commands.items(doc, k, mut rings)
+        for ring in rings {
+            if polygons >= 8 { return failure(maskFault(ring, "polygon limit")) }
+            edges = edges + maskRing(doc, ring, w, h, track2d.MASK_EDGES - edges, name == "subtract", mut keys, mut v)?
+            if keys[0] > 256 { return failure(maskFault(ring, "key limit")) }
+            polygons = polygons + 1
+            if name == "include" { includes = includes + 1 }
+        }
+    }
+    if includes == 0 { return failure(maskFault(root, "empty include")) }
+    return success(true)
+}
+
+// The mask of a file, or none for an empty path.
+fn loadMask(path: string, w: u64, h: u64, mut v: vector) -> Result<bool> {
+    clear(mut v)
+    if path == "" { return success(true) }
+    info = mediafolder.infoOf(path)
+    if !info.ok { return failure(wrong("mask_unavailable")) }
+    if !host.exists(path) { return failure(wrong("invalid_mask_file")) }
+    data = readBlob(path)
+    if !data.ok { return failure(wrong("mask_unavailable")) }
+    b = data.value
+    if b.len == 0 || b.len > 1048576 { return failure(wrong("invalid_mask_file")) }
+    all = heap(b.len)
+    copyBytes(mut all, 0, b, 0, b.len)
+    s = scan.asText(all)
+    if !s.ok { return failure(wrong("mask_utf8")) }
+    return mask(s.value, w, h, mut v)
+}
+
+// ---- Records ----
+
+// What a tracker saw in a frame as JSON, from the words of an observation.
+fn record(frame: u64, w: u64[]) -> string { return sampled(frame, track2d.sampleAt(w, 0), track2d.motionAt(w, 0)) }
+
+fn sampled(frame: u64, s: track2d.Sample, t: track2d.Transform) -> string {
+    head = "{\"frame\":" + text(frame) + ",\"matches\":" + text(s.matches) + ",\"inliers\":" + text(s.inliers) + ",\"confidence\":" + decimal.write(s.confidence) + ","
+    if !s.tracked { return head + "\"status\":\"lost\",\"reason\":\"" + commandspin.lossName(s.loss) + "\",\"rms_px\":null,\"motion\":null,\"center\":null}" }
+    return head + "\"status\":\"tracked\",\"reason\":null,\"rms_px\":" + decimal.write(s.rms) + ",\"motion\":[[" +
+        decimal.write(t.a) + "," + decimal.write(t.b) + "," + decimal.write(t.tx) + "],[" +
+        decimal.write(t.c) + "," + decimal.write(t.d) + "," + decimal.write(t.ty) + "],[" +
+        decimal.write(t.p) + "," + decimal.write(t.q) + ",1]],\"center\":{\"x\":" + decimal.write(s.x) + ",\"y\":" + decimal.write(s.y) + "}}"
+}
+
+fn pointsJson(t: u64[], count: u64) -> string {
+    list = stringVector()
+    for i in 0..count {
+        p = mediasurface.vertex(t, i)
+        push(mut list, "[" + commands.fixed(p.x, 6) + "," + commands.fixed(p.y, 6) + "]")
+    }
+    return "[" + joinText(list, ",") + "]"
+}
+
+fn surfaced(frame: u64, t: u64[], count: u64) -> string {
+    state = "lost"
+    reason = "null"
+    match mediasurface.status(t) {
+        Reference { state = "reference" }
+        Tracked { state = "tracked" }
+        Lost { reason = "\"" + mediasurface.reasonName(mediasurface.reason(t)) + "\"" }
+        Invalid { state = "lost" }
+    }
+    s = "{\"frame\":" + text(frame) + ",\"status\":\"" + state + "\",\"reason\":" + reason + ",\"matches\":" + text(mediasurface.matches(t)) + ",\"inliers\":" + text(mediasurface.inliers(t)) + ",\"support\":" + commands.fixed(mediasurface.support(t), 6)
+    if state == "lost" { s = s + ",\"min_area_ratio\":null,\"vertices\":null" } else { s = s + ",\"min_area_ratio\":" + commands.fixed(mediasurface.smallest(t), 6) + ",\"vertices\":" + pointsJson(t, count) }
+    list = stringVector()
+    for i in 0..count { push(mut list, commands.fixed(mediasurface.confidence(t, i), 6)) }
+    return s + ",\"confidence\":[" + joinText(list, ",") + "]}"
+}
+
+// ---- Trackers ----
+
+// The one polygon that may seed the plane, as x and y of its corners.
+fn seedPolygon(v: vector) -> Result<bool> {
+    if v.len == 0 { return success(true) }
+    if v[0] != 1 || v[1] > 32 || v[track2d.MASK] != 0 || v[track2d.MASK + 1] != 1 { return failure(wrong("adaptive_requires_one_seed_polygon")) }
+    return success(true)
+}
+
+fn polygonOf(v: vector) -> u64[] {
+    if v.len == 0 { return array(0) }
+    // The header, then whether it subtracts, its keys, and a frame and a count.
+    from = track2d.MASK + 4
+    out = array(2 * v[1])
+    for i in 0..out.len { out[i] = v[from + i] }
+    return move out
+}
+
+// Room that only the tracker of points needs, for its two pictures.
+fn storeOf(o: u64[]) -> u8[] {
+    if Engine(o[ENGINE]) == Engine.Points { return track2d.frames(o[WIDTH], o[HEIGHT]) }
+    return heap(0)
+}
+
+// The tracker of a request on the reference picture. Empty when it takes neither.
+fn begin(o: u64[], hero: u8[], shape: vector, allowed: u64[], mut store: u8[]) -> u64[] {
+    w = o[WIDTH]
+    h = o[HEIGHT]
+    r = regionOf(o)
+    match Engine(o[ENGINE]) {
+        Points { return track2d.anchorMasked(hero, w, h, r, track2d.Model(o[MODEL]), allowed, mut store) }
+        Plane {
+            seed = polygonOf(shape)
+            t = mediaplane.open(w, h, r, o[HERO], seed)
+            if t.len > 0 { mediaplane.advance(mut t, o[HERO], hero) }
+            return move t
+        }
+        Recovery { return mediarecovery.open(hero, w, h, r) }
+        Surface {
+            t = mediasurface.open(w, h, r, o[AXIS])
+            if t.len > 0 { mediasurface.advance(mut t, hero) }
+            return move t
+        }
+        Cylinder {
+            t = mediacylinder.open(w, h, r, o[AXIS], wallOf(o), u64(fromBits(o[WALL + 8])))
+            if t.len > 0 { mediacylinder.advance(mut t, hero) }
+            return move t
+        }
+    }
+}
+
+fn wallOf(o: u64[]) -> mediacylinder.Wall {
+    return mediacylinder.Wall(fromBits(o[WALL]), fromBits(o[WALL + 1]), fromBits(o[WALL + 2]), fromBits(o[WALL + 3]), fromBits(o[WALL + 4]), fromBits(o[WALL + 5]), fromBits(o[WALL + 6]), fromBits(o[WALL + 7]))
+}
+
+fn refused(e: Engine) -> string {
+    match e {
+        Points { return broken("invalid_frame") }
+        Plane { return wrong("invalid_adaptive_plane_or_seed") }
+        Recovery { return broken("invalid_frame") }
+        Surface { return broken("surface_create_failed") }
+        Cylinder { return wrong("invalid_cylinder_wall_or_artwork_roi") }
+    }
+}
+
+// What the tracker saw last.
+fn observation(o: u64[], t: u64[], frame: u64) -> string {
+    match Engine(o[ENGINE]) {
+        Points { return sampled(frame, track2d.sample(t), track2d.motion(t)) }
+        Plane { return sampled(frame, mediaplane.sample(t), mediaplane.motion(t)) }
+        Recovery { return sampled(frame, mediarecovery.sample(t), mediarecovery.motion(t)) }
+        Surface, Cylinder { return surfaced(frame, t, o[AXIS] * o[AXIS]) }
+    }
+}
+
+// Feeds one more picture. `old` is the mask of the picture before and `new` that of
+// this one.
+fn step(o: u64[], mut t: u64[], mut store: u8[], old: u64[], new: u64[], frame: u64, gray: u8[]) -> string {
+    match Engine(o[ENGINE]) {
+        Points {
+            problem = track2d.advanceMasked(mut t, mut store, gray, old, new)
+            if problem != track2d.Problem.None { return broken("invalid_frame") }
+        }
+        Plane {
+            seen = mediaplane.advance(mut t, frame, gray)
+            if seen == mediaplane.Status.Invalid { return broken("invalid_plane_result") }
+        }
+        Recovery {
+            problem = mediarecovery.advance(mut t, gray)
+            if problem != track2d.Problem.None { return broken("invalid_frame") }
+        }
+        Surface {
+            seen = mediasurface.advance(mut t, gray)
+            if seen == mediasurface.Status.Invalid { return broken("invalid_surface_result") }
+        }
+        Cylinder {
+            seen = mediacylinder.advance(mut t, gray)
+            if seen == mediasurface.Status.Invalid { return broken("invalid_surface_result") }
+        }
+    }
+    return ""
+}
+
+// ---- Pictures ----
+
+// Fills `out` with the grey pictures first..first + count, one after another.
+fn greys(movie: u64, starts: u64[], first: u64, count: u64, size: u64, mut out: u8[]) -> Result<bool> {
+    data = heap(size * 4)
+    for i in 0..count {
+        got = host.hostVideoBytes(movie, starts[first + i], mut data)
+        if !got.ok { return failure(broken("decode_failed")) }
+        gray = track2d.grayBgra(data)
+        copyBytes(mut out, i * size, gray, 0, size)
+    }
+    return success(true)
+}
+
+// Follows the region away from the reference, back to the first frame or on to the
+// last. The two walks share only the picture that they start from. `records` gets a
+// text for each frame in the order of the walk.
+fn walk(o: u64[], movie: u64, starts: u64[], hero: u8[], shape: vector, back: bool, budget: u64, mut records: stringVector) -> Result<bool> {
+    size = o[WIDTH] * o[HEIGHT]
+    count = o[END] - o[HERO] - 1
+    room = 1
+    if back {
+        count = o[HERO] - o[START]
+        room = budget / size
+        if room > count { room = count }
+        if count == 0 { return success(true) }
+    }
+    masked = track2d.mask(shape)
+    even = track2d.support(masked, o[WIDTH], o[HEIGHT])
+    odd = track2d.support(masked, o[WIDTH], o[HEIGHT])
+    points = Engine(o[ENGINE]) == Engine.Points
+    if points {
+        if !track2d.draw(mut even, masked, o[HERO]) { return failure(wrong("invalid_interpolated_mask " + text(o[HERO]))) }
+    }
+    store = storeOf(o)
+    t = begin(o, hero, shape, even, mut store)
+    if t.len == 0 { return failure(refused(Engine(o[ENGINE]))) }
+    e = Engine(o[ENGINE])
+    if e == Engine.Surface || e == Engine.Cylinder {
+        if mediasurface.status(t) == mediasurface.Status.Lost { return failure(wrong("insufficient_reference_texture")) }
+        if mediasurface.status(t) != mediasurface.Status.Reference { return failure(broken("invalid_surface_result")) }
+    }
+    total = 0
+    if !back {
+        seed = observation(o, t, o[HERO])
+        total = seed.len
+        push(mut records, seed)
+    }
+    if count == 0 { return success(true) }
+    grey = heap(room * size)
+    done = 0
+    while done < count {
+        n = room
+        if n > count - done { n = count - done }
+        first = o[HERO] + 1 + done
+        if back { first = o[HERO] - done - n }
+        greys(movie, starts, first, n, size, mut grey)?
+        for j in 0..n {
+            slot = j
+            if back { slot = n - 1 - j }
+            frame = first + slot
+            problem = ""
+            if (done + j) % 2 == 0 {
+                if points && !track2d.draw(mut odd, masked, frame) { return failure(wrong("invalid_interpolated_mask " + text(frame))) }
+                problem = step(o, mut t, mut store, even, odd, frame, view(grey, slot * size, size))
+            } else {
+                if points && !track2d.draw(mut even, masked, frame) { return failure(wrong("invalid_interpolated_mask " + text(frame))) }
+                problem = step(o, mut t, mut store, odd, even, frame, view(grey, slot * size, size))
+            }
+            if problem != "" { return failure(problem) }
+            line = observation(o, t, frame)
+            total = total + line.len + 1
+            if total > MOST_JSON && (e == Engine.Surface || e == Engine.Cylinder) { return failure(broken("surface_too_large")) }
+            push(mut records, line)
+        }
+        done = done + n
+    }
+    return success(true)
+}
+
+// ---- The answer ----
+
+fn head(o: u64[]) -> string {
+    w = text(o[WIDTH])
+    h = text(o[HEIGHT])
+    e = Engine(o[ENGINE])
+    if e == Engine.Surface || e == Engine.Cylinder {
+        axis = o[AXIS]
+        r = regionOf(o)
+        list = stringVector()
+        for y in 0..axis {
+            for x in 0..axis {
+                px = f64(r.x) + f64(x) * (f64(r.width) / f64(axis - 1))
+                py = f64(r.y) + f64(y) * (f64(r.height) / f64(axis - 1))
+                push(mut list, "[" + commands.fixed(px, 6) + "," + commands.fixed(py, 6) + "]")
+            }
+        }
+        return "{\"version\":1,\"model\":\"surface\",\"width\":" + w + ",\"height\":" + h + ",\"from\":" + text(o[START]) + ",\"to\":" + text(o[END]) + ",\"reference_frame\":" + text(o[HERO]) +
+            ",\"grid\":{\"rows\":" + text(axis) + ",\"cols\":" + text(axis) + ",\"coordinates\":\"pixel_centers_0_based\",\"order\":\"row_major_top_down\",\"diagonal\":\"tl_br\",\"reference\":[" + joinText(list, ",") + "]},\"frames\":["
+    }
+    s = "{\"version\":1,\"from\":" + text(o[START]) + ",\"to\":" + text(o[END]) + ",\"width\":" + w + ",\"height\":" + h + ",\"model\":\"" + nameOf(o) + "\","
+    if o[HERO] != o[START] { s = s + "\"reference\":" + text(o[HERO]) + "," }
+    return s + "\"roi\":{\"x\":" + text(o[REGION]) + ",\"y\":" + text(o[REGION + 1]) + ",\"w\":" + text(o[REGION + 2]) + ",\"h\":" + text(o[REGION + 3]) + "},\"frames\":["
+}
+
+// Runs a request on an open movie. `budget` is the most grey bytes that wait at once.
+fn trackMovie(movie: u64, maskPath: string, budget: u64, mut o: u64[]) -> Result<string> {
+    facts = videoin.words(movie)
+    w = facts[0]
+    h = facts[1]
+    o[WIDTH] = w
+    o[HEIGHT] = h
+    starts = videoin.starts(movie)
+    if o[START] >= starts.len { return failure(broken("range_out_of_bounds")) }
+    if w > 8192 || h > 8192 { return failure(broken("unsupported_dimensions")) }
+    fault = regionFault(o, w, h)
+    if fault != "" { return failure(fault) }
+    fault = budgetFault(o, w, h, budget)
+    if fault != "" { return failure(fault) }
+    shape = vector()
+    loadMask(maskPath, w, h, mut shape)?
+    if Engine(o[ENGINE]) == Engine.Plane { seedPolygon(shape)? }
+    if o[END] > starts.len { return failure(broken("range_out_of_bounds")) }
+    size = w * h
+    hero = heap(size)
+    greys(movie, starts, o[HERO], 1, size, mut hero)?
+    before = stringVector()
+    walk(o, movie, starts, hero, shape, true, budget, mut before)?
+    after = stringVector()
+    walk(o, movie, starts, hero, shape, false, budget, mut after)?
+    all = stringVector()
+    for i in 0..before.len { push(mut all, before[before.len - 1 - i]) }
+    for line in after { push(mut all, line) }
+    s = head(o) + joinText(all, ",") + "]}"
+    e = Engine(o[ENGINE])
+    if s.len >= MOST_JSON && (e == Engine.Surface || e == Engine.Cylinder) { return failure(broken("surface_too_large")) }
+    return success(s)
+}
+
+fn trackWithin(args: stringVector, budget: u64) -> Result<string> {
+    found = dict()
+    texts = stringVector()
+    free = stringVector()
+    good = commands.parse(args, values, flags, mut found, mut texts, mut free)
+    if !good.ok { return failure(usageError(good.error)) }
+    if hasKey(found, "--help") || hasKey(found, "-h") { return failure("0" + usage()) }
+    if free.len > 0 { return failure(usageError("unexpected argument '" + free[0] + "'")) }
+    o = array(WORDS)
+    request(found, texts, mut o)?
+    path = local(commands.option(found, texts, "--input", ""))?
+    m = videoin.open(path)
+    if !m.ok { return failure(broken("decode_failed")) }
+    source = m.value
+    r = trackMovie(source.movie, commands.option(found, texts, "--mask", ""), budget, mut o)
+    videoin.close(source.movie)
+    return r
+}
+
+// What the command prints on standard output, and its exit status.
+fn answer(args: stringVector) -> Answer {
+    r = trackWithin(args, BUDGET)
+    if r.ok { return Answer(r.value, 0) }
+    e = r.error
+    return Answer(commands.after(e, 1), u64(e[0]) - '0')
+}

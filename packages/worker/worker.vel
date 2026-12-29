@@ -1,0 +1,579 @@
+// A film that stays open and renders single frames for another program: the resident
+// half of src/host/worker/viewer_worker.blood, with the selection of
+// src/host/viewer/viewer_selection.blood. packages/workerchild is the other half.
+//
+//   FILM --view-worker WxH OUT
+//
+// One JSON object comes in on every line of standard input, and one line of JSON goes
+// out for each. A wrong request gets {"ok":false,"error":"..."} and the film stays open.
+//
+//   info          title, fps, frames, size, beats, and whether there is a 3D scene
+//   render        one frame into OUT, as plain rows of blue, green, red and alpha:
+//                 frame, yaw, elevation, distance, lift, pan_x, pan_y, pan_z, free,
+//                 draft, spp, w, h and selected_part
+//   select        the same frame again with another part marked
+//   pick          what is at u, v of the last frame
+//   export_glb    the scene of a frame as a file
+//   quit          the end
+//
+// With a fourth word, "pool", the lines come over the pipes of packages/host instead,
+// and a program that started the film with host.hostWorkerRun gets the answers there.
+import camera
+import canvas
+import clock
+import commands
+import commandsfilm
+import encode
+import gpu
+import host
+import json
+import net
+import num
+import scan
+import vec
+
+const LINE = 65536
+const LEAST = 16
+const MOST = 4096
+const SPP = 1024
+// The number of no part at all.
+const NOBODY = 4294967295
+// The samples of a draft, as in the preview.
+const DRAFT = 4
+
+struct Film {
+    title: string
+    width: u64
+    height: u64
+    fps: u64
+    durationNs: u64
+    out: string
+    pool: bool
+}
+
+// ---- State ----
+
+const sWidth = 0
+const sHeight = 1
+// Whether there is a rendered frame, and which.
+const sRendered = 2
+const sFrame = 3
+// 0 not known yet, 1 no 3D scene, 2 one.
+const sScene = 4
+const sSpp = 5
+const sParts = 6
+// The part of the last pick plus one, and its box.
+const sPicked = 7
+const sBox = 8
+const sWords = 16
+
+// ---- Requests ----
+
+enum Op { Info, Render, Select, Pick, Export, Quit }
+
+// Words of a render request. Angles, distances and moves are doubles.
+const aFrame = 0
+const aYaw = 1
+const aElevation = 2
+const aDistance = 3
+const aLift = 4
+const aPanX = 5
+const aPanY = 6
+const aPanZ = 7
+const aFree = 8
+const aDraft = 9
+const aSpp = 10
+const aWidth = 11
+const aHeight = 12
+const aPart = 13
+const aU = 14
+const aV = 15
+const aWords = 16
+
+fn wrong(at: u64, name: string, wants: string) -> string {
+    if name == "" { return "invalid request at byte " + text(at) + ": expected " + wants }
+    return "invalid request at byte " + text(at) + " (field '" + name + "'): expected " + wants
+}
+
+fn op(line: string) -> Result<Op> {
+    if commands.trim(line) == "" { return failure("empty request line") }
+    good = json.parse(line)
+    if !good.ok { return failure("invalid request: " + good.error) }
+    fields = dict()
+    object = json.index(line, mut fields)
+    if !object.ok { return failure(wrong(commands.skipSpace(line, 0), "", "object")) }
+    if !hasKey(fields, "op") { return failure(wrong(line.len, "op", "string")) }
+    if line[fields["op"]] != '"' { return failure(wrong(fields["op"], "op", "string")) }
+    name = json.stringAt(line, fields["op"])?
+    if name == "info" { return success(Op.Info) }
+    if name == "render" { return success(Op.Render) }
+    if name == "select" { return success(Op.Select) }
+    if name == "pick" { return success(Op.Pick) }
+    if name == "export_glb" { return success(Op.Export) }
+    if name == "quit" { return success(Op.Quit) }
+    return failure("unknown op " + jsonQuote(name))
+}
+
+fn wholeIn(line: string, fields: dict, name: string, usual: u64) -> Result<u64> {
+    if !hasKey(fields, name) { return success(usual) }
+    k = fields[name]
+    r = commands.whole(commands.raw(line, k))
+    if !r.ok || r.value > NOBODY { return failure(wrong(k, name, "unsigned integer")) }
+    return r
+}
+
+fn numberIn(line: string, fields: dict, name: string, usual: f64) -> Result<f64> {
+    if !hasKey(fields, name) { return success(usual) }
+    k = fields[name]
+    if !commands.isNumber(line, k) { return failure(wrong(k, name, "number")) }
+    r = commands.number(commands.raw(line, k))
+    if !r.ok { return failure(wrong(k, name, "number")) }
+    return r
+}
+
+fn answerIn(line: string, fields: dict, name: string) -> Result<u64> {
+    if !hasKey(fields, name) { return success(0) }
+    k = fields[name]
+    if line[k] == 't' { return success(1) }
+    if line[k] == 'f' { return success(0) }
+    return failure(wrong(k, name, "boolean"))
+}
+
+fn finite(x: f64) -> bool {
+    return x - x == 0.0
+}
+
+// Read "render" into `a`, and the values of "sets" as the words of a list.
+fn render(line: string, s: u64[], mut a: u64[], mut sets: stringVector) -> Result<bool> {
+    fields = dict()
+    json.object(line, 0, mut fields)
+    a[aFrame] = wholeIn(line, fields, "frame", 0)?
+    names = stringVector()
+    commands.words("yaw elevation distance lift pan_x pan_y pan_z", mut names)
+    for i in 0..names.len {
+        usual = 0.0
+        if i == 2 { usual = 1.0 }
+        x = numberIn(line, fields, names[i], usual)?
+        if !finite(x) { return failure("render camera parameters must be finite") }
+        a[aYaw + i] = floatBits(x)
+    }
+    if !(fromBits(a[aDistance]) > 0.0) { return failure("render distance must be positive") }
+    a[aFree] = answerIn(line, fields, "free")?
+    a[aDraft] = answerIn(line, fields, "draft")?
+    a[aSpp] = wholeIn(line, fields, "spp", 0)?
+    if a[aSpp] > SPP { return failure("render spp must be in 0..=" + text(SPP)) }
+    start = wholeIn(line, fields, "sample_start", 0)?
+    if start > SPP { return failure("render sample_start must be in 0..=" + text(SPP)) }
+    target = wholeIn(line, fields, "target_spp", 0)?
+    if target > SPP { return failure("render target_spp must be in 0..=" + text(SPP)) }
+    accum = commands.textOf(line, 0, "accum", "off")
+    if accum != "off" && accum != "reset" && accum != "add" {
+        return failure("render accum must be \"off\", \"reset\", or \"add\" (got " + jsonQuote(accum) + ")")
+    }
+    a[aPart] = wholeIn(line, fields, "selected_part", NOBODY)?
+    w = wholeIn(line, fields, "w", 0)?
+    h = wholeIn(line, fields, "h", 0)?
+    if w == 0 && h == 0 {
+        a[aWidth] = s[sWidth]
+        a[aHeight] = s[sHeight]
+    } else {
+        if !side(w) || !side(h) { return failure("render w/h must be 0 or even integers in 16..=4096 (got " + text(w) + "x" + text(h) + ")") }
+        a[aWidth] = w
+        a[aHeight] = h
+    }
+    if hasKey(fields, "sets") {
+        list = vector()
+        commands.items(line, fields["sets"], mut list)
+        for k in list {
+            if line[k] != '"' { return failure(wrong(k, "sets", "string")) }
+            r = json.stringAt(line, k)?
+            push(mut sets, r)
+        }
+    }
+    return success(true)
+}
+
+fn side(n: u64) -> bool {
+    return n >= LEAST && n <= MOST && n % 2 == 0
+}
+
+// Read "pick" into `a`.
+fn pick(line: string, s: u64[], mut a: u64[]) -> Result<bool> {
+    fields = dict()
+    json.object(line, 0, mut fields)
+    if !hasKey(fields, "u") { return failure(wrong(line.len, "u", "number")) }
+    if !hasKey(fields, "v") { return failure(wrong(line.len, "v", "number")) }
+    u = numberIn(line, fields, "u", 0.0)?
+    v = numberIn(line, fields, "v", 0.0)?
+    if !finite(u) || !finite(v) { return failure("pick coordinates must be finite") }
+    w = wholeIn(line, fields, "w", 0)?
+    h = wholeIn(line, fields, "h", 0)?
+    if (w == 0) != (h == 0) { return failure("pick requires both w and h when specified") }
+    a[aU] = floatBits(u)
+    a[aV] = floatBits(v)
+    return success(true)
+}
+
+// ---- Answers ----
+
+fn broken(why: string) -> string {
+    return "{\"ok\":false,\"error\":" + jsonQuote(why) + "}"
+}
+
+fn three(p: vec.V3) -> string {
+    return "[" + commands.decimal(p.x) + "," + commands.decimal(p.y) + "," + commands.decimal(p.z) + "]"
+}
+
+fn info(f: Film, s: u64[], names: stringVector, times: vector) -> string {
+    out = "{\"ok\":true,\"title\":" + jsonQuote(f.title) + ",\"fps\":" + text(f.fps)
+    out = out + ",\"total_frames\":" + text(clock.frameCount(f.durationNs, f.fps)) + ",\"duration_ns\":" + text(f.durationNs)
+    out = out + ",\"width\":" + text(f.width) + ",\"height\":" + text(f.height) + ",\"has_3d\":" + commands.yes(s[sScene] == 2)
+    out = out + ",\"part_count\":" + text(s[sParts]) + ",\"progressive\":false,\"spp\":" + text(s[sSpp]) + ",\"beats\":["
+    for i in 0..names.len {
+        if i > 0 { out = out + "," }
+        out = out + "{\"name\":" + jsonQuote(names[i]) + ",\"frame\":" + text(clock.frameAt(times[i], f.fps)) + ",\"at_ns\":" + text(times[i]) + "}"
+    }
+    return out + "]}"
+}
+
+// The camera that packages/gpu used for the last picture.
+fn used() -> u64[] {
+    c = array(16)
+    for i in 0..16 { c[i] = gpu.noted(48 + i) }
+    return move c
+}
+
+fn cameraJson(c: u64[]) -> string {
+    boom = fromBits(c[12])
+    if !(boom > 1.0e-7) || !finite(boom) { return "{}" }
+    eye = vec.load(c, 0)
+    out = "{\"eye\":" + three(eye) + ",\"target\":" + three(vec.add(eye, vec.mul(vec.load(c, 9), boom)))
+    out = out + ",\"right\":" + three(vec.load(c, 3)) + ",\"up\":" + three(vec.load(c, 6))
+    return out + ",\"fov_y_deg\":" + commands.decimal(num.atan2(fromBits(c[13]), 1.0) * 360.0 / num.pi()) + ",\"boom\":" + commands.decimal(boom) + "}"
+}
+
+// The lowest elevation, in degrees from the film's own camera, that keeps the camera
+// 0.04 above the ground. Not `ok` for one that starts below it. From
+// src/host/viewer/viewer_camera.blood.
+fn lowest(c: u64[], a: u64[]) -> Result<f64> {
+    boom = fromBits(c[12])
+    distance = fromBits(a[aDistance])
+    if !(boom > 0.0001) || !(distance > 1.0e-5) { return failure("") }
+    eye = vec.load(c, 0)
+    arm = vec.mul(vec.load(c, 9), 0.0 - boom)
+    target = eye.y - arm.y
+    moved = fromBits(a[aLift]) + fromBits(a[aPanY])
+    own = target - moved
+    if own < -0.05 { return failure("") }
+    pitch = num.asin(num.clamp(arm.y / boom, -1.0, 1.0)) - fromBits(a[aElevation]) * num.pi() / 180.0
+    if !(own + boom / distance * num.sin(pitch) > 0.04) { return failure("") }
+    low = num.asin(num.clamp((0.04 - target) / boom, -1.0, 1.0))
+    return success(num.clamp((low - pitch) * 180.0 / num.pi(), -85.0, 85.0))
+}
+
+fn rendered(f: Film, s: u64[], a: u64[], sets: stringVector, ms: u64) -> string {
+    out = "{\"ok\":true,\"frame\":" + text(s[sFrame]) + ",\"t_ns\":" + text(clock.frameNs(s[sFrame], f.fps))
+    out = out + ",\"w\":" + text(a[aWidth]) + ",\"h\":" + text(a[aHeight]) + ",\"bytes\":" + text(a[aWidth] * a[aHeight] * 4)
+    out = out + ",\"accum_spp\":0,\"has_3d\":" + commands.yes(s[sScene] == 2)
+    boom = 1.0
+    c = used()
+    if s[sScene] == 2 {
+        out = out + ",\"camera\":" + cameraJson(c) + ",\"part_count\":" + text(s[sParts])
+        if fromBits(c[12]) > 0.05 { boom = fromBits(c[12]) }
+    }
+    out = out + ",\"boom_radius\":" + commands.decimal(boom) + ",\"render_ms\":" + text(ms)
+    if s[sScene] == 2 {
+        low = lowest(c, a)
+        if low.ok { out = out + ",\"min_elev_deg\":" + commands.decimal(low.value) }
+    }
+    if sets.len > 0 { out = out + ",\"unsupported_sets\":" + commands.quoted(sets) }
+    return out + "}"
+}
+
+// What packages/gpu found at a place, from its notes.
+fn picked() -> string {
+    if gpu.noted(8) != 2 { return "{\"ok\":true,\"hit\":false}" }
+    out = "{\"ok\":true,\"hit\":true,\"draw_index\":" + text(gpu.noted(16)) + ",\"mesh_id\":" + text(gpu.noted(17))
+    names = stringVector()
+    commands.words("wx wy wz dist min_x min_y min_z max_x max_y max_z", mut names)
+    for i in 0..names.len {
+        at = 10 + i
+        if i == 3 { at = 9 }
+        if i > 3 { at = 36 + i }
+        out = out + ",\"" + names[i] + "\":" + commands.decimal(fromBits(gpu.noted(at)))
+    }
+    m = array(12)
+    for i in 0..12 { m[i] = gpu.noted(18 + i) }
+    out = out + ",\"albedo\":" + three(vec.load(m, 0)) + ",\"rough\":" + commands.decimal(fromBits(m[4]))
+    // packages/gpu does not tell how much light a material lets through.
+    return out + ",\"metal\":" + commands.decimal(fromBits(m[3])) + ",\"trans\":null,\"ior\":" + commands.decimal(fromBits(m[5])) + "}"
+}
+
+// The answer to "export_glb". `counts` has nodes, meshes, triangles, materials,
+// textures and bytes.
+fn exported(path: string, counts: u64[]) -> string {
+    names = stringVector()
+    commands.words("nodes meshes tris materials textures bytes", mut names)
+    out = "{\"ok\":true,\"path\":" + jsonQuote(path)
+    for i in 0..names.len { out = out + ",\"" + names[i] + "\":" + text(counts[i]) }
+    return out + "}"
+}
+
+// ---- Selection ----
+
+// Draw the box of the picked part over the picture, as twelve light edges.
+fn mark(mut data: u8[], width: u64, height: u64, s: u64[], c: u64[]) {
+    x = array(8)
+    y = array(8)
+    slope = fromBits(c[13])
+    aspect = f64(width) / f64(height)
+    eye = vec.load(c, 0)
+    for i in 0..8 {
+        p = vec.V3(fromBits(s[sBox + i % 2 * 3]), fromBits(s[sBox + 1 + i / 2 % 2 * 3]), fromBits(s[sBox + 2 + i / 4 * 3]))
+        d = vec.sub(p, eye)
+        depth = vec.dot(d, vec.load(c, 9))
+        // A part around the camera has no box to draw.
+        if !(depth > 0.001) { return }
+        x[i] = floatBits((vec.dot(d, vec.load(c, 3)) / (depth * slope * aspect) + 1.0) * 0.5 * f64(width))
+        y[i] = floatBits((1.0 - vec.dot(d, vec.load(c, 6)) / (depth * slope)) * 0.5 * f64(height))
+    }
+    for i in 0..8 {
+        for bit in 0..3 {
+            j = i | (1 << bit)
+            if j != i { edge(mut data, width, height, fromBits(x[i]), fromBits(y[i]), fromBits(x[j]), fromBits(y[j])) }
+        }
+    }
+}
+
+fn edge(mut data: u8[], width: u64, height: u64, ax: f64, ay: f64, bx: f64, by: f64) {
+    n = num.min(num.max(num.abs(bx - ax), num.abs(by - ay)), 16384.0)
+    steps = u64(n) + 1
+    for i in 0..steps + 1 {
+        t = f64(i) / f64(steps)
+        x = ax + (bx - ax) * t
+        y = ay + (by - ay) * t
+        if x >= 0.0 && y >= 0.0 && x < f64(width) && y < f64(height) {
+            at = (u64(y) * width + u64(x)) * 4
+            data[at] = 255
+            data[at + 1] = 214
+            data[at + 2] = 120
+        }
+    }
+}
+
+// Write the last picture, with the part marked that `part` names. Only the part of the
+// last pick has a box to show.
+fn show(f: Film, s: u64[], a: u64[], part: u64, held: u8[]) -> Result {
+    size = a[aWidth] * a[aHeight] * 4
+    if part == NOBODY || s[sPicked] != part + 1 {
+        commands.ownFolder(f.out)
+        temp = f.out + ".velashot-" + text(host.process())
+        if host.hostWrite(temp, held, size) == 0 || !host.rename(temp, f.out) { return failure("cannot write viewer frame '" + f.out + "'") }
+        return success("")
+    }
+    data = heap(size)
+    if !copyBytes(mut data, 0, held, 0, size) { fail("frame copy failed") }
+    c = used()
+    mark(mut data, a[aWidth], a[aHeight], s, c)
+    r = commands.publish(f.out, data)
+    if !r.ok { return failure("cannot write viewer frame '" + f.out + "'") }
+    return r
+}
+
+// ---- The loop ----
+
+// The film that the words after --view-worker ask for.
+fn open(title: string, width: u64, height: u64, fps: u64, durationNs: u64, args: stringVector, mut s: u64[]) -> Result<Film> {
+    if args.len < 3 || args.len > 4 { return failure("expected --view-worker WxH OUT") }
+    if args[0] != "--view-worker" || (args.len == 4 && args[3] != "pool") { return failure("expected --view-worker WxH OUT") }
+    size = commandsfilm.size(args[1])?
+    if size.width > MOST || size.height > MOST { return failure("--view-worker size '" + args[1] + "' must be at most " + text(MOST) + "x" + text(MOST)) }
+    s[sWidth] = size.width
+    s[sHeight] = size.height
+    return success(Film(title, width, height, fps, durationNs, args[2], args.len == 4))
+}
+
+fn say(f: Film, line: string) {
+    if f.pool {
+        data = commands.letters(line)
+        host.send(data)
+    } else { host.reply(line) }
+}
+
+// The next line. Fails with "end" after the last one.
+fn hear(f: Film) -> Result {
+    if !f.pool { return host.line(LINE) }
+    words = array(LINE / 8 + 1)
+    n = host.told(mut words)
+    if n == 0 { return failure("end") }
+    return success(unpacked(words))
+}
+
+// A line as words for host.order: its length and then its bytes.
+fn packed(line: string) -> u64[] {
+    w = array(1 + (line.len + 7) / 8)
+    w[0] = line.len
+    for i in 0..line.len { w[1 + i / 8] = w[1 + i / 8] | u64(line[i]) << (i % 8 * 8) }
+    return move w
+}
+
+fn unpacked(w: u64[]) -> string {
+    data = heap(w[0])
+    for i in 0..data.len { data[i] = (w[1 + i / 8] >> (i % 8 * 8)) & 255 }
+    out = scan.asText(data)
+    return out.value
+}
+
+// Turn the camera and set the samples of the next picture.
+fn aim(a: u64[]) {
+    gpu.look(fromBits(a[aYaw]), fromBits(a[aElevation]), fromBits(a[aDistance]), fromBits(a[aLift]))
+    gpu.pan(fromBits(a[aPanX]), fromBits(a[aPanY]), fromBits(a[aPanZ]))
+    gpu.note(37, a[aFree])
+    cap = a[aSpp]
+    if a[aDraft] == 1 { cap = DRAFT }
+    gpu.note(38, cap)
+    gpu.note(7, 0)
+}
+
+// Ask what is at a place. The picture that carries the question is thrown away.
+fn ask(f: Film, s: u64[], a: u64[], rig: u64[], asset: u8[], picture: fn(u64[], u8[], u64, u64, mut u64[])) {
+    width = 64
+    height = (64 * s[sHeight] + s[sWidth] / 2) / s[sWidth]
+    if height == 0 { height = 1 }
+    aim(a)
+    gpu.note(8, 0)
+    gpu.note(5, a[aU])
+    gpu.note(6, a[aV])
+    gpu.note(4, 1)
+    c = canvas.make(width, height, 960.0, 960.0 * f64(s[sHeight]) / f64(s[sWidth]))
+    picture(rig, asset, clock.frameNs(s[sFrame], f.fps), 0, mut c)
+    gpu.note(4, 0)
+}
+
+// Learn once whether frame zero has a scene.
+fn learn(f: Film, mut s: u64[], rig: u64[], asset: u8[], picture: fn(u64[], u8[], u64, u64, mut u64[])) {
+    if s[sScene] > 0 { return }
+    a = array(aWords)
+    a[aDistance] = floatBits(1.0)
+    a[aU] = floatBits(0.5)
+    a[aV] = floatBits(0.5)
+    frame = s[sFrame]
+    s[sFrame] = 0
+    ask(f, s, a, rig, asset, picture)
+    s[sFrame] = frame
+    s[sScene] = 1 + gpu.noted(7)
+    if gpu.noted(7) == 1 { s[sSpp] = gpu.noted(39) }
+    if gpu.noted(8) == 2 { s[sParts] = gpu.noted(47) }
+}
+
+fn paint(f: Film, line: string, mut s: u64[], mut a: u64[], mut held: u8[], rig: u64[], asset: u8[], picture: fn(u64[], u8[], u64, u64, mut u64[])) -> Result {
+    began = net.now()
+    sets = stringVector()
+    render(line, s, mut a, mut sets)?
+    total = clock.frameCount(f.durationNs, f.fps)
+    frame = a[aFrame]
+    if frame >= total { frame = total - 1 }
+    s[sRendered] = 0
+    s[sFrame] = frame
+    s[sWidth] = a[aWidth]
+    s[sHeight] = a[aHeight]
+    aim(a)
+    c = canvas.make(a[aWidth], a[aHeight], 960.0, 960.0 * f64(a[aHeight]) / f64(a[aWidth]))
+    picture(rig, asset, clock.frameNs(frame, f.fps), a[aSpp], mut c)
+    s[sScene] = 1 + gpu.noted(7)
+    if gpu.noted(7) == 1 { s[sSpp] = gpu.noted(39) }
+    data = encode.frame(c, u64(encode.Layout.Bgra8))
+    if !copyBytes(mut held, 0, data, 0, data.len) { fail("frame copy failed") }
+    show(f, s, a, a[aPart], held)?
+    s[sRendered] = 1
+    return success(rendered(f, s, a, sets, net.now() - began))
+}
+
+// Answer requests until "quit" or the end of the input. `picture` paints a time in
+// nanoseconds with so many path samples, 0 for the film's own. `scene` writes the scene
+// of a time as a GLB file and gives its six counts, or fails for a film without one.
+fn serve(f: Film, names: stringVector, times: vector, mut s: u64[], rig: u64[], asset: u8[], picture: fn(u64[], u8[], u64, u64, mut u64[]), scene: fn(u64[], u8[], u64, string, mut u64[]) -> Result) {
+    if f.pool { host.workerJoin() }
+    // The last picture without a mark, with room for the largest.
+    held = heap(MOST * MOST * 4)
+    a = array(aWords)
+    while true {
+        got = hear(f)
+        while !got.ok {
+            if got.error == "end" { return }
+            // A line that cannot be read gets an answer, and the next one is read.
+            if got.error == "the line is too long" { say(f, broken("request line exceeds " + text(LINE) + " bytes")) } else { say(f, broken(got.error)) }
+            if got.error != "the line is too long" && got.error != "expected UTF-8 text" { return }
+            got = hear(f)
+        }
+        line = got.value
+        what = op(line)
+        if !what.ok { say(f, broken(what.error)) } else {
+            match what.value {
+                Info {
+                    learn(f, mut s, rig, asset, picture)
+                    say(f, info(f, s, names, times))
+                }
+                Render {
+                    r = paint(f, line, mut s, mut a, mut held, rig, asset, picture)
+                    if r.ok { say(f, r.value) } else { say(f, broken(r.error)) }
+                }
+                Select { say(f, select(f, line, s, a, held)) }
+                Pick {
+                    r = pick(line, s, mut a)
+                    if !r.ok { say(f, broken(r.error)) } else {
+                        gpu.note(8, 0)
+                        if s[sRendered] == 1 && s[sScene] == 2 {
+                            ask(f, s, a, rig, asset, picture)
+                            remember(mut s)
+                        }
+                        say(f, picked())
+                    }
+                }
+                Export { say(f, export(f, line, rig, asset, scene)) }
+                Quit {
+                    say(f, "{\"ok\":true}")
+                    return
+                }
+            }
+        }
+    }
+}
+
+// Keep the part of a pick, for "selected_part".
+fn remember(mut s: u64[]) {
+    s[sPicked] = 0
+    if gpu.noted(8) != 2 { return }
+    s[sPicked] = gpu.noted(16) + 1
+    for i in 0..6 { s[sBox + i] = gpu.noted(40 + i) }
+    s[sParts] = gpu.noted(47)
+}
+
+fn select(f: Film, line: string, s: u64[], a: u64[], held: u8[]) -> string {
+    fields = dict()
+    json.object(line, 0, mut fields)
+    if !hasKey(fields, "selected_part") { return broken(wrong(line.len, "selected_part", "unsigned integer")) }
+    part = wholeIn(line, fields, "selected_part", NOBODY)
+    if !part.ok { return broken(part.error) }
+    if s[sRendered] == 0 { return broken("select requires a rendered frame") }
+    r = show(f, s, a, part.value, held)
+    if !r.ok { return broken(r.error) }
+    return "{\"ok\":true}"
+}
+
+fn export(f: Film, line: string, rig: u64[], asset: u8[], scene: fn(u64[], u8[], u64, string, mut u64[]) -> Result) -> string {
+    fields = dict()
+    json.object(line, 0, mut fields)
+    if !hasKey(fields, "path") { return broken(wrong(line.len, "path", "string")) }
+    path = commands.textOf(line, 0, "path", "")
+    if path == "" { return broken("export_glb requires a non-empty path") }
+    frame = wholeIn(line, fields, "frame", 0)
+    if !frame.ok { return broken(frame.error) }
+    n = frame.value
+    total = clock.frameCount(f.durationNs, f.fps)
+    if n >= total { n = total - 1 }
+    counts = array(6)
+    r = scene(rig, asset, clock.frameNs(n, f.fps), path, mut counts)
+    if !r.ok { return broken(r.error) }
+    return exported(path, counts)
+}

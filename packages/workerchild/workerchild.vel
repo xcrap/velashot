@@ -1,0 +1,528 @@
+// The program that keeps a film open: starts packages/worker in another process, asks
+// it for frames and reads its answers. From src/host/worker/viewer_child.blood and
+// viewer_child_proto.blood, over the pipes of packages/host.
+//
+//   s = array(workerchild.sWords)
+//   c = workerchild.child(0, binary, folder, "target/viewer", 1280, 720)
+//   info = workerchild.open(c, mut s, mut names, mut times)?
+//   ask = array(workerchild.aWords) ... workerchild.render(c, mut s, ask, mut rgba)?
+//   workerchild.stop(c, mut s)
+//
+// A film that does not know --view-worker still works: every frame is then a new
+// process with --still.
+import commands
+import host
+import json
+import net
+import num
+import picture
+import scan
+import texture
+import worker
+
+// ---- Reading answers ----
+
+fn missing(kind: string, name: string, wants: string) -> string {
+    return "worker reply (" + kind + ") missing required field '" + name + "' (expected " + wants + ")"
+}
+
+fn invalid(kind: string, name: string, wants: string) -> string {
+    return "worker reply (" + kind + ") has invalid field '" + name + "' (expected " + wants + ")"
+}
+
+fn place(doc: string, object: u64, kind: string, name: string, wants: string) -> Result<u64> {
+    fields = dict()
+    json.object(doc, object, mut fields)
+    if !hasKey(fields, name) { return failure(missing(kind, name, wants)) }
+    return success(fields[name])
+}
+
+fn answer(doc: string, object: u64, kind: string, name: string) -> Result<bool> {
+    k = place(doc, object, kind, name, "boolean")?
+    if doc[k] == 't' { return success(true) }
+    if doc[k] == 'f' { return success(false) }
+    return failure(invalid(kind, name, "boolean"))
+}
+
+fn words(doc: string, object: u64, kind: string, name: string) -> Result {
+    k = place(doc, object, kind, name, "string")?
+    if doc[k] != '"' { return failure(invalid(kind, name, "string")) }
+    return json.stringAt(doc, k)
+}
+
+fn count(doc: string, object: u64, kind: string, name: string) -> Result<u64> {
+    k = place(doc, object, kind, name, "unsigned integer")?
+    r = commands.whole(commands.raw(doc, k))
+    if !r.ok { return failure(invalid(kind, name, "unsigned integer")) }
+    return r
+}
+
+fn within(doc: string, object: u64, kind: string, name: string, low: u64, high: u64) -> Result<u64> {
+    n = count(doc, object, kind, name)?
+    if n < low || n > high {
+        return failure("worker reply (" + kind + ") field '" + name + "'=" + text(n) + " out of range " + text(low) + "..=" + text(high))
+    }
+    return success(n)
+}
+
+fn small(doc: string, object: u64, kind: string, name: string) -> Result<u64> {
+    n = count(doc, object, kind, name)?
+    if n > 4294967295 { return failure("worker reply (" + kind + ") field '" + name + "'=" + text(n) + " exceeds u32 max") }
+    return success(n)
+}
+
+// A number that fits 32 bits, as every one in these messages does upstream.
+fn real(doc: string, at: u64) -> Result<f64> {
+    if !commands.isNumber(doc, at) { return failure("") }
+    r = commands.number(commands.raw(doc, at))
+    if !r.ok || !(num.abs(r.value) <= 3.4028234663852886e38) { return failure("") }
+    return r
+}
+
+fn finite(doc: string, object: u64, kind: string, name: string) -> Result<f64> {
+    k = place(doc, object, kind, name, "finite number")?
+    r = real(doc, k)
+    if !r.ok { return failure(invalid(kind, name, "finite number")) }
+    return r
+}
+
+fn triple(doc: string, object: u64, kind: string, name: string, mut out: u64[], to: u64) -> Result<bool> {
+    k = place(doc, object, kind, name, "3-element numeric array")?
+    list = vector()
+    commands.items(doc, k, mut list)
+    good = list.len == 3
+    for i in 0..list.len {
+        r = real(doc, list[i])
+        if !r.ok { good = false } else if good { out[to + i] = floatBits(r.value) }
+    }
+    if !good { return failure(invalid(kind, name, "3-element numeric array")) }
+    return success(true)
+}
+
+// Check that an answer is JSON and not a refusal.
+fn accepted(line: string) -> Result {
+    good = json.parse(line)
+    if !good.ok { return failure("worker sent invalid JSON: " + good.error) }
+    first = commands.skipSpace(line, 0)
+    if line[first] != '{' { return failure(missing("envelope", "ok", "boolean")) }
+    ok = answer(line, first, "envelope", "ok")?
+    if !ok { return failure(commands.textOf(line, first, "error", "worker reported error")) }
+    return success(line)
+}
+
+struct Info {
+    title: string
+    fps: u64
+    frames: u64
+    durationNs: u64
+    width: u64
+    height: u64
+    has3d: bool
+    spp: u64
+}
+
+fn info(line: string, mut names: stringVector, mut times: vector) -> Result<Info> {
+    title = words(line, 0, "info", "title")?
+    fps = within(line, 0, "info", "fps", 1, 240)?
+    frames = count(line, 0, "info", "total_frames")?
+    if frames < 1 { return failure("worker reply (info) field 'total_frames'=0 must be >= 1") }
+    duration = count(line, 0, "info", "duration_ns")?
+    width = within(line, 0, "info", "width", 1, worker.MOST)?
+    height = within(line, 0, "info", "height", 1, worker.MOST)?
+    deep = answer(line, 0, "info", "has_3d")?
+    beats = place(line, 0, "info", "beats", "array")?
+    if line[beats] != '[' { return failure(invalid("info", "beats", "array")) }
+    list = vector()
+    commands.items(line, beats, mut list)
+    for i in 0..list.len {
+        if line[list[i]] != '{' { return failure(invalid("info", "beats[" + text(i) + "]", "object")) }
+        kind = "info.beats[" + text(i) + "]"
+        name = words(line, list[i], kind, "name")?
+        count(line, list[i], kind, "frame")?
+        ns = count(line, list[i], kind, "at_ns")?
+        push(mut names, name)
+        push(mut times, ns)
+    }
+    spp = count(line, 0, "info", "spp")?
+    if spp > worker.SPP { spp = worker.SPP }
+    answer(line, 0, "info", "progressive")?
+    return success(Info(title, fps, frames, duration, width, height, deep, spp))
+}
+
+// Words of an answer to "render". The camera is valid when mCamera is 1, and then has
+// its place, target, right and up, and the height of its field in degrees and distance.
+const mFrame = 0
+const mNs = 1
+const mWidth = 2
+const mHeight = 3
+const mScene = 4
+const mBoom = 5
+const mMs = 6
+const mParts = 7
+const mCancelled = 8
+const mHasLowest = 9
+const mLowest = 10
+const mCamera = 11
+const mView = 12
+const mFov = 24
+const mAway = 25
+const mWords = 26
+
+fn rendered(line: string, width: u64, height: u64, mut m: u64[]) -> Result<bool> {
+    m[mCancelled] = 0
+    if commands.isTrue(line, 0, "cancelled") {
+        m[mCancelled] = 1
+        return success(true)
+    }
+    names = stringVector()
+    commands.words("w h", mut names)
+    for i in 0..2 {
+        n = within(line, 0, "render", names[i], 1, worker.MOST)?
+        asked = width
+        if i == 1 { asked = height }
+        if n != asked { return failure("worker reply '" + names[i] + "'=" + text(n) + " does not match requested " + text(asked)) }
+        m[mWidth + i] = n
+    }
+    size = count(line, 0, "render", "bytes")?
+    if size != width * height * 4 { return failure("worker reply (render) 'bytes'=" + text(size) + " does not match expected " + text(width * height * 4)) }
+    deep = answer(line, 0, "render", "has_3d")?
+    m[mScene] = 0
+    m[mCamera] = 0
+    m[mParts] = 0
+    if deep {
+        m[mScene] = 1
+        k = place(line, 0, "render", "camera", "object")?
+        if line[k] != '{' { return failure(invalid("render", "camera", "object")) }
+        view(line, k, mut m)
+        m[mParts] = count(line, 0, "render", "part_count")?
+    }
+    m[mFrame] = count(line, 0, "render", "frame")?
+    m[mNs] = count(line, 0, "render", "t_ns")?
+    m[mBoom] = floatBits(finite(line, 0, "render", "boom_radius")?)
+    m[mMs] = count(line, 0, "render", "render_ms")?
+    m[mHasLowest] = 0
+    low = real(line, commands.field(line, 0, "min_elev_deg"))
+    if low.ok {
+        m[mHasLowest] = 1
+        m[mLowest] = floatBits(low.value)
+    }
+    small(line, 0, "render", "accum_spp")?
+    return success(true)
+}
+
+// The camera of an answer. One that is empty or makes no sense is left out.
+fn view(line: string, k: u64, mut m: u64[]) {
+    names = stringVector()
+    commands.words("eye target right up", mut names)
+    for i in 0..4 {
+        r = triple(line, k, "render", names[i], mut m, mView + i * 3)
+        if !r.ok { return }
+        if i > 1 {
+            at = mView + i * 3
+            long = 0.0
+            for j in 0..3 { long = long + fromBits(m[at + j]) * fromBits(m[at + j]) }
+            long = sqrt(long)
+            if !(long > 1.0e-5) { return }
+            for j in 0..3 { m[at + j] = floatBits(fromBits(m[at + j]) / long) }
+        }
+    }
+    fov = real(line, commands.field(line, k, "fov_y_deg"))
+    away = real(line, commands.field(line, k, "boom"))
+    if !fov.ok || !away.ok { return }
+    if !(fov.value > 0.0 && fov.value < 180.0) || !(away.value > 1.0e-7) { return }
+    m[mFov] = floatBits(fov.value)
+    m[mAway] = floatBits(away.value)
+    m[mCamera] = 1
+}
+
+// Words of an answer to "pick". Doubles but for the first three.
+const hFound = 0
+const hDraw = 1
+const hMesh = 2
+const hPoint = 3
+const hDistance = 6
+const hAlbedo = 7
+const hRough = 10
+const hMetal = 11
+// Below zero when the film does not tell it.
+const hThrough = 12
+const hIor = 13
+const hLow = 14
+const hHigh = 17
+const hWords = 20
+
+fn picked(line: string, mut h: u64[]) -> Result<bool> {
+    h[hFound] = 0
+    found = answer(line, 0, "pick", "hit")?
+    if !found { return success(false) }
+    h[hDraw] = count(line, 0, "pick", "draw_index")?
+    h[hMesh] = small(line, 0, "pick", "mesh_id")?
+    names = stringVector()
+    commands.words("wx wy wz dist albedo rough metal trans ior min_x min_y min_z max_x max_y max_z", mut names)
+    to = hPoint
+    for name in names {
+        if name == "albedo" {
+            triple(line, 0, "pick", name, mut h, to)?
+            to = to + 3
+        } else {
+            k = place(line, 0, "pick", name, "finite number")?
+            if name == "trans" && line[k] == 'n' { h[to] = floatBits(-1.0) } else {
+                h[to] = floatBits(finite(line, 0, "pick", name)?)
+            }
+            to = to + 1
+        }
+    }
+    h[hFound] = 1
+    return success(true)
+}
+
+// ---- Requests ----
+
+// A render request from the words of packages/worker, with the camera to 4 and 5
+// places as upstream writes it.
+fn request(a: u64[]) -> string {
+    s = "{\"op\":\"render\",\"frame\":" + text(a[worker.aFrame]) + ",\"yaw\":" + commands.fixed(fromBits(a[worker.aYaw]), 4)
+    s = s + ",\"elevation\":" + commands.fixed(fromBits(a[worker.aElevation]), 4) + ",\"distance\":" + commands.fixed(fromBits(a[worker.aDistance]), 5)
+    s = s + ",\"lift\":" + commands.fixed(fromBits(a[worker.aLift]), 5) + ",\"draft\":" + commands.yes(a[worker.aDraft] == 1)
+    s = s + ",\"spp\":" + text(a[worker.aSpp]) + ",\"w\":" + text(a[worker.aWidth]) + ",\"h\":" + text(a[worker.aHeight]) + ",\"accum\":\"off\",\"sample_start\":0"
+    s = s + ",\"pan_x\":" + commands.fixed(fromBits(a[worker.aPanX]), 7) + ",\"pan_y\":" + commands.fixed(fromBits(a[worker.aPanY]), 7)
+    s = s + ",\"pan_z\":" + commands.fixed(fromBits(a[worker.aPanZ]), 7) + ",\"free\":" + commands.yes(a[worker.aFree] == 1)
+    return s + ",\"selected_part\":" + text(a[worker.aPart]) + ",\"sets\":[]}"
+}
+
+// A frame from the film's own camera.
+fn still(frame: u64, width: u64, height: u64) -> u64[] {
+    a = array(worker.aWords)
+    a[worker.aFrame] = frame
+    a[worker.aDistance] = floatBits(1.0)
+    a[worker.aWidth] = width
+    a[worker.aHeight] = height
+    a[worker.aPart] = worker.NOBODY
+    return move a
+}
+
+// ---- The process ----
+
+const pActive = 0
+// 1 when every frame needs a process of its own.
+const pStills = 1
+const pWords = 2
+
+// `lane` is the pipe of packages/host that this film takes for itself.
+struct Child {
+    lane: u64
+    program: string
+    folder: string
+    bgra: string
+    png: string
+    width: u64
+    height: u64
+}
+
+// Even sides from 64 to 2560.
+fn even(n: u64) -> u64 {
+    v = n
+    if v < 64 { v = 64 }
+    if v > 2560 { v = 2560 }
+    return v & ~1
+}
+
+fn absolute(path: string) -> string {
+    if path != "" && path[0] == '/' { return path }
+    r = host.ask("/bin/pwd")
+    here = commands.trim(r.value)
+    if path == "" || path == "." { return here }
+    return here + "/" + path
+}
+
+// A film program and the folder for its pictures. In a folder of its own the program
+// needs a whole path, and so do the pictures.
+fn child(lane: u64, program: string, folder: string, control: string, width: u64, height: u64) -> Child {
+    base = absolute(control)
+    whole = program
+    if folder != "" && commands.find(program, "/", 0) < program.len { whole = absolute(program) }
+    return Child(lane, whole, folder, base + "/worker_frame.bgra", base + "/worker_frame.png", even(width), even(height))
+}
+
+fn stop(c: Child, mut p: u64[]) {
+    if p[pActive] > 0 {
+        bye = worker.packed("{\"op\":\"quit\"}")
+        sent = host.order(c.lane, bye)
+        // Give it 150 ms to end by itself, as upstream does.
+        until = net.now() + 150
+        while net.now() < until && host.hostWorkerReady(c.lane) != 2 {
+            if host.hostWorkerReady(c.lane) == 1 { late = host.receive(c.lane) }
+            rest()
+        }
+        host.hostWorkerStop(i64(p[pActive]))
+    }
+    p[pActive] = 0
+    p[pStills] = 0
+}
+
+// Let other processes work for a moment.
+fn rest() {
+    host.run("/bin/sleep\n0.004")
+}
+
+fn drop(c: Child, mut p: u64[]) {
+    if p[pActive] > 0 { host.hostWorkerStop(i64(p[pActive])) }
+    p[pActive] = 0
+}
+
+// Send a line and wait up to `ms` milliseconds for the answer. A film that does not
+// answer in time is ended, so that no late answer is taken for the next one.
+fn call(c: Child, mut p: u64[], line: string, ms: u64) -> Result {
+    if p[pActive] == 0 { return failure("worker not running") }
+    order = worker.packed(line)
+    if !host.order(c.lane, order) {
+        drop(c, mut p)
+        return failure("worker write failed")
+    }
+    until = net.now() + ms
+    ready = host.hostWorkerReady(c.lane)
+    while ready == 0 {
+        if net.now() >= until {
+            drop(c, mut p)
+            return failure("worker reply timed out")
+        }
+        rest()
+        ready = host.hostWorkerReady(c.lane)
+    }
+    data = host.receive(c.lane)
+    if data.len == 0 {
+        drop(c, mut p)
+        return failure("worker closed stdout")
+    }
+    r = scan.asText(data)
+    if !r.ok {
+        drop(c, mut p)
+        return failure("worker sent invalid JSON: not UTF-8")
+    }
+    return r
+}
+
+// Start the film. One that ends without an answer gives a single frame here, and is
+// asked for stills from then on.
+fn open(c: Child, mut p: u64[], mut names: stringVector, mut times: vector) -> Result<Info> {
+    return openIn(c, mut p, mut names, mut times, 15000)
+}
+
+fn openIn(c: Child, mut p: u64[], mut names: stringVector, mut times: vector, ms: u64) -> Result<Info> {
+    stop(c, mut p)
+    commands.ownFolder(c.bgra)
+    command = c.program + "\n--view-worker\n" + text(c.width) + "x" + text(c.height) + "\n" + c.bgra + "\npool"
+    pid = host.hostWorkerRun(c.lane, command, c.folder)
+    if pid > i64(0) {
+        p[pActive] = u64(pid)
+        r = call(c, mut p, "{\"op\":\"info\"}", ms)
+        if r.ok {
+            line = accepted(r.value)
+            if !line.ok {
+                stop(c, mut p)
+                return failure(line.error)
+            }
+            got = info(line.value, mut names, mut times)
+            if !got.ok { stop(c, mut p) }
+            return got
+        }
+        if r.error != "worker closed stdout" && r.error != "worker write failed" { return failure(r.error) }
+    }
+    stop(c, mut p)
+    p[pStills] = 1
+    return success(Info(commands.baseName(c.program), 60, 1, 0, c.width, c.height, false, 0))
+}
+
+// Render into `rgba`, four bytes a pixel, and give the words of the answer in `m`.
+fn render(c: Child, mut p: u64[], a: u64[], mut rgba: u8[], mut m: u64[]) -> Result<bool> {
+    width = a[worker.aWidth]
+    height = a[worker.aHeight]
+    if rgba.len != width * height * 4 { fail("workerchild.render needs four bytes a pixel") }
+    if p[pStills] == 1 { return alone(c, a, mut rgba, mut m) }
+    line = accepted(call(c, mut p, request(a), 120000)?)?
+    rendered(line, width, height, mut m)?
+    if m[mCancelled] == 1 { return success(true) }
+    return load(c, mut rgba)
+}
+
+// Read the picture that the film left, and put red first.
+fn load(c: Child, mut rgba: u8[]) -> Result<bool> {
+    if !host.exists(c.bgra) { return failure("failed reading worker BGRA '" + c.bgra + "'") }
+    raw = host.read(c.bgra)
+    if raw.len < rgba.len { return failure("worker BGRA short (" + text(raw.len) + " < " + text(rgba.len) + ")") }
+    for i in 0..rgba.len / 4 {
+        rgba[i * 4] = raw[i * 4 + 2]
+        rgba[i * 4 + 1] = raw[i * 4 + 1]
+        rgba[i * 4 + 2] = raw[i * 4]
+        rgba[i * 4 + 3] = raw[i * 4 + 3]
+    }
+    return success(true)
+}
+
+fn alone(c: Child, a: u64[], mut rgba: u8[], mut m: u64[]) -> Result<bool> {
+    command = c.program + "\n--still\n" + c.png + "\n--at\nf" + text(a[worker.aFrame]) + "\n--size\n" + text(a[worker.aWidth]) + "x" + text(a[worker.aHeight])
+    if c.folder != "" { command = "/bin/sh\n-c\ncd \"$0\" && exec \"$@\"\n" + c.folder + "\n" + command }
+    r = host.ask(command)
+    if !r.ok { return failure("film --still failed: " + r.error) }
+    if !host.exists(c.png) { return failure("film --still failed: no picture") }
+    data = host.read(c.png)
+    size = picture.probe(data, picture.Use.Color)?
+    if size.width != a[worker.aWidth] || size.height != a[worker.aHeight] { return failure("film --still gave another size") }
+    t = texture.make(size.width, size.height, 4)
+    picture.decode(data, picture.Use.Color, mut t)?
+    for i in 0..rgba.len { rgba[i] = u64(num.clamp01(fromBits(t[texture.head + i])) * 255.0 + 0.5) }
+    for i in 0..mWords { m[i] = 0 }
+    m[mFrame] = a[worker.aFrame]
+    m[mWidth] = size.width
+    m[mHeight] = size.height
+    return success(true)
+}
+
+// What is at `u`, `v` of the last frame. False when there is nothing, or when the film
+// only makes stills.
+fn pick(c: Child, mut p: u64[], u: f64, v: f64, width: u64, height: u64, mut h: u64[]) -> Result<bool> {
+    h[hFound] = 0
+    if p[pStills] == 1 { return success(false) }
+    line = "{\"op\":\"pick\",\"u\":" + commands.fixed(u, 5) + ",\"v\":" + commands.fixed(v, 5) + ",\"w\":" + text(width) + ",\"h\":" + text(height) + "}"
+    return picked(accepted(call(c, mut p, line, 5000)?)?, mut h)
+}
+
+// Mark a part in the last frame and read it again.
+fn select(c: Child, mut p: u64[], part: u64, mut rgba: u8[]) -> Result<bool> {
+    accepted(call(c, mut p, "{\"op\":\"select\",\"selected_part\":" + text(part) + "}", 120000)?)?
+    return load(c, mut rgba)
+}
+
+// ---- Builds ----
+
+// Build a film while this program goes on. Gives the process, and `log` gets what the
+// compiler says.
+fn build(lane: u64, root: string, film: string, log: string) -> Result<u64> {
+    commands.ownFolder(log)
+    pid = host.hostWorkerRun(lane, "/bin/sh\n-c\nexec \"$0\" build \"$1\" >\"$2\" 2>&1\n" + root + "/velashot\n" + film + "\n" + absolute(log), root)
+    if pid < i64(1) { return failure("cannot start ./velashot build") }
+    return success(u64(pid))
+}
+
+enum Built { Pending, Done, Broken }
+
+// Ask once after it said Done or Broken, not again.
+fn built(lane: u64, pid: u64) -> Built {
+    if host.hostWorkerReady(lane) != 2 { return Built.Pending }
+    if host.wait(i64(pid)) { return Built.Done }
+    return Built.Broken
+}
+
+fn cancel(pid: u64) {
+    host.hostWorkerStop(i64(pid))
+}
+
+// The last 180 bytes of a log, from the start of a letter.
+fn tail(log: string) -> string {
+    s = commands.trim(log)
+    if s == "" { return "build exited non-zero" }
+    if s.len <= 180 { return s }
+    from = s.len - 180
+    while from > 0 && s[from] & 0xC0 == 0x80 { from = from - 1 }
+    return commands.after(s, from)
+}
