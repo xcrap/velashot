@@ -39,7 +39,7 @@ rustc --version
 python3 --version
 ffprobe -version | sed -n '1p'
 encoders=$(ffmpeg -hide_banner -encoders)
-for codec in libx264 libx264rgb libx265 libsvtav1; do
+for codec in libx264 libx264rgb libx265 libsvtav1 libvpx-vp9 libopus; do
     grep -qw "$codec" <<<"$encoders" || stop "The selected FFmpeg lacks $codec."
 done
 ffmpeg -hide_banner -h encoder=libx265 2>&1 | grep -w yuv420p10le >/dev/null ||
@@ -52,6 +52,7 @@ printf 'kernel void ping() {}\n' > "$work/ping.metal"
 xcrun metal -c "$work/ping.metal" -o "$work/ping.air"
 sh .github/mac/check.sh | tee "$work/probe.txt"
 grep -q 'supportsRaytracing=1,' "$work/probe.txt" || stop "Metal ray tracing is required for the full check."
+grep -qx 'Desktop session: 1' "$work/probe.txt" || stop "Run in a logged-in desktop session to test movie encoding."
 
 pin=b79c94c54eda233a4d210d2919b6ad81de41c09b
 dir="$(dirname "$root")/vela"

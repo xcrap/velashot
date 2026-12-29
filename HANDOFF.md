@@ -12,7 +12,7 @@ The [hosted Mac results](docs/port/gpu2d.md#mac-validation) cover Metal compute 
 
 ## Run on a physical Mac
 
-Use a native Apple Silicon terminal in a logged-in desktop session. Have Git, Python 3, Rust, Xcode with the Metal compiler, FFmpeg and ffprobe available. FFmpeg needs libx264, libx264rgb, libx265 with 10-bit support and libsvtav1. Allow at least 25 GiB free on the project volume at each check, plus room for the Desktop output.
+Use a native Apple Silicon terminal in a logged-in desktop session. Have Git, Python 3, Rust, Xcode with the Metal compiler, FFmpeg and ffprobe available. FFmpeg needs libx264, libx264rgb, libx265 with 10-bit support, libsvtav1, libvpx-vp9 and libopus. Allow at least 25 GiB free on the project volume at each check, plus room for the Desktop output.
 
 Start in a new directory. Clone the default branch first so the local `main` reference exists.
 

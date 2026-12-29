@@ -1,5 +1,7 @@
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
+#include <bsm/audit.h>
+#include <bsm/audit_session.h>
 #include <stdint.h>
 #include <stdio.h>
 
@@ -14,6 +16,11 @@ int main(void) {
         id<MTLDevice> device = MTLCreateSystemDefaultDevice();
         if (!device) return stop(4, "No Metal device is visible to this runner.", nil);
         fprintf(stdout, "Metal device %s, supportsRaytracing=%d, Apple2=%d\n", device.name.UTF8String, device.supportsRaytracing, [device supportsFamily:MTLGPUFamilyApple2]);
+
+        // Match hostHasScreen in native/pool.c. VideoToolbox needs a desktop session.
+        auditinfo_addr_t info;
+        int screen = !getaudit_addr(&info, sizeof info) && (info.ai_flags & AU_SESSION_FLAG_HAS_GRAPHIC_ACCESS);
+        printf("Desktop session: %d\n", screen);
 
         NSString *source = @"#include <metal_stdlib>\n"
                            "using namespace metal;\n"

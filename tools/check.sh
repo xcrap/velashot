@@ -168,9 +168,12 @@ for name in tests:
     for path in outputs:
         if not path.is_file() or path.stat().st_mtime_ns < manifest.stat().st_mtime_ns:
             raise SystemExit(f"Missing or stale test output: {path}")
-        if (name.startswith("gpu") or name == "encode") and re.search(
-                r"\b(skipped|not checked)\b", path.read_text(errors="replace"), re.I):
-            raise SystemExit(f"GPU or movie check skipped: {path}")
+        text = path.read_text(errors="replace")
+        if name.startswith("gpu") or name in ("encode", "mediacopy"):
+            if re.search(r"\b(skipped|not checked)\b", text, re.I):
+                raise SystemExit(f"GPU or movie check skipped: {path}")
+        elif re.search(r"^(skipped|not checked)\b", text, re.I | re.M):
+            print(f"Check reported a skip in {path}")
 PY
 
 frames "$C"
