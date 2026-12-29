@@ -231,7 +231,7 @@ One core, on a machine that other agents were using. Upstream has no benchmark f
 ## Differences
 
 - **Everything runs in `f64`.** Upstream stores `f32` nearly everywhere. Results agree within the tolerances of its tests, not bit for bit. In the liquid the difference grows with time, as in any splash.
-- **The river has no CPU reference.** Upstream runs its flood, rapids, ground and picture only in Metal. These are the same schemes written in Vela, on one core for the solvers and on several for planes and pictures. Upstream's default flood (768², 9 seconds, 64 steps a sample) would take almost two minutes and 1.3 GB here, going by the figures above. Use 192 to 384 cells for a draft.
+- **The river has no CPU reference.** Upstream runs its flood, rapids, ground and picture only in Metal. These are the same schemes written in Vela, on one core for the solvers and on several for planes and pictures. Upstream's default flood (768², 9 seconds, 64 steps a sample) would take almost two minutes and 1.3 GB here, going by the figures above. Use 192 to 384 cells for a draft, or `--gpu`: the planes, the flood, the rapids and the picture then run on the Mac's GPU, where such a flood takes about a second. See [gpusolve.md](gpusolve.md).
 - **River planes are doubles.** Upstream's half floats step by 1/32 at heights from 32 to 64, and stones rest on those steps. The recording keeps half floats, four to a word. Texture filters use exact weights where Metal rounds them to 8 bits.
 - **A river picture is a canvas of linear light.** Upstream writes into a Metal texture.
 - **Plans are numbers in a Texture.** Upstream packs them in the bytes of a PNG.

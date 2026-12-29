@@ -1,8 +1,8 @@
 # What of Bloodshot is here, and what is not
 
-Checked on 29 December 2026 at commit d676db3, against Bloodshot c3226e3. The first check was at 863f75d. What was missing then and is here now stands [at the end](#finished-since-the-first-check). Fires, plumes, steam and sprites on the GPU came after d676db3. Their rows are up to date, the totals were not counted again. The reports in `docs/port/` say how each part was ported. This file says what a user of Bloodshot will not find.
+Checked on 29 December 2026 at commit d676db3, against Bloodshot c3226e3. The first check was at 863f75d. What was missing then and is here now stands [at the end](#finished-since-the-first-check). Fires, plumes, steam, sprites and rivers on the GPU came after d676db3. Their rows are up to date, the totals were not counted again. The reports in `docs/port/` say how each part was ported. This file says what a user of Bloodshot will not find.
 
-**In short:** the engine is here. I took 67 files from the rows marked done, and found a counterpart for every public function in them. What is missing lies around the engine: the pages of `performance` for a browser, and an installer. Some parts that Bloodshot runs on the GPU run on the CPU here, such as rivers and the film look.
+**In short:** the engine is here. I took 67 files from the rows marked done, and found a counterpart for every public function in them. What is missing lies around the engine: the pages of `performance` for a browser, and an installer. Some parts that Bloodshot runs on the GPU run on the CPU here, such as the film look.
 
 ## How this was checked
 
@@ -58,7 +58,6 @@ Everything here could work on this Mac. "Work" is a guess: small changes one pac
 | What | State | Why | What a user notices | Work |
 | --- | --- | --- | --- | --- |
 | `verify` and `--lint` on a 3D film | replaced | They paint every frame at 480 by 270 with 4 samples to look for broken and popping pixels. Upstream checks the numbers of the 3D scene and paints nothing. `--lint --no-pixels` and the check before a render do the same here | `verify` finds more, but takes longer: 3 minutes with 2 jobs for the 120 frames of the example `still_life` | small |
-| Rivers on the GPU: the flood, rapids, light on the ground and the picture | replaced | Bloodshot runs them only in Metal. Here they run on the CPU, the flood and rapids on one core, see [fluids.md](port/fluids.md) | A flood on 768 by 768 cells for 9 seconds would take about two minutes and 1.3 GB. 192 to 384 cells are enough for a draft | medium |
 | Other parts of Bloodshot's Metal code: the 2D stage and its effects, the film look, the linear pipeline of projects, shutter blur. Around the path tracer: our own denoiser for wide scenes, photon caustics and shafts of light, the tables of probes and reservoirs, combing of hair, picking | replaced | They run on the CPU, see [native.md](port/native.md) and [gpuwide.md](port/gpuwide.md). In the simulations with `--gpu`, only finding the bricks of impacts and a multigrid of 6 ms stay there, see [gpusolve.md](port/gpusolve.md). Sand, snow, mud, jelly and the dust of a demolition run on the CPU in Bloodshot too | Same kind of result, longer waits | large |
 | `performance --viewer`, `performance verify`, the page of `performance studio` | missing | They need Three.js, esbuild and gltf-validator. Node and Bun are here, those three packages are not, and somebody has to agree to download them | A captured performance cannot be looked at in the browser. The commands refuse and say why | medium |
 | `scene3d_plume_lint` warnings | left out | They warn about upstream's other GPU backends | None | |
@@ -101,7 +100,7 @@ Bloodshot's releases, continuous integration and package scripts, `tools/transpo
 | Transitions, kit parts | 19 / 10 files | All there: `transition`, `kit*` |
 | Material recipes | 20 | All there: `materialcatalog`, `materialrecipe` |
 | Voices, drums, foley, cinema sounds | all | All there: `music`, `sfx`, `audiosynth`, `audioensemble` |
-| Solvers | 15 folders | All there, on the CPU. With `--gpu`, liquids, their surfaces, impacts, fires, plumes, the light in dense smoke and steam, and sprites run on the GPU |
+| Solvers | 15 folders | All there, on the CPU. With `--gpu`, liquids, their surfaces, impacts, fires, plumes, the light in dense smoke and steam, sprites and rivers run on the GPU |
 | Passes of a render | 19 | All there, plus position and motion |
 | Error texts | 2,863 | 1,078 share less than a third of their words with ours. Most are about Metal, Linux or Blood's types, or say the same in other words. In the four folders that I read, no check that a film needs is missing |
 
@@ -181,6 +180,7 @@ Bloodshot's releases, continuous integration and package scripts, `tools/transpo
 | Fine detail and glow of fires on the GPU | `gpuflare`, `pyroflame`, `pyroflare` | 95d3fda |
 | Light in dense smoke and steam on the GPU, and thin steam without broken pictures | `gpusteam`, `tracesmoke*` | d510088 |
 | Sprites on the GPU: their places and the painting | `gpusprite`, `particle`, `stagepaint` | b056439 |
+| Rivers on the GPU: the ground with its stones and light, the flood, rapids and the picture | `gpuriver`, `river`, `riverflood`, `riverrapids`, `riverview` | with this change |
 | `rect` and `object` in a session | `film`, `commandssession`, `tracecontrol` | abfacf8 |
 | Stopping a picture in work, and light that builds up in the preview and in `--view-worker` | `preview`, `worker`, `tracecontrol` | abfacf8 |
 | Render layers of any film with `--aov-dir` and `--aov`, or `BLOODSHOT_AOV_DIR` and `BLOODSHOT_AOV` | `tracecontrol`, `tracelayers`, `tracelayerswide`, `filmswitch` | d9eb1a9 |

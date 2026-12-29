@@ -1,6 +1,6 @@
 // Made by solve.py from solve_core.metal, solve_liquid_core.metal and the
 // packages below. Do not edit: change those and run it again.
-// from a4cdba7c25fa1d6bef81be5ce5df9cc26885b9ca: fluid liquid liquidgrid liquidpressure liquidsheet liquidsolid liquidsolver liquidsystem liquidtension liquidviscosity num solve vec
+// from ced17b5553492bb593ed8db2a9653668de13bd36: fluid liquid liquidgrid liquidpressure liquidsheet liquidsolid liquidsolver liquidsystem liquidtension liquidviscosity num solve vec
 // What every solver on the GPU shares: numbers, vectors, sums over all cells and
 // prefix sums. solve.py puts the kernels that it makes from the packages behind it.
 #include <metal_stdlib>
@@ -1835,7 +1835,7 @@ static void liquidgrid_k_carry(W_ w, SUMS__ sums_, float dt, uint index_, uint t
 }
 
 template <typename W_>
-far_call static float liquidtension_gap(W_ w, float3 p, float x, float y, float z) {
+static float liquidtension_gap(W_ w, float3 p, float x, float y, float z) {
     liquid_Near a = liquid_nearest(w, float3(p.x + x, p.y + y, p.z + z));
     liquid_Near b = liquid_nearest(w, float3(p.x - x, p.y - y, p.z - z));
     return a.distance - b.distance;

@@ -1,6 +1,6 @@
 // Made by solve.py from solve_core.metal, solve_steam_core.metal and the
 // packages below. Do not edit: change those and run it again.
-// from 47dc6f9692b62d1af66b8aba8ce26ecac0afecea: fluid gpusteam num solve tracesmokebox tracesmokecone tracesmokejet tracesmokelamp tracesmokelobe tracesmokeorder tracesmokesolve vec
+// from f8ceb45129e763032d6602eaa5b5a2473f265bbb: fluid gpusteam num solve tracesmokebox tracesmokecone tracesmokejet tracesmokelamp tracesmokelobe tracesmokeorder tracesmokesolve vec
 // What every solver on the GPU shares: numbers, vectors, sums over all cells and
 // prefix sums. solve.py puts the kernels that it makes from the packages behind it.
 #include <metal_stdlib>

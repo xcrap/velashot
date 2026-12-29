@@ -61,7 +61,7 @@ fn pieces(mut f: vector, count: u64) {
 | Lightning | `pyroarc` |
 | Sand, snow, mud | `mpm`, `sand` |
 
-[matter.md](../../../docs/port/matter.md) has the calls in their order. These solvers run on the processor. With `--gpu`, fires, plumes, the light in dense smoke and steam, the impacts of `tracesmokeburst`, large clouds of sprites and [liquids](liquid.md) use the GPU. Cloth, falling things, breakage, sand, snow and rivers do not. `--scout` skips them, so that you can look at the staging first.
+[matter.md](../../../docs/port/matter.md) has the calls in their order. These solvers run on the processor. With `--gpu`, fires, plumes, the light in dense smoke and steam, the impacts of `tracesmokeburst`, large clouds of sprites, rivers and [liquids](liquid.md) use the GPU. Cloth, falling things, breakage, sand and snow do not. `--scout` skips them, so that you can look at the staging first.
 
 ## Usual mistakes
 

@@ -187,12 +187,9 @@ Bloodshot has about 293,000 lines of Blood outside its tests. Most of that has a
 
 ## What is missing
 
-[COVERAGE.md](docs/COVERAGE.md) has the whole list. Being built now:
+[COVERAGE.md](docs/COVERAGE.md) has the whole list. The main gaps:
 
-- **More simulations on the GPU.** Liquids, their surfaces, impacts, fires, plumes, the light in dense smoke and steam, and particle sprites run there with `--gpu`. Rivers still run on the CPU.
-
-Other gaps:
-
+- **Slower than in Bloodshot:** the 2D stage and its effects, the film look, shutter blur, caustics and some other steps of the path tracer run on the CPU here and on the GPU there. With `--gpu`, path tracing, liquids, impacts, fires, plumes, steam, rivers and particle sprites do use the GPU.
 - **Refused with a message:** `velashot performance verify` and `--viewer`, so `performance studio` has no page to show. They need Three.js and other packages for Node, which Velashot does not download.
 - **Left out:** Bloodshot for Linux and Windows, its installer, `lexicon` (rules for the Blood language) and the benchmark for liquids on the GPU.
 

@@ -1,8 +1,8 @@
 # Simulations on the GPU
 
-With `--gpu` a film solves its simulations on the Mac's GPU. The CPU solvers stay the default, and without `--gpu` their results are the same to the last bit as before. So far the liquid of `packages/liquidsolver`, the surface of `packages/fluidsurface`, the impact of `packages/tracesmokeburst`, the air of fire, smoke and dust in `packages/pyrofire` and `packages/pyroair`, their detail and light in `packages/pyroflame` and `packages/pyroflare`, the light in dense smoke and coupled steam of `packages/tracesmoke`, and the sprites of `packages/particle` run there.
+With `--gpu` a film solves its simulations on the Mac's GPU. The CPU solvers stay the default, and without `--gpu` their results are the same to the last bit as before. So far the liquid of `packages/liquidsolver`, the surface of `packages/fluidsurface`, the impact of `packages/tracesmokeburst`, the air of fire, smoke and dust in `packages/pyrofire` and `packages/pyroair`, their detail and light in `packages/pyroflame` and `packages/pyroflare`, the light in dense smoke and coupled steam of `packages/tracesmoke`, the sprites of `packages/particle`, and the rivers of `packages/riverview` run there.
 
-A film needs no change. `liquidsolver.step`, `fluidsurface.build`, `tracesmokeburst.advance`, `pyrofire.advance`, `pyroair.advance`, `pyroflame.refine` and `scatter`, `pyroflare.refine`, `steam` and `droplets`, `tracesmoke.bake`, `particle.fill` and the painter of the stage look for `--gpu` themselves.
+A film needs no change. `liquidsolver.step`, `fluidsurface.build`, `tracesmokeburst.advance`, `pyrofire.advance`, `pyroair.advance`, `pyroflame.refine` and `scatter`, `pyroflare.refine`, `steam` and `droplets`, `tracesmoke.bake`, `particle.fill`, the painter of the stage, `riverview.carve` and `riverview.render` look for `--gpu` themselves.
 
 ## Coverage
 
@@ -17,7 +17,7 @@ A film needs no change. `liquidsolver.step`, `fluidsurface.build`, `tracesmokebu
 | Light grids of dense smoke (`tracesmokecone`, `tracesmokeorder`): cones, orders, sky | GPU. The last step of the orders, a small multigrid, stays on the CPU, where Bloodshot has it on the GPU. It takes 6 ms of the 0.2 s below |
 | Light in coupled steam (`tracesmokesolve`): flights, packets of columns, light from all sides | GPU. The CPU sorts the steam into cells |
 | Sprites: where each one is (`particle.fill`) and painting them (`stagepaint.dots`) | GPU from 8,192 and 4,096 sprites on. Fewer stay on the CPU, which is about as fast. A source more than 16,384 points away stays there too, because a float cannot place its sprites |
-| Rivers: the flood (`riverflood`), rapids (`riverrapids`), loose stones (`riverstone`), light on the ground (`riverlight`) and the picture (`riverview`) | CPU. Bloodshot runs them only in Metal, so this part is missing here. See [fluids.md](fluids.md) for the times |
+| Rivers: the flood (`riverflood`), rapids (`riverrapids`), loose stones (`riverstone`), light on the ground (`riverlight`) and the picture (`riverview`) | GPU. The smaller levels of the four planes, which take averages, are made on the CPU |
 | Sand, snow, mud and jelly (`mpm`) | CPU, as in Bloodshot |
 | Dust of a demolition (`pyrodust`) | CPU, as in Bloodshot |
 
@@ -108,6 +108,22 @@ A film with 425,000 sprites of 9 points in each picture of 1920 x 1080 pixels, w
 
 The check before a render, 2.8 s here, always runs on the CPU.
 
+**A river** on a map of 320 m, with planes of 2048 x 2048 points, a flood of 768 x 768 cells (Bloodshot's default size) and rapids of 192 x 128 cells, on a quiet machine:
+
+| River | CPU, one core | CPU, 10 processes | GPU |
+| --- | --- | --- | --- |
+| The ground | 10.4 s | 1.3 s | 0.23 s |
+| Loose stones | 1.7 s | 0.37 s | 0.12 s |
+| Light on the ground | 12.6 s | 1.7 s | 0.14 s |
+| Bounced light | 1.8 s | 0.22 s | 0.02 s |
+| A second of flood, 552 steps | 3.0 s | no version | 0.07 s |
+| Nine seconds of flood, 4,968 steps | 27 s | no version | 0.40 s |
+| A second of rapids, 60 steps | 1.7 s | no version | 0.02 s |
+| A picture of 960 x 540 with 4 rays | 13.8 s | 1.5 s | 0.04 s |
+| A picture of 1920 x 1080 with 4 rays | 54.3 s | 6.0 s | 0.13 s |
+
+The 27 s are nine times the 3.0 s. Each picture brings the whole chart to the GPU again, which takes 11 ms longer for nine seconds of flood than for one. The nine seconds need 4.6 GB of memory at most, for the chart in both places. A film of 24 pictures of 640 x 360 with a small river took 2.0 s with `--gpu` and 75 s without.
+
 The first run after a change of the kernels takes about a second longer, for Metal's compiler.
 
 ## How close the two are
@@ -170,6 +186,21 @@ A fire is chaotic, so a second of film differs from run to run as soon as the st
 
 **Sprites** are the same ones in the same order. Their places are within 0.0005 points of the CPU's, speeds within 0.0004 points a second and the painted colors within 0.00004. `tests/gpusprite.vel` compares 20 systems, among them forces, a floor and one that has run for a day, and six pictures with tails, clips, and light that adds up. It also paints through the stage with and without the switch. Of 66 changed signs and numbers in the kernels it notices 59. The other seven sit in formulas for tiny values or next to a factor of 0. In a film of 1920 x 1080 pixels with 425,000 sprites, 0.6% of the values differ, each by 1 of 255.
 
+**The river** follows the CPU within the 16-bit floats of its recording. A flood does not drift apart as a splash does. In a valley with a surge, stones, a ridge and a crack, with 768 x 768 cells:
+
+| | 1 s, CPU | 1 s, GPU | 9 s, CPU | 9 s, GPU |
+| --- | --- | --- | --- | --- |
+| Water | 31,441.712 m³ | 31,441.706 m³ | 51,389.884 m³ | 51,390.112 m³ |
+| Cells that it has reached | 44,917 | 44,917 | 88,574 | 88,574 |
+| Energy of motion | 4,817.49 MJ | 4,817.46 MJ | 7,281.74 MJ | 7,281.66 MJ |
+| Water that is foam | 296.004 m³ | 296.006 m³ | 864.101 m³ | 864.097 m³ |
+| Squares of the waves of the rapids | 0.00248573 | 0.00248577 | 0.00167717 | 0.00167751 |
+| Mean difference of the depth | | 0.0000008 m | | 0.00001 m |
+
+Pictures differ by 0.000001 to 0.000009 in the mean, where white is 1. Water at rest stays at rest: its volume does not change by a bit. The movie above has 72.7 dB between the two. `tests/gpuriver.vel` compares the four planes, the flood, the rapids and ten pictures, among them the front, foam, spray, mist and a crack that fills. Of 352 changed signs and numbers in the kernels it notices 328. The others are limits that no scene reaches, such as the edge of the map, or change less than rounding does.
+
+Of the river's own tests, `riverview`, with its arrival times, `riverflood`, `riverrapids`, `riverrock`, `riverair` and `riveroptics` pass with `--gpu`. `riverstone` and `riverlight` have limits for doubles: they stop at 9.1880436 in place of 9.1880438 and at the ninth digit of a light.
+
 The programs of `tests/pyrofire`, `pyroair`, `pyroflare`, `pyroflame` and all `tracesmoke*` tests pass unchanged with `--gpu`.
 
 The programs of `tests/liquidsolver`, `liquidsheet`, `liquidviscosity`, `liquidtension`, `liquidsolid` and `casesliquid` also pass unchanged with `--gpu`.
@@ -178,12 +209,25 @@ The programs of `tests/liquidsolver`, `liquidsheet`, `liquidviscosity`, `liquidt
 
 - `packages/gpusolve` keeps the buffers and the list of kernels to run. `gpusolve.wanted()` says whether solvers should use the GPU, and `gpusolve.gone()` whether one of them had to leave it.
 - `packages/gpuliquid` drives a step of the liquid: `gpuliquid.steps(mut w, dt, n)` returns false when the CPU has to do it.
-- `packages/gpusurface` does the same for `fluidsurface.build`, `packages/gpuburst` for `tracesmokeburst.advance`, `packages/gpufire` for `pyrofire.advance` and `pyroair.advance`, `packages/gpuflare` for the detail and light of both, `packages/gpusteam` for the light in dense smoke and coupled steam, and `packages/gpusprite` for sprites.
+- `packages/gpusurface` does the same for `fluidsurface.build`, `packages/gpuburst` for `tracesmokeburst.advance`, `packages/gpufire` for `pyrofire.advance` and `pyroair.advance`, `packages/gpuflare` for the detail and light of both, `packages/gpusteam` for the light in dense smoke and coupled steam, `packages/gpusprite` for sprites, and `packages/gpuriver` for rivers: `plane`, `flood`, `rapids` and `picture`.
 - `liquidsolver.stepOn(mut w, dt, gpu)`, `fluidsurface.buildOn(c, o, workers, gpu)`, `tracesmokeburst.advanceOn(mut a, mut b, mut c, i, gpu)`, `pyrofire.advanceOn(mut f, age, gpu)`, `pyroair.advanceOn(mut f, age, gpu)`, `pyroflame.refineOn` and `scatterOn`, `pyroflare.refineOn`, `steamOn` and `dropletsOn`, `tracesmoke.bakeOn`, `tracesmokecone.fillOn` and `spreadOn`, `tracesmokeorder.fillOn`, and `tracesmokesolve.solveOn`, `givenOn` and `packOn` take the choice as an argument, for tests and tools.
 - `native/mac/gpu_solve.m` runs the kernels.
-- `native/mac/shaders/solve.py` makes kernels from the loops of the Vela packages. 44 of the liquid's 97 kernels come from there. Sums, sorting, springs in parallel and the pressure solver are written by hand in `solve_core.metal` and `solve_liquid_core.metal`. The surface has its own part in `solve_surface_core.metal`: the index of the particles, sums in fixed point that do not depend on the order of the threads, and the numbers of vertices. For the impact, 16 loops come from the packages, and `solve_burst_core.metal` has the multigrid solver on bricks. All 24 kernels of the fire and its light come from the packages. By hand is only how a kernel finds the two ticks around an age, in `solve_fire_core.metal`. The light in smoke and steam has 15 loops from the packages. `solve_steam_core.metal` adds the way down of the multigrid and the sums of the packets. The way of a sprite is the loop `particle.every`. `solve_sprite_core.metal` and `native/mac/gpu_sprite.m` paint them, adapted from Bloodshot's `particle.metal.inc` and `particle_mac.m`.
+- `native/mac/shaders/solve.py` makes kernels from the loops of the Vela packages. 44 of the liquid's 97 kernels come from there. Sums, sorting, springs in parallel and the pressure solver are written by hand in `solve_core.metal` and `solve_liquid_core.metal`. The surface has its own part in `solve_surface_core.metal`: the index of the particles, sums in fixed point that do not depend on the order of the threads, and the numbers of vertices. For the impact, 16 loops come from the packages, and `solve_burst_core.metal` has the multigrid solver on bricks. All 24 kernels of the fire and its light come from the packages. By hand is only how a kernel finds the two ticks around an age, in `solve_fire_core.metal`. The light in smoke and steam has 15 loops from the packages. `solve_steam_core.metal` adds the way down of the multigrid and the sums of the packets. The way of a sprite is the loop `particle.every`. `solve_sprite_core.metal` and `native/mac/gpu_sprite.m` paint them, adapted from Bloodshot's `particle.metal.inc` and `particle_mac.m`. All eight kernels of the river come from the packages. `solve_river_core.metal` has its noise on whole numbers with 32 bits, and the reading and writing of the recording.
+- `native/mac/shaders/farcalls.py` finds calls that the GPU compiler gets wrong, see below.
 
 **When a package behind these kernels changes:** commit the `solve_*.metal` files in `native/mac/shaders` with it. The build writes them anew, and `tests/gpuliquid.py` fails if one of them is out of date. If the generator cannot follow the new code, the CPU does that part and a line says which loop is the reason.
+
+## A fault of the GPU compiler
+
+macOS 27.2 with an M4 Pro compiles some calls wrong. Large functions stay apart from their callers (`far_call`), because copies would take Metal minutes to compile. If all calls of such a function in one kernel give an argument either one value that is the same for every thread or a constant, and the value comes first, all of them get that value:
+
+```
+float a = far(s, level), b = far(s, 2.f);    // b becomes far(s, level)
+```
+
+The river had it: water at the banks flowed up to 10% too fast or too slow, while its depth was right. Small programs that show it are easy to write, and Metal's own optimizer is not at fault: the code that it hands to the driver is right.
+
+The cure is to inline those functions. `NEAR` in `solve.py` lists them. `farcalls.py` looks for the pattern in all kernels of the solvers, and `tests/gpuriver.py` runs it where Xcode has `xcrun metal`. With `--wide` it takes 20 s and looks at the path tracer, which has no such call. The kernels that were there before had it in one place, the walls of solids in the surface tension of liquids. That one worked all the same, because the calls stand behind a branch: with and without the cure, four splashes give the same bits. It is inlined now as well.
 
 ## Differences
 
@@ -194,6 +238,7 @@ The programs of `tests/liquidsolver`, `liquidsheet`, `liquidviscosity`, `liquidt
 - **Fire:** fields that a tick only needs for itself (`SCRATCH`, `EARLY` and `HALFWAY`) stay on the GPU, and the arrays of `pyrofire` and `pyroair` keep what they had there. Air higher than 512 cells stays on the CPU.
 - **Light in steam:** packets add up in fixed point, so that the sums do not depend on the order of the threads.
 - **Sprites:** the GPU paints on an empty layer in 32-bit floats, which then goes over the canvas of the CPU.
+- **Rivers:** a chart whose recording does not come last, as `riverview.carve` puts it, stays on the CPU. Places are floats, so a map should lie near 0: at 100,000 m from it a float has steps of 8 mm. Bloodshot has the same limit.
 - **Upstream** has its own Metal kernels for these solvers. Apart from the painting of sprites they are not used here, so that the CPU and the GPU follow the same Vela lines.
 
 ## Fine water: set `liquid.calm`

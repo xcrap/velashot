@@ -27,6 +27,9 @@ static const char steam_source[] = {
 static const char sprite_source[] = {
 #embed "shaders/solve_sprite.metal"
     , 0};
+static const char river_source[] = {
+#embed "shaders/solve_river.metal"
+    , 0};
 
 static const char *source_of(const char *library) {
     if (!strcmp(library, "liquid")) return liquid_source;
@@ -35,6 +38,7 @@ static const char *source_of(const char *library) {
     if (!strcmp(library, "fire")) return fire_source;
     if (!strcmp(library, "steam")) return steam_source;
     if (!strcmp(library, "sprite")) return sprite_source;
+    if (!strcmp(library, "river")) return river_source;
     return NULL;
 }
 
@@ -109,7 +113,8 @@ uint64_t vx_ext_hostSolveOff(uint64_t leave) {
 
 // Ranges come as four words: the first one in the caller's list, the first one in the
 // buffer, how many, and what they are: 0 whole numbers, 1 floats, 2 whole numbers that
-// may be negative.
+// may be negative, 3 words that keep all their 64 bits and take two words in the buffer.
+enum { LONG = 3 };
 static bool inside(uint64_t from, uint64_t count, uint64_t size) { return from <= size && count <= size - from; }
 
 vx_result vx_ext_hostSolveLoad(uint64_t slot, const uint64_t *words, uint64_t len, const uint64_t *ranges, uint64_t rangesLen) {
@@ -117,12 +122,13 @@ vx_result vx_ext_hostSolveLoad(uint64_t slot, const uint64_t *words, uint64_t le
         if (slot >= SLOTS || !buffers[slot]) return mac_fail(@"buffer %llu is empty", slot);
         uint32_t *held = buffers[slot].contents;
         for (uint64_t r = 0; r + 3 < rangesLen; r += 4) {
-            uint64_t count = ranges[r + 2];
-            if (!inside(ranges[r], count, len) || !inside(ranges[r + 1], count, buffers[slot].length / 4)) return mac_fail(@"%llu words do not fit into buffer %llu", count, slot);
+            uint64_t count = ranges[r + 2], kind = ranges[r + 3], size = kind == LONG ? 2 : 1;
+            if (!inside(ranges[r], count, len) || !inside(ranges[r + 1], count * size, buffers[slot].length / 4)) return mac_fail(@"%llu words do not fit into buffer %llu", count, slot);
             const uint64_t *from = words + ranges[r];
             uint32_t *to = held + ranges[r + 1];
             in_parts(count, ^(uint64_t a, uint64_t b) {
-                for (uint64_t i = a; i < b; i++) to[i] = shorter(from[i]);
+                if (kind == LONG) memcpy(to + 2 * a, from + a, (b - a) * 8);
+                else for (uint64_t i = a; i < b; i++) to[i] = shorter(from[i]);
             });
         }
         return mac_ok();
@@ -134,12 +140,13 @@ vx_result vx_ext_hostSolveTake(uint64_t slot, uint64_t *words, uint64_t len, con
         if (slot >= SLOTS || !buffers[slot]) return mac_fail(@"buffer %llu is empty", slot);
         const uint32_t *held = buffers[slot].contents;
         for (uint64_t r = 0; r + 3 < rangesLen; r += 4) {
-            uint64_t count = ranges[r + 2], kind = ranges[r + 3];
-            if (!inside(ranges[r], count, len) || !inside(ranges[r + 1], count, buffers[slot].length / 4)) return mac_fail(@"buffer %llu has no such %llu words", slot, count);
+            uint64_t count = ranges[r + 2], kind = ranges[r + 3], size = kind == LONG ? 2 : 1;
+            if (!inside(ranges[r], count, len) || !inside(ranges[r + 1], count * size, buffers[slot].length / 4)) return mac_fail(@"buffer %llu has no such %llu words", slot, count);
             uint64_t *to = words + ranges[r];
             const uint32_t *from = held + ranges[r + 1];
             in_parts(count, ^(uint64_t a, uint64_t b) {
-                for (uint64_t i = a; i < b; i++) {
+                if (kind == LONG) memcpy(to + a, from + 2 * a, (b - a) * 8);
+                else for (uint64_t i = a; i < b; i++) {
                     if (kind == 1) {
                         float x;
                         memcpy(&x, from + i, sizeof x);

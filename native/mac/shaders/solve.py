@@ -88,6 +88,11 @@ def assigned(stmts):
 LONG = {'SEED', 'START', 'BURST', 'RATE', 'LIFE', 'SHORTEN', 'STOPS', 'FIRST', 'ELAPSED'}
 
 
+# Functions that must be inlined, because the GPU compiler gives some of their calls the
+# arguments of another one. farcalls.py finds them and says why.
+NEAR = {('river', 'sample'), ('river', 'channel'), ('liquidtension', 'gap')}
+
+
 class Solve(Translator):
     def full(self, mod, n):
         return 'u64[]' if n == 'vector' else super().full(mod, n)
@@ -125,7 +130,7 @@ class Solve(Translator):
         return 0 if mod == 'particle' and e[1][:2] == ('name', 'p') and names_in(e[2]) & LONG else None
 
     def apart(self):
-        return {k for k in super().apart() if not k[1].startswith('k_')}
+        return {k for k in super().apart() - NEAR if not k[1].startswith('k_')}
 
     # ---- A loop as a function of its own ----
 
@@ -334,7 +339,7 @@ class Solve(Translator):
             inside = self_index + between + [('for', 'once_', whole(0), whole(1), inner, 0)]
         text = keep + [('set', name('at_'), name('index_'), 0)] + head + start + inside + end
         used = names_in(text)
-        params = [(p, t, m) for p, t, m in f['params'] if p in used and types[p].endswith('[]')]
+        params = [(p, t, m) for p, t, m in f['params'] if p in used and types[p].endswith('[]') and p not in spec.temps]
         params += [(t, 'f64[]' if t in spec.real else 'u64[]', True) for t in spec.temps]
         if spec.reduce:
             params.append(('sums_', 'u64[]', True))
@@ -651,6 +656,24 @@ LIBRARIES = {
     },
     'sprite': {
         'every': Loop('particle.every'),
+    },
+    'river': {
+        # The planes of a chart, a row for each layer.
+        'ground': Loop('riverrock.row', 0, own='c=14', layer='y to'),
+        'stones': Loop('riverstone.coverRow', 0, own='s=24', layer='y to'),
+        'light': Loop('riverlight.lightRow', 0, own='c=14', layer='y to'),
+        'bounce': Loop('riverlight.bounceRow', 0, layer='y to', own='c=1'),
+        # The recordings. Their words have 64 bits, and solve_river_core.metal reads them.
+        'still': Loop('riverflood.fixed', 0, 2, temps='out'),
+        'flood': Loop('riverflood.step', 0, 2),
+        'rapids': Loop('riverrapids.step', 0, 2),
+        'picture': Loop('riverview.row', 0, own='s=24', layer='y to', inside={
+            'riverflood.observe': [
+                ('uint c = a[w];', 'uint2 c = river_packed(a, w);'), ('(c != 0u)', 'any(c != 0u)'),
+                ('(real_of((c & 0x7fffu) << 42u) * real_of(0x7EF0000000000000ul))', 'river_ofHalf(c.x & 0x7fffu)'),
+                ('river_ofHalf((c >> 16u) & 0xffffu)', 'river_ofHalf(c.x >> 16u)'),
+                ('river_ofHalf((c >> 32u) & 0xffffu)', 'river_ofHalf(c.y & 0xffffu)'), ('river_ofHalf(c >> 48u)', 'river_ofHalf(c.y >> 16u)')],
+            'riverrapids.layer': [('uint w = a[at] >> shift;', 'uint w = river_packed(a, at)[k % 2u];')]}),
     },
     'steam': {
         # Light in dense smoke: cones, then orders.

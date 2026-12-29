@@ -1,6 +1,6 @@
 // Made by solve.py from solve_core.metal, solve_surface_core.metal and the
 // packages below. Do not edit: change those and run it again.
-// from dce77351487de747779c6acbc3d0b194adc50b2a: fluid fluidsurface mesh num sdf solve vec
+// from 6905853bfba95c06b390abd2baa3cb72cb288709: fluid fluidsurface mesh num sdf solve vec
 // What every solver on the GPU shares: numbers, vectors, sums over all cells and
 // prefix sums. solve.py puts the kernels that it makes from the packages behind it.
 #include <metal_stdlib>
