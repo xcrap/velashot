@@ -1,0 +1,550 @@
+// Layers, blends, masks, blurs and effects on the Mac's GPU, for the packages layer,
+// effect, transition and stagepaint. The kernels are in
+// native/mac/shaders/solve_effect_core.metal and solve_effect_loops.py.
+//
+// Every function returns false when the CPU has to do the work, and then the pictures are
+// as they were. A picture here is a canvas or a plate, and its buffer has the same words.
+import gpusolve
+import num
+import shape
+
+// Pictures of fewer pixels than this stay on the CPU, unless they are on the GPU already.
+const SMALL = 65536
+
+const CANVAS = 128
+const PLATE = 129
+const OTHER = 130
+const COPY = 131
+const WORK = 132
+const TABLE = 133
+
+// ---- Where pictures come and go ----
+
+// Whether to try the GPU for a picture.
+fn takes(c: u64[]) -> bool { return gpusolve.wanted() && c[0] * c[1] >= SMALL }
+
+fn bring(c: u64[], slot: u64) -> Result<u64> {
+    gpusolve.room(slot, c.len)?
+    gpusolve.load(slot, c, 0, 0, c.len)?
+    return success(slot)
+}
+
+fn touched(mut c: u64[], slot: u64) -> Result {
+    return gpusolve.take(slot, mut c, 8, 8, c.len - 8, gpusolve.real)
+}
+
+// ---- Steps ----
+
+fn real(name: string, x: f64) -> string { return " " + name + "=" + text(floatBits(x)) }
+fn whole(name: string, n: u64) -> string { return " " + name + "=" + text(n) }
+fn signed(name: string, n: i64) -> string { return " " + name + "=" + text(u64(n) & 0xFFFFFFFF) }
+fn flag(name: string, on: bool) -> string {
+    if on { return " " + name + "=1" }
+    return " " + name + "=0"
+}
+
+struct Box {
+    x0: u64
+    y0: u64
+    x1: u64
+    y1: u64
+}
+
+// The pixels of a target that a plate of w by h pixels can reach through `g`, which goes
+// from pixels of the target to those of the plate.
+fn reach(g: shape.Affine, w: u64, h: u64, cw: u64, ch: u64) -> Box {
+    det = g.a * g.d - g.c * g.b
+    x0 = 1.0e30
+    y0 = 1.0e30
+    x1 = -1.0e30
+    y1 = -1.0e30
+    for k in 0..4 {
+        u = -0.5 - g.e
+        v = -0.5 - g.f
+        if k % 2 == 1 { u = f64(w) - 0.5 - g.e }
+        if k >= 2 { v = f64(h) - 0.5 - g.f }
+        x = (g.d * u - g.c * v) / det
+        y = (g.a * v - g.b * u) / det
+        x0 = num.min(x0, x)
+        y0 = num.min(y0, y)
+        x1 = num.max(x1, x)
+        y1 = num.max(y1, y)
+    }
+    // The conversions send negatives and what is not a number to 0.
+    return Box(u64(num.min(num.floor(x0) - 1.0, f64(cw))), u64(num.min(num.floor(y0) - 1.0, f64(ch))), u64(num.min(num.ceil(x1) + 1.0, f64(cw))),
+        u64(num.min(num.ceil(y1) + 1.0, f64(ch))))
+}
+
+fn mapped(b: Box, g: shape.Affine, soft: bool, edge: f64, fade: f64) -> string {
+    // Places count from the corner of the box, which keeps them short.
+    e = g.e + g.a * f64(b.x0) + g.c * f64(b.y0)
+    f = g.f + g.b * f64(b.x0) + g.d * f64(b.y0)
+    s = whole("x0", b.x0) + whole("y0", b.y0) + whole("across", b.x1 - b.x0)
+    s = s + real("ga", g.a) + real("gb", g.b) + real("gc", g.c) + real("gd", g.d) + real("ge", e) + real("gf", f)
+    return s + flag("soft", soft) + real("edge", edge) + real("fade", fade)
+}
+
+// ---- Layers ----
+
+// layer.layRows: a plate over a canvas or plate. `g` is layer.inverse, `exact` whether it
+// moves by whole pixels, `mode` the number of a layer.Blend, and `k` and `n` the weights of a
+// blur, or none (see `blurred`). `matted` is 0 without a matte, or 1 for its alpha, 2 for
+// its light, and 4 more for what lies outside.
+fn layer(mut c: u64[], p: u64[], g: shape.Affine, exact: bool, edge: f64, fade: f64, mode: u64, k: u64[], n: u64, mask: u64[], matted: u64) -> bool {
+    r = laid(mut c, p, g, exact, edge, fade, mode, k, n, mask, matted)
+    if r.ok { return true }
+    return gpusolve.leave("a layer", r.error)
+}
+
+fn laid(mut c: u64[], p: u64[], g: shape.Affine, exact: bool, edge: f64, fade: f64, mode: u64, k: u64[], n: u64, mask: u64[], matted: u64) -> Result {
+    b = reach(g, p[0], p[1], c[0], c[1])
+    if b.x0 >= b.x1 || b.y0 >= b.y1 { return success("") }
+    to = bring(c, CANVAS)?
+    from = bring(p, PLATE)?
+    cover = from
+    if matted > 0 { cover = bring(mask, OTHER)? }
+    s = stringVector()
+    source = from
+    if k.len > 0 {
+        source = COPY
+        gpusolve.room(COPY, p.len)?
+        push(mut s, "copy 8 from=" + text(from) + " to=" + text(COPY) + " fromAt=0 toAt=0")
+        blurSteps(mut s, false, from, 2, COPY, 2, p[0], p[1], k, n, false)?
+    }
+    line = whole("c", to) + whole("p", source) + whole("mask", cover)
+    if exact {
+        dx = i64(num.round(g.e + 0.5))
+        dy = i64(num.round(g.f + 0.5))
+        // Whole pixels: the box is where texels land.
+        b.x0 = within(i64(0) - dx, c[0])
+        b.y0 = within(i64(0) - dy, c[1])
+        b.x1 = within(i64(p[0]) - dx, c[0])
+        b.y1 = within(i64(p[1]) - dy, c[1])
+        if b.x0 >= b.x1 || b.y0 >= b.y1 { return success("") }
+        line = line + " route=0" + whole("sx", u64(i64(b.x0) + dx)) + whole("sy", u64(i64(b.y0) + dy))
+    } else {
+        line = line + " route=1 sx=0 sy=0"
+    }
+    push(mut s, "layer " + text((b.x1 - b.x0) * (b.y1 - b.y0)) + line + mapped(b, g, k.len > 0, edge, fade) + whole("mode", mode) + whole("matted", matted))
+    gpusolve.run("effect", mut s)?
+    return touched(mut c, CANVAS)
+}
+
+fn within(x: i64, most: u64) -> u64 {
+    if x < 0 { return 0 }
+    if u64(x) > most { return most }
+    return u64(x)
+}
+
+// layer.coverage: the matte of a plate, into an empty one.
+fn matte(mut o: u64[], p: u64[], g: shape.Affine, edge: f64, fade: f64, k: u64[], n: u64) -> bool {
+    r = covered(mut o, p, g, edge, fade, k, n)
+    if r.ok { return true }
+    return gpusolve.leave("a matte", r.error)
+}
+
+fn covered(mut o: u64[], p: u64[], g: shape.Affine, edge: f64, fade: f64, k: u64[], n: u64) -> Result {
+    b = reach(g, p[0], p[1], o[0], o[1])
+    if b.x0 >= b.x1 || b.y0 >= b.y1 { return success("") }
+    to = bring(o, CANVAS)?
+    from = bring(p, PLATE)?
+    s = stringVector()
+    source = from
+    if k.len > 0 {
+        source = COPY
+        gpusolve.room(COPY, p.len)?
+        push(mut s, "copy 8 from=" + text(from) + " to=" + text(COPY) + " fromAt=0 toAt=0")
+        blurSteps(mut s, false, from, 2, COPY, 2, p[0], p[1], k, n, false)?
+    }
+    push(mut s, "matte " + text((b.x1 - b.x0) * (b.y1 - b.y0)) + whole("o", to) + whole("p", source) + mapped(b, g, k.len > 0, edge, fade))
+    gpusolve.run("effect", mut s)?
+    return touched(mut o, CANVAS)
+}
+
+// ---- Blur ----
+
+// layer.blur of a plate in place. `k` are the weights from the middle out: those of the
+// blur itself with n = 1, else layer.fitted for cells of n pixels.
+fn blurred(mut p: u64[], k: u64[], n: u64, held: bool) -> bool {
+    r = blurOn(mut p, k, n, held)
+    if r.ok { return true }
+    return gpusolve.leave("a blur", r.error)
+}
+
+fn blurOn(mut p: u64[], k: u64[], n: u64, held: bool) -> Result {
+    at = bring(p, PLATE)?
+    s = stringVector()
+    blurSteps(mut s, false, at, 2, at, 2, p[0], p[1], k, n, held)?
+    gpusolve.run("effect", mut s)?
+    return touched(mut p, PLATE)
+}
+
+fn weights(k: u64[]) -> string {
+    s = whole("r", k.len - 1)
+    for i in 0..9 {
+        w = 0
+        if i < k.len { w = k[i] }
+        s = s + " k" + text(i) + "=" + text(w)
+    }
+    return s
+}
+
+const HALF = " r=3 k0=4599301119452119040 k1=4597612269591855104 k2=4591419820104220672 k3=4580160821035794432 k4=0 k5=0 k6=0 k7=0 k8=0"
+
+// A side of the image one level down, as the first cell and the one behind the last:
+// layer.halved.
+fn halfFrom(a: u64) -> u64 { return (a - 3) / 2 - 1 }
+fn halfTo(a: u64) -> u64 { return (a + 2) / 2 + 2 }
+
+// The passes of a blur from one buffer to another, or to the same. Places count pixels, and
+// a `thin` picture has one number for each.
+fn blurSteps(mut s: stringVector, thin: bool, from: u64, fromAt: u64, to: u64, toAt: u64, w: u64, h: u64, k: u64[], n: u64, held: bool) -> Result {
+    if k.len > 9 { return failure("the filter has " + text(k.len) + " weights") }
+    rows = "blurRow "
+    columns = "blurColumn "
+    lanes = 4
+    if thin {
+        rows = "thinRow "
+        columns = "thinColumn "
+        lanes = 1
+    }
+    side = flag("held", held)
+    if n < 2 {
+        gpusolve.room(WORK, w * h * lanes)?
+        push(mut s, rows + text(w * h) + whole("from", from) + whole("to", WORK) + whole("fromAt", fromAt) + " toAt=0" + whole("w", w) + whole("across", w) + " step=1 shift=0" + side + weights(k))
+        push(mut s, columns + text(w * h) + whole("from", WORK) + whole("to", to) + " fromAt=0" + whole("toAt", toAt) + whole("w", w) + whole("h", h) + " step=1 shift=0" + side + weights(k))
+        return success("")
+    }
+    // Two areas of WORK, which take turns. The first pass is the largest.
+    ax = n * 64
+    bx = w + n * 64
+    ay = n * 64
+    by = h + n * 64
+    size = (w + 8) * (halfTo(by) - halfFrom(ay))
+    far = (h + 8) * ((w + n * 64 - 1) / n + 4 - 64)
+    if far > size { size = far }
+    gpusolve.room(WORK, size * 2 * lanes)?
+    here = from
+    at = fromAt
+    cell = 1
+    while cell < n {
+        cx = halfFrom(ax)
+        dx = halfTo(bx)
+        cy = halfFrom(ay)
+        dy = halfTo(by)
+        wide = bx - ax
+        push(mut s, columns + text(wide * (dy - cy)) + whole("from", here) + whole("to", WORK) + whole("fromAt", at) + " toAt=0" + whole("w", wide) + whole("h", by - ay) + " step=2" + signed("shift", i64(cy * 2) - i64(ay)) + side + HALF)
+        push(mut s, rows + text((dx - cx) * (dy - cy)) + whole("from", WORK) + whole("to", WORK) + " fromAt=0" + whole("toAt", size) + whole("w", wide) + whole("across", dx - cx) + " step=2" + signed("shift", i64(cx * 2) - i64(ax)) + side + HALF)
+        here = WORK
+        at = size
+        ax = cx
+        bx = dx
+        ay = cy
+        by = dy
+        cell = cell * 2
+    }
+    // The cells that the way back reads: layer.blurFar.
+    qw = (w + n * 64 - 1) / n + 3 - 63
+    qh = (h + n * 64 - 1) / n + 3 - 63
+    wide = bx - ax
+    push(mut s, columns + text(wide * qh) + whole("from", WORK) + whole("to", WORK) + whole("fromAt", size) + " toAt=0" + whole("w", wide) + whole("h", by - ay) + " step=1" + signed("shift", i64(63) - i64(ay)) + side + weights(k))
+    push(mut s, rows + text(qw * qh) + whole("from", WORK) + whole("to", WORK) + " fromAt=0" + whole("toAt", size) + whole("w", wide) + whole("across", qw) + " step=1" + signed("shift", i64(63) - i64(ax)) + side + weights(k))
+    push(mut s, "widenColumn " + text(qw * h) + whole("from", WORK) + whole("to", WORK) + whole("fromAt", size) + " toAt=0" + whole("w", qw) + whole("n", n) + flag("thin", thin))
+    push(mut s, "widenRow " + text(w * h) + whole("from", WORK) + whole("to", to) + " fromAt=0" + whole("toAt", toAt) + whole("w", qw) + whole("across", w) + whole("n", n) + flag("thin", thin))
+    return success("")
+}
+
+// ---- Effects ----
+
+// The words of one step: the record of an effect, a list of taps or a table.
+fn table(list: u64[]) -> Result {
+    gpusolve.room(TABLE, list.len)?
+    return gpusolve.load(TABLE, list, 0, 0, list.len)
+}
+
+// Run one kernel over all pixels of a plate. `copied` gives it a copy to read from, in COPY.
+fn over(mut p: u64[], list: u64[], copied: bool, kernel: string, more: string) -> bool {
+    r = overAll(mut p, list, copied, kernel, more)
+    if r.ok { return true }
+    return gpusolve.leave("the effect " + kernel, r.error)
+}
+
+fn overAll(mut p: u64[], list: u64[], copied: bool, kernel: string, more: string) -> Result {
+    at = bring(p, PLATE)?
+    if list.len > 0 { table(list)? }
+    s = stringVector()
+    if copied { duplicate(mut s, at, p.len)? }
+    push(mut s, kernel + " " + text(p[0] * p[1]) + whole("p", at) + more)
+    gpusolve.run("effect", mut s)?
+    return touched(mut p, PLATE)
+}
+
+fn duplicate(mut s: stringVector, at: u64, words: u64) -> Result {
+    gpusolve.room(COPY, words)?
+    push(mut s, "copy " + text(words) + " from=" + text(at) + " to=" + text(COPY) + " fromAt=0 toAt=0")
+    return success("")
+}
+
+const RECORD = " r=133"
+const COPIED = " from=131"
+
+// The arguments of a kernel that solve.py made of a loop over one row.
+fn everyRow(p: u64[]) -> string { return " first=0 base=8" + whole("per", p[0]) + whole("size", p[0] * 4) }
+
+fn invert(mut p: u64[]) -> bool {
+    none = array(0)
+    return over(mut p, none, false, "invert", everyRow(p))
+}
+
+fn chroma(mut p: u64[], r: u64[]) -> bool { return over(mut p, r, false, "chroma", RECORD + everyRow(p)) }
+
+fn luma(mut p: u64[], level: f64, tolerance: f64, feather: f64, strength: f64, show: bool) -> bool {
+    none = array(0)
+    return over(mut p, none, false, "luma", real("level", level) + real("tolerance", tolerance) + real("feather", feather) + real("strength", strength) + flag("show", show) + everyRow(p))
+}
+
+fn select(mut p: u64[], s: u64[], mix: f64) -> bool { return over(mut p, s, false, "select", " s=133" + real("mix", mix) + everyRow(p)) }
+
+// `k` holds a matrix by rows, lift, the exponents of the three channels, contrast, what it
+// adds, and saturation.
+fn grade(mut p: u64[], k: u64[], mix: f64) -> bool { return over(mut p, k, false, "grade", " k=133" + real("mix_", mix)) }
+
+fn cube(mut p: u64[], lut: u64[], strength: f64, coded: bool) -> bool { return over(mut p, lut, false, "cube", " lut=133" + real("strength", strength) + flag("coded", coded)) }
+
+// The noise of a frame, of which the plate shows a part.
+fn framed(p: u64[], seed: u64) -> string { return RECORD + whole("seed", seed) + whole("left", p[5]) + whole("top", p[6]) }
+
+fn noise(mut p: u64[], r: u64[], seed: u64) -> bool { return over(mut p, r, false, "noise", framed(p, seed)) }
+
+fn displace(mut p: u64[], r: u64[], seed: u64) -> bool { return over(mut p, r, true, "displace", COPIED + framed(p, seed)) }
+
+fn grain(mut p: u64[], r: u64[], seed: u64) -> bool { return over(mut p, r, false, "grain", framed(p, seed)) }
+
+fn cut(mut p: u64[], r: u64[], cos: f64, sin: f64) -> bool { return over(mut p, r, false, "cut", RECORD + real("cos_", cos) + real("sin_", sin)) }
+
+fn rim(mut p: u64[], r: u64[]) -> bool { return over(mut p, r, false, "rim", RECORD) }
+
+// Taps are three words each, as effect.lineTaps and effect.disc write them.
+fn listed(taps: vector) -> u64[] {
+    list = array(taps.len)
+    for i in 0..taps.len { list[i] = taps[i] }
+    return move list
+}
+
+fn streak(mut p: u64[], taps: vector, clear: bool) -> bool {
+    list = listed(taps)
+    return over(mut p, list, true, "streak", COPIED + " taps=133" + whole("count", taps.len / 3) + flag("clear", clear))
+}
+
+fn project(mut p: u64[], r: u64[], e: u64[], edges: u64, x0: f64, y0: f64, x1: f64, y1: f64) -> bool {
+    list = array(16 + e.len)
+    for i in 0..16 { list[i] = r[i] }
+    for i in 0..e.len { list[16 + i] = e[i] }
+    return over(mut p, list, true, "project", COPIED + RECORD + whole("edges", edges) + real("x0", x0) + real("y0", y0) + real("x1", x1) + real("y1", y1))
+}
+
+// ---- Glow ----
+
+// effect.glowOn. `t` holds eight words for each level, of which this reads where it starts,
+// its width, its height and in word 7 its weight. The pads are those of a level.
+fn glow(mut p: u64[], r: u64[], t: u64[], levels: u64, total: u64, padX: u64, padY: u64, mix: f64, alpha: f64, most: f64, gain: f64) -> bool {
+    done = glowed(mut p, r, t, levels, total, padX, padY, mix, alpha, most, gain)
+    if done.ok { return true }
+    return gpusolve.leave("a glow", done.error)
+}
+
+fn glowed(mut p: u64[], r: u64[], t: u64[], levels: u64, total: u64, padX: u64, padY: u64, mix: f64, alpha: f64, most: f64, gain: f64) -> Result {
+    at = bring(p, PLATE)?
+    gpusolve.room(COPY, total)?
+    gpusolve.room(WORK, p[0] * t[8 + 2])?
+    s = stringVector()
+    push(mut s, "bright " + text(p[0] * p[1]) + whole("p", at) + whole("v", COPY) + " threshold=" + text(r[1]) + " knee=" + text(r[2]))
+    for i in 0..levels {
+        f = i * 8
+        c = f + 8
+        k = 1
+        if i == 0 { k = 2 }
+        // effect.halveLight, rows first.
+        push(mut s, "thinColumn " + text(t[f + 1] * t[c + 2]) + whole("from", COPY) + whole("to", WORK) + whole("fromAt", t[f]) + " toAt=0" + whole("w", t[f + 1]) + whole("h", t[f + 2]) + " step=2" + signed("shift", i64(0) - i64(padY * k)) + " held=0" + HALF)
+        push(mut s, "thinRow " + text(t[c + 1] * t[c + 2]) + whole("from", WORK) + whole("to", COPY) + " fromAt=0" + whole("toAt", t[c]) + whole("w", t[f + 1]) + whole("across", t[c + 1]) + " step=2" + signed("shift", i64(0) - i64(padX * k)) + " held=0" + HALF)
+    }
+    sum = 0.0
+    i = levels
+    while i > 1 {
+        i = i - 1
+        c = i * 8
+        f = c - 8
+        sum = sum + fromBits(t[c + 7])
+        push(mut s, "spread " + text(t[f + 1] * t[f + 2]) + whole("v", COPY) + whole("to", t[f]) + whole("across", t[f + 1]) + whole("at", t[c]) + whole("w", t[c + 1]) + whole("h", t[c + 2])
+            + whole("padX", padX) + whole("padY", padY) + real("weight", sum / (sum + fromBits(t[f + 7]))))
+    }
+    push(mut s, "shine " + text(p[0] * p[1]) + whole("p", at) + whole("v", COPY) + whole("at", t[8]) + whole("w", t[9]) + whole("h", t[10]) + whole("padX", padX * 2) + whole("padY", padY * 2)
+        + real("gain", gain) + " falloff=" + text(r[10]) + real("r", fromBits(r[3]) * alpha) + real("g", fromBits(r[4]) * alpha) + real("b", fromBits(r[5]) * alpha) + real("most", most) + real("mix_", mix))
+    gpusolve.run("effect", mut s)?
+    return touched(mut p, PLATE)
+}
+
+// ---- Matte cleanup and drop shadow ----
+
+const TILE = 16
+const RANGES = 134
+const MORE = 135
+
+fn tilesOf(w: u64) -> u64 { return (w + TILE - 1) / TILE }
+
+// effect.alphaRange of a picture of w by h pixels.
+fn ranges(mut s: stringVector, from: u64, w: u64, h: u64, thin: bool) -> Result {
+    cols = tilesOf(w)
+    rows = tilesOf(h)
+    gpusolve.room(RANGES, cols * rows * 4)?
+    push(mut s, "tiles " + text(cols * rows) + whole("p", from) + whole("own", RANGES) + flag("thin", thin) + whole("cols", cols))
+    push(mut s, "ranges " + text(cols * rows) + whole("own", RANGES) + whole("cols", cols) + whole("rows", rows))
+    return success("")
+}
+
+fn choking(taps: vector, inner: u64, grow: bool, part: f64, thin: bool) -> string {
+    return whole("own", RANGES) + whole("taps", TABLE) + whole("count", taps.len / 3) + whole("inner", inner) + flag("grow", grow) + real("part", part) + flag("thin", thin)
+}
+
+// effect.choked. `inner` of the taps belong to the smaller of the two radii.
+fn choke(mut p: u64[], taps: vector, inner: u64, grow: bool, part: f64) -> bool {
+    r = choked(mut p, taps, inner, grow, part)
+    if r.ok { return true }
+    return gpusolve.leave("the cleanup of a matte", r.error)
+}
+
+fn choked(mut p: u64[], taps: vector, inner: u64, grow: bool, part: f64) -> Result {
+    at = bring(p, PLATE)?
+    list = listed(taps)
+    table(list)?
+    s = stringVector()
+    duplicate(mut s, at, p.len)?
+    ranges(mut s, COPY, p[0], p[1], false)?
+    push(mut s, "choke " + text(p[0] * p[1]) + whole("p", at) + COPIED + choking(taps, inner, grow, part, false))
+    gpusolve.run("effect", mut s)?
+    return touched(mut p, PLATE)
+}
+
+// effect.feathers. The third word of a tap is its weight.
+fn feather(mut p: u64[], taps: u64[], amount: f64, protection: f64) -> bool {
+    r = feathered(mut p, taps, amount, protection)
+    if r.ok { return true }
+    return gpusolve.leave("the cleanup of a matte", r.error)
+}
+
+fn feathered(mut p: u64[], taps: u64[], amount: f64, protection: f64) -> Result {
+    at = bring(p, PLATE)?
+    table(taps)?
+    s = stringVector()
+    duplicate(mut s, at, p.len)?
+    ranges(mut s, COPY, p[0], p[1], false)?
+    push(mut s, "feather " + text(p[0] * p[1]) + whole("p", at) + COPIED + whole("own", RANGES) + whole("taps", TABLE) + whole("count", taps.len / 3) + real("amount", amount) + real("protection", protection))
+    gpusolve.run("effect", mut s)?
+    return touched(mut p, PLATE)
+}
+
+// effect.shadowed. The shadow is a picture of alpha with `pad` more pixels on each side. It
+// spreads by the taps, blurs by the weights `k` over cells of n pixels, and moves by (dx, dy).
+fn shadow(mut p: u64[], r: u64[], pad: u64, taps: vector, inner: u64, part: f64, k: u64[], n: u64) -> bool {
+    done = shaded(mut p, r, pad, taps, inner, part, k, n)
+    if done.ok { return true }
+    return gpusolve.leave("a drop shadow", done.error)
+}
+
+fn shaded(mut p: u64[], r: u64[], pad: u64, taps: vector, inner: u64, part: f64, k: u64[], n: u64) -> Result {
+    at = bring(p, PLATE)?
+    w = p[0] + 2 * pad
+    h = p[1] + 2 * pad
+    here = COPY
+    gpusolve.room(COPY, 8 + w * h)?
+    head = array(2)
+    head[0] = w
+    head[1] = h
+    gpusolve.load(COPY, head, 0, 0, 2)?
+    s = stringVector()
+    push(mut s, "veil " + text(w * h) + whole("p", at) + whole("to", COPY) + whole("pad", pad))
+    if taps.len > 0 {
+        gpusolve.room(MORE, 8 + w * h)?
+        list = listed(taps)
+        table(list)?
+        ranges(mut s, COPY, w, h, true)?
+        push(mut s, "copy " + text(8 + w * h) + " from=" + text(COPY) + " to=" + text(MORE) + " fromAt=0 toAt=0")
+        push(mut s, "choke " + text(w * h) + whole("p", MORE) + COPIED + choking(taps, inner, true, part, true))
+        here = MORE
+    }
+    if k.len > 0 { blurSteps(mut s, true, here, 8, here, 8, w, h, k, n, false)? }
+    // Pixel (x, y) of the plate reads the shadow at (x - left, y - top).
+    left = f64(pad) - fromBits(r[3])
+    top = f64(pad) - fromBits(r[4])
+    push(mut s, "under " + text(p[0] * p[1]) + whole("p", at) + whole("shade", here) + whole("w", w) + whole("h", h) + signed("left", i64(num.floor(left))) + signed("top", i64(num.floor(top)))
+        + real("fx", left - num.floor(left)) + real("fy", top - num.floor(top)) + " r=" + text(r[5]) + " g=" + text(r[6]) + " b=" + text(r[7]) + " alpha=" + text(r[8]) + flag("only", r[9] != 0))
+    gpusolve.run("effect", mut s)?
+    return touched(mut p, PLATE)
+}
+
+// ---- Light wrap ----
+
+const LIGHT = 136
+const MASS = 137
+const WRAP_TILE = 32
+
+// effect.wrapped. `m` goes from the pixels of the plate to those of the backdrop. The filters
+// `wide` and `near` have `reach` + 1 weights.
+fn wrap(mut p: u64[], back: u64[], m: shape.Affine, wide: u64[], near: u64[], reach: u64, strength: f64, slope: f64, lighten: bool, show: bool) -> bool {
+    r = wrapped(mut p, back, m, wide, near, reach, strength, slope, lighten, show)
+    if r.ok { return true }
+    return gpusolve.leave("a light wrap", r.error)
+}
+
+fn wrapped(mut p: u64[], back: u64[], m: shape.Affine, wide: u64[], near: u64[], reach: u64, strength: f64, slope: f64, lighten: bool, show: bool) -> Result {
+    at = bring(p, PLATE)?
+    behind = bring(back, OTHER)?
+    n = p[0] * p[1]
+    cols = (p[0] + WRAP_TILE - 1) / WRAP_TILE
+    rows = (p[1] + WRAP_TILE - 1) / WRAP_TILE
+    far = (reach + WRAP_TILE - 1) / WRAP_TILE
+    list = array(2 * reach + 2)
+    for i in 0..reach + 1 {
+        list[i] = wide[i]
+        list[reach + 1 + i] = near[i]
+    }
+    table(list)?
+    gpusolve.room(RANGES, cols * rows * 3)?
+    gpusolve.room(LIGHT, n * 8)?
+    gpusolve.room(MASS, n * 2)?
+    size = whole("cols", cols) + whole("rows", rows)
+    pictures = whole("p", at) + whole("light", LIGHT) + whole("mass", MASS) + whole("own", RANGES) + whole("k", TABLE) + whole("reach", reach) + size
+    s = stringVector()
+    push(mut s, "wrapTiles " + text(cols * rows) + whole("p", at) + whole("own", RANGES) + whole("cols", cols))
+    push(mut s, "wrapOpen " + text(cols * rows) + whole("own", RANGES) + size + whole("far", far))
+    push(mut s, "wrapDonors " + text(n) + whole("p", at) + whole("back", behind) + whole("light", LIGHT) + real("ma", m.a) + real("mb", m.b) + real("mc", m.c) + real("md", m.d) + real("me", m.e) + real("mf", m.f))
+    push(mut s, "wrapRow " + text(n) + pictures + whole("far", far))
+    push(mut s, "wrapOver " + text(n) + pictures + real("strength", strength) + real("slope", slope) + flag("lighten", lighten) + flag("show", show))
+    gpusolve.run("effect", mut s)?
+    return touched(mut p, PLATE)
+}
+
+// ---- Pictures of a transition ----
+
+// transition.picture: a plate in a box of w by h pixels, with 4 x 4 samples in each pixel.
+fn picture(mut c: u64[], p: u64[], x: f64, y: f64, w: f64, h: f64, alpha: f64) -> bool {
+    r = shown(mut c, p, x, y, w, h, alpha)
+    if r.ok { return true }
+    return gpusolve.leave("a picture", r.error)
+}
+
+fn shown(mut c: u64[], p: u64[], x: f64, y: f64, w: f64, h: f64, alpha: f64) -> Result {
+    // The conversions send negatives to 0.
+    x0 = u64(num.min(x, f64(c[0])))
+    y0 = u64(num.min(y, f64(c[1])))
+    x1 = u64(num.min(num.ceil(x + w), f64(c[0])))
+    y1 = u64(num.min(num.ceil(y + h), f64(c[1])))
+    if x0 >= x1 || y0 >= y1 { return success("") }
+    to = bring(c, CANVAS)?
+    from = bring(p, PLATE)?
+    s = stringVector()
+    push(mut s, "picture " + text((x1 - x0) * (y1 - y0)) + whole("c", to) + whole("p", from) + whole("x0", x0) + whole("y0", y0) + whole("across", x1 - x0)
+        + real("left", (f64(x0) - x) / w) + real("top", (f64(y0) - y) / h) + real("w", 1.0 / w) + real("h", 1.0 / h) + real("alpha", alpha))
+    gpusolve.run("effect", mut s)?
+    return touched(mut c, CANVAS)
+}

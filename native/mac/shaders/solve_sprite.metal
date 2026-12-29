@@ -1,6 +1,6 @@
 // Made by solve.py from solve_core.metal, solve_sprite_core.metal and the
 // packages below. Do not edit: change those and run it again.
-// from da6c3cd3ac50a4e90f44c6f1a22465f4f2341d24: color fluid num particle random solve stage stagepaint vec
+// from 4435f6df0d2475d46fc7bee45b4c9664a63e62b0: color fluid num particle random solve stage stagepaint vec
 // What every solver on the GPU shares: numbers, vectors, sums over all cells and
 // prefix sums. solve.py puts the kernels that it makes from the packages behind it.
 #include <metal_stdlib>

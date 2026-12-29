@@ -278,11 +278,11 @@ class Solve(Translator):
         known = {s[1][1] for s in before if s[0] == 'set' and s[1][0] == 'name'}
         while inner and inner[-1][0] == 'set' and inner[-1][1][0] == 'name' and inner[-1][1][1] in known and inner[-1][1][1] not in spec.reduce:
             n, v = inner[-1][1][1], inner[-1][2]
-            if v[:2] != ('bin', '+') or v[2][:2] != ('name', n) or v[3][:2] != ('num', '1'):
+            if v[:2] != ('bin', '+') or v[2][:2] != ('name', n) or v[3][0] != 'num':
                 break
             if any(low[:2] != ('num', '0') for _, low, _ in ranges):
                 raise SystemExit(f'{where}: {n} counts passes that do not start at 0')
-            head.append(('set', name(n), ('bin', '+', name(n), name('index_'), 0), 0))
+            head.append(('set', name(n), ('bin', '+', name(n), name('index_') if v[3][1] == '1' else ('bin', '*', name('index_'), v[3], 0), 0), 0))
             inner.pop()
         if any(s[0] == 'return' for s in statements(inner)):
             raise SystemExit(f'{where}: the loop returns from the function')
