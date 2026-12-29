@@ -1,0 +1,933 @@
+// `rolls` renders a long film in pieces that can be resumed, joins them under one score
+// and compares a print with one that was approved. Ported from Bloodshot's
+// tools/rolls.blood and rolls_media.blood.
+//
+//   velashot rolls shoot plan.json parts [--at 0 60]
+//   velashot rolls finish plan.json parts mix.wav movie.mp4
+//   velashot rolls inspect movie.mp4 approved.mp4
+//   velashot rolls picture shot.rgb.mov out [--native]
+//   velashot rolls join [--host-bt709] film.mp4 mix.wav out/1080p.mp4
+//
+// A plan names the film as a program beside it, and each piece is rendered by a run of
+// that program. `velashot build FILM` prints where it puts one.
+import capture
+import commands
+import commandsmedia
+import decimal
+import host
+import linalg
+import mediafolder
+import net
+import num
+import projectdoc
+import videoin
+
+// ---- Words ----
+
+fn usageOf(mode: string) -> string {
+    if mode == "shoot" { return "usage: velashot rolls shoot [-h] [--at AT [AT ...]] plan parts\n" }
+    if mode == "finish" { return "usage: velashot rolls finish [-h] plan parts score movie\n" }
+    if mode == "inspect" { return "usage: velashot rolls inspect [-h] movie reference\n" }
+    if mode == "picture" { return "usage: velashot rolls picture [-h] [--native] source folder\n" }
+    if mode == "join" { return "usage: velashot rolls join [-h] [--host-bt709] dest score pictures [pictures ...]\n" }
+    return "usage: velashot rolls [-h] {inspect,shoot,finish,picture,join} ...\n"
+}
+
+fn joined(folder: string, name: string) -> string {
+    if commands.starts(name, "/") { return name }
+    if commands.ends(folder, "/") { return folder + name }
+    return folder + "/" + name
+}
+
+fn parentOf(path: string) -> string {
+    folder = commands.folderOf(path)
+    if folder == "" { return "." }
+    return folder
+}
+
+fn digits(n: u64, size: u64) -> string {
+    s = text(n)
+    while s.len < size { s = "0" + s }
+    return s
+}
+
+// The path with another ending. A dot at the start of a name is no ending.
+fn withEnding(path: string, ending: string) -> string {
+    name = commands.baseName(path)
+    dot = commands.findLast(name, ".")
+    if dot == 0 || dot >= name.len { return path + ending }
+    return commands.cut(path, 0, path.len - name.len + dot) + ending
+}
+
+// top / bottom to the nearest whole number, and to the even one of two as near.
+fn halves(top: u64, bottom: u64) -> u64 {
+    q = top / bottom
+    rest = top % bottom
+    if rest * 2 > bottom || (rest * 2 == bottom && q % 2 == 1) { return q + 1 }
+    return q
+}
+
+fn hashOf(path: string) -> Result {
+    if !host.exists(path) { return failure(path + ": not found") }
+    data = host.read(path)
+    return success(host.sha256(data))
+}
+
+fn isDigest(s: string) -> bool {
+    if s.len != 64 { return false }
+    for i in 0..64 { if !((s[i] >= '0' && s[i] <= '9') || (s[i] >= 'a' && s[i] <= 'f')) { return false } }
+    return true
+}
+
+// ---- Pictures ----
+
+fn tags() -> string {
+    return "-color_range\ntv\n-color_primaries\nbt709\n-color_trc\nbt709\n-colorspace\nbt709\n-movflags\n+faststart+write_colr"
+}
+
+fn wants(v: string, path: string, name: string, wanted: string, loose: bool) -> Result<bool> {
+    got = commandsmedia.said(v, name)
+    if got == wanted || (loose && (got == "" || got == "unknown")) { return success(true) }
+    if got == "" { got = "unspecified" }
+    return failure(path + ": expected " + name + "=" + wanted + ", got " + got)
+}
+
+// The stream of a delivery picture: H.264 with the tags of Rec. 709, from time zero.
+fn picture709(path: string, untagged: bool) -> Result {
+    v = commandsmedia.stream(path, "v:0")?
+    wants(v, path, "codec_name", "h264", false)?
+    wants(v, path, "pix_fmt", "yuv420p", false)?
+    wants(v, path, "start_pts", "0", false)?
+    wants(v, path, "color_range", "tv", false)?
+    wants(v, path, "color_space", "bt709", false)?
+    wants(v, path, "color_transfer", "bt709", untagged)?
+    wants(v, path, "color_primaries", "bt709", untagged)?
+    return success(v)
+}
+
+fn framesOf(v: string, path: string) -> Result<u64> {
+    n = commands.whole(commandsmedia.said(v, "nb_frames"))
+    if n.ok { return n }
+    if commandsmedia.said(v, "nb_frames") == "" { return failure(path + ": missing nb_frames") }
+    return failure(path + ": invalid nb_frames")
+}
+
+fn rateOf(v: string, path: string) -> Result<linalg.Ratio> {
+    if commandsmedia.said(v, "avg_frame_rate") == "" { return failure(path + ": missing avg_frame_rate") }
+    return commandsmedia.ratio(v, "avg_frame_rate")
+}
+
+fn sameRate(a: linalg.Ratio, b: linalg.Ratio) -> bool { return a.top == b.top && a.bottom == b.bottom }
+
+// The arguments that develop a negative at the heights `one` and, unless it is 0, `two`.
+fn developer(source: string, folder: string, width: u64, one: u64, two: u64, native: bool) -> string {
+    c = "-nostdin\n-v\nerror\n-y\n-i\n" + source
+    for i in 0..2 {
+        h = one
+        if i == 1 { h = two }
+        if h == 0 { continue }
+        level = "4.2"
+        rate = "44M"
+        room = "56M"
+        if h > 1080 || (native && width > 1920) {
+            level = "5.2"
+            rate = "154M"
+            room = "200M"
+        }
+        c = c + "\n-map\n0:v:0\n-an\n-map_metadata\n-1\n-vf\nscale=-2:" + text(h) + ":in_range=pc:out_range=tv:out_color_matrix=bt709:flags=lanczos+accurate_rnd+full_chroma_int,format=yuv420p,setsar=1,setparams=range=tv:color_primaries=bt709:color_trc=bt709:colorspace=bt709"
+        c = c + "\n-c:v\nlibx264\n-profile:v\nhigh\n-level:v\n" + level + "\n-preset\nslow\n-threads\n6\n-crf\n12\n-g\n120\n-refs\n4\n-maxrate\n" + rate + "\n-bufsize\n" + room
+        c = c + "\n-x264-params\naq-mode=3:aq-strength=1.06:deblock=-1,-1:colorprim=bt709:transfer=bt709:colormatrix=bt709\n-video_track_timescale\n60000\n" + tags() + "\n" + joined(folder, text(h) + "p.mp4")
+    }
+    return c
+}
+
+// SHA-256 of the arguments with a zero byte after each.
+fn hashArgs(list: string) -> string {
+    data = commands.letters(list + "\n")
+    for i in 0..data.len { if data[i] == '\n' { data[i] = 0 } }
+    return host.sha256(data)
+}
+
+fn digestOf(width: u64, height: u64) -> string { return hashArgs(developer("in", "out", width, height, 0, true)) }
+
+// Develop a lossless RGB negative into pictures for delivery.
+fn develop(source: string, folder: string, native: bool) -> Result<bool> {
+    v = commandsmedia.stream(source, "v:0")?
+    width = commandsmedia.count(v, "width", 0)
+    height = commandsmedia.count(v, "height", 0)
+    fps = rateOf(v, source)?
+    shaped = (height == 1080 || height == 2160) && i64(9) * width == i64(16) * height
+    if commandsmedia.said(v, "pix_fmt") != "gbrp" || fps.top > i64(60) * fps.bottom || !(native || shaped) {
+        return failure("expected a lossless RGB negative at up to 60 fps (1080p or 2160p unless native)")
+    }
+    one = u64(height)
+    two = 0
+    if !native {
+        one = 1080
+        if height == 2160 { two = 2160 }
+    }
+    temp = commandsmedia.scratch(folder, "tmp-develop")?
+    done = developed(source, temp, folder, commandsmedia.said(v, "nb_frames"), u64(width), one, two, native)
+    commandsmedia.sweep(temp)
+    return done
+}
+
+fn developed(source: string, temp: string, folder: string, frames: string, width: u64, one: u64, two: u64, native: bool) -> Result<bool> {
+    commandsmedia.ask("ffmpeg\n" + developer(source, temp, width, one, two, native))?
+    for i in 0..2 {
+        h = one
+        if i == 1 { h = two }
+        if h == 0 { continue }
+        part = temp + "/" + text(h) + "p.mp4"
+        made = picture709(part, false)?
+        if commandsmedia.said(made, "nb_frames") != frames || commandsmedia.count(made, "height", 0) != i64(h) { return failure(part + ": incomplete picture") }
+    }
+    for i in 0..2 {
+        h = one
+        if i == 1 { h = two }
+        if h > 0 { moved(temp + "/" + text(h) + "p.mp4", joined(folder, text(h) + "p.mp4"))? }
+    }
+    return success(true)
+}
+
+fn moved(from: string, to: string) -> Result<bool> {
+    if !host.rename(from, to) { return failure("cannot write " + to) }
+    return success(true)
+}
+
+// Whether a picture starts with a keyframe and shows `n` frames, one after another on the
+// clock of its rate.
+fn timing(path: string, width: u64, height: u64, fps: linalg.Ratio, n: u64) -> Result<bool> {
+    v = picture709(path, false)?
+    rate = rateOf(v, path)?
+    count = framesOf(v, path)?
+    if commandsmedia.count(v, "width", 0) != i64(width) || commandsmedia.count(v, "height", 0) != i64(height) || count != n || !sameRate(rate, fps) {
+        return failure(path + ": wrong delivery size or duration")
+    }
+    bad = path + ": broken handoff or timestamp"
+    said = commandsmedia.ask("ffprobe\n-v\nerror\n-select_streams\nv:0\n-show_entries\npacket=pts,duration,flags\n-of\ncsv=p=0\n" + path)?
+    tick = commandsmedia.ratio(v, "time_base")?
+    step = linalg.ratioReciprocal(linalg.ratioProduct(fps, tick)?)?
+    rows = stringVector()
+    commands.lines(said, mut rows)
+    times = vector()
+    for row in rows {
+        if commands.trim(row) == "" { continue }
+        cells = stringVector()
+        commands.split(row, ",", mut cells)
+        if cells.len < 3 { return failure(bad) }
+        at = commands.signed(cells[0])
+        long = commands.signed(cells[1])
+        if !at.ok || !long.ok { return failure(bad) }
+        if at.value < 0 || long.value != step.top { return failure(bad) }
+        if times.len == 0 && !commands.starts(cells[2], "K") { return failure(bad) }
+        push(mut times, u64(at.value))
+    }
+    if times.len != n || (n > 0 && step.bottom != 1) { return failure(bad) }
+    sort(mut times)
+    for i in 0..n { if times[i] != i * u64(step.top) { return failure(bad) } }
+    return success(true)
+}
+
+// ---- Join ----
+
+// Put pictures one after another under a score, without encoding them again.
+fn join(dest: string, score: string, pictures: stringVector, untagged: bool) -> Result<bool> {
+    if pictures.len == 0 { return failure("no pictures supplied") }
+    clips = stringVector()
+    for p in pictures { push(mut clips, picture709(p, untagged)?) }
+    fps = rateOf(clips[0], pictures[0])?
+    names = stringVector()
+    commands.words("width height time_base avg_frame_rate extradata_hash", mut names)
+    frames = 0
+    held = i64(0)
+    for i in 0..pictures.len {
+        for name in names {
+            got = commandsmedia.said(clips[i], name)
+            if got == "" || got != commandsmedia.said(clips[0], name) { return failure(pictures[i] + ": incompatible picture (" + name + ")") }
+        }
+        frames = frames + framesOf(clips[i], pictures[i])?
+        b = commandsmedia.count(clips[i], "has_b_frames", 0)
+        if b > held { held = b }
+    }
+    a = commandsmedia.stream(score, "a:0")?
+    if commandsmedia.said(a, "channels") != "2" || commandsmedia.said(a, "sample_rate") != "48000" || commandsmedia.said(a, "time_base") != "1/48000" || !commands.starts(commandsmedia.said(a, "codec_name"), "pcm_") {
+        return failure("expected a stereo 48 kHz PCM score")
+    }
+    samples = commandsmedia.count(a, "duration_ts", 0)
+    apart = samples * fps.top - i64(frames) * 48000 * fps.bottom
+    if apart < 0 { apart = i64(0) - apart }
+    if samples <= 0 || apart > fps.top { return failure("sound and picture lengths disagree: " + text(samples) + " samples, " + text(frames) + " frames at " + linalg.ratioText(fps) + " fps") }
+    temp = commandsmedia.scratch(parentOf(dest), "tmp-join")?
+    done = muxed(dest, score, pictures, clips, untagged, temp, fps, frames, samples, held)
+    commandsmedia.sweep(temp)
+    return done
+}
+
+fn muxed(dest: string, score: string, pictures: stringVector, clips: stringVector, untagged: bool, temp: string, fps: linalg.Ratio, frames: u64, samples: i64, held: i64) -> Result<bool> {
+    list = ""
+    at = 0
+    last = 0
+    for i in 0..pictures.len {
+        // The list takes plain names only, so each picture gets a link with one.
+        commandsmedia.ask("ln\n-s\n" + commandsmedia.resolved(pictures[i])? + "\n" + temp + "/" + text(i) + ".mp4")?
+        at = at + framesOf(clips[i], pictures[i])?
+        end = halves(at * 1000000 * u64(fps.bottom), u64(fps.top))
+        list = list + "file " + text(i) + ".mp4\nduration " + text((end - last) / 1000000) + "." + digits((end - last) % 1000000, 6) + "\n"
+        last = end
+    }
+    data = commands.letters(list)
+    host.tryWrite(temp + "/parts", data)?
+    tick = commandsmedia.ratio(clips[0], "time_base")?
+    step = linalg.ratioReciprocal(linalg.ratioProduct(fps, tick)?)?
+    filters = stringVector()
+    if untagged { push(mut filters, "h264_metadata=colour_primaries=1:transfer_characteristics=1:matrix_coefficients=1:video_full_range_flag=0") }
+    if step.bottom == 1 { push(mut filters, "setts=pts=PTS-STARTPTS:dts=(N-" + text(held) + ")*" + text(step.top) + ":duration=" + text(step.top)) }
+    movie = temp + "/mux.mp4"
+    c = "ffmpeg\n-nostdin\n-v\nerror\n-y\n-f\nconcat\n-auto_convert\n0\n-i\n" + temp + "/parts\n-i\n" + score + "\n-map\n0:v:0\n-map\n1:a:0\n-map_metadata\n-1\n-c:v\ncopy"
+    if filters.len > 0 { c = c + "\n-bsf:v\n" + joinText(filters, ",") }
+    n = text(samples)
+    c = c + "\n-c:a\naac_at\n-b:a\n320k\n-bsf:a\nsetts=pts=STARTPTS+N*1024:dts=STARTDTS+N*1024:duration='max(0,min(1024," + n + "-STARTPTS-N*1024))',noise=drop='gte(pts," + n + ")'"
+    commandsmedia.ask(c + "\n-movie_timescale\n48000\n" + tags() + "\n" + movie)?
+    v = picture709(movie, false)?
+    rate = rateOf(v, movie)?
+    if framesOf(v, movie)? != frames || !sameRate(rate, fps) { return failure("merged picture changed cadence") }
+    a = commandsmedia.stream(movie, "a:0")?
+    long = linalg.ratioProduct(linalg.ratioWhole(commandsmedia.count(a, "duration_ts", -1)), commandsmedia.ratio(a, "time_base")?)?
+    wanted = linalg.ratio(samples, 48000)?
+    if commandsmedia.said(a, "start_pts") != "0" || !sameRate(long, wanted) { return failure("merged audio changed start or duration") }
+    return moved(movie, dest)
+}
+
+// ---- Inspect ----
+
+// The rows, as first and end, in which a picture lost the detail of its reference.
+// `height` is that of the full picture.
+fn lostRows(got: u8[], wanted: u8[], w: u64, h: u64, height: u64, least: u64, mut out: vector) {
+    inside = false
+    from = 0
+    for y in 0..h + 1 {
+        lost = false
+        if y < h { lost = flattened(got, wanted, y * w * 3, w) }
+        if lost && !inside {
+            inside = true
+            from = y
+        }
+        if !lost && inside {
+            inside = false
+            if y - from >= least {
+                push(mut out, halves(from * height, h))
+                push(mut out, halves(y * height, h))
+            }
+        }
+    }
+}
+
+fn flattened(got: u8[], wanted: u8[], at: u64, w: u64) -> bool {
+    contrast = 0
+    original = 0
+    apart = 0
+    for c in 0..3 {
+        low = 255
+        high = 0
+        lowR = 255
+        highR = 0
+        for x in 0..w {
+            a = u64(got[at + x * 3 + c])
+            b = u64(wanted[at + x * 3 + c])
+            if a < low { low = a }
+            if a > high { high = a }
+            if b < lowR { lowR = b }
+            if b > highR { highR = b }
+            if a > b { apart = apart + a - b } else { apart = apart + b - a }
+        }
+        if high - low > contrast { contrast = high - low }
+        if highR - lowR > original { original = highR - lowR }
+    }
+    return original > 70 && contrast * 4 < original && apart > 9 * w * 3
+}
+
+fn small(movie: u64, ns: u64, w: u64, h: u64) -> u8[] {
+    facts = videoin.words(movie)
+    bgra = videoin.bgra(movie, ns)
+    rgb = heap(facts[0] * facts[1] * 3)
+    for i in 0..facts[0] * facts[1] {
+        rgb[3 * i] = bgra[4 * i + 2]
+        rgb[3 * i + 1] = bgra[4 * i + 1]
+        rgb[3 * i + 2] = bgra[4 * i]
+    }
+    return capture.resized(rgb, facts[0], facts[1], w, h)
+}
+
+// Compare a movie with an approved one, frame by frame. True when a frame is suspect.
+fn inspect(movie: string, reference: string, mut out: stringVector) -> Result<bool> {
+    a = picture709(movie, false)?
+    b = picture709(reference, false)?
+    n = framesOf(a, movie)?
+    fps = rateOf(a, movie)?
+    width = u64(commandsmedia.count(a, "width", 0))
+    height = u64(commandsmedia.count(a, "height", 0))
+    wide = u64(commandsmedia.count(b, "width", 0))
+    tall = u64(commandsmedia.count(b, "height", 0))
+    if n == 0 || fps.top <= 0 || width * tall != height * wide { return failure("inspection needs the same aperture") }
+    timing(movie, width, height, fps, n)?
+    timing(reference, wide, tall, fps, n)?
+    most = width
+    if height > most { most = height }
+    scale = num.min(1.0, num.min(f64(tall) / f64(height), 400.0 / f64(most)))
+    w = u64(num.max(1.0, commands.even(f64(width) * scale)))
+    h = u64(num.max(1.0, commands.even(f64(height) * scale)))
+    least = u64(num.max(3.0, commands.even(f64(h) * 0.015)))
+    one = videoin.open(movie)?
+    two = videoin.open(reference)?
+    first = videoin.starts(one.movie)
+    second = videoin.starts(two.movie)
+    if first.len != n || second.len != n { return failure("unexpected inspection duration") }
+    hits = stringVector()
+    for i in 0..n {
+        got = small(one.movie, first[i], w, h)
+        wanted = small(two.movie, second[i], w, h)
+        rows = vector()
+        lostRows(got, wanted, w, h, height, least, mut rows)
+        if rows.len == 0 { continue }
+        list = stringVector()
+        for k in 0..rows.len / 2 { push(mut list, "[" + text(rows[2 * k]) + ", " + text(rows[2 * k + 1]) + "]") }
+        push(mut hits, "{\"frame\": " + text(i) + ", \"rows\": [" + joinText(list, ", ") + "]}")
+    }
+    videoin.close(one.movie)
+    videoin.close(two.movie)
+    push(mut out, "{\"frames\": " + text(n) + ", \"raster\": [" + text(width) + ", " + text(height) + "], \"suspect\": [" + joinText(hits, ", ") + "]}\n")
+    return success(hits.len > 0)
+}
+
+// ---- Plan ----
+// A plan is a node of packages/projectdoc in the document `d`. `cuts` gets first, end and
+// the node of each cut.
+
+struct Plan {
+    root: u64
+    first: u64
+    width: u64
+    height: u64
+    fps: u64
+    // 0 when the plan names none.
+    crf: u64
+}
+
+// A whole number of a field between two limits, or `other` when the field is missing.
+fn ranged(d: vector, v: u64, name: string, low: i64, high: i64, other: u64, wrong: string) -> Result<u64> {
+    k = projectdoc.get(d, v, name)
+    if projectdoc.isNothing(k) && !projectdoc.has(d, v, name) { return success(other) }
+    if !projectdoc.isInt(d, k) { return failure(wrong) }
+    n = projectdoc.whole(d, k, low - 1)
+    if n < low || n > high { return failure(wrong) }
+    return success(u64(n))
+}
+
+fn plain(d: vector, v: u64, name: string) -> i64 {
+    k = projectdoc.get(d, v, name)
+    if !projectdoc.isInt(d, k) { return i64(0) - 1 }
+    return projectdoc.whole(d, k, i64(0) - 1)
+}
+
+fn parsePlan(d: vector, root: u64, mut cuts: vector) -> Result<Plan> {
+    if !projectdoc.isMap(d, root) { return failure("invalid raster or clock") }
+    frames = plain(d, root, "frames")
+    width = plain(d, root, "width")
+    height = plain(d, root, "height")
+    fps = plain(d, root, "fps")
+    samples = plain(d, root, "samples")
+    if frames <= 0 || width <= 0 || height <= 0 || fps <= 0 || samples <= 0 { return failure("invalid raster or clock") }
+    first = i64(0)
+    if projectdoc.has(d, root, "first") { first = plain(d, root, "first") }
+    turn = projectdoc.get(d, root, "degrees")
+    angle = projectdoc.number(d, turn, 0.0 - 1.0)
+    if first < 0 || fps > 60 || width % 2 != 0 || height % 2 != 0 || samples > 16 || !projectdoc.isNumber(d, turn) || !(angle >= 0.0 && angle <= 360.0) {
+        return failure("unsupported clock or shutter")
+    }
+    ranged(d, root, "scale", 1, 2, 1, "scale must be 1 or 2")?
+    crf = ranged(d, root, "print_crf", 1, 51, 0, "expected a print CRF in 1..51")?
+    if projectdoc.getText(d, root, "film") == "" { return failure("missing film") }
+    assets = projectdoc.get(d, root, "assets")
+    if !projectdoc.has(d, root, "assets") { return failure("missing assets") }
+    if !projectdoc.isList(d, assets) { return failure("assets must be a list") }
+    for i in 0..projectdoc.count(d, assets) { if !projectdoc.isText(d, projectdoc.item(d, assets, i)) { return failure("assets must be strings") } }
+    list = projectdoc.get(d, root, "cuts")
+    if !projectdoc.isList(d, list) { return failure("missing cuts") }
+    start = first
+    for i in 0..projectdoc.count(d, list) {
+        cut = projectdoc.item(d, list, i)
+        end = i64(0) - 1
+        if projectdoc.isMap(d, cut) { end = plain(d, cut, "end") }
+        if end <= start { return failure("bad interval [" + text(start) + "," + text(end) + ")") }
+        for k in 0..projectdoc.count(d, cut) {
+            if !commands.listed("end env film samples", projectdoc.keyOf(d, cut, k)) { return failure("unexpected cut argument") }
+        }
+        ranged(d, cut, "samples", 1, 16, 1, "cut shutter must be in 1..16")?
+        if projectdoc.has(d, cut, "env") {
+            env = projectdoc.get(d, cut, "env")
+            if !projectdoc.isMap(d, env) { return failure("cut environment values must be strings") }
+            for k in 0..projectdoc.count(d, env) { if !projectdoc.isText(d, projectdoc.valueOf(d, env, k)) { return failure("cut environment values must be strings") } }
+        }
+        if projectdoc.has(d, cut, "film") && projectdoc.getText(d, cut, "film") == "" { return failure("invalid pickup executable") }
+        push(mut cuts, u64(start))
+        push(mut cuts, u64(end))
+        push(mut cuts, cut)
+        start = end
+    }
+    if start != first + frames { return failure("plan does not cover delivery") }
+    return success(Plan(root, u64(first), u64(width), u64(height), u64(fps), crf))
+}
+
+fn filmOf(d: vector, p: Plan, cut: u64) -> string {
+    return projectdoc.textOr(d, cut, "film", projectdoc.getText(d, p.root, "film"))
+}
+
+// Hashes of a file, or of every file below a folder, by their names in the plan.
+fn hashed(folder: string, name: string, mut d: vector, mut pairs: vector) -> Result<bool> {
+    path = joined(folder, name)
+    if host.exists(path) {
+        if commands.baseName(name) != ".DS_Store" { projectdoc.addText(mut d, mut pairs, name, hashOf(path)?) }
+        return success(true)
+    }
+    f = mediafolder.open(commandsmedia.resolved(path)?)?
+    names = stringVector()
+    read = mediafolder.names(f, mut names)
+    mediafolder.close(f)
+    if !read.ok { return failure(path + ": " + read.error) }
+    if names.len == 0 { return failure("empty source " + path) }
+    for n in names {
+        below = path + "/" + n
+        if host.exists(below) || !emptyFolder(below) { hashed(folder, commands.cut(name + "/", 0, name.len + slash(name)) + n, mut d, mut pairs)? }
+    }
+    return success(true)
+}
+
+// 0 for a name that ends with a slash.
+fn slash(name: string) -> u64 {
+    if commands.ends(name, "/") { return 0 }
+    return 1
+}
+
+fn emptyFolder(path: string) -> bool {
+    f = mediafolder.open(path)
+    if !f.ok { return false }
+    names = stringVector()
+    read = mediafolder.names(f.value, mut names)
+    mediafolder.close(f.value)
+    return read.ok && names.len == 0
+}
+
+// What a piece depends on, as the node whose text names its recipe.
+fn sceneOf(folder: string, mut d: vector, p: Plan, film: string) -> Result<u64> {
+    sources = vector()
+    hashed(folder, film, mut d, mut sources)?
+    assets = projectdoc.get(d, p.root, "assets")
+    for i in 0..projectdoc.count(d, assets) { hashed(folder, projectdoc.textOf(d, projectdoc.item(d, assets, i)), mut d, mut sources)? }
+    raster = vector()
+    push(mut raster, projectdoc.int(mut d, i64(p.width)))
+    push(mut raster, projectdoc.int(mut d, i64(p.height)))
+    e = vector()
+    projectdoc.addFrom(mut d, mut e, p.root, "degrees")
+    projectdoc.addText(mut d, mut e, "developer", digestOf(p.width, p.height))
+    projectdoc.addFrom(mut d, mut e, p.root, "fps")
+    if p.crf > 0 { projectdoc.addFrom(mut d, mut e, p.root, "print_crf") }
+    size = projectdoc.listed(mut d, raster)
+    projectdoc.add(mut d, mut e, "raster", size)
+    projectdoc.addFrom(mut d, mut e, p.root, "samples")
+    if projectdoc.has(d, p.root, "scale") { projectdoc.addFrom(mut d, mut e, p.root, "scale") }
+    all = projectdoc.made(mut d, sources)
+    projectdoc.add(mut d, mut e, "sources", all)
+    return success(projectdoc.made(mut d, e))
+}
+
+fn shotOf(mut d: vector, first: u64, cut: u64) -> u64 {
+    e = vector()
+    projectdoc.addFrom(mut d, mut e, cut, "end")
+    if projectdoc.has(d, cut, "env") { projectdoc.addFrom(mut d, mut e, cut, "env") } else {
+        none = projectdoc.emptyMap(mut d)
+        projectdoc.add(mut d, mut e, "env", none)
+    }
+    if projectdoc.has(d, cut, "film") { projectdoc.addFrom(mut d, mut e, cut, "film") }
+    projectdoc.addInt(mut d, mut e, "first", i64(first))
+    if projectdoc.has(d, cut, "samples") { projectdoc.addFrom(mut d, mut e, cut, "samples") }
+    return projectdoc.made(mut d, e)
+}
+
+// SHA-256 of [scene, shot] as sorted JSON without spaces.
+fn identity(mut d: vector, scene: u64, shot: u64) -> Result {
+    both = vector()
+    push(mut both, scene)
+    push(mut both, shot)
+    list = projectdoc.listed(mut d, both)
+    return success(projectdoc.sha256(projectdoc.canonical(d, list)?))
+}
+
+// ---- Pieces ----
+
+fn rollName(parts: string, first: u64, end: u64) -> string { return joined(parts, "f" + digits(first, 6) + "-" + digits(end, 6)) }
+
+fn formatOf(p: Plan) -> string {
+    if p.crf > 0 { return "bgra" }
+    return "rgb24"
+}
+
+// The receipt of a piece that is finished and unchanged.
+fn verified(parts: string, mut d: vector, p: Plan, scene: u64, first: u64, end: u64, cut: u64) -> Result<u64> {
+    base = rollName(parts, first, end)
+    video = base + ".mp4"
+    if !host.exists(base + ".json") { return failure(base + ".json: not found") }
+    words = readFile(base + ".json")?
+    receipt = projectdoc.parse(mut d, words)
+    if !receipt.ok { return failure(base + ".json: invalid JSON") }
+    r = receipt.value
+    shot = shotOf(mut d, first, cut)
+    if projectdoc.getText(d, r, "recipe") != identity(mut d, scene, shot)? || !projectdoc.equal(d, projectdoc.get(d, r, "shot"), shot) { return failure(video + ": different scene or settings") }
+    if projectdoc.getText(d, r, "sha256") != hashOf(video)? { return failure(video + ": bytes changed during transfer") }
+    hashes = projectdoc.get(d, r, "exposures")
+    ok = projectdoc.textOr(d, r, "pixel_format", "rgb24") == formatOf(p) && projectdoc.isList(d, hashes) && projectdoc.count(d, hashes) == end - first
+    if ok { for i in 0..end - first { if !isDigest(projectdoc.textOf(d, projectdoc.item(d, hashes, i))) { ok = false } } }
+    if !ok { return failure(video + ": incomplete " + formatOf(p) + " exposure record") }
+    timing(video, p.width, p.height, linalg.ratioWhole(i64(p.fps)), end - first)?
+    return success(r)
+}
+
+// The hashes that a film prints with --frame-hashes.
+fn cameraHashes(log: string, first: u64, end: u64, mut out: stringVector) -> Result<bool> {
+    rows = stringVector()
+    commands.lines(log, mut rows)
+    for row in rows {
+        if !commands.starts(row, "frame-sha256 ") { continue }
+        w = stringVector()
+        commands.words(row, mut w)
+        if w.len != 3 { return failure("invalid BGRA hash") }
+        if w[1] != text(first + out.len) { return failure("skipped or repeated frame number") }
+        mark = w[2]
+        if mark == "repeat" {
+            if out.len == 0 { return failure("cannot repeat before first exposure") }
+            mark = out[out.len - 1]
+        }
+        if !isDigest(mark) { return failure("invalid BGRA hash") }
+        push(mut out, mark)
+    }
+    if out.len != end - first { return failure("incomplete camera exposure log") }
+    return success(true)
+}
+
+// The hashes of the frames of a lossless negative.
+fn negativeHashes(path: string, n: u64, mut out: stringVector) -> Result<bool> {
+    said = commandsmedia.ffmpeg("-i\n" + path + "\n-map\n0:v:0\n-pix_fmt\nrgb24\n-fps_mode\npassthrough\n-f\nframehash\n-")?
+    rows = stringVector()
+    commands.lines(said, mut rows)
+    for row in rows {
+        if commands.trim(row) == "" || commands.starts(row, "#") { continue }
+        cells = stringVector()
+        commands.split(row, ",", mut cells)
+        ok = cells.len == 6
+        if ok { ok = commands.trim(cells[0]) == "0" && commands.trim(cells[1]) == text(out.len) && commands.trim(cells[2]) == text(out.len) && commands.trim(cells[3]) == "1" }
+        if !ok { return failure("wrong exposure clock") }
+        push(mut out, commands.trim(cells[5]))
+    }
+    if out.len != n { return failure("incomplete camera negative") }
+    return success(true)
+}
+
+// The command line of a piece. It sees only the settings that the plan names and those
+// that a program cannot do without.
+fn exposure(folder: string, d: vector, p: Plan, first: u64, end: u64, cut: u64, dest: string) -> Result {
+    c = "env\n-i\n-C\n" + folder
+    keys = stringVector()
+    commands.words("PATH HOME TMPDIR LANG", mut keys)
+    for k in keys { if host.setting(k) != "" { c = c + "\n" + k + "=" + host.setting(k) } }
+    env = projectdoc.get(d, cut, "env")
+    if projectdoc.isMap(d, env) {
+        for i in 0..projectdoc.count(d, env) {
+            pair = projectdoc.keyOf(d, env, i) + "=" + projectdoc.textOf(d, projectdoc.valueOf(d, env, i))
+            if commands.find(pair, "\n", 0) < pair.len { return failure("a cut environment value cannot hold a line feed") }
+            c = c + "\n" + pair
+        }
+    }
+    degrees = projectdoc.get(d, p.root, "degrees")
+    angle = decimal.write(projectdoc.number(d, degrees, 0.0))
+    if projectdoc.isInt(d, degrees) { angle = text(projectdoc.whole(d, degrees, 0)) }
+    // Films here call upstream's --shutter-samples --samples.
+    c = c + "\n" + joined(folder, filmOf(d, p, cut)) + "\n--no-audio\n--size\n" + text(p.width) + "x" + text(p.height) + "\n--scale\n" + text(projectdoc.getInt(d, p.root, "scale", 1)) + "\n--fps\n" + text(p.fps)
+    c = c + "\n--samples\n" + text(projectdoc.getInt(d, cut, "samples", projectdoc.getInt(d, p.root, "samples", 1))) + "\n--shutter-deg\n" + angle + "\n--from\nf" + text(first) + "\n--to\nf" + text(end)
+    if p.crf > 0 { return success(c + "\n--frame-hashes\n--preset\nprint\n--crf\n" + text(p.crf) + "\n--render\n" + dest) }
+    return success(c + "\n--backend\nffmpeg\n--render\n" + dest)
+}
+
+fn tail(s: string, most: u64) -> string {
+    if s.len <= most { return s }
+    at = s.len - most
+    while at < s.len && (s[at] & 0xC0) == 0x80 { at = at + 1 }
+    return commands.after(s, at)
+}
+
+fn seconds(ns: u64) -> f64 { return commands.even(f64(ns) / 1000000.0) / 1000.0 }
+
+fn shoot(folder: string, mut d: vector, p: Plan, scene: u64, first: u64, end: u64, cut: u64, parts: string) -> Result<bool> {
+    base = rollName(parts, first, end)
+    if host.exists(base + ".json") && host.exists(base + ".mp4") {
+        verified(parts, mut d, p, scene, first, end, cut)?
+        print("verified cached roll " + base + ".mp4")
+        return success(true)
+    }
+    print("exposing [" + text(first) + "," + text(end) + ")")
+    temp = commandsmedia.scratch(parts, "tmp-shoot")?
+    done = exposed(folder, mut d, p, scene, first, end, cut, base, temp)
+    commandsmedia.sweep(temp)
+    return done
+}
+
+fn exposed(folder: string, mut d: vector, p: Plan, scene: u64, first: u64, end: u64, cut: u64, base: string, temp: string) -> Result<bool> {
+    began = net.now()
+    interval = "[" + text(first) + "," + text(end) + ")"
+    marks = stringVector()
+    part = temp + "/roll.mp4"
+    rendered = began
+    if p.crf > 0 {
+        // The film tells its hashes on standard error, which goes to a file here.
+        c = exposure(folder, d, p, first, end, cut, part)?
+        code = host.run("sh\n-c\nlog=$1; shift; exec \"$@\" 2> \"$log\"\nrolls\n" + temp + "/log\n" + c)
+        log = readFile(temp + "/log")?
+        if code != 0 { return failure("failed to print " + interval + ": " + tail(log, 2400)) }
+        rendered = net.now()
+        cameraHashes(log, first, end, mut marks)?
+    } else {
+        negative = temp + "/roll.rgb.mov"
+        code = host.run(exposure(folder, d, p, first, end, cut, negative)?)
+        if code != 0 { return failure("the film ended with status " + text(code) + " in " + interval) }
+        rendered = net.now()
+        negativeHashes(negative, end - first, mut marks)?
+        develop(negative, temp, true)?
+        part = temp + "/" + text(p.height) + "p.mp4"
+    }
+    timing(part, p.width, p.height, linalg.ratioWhole(i64(p.fps)), end - first)?
+    shot = shotOf(mut d, first, cut)
+    e = vector()
+    projectdoc.addText(mut d, mut e, "recipe", identity(mut d, scene, shot)?)
+    projectdoc.add(mut d, mut e, "shot", shot)
+    projectdoc.addText(mut d, mut e, "sha256", hashOf(part)?)
+    list = vector()
+    for m in marks { push(mut list, projectdoc.words(mut d, m)) }
+    all = projectdoc.listed(mut d, list)
+    projectdoc.add(mut d, mut e, "exposures", all)
+    projectdoc.addText(mut d, mut e, "pixel_format", formatOf(p))
+    projectdoc.addText(mut d, mut e, "system", "Darwin")
+    projectdoc.addText(mut d, mut e, "arch", commands.trim(commandsmedia.ask("uname\n-m")?))
+    took = seconds((rendered - began) * 1000000)
+    a = projectdoc.real(mut d, took)
+    projectdoc.add(mut d, mut e, "render_seconds", a)
+    b = projectdoc.real(mut d, seconds((net.now() - began) * 1000000))
+    projectdoc.add(mut d, mut e, "total_seconds", b)
+    receipt = projectdoc.made(mut d, e)
+    note(temp + "/receipt.json", d, receipt)?
+    moved(part, base + ".mp4")?
+    moved(temp + "/receipt.json", base + ".json")?
+    print("accepted " + base + ".mp4 " + decimal.write(took) + " seconds")
+    return success(true)
+}
+
+fn note(path: string, d: vector, v: u64) -> Result<bool> {
+    data = commands.letters(projectdoc.pretty(d, v)? + "\n")
+    host.tryWrite(path, data)?
+    return success(true)
+}
+
+// Check every piece, join them under the score and write what went into the movie.
+fn finish(mut d: vector, p: Plan, cuts: vector, scenes: vector, parts: string, score: string, movie: string) -> Result<bool> {
+    receipts = vector()
+    pictures = stringVector()
+    total = 0
+    for i in 0..cuts.len / 3 {
+        first = cuts[3 * i]
+        end = cuts[3 * i + 1]
+        push(mut receipts, verified(parts, mut d, p, scenes[i], first, end, cuts[3 * i + 2])?)
+        push(mut pictures, rollName(parts, first, end) + ".mp4")
+        total = total + end - first
+    }
+    temp = commandsmedia.scratch(parentOf(movie), "tmp-finish")?
+    done = conformed(mut d, p, receipts, pictures, total, score, movie, temp)
+    commandsmedia.sweep(temp)
+    if !done.ok { return done }
+    print("conformed " + text(total) + " pictures, " + text(pictures.len) + " rolls and one score: " + movie)
+    return done
+}
+
+fn conformed(mut d: vector, p: Plan, receipts: vector, pictures: stringVector, total: u64, score: string, movie: string, temp: string) -> Result<bool> {
+    master = temp + "/master.mp4"
+    join(master, score, pictures, false)?
+    timing(master, p.width, p.height, linalg.ratioWhole(i64(p.fps)), total)?
+    e = vector()
+    projectdoc.addText(mut d, mut e, "sha256", hashOf(master)?)
+    projectdoc.addInt(mut d, mut e, "frames", i64(total))
+    projectdoc.addInt(mut d, mut e, "fps", i64(p.fps))
+    projectdoc.addText(mut d, mut e, "score", hashOf(score)?)
+    rolls = vector()
+    for r in receipts { push(mut rolls, projectdoc.without(mut d, r, "exposures")) }
+    all = projectdoc.listed(mut d, rolls)
+    projectdoc.add(mut d, mut e, "rolls", all)
+    whole = projectdoc.made(mut d, e)
+    note(temp + "/master.json", d, whole)?
+    moved(master, movie)?
+    return moved(temp + "/master.json", withEnding(movie, ".json"))
+}
+
+// ---- The command ----
+
+struct Request {
+    help: bool
+    flag: bool
+    // Whether --at came.
+    picked: bool
+}
+
+fn negative(s: string) -> bool {
+    if s.len < 2 { return false }
+    return s[0] == '-' && ((s[1] >= '0' && s[1] <= '9') || s[1] == '.')
+}
+
+fn startOf(raw: string) -> Result<u64> {
+    n = commands.signed(raw)
+    if !n.ok { return failure("argument --at: invalid int value: '" + raw + "'") }
+    if n.value < 0 { return failure("argument --at: expected a non-negative int value: '" + raw + "'") }
+    return success(u64(n.value))
+}
+
+fn parse(mode: string, args: stringVector, mut free: stringVector, mut at: vector) -> Result<Request> {
+    if !commands.listed("inspect picture join finish shoot", mode) { return failure("invalid choice: '" + mode + "'") }
+    r = Request(false, false, false)
+    for a in args {
+        if a == "--" { break }
+        if a == "-h" || a == "--help" {
+            r.help = true
+            return success(r)
+        }
+    }
+    flag = ""
+    if mode == "picture" { flag = "--native" }
+    if mode == "join" { flag = "--host-bt709" }
+    open = true
+    i = 0
+    while i < args.len {
+        a = args[i]
+        i = i + 1
+        if open && a == "--" { open = false }
+        else if open && flag != "" && a == flag { r.flag = true }
+        else if open && mode == "shoot" && a == "--at" {
+            r.picked = true
+            clear(mut at)
+            while i < args.len {
+                if commands.starts(args[i], "-") && !negative(args[i]) { break }
+                push(mut at, startOf(args[i])?)
+                i = i + 1
+            }
+            if at.len == 0 { return failure("argument --at: expected at least one argument") }
+        }
+        else if open && mode == "shoot" && commands.starts(a, "--at=") {
+            r.picked = true
+            clear(mut at)
+            push(mut at, startOf(commands.after(a, 5))?)
+        }
+        else if open && commands.starts(a, "-") { return failure("unrecognized argument: " + a) }
+        else { push(mut free, a) }
+    }
+    if mode == "inspect" && free.len != 2 { return failure("expected movie and reference") }
+    if mode == "picture" && free.len != 2 { return failure("expected source and folder") }
+    if mode == "join" && free.len < 3 { return failure("expected dest, score and at least one picture") }
+    if mode == "finish" && free.len != 4 { return failure("expected plan, parts, score and movie") }
+    if mode == "shoot" && free.len != 2 { return failure("expected plan and parts") }
+    return success(r)
+}
+
+// Shoot or finish. The pieces are rendered in the order that --at gives.
+fn planned(mode: string, free: stringVector, picked: bool, at: vector) -> Result<bool> {
+    if !host.exists(free[0]) { return failure(free[0] + ": not found") }
+    path = commandsmedia.resolved(free[0])?
+    folder = parentOf(path)
+    d = vector()
+    projectdoc.begin(mut d)
+    root = projectdoc.parse(mut d, readFile(path)?)
+    if !root.ok { return failure(path + ": invalid JSON") }
+    cuts = vector()
+    p = parsePlan(d, root.value, mut cuts)?
+    n = cuts.len / 3
+    films = stringVector()
+    known = vector()
+    scenes = vector()
+    for i in 0..n {
+        film = filmOf(d, p, cuts[3 * i + 2])
+        found = ~0
+        for k in 0..films.len { if films[k] == film { found = k } }
+        if found == ~0 {
+            found = films.len
+            push(mut films, film)
+            push(mut known, sceneOf(folder, mut d, p, film)?)
+        }
+        push(mut scenes, known[found])
+    }
+    if mode == "finish" { return finish(mut d, p, cuts, scenes, free[1], free[2], free[3]) }
+    order = vector()
+    if picked {
+        for start in at {
+            found = ~0
+            for i in 0..n { if cuts[3 * i] == start { found = i } }
+            for k in order { if k == found { found = ~0 } }
+            if found == ~0 { return failure("select unique roll starts") }
+            push(mut order, found)
+        }
+    } else { for i in 0..n { push(mut order, i) } }
+    host.makeDir(free[1])
+    parts = commandsmedia.resolved(free[1])?
+    for i in order { shoot(folder, mut d, p, scenes[i], cuts[3 * i], cuts[3 * i + 1], cuts[3 * i + 2], parts)? }
+    return success(false)
+}
+
+// Status 2 for wrong arguments. Any other error ends with 2 in picture and join and with
+// 1 elsewhere, and so does a suspect frame.
+fn run(args: stringVector, mut out: stringVector, mut err: stringVector) -> u64 {
+    if args.len == 0 {
+        push(mut err, usageOf(""))
+        return 2
+    }
+    mode = args[0]
+    if mode == "-h" || mode == "--help" {
+        push(mut out, usageOf(""))
+        return 0
+    }
+    rest = stringVector()
+    commands.rest(args, 1, mut rest)
+    free = stringVector()
+    at = vector()
+    parsed = parse(mode, rest, mut free, mut at)
+    if !parsed.ok {
+        push(mut err, usageOf(mode) + "rolls: error: " + parsed.error + "\n")
+        return 2
+    }
+    r = parsed.value
+    if r.help {
+        push(mut out, usageOf(mode))
+        return 0
+    }
+    code = 1
+    if mode == "picture" || mode == "join" { code = 2 }
+    done = work(mode, r, free, at, mut out)
+    if !done.ok {
+        push(mut err, "rolls: " + done.error + "\n")
+        return code
+    }
+    if done.value && mode == "inspect" { return 1 }
+    return 0
+}
+
+fn work(mode: string, r: Request, free: stringVector, at: vector, mut out: stringVector) -> Result<bool> {
+    if mode == "inspect" { return inspect(free[0], free[1], mut out) }
+    if mode == "picture" { return develop(free[0], free[1], r.flag) }
+    if mode == "join" {
+        pictures = stringVector()
+        commands.rest(free, 2, mut pictures)
+        return join(free[0], free[1], pictures, r.flag)
+    }
+    return planned(mode, free, r.picked, at)
+}

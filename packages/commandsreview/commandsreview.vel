@@ -1,0 +1,788 @@
+// `review` looks at finished movies and pictures without the film that made them.
+// Ported from Bloodshot's tools/review.blood, review_core.blood, review_media.blood and
+// review_modes.blood.
+//
+//   velashot lab a.mp4 b.mp4 split.mp4 before after
+//   velashot diff a.png b.png --out difference.png
+//   velashot diff film.mp4@f34 old.mp4@f34 --out difference.png --json
+//   velashot review film.mp4 --around f120 --span 8 --out sheet.png
+//   velashot review film.mp4 --compare old.mp4 --around 1.5s --out sheet.png
+//
+// The modes for project files, --frames, --changes, --seam and @markers, need a program
+// that renders a project. There is none yet, and the command says so.
+import canvas
+import commands
+import commandsmedia
+import commandsreviewdiff
+import commandssheet
+import capturepng
+import decimal
+import font
+import host
+import linalg
+import mediafolder
+import num
+import videoin
+import wav
+
+const GAP = 4
+const BAR = 40
+const FACE = "/System/Library/Fonts/SFNSMono.ttf"
+const NO_PROJECT = "project files need `velashot project`, which is not ported to Vela yet, see docs/port/commands.md"
+
+// An error that starts with a tab is about the arguments: it prints as it is and the
+// status is 2.
+fn wrong(s: string) -> Result { return failure("\t" + s) }
+
+fn helpOf(command: string) -> string {
+    if command == "lab" { return "usage: velashot lab [-h] a b out [left_label] [right_label]\n\n1080p60 split screen with A's audio.\n" }
+    if command == "diff" {
+        s = "usage: velashot diff [-h] [--roi x,y,w,h] [--depth {native,8}] [--threshold N] [--max-edge N] --out OUT [--json] a b\n\n"
+        s = s + "Each input is a PNG or movie@fN (zero-based presentation frame).\nRGB panels: A | B | 4x absolute difference, including transparent RGB.\n"
+        return s + "Alpha is compared separately (missing = opaque). bbox is [left, top, right, bottom].\n"
+    }
+    if command == "review" {
+        s = "usage: velashot review [-h] [--compare OTHER] (--around POSITION | --frames N,N,... | --changes | --seam) [--crop X,Y,W,H] [--align-marker] [--span SPAN] [--step N] --out OUT [--json] input\n\n"
+        return s + "Inspect a cut or selected project frames. Audio peaks are max absolute amplitude (full scale = 1).\n"
+    }
+    s = "usage: velashot review [-h] {lab,diff,review} ...\n\nReview rendered media with ffmpeg and ffprobe, independently of a film build.\n"
+    return s + "  lab     1080p60 split screen with A's audio\n  diff    compare equal-size PNGs or movie frames\n  review  inspect a cut or compare project edits\n"
+}
+
+// ---- Paths ----
+
+// Without empty parts and single dots. Links and `..` stay.
+fn tidy(path: string) -> string {
+    parts = stringVector()
+    commands.split(path, "/", mut parts)
+    kept = stringVector()
+    for p in parts { if p != "" && p != "." { push(mut kept, p) } }
+    if commands.starts(path, "/") { return "/" + joinText(kept, "/") }
+    if kept.len == 0 { return "." }
+    return joinText(kept, "/")
+}
+
+fn absolute(path: string) -> Result {
+    if commands.starts(path, "/") { return success(tidy(path)) }
+    return success(tidy(commandsmedia.resolved(".")? + "/" + path))
+}
+
+fn endingOf(path: string) -> string {
+    name = commands.baseName(path)
+    dot = commands.findLast(name, ".")
+    if dot == 0 || dot >= name.len { return "" }
+    return commands.lower(commands.after(name, dot))
+}
+
+fn inputPath(s: string) -> Result {
+    p = absolute(s)?
+    if !host.exists(p) { return wrong("missing input: " + p) }
+    return success(p)
+}
+
+fn sameFile(a: string, b: string) -> bool {
+    one = commandsmedia.resolved(a)
+    two = commandsmedia.resolved(b)
+    if !one.ok || !two.ok { return false }
+    x = mediafolder.infoOf(one.value)
+    y = mediafolder.infoOf(two.value)
+    if !x.ok || !y.ok { return false }
+    p = x.value
+    q = y.value
+    return p.device == q.device && p.number == q.number
+}
+
+// Check where the output goes and give its whole path. Its folder is made.
+fn outputPath(raw: string, ending: string, inputs: stringVector) -> Result {
+    out = absolute(raw)?
+    ok = endingOf(out) == ending
+    there = mediafolder.infoOf(out)
+    if ok && there.ok {
+        info = there.value
+        ok = info.kind == mediafolder.Kind.File
+    }
+    if !ok { return failure("expected a regular " + ending + " output path") }
+    if there.ok { for p in inputs { if sameFile(p, out) { return failure("output must differ from inputs") } } }
+    host.makeDir(commands.folderOf(out))
+    return success(out)
+}
+
+// ---- Arguments ----
+
+// Digits only, at most `most` of them.
+fn digits(s: string, most: u64) -> Result<u64> {
+    if s.len == 0 || s.len > most { return failure("not a number") }
+    for i in 0..s.len { if s[i] < '0' || s[i] > '9' { return failure("not a number") } }
+    return commands.whole(s)
+}
+
+fn region(s: string, option: string) -> Result<commandsreviewdiff.Region> {
+    parts = stringVector()
+    commands.split(s, ",", mut parts)
+    n = vector()
+    for p in parts {
+        d = digits(p, 5)
+        if d.ok { push(mut n, d.value) }
+    }
+    if parts.len != 4 || n.len != 4 { return failure("\texpected " + option + " x,y,w,h in pixels") }
+    return success(commandsreviewdiff.Region(n[0], n[1], n[2], n[3]))
+}
+
+// f34, as 34.
+fn frameOnly(s: string) -> Result<u64> {
+    if s.len < 2 { return failure("not a frame") }
+    if s[0] != 'f' && s[0] != 'F' { return failure("not a frame") }
+    return digits(commands.after(s, 1), 9)
+}
+
+enum Where { None, Frame, Marker, Time }
+
+struct Position {
+    kind: Where
+    frame: u64
+    words: string
+}
+
+fn position(s: string) -> Result<Position> {
+    cut = 0
+    if commands.ends(s, "ms") { cut = 2 } else if commands.ends(s, "s") { cut = 1 }
+    if cut > 0 && s.len > cut {
+        body = commands.cut(s, 0, s.len - cut)
+        dot = commands.find(body, ".", 0)
+        a = digits(commands.cut(body, 0, dot), 9)
+        ok = a.ok
+        if ok && dot < body.len {
+            b = digits(commands.after(body, dot + 1), 9)
+            ok = b.ok
+        }
+        if ok { return success(Position(Where.Time, 0, s)) }
+    }
+    if commands.starts(s, "@") && s.len > 1 { return success(Position(Where.Marker, 0, s)) }
+    n = frameOnly(s)
+    if n.ok { return success(Position(Where.Frame, n.value, s)) }
+    return failure("\texpected f34, @marker, 1.5s or 250ms")
+}
+
+fn frameList(s: string, mut out: vector) -> Result<bool> {
+    parts = stringVector()
+    commands.split(s, ",", mut parts)
+    if parts.len > 121 { return failure("\tat most 121 frames per sheet") }
+    for p in parts {
+        body = p
+        if commands.starts(p, "f") || commands.starts(p, "F") { body = commands.after(p, 1) }
+        n = digits(body, 9)
+        if !n.ok { return failure("\texpected zero-based frame numbers such as 25,90,125 or f25,f90") }
+        push(mut out, n.value)
+    }
+    return success(true)
+}
+
+// Sorts words into `free`, options into `names` with their `values`. Options in `flags`
+// take none. Gives true when help is asked for.
+fn sorted(args: stringVector, from: u64, takes: string, flags: string, mut free: stringVector, mut names: stringVector, mut values: stringVector) -> Result<bool> {
+    open = true
+    i = from
+    while i < args.len {
+        a = args[i]
+        i = i + 1
+        if !open || a == "-" || !commands.starts(a, "-") {
+            push(mut free, a)
+            continue
+        }
+        if a == "--" {
+            open = false
+            continue
+        }
+        name = a
+        given = false
+        eq = commands.find(a, "=", 0)
+        if commands.starts(a, "--") && eq < a.len {
+            name = commands.cut(a, 0, eq)
+            given = true
+        }
+        if name == "-h" || commands.listed("--help " + flags, name) {
+            if given { return failure("\t" + name + ": ignored explicit argument '" + commands.after(a, eq + 1) + "'") }
+            if name == "-h" || name == "--help" { return success(true) }
+            push(mut names, name)
+            push(mut values, "")
+        } else if commands.listed(takes, name) {
+            value = ""
+            if given { value = commands.after(a, eq + 1) } else {
+                if i >= args.len { return failure("\t" + name + ": expected one argument") }
+                value = args[i]
+                i = i + 1
+            }
+            checked(name, value)?
+            push(mut names, name)
+            push(mut values, value)
+        } else { return failure("\tunrecognized arguments: " + a) }
+    }
+    return success(false)
+}
+
+// Refuse a wrong value where it stands, before a later one is looked at.
+fn checked(name: string, value: string) -> Result<bool> {
+    if name == "--roi" || name == "--crop" { region(value, name)? }
+    if name == "--depth" && value != "native" && value != "8" { return failure("\t--depth: choose native or 8") }
+    if name == "--around" { position(value)? }
+    if name == "--frames" {
+        list = vector()
+        frameList(value, mut list)?
+    }
+    if commands.listed("--threshold --max-edge --span --step", name) {
+        n = commands.signed(value)
+        if !n.ok { return failure("\t" + name + ": invalid int value: '" + value + "'") }
+    }
+    return success(true)
+}
+
+// The last value of an option, or `other`.
+fn valueOf(names: stringVector, values: stringVector, name: string, other: string) -> string {
+    v = other
+    for i in 0..names.len { if names[i] == name { v = values[i] } }
+    return v
+}
+
+fn numberOf(names: stringVector, values: stringVector, name: string, other: i64) -> i64 {
+    n = commands.signed(valueOf(names, values, name, ""))
+    if !n.ok { return other }
+    return n.value
+}
+
+// ---- Lab ----
+
+struct Span {
+    start: linalg.Ratio
+    long: linalg.Ratio
+}
+
+fn spanOf(path: string) -> Result<Span> {
+    bad = "missing video or unknown video duration: " + path
+    v = commandsmedia.stream(path, "V:0")
+    if !v.ok {
+        if commands.ends(v.error, "missing V:0 stream") { return failure(bad) }
+        return failure(v.error)
+    }
+    long = commandsmedia.count(v.value, "duration_ts", 0)
+    if long <= 0 { return failure(bad) }
+    tick = commandsmedia.ratio(v.value, "time_base")?
+    start = linalg.ratioProduct(linalg.ratioWhole(commandsmedia.count(v.value, "start_pts", 0)), tick)?
+    return success(Span(start, linalg.ratioProduct(linalg.ratioWhole(long), tick)?))
+}
+
+fn fit(w: u64, h: u64) -> string {
+    size = text(w) + ":" + text(h)
+    return "scale=" + size + ":force_original_aspect_ratio=decrease:force_divisible_by=2:reset_sar=1,pad=" + size + ":(ow-iw)/2:(oh-ih)/2"
+}
+
+// Two movies side by side at 1080p60, for as long as both last, with the sound of the
+// first one.
+fn lab(a: string, b: string, leftLabel: string, rightLabel: string, dest: string, work: string) -> Result<bool> {
+    one = spanOf(a)?
+    two = spanOf(b)?
+    long = linalg.ratioMin(one.long, two.long)
+    frames = linalg.ratioFloor(linalg.ratioSum(linalg.ratioProduct(long, linalg.ratioWhole(60))?, linalg.ratio(1, 2)?)?)
+    if frames < 1 { frames = i64(1) }
+    face = font.open(FACE)
+    strip = heap(1920 * 64 * 3)
+    for i in 0..2 {
+        word = leftLabel
+        if i == 1 { word = rightLabel }
+        if word == "" { word = slice("AB", i, i + 1)? }
+        made = commandssheet.label(face, word, 960, 64, 28)
+        commandssheet.paste(mut strip, 1920, 960 * i, 0, made, 960)
+    }
+    raw = work + "/labels.raw"
+    host.tryWrite(raw, strip)?
+    panel = "setpts=PTS-STARTPTS,fps=60:eof_action=pass," + fit(960, 1016) + ",format=yuv420p"
+    graph = "[0:V:0]" + panel + "[l];[1:V:0]" + panel + "[r];[l][r]hstack=shortest=1,pad=1920:1080:0:64[base];[base][2:v]overlay=0:0[v]"
+    c = "-abort_on\nempty_output_stream\n-copyts\n-i\n" + a + "\n-i\n" + b + "\n-f\nrawvideo\n-pixel_format\nrgb24\n-video_size\n1920x64\n-framerate\n60\n-i\n" + raw
+    c = c + "\n-filter_complex\n" + graph + "\n-map\n[v]\n-map\n0:a:0?\n-af\nasetpts=PTS-(" + linalg.ratioText(one.start) + ")/TB,atrim=start=0\n-t\n" + commands.fixed(f64(frames) / 60.0, 9)
+    commandsmedia.ffmpeg(c + "\n-c:v\nlibx264\n-preset\nveryfast\n-crf\n15\n-pix_fmt\nyuv420p\n-c:a\naac\n-b:a\n192k\n-movflags\n+faststart\n" + dest)?
+    return success(true)
+}
+
+// ---- Times of a movie ----
+
+// The start of each picture on the clock of the file, and the end of the last one.
+// `clock` is its ticks in a second as a ratio.
+fn ticks(path: string, movie: u64, clock: linalg.Ratio) -> Result<Blob> {
+    v = commandsmedia.stream(path, "V:0")?
+    first = commandsmedia.count(v, "start_pts", 0)
+    at = videoin.starts(movie)
+    s = videoin.source(movie)
+    if at.len == 0 { return failure("incomplete video or missing timestamps") }
+    out = heap((at.len + 1) * 8)
+    last = 0
+    for i in 0..at.len + 1 {
+        ns = s.durationNs
+        if i < at.len { ns = at[i] }
+        t = first + i64(commands.even(f64(ns - at[0]) / 1000000000.0 * f64(clock.top) / f64(clock.bottom)))
+        if i > 0 && t <= i64(last) { return failure("missing or non-increasing video timestamps") }
+        last = u64(t)
+        for k in 0..8 { out[8 * i + k] = (last >> (8 * k)) & 255 }
+    }
+    return success(freeze(out))
+}
+
+fn tickAt(all: u8[], i: u64) -> i64 {
+    v = 0
+    for k in 0..8 { v = v | u64(all[8 * i + k]) << (8 * k) }
+    return i64(v)
+}
+
+fn clockOf(path: string) -> Result<linalg.Ratio> {
+    v = commandsmedia.stream(path, "V:0")
+    if !v.ok {
+        if commands.ends(v.error, "missing V:0 stream") { return failure("missing video: " + path) }
+        return failure(v.error)
+    }
+    return linalg.ratioReciprocal(commandsmedia.ratio(v.value, "time_base")?)
+}
+
+fn secondsAt(tick: i64, clock: linalg.Ratio) -> f64 { return f64(tick * clock.bottom) / f64(clock.top) }
+
+// The frame that shows at a time such as 1.5s, for a movie with a steady rate.
+fn frameAt(path: string, words: string, all: u8[], clock: linalg.Ratio) -> Result<u64> {
+    n = all.len / 8 - 1
+    step = tickAt(all, 1) - tickAt(all, 0)
+    for i in 1..n {
+        if tickAt(all, i + 1) - tickAt(all, i) != step { return failure(path + ": seconds require a verified CFR movie; use --around fN for VFR") }
+    }
+    places = 0
+    body = commands.cut(words, 0, words.len - 1)
+    if commands.ends(words, "ms") {
+        places = 3
+        body = commands.cut(words, 0, words.len - 2)
+    }
+    dot = commands.find(body, ".", 0)
+    if dot < body.len {
+        places = places + body.len - dot - 1
+        body = commands.cut(body, 0, dot) + commands.after(body, dot + 1)
+    }
+    bottom = i64(1)
+    for i in 0..places { bottom = bottom * 10 }
+    seconds = linalg.ratio(commands.signed(body)?, bottom)?
+    rate = linalg.ratioProduct(clock, linalg.ratio(1, step)?)?
+    found = u64(linalg.ratioFloor(linalg.ratioSum(linalg.ratioProduct(seconds, rate)?, linalg.ratio(1, 2)?)?))
+    if found >= n { return failure(path + ": f" + text(found) + " is beyond the last frame (f" + text(n - 1) + ")") }
+    return success(found)
+}
+
+// The loudest sample of each picture from `first` to `stop`. No numbers for a movie
+// without sound.
+fn peaks(path: string, all: u8[], first: u64, stop: u64, clock: linalg.Ratio, work: string, mut out: vector) -> Result<bool> {
+    a = commandsmedia.stream(path, "a:0")
+    if !a.ok {
+        if commands.ends(a.error, "missing a:0 stream") { return success(false) }
+        return failure(a.error)
+    }
+    rate = commandsmedia.count(a.value, "sample_rate", 0)
+    ch = commandsmedia.count(a.value, "channels", 0)
+    if rate <= 0 || ch <= 0 { return failure("invalid audio sample rate or channel count") }
+    bounds = vector()
+    for i in first..stop + 1 {
+        t = linalg.ratioProduct(linalg.ratioWhole(tickAt(all, i)), linalg.ratioReciprocal(clock)?)?
+        push(mut bounds, u64(linalg.ratioCeil(linalg.ratioProduct(t, linalg.ratioWhole(rate))?)))
+    }
+    start = bounds[0]
+    end = bounds[bounds.len - 1]
+    if (end - start) * u64(ch) > 16000000 { return failure("audio window too large; use a smaller --span") }
+    pcm = work + "/audio.f32"
+    filter = "atrim=start_pts=" + text(start) + ":end_pts=" + text(end) + ",aresample=async=1:first_pts=" + text(start) + ":min_hard_comp=0.00001,atrim=end_sample=" + text(end - start)
+    commandsmedia.ffmpeg("-copyts\n-i\n" + path + "\n-map\n0:a:0\n-af\n" + filter + "\n-f\nf32le\n" + pcm)?
+    data = host.read(pcm)
+    for i in 0..bounds.len - 1 {
+        most = 0.0
+        for k in (bounds[i] - start) * u64(ch)..(bounds[i + 1] - start) * u64(ch) {
+            if 4 * k + 4 > data.len { break }
+            x = num.abs(wav.sampleAt(data, 4 * k, 3, 32))
+            if x - x != 0.0 { return failure("non-finite audio peak") }
+            if x > most { most = x }
+        }
+        push(mut out, floatBits(most))
+    }
+    return success(true)
+}
+
+// ---- Sheets ----
+
+struct Layout {
+    cols: u64
+    rows: u64
+    gap: u64
+}
+
+fn grid(count: u64, portrait: bool, paired: bool) -> Layout {
+    cols = count
+    gap = GAP
+    if portrait {
+        n = 2 * count
+        if paired { n = count }
+        root = u64(num.ceil(sqrt(f64(n))))
+        if root < cols { cols = root }
+        if paired { gap = 16 }
+    } else if paired {
+        if cols > 11 { cols = 11 }
+    } else { cols = u64(num.ceil(sqrt(f64(count)))) }
+    return Layout(cols, (count + cols - 1) / cols, gap)
+}
+
+// Up to nine frames out of ranges of changed ones, first and end in turn.
+fn changeSamples(dirty: vector, mut out: vector) {
+    clear(mut out)
+    n = dirty.len / 2
+    ranges = vector()
+    for i in 0..n {
+        k = i
+        if n > 9 {
+            if i >= 9 { break }
+            k = i * (n - 1) / 8
+        }
+        push(mut ranges, dirty[2 * k])
+        push(mut ranges, dirty[2 * k + 1])
+    }
+    order = "408261357"
+    for e in 0..9 {
+        for i in 0..ranges.len / 2 {
+            v = ranges[2 * i] + ((ranges[2 * i + 1] - ranges[2 * i] - 1) * u64(order[e] - '0') + 4) / 8
+            known = false
+            for o in out { if o == v { known = true } }
+            if !known { push(mut out, v) }
+            if out.len == 9 { break }
+        }
+        if out.len == 9 { break }
+    }
+    sort(mut out)
+}
+
+// How many frames of start..stop a step takes.
+fn rangeCount(start: u64, stop: u64, step: u64) -> u64 {
+    if start >= stop { return 0 }
+    return (stop - start - 1) / step + 1
+}
+
+// ---- Around ----
+
+struct Request {
+    out: string
+    json: bool
+    span: u64
+    step: u64
+    // Whether --step came.
+    stepped: bool
+}
+
+fn upright(movie: u64, ns: u64, w: u64, h: u64) -> Result<Blob> {
+    s = videoin.source(movie)
+    c = canvas.make(s.width, s.height, f64(s.width), f64(s.height))
+    videoin.read(movie, ns, true, mut c)?
+    rgb = canvas.toRgb8(c)
+    tile = commandssheet.fitted(rgb, s.width, s.height, w, h, 2, 0)
+    return success(freeze(tile))
+}
+
+// A sheet of the frames around a position, with their times and the loudest sample.
+fn around(paths: stringVector, p: Position, q: Request, dest: string, work: string) -> Result {
+    if p.kind == Where.Marker { return failure("--around @marker requires a project") }
+    n = paths.len
+    movies = vector()
+    portrait = false
+    for path in paths {
+        clockOf(path)?
+        s = videoin.open(path)?
+        if s.width < s.height { portrait = true }
+        push(mut movies, s.movie)
+    }
+    w = 512
+    h = 288
+    if portrait {
+        w = 288
+        h = 512
+        if q.span / q.step <= 24 {
+            w = 432
+            h = 768
+        }
+    }
+    centers = vector()
+    lead = q.span
+    for i in 0..n {
+        center = p.frame
+        if p.kind == Where.Time {
+            clock = clockOf(paths[i])?
+            all = ticks(paths[i], movies[i], clock)?
+            center = frameAt(paths[i], p.words, all, clock)?
+        }
+        push(mut centers, center)
+        if center < lead { lead = center }
+    }
+    off = lead % q.step
+    long = lead + 1 + q.span
+    for i in 0..n {
+        clock = clockOf(paths[i])?
+        all = ticks(paths[i], movies[i], clock)?
+        frames = all.len / 8 - 1
+        first = centers[i] - lead
+        if first >= frames { return failure("no video frames at or after f" + text(first)) }
+        if centers[i] >= frames { return failure("f" + text(centers[i]) + " is beyond the last frame (f" + text(frames - 1) + ")") }
+        if frames - first < long { long = frames - first }
+    }
+    count = rangeCount(off, long, q.step)
+
+    // Captions, text and JSON of both sides.
+    captions = stringVector()
+    rows = ""
+    lists = stringVector()
+    for i in 0..n {
+        clock = clockOf(paths[i])?
+        all = ticks(paths[i], movies[i], clock)?
+        first = centers[i] - lead
+        loud = vector()
+        sound = peaks(paths[i], all, first, first + long, clock, work, mut loud)?
+        side = ""
+        if n == 2 {
+            side = "Before"
+            if i == 1 { side = "After" }
+            rows = rows + side + ": " + commandsmedia.resolved(paths[i])? + "\n"
+            side = side + " "
+        }
+        list = stringVector()
+        for k in 0..count {
+            at = off + k * q.step
+            f = first + at
+            begins = secondsAt(tickAt(all, f), clock)
+            ends = secondsAt(tickAt(all, f + 1), clock)
+            c = side + "f" + text(f) + " " + commands.fixed(begins, 4) + "s"
+            row = "f" + text(f) + "  " + commands.fixed(begins, 6) + "s"
+            j = "{\"index\": " + text(f) + ", \"time_s\": " + decimal.write(begins) + ", \"end_s\": " + decimal.write(ends)
+            if sound {
+                v = fromBits(loud[at])
+                c = c + " peak " + commands.fixed(v, 4)
+                row = row + "  peak=" + commands.fixed(v, 6)
+                j = j + ", \"peak\": " + decimal.write(v)
+            }
+            if k == lead / q.step { c = "> " + c + " <" }
+            push(mut captions, c)
+            rows = rows + row + "\n"
+            push(mut list, j + "}")
+        }
+        push(mut lists, "[" + joinText(list, ", ") + "]")
+    }
+
+    points = 18
+    if portrait {
+        longest = 1
+        for c in captions {
+            size = font.count(c)
+            if size > longest { longest = size }
+        }
+        fits = u64(f64(w - 32) / (0.61 * f64(longest)))
+        if fits < points { points = fits }
+    }
+    l = grid(count, portrait, n == 2)
+    px = 0
+    py = 0
+    if n == 2 { if portrait { px = w + GAP } else { py = h + BAR + GAP } }
+    dx = w + l.gap + px
+    dy = h + BAR + l.gap + py
+    wide = l.cols * dx + 2 * GAP - l.gap
+    tall = l.rows * dy + 2 * GAP - l.gap
+    if !commandsreviewdiff.supported(wide, tall) { return failure("sheet too large (" + text(wide) + "x" + text(tall) + "); use a smaller --span or a larger --step") }
+    page = commandssheet.page(wide, tall, 0)
+    face = font.open(FACE)
+    for i in 0..n {
+        starts = videoin.starts(movies[i])
+        for k in 0..count {
+            tile = upright(movies[i], starts[centers[i] - lead + off + k * q.step], w, h)?
+            x = GAP + k % l.cols * dx + i * px
+            y = GAP + k / l.cols * dy + i * py
+            commandssheet.paste(mut page, wide, x, y, tile, w)
+            strip = commandssheet.label(face, captions[i * count + k], w, BAR, points)
+            commandssheet.paste(mut page, wide, x, y + h, strip, w)
+        }
+    }
+    for m in movies { videoin.close(m) }
+    data = capturepng.encode(page, wide, tall, 3, false)
+    host.tryWrite(dest, data)?
+    if !q.json { return success(rows) }
+    s = "\"around\": " + text(centers[0]) + ", \"span\": " + text(q.span) + ", \"frames\": " + lists[0]
+    if q.stepped { s = s + ", \"step\": " + text(q.step) }
+    if n == 2 {
+        s = s + ", \"input\": " + jsonQuote(commandsmedia.resolved(paths[0])?) + ", \"compare\": {\"input\": " + jsonQuote(commandsmedia.resolved(paths[1])?) + ", \"frames\": " + lists[1]
+        if p.kind == Where.Time { s = s + ", \"around\": " + text(centers[1]) }
+        s = s + "}"
+    }
+    return success(s)
+}
+
+// ---- The command ----
+
+// Move a finished file to its place and tell about it.
+fn published(command: string, raw: string, made: string, to: string, json: bool, said: string, mut out: stringVector) -> Result<bool> {
+    if !host.exists(made) { return failure("empty output") }
+    if !host.rename(made, to) { return failure("cannot write " + to) }
+    name = tidy(raw)
+    if json { push(mut out, "{\"out\": " + jsonQuote(name) + ", " + said + "}\n") } else { push(mut out, said + command + ": wrote " + name + "\n") }
+    return success(true)
+}
+
+fn runLab(args: stringVector, mut out: stringVector) -> Result<bool> {
+    free = stringVector()
+    names = stringVector()
+    values = stringVector()
+    if sorted(args, 1, "", "", mut free, mut names, mut values)? {
+        push(mut out, helpOf("lab"))
+        return success(true)
+    }
+    if free.len < 3 || free.len > 5 { return failure("\tusage: velashot lab [-h] a b out [left_label] [right_label]") }
+    inputs = stringVector()
+    push(mut inputs, inputPath(free[0])?)
+    push(mut inputs, inputPath(free[1])?)
+    to = outputPath(free[2], ".mp4", inputs)?
+    left = "A"
+    right = "B"
+    if free.len > 3 { left = free[3] }
+    if free.len > 4 { right = free[4] }
+    work = commandsmedia.scratch(commands.folderOf(to), "review")?
+    done = lab(inputs[0], inputs[1], left, right, work + "/output.mp4", work)
+    if done.ok { done = published("lab", free[2], work + "/output.mp4", to, false, "", mut out) }
+    commandsmedia.sweep(work)
+    return done
+}
+
+// The path of an input such as film.mp4@f34, and its frame or -1.
+fn diffInput(s: string, mut paths: stringVector) -> Result<i64> {
+    at = commands.findLast(s, "@")
+    if at < s.len && at > 0 && !host.exists(s) {
+        head = commands.cut(s, 0, at)
+        if host.exists(head) {
+            f = frameOnly(commands.after(s, at + 1))
+            if !f.ok { return failure("\texpected a zero-based frame such as f34") }
+            push(mut paths, inputPath(head)?)
+            return success(i64(f.value))
+        }
+    }
+    push(mut paths, inputPath(s)?)
+    return success(i64(0) - 1)
+}
+
+fn runDiff(args: stringVector, mut out: stringVector) -> Result<bool> {
+    free = stringVector()
+    names = stringVector()
+    values = stringVector()
+    if sorted(args, 1, "--roi --depth --threshold --max-edge --out", "--json", mut free, mut names, mut values)? {
+        push(mut out, helpOf("diff"))
+        return success(true)
+    }
+    if !commands.has(names, "--out") { return failure("\tthe following arguments are required: --out") }
+    if free.len != 2 { return failure("\tthe following arguments are required: a, b") }
+    inputs = stringVector()
+    first = diffInput(free[0], mut inputs)?
+    second = diffInput(free[1], mut inputs)?
+    raw = valueOf(names, values, "--out", "")
+    to = outputPath(raw, ".png", inputs)?
+    missing = i64(0) - 1
+    threshold = numberOf(names, values, "--threshold", missing)
+    edge = numberOf(names, values, "--max-edge", missing)
+    if commands.has(names, "--max-edge") && edge < 0 { edge = i64(0) }
+    area = region(valueOf(names, values, "--roi", "0,0,0,0"), "--roi")?
+    json = commands.has(names, "--json")
+    q = commandsreviewdiff.Request(commands.has(names, "--roi"), valueOf(names, values, "--depth", "native") == "8", threshold, edge, json)
+    // A threshold below zero is refused with the range of the depth, which only the
+    // pictures tell. The largest number asks for that.
+    if commands.has(names, "--threshold") && threshold < 0 { q.threshold = 9223372036854775807 }
+    work = commandsmedia.scratch(commands.folderOf(to), "review")?
+    said = commandsreviewdiff.run(inputs[0], first, inputs[1], second, area, q, work + "/output.png", work)
+    done = finished("diff", raw, said, work, to, json, mut out)
+    commandsmedia.sweep(work)
+    return done
+}
+
+fn finished(command: string, raw: string, said: Result, work: string, to: string, json: bool, mut out: stringVector) -> Result<bool> {
+    if !said.ok { return failure(said.error) }
+    return published(command, raw, work + "/output.png", to, json, said.value, mut out)
+}
+
+fn runReview(args: stringVector, mut out: stringVector) -> Result<bool> {
+    free = stringVector()
+    names = stringVector()
+    values = stringVector()
+    if sorted(args, 1, "--compare --around --frames --crop --span --step --out", "--changes --seam --align-marker --json", mut free, mut names, mut values)? {
+        push(mut out, helpOf("review"))
+        return success(true)
+    }
+    modes = 0
+    if commands.has(names, "--around") { modes = modes + 1 }
+    if commands.has(names, "--frames") { modes = modes + 1 }
+    if commands.has(names, "--changes") { modes = modes + 1 }
+    if commands.has(names, "--seam") { modes = modes + 1 }
+    if modes == 0 { return failure("\tone of the arguments --around --frames --changes --seam is required") }
+    if modes > 1 { return failure("\tonly one of --around --frames --changes --seam may be given") }
+    if !commands.has(names, "--out") { return failure("\tthe following arguments are required: --out") }
+    if free.len != 1 { return failure("\tthe following arguments are required: input") }
+    paths = stringVector()
+    push(mut paths, inputPath(free[0])?)
+    if commands.has(names, "--compare") { push(mut paths, inputPath(valueOf(names, values, "--compare", ""))?) }
+    raw = valueOf(names, values, "--out", "")
+    to = outputPath(raw, ".png", paths)?
+    projects = 0
+    for p in paths { if endingOf(p) == ".json" { projects = projects + 1 } }
+    all = projects == paths.len
+    changes = commands.has(names, "--changes")
+    seam = commands.has(names, "--seam")
+    align = commands.has(names, "--align-marker")
+    p = Position(Where.None, 0, "")
+    if commands.has(names, "--around") { p = position(valueOf(names, values, "--around", ""))? }
+    if commands.has(names, "--crop") && !commands.has(names, "--frames") { return failure("--crop requires --frames") }
+    if seam && (paths.len == 2 || endingOf(paths[0]) != ".json") { return failure("--seam requires one project JSON without --compare") }
+    if commands.has(names, "--frames") && !all { return failure("--frames requires project JSON inputs") }
+    if align && changes { return failure("--align-marker cannot be used with --changes") }
+    if align && p.kind != Where.Marker { return failure("--align-marker requires --around @marker") }
+    if (changes || align) && (paths.len != 2 || !all) {
+        option = "--align-marker"
+        if changes { option = "--changes" }
+        return failure(option + " requires two projects: BEFORE.json --compare AFTER.json")
+    }
+    stepped = commands.has(names, "--step")
+    if p.kind == Where.None && (stepped || commands.has(names, "--span")) { return failure("--span and --step are only valid with --around") }
+    span = numberOf(names, values, "--span", 4)
+    step = numberOf(names, values, "--step", 1)
+    if step < 1 || step > 3600 { return failure("--step must be between 1 and 3600 frames") }
+    if span < 0 || span > 3600 { return failure("--span must be between 0 and 3600 frames") }
+    if span / step > 60 { return failure("at most 60 samples per side; reduce --span or increase --step") }
+    if projects > 0 { return failure(NO_PROJECT) }
+    json = commands.has(names, "--json")
+    q = Request(raw, json, u64(span), u64(step), stepped)
+    work = commandsmedia.scratch(commands.folderOf(to), "review")?
+    said = around(paths, p, q, work + "/output.png", work)
+    done = finished("review", raw, said, work, to, json, mut out)
+    commandsmedia.sweep(work)
+    return done
+}
+
+fn chosen(args: stringVector, mut out: stringVector) -> Result<bool> {
+    if args.len == 0 { return failure("\tusage: velashot review [-h] {lab,diff,review} ...\nreview: error: the following arguments are required: command") }
+    a = args[0]
+    if a == "-h" || a == "--help" {
+        push(mut out, helpOf(""))
+        return success(true)
+    }
+    if commands.starts(a, "--help=") { return failure("\t--help: ignored explicit argument '" + commands.after(a, 7) + "'") }
+    if a == "lab" { return runLab(args, mut out) }
+    if a == "diff" { return runDiff(args, mut out) }
+    if a == "review" { return runReview(args, mut out) }
+    return failure("\tinvalid choice: '" + a + "' (choose from 'lab', 'diff', 'review')")
+}
+
+// Status 2 for wrong arguments and 1 for any other error.
+fn run(args: stringVector, mut out: stringVector, mut err: stringVector) -> u64 {
+    done = chosen(args, mut out)
+    if done.ok { return 0 }
+    why = done.error
+    if commands.starts(why, "\t") {
+        push(mut err, commands.after(why, 1) + "\n")
+        return 2
+    }
+    if commands.starts(why, "ffmpeg: ") || commands.starts(why, "ffprobe: ") { push(mut err, why + "\n") } else { push(mut err, "velashot: " + why + "\n") }
+    return 1
+}

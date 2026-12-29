@@ -1,0 +1,433 @@
+// How two pictures differ, number by number: the `diff` command of packages/commandsreview.
+// Ported from the diff part of Bloodshot's tools/review_media.blood. The numbers are the
+// ones in the files, without color management, and color under transparent pixels counts.
+//
+// Pictures are PNG files. A frame of a movie becomes one first, with ffmpeg.
+import capturepng
+import commands
+import commandsmedia
+import commandssheet
+import decimal
+import host
+import num
+import picture
+
+struct Region {
+    x: u64
+    y: u64
+    w: u64
+    h: u64
+}
+
+// What an input holds, as ffmpeg names it.
+struct Input {
+    form: string
+    alpha: bool
+    depth: u64
+}
+
+// `path` is a PNG of `depth` bits. `source` tells what it was made from.
+struct Still {
+    path: string
+    width: u64
+    height: u64
+    depth: u64
+    source: u64
+}
+
+struct Changed {
+    count: u64
+    // The first and the end of the columns and rows that hold a change.
+    left: u64
+    top: u64
+    right: u64
+    bottom: u64
+    most: u64
+}
+
+struct Request {
+    // Whether --roi came.
+    cropped: bool
+    display8: bool
+    // Less than nothing when the option is missing.
+    threshold: i64
+    edge: i64
+    json: bool
+}
+
+fn supported(w: u64, h: u64) -> bool { return w > 0 && w <= 16384 && h > 0 && h <= 16384 && w * h <= 4096 * 10240 }
+
+// ---- Text ----
+
+fn power(e: u64) -> f64 { return commands.power(e) }
+
+// `x` with `digits` significant digits, as C's %g writes it.
+fn general(x: f64, digits: u64) -> string {
+    if x == 0.0 { return "0" }
+    head = ""
+    v = x
+    if v < 0.0 {
+        v = 0.0 - v
+        head = "-"
+    }
+    e = i64(num.floor(num.log10(v)))
+    shift = i64(digits) - 1 - e
+    n = 0.0
+    if shift >= 0 { n = commands.even(v * power(u64(shift))) } else { n = commands.even(v / power(u64(i64(0) - shift))) }
+    if n >= power(digits) {
+        n = n / 10.0
+        e = e + 1
+    }
+    s = text(u64(n))
+    while s.len < digits { s = "0" + s }
+    end = s.len
+    while end > 1 && s[end - 1] == '0' { end = end - 1 }
+    s = commands.cut(s, 0, end)
+    if e < i64(-4) || e >= i64(digits) {
+        if s.len > 1 { s = commands.cut(s, 0, 1) + "." + commands.after(s, 1) }
+        sign = "+"
+        size = e
+        if e < 0 {
+            sign = "-"
+            size = i64(0) - e
+        }
+        return head + s + "e" + sign + commands.two(u64(size))
+    }
+    if e < 0 { return head + "0." + zeros(u64(i64(0) - e) - 1) + s }
+    whole = u64(e) + 1
+    if whole >= s.len { return head + s + zeros(whole - s.len) }
+    return head + commands.cut(s, 0, whole) + "." + commands.after(s, whole)
+}
+
+fn zeros(n: u64) -> string {
+    s = ""
+    for i in 0..n { s = s + "0" }
+    return s
+}
+
+fn box(c: Changed, none: string) -> string {
+    if c.count == 0 { return none }
+    return "[" + text(c.left) + ", " + text(c.top) + ", " + text(c.right) + ", " + text(c.bottom) + "]"
+}
+
+fn percent(c: Changed, pixels: u64) -> f64 { return f64(c.count) * 100.0 / f64(pixels) }
+
+// ---- Inputs ----
+
+fn big(d: u8[], at: u64) -> u64 { return u64(d[at]) << 24 | u64(d[at + 1]) << 16 | u64(d[at + 2]) << 8 | u64(d[at + 3]) }
+
+// The size of a PNG, width in the high half.
+fn sizeOf(path: string, data: u8[]) -> Result<u64> {
+    ok = data.len >= 26
+    if ok { ok = big(data, 0) == 0x89504E47 && big(data, 4) == 0x0D0A1A0A && big(data, 8) == 13 && big(data, 12) == 0x49484452 }
+    if !ok { return failure("expected PNG or movie@fN: " + path) }
+    w = big(data, 16)
+    h = big(data, 20)
+    if !supported(w, h) { return failure("unsupported PNG dimensions: " + text(w) + "x" + text(h)) }
+    return success(w << 32 | h)
+}
+
+fn pngInput(data: u8[]) -> Input {
+    deep = u64(data[24])
+    kind = u64(data[25])
+    // A tRNS chunk before the pixels adds transparency.
+    clear_ = false
+    at = 8
+    while at + 12 <= data.len {
+        name = big(data, at + 4)
+        if name == 0x49444154 { break }
+        if name == 0x74524E53 { clear_ = true }
+        at = at + 12 + big(data, at)
+    }
+    tail = ""
+    if deep == 16 { tail = "16be" }
+    if kind == 3 { return Input("pal8", true, deep) }
+    if kind == 0 && !clear_ {
+        if deep == 1 { return Input("monob", false, deep) }
+        return Input("gray" + tail, false, deep)
+    }
+    if kind == 0 || kind == 4 {
+        if deep < 16 { tail = "8" }
+        return Input("ya" + tail, true, deep)
+    }
+    if kind == 6 || clear_ {
+        if deep == 16 { return Input("rgba64be", true, deep) }
+        return Input("rgba", true, deep)
+    }
+    if deep == 16 { return Input("rgb48be", false, deep) }
+    return Input("rgb24", false, deep)
+}
+
+// The pixels of the first video stream, by the tables of ffprobe.
+fn movieInput(path: string) -> Result<Input> {
+    doc = commandsmedia.ffprobe("-select_streams\nV:0\n-show_entries\nstream=pix_fmt:pixel_format=name:pixel_format_flags=alpha:pixel_format_components\n" + path)?
+    top = commands.skipSpace(doc, 0)
+    streams = vector()
+    k = commands.field(doc, top, "streams")
+    if k > 0 { commands.items(doc, k, mut streams) }
+    name = ""
+    if streams.len > 0 { name = commands.textOf(doc, streams[0], "pix_fmt", "") }
+    forms = vector()
+    k = commands.field(doc, top, "pixel_formats")
+    if name != "" && k > 0 { commands.items(doc, k, mut forms) }
+    for f in forms {
+        if commands.textOf(doc, f, "name", "") != name { continue }
+        parts = vector()
+        k = commands.field(doc, f, "components")
+        if k > 0 { commands.items(doc, k, mut parts) }
+        deep = 0
+        for p in parts {
+            bits = commands.wholeOf(doc, p, "bit_depth", 0)
+            if bits > deep { deep = bits }
+        }
+        if deep == 0 { break }
+        alpha = false
+        k = commands.field(doc, f, "flags")
+        if k > 0 { alpha = commands.wholeOf(doc, k, "alpha", 0) != 0 }
+        return success(Input(name, alpha, deep))
+    }
+    return failure(path + ": missing video or unknown pixel format")
+}
+
+fn frameOf(path: string, frame: u64, into: string, input: Input, display8: bool) -> Result<bool> {
+    c = "-i\n" + path + "\n-map\n0:V:0\n-vf\ntrim=start_frame=" + text(frame) + ":end_frame=" + text(frame + 1) + "\n-fps_mode\npassthrough"
+    if display8 {
+        c = c + "\n-pix_fmt\n"
+        if input.alpha { c = c + "rgba" } else { c = c + "rgb24" }
+    }
+    commandsmedia.ffmpeg(c + "\n-frames:v\n1\n-compression_level\n3\n-f\nimage2\n-update\n1\n" + into)?
+    if host.exists(into) { return success(true) }
+    said = commandsmedia.ask("ffprobe\n-v\nerror\n-select_streams\nV:0\n-count_frames\n-show_entries\nstream=nb_read_frames\n-of\ncsv=p=0\n" + path)?
+    n = commands.whole(commands.trim(said))
+    last = ""
+    if n.ok { if n.value > 0 { last = " (last frame: f" + text(n.value - 1) + ")" } }
+    return failure(path + ": f" + text(frame) + " is out of range" + last)
+}
+
+// ---- Numbers ----
+
+// The channels of a PNG as numbers from 0 to `full`, four for each pixel.
+fn codes(path: string, deep: bool, eight: bool, full: u64) -> u64[] {
+    data = host.read(path)
+    t = picture.read(data, picture.Use.Data, 4)
+    out = array(t.len - 8)
+    own = 255.0
+    if deep { own = 65535.0 }
+    for i in 0..out.len {
+        v = u64(fromBits(t[8 + i]) * own + 0.5)
+        if deep && eight { v = (v + 128) / 257 }
+        if !deep && full == 65535 { v = v * 257 }
+        out[i] = v
+    }
+    return move out
+}
+
+// Counts of each difference and the changed pixels of a region.
+struct Sums {
+    squares: u64
+    total: u64
+}
+
+fn sums(hist: u64[]) -> Sums {
+    squares = 0
+    total = 0
+    for d in 1..hist.len {
+        total = total + d * hist[d]
+        squares = squares + d * d * hist[d]
+    }
+    return Sums(squares, total)
+}
+
+// The ratio of peak to noise in decibels. Only for pictures that differ.
+fn psnr(s: Sums, count: u64, full: u64) -> f64 { return 10.0 * num.log10(f64(full * full * count) / f64(s.squares)) }
+
+// The smallest difference that covers `share` of ten thousand parts of the pixels.
+fn percentile(hist: u64[], total: u64, share: u64) -> u64 {
+    rank = (share * total + 9999) / 10000
+    for d in 0..hist.len {
+        if hist[d] >= rank { return d }
+        rank = rank - hist[d]
+    }
+    return hist.len - 1
+}
+
+// The pixels of a region whose difference is above `least`.
+fn changed(delta: u64[], r: Region, least: u64) -> Changed {
+    c = Changed(0, r.w, r.h, 0, 0, 0)
+    for y in 0..r.h {
+        for x in 0..r.w {
+            v = delta[y * r.w + x]
+            if v > c.most { c.most = v }
+            if v <= least { continue }
+            c.count = c.count + 1
+            if x < c.left { c.left = x }
+            if x + 1 > c.right { c.right = x + 1 }
+            if y < c.top { c.top = y }
+            c.bottom = y + 1
+        }
+    }
+    c.left = c.left + r.x
+    c.right = c.right + r.x
+    c.top = c.top + r.y
+    c.bottom = c.bottom + r.y
+    return c
+}
+
+fn put(mut out: u8[], i: u64, v: u64, deep: bool) {
+    if deep {
+        out[2 * i] = v >> 8
+        out[2 * i + 1] = v & 255
+    } else { out[i] = v }
+}
+
+// ---- The command ----
+
+fn still(path: string, frame: i64, into: string, display8: bool, mut names: stringVector) -> Result<Still> {
+    input = Input("", false, 0)
+    from = path
+    if frame >= 0 {
+        found = movieInput(path)?
+        input = found
+        frameOf(path, u64(frame), into, input, display8)?
+        from = into
+    }
+    data = host.read(from)
+    size = sizeOf(from, data)?
+    if frame < 0 { input = pngInput(data) }
+    push(mut names, input.form)
+    source = input.depth << 1
+    if input.alpha { source = source | 1 }
+    return success(Still(from, size >> 32, size & 0xFFFFFFFF, u64(data[24]), source))
+}
+
+fn sized(w: u64, h: u64) -> string { return text(w) + "x" + text(h) }
+
+// Compare two pictures, write the panels A, B and four times the difference as a PNG and
+// tell the result as text or as the members of a JSON object. A frame below 0 means that
+// the input is a PNG.
+fn run(first: string, firstFrame: i64, second: string, secondFrame: i64, wanted: Region, q: Request, dest: string, work: string) -> Result {
+    if q.edge >= 0 && q.edge < 3 { return failure("--max-edge must be at least 3 pixels (one per panel)") }
+    names = stringVector()
+    a = still(first, firstFrame, work + "/a.png", q.display8, mut names)?
+    b = still(second, secondFrame, work + "/b.png", q.display8, mut names)?
+    if a.width != b.width || a.height != b.height { return failure("PNG dimensions differ: " + sized(a.width, a.height) + " vs " + sized(b.width, b.height)) }
+    r = Region(0, 0, a.width, a.height)
+    if q.cropped { r = wanted }
+    if r.w == 0 || r.h == 0 || r.x + r.w > a.width || r.y + r.h > a.height { return failure("--roi must be nonempty and inside " + sized(a.width, a.height) + " pixels") }
+    deep = !q.display8 && (a.depth == 16 || b.depth == 16)
+    full = 255
+    bits = 8
+    if deep {
+        full = 65535
+        bits = 16
+    }
+    if q.threshold > i64(full) { return failure("--threshold must be between 0 and " + text(full) + " for " + text(bits) + "-bit RGB") }
+    alpha = (a.source | b.source) & 1 == 1
+
+    pixels = r.w * r.h
+    left = codes(a.path, a.depth == 16, q.display8, full)
+    right = codes(b.path, b.depth == 16, q.display8, full)
+    size = pixels * 3
+    if deep { size = size * 2 }
+    panelA = heap(size)
+    panelB = heap(size)
+    panelC = heap(size)
+    peak = array(pixels)
+    cover = array(pixels)
+    all = array(full + 1)
+    for y in 0..r.h {
+        for x in 0..r.w {
+            at = ((r.y + y) * a.width + r.x + x) * 4
+            i = y * r.w + x
+            for c in 0..4 {
+                u = left[at + c]
+                v = right[at + c]
+                d = u - v
+                if v > u { d = v - u }
+                if c == 3 {
+                    cover[i] = d
+                    continue
+                }
+                all[d] = all[d] + 1
+                if d > peak[i] { peak[i] = d }
+                hot = 4 * d
+                if hot > full { hot = full }
+                put(mut panelA, 3 * i + c, u, deep)
+                put(mut panelB, 3 * i + c, v, deep)
+                put(mut panelC, 3 * i + c, hot, deep)
+            }
+        }
+    }
+    plain = changed(peak, r, 0)
+    shown = plain
+    if q.threshold > 0 { shown = changed(peak, r, u64(q.threshold)) }
+    veil = changed(cover, r, 0)
+
+    w = r.w
+    h = r.h
+    if q.edge >= 0 && (3 * w > u64(q.edge) || h > u64(q.edge)) {
+        edge = u64(q.edge)
+        by = num.min(f64(edge / 3) / f64(w), f64(edge) / f64(h))
+        w = u64(num.max(1.0, commands.even(f64(r.w) * by)))
+        h = u64(num.max(1.0, commands.even(f64(r.h) * by)))
+        smallA = commandssheet.resized(panelA, r.w, r.h, w, h, deep)
+        smallB = commandssheet.resized(panelB, r.w, r.h, w, h, deep)
+        smallC = commandssheet.resized(panelC, r.w, r.h, w, h, deep)
+        save(dest, smallA, smallB, smallC, w, h, deep)?
+    } else { save(dest, panelA, panelB, panelC, w, h, deep)? }
+
+    if !q.json { return success(told(names, a, b, q, deep, full, bits, alpha, pixels, plain, shown, veil)) }
+    s = "\"width\": " + text(r.w) + ", \"height\": " + text(r.h) + ", \"inputs\": {\"a\": " + inputJson(names[0], a.source) + ", \"b\": " + inputJson(names[1], b.source) + "}, \"mode\": \""
+    if q.display8 { s = s + "display8" } else { s = s + "native" }
+    s = s + "\", \"bit_depth\": " + text(bits) + ", \"delta_units\": \"code values\", \"full_scale\": " + text(full) + ", " + changedJson("", shown, pixels) + ", \"max_delta\": " + text(plain.most) + ", \"alpha\": "
+    if alpha { s = s + "{" + changedJson("", veil, pixels) + ", \"max_delta\": " + text(veil.most) + ", \"identical\": " + commands.yes(veil.count == 0) + "}" } else { s = s + "null" }
+    if q.threshold >= 0 { s = s + ", \"threshold\": " + text(q.threshold) + ", " + changedJson("raw_", plain, pixels) }
+    t = sums(all)
+    mae = f64(t.total) / f64(3 * pixels)
+    ratio = "null"
+    if t.squares > 0 { ratio = decimal.write(psnr(t, 3 * pixels, full)) }
+    s = s + ", \"psnr_db\": " + ratio + ", \"mae\": " + decimal.write(mae)
+    peaks = array(full + 1)
+    for v in peak { peaks[v] = peaks[v] + 1 }
+    s = s + ", \"p50_delta\": " + text(percentile(peaks, pixels, 5000)) + ", \"p95_delta\": " + text(percentile(peaks, pixels, 9500)) + ", \"p99_delta\": " + text(percentile(peaks, pixels, 9900))
+    s = s + ", \"p99_9_delta\": " + text(percentile(peaks, pixels, 9990)) + ", \"p99_99_delta\": " + text(percentile(peaks, pixels, 9999))
+    if deep { s = s + ", \"max_delta_8bit_equiv\": " + decimal.write(f64(plain.most) / 257.0) + ", \"mae_8bit_equiv\": " + decimal.write(mae / 257.0) }
+    if q.cropped { s = s + ", \"roi\": [" + text(r.x) + ", " + text(r.y) + ", " + text(r.w) + ", " + text(r.h) + "]" }
+    return success(s)
+}
+
+// Three panels side by side.
+fn save(dest: string, a: u8[], b: u8[], c: u8[], w: u64, h: u64, deep: bool) -> Result<bool> {
+    row = w * 3
+    if deep { row = row * 2 }
+    out = heap(3 * row * h)
+    for y in 0..h {
+        copyBytes(mut out, 3 * y * row, a, y * row, row)
+        copyBytes(mut out, (3 * y + 1) * row, b, y * row, row)
+        copyBytes(mut out, (3 * y + 2) * row, c, y * row, row)
+    }
+    data = capturepng.encode(out, 3 * w, h, 3, deep)
+    host.tryWrite(dest, data)?
+    return success(true)
+}
+
+fn inputJson(name: string, source: u64) -> string {
+    return "{\"pixel_format\": " + jsonQuote(name) + ", \"has_alpha\": " + commands.yes(source & 1 == 1) + ", \"bit_depth\": " + text(source >> 1) + "}"
+}
+
+fn changedJson(head: string, c: Changed, pixels: u64) -> string {
+    return "\"" + head + "changed_pixels\": " + text(c.count) + ", \"" + head + "changed_pct\": " + decimal.write(percent(c, pixels)) + ", \"" + head + "bbox\": " + box(c, "null")
+}
+
+fn told(names: stringVector, a: Still, b: Still, q: Request, deep: bool, full: u64, bits: u64, alpha: bool, pixels: u64, plain: Changed, shown: Changed, veil: Changed) -> string {
+    s = text(a.source >> 1) + "-bit " + names[0] + " vs " + text(b.source >> 1) + "-bit " + names[1] + " -> " + text(bits) + "-bit code values (0-" + text(full) + ")\n"
+    if q.threshold >= 0 { s = s + "threshold=" + text(q.threshold) + " raw_changed_pct=" + general(percent(plain, pixels), 9) + "\n" }
+    s = s + "changed_pct=" + general(percent(shown, pixels), 9) + " max_delta=" + text(plain.most)
+    if deep { s = s + " (" + general(f64(plain.most) / 257.0, 4) + " on a 0-255 scale)" }
+    s = s + " bbox=" + box(shown, "None") + "  (A | B | 4x absolute difference)\n"
+    if alpha {
+        if veil.count == 0 { s = s + "alpha=identical\n" } else { s = s + "alpha_changed_pct=" + general(percent(veil, pixels), 9) + " alpha_max_delta=" + text(veil.most) + " alpha_bbox=" + box(veil, "None") + "\n" }
+    }
+    if deep { s = s + "Use --depth 8 to compare 8-bit display values.\n" }
+    return s
+}

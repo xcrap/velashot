@@ -8,6 +8,11 @@ set -eu
 root=$(cd "$(dirname "$0")/.." && pwd)
 vela=${VELA:-$root/../vela/vela}
 name=${1-}
+# `lab`, `diff` and `review` are the three commands of tools/review.vel.
+case "$name" in
+    lab|diff) name=review; set -- review "$@" ;;
+    review) case "${2-}" in lab|diff|review|-h|--help|"") ;; *) set -- review "$@" ;; esac ;;
+esac
 if [ -z "$name" ] || [ ! -f "$root/tools/$name.vel" ]; then
     # Bloodshot has these, and they have no tools/NAME.vel yet.
     case "$name" in
@@ -70,8 +75,9 @@ if ! fresh; then
             mkdir -p "$stage/$(dirname "$file")"
             cp "$root/$file" "$stage/$file"
         done < "$stage/all"
-        cp "$root/tools/$name.vel" "$stage/$name.vel"
-        (cd "$stage" && "$vela" build "$name.vel" --native host.link -o binary) > "$stage/log" 2>&1 || { cat "$stage/log" >&2; exit 1; }
+        # The prefix keeps a tool from shadowing the package it is named after.
+        cp "$root/tools/$name.vel" "$stage/tool_$name.vel"
+        (cd "$stage" && "$vela" build "tool_$name.vel" --native host.link -o binary) > "$stage/log" 2>&1 || { cat "$stage/log" >&2; exit 1; }
         touch -r "$stage/began" "$stage/binary"
         mv -f "$stage/all" "$binary.sources"
         mv -f "$stage/binary" "$binary"

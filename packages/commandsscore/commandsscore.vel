@@ -1,0 +1,286 @@
+// `score_sync` compares the sound of a finished movie with its stereo master at named
+// times. Ported from Bloodshot's tools/score_sync.blood.
+//
+//   velashot score_sync target/mix.wav target/film.mp4 --at 1.392 2.899 10.8
+//
+// The WAV is the full mix from sample zero. A positive offset means that the movie is
+// late. Pick times with sound: silence cannot show whether both run together.
+import commands
+import commandsmedia
+import decimal
+import host
+import num
+import wav
+
+const RATE = 48000
+
+const usage = "usage: velashot score_sync [-h] --at SECONDS [SECONDS ...] wav movie\n"
+
+struct Cue {
+    seconds: f64
+    offset: i64
+    match_: f64
+}
+
+// ---- Sound ----
+// A sound is its samples, left and right in turn.
+
+fn samplesOf(sound: f64[]) -> u64 { return sound.len / 2 }
+
+// Whether the file is a 48 kHz stereo master with 16 bits.
+fn master(path: string) -> Result<Blob> {
+    if !host.exists(path) { return failure(path + ": not found") }
+    data = host.read(path)
+    w = wav.inspect(data)
+    if !w.ok { return failure(path + ": " + w.error) }
+    form = w.value
+    if form.format != 1 || form.channels != 2 || form.rate != RATE || form.bits != 16 { return failure("expected a 48 kHz stereo PCM16 master") }
+    return snapshot(data, form.at, form.frames * 4)
+}
+
+fn steps(data: u8[]) -> f64[] {
+    out = floats(data.len / 2)
+    for i in 0..out.len { out[i] = wav.sampleAt(data, i * 2, 1, 16) }
+    return move out
+}
+
+fn numbers(data: u8[]) -> f64[] {
+    out = floats(data.len / 8 * 2)
+    for i in 0..out.len { out[i] = wav.sampleAt(data, i * 4, 3, 32) }
+    return move out
+}
+
+// The sound of the movie as 32-bit floats. Picture and sound both have to start at zero.
+fn decode(path: string) -> Result<Blob> {
+    a = commandsmedia.stream(path, "a:0")
+    if !a.ok && commands.ends(a.error, "missing a:0 stream") { return failure("expected audio starting at zero") }
+    sound = a?
+    if commandsmedia.said(sound, "start_pts") != "0" { return failure("expected audio starting at zero") }
+    if commandsmedia.said(sound, "sample_rate") != "48000" || commandsmedia.said(sound, "channels") != "2" { return failure("delivery changed channel count or sample rate") }
+    v = commandsmedia.stream(path, "v:0")
+    if !v.ok { return failure("expected video starting at zero") }
+    if commandsmedia.said(v.value, "start_pts") != "0" { return failure("expected video starting at zero") }
+    folder = commandsmedia.scratch(commandsmedia.temporary(), "score_sync")?
+    raw = folder + "/sound"
+    made = commandsmedia.ffmpeg("-i\n" + path + "\n-map\n0:a:0\n-f\nf32le\n-c:a\npcm_f32le\n" + raw)
+    if !made.ok {
+        commandsmedia.sweep(folder)
+        return failure(made.error)
+    }
+    got = readBlob(raw)
+    commandsmedia.sweep(folder)
+    return got
+}
+
+// ---- Alignment ----
+
+// The Fourier transform in place. The length is a power of two.
+fn turn(mut re: f64[], mut im: f64[], back: bool) {
+    n = re.len
+    j = 0
+    for i in 1..n {
+        bit = n >> 1
+        while (j & bit) != 0 {
+            j = j ^ bit
+            bit = bit >> 1
+        }
+        j = j ^ bit
+        if i < j {
+            r = re[i]
+            re[i] = re[j]
+            re[j] = r
+            m = im[i]
+            im[i] = im[j]
+            im[j] = m
+        }
+    }
+    size = 2
+    while size <= n {
+        angle = 2.0 * num.pi() / f64(size)
+        if !back { angle = 0.0 - angle }
+        half = size / 2
+        for k in 0..half {
+            wr = num.cos(angle * f64(k))
+            wi = num.sin(angle * f64(k))
+            i = k
+            while i < n {
+                vr = re[i + half] * wr - im[i + half] * wi
+                vi = re[i + half] * wi + im[i + half] * wr
+                re[i + half] = re[i] - vr
+                im[i + half] = im[i] - vi
+                re[i] = re[i] + vr
+                im[i] = im[i] + vi
+                i = i + size
+            }
+        }
+        size = size * 2
+    }
+    if back {
+        for i in 0..n {
+            re[i] = re[i] / f64(n)
+            im[i] = im[i] / f64(n)
+        }
+    }
+}
+
+// Adds the spectrum of the correlation of one channel.
+fn correlate(x: f64[], fromX: u64, sizeX: u64, y: f64[], fromY: u64, sizeY: u64, mean: f64, channel: u64, mut ar: f64[], mut ai: f64[]) {
+    p = ar.len
+    xr = floats(p)
+    xi = floats(p)
+    yr = floats(p)
+    yi = floats(p)
+    for i in 0..sizeX { xr[i] = x[(fromX + i) * 2 + channel] }
+    for i in 0..sizeY { yr[i] = y[(fromY + i) * 2 + channel] - mean }
+    turn(mut xr, mut xi, false)
+    turn(mut yr, mut yi, false)
+    for i in 0..p {
+        ar[i] = ar[i] + xr[i] * yr[i] + xi[i] * yi[i]
+        ai[i] = ai[i] + xi[i] * yr[i] - xr[i] * yi[i]
+    }
+}
+
+// How many samples the movie is late around a time.
+fn alignment(wanted: f64[], got: f64[], seconds: f64) -> Result<Cue> {
+    n = samplesOf(wanted)
+    if samplesOf(got) < n { n = samplesOf(got) }
+    radius = n / 6
+    if radius > 4096 { radius = 4096 }
+    size = n - 2 * radius
+    if size > 16384 { size = 16384 }
+    if !(seconds >= 0.0 && seconds < f64(n) / f64(RATE)) || size < 256 { return failure(decimal.write(seconds) + " s: cue outside usable audio") }
+    center = commands.even(seconds * f64(RATE)) - f64(size / 3)
+    start = u64(num.clamp(center, f64(radius), f64(n - size - radius)))
+    left = 0.0
+    right = 0.0
+    for i in 0..size {
+        left = left + wanted[(start + i) * 2]
+        right = right + wanted[(start + i) * 2 + 1]
+    }
+    left = left / f64(size)
+    right = right / f64(size)
+    power = 0.0
+    for i in 0..size {
+        a = wanted[(start + i) * 2] - left
+        b = wanted[(start + i) * 2 + 1] - right
+        power = power + a * a + b * b
+    }
+    from = start - radius
+    wide = size + 2 * radius
+    p = 1
+    while p < wide { p = p * 2 }
+    ar = floats(p)
+    ai = floats(p)
+    correlate(got, from, wide, wanted, start, size, left, 0, mut ar, mut ai)
+    correlate(got, from, wide, wanted, start, size, right, 1, mut ar, mut ai)
+    turn(mut ar, mut ai, true)
+    energy = floats(wide + 1)
+    for i in 0..wide {
+        a = got[(from + i) * 2]
+        b = got[(from + i) * 2 + 1]
+        energy[i + 1] = energy[i] + a * a + b * b
+    }
+    best = 0
+    peak = 0.0
+    for k in 0..2 * radius + 1 {
+        scale = sqrt(num.max(0.0, (energy[k + size] - energy[k]) * power))
+        like = ar[k] / num.max(scale, 0.000000000000000001)
+        if k == 0 || like > peak {
+            peak = like
+            best = k
+        }
+    }
+    if !(peak >= 0.95) || peak - peak != 0.0 { return failure(decimal.write(seconds) + " s: no reliable match (correlation " + commands.fixed(peak, 4) + ")") }
+    return success(Cue(seconds, i64(best) - i64(radius), commands.even(peak * 1000000.0) / 1000000.0))
+}
+
+// ---- The command ----
+
+fn negative(s: string) -> bool {
+    if s.len < 2 { return false }
+    return s[0] == '-' && ((s[1] >= '0' && s[1] <= '9') || s[1] == '.')
+}
+
+fn cueTime(raw: string) -> Result<f64> {
+    n = commands.number(raw)
+    if !n.ok { return failure("argument --at: invalid float value: '" + raw + "'") }
+    x = n.value
+    if !(x >= 0.0) || x - x != 0.0 { return failure("argument --at: expected a non-negative finite float: '" + raw + "'") }
+    return success(num.abs(x))
+}
+
+// Gives true when help is asked for. `times` gets the bits of the seconds.
+fn parse(args: stringVector, mut words: stringVector, mut times: vector) -> Result<bool> {
+    for a in args {
+        if a == "--" { break }
+        if a == "-h" || a == "--help" { return success(true) }
+    }
+    open = true
+    asked = false
+    i = 0
+    while i < args.len {
+        a = args[i]
+        i = i + 1
+        if open && a == "--" { open = false }
+        else if open && a == "--at" {
+            asked = true
+            clear(mut times)
+            while i < args.len {
+                if commands.starts(args[i], "-") && !negative(args[i]) { break }
+                push(mut times, floatBits(cueTime(args[i])?))
+                i = i + 1
+            }
+            if times.len == 0 { return failure("argument --at: expected at least one argument") }
+        }
+        else if open && commands.starts(a, "--at=") {
+            asked = true
+            clear(mut times)
+            push(mut times, floatBits(cueTime(commands.after(a, 5))?))
+        }
+        else if open && commands.starts(a, "-") { return failure("unrecognized arguments: " + a) }
+        else { push(mut words, a) }
+    }
+    if words.len < 2 { return failure("the following arguments are required: wav, movie") }
+    if words.len > 2 { return failure("unrecognized arguments: " + words[2]) }
+    if !asked { return failure("the following arguments are required: --at") }
+    return success(false)
+}
+
+// The line of JSON. An exact movie has the length of the master and no offset.
+fn compare(words: stringVector, times: vector, mut out: stringVector) -> Result<bool> {
+    file = master(words[0])?
+    wanted = steps(file)
+    sound = decode(words[1])?
+    got = numbers(sound)
+    exact = samplesOf(wanted) == samplesOf(got)
+    cues = stringVector()
+    for t in times {
+        c = alignment(wanted, got, fromBits(t))?
+        if c.offset != 0 { exact = false }
+        push(mut cues, "{\"time_s\": " + decimal.write(c.seconds) + ", \"offset_samples\": " + text(c.offset) + ", \"correlation\": " + decimal.write(c.match_) + "}")
+    }
+    push(mut out, "{\"master_samples\": " + text(samplesOf(wanted)) + ", \"decoded_samples\": " + text(samplesOf(got)) + ", \"cues\": [" + joinText(cues, ", ") + "], \"exact\": " + commands.yes(exact) + "}\n")
+    return success(exact)
+}
+
+// Status 0 for a movie that is exact, 1 for one that is not and 2 for an error.
+fn run(args: stringVector, mut out: stringVector, mut err: stringVector) -> u64 {
+    words = stringVector()
+    times = vector()
+    asked = parse(args, mut words, mut times)
+    why = asked.error
+    if asked.ok {
+        if asked.value {
+            push(mut out, usage + "\nCheck a film's decoded soundtrack against its stereo master at named times.\n")
+            return 0
+        }
+        r = compare(words, times, mut out)
+        if r.ok {
+            if r.value { return 0 }
+            return 1
+        }
+        why = r.error
+    }
+    push(mut err, usage + "score_sync: error: " + why + "\n")
+    return 2
+}

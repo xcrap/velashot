@@ -1,0 +1,446 @@
+// Finds what is wrong with a 3D scene before it is drawn: flat or torn transforms,
+// materials, balls and lights out of range, and settings of fog and air. From
+// Bloodshot's src/verify/scene: scene3d_transform.blood, scene3d_material.blood,
+// scene3d_mat_ext.blood and scene3d_spheres.blood.
+//
+//   fault = verifyscene.check(d, shot.frame)         // d is a draft of packages/worldwide
+//   if fault != "" { fail(fault) }
+//   fault = verifyscene.settings(plan, shot.frame)   // plan comes from packages/traceplan
+//
+// Both return the first fault, or "". Most packages that fill a draft stop at a bad
+// number. This also finds what was written past them, and tells the frame and object.
+import light
+import lightstar
+import material
+import mesh
+import num
+import pyro
+import tracemist
+import tracepane
+import traceplan
+import vec
+import worldwide
+
+const leastVolume = 1.0e-12
+const rootNoise = 1.0e-18
+const leastScale = 1.0e-8
+const mostShear = 0.01
+const mostClouds = 4096
+const steepestPane = 0.087267
+
+fn finite(x: f64) -> bool {
+    return num.abs(x) < fromBits(0x7FF0000000000000)
+}
+
+fn atLeast(x: f64) -> bool {
+    return x >= 0.0 && finite(x)
+}
+
+fn above(x: f64) -> bool {
+    return x > 0.0 && finite(x)
+}
+
+fn within(x: f64, low: f64, high: f64) -> bool {
+    return x >= low && x <= high
+}
+
+fn real(v: vector, at: u64) -> f64 {
+    return fromBits(v[at])
+}
+
+// ---- Transforms ----
+
+fn triple(x: vec.V3, y: vec.V3, z: vec.V3) -> f64 {
+    return vec.dot(x, vec.cross(y, z))
+}
+
+// Whether a transform keeps a volume on the whole straight way between two poses.
+fn keepsVolume(open: u64[], close: u64[]) -> bool {
+    ax = vec.load(open, 0)
+    ay = vec.load(open, 3)
+    az = vec.load(open, 6)
+    bx = vec.load(close, 0)
+    by = vec.load(close, 3)
+    bz = vec.load(close, 6)
+    f = triple(ax, ay, az)
+    end = triple(bx, by, bz)
+    if !(num.abs(f) > leastVolume && num.abs(end) > leastVolume && f * end > 0.0 && finite(f + end)) { return false }
+    // The volume is a cubic of the time: f + t (c + t (q + t r)).
+    dx = vec.sub(bx, ax)
+    dy = vec.sub(by, ay)
+    dz = vec.sub(bz, az)
+    r = triple(dx, dy, dz)
+    c = triple(dx, ay, az) + triple(ax, dy, az) + triple(ax, ay, dz)
+    q = end - f - r - c
+    first = -1.0
+    second = -1.0
+    if num.abs(r) > rootNoise {
+        inside = q * q - 3.0 * r * c
+        if inside >= 0.0 {
+            s = sqrt(inside)
+            if q < 0.0 { s = -s }
+            first = (-q - s) / (3.0 * r)
+            if num.abs(first) > rootNoise { second = c / (3.0 * r * first) } else if num.abs(q) > rootNoise { second = -2.0 * q / (3.0 * r) }
+        }
+    } else if num.abs(q) > rootNoise { first = -c / (2.0 * q) }
+    for i in 0..2 {
+        t = first
+        if i == 1 { t = second }
+        if t > 0.0 && t < 1.0 {
+            v = f + t * (c + t * (q + t * r))
+            if !(v * f > 0.0 && num.abs(v) > leastVolume) { return false }
+        }
+    }
+    return true
+}
+
+// 1 or -1 for axes at right angles, and 0 for others or flat ones.
+fn handOf(xf: u64[]) -> f64 {
+    x = vec.load(xf, 0)
+    y = vec.load(xf, 3)
+    z = vec.load(xf, 6)
+    a = vec.length(x)
+    b = vec.length(y)
+    c = vec.length(z)
+    if !(a > leastScale && b > leastScale && c > leastScale && finite(a + b + c)) { return 0.0 }
+    x = vec.mul(x, 1.0 / a)
+    y = vec.mul(y, 1.0 / b)
+    z = vec.mul(z, 1.0 / c)
+    if num.abs(vec.dot(x, y)) > mostShear || num.abs(vec.dot(y, z)) > mostShear || num.abs(vec.dot(x, z)) > mostShear { return 0.0 }
+    if triple(x, y, z) < 0.0 { return -1.0 }
+    return 1.0
+}
+
+fn still(xf: u64[], frame: u64, object: u64) -> string {
+    k = mesh.determinant(xf)
+    if num.abs(k) >= leastVolume { return "" }
+    return "frame " + text(frame) + ": singular Scene3D transform (object " + text(object) + ": det=" + text(k) + ")"
+}
+
+// Two poses of an object that moves while the shutter is open, straight or by turning.
+fn moving(open: u64[], close: u64[], turns: bool, frame: u64, object: u64) -> string {
+    first = still(open, frame, object)
+    if first != "" { return first }
+    if turns {
+        a = handOf(open)
+        if a != 0.0 && a == handOf(close) { return "" }
+        return "frame " + text(frame) + ": Scene3D moving_instance_trs requires orthogonal (shear-free) transforms with matching handedness (object " + text(object) + ")"
+    }
+    if keepsVolume(open, close) { return "" }
+    return "frame " + text(frame) + ": singular Scene3D motion transform (object " + text(object) + ")"
+}
+
+fn poseOf(poses: vector, first: u64, key: u64) -> u64[] {
+    xf = array(12)
+    for i in 0..12 { xf[i] = poses[(first + key) * 12 + i] }
+    return move xf
+}
+
+// One moving thing makes the renderer treat all of them as moving.
+fn anyMotion(objects: vector) -> bool {
+    at = 0
+    while at < objects.len {
+        if objects[at + worldwide.objectKeys] > 1 || objects[at + worldwide.objectSweeps] != 0 { return true }
+        at = at + worldwide.objectSize
+    }
+    return false
+}
+
+fn transforms(objects: vector, poses: vector, frame: u64) -> string {
+    moves = anyMotion(objects)
+    for i in 0..objects.len / worldwide.objectSize {
+        at = i * worldwide.objectSize
+        keys = objects[at + worldwide.objectKeys]
+        first = objects[at + worldwide.objectPoses]
+        if (first + keys) * 12 > poses.len { return "frame " + text(frame) + ": invalid Scene3D transform (object " + text(i) + " has no pose)" }
+        open = poseOf(poses, first, 0)
+        fault = ""
+        if moves {
+            last = 0
+            if keys > 1 { last = keys - 1 }
+            close = poseOf(poses, first, last)
+            fault = moving(open, close, keys > 2, frame, i)
+        } else { fault = still(open, frame, i) }
+        if fault != "" { return fault }
+    }
+    return ""
+}
+
+// ---- Meshes ----
+
+fn meshes(objects: vector, stored: u64, frame: u64) -> string {
+    for i in 0..objects.len / worldwide.objectSize {
+        at = i * worldwide.objectSize
+        if objects[at + worldwide.objectKind] != 1 { continue }
+        id = objects[at + worldwide.objectRoot]
+        if id >= stored { return "frame " + text(frame) + ": invalid Scene3D mesh id (object " + text(i) + ": mesh=" + text(id) + " out of range for " + text(stored) + " meshes)" }
+    }
+    return ""
+}
+
+// ---- Materials ----
+
+fn wrong(frame: u64, object: u64, why: string) -> string {
+    return "frame " + text(frame) + ": invalid Scene3D material (object " + text(object) + ": " + why + ")"
+}
+
+fn lookOf(looks: vector, id: u64) -> u64[] {
+    m = array(material.size)
+    for i in 0..material.size { m[i] = looks[id * material.size + i] }
+    return move m
+}
+
+// What a closed piece of glass that light crosses straight has to be.
+fn shell(m: u64[], thickness: f64) -> string {
+    index = material.real(m, material.ior)
+    if !(finite(index) && index > 1.0) { return "optical_shell ior=" + text(index) + " must be > 1" }
+    if !above(thickness) { return "optical_shell thickness=" + text(thickness) + " must be > 0" }
+    clear = material.real(m, material.transmission)
+    if clear != 1.0 { return "optical_shell transmission=" + text(clear) + " must be 1" }
+    return ""
+}
+
+fn materials(objects: vector, looks: vector, frame: u64) -> string {
+    n = looks.len / material.size
+    done = array(n)
+    for i in 0..objects.len / worldwide.objectSize {
+        at = i * worldwide.objectSize
+        id = objects[at + worldwide.objectMaterial]
+        if id == worldwide.perTriangle { continue }
+        if id >= n { return wrong(frame, i, "there is no material " + text(id)) }
+        glass = objects[at + worldwide.objectDuty] & worldwide.isShell != 0
+        if done[id] == 1 && !glass { continue }
+        done[id] = 1
+        m = lookOf(looks, id)
+        fault = material.problem(m)
+        if fault == "" && glass { fault = shell(m, real(objects, at + worldwide.objectShell)) }
+        if fault != "" { return wrong(frame, i, fault) }
+    }
+    return ""
+}
+
+// ---- Balls ----
+
+fn cloudFault(frame: u64, cloud: u64, why: string) -> string {
+    return "frame " + text(frame) + ": SphereCloud3D " + why + " (cloud " + text(cloud) + ")"
+}
+
+fn ball(balls: vector, at: u64) -> string {
+    for i in 0..4 { if !finite(real(balls, at + i)) { return "sphere has non-finite coordinate or radius <= 0" } }
+    if !(real(balls, at + 3) > 0.0) { return "sphere has non-finite coordinate or radius <= 0" }
+    ok = true
+    for i in 5..12 { if !finite(real(balls, at + i)) { ok = false } }
+    x = real(balls, at + 9)
+    y = real(balls, at + 10)
+    z = real(balls, at + 11)
+    long = x * x + y * y + z * z
+    if !ok || !within(real(balls, at + 8), 1.0e-4, 1.0e4) || !(long > 1.0e-12) || !finite(long) { return "ext has non-finite field, invalid stretch, or zero axis" }
+    for i in 15..19 { if !finite(real(balls, at + i)) { return "rotation has non-finite component" } }
+    return ""
+}
+
+fn clouds(objects: vector, balls: vector, looks: vector, frame: u64) -> string {
+    n = 0
+    for i in 0..objects.len / worldwide.objectSize {
+        at = i * worldwide.objectSize
+        if objects[at + worldwide.objectKind] != 2 { continue }
+        if n == mostClouds { return "frame " + text(frame) + ": SphereCloud3D exceeds maximum cloud count" }
+        first = objects[at + worldwide.objectFirst]
+        end = first + objects[at + worldwide.objectCount]
+        if end * 20 > balls.len { return cloudFault(frame, n, "span outside sphere buffer") }
+        id = objects[at + worldwide.objectMaterial]
+        if (id + 1) * material.size > looks.len { return cloudFault(frame, n, "material count does not match span count") }
+        look = id * material.size
+        if looks[look + material.fire] != 0 { return cloudFault(frame, n, "does not support burning/fire surface modes") }
+        if looks[look + material.fiber] != 0 { return cloudFault(frame, n, "does not support fiber materials") }
+        if looks[look + material.alphaMap] != 0 { return cloudFault(frame, n, "does not support alpha_map") }
+        for k in first..end {
+            fault = ball(balls, k * 20)
+            if fault != "" { return cloudFault(frame, n, fault) }
+        }
+        n = n + 1
+    }
+    return ""
+}
+
+// ---- Lights, mists and panes ----
+
+fn beamFault(v: vector, at: u64, kind: light.Kind) -> string {
+    inner = real(v, at + light.innerAt)
+    outer = real(v, at + light.outerAt)
+    match kind {
+        Spot {
+            if !(inner > outer && outer > 0.0 && inner <= 1.0) { return "spot cone cos(inner)=" + text(inner) + ", cos(outer)=" + text(outer) + " must satisfy 0 < cos(outer) < cos(inner) <= 1" }
+        }
+        Sun {
+            if !(inner > 0.0 && inner <= 1.0) { return "directional cos(radius)=" + text(inner) + " out of (0, 1]" }
+        }
+        Point {
+            soft = real(v, at + light.softAt)
+            if !above(soft) { return "point_light softening2=" + text(soft) + " must be > 0" }
+            radius = real(v, at + light.radiusAt)
+            if !atLeast(radius) { return "point_light radius=" + text(radius) + " must be >= 0" }
+            if !finite(outer) || (outer >= 0.0 && !(outer < inner && inner <= 1.0)) { return "point_light cone inner_cos=" + text(inner) + ", outer_cos=" + text(outer) + " must satisfy outer_cos < inner_cos <= 1" }
+        }
+        Star {
+            radius = real(v, at + light.radiusAt)
+            if !above(radius) { return "star radius=" + text(radius) + " must be > 0" }
+            for i in lightstar.electronsAt..lightstar.thickAt + 1 { if !atLeast(real(v, at + i)) { return "star corona has negative or non-finite component" } }
+        }
+        else {}
+    }
+    return ""
+}
+
+fn lightFault(v: vector, at: u64) -> string {
+    if v[at + light.kindAt] >= light.Kind.len { return "kind=" + text(v[at + light.kindAt]) + " out of integer [0, " + text(light.Kind.len - 1) + "]" }
+    for i in 0..3 {
+        if !atLeast(real(v, at + light.powerAt + i)) { return "emission has negative or non-finite component" }
+        if !finite(real(v, at + light.centerAt + i)) { return "light has a non-finite center" }
+    }
+    if v[at + light.groupAt] > 7 { return "light_group=" + text(v[at + light.groupAt]) + " must be 0..7" }
+    kind = light.Kind(v[at + light.kindAt])
+    if v[at + light.ignoreAt] > 255 {
+        name = "panel_light"
+        if kind == light.Kind.Point { name = "point_light" }
+        return name + " ignore=" + text(v[at + light.ignoreAt]) + " out of integer [0, 255]"
+    }
+    gloss = real(v, at + light.glossAt)
+    if !within(gloss, 0.0, 1.0) { return "specular_scale=" + text(gloss) + " out of [0, 1]" }
+    fog = real(v, at + light.scatterAt)
+    if !atLeast(fog) { return "scatter=" + text(fog) + " must be >= 0" }
+    return beamFault(v, at, kind)
+}
+
+fn lights(v: vector, frame: u64) -> string {
+    for i in 0..v.len / light.size {
+        fault = lightFault(v, i * light.size)
+        if fault != "" { return "frame " + text(frame) + ": invalid Scene3D light (light " + text(i) + ": " + fault + ")" }
+    }
+    return ""
+}
+
+fn mists(v: vector, frame: u64) -> string {
+    for i in 0..v.len / worldwide.mistSize {
+        at = i * worldwide.mistSize
+        fault = ""
+        folds = real(v, at + tracemist.folds)
+        if !within(folds, 0.0, 1.0) { fault = "mist folds=" + text(folds) + " out of [0, 1]" }
+        for k in 0..3 {
+            if !atLeast(real(v, at + tracemist.source + k)) { fault = "mist source has negative or non-finite component" }
+            if !atLeast(real(v, at + tracemist.extinction + k)) { fault = "mist extinction has negative or non-finite component" }
+        }
+        if fault != "" { return "frame " + text(frame) + ": invalid Scene3D mist (mist " + text(i) + ": " + fault + ")" }
+    }
+    return ""
+}
+
+// Six faces in a row make a pane.
+fn panes(v: vector, frame: u64) -> string {
+    for i in 0..v.len / worldwide.paneSize {
+        at = i * worldwide.paneSize
+        fault = ""
+        index = real(v, at + tracepane.indexAt)
+        if !(finite(index) && index > 1.0) { fault = "pane ior=" + text(index) + " must be > 1" }
+        ripple = real(v, at + tracepane.slopeAt)
+        if fault == "" && !within(ripple, 0.0, steepestPane) { fault = "pane slope_rms_rad=" + text(ripple) + " out of [0, 0.087267]" }
+        dust = real(v, at + tracepane.dustAt)
+        if fault == "" && !atLeast(dust) { fault = "pane residue optical_depth=" + text(dust) + " must be >= 0" }
+        for k in 0..3 { if fault == "" && !atLeast(real(v, at + tracepane.sigmaAt + k)) { fault = "sigma_a has negative or non-finite component" } }
+        if fault != "" { return "frame " + text(frame) + ": invalid Scene3D pane (pane " + text(i / 6) + ": " + fault + ")" }
+    }
+    return ""
+}
+
+// The first fault of a draft, or "".
+fn check(d: vectors, frame: u64) -> string {
+    fault = meshes(d[worldwide.objectRow], worldwide.count(d[worldwide.meshRow]) / 8, frame)
+    if fault == "" { fault = transforms(d[worldwide.objectRow], d[worldwide.poseRow], frame) }
+    if fault == "" { fault = clouds(d[worldwide.objectRow], d[worldwide.ballRow], d[worldwide.materialRow], frame) }
+    if fault == "" { fault = materials(d[worldwide.objectRow], d[worldwide.materialRow], frame) }
+    if fault == "" { fault = lights(d[worldwide.lightRow], frame) }
+    if fault == "" { fault = mists(d[worldwide.mistRow], frame) }
+    if fault == "" { fault = panes(d[worldwide.paneRow], frame) }
+    return fault
+}
+
+// ---- Smoke and fire ----
+
+fn plumeFault(p: u64[]) -> string {
+    if p.len < pyro.PLUME { return "plume has " + text(p.len) + " words instead of " + text(pyro.PLUME) }
+    wild = at(p, pyro.TURBULENCE)
+    if !one(wild) { return "plume turbulence=" + text(wild) + " out of [0, 1]" }
+    shutter = at(p, pyro.SHUTTER)
+    if !one(shutter) { return "plume shutter_s=" + text(shutter) + " out of [0, 1]" }
+    burst = at(p, pyro.BURST)
+    if !within(burst, 0.0, 9.0) { return "plume burst=" + text(burst) + " out of [0, 9]" }
+    slope = at(p, pyro.TRAIL_SLOPE)
+    v = vec.load(p, pyro.VELOCITY)
+    if !one(slope) || (slope > 0.0 && !(v.x * v.x + v.z * v.z >= 1.0e-8)) { return "plume trail.down_slope=" + text(slope) + " must be in [0, 1] with horizontal velocity when > 0" }
+    for i in pyro.TRAIL_START..pyro.TRAIL_SLOPE { if !atLeast(at(p, i)) { return "plume trail has negative or non-finite component" } }
+    for i in 0..3 {
+        if !atLeast(at(p, pyro.RADIANCE + i)) { return "plume radiance has negative or non-finite component" }
+        if !within(at(p, pyro.ALBEDO + i), 0.0, 0.999) { return "plume albedo out of [0, 0.999]" }
+        if !one(at(p, pyro.GROUND + i)) { return "plume ground_albedo out of [0, 1]" }
+    }
+    lean = at(p, pyro.ANISOTROPY)
+    if !within(lean, -0.95, 0.95) { return "plume anisotropy=" + text(lean) + " out of [-0.95, 0.95]" }
+    bits = p[pyro.SOLVER]
+    if bits > 4095 { return "plume solver flags contain unknown bits" }
+    if p[pyro.RENDER] >= pyro.Render.len { return "plume render mode out of range" }
+    curl = at(p, pyro.CURL)
+    if !within(curl, 0.0, 3.0) || (curl > 0.0 && bits & (pyro.billowing | pyro.wavelets) == 0) { return "plume curl_detail=" + text(curl) + " must be in [0, 3] and requires solver.worley_cauli or solver.wavelet_turb" }
+    if p[pyro.RENDER] == 0 && bits & (pyro.billowing | pyro.wavelets | pyro.steamOnly) != 0 { return "plume worley_cauli, wavelet_turb and steam_only require a non-legacy render mode" }
+    drop = at(p, pyro.DROPLET)
+    if drop != 0.0 && !within(drop, 2.0, 200.0) { return "plume droplet_um=" + text(drop) + " must be 0 or in [2, 200]" }
+    sinks = at(p, pyro.SETTLING)
+    if !within(sinks, 0.0, 20.0) { return "plume settling_speed=" + text(sinks) + " out of [0, 20]" }
+    grows = at(p, pyro.EXPANSION)
+    if !within(grows, 0.0, 4.0) { return "plume expansion=" + text(grows) + " out of [0, 4]" }
+    hot = at(p, pyro.KELVIN)
+    if hot != 0.0 && !within(hot, 1200.0, 8000.0) { return "plume flame_temp_k=" + text(hot) + " must be 0 or in [1200, 8000]" }
+    age = at(p, pyro.AGE)
+    if !above(at(p, pyro.RADIUS)) || !above(at(p, pyro.HEIGHT)) || !above(v.y) || !atLeast(at(p, pyro.SOOT)) || !atLeast(at(p, pyro.DURATION)) || !finite(age) || age + shutter > 240.0 {
+        return "plume needs positive radius, height and rise, non-negative soot/duration_s, and age + shutter_s <= 240 s"
+    }
+    most = 176
+    if p[pyro.RENDER] != 0 { most = 485 }
+    if p[pyro.RESOLUTION] < 24 || p[pyro.RESOLUTION] > most { return "invalid plume resolution " + text(p[pyro.RESOLUTION]) }
+    return ""
+}
+
+// The first fault in a plume of packages/pyro, or "".
+fn plume(p: u64[], frame: u64, object: u64) -> string {
+    fault = plumeFault(p)
+    if fault == "" { return "" }
+    return "frame " + text(frame) + ": " + fault + " (object " + text(object) + ")"
+}
+
+// ---- Fog and air ----
+
+fn at(o: u64[], i: u64) -> f64 {
+    return fromBits(o[i])
+}
+
+fn one(x: f64) -> bool {
+    return within(x, 0.0, 1.0)
+}
+
+fn lobe(g: f64) -> bool {
+    return num.abs(g) < 1.0
+}
+
+// The first fault in a plan of packages/traceplan, or "".
+fn settings(o: u64[], frame: u64) -> string {
+    if o.len != traceplan.size { fail("the settings come from traceplan.plain") }
+    ok = atLeast(at(o, traceplan.fogDensity)) && atLeast(at(o, traceplan.fogFalloff)) && finite(at(o, traceplan.fogBase)) && atLeast(at(o, traceplan.fogStart))
+    ok = ok && one(at(o, traceplan.fogMost)) && atLeast(at(o, traceplan.fogSun)) && lobe(at(o, traceplan.fogG)) && atLeast(at(o, traceplan.fogSkyDistance))
+    ok = ok && one(at(o, traceplan.fogSkyBlend)) && one(at(o, traceplan.fogVariation)) && above(at(o, traceplan.fogFrequency)) && finite(at(o, traceplan.fogTime)) && atLeast(at(o, traceplan.fogLoop))
+    for i in 0..3 { ok = ok && atLeast(at(o, traceplan.fogColor + i)) }
+    if !ok { return "frame " + text(frame) + ": invalid Scene3D fog settings" }
+    ok = lobe(at(o, traceplan.airLobeG)) && lobe(at(o, traceplan.airG)) && one(at(o, traceplan.airLobe)) && atLeast(at(o, traceplan.airFalloff)) && finite(at(o, traceplan.airBase))
+    ok = ok && atLeast(at(o, traceplan.airLoop)) && atLeast(at(o, traceplan.airLimit)) && atLeast(at(o, traceplan.airScatter)) && atLeast(at(o, traceplan.airAbsorb))
+    if o[traceplan.airBoxed] != 0 { for i in 0..3 { ok = ok && above(at(o, traceplan.airHalf + i)) } }
+    if !ok { return "frame " + text(frame) + ": invalid Scene3D air settings" }
+    return ""
+}

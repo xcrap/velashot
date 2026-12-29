@@ -25,13 +25,21 @@ assert 'catalog' in names and 'track' in names, names
 if 'pick' in names:
     code, out, err = run(os.path.join(tools, 'run.sh'), 'pick', '/no/scene')
     assert code == 1 and '/no/scene' in err, ('pick', code, out, err)
+# `golden` compares folders that `velashot golden FILM` fills first. The launcher explains it.
+if 'golden' in names:
+    code, out, err = run(os.path.join(tools, 'run.sh'), 'golden', '/no/folder')
+    assert code == 1 and out == '' and 'golden: ' in err, ('golden', code, out, err)
 for name in names:
-    if name == 'pick':
+    if name in ('pick', 'golden'):
         continue
     code, out, err = run(os.path.join(tools, 'run.sh'), name, '--help')
     assert code == 0 and 'usage: velashot ' + name in out + err, (name, code, out[:200], err[:300])
     code, out, err = run(os.path.join(tools, 'run.sh'), name, '--no-such-option')
     assert code == 2 and (out or err), (name, code, out[:200], err[:300])
+# The three commands of tools/review.vel, with their own names.
+for name in ('lab', 'diff', 'review'):
+    code, out, err = run(os.path.join(tools, 'run.sh'), name, 'one.png', '--help')
+    assert code == 0 and out.startswith('usage: velashot ' + name + ' '), (name, code, out, err)
 code, out, err = run(os.path.join(tools, 'run.sh'), 'no-such-tool')
 assert code == 2 and 'no-such-tool' in err, (code, err)
 # A tool of Bloodshot that has no source here yet says so, and does not pass for a typing error.
