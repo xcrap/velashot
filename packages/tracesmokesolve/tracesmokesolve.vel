@@ -1,0 +1,1435 @@
+// The light fields of coupled steam. Light from lamps and from plasma columns
+// is followed through four collisions with its true directions, and all later
+// collisions are left to a diffusion equation that cannot make or lose light.
+// Ports src/mac/shaders/pathtrace_exhaust.metal.inc, the coupled half of
+// pathtrace_aether_r5.metal.inc and src/mac/pathtrace_aether_coupled.h.
+//
+//   p = tracesmokesolve.plan(settings, open, close, blocked, extra)
+//   tracesmokesolve.solve(mut p, 4)
+//
+// Channel 0 of the Grids `open` and `close` is the extinction of the droplets
+// and channel 3 the whole extinction, with what only absorbs. The solver works
+// on a quarter of their cells along each side. Fields are kept apart for both
+// ends of the shutter (layers), and for columns and lamps (groups), so a bright
+// lamp cannot bend the light of a column.
+//
+// The light of columns inside an impact follows random packets instead, from the
+// second collision on (pathtrace_aether_packets.metal.inc). Upstream sends 2^26
+// of them for each end of the shutter. Here the number is a setting.
+//
+// Doubles replace the half floats of upstream, so its scale for bright light
+// and its clamps are not here.
+import num
+import particlework
+import tracesmokebox
+import tracesmokejet
+import tracesmokelamp
+import tracesmokelobe
+import tracesmokewet
+import vec
+
+// What `tracesmoke` hands over beside the settings: how many lamps and columns
+// there are, the layers, the light above and its power, then the rows of
+// `tracesmokelamp`, its tables, and the pairs of `tracesmokejet`.
+const X_LAMPS = 0
+const X_JETS = 1
+const X_LAYERS = 2
+const X_ZENITH = 4
+const X_POWER = 7
+// Where the camera stands at both ends of the shutter, and how many packets
+// leave the columns.
+const X_EYE = 8
+const X_PACKETS = 14
+const X_ROWS = 16
+
+// The plan.
+const NX = 0
+const NY = 1
+const NZ = 2
+const LAYERS = 3
+const GROUPS = 4
+const JETS = 5
+const JETS_AT = 6
+const LAMPS = 7
+const LAMPS_AT = 8
+const TABLES_AT = 9
+const BLOCKED_AT = 10
+const CELLS = 11
+const FX = 12
+const LOW = 15
+const SPAN = 18
+const STEP = 21
+const ZENITH = 27
+const POWER = 30
+const SMOKE_AT = 31
+const MEDIUM_AT = 32
+const ORDERS_AT = 33
+const LAST_AT = 34
+const FLOW_AT = 35
+const PACKETS_AT = 36
+const EYE = 37
+const PACKETS = 43
+// The droplets in the cells of the Grids, for packets, and which cells of the
+// solver have any.
+const FINE_AT = 44
+const BUSY_AT = 45
+const LOOK = 48
+const HEAD = 224
+
+const DEEP = 6
+const CYCLES = 20
+const STRATA = 64
+const SKIES = 12
+const TURNS = 40
+const CONE = 16
+// Light, its mean direction, and light towards the camera.
+const LANES = 9
+const BATCHES = 16
+
+fn real(p: u64[], at: u64) -> f64 {
+    return fromBits(p[at])
+}
+
+fn planes(p: u64[]) -> u64 {
+    return 2 * p[GROUPS] * p[LAYERS]
+}
+
+// The first word of a plane of light after flight `k` from 0 to 3. A plane holds
+// four words a cell: light and use, or with `turn` its mean direction and use.
+fn plane(p: u64[], k: u64, group: u64, layer: u64, turn: bool) -> u64 {
+    at = 2 * group * p[LAYERS] + layer
+    if turn { at = at + p[LAYERS] }
+    return p[ORDERS_AT] + (k * planes(p) + at) * p[CELLS] * 4
+}
+
+fn needsPackets(settings: u64[], jets: u64, kind: u64) -> bool {
+    return settings[tracesmokebox.FLAGS] & tracesmokebox.impact != 0 && jets > 0 && kind != u64(tracesmokebox.Kind.MipSH)
+}
+
+fn small(a: u64, n: u64) -> u64 {
+    if a < n { return a }
+    return n - 1
+}
+
+fn half(n: u64) -> u64 {
+    if n < 2 { return 1 }
+    return n / 2
+}
+
+fn plan(settings: u64[], open: u64[], close: u64[], blocked: u64[], extra: u64[], kind: u64) -> u64[] {
+    fx = (open[0] + 1) / 2
+    fy = (open[1] + 1) / 2
+    fz = (open[2] + 1) / 2
+    nx = half(fx)
+    ny = half(fy)
+    nz = half(fz)
+    n = nx * ny * nz
+    m = fx * fy * fz
+    layers = extra[X_LAYERS]
+    jets = extra[X_JETS]
+    groups = 1
+    bright = real(extra, X_ZENITH) + real(extra, X_ZENITH + 1) + real(extra, X_ZENITH + 2) > 0.0
+    if jets > 0 && (extra[X_LAMPS] > 0 || bright) { groups = 2 }
+    rows = extra.len - X_ROWS
+    walls = 0
+    if blocked.len > 1 { walls = m }
+    packets = 0
+    if needsPackets(settings, jets, kind) { packets = layers * n * LANES + layers * (open.len - 16) / 4 + n }
+    size = HEAD + rows + walls + layers * (m + n * 4) + 4 * 2 * groups * layers * n * 4 + layers * groups * n * 4 + layers * n * 4 + packets
+    p = array(size)
+    p[NX] = nx
+    p[NY] = ny
+    p[NZ] = nz
+    p[LAYERS] = layers
+    p[GROUPS] = groups
+    p[JETS] = jets
+    p[LAMPS] = extra[X_LAMPS]
+    p[LAMPS_AT] = HEAD
+    p[TABLES_AT] = HEAD + extra[X_LAMPS] * tracesmokelamp.ROW
+    p[JETS_AT] = p[TABLES_AT] + tracesmokelamp.TABLES * tracesmokelamp.TABLE
+    p[CELLS] = n
+    p[FX] = fx
+    p[FX + 1] = fy
+    p[FX + 2] = fz
+    for k in 0..3 {
+        p[LOW + k] = open[5 + k]
+        long = tracesmokebox.pitch(open, 0, k) * f64(open[k])
+        p[SPAN + k] = floatBits(long)
+        p[STEP + k] = floatBits(long / f64(p[k]))
+        p[ZENITH + k] = extra[X_ZENITH + k]
+    }
+    p[POWER] = extra[X_POWER]
+    for k in 0..6 { p[EYE + k] = extra[X_EYE + k] }
+    for i in 0..tracesmokebox.SIZE { p[LOOK + i] = settings[i] }
+    for i in 0..rows { p[HEAD + i] = extra[X_ROWS + i] }
+    at = HEAD + rows
+    if walls > 0 {
+        p[BLOCKED_AT] = at
+        for i in 0..m { p[at + i] = blocked[i] }
+        at = at + m
+    }
+    p[SMOKE_AT] = at
+    at = at + layers * m
+    p[MEDIUM_AT] = at
+    at = at + layers * n * 4
+    p[ORDERS_AT] = at
+    at = at + 4 * 2 * groups * layers * n * 4
+    p[LAST_AT] = at
+    at = at + layers * groups * n * 4
+    p[FLOW_AT] = at
+    at = at + layers * n * 4
+    if packets > 0 {
+        p[PACKETS] = extra[X_PACKETS]
+        p[PACKETS_AT] = at
+        p[FINE_AT] = at + layers * n * LANES
+        p[BUSY_AT] = p[FINE_AT] + layers * (open.len - 16) / 4
+        droplets(mut p, open, close)
+    }
+    thin(mut p, open, close)
+    mix(mut p, open, close)
+    return move p
+}
+
+// The whole extinction in cells twice as large, for shadows.
+fn thin(mut p: u64[], open: u64[], close: u64[]) {
+    fx = p[FX]
+    fy = p[FX + 1]
+    for i in 0..fx * fy * p[FX + 2] {
+        a = 0.0
+        b = 0.0
+        for k in 0..8 {
+            x = small(i % fx * 2 + (k & 1), open[0])
+            y = small(i / fx % fy * 2 + (k >> 1 & 1), open[1])
+            z = small(i / (fx * fy) * 2 + (k >> 2), open[2])
+            j = 16 + ((z * open[1] + y) * open[0] + x) * 4 + 3
+            a = a + fromBits(open[j]) * 0.125
+            b = b + fromBits(close[j]) * 0.125
+        }
+        if p[LAYERS] == 1 { p[p[SMOKE_AT] + i] = floatBits(0.5 * (a + b)) } else {
+            p[p[SMOKE_AT] + i] = floatBits(a)
+            p[p[SMOKE_AT] + fx * fy * p[FX + 2] + i] = floatBits(b)
+        }
+    }
+}
+
+// Whole extinction, droplets, wall, and what columns absorb, for each cell.
+fn mix(mut p: u64[], open: u64[], close: u64[]) {
+    nx = p[NX]
+    ny = p[NY]
+    n = p[CELLS]
+    step = vec.load(p, STEP)
+    low = vec.load(p, LOW)
+    least = num.min(step.x, num.min(step.y, step.z))
+    impact = p[LOOK + tracesmokebox.FLAGS] & tracesmokebox.impact != 0
+    for t in 0..p[LAYERS] {
+        e = tracesmokejet.poses(p, p[JETS_AT], p[JETS], f64(t))
+        for i in 0..n {
+            all = 0.0
+            wet = 0.0
+            for k in 0..64 {
+                x = small(i % nx * 4 + (k & 3), open[0])
+                y = small(i / nx % ny * 4 + (k >> 2 & 3), open[1])
+                z = small(i / (nx * ny) * 4 + (k >> 4), open[2])
+                j = 16 + ((z * open[1] + y) * open[0] + x) * 4
+                if t == 0 {
+                    all = all + fromBits(open[j + 3])
+                    wet = wet + fromBits(open[j])
+                } else {
+                    all = all + fromBits(close[j + 3])
+                    wet = wet + fromBits(close[j])
+                }
+            }
+            all = all / 64.0
+            wet = wet / 64.0
+            walls = countWalls(p, i)
+            solid = walls > 0
+            // A single cell of floor must not hide the seven around it.
+            if impact { solid = walls == 8 }
+            // A thin sheet can share a cell with steam and still hold all light.
+            if (all - wet) * least >= num.log(1024.0) { solid = true }
+            q = middle(p, i)
+            sum = 0.0
+            for k in 0..p[JETS] { if tracesmokejet.inside(e, k * tracesmokejet.POSE, q) { sum = sum + e[k * tracesmokejet.POSE + tracesmokejet.P_ABSORBS] } }
+            at = p[MEDIUM_AT] + (t * n + i) * 4
+            p[at] = floatBits(all)
+            p[at + 1] = floatBits(wet)
+            p[at + 2] = 0
+            if solid { p[at + 2] = floatBits(1.0) }
+            p[at + 3] = floatBits(sum)
+        }
+    }
+}
+
+fn wallAt(p: u64[], i: u64, k: u64) -> bool {
+    if p[BLOCKED_AT] == 0 { return false }
+    x = small(i % p[NX] * 2 + (k & 1), p[FX])
+    y = small(i / p[NX] % p[NY] * 2 + (k >> 1 & 1), p[FX + 1])
+    z = small(i / (p[NX] * p[NY]) * 2 + (k >> 2), p[FX + 2])
+    return real(p, p[BLOCKED_AT] + (z * p[FX + 1] + y) * p[FX] + x) > 0.99
+}
+
+fn countWalls(p: u64[], i: u64) -> u64 {
+    if p[BLOCKED_AT] == 0 { return 0 }
+    sum = 0
+    for k in 0..8 { if wallAt(p, i, k) { sum = sum + 1 } }
+    return sum
+}
+
+// The middle of a cell, or of its open part when walls cut into it.
+fn middle(p: u64[], i: u64) -> vec.V3 {
+    x = f64(i % p[NX]) + 0.5
+    y = f64(i / p[NX] % p[NY]) + 0.5
+    z = f64(i / (p[NX] * p[NY])) + 0.5
+    walls = countWalls(p, i)
+    if walls > 0 && walls < 8 {
+        sx = 0.0
+        sy = 0.0
+        sz = 0.0
+        for k in 0..8 { if !wallAt(p, i, k) {
+            sx = sx + f64(k & 1) - 0.5
+            sy = sy + f64(k >> 1 & 1) - 0.5
+            sz = sz + f64(k >> 2) - 0.5
+        } }
+        x = x + 0.5 * sx / f64(8 - walls)
+        y = y + 0.5 * sy / f64(8 - walls)
+        z = z + 0.5 * sz / f64(8 - walls)
+    }
+    s = vec.load(p, STEP)
+    l = vec.load(p, LOW)
+    return vec.V3(l.x + x * s.x, l.y + y * s.y, l.z + z * s.z)
+}
+
+// The droplets for packets.
+fn droplets(mut p: u64[], open: u64[], close: u64[]) {
+    many = (open.len - 16) / 4
+    at = p[FINE_AT]
+    for i in 0..many {
+        p[at + i] = open[16 + i * 4]
+        if p[LAYERS] > 1 { p[at + many + i] = close[16 + i * 4] }
+        if fromBits(open[16 + i * 4]) > 0.0 || fromBits(close[16 + i * 4]) > 0.0 {
+            // Samples between cells reach one cell further.
+            for k in 0..8 {
+                x = reach(i % open[0], k & 1, open[0]) / 4
+                y = reach(i / open[0] % open[1], k >> 1 & 1, open[1]) / 4
+                z = reach(i / (open[0] * open[1]), k >> 2, open[2]) / 4
+                p[p[BUSY_AT] + (small(z, p[NZ]) * p[NY] + small(y, p[NY])) * p[NX] + small(x, p[NX])] = 1
+            }
+        }
+    }
+}
+
+fn reach(i: u64, up: u64, n: u64) -> u64 {
+    if up == 1 { return small(i + 1, n) }
+    if i == 0 { return 0 }
+    return i - 1
+}
+
+// ---- The first collision ----
+
+// How far it is to the faces of the box, from a point inside.
+fn leaves(u: f64, v: f64, t: f64, dx: f64, dy: f64, dz: f64) -> f64 {
+    far = 1.0e300
+    if dx > 1.0e-20 { far = num.min(far, (1.0 - u) / dx) } else if dx < -1.0e-20 { far = num.min(far, (0.0 - u) / dx) }
+    if dy > 1.0e-20 { far = num.min(far, (1.0 - v) / dy) } else if dy < -1.0e-20 { far = num.min(far, (0.0 - v) / dy) }
+    if dz > 1.0e-20 { far = num.min(far, (1.0 - t) / dz) } else if dz < -1.0e-20 { far = num.min(far, (0.0 - t) / dz) }
+    return far
+}
+
+// What smoke, walls and columns leave of light along a straight way.
+fn passes(p: u64[], e: f64[], layer: u64, q: vec.V3, way: vec.V3, dist: f64) -> f64 {
+    tau = tracesmokejet.depth(e, p[JETS], q, way, dist)
+    span = vec.load(p, SPAN)
+    low = vec.load(p, LOW)
+    nx = p[FX]
+    ny = p[FX + 1]
+    nz = p[FX + 2]
+    fx = f64(nx)
+    fy = f64(ny)
+    fz = f64(nz)
+    u = (q.x - low.x) / span.x
+    v = (q.y - low.y) / span.y
+    t = (q.z - low.z) / span.z
+    dx = way.x / span.x
+    dy = way.y / span.y
+    dz = way.z / span.z
+    far = num.min(dist, leaves(u, v, t, dx, dy, dz))
+    if !(far > 0.0) { return num.exp(0.0 - tau) }
+    count = u64(num.max(1.0, num.ceil(num.max(num.abs(dx) * fx, num.max(num.abs(dy) * fy, num.abs(dz) * fz)) * far * 1.25)))
+    ds = far / f64(count)
+    base = p[SMOKE_AT] + layer * nx * ny * nz
+    walls = p[BLOCKED_AT]
+    sy = nx
+    sz = nx * ny
+    for k in 0..count {
+        if tau >= 24.0 { break }
+        r = (f64(k) + 0.5) * ds
+        x = num.clamp((u + dx * r) * fx, 0.0, fx - 0.000001)
+        y = num.clamp((v + dy * r) * fy, 0.0, fy - 0.000001)
+        z = num.clamp((t + dz * r) * fz, 0.0, fz - 0.000001)
+        if walls != 0 { if fromBits(p[walls + (u64(z) * ny + u64(y)) * nx + u64(x)]) > 0.99 { return 0.0 } }
+        x = num.clamp(x - 0.5, 0.0, fx - 1.0)
+        y = num.clamp(y - 0.5, 0.0, fy - 1.0)
+        z = num.clamp(z - 0.5, 0.0, fz - 1.0)
+        ix = u64(x)
+        iy = u64(y)
+        iz = u64(z)
+        x = x - f64(ix)
+        y = y - f64(iy)
+        z = z - f64(iz)
+        ox = 0
+        oy = 0
+        oz = 0
+        if ix + 1 < nx { ox = 1 }
+        if iy + 1 < ny { oy = sy }
+        if iz + 1 < nz { oz = sz }
+        at = base + (iz * ny + iy) * nx + ix
+        a = fromBits(p[at])
+        a = a + (fromBits(p[at + ox]) - a) * x
+        b = fromBits(p[at + oy])
+        b = b + (fromBits(p[at + oy + ox]) - b) * x
+        a = a + (b - a) * y
+        at = at + oz
+        c = fromBits(p[at])
+        c = c + (fromBits(p[at + ox]) - c) * x
+        b = fromBits(p[at + oy])
+        b = b + (fromBits(p[at + oy + ox]) - b) * x
+        c = c + (b - c) * y
+        tau = tau + ds * (a + (c - a) * z)
+    }
+    return num.exp(0.0 - tau)
+}
+
+// One over the squared distance, but over a ball of the size of a stratum.
+fn fade(dist: f64, radius: f64) -> f64 {
+    x = dist / radius
+    if x > 12.0 { return 1.0 / (dist * dist) }
+    if x < 0.001 { return 3.0 / (radius * radius) }
+    q = (1.0 - x * x) * num.log((1.0 + x) / num.max(num.abs(1.0 - x), 0.0000001)) / (2.0 * x)
+    return 1.5 * (1.0 + q) / (radius * radius)
+}
+
+// The height of a direction raised to the power of a sky.
+fn rise(y: f64, power: f64) -> f64 {
+    if power == 0.0 { return 1.0 }
+    if y <= 0.0 { return 0.0 }
+    return num.pow(y, power)
+}
+
+fn fraction(x: f64) -> f64 {
+    return x - num.floor(x)
+}
+
+// Layer iz of the light that arrives straight from its sources, eight words for
+// each cell and group: light, use, mean direction, use.
+fn first(p: u64[], at: u64[], iz: u64, mut out: u64[], to: u64) {
+    nx = p[NX]
+    ny = p[NY]
+    layer = at[0]
+    white = vec.load(p, LOOK + tracesmokebox.ALBEDO)
+    e = tracesmokejet.poses(p, p[JETS_AT], p[JETS], f64(layer))
+    zenith = vec.load(p, ZENITH)
+    above = zenith.x + zenith.y + zenith.z > 0.0
+    power = real(p, POWER)
+    for i in 0..nx * ny { for g in 0..p[GROUPS] {
+        o = to + (g * nx * ny + i) * 8
+        for k in 0..8 { out[o + k] = 0 }
+        c = iz * nx * ny + i
+        m = p[MEDIUM_AT] + (layer * p[CELLS] + c) * 4
+        if real(p, m + 2) < 0.5 && real(p, m + 1) > 0.0 && white.x + white.y + white.z > 0.0 {
+            q = middle(p, c)
+            sum = tracesmokebox.gray(0.0)
+            lean = tracesmokebox.gray(0.0)
+            if g == 0 && p[JETS] > 0 {
+                for j in 0..p[JETS] {
+                    a = j * tracesmokejet.POSE
+                    for k in 0..STRATA {
+                        u = (f64(k) + 0.5) / f64(STRATA)
+                        s = tracesmokejet.pick(e, a, u, fraction((f64(k) + 0.5) * 0.61803399), fraction(f64(k) * 0.41421356))
+                        way = vec.sub(vec.V3(s.x, s.y, s.z), q)
+                        dist = vec.length(way)
+                        if dist > 0.0 { way = vec.mul(way, 1.0 / dist) } else { way = tracesmokejet.get(e, a + tracesmokejet.P_AXIS) }
+                        r = tracesmokejet.radius(e, a, u)
+                        ball = num.pow(0.75 * r * r * e[a + tracesmokejet.P_LENGTH] * s.odds / f64(STRATA), 1.0 / 3.0)
+                        light = vec.mul(vec.V3(s.r, s.g, s.b), fade(dist, ball) * passes(p, e, layer, q, way, dist) / f64(STRATA))
+                        sum = vec.add(sum, light)
+                        lean = vec.add(lean, vec.mul(way, tracesmokebox.luma(light)))
+                    }
+                }
+            } else {
+                for j in 0..p[LAMPS] {
+                    b = tracesmokelamp.beam(p, p[LAMPS_AT] + j * tracesmokelamp.ROW, p[TABLES_AT], q, 0.0, 0.0)
+                    if b.r + b.g + b.b > 0.0 {
+                        way = vec.V3(b.x, b.y, b.z)
+                        light = vec.mul(vec.V3(b.r, b.g, b.b), passes(p, e, layer, q, way, b.far))
+                        sum = vec.add(sum, light)
+                        lean = vec.add(lean, vec.mul(way, tracesmokebox.luma(light)))
+                    }
+                }
+                if above { for k in 0..SKIES {
+                    y = 1.0 - 2.0 * (f64(k) + 0.5) / f64(SKIES)
+                    r = sqrt(1.0 - y * y)
+                    a = 2.39996323 * f64(k)
+                    way = vec.V3(r * num.cos(a), y, r * num.sin(a))
+                    high = rise(y, power)
+                    if high > 0.0 {
+                        light = vec.mul(zenith, high * passes(p, e, layer, q, way, 1.0e300) * 4.0 * num.pi() / f64(SKIES))
+                        sum = vec.add(sum, light)
+                        lean = vec.add(lean, vec.mul(way, tracesmokebox.luma(light)))
+                    }
+                } }
+            }
+            vec.store(mut out, o, vec.scale(sum, white))
+            out[o + 3] = floatBits(1.0)
+            vec.store(mut out, o + 4, vec.mul(lean, 1.0 / num.max(tracesmokebox.luma(sum), 1.0e-20)))
+            out[o + 7] = floatBits(1.0)
+        }
+    } }
+}
+
+// ---- The next three ----
+
+// Layer iz of the light that arrives after one more flight: eight words a cell
+// as above. `at` holds the layer, the group and the flight from 1 to 4. The
+// fourth takes hardly turned light as not turned at all.
+fn gather(p: u64[], at: u64[], iz: u64, mut out: u64[], to: u64) {
+    nx = p[NX]
+    ny = p[NY]
+    nz = p[NZ]
+    n = p[CELLS]
+    order = at[2]
+    white = vec.load(p, LOOK + tracesmokebox.ALBEDO)
+    l = tracesmokelobe.lobesOf(p, LOOK)
+    ahead = 0.0
+    if order == 4 { ahead = tracesmokelobe.forward(l, white) }
+    light = plane(p, order - 1, at[1], at[0], false)
+    turn = plane(p, order - 1, at[1], at[0], true)
+    medium = p[MEDIUM_AT] + at[0] * n * 4
+    span = vec.load(p, SPAN)
+    fx = f64(nx)
+    fy = f64(ny)
+    fz = f64(nz)
+    for i in 0..nx * ny {
+        o = to + i * 8
+        for k in 0..8 { out[o + k] = 0 }
+        c = iz * nx * ny + i
+        if real(p, turn + c * 4 + 3) > 0.0 {
+            f = vec.load(p, turn + c * 4)
+            long = vec.length(f)
+            axis = vec.V3(0.0, 1.0, 0.0)
+            if long > 0.0 { axis = vec.mul(f, 1.0 / long) }
+            k = num.min(long, 1.0)
+            ga = l.narrow * k
+            gb = l.wide * k
+            u = (f64(i % nx) + 0.5) / fx
+            v = (f64(i / nx) + 0.5) / fy
+            t = (f64(iz) + 0.5) / fz
+            sumR = 0.0
+            sumG = 0.0
+            sumB = 0.0
+            lean = tracesmokebox.gray(0.0)
+            for j in 0..TURNS {
+                g = 0.0
+                many = f64(TURNS - 2 * CONE)
+                if j < 2 * CONE { many = f64(CONE) }
+                if j < CONE { g = ga } else if j < 2 * CONE { g = gb }
+                mu = tracesmokebox.pickLobe((f64(j % CONE) + 0.5) / many, g)
+                way = tracesmokebox.bend(axis, mu, 2.39996323 * (f64(j) + 0.37 * f64(order)))
+                odds = (f64(CONE) * (tracesmokebox.lobe(mu, ga) + tracesmokebox.lobe(mu, gb)) + f64(TURNS - 2 * CONE) * tracesmokebox.FLAT) / f64(TURNS)
+                dx = way.x / span.x
+                dy = way.y / span.y
+                dz = way.z / span.z
+                far = leaves(u, v, t, dx, dy, dz)
+                ds = 0.75 / num.max(num.abs(dx) * fx, num.max(num.abs(dy) * fy, num.abs(dz) * fz))
+                keeps = 1.0
+                r = 0.0
+                red = 0.0
+                green = 0.0
+                blue = 0.0
+                while r < far && keeps > 0.00001 {
+                    h = num.min(far - r, ds)
+                    x = u64(num.clamp((u + dx * (r + 0.5 * h)) * fx, 0.0, fx - 0.5))
+                    y = u64(num.clamp((v + dy * (r + 0.5 * h)) * fy, 0.0, fy - 0.5))
+                    z = u64(num.clamp((t + dz * (r + 0.5 * h)) * fz, 0.0, fz - 0.5))
+                    q = ((z * ny + y) * nx + x) * 4
+                    if fromBits(p[medium + q + 2]) > 0.5 { break }
+                    wet = fromBits(p[medium + q + 1])
+                    sigma = fromBits(p[medium + q]) + fromBits(p[medium + q + 3]) - wet * ahead
+                    if sigma > 0.0 {
+                        pass = num.exp(0.0 - h * sigma)
+                        if wet > 0.0 {
+                            w = keeps * (1.0 - pass) * wet / sigma * tracesmokelobe.blurred(l, way, vec.load(p, turn + q))
+                            red = red + fromBits(p[light + q]) * w
+                            green = green + fromBits(p[light + q + 1]) * w
+                            blue = blue + fromBits(p[light + q + 2]) * w
+                        }
+                        keeps = keeps * pass
+                    }
+                    r = r + ds
+                }
+                sumR = sumR + red / odds
+                sumG = sumG + green / odds
+                sumB = sumB + blue / odds
+                lean = vec.add(lean, vec.mul(way, (0.2126 * red + 0.7152 * green + 0.0722 * blue) / odds))
+            }
+            sum = vec.mul(vec.V3(sumR, sumG, sumB), 1.0 / f64(TURNS))
+            if order < 4 {
+                vec.store(mut out, o + 4, vec.mul(lean, 1.0 / num.max(tracesmokebox.luma(vec.mul(sum, f64(TURNS))), 1.0e-20)))
+                out[o + 7] = floatBits(1.0)
+                sum = vec.scale(sum, white)
+            }
+            vec.store(mut out, o, sum)
+            out[o + 3] = floatBits(1.0)
+        }
+    }
+}
+
+// ---- Packets from columns ----
+
+// The part of the packets that have the number `lane` modulo BATCHES. Every
+// batch has its own sums, so that the result does not depend on the workers.
+fn batch(p: u64[], at: u64[], lane: u64, mut out: u64[], to: u64) {
+    n = p[CELLS]
+    nx = p[NX]
+    ny = p[NY]
+    nz = p[NZ]
+    fx = nx * 4
+    fy = ny * 4
+    fz = nz * 4
+    layer = at[0]
+    count = p[PACKETS]
+    jets = p[JETS]
+    e = tracesmokejet.poses(p, p[JETS_AT], jets, f64(layer))
+    low = vec.load(p, LOW)
+    span = vec.load(p, SPAN)
+    step = vec.load(p, STEP)
+    ds = 0.25 * num.min(step.x, num.min(step.y, step.z))
+    white = vec.load(p, LOOK + tracesmokebox.ALBEDO)
+    l = tracesmokelobe.lobesOf(p, LOOK)
+    eye = vec.load(p, EYE + layer * 3)
+    walls = p[BLOCKED_AT]
+    fine = p[FINE_AT] + layer * fx * fy * fz
+    busy = p[BUSY_AT]
+    r = array(tracesmokebox.SCRATCH)
+    for i in 0..n * LANES { out[to + i] = 0 }
+    id = lane
+    while id < count {
+        tracesmokebox.begin(mut r, num.hash2(id, layer), 0x9ac)
+        jet = id % jets
+        share = (count + jets - 1 - jet) / jets
+        u = num.min((f64(id / jets) + tracesmokebox.draw(mut r)) / f64(share), 1.0 - 1.0e-12)
+        v = tracesmokebox.draw(mut r)
+        s = tracesmokejet.launch(e, jet * tracesmokejet.POSE, u, v, tracesmokebox.draw(mut r))
+        c = vec.mul(vec.V3(s.r, s.g, s.b), 4.0 * num.pi() / f64(share))
+        q = vec.V3(s.x, s.y, s.z)
+        mu = 2.0 * tracesmokebox.draw(mut r) - 1.0
+        d = tracesmokebox.bend(vec.V3(0.0, 1.0, 0.0), mu, num.tau() * tracesmokebox.draw(mut r))
+        enter = tracesmokebox.chord(q, d, low, vec.add(low, span), 1.0e300)
+        alive = enter.end > enter.start && c.x + c.y + c.z > 0.0
+        if alive && enter.start > 0.0 {
+            c = vec.mul(c, num.exp(0.0 - tracesmokejet.depth(e, jets, q, d, enter.start)))
+            q = tracesmokebox.along(q, d, enter.start)
+        }
+        order = 1
+        while alive && order <= p[LOOK + tracesmokebox.BOUNCES] {
+            u = num.clamp01((q.x - low.x) / span.x)
+            v = num.clamp01((q.y - low.y) / span.y)
+            w = num.clamp01((q.z - low.z) / span.z)
+            dx = d.x / span.x
+            dy = d.y / span.y
+            dz = d.z / span.z
+            end = leaves(u, v, w, dx, dy, dz)
+            if !(end > 0.0) { break }
+            cell = 0
+            chance = 0.0
+            moment = 0.0
+            flight = 0.0 - num.log(tracesmokebox.draw(mut r) + 0.00000002980232238769531)
+            t = 0.0
+            struck = false
+            while t < end && !struck {
+                h = num.min(end - t, ds)
+                x = num.clamp01(u + (t + 0.5 * h) * dx)
+                y = num.clamp01(v + (t + 0.5 * h) * dy)
+                z = num.clamp01(w + (t + 0.5 * h) * dz)
+                k = (small(u64(z * f64(nz)), nz) * ny + small(u64(y * f64(ny)), ny)) * nx + small(u64(x * f64(nx)), nx)
+                if walls != 0 { if fromBits(p[walls + (small(u64(z * f64(nz * 2)), nz * 2) * ny * 2 + small(u64(y * f64(ny * 2)), ny * 2)) * nx * 2 + small(u64(x * f64(nx * 2)), nx * 2)]) > 0.99 {
+                    end = t
+                    break
+                } }
+                if p[busy + k] == 0 { t = t + h } else {
+                    tau = h * tap(p, fine, fx, fy, fz, x * f64(fx) - 0.5, y * f64(fy) - 0.5, z * f64(fz) - 0.5)
+                    if order >= 2 && tau > 0.0 {
+                        if k != cell {
+                            score(p, e, jets, l, c, q, d, eye, chance, moment, mut out, to + cell * LANES)
+                            cell = k
+                            chance = 0.0
+                            moment = 0.0
+                        }
+                        pass = num.exp(0.0 - tau)
+                        part = 1.0 - pass
+                        middleOf = 0.5 - tau / 12.0
+                        if tau >= 0.05 { middleOf = 1.0 / tau - pass / part }
+                        // A sure share everywhere, and the rest where the packet
+                        // stops. Both have the same mean.
+                        blend = 1.0 / (1.0 + 4.0 * tau)
+                        chance = chance + blend * part
+                        moment = moment + blend * part * (t + h * middleOf)
+                        if flight < tau {
+                            chance = chance + 1.0 - blend
+                            moment = moment + (1.0 - blend) * (t + h * flight / tau)
+                        }
+                    }
+                    if flight < tau {
+                        t = t + h * flight / tau
+                        struck = true
+                    } else {
+                        t = t + h
+                        flight = flight - tau
+                    }
+                }
+            }
+            score(p, e, jets, l, c, q, d, eye, chance, moment, mut out, to + cell * LANES)
+            if struck {
+                c = vec.mul(vec.scale(c, white), num.exp(0.0 - tracesmokejet.depth(e, jets, q, d, t)))
+                q = tracesmokebox.along(q, d, t)
+                d = tracesmokelobe.scatter(l, d, mut r)
+                alive = c.x + c.y + c.z > 0.0
+            } else { alive = false }
+            order = order + 1
+        }
+        id = id + BATCHES
+    }
+}
+
+fn tap(p: u64[], at: u64, nx: u64, ny: u64, nz: u64, xIn: f64, yIn: f64, zIn: f64) -> f64 {
+    x = num.clamp(xIn, 0.0, f64(nx) - 1.0)
+    y = num.clamp(yIn, 0.0, f64(ny) - 1.0)
+    z = num.clamp(zIn, 0.0, f64(nz) - 1.0)
+    i = u64(x)
+    j = u64(y)
+    k = u64(z)
+    ox = 0
+    oy = 0
+    oz = 0
+    if i + 1 < nx { ox = 1 }
+    if j + 1 < ny { oy = nx }
+    if k + 1 < nz { oz = nx * ny }
+    c = at + (k * ny + j) * nx + i
+    a = num.mix(num.mix(real(p, c), real(p, c + ox), x - f64(i)), num.mix(real(p, c + oy), real(p, c + oy + ox), x - f64(i)), y - f64(j))
+    c = c + oz
+    b = num.mix(num.mix(real(p, c), real(p, c + ox), x - f64(i)), num.mix(real(p, c + oy), real(p, c + oy + ox), x - f64(i)), y - f64(j))
+    return num.mix(a, b, z - f64(k))
+}
+
+// Add what a packet leaves in one cell.
+fn score(p: u64[], e: f64[], jets: u64, l: tracesmokelobe.Lobes, light: vec.V3, q: vec.V3, d: vec.V3, eye: vec.V3, chance: f64, moment: f64, mut out: u64[], at: u64) {
+    if chance <= 0.0 { return }
+    t = moment / chance
+    c = vec.mul(light, chance * num.exp(0.0 - tracesmokejet.depth(e, jets, q, d, t)))
+    y = tracesmokebox.luma(c)
+    mu = vec.dot(d, vec.unit(vec.sub(eye, tracesmokebox.along(q, d, t))))
+    // Rays add the narrow peak themselves.
+    f = tracesmokelobe.spike(l)
+    g = l.narrow
+    if f > 0.0 { g = g / (1.0 + g) }
+    share = num.mix((1.0 - f) * tracesmokebox.lobe(mu, g), tracesmokebox.lobe(mu, l.wide), l.share)
+    plus(mut out, at, c)
+    plus(mut out, at + 3, vec.mul(d, 0.0 - y))
+    plus(mut out, at + 6, vec.mul(c, share))
+}
+
+fn plus(mut out: u64[], at: u64, v: vec.V3) {
+    out[at] = floatBits(fromBits(out[at]) + v.x)
+    out[at + 1] = floatBits(fromBits(out[at + 1]) + v.y)
+    out[at + 2] = floatBits(fromBits(out[at + 2]) + v.z)
+}
+
+fn walk(mut p: u64[], layer: u64, workers: u64) {
+    words = p[CELLS] * LANES
+    at = array(1)
+    at[0] = layer
+    all = array(words * BATCHES)
+    particlework.spread(p, at, BATCHES, words, workers, batch, mut all, 0)
+    for i in 0..words {
+        sum = 0.0
+        for k in 0..BATCHES { sum = sum + fromBits(all[k * words + i]) }
+        p[p[PACKETS_AT] + layer * words + i] = floatBits(sum)
+    }
+}
+
+// What packets left around each cell, as light after flight `order`. The second
+// plane has all collisions from the second on, and the third the same as the
+// camera sees it. The others stay dark.
+fn collect(p: u64[], layer: u64, order: u64, mut out: u64[]) {
+    nx = p[NX]
+    ny = p[NY]
+    nz = p[NZ]
+    n = p[CELLS]
+    white = vec.load(p, LOOK + tracesmokebox.ALBEDO)
+    step = vec.load(p, STEP)
+    medium = p[MEDIUM_AT] + layer * n * 4
+    from = p[PACKETS_AT] + layer * n * LANES
+    turn = plane(p, 0, 0, layer, true)
+    seen = order == 2
+    for i in 0..n {
+        for k in 0..8 { out[i * 8 + k] = 0 }
+        if real(p, turn + i * 4 + 3) > 0.0 {
+            sum = tracesmokebox.gray(0.0)
+            lean = tracesmokebox.gray(0.0)
+            if order <= 2 {
+                // Dense steam blurs its light, so it takes a wider look around.
+                blend = 0.0
+                if seen { blend = tracesmokebox.smooth(0.05, 1.0, real(p, medium + i * 4 + 1) * num.min(step.x, num.min(step.y, step.z))) }
+                side = 0.25
+                if seen { side = 0.125 }
+                side = num.mix(side, 0.34, blend)
+                wide = 1
+                if blend > 0.0 { wide = 2 }
+                mass = 0.0
+                x = i % nx
+                y = i / nx % ny
+                z = i / (nx * ny)
+                for c in 0..(2 * wide + 1) * (2 * wide + 1) * (2 * wide + 1) {
+                    a = c % (2 * wide + 1)
+                    b = c / (2 * wide + 1) % (2 * wide + 1)
+                    d = c / ((2 * wide + 1) * (2 * wide + 1))
+                    if x + a >= wide && y + b >= wide && z + d >= wide && x + a < nx + wide && y + b < ny + wide && z + d < nz + wide {
+                        j = ((z + d - wide) * ny + y + b - wide) * nx + x + a - wide
+                        if !(real(p, medium + j * 4 + 2) > 0.0) {
+                            w = weigh(a, wide, side, blend) * weigh(b, wide, side, blend) * weigh(d, wide, side, blend)
+                            at = from + j * LANES
+                            if seen { sum = vec.add(sum, vec.mul(vec.load(p, at + 6), w)) } else {
+                                sum = vec.add(sum, vec.mul(vec.load(p, at), w))
+                                lean = vec.add(lean, vec.mul(vec.load(p, at + 3), w))
+                            }
+                            mass = mass + w * real(p, medium + j * 4 + 1)
+                        }
+                    }
+                }
+                if !seen { lean = vec.mul(lean, 1.0 / num.max(tracesmokebox.luma(sum), 1.0e-20)) }
+                sum = vec.mul(vec.scale(sum, white), 1.0 / num.max(mass * step.x * step.y * step.z, 1.0e-20))
+            }
+            vec.store(mut out, i * 8, sum)
+            out[i * 8 + 3] = floatBits(1.0)
+            vec.store(mut out, i * 8 + 4, lean)
+            out[i * 8 + 7] = floatBits(1.0)
+        }
+    }
+}
+
+fn weigh(a: u64, wide: u64, side: f64, blend: f64) -> f64 {
+    if a == wide { return 1.0 }
+    if a + 1 == wide || a == wide + 1 { return side }
+    return 0.042 * blend
+}
+
+// ---- All later ones ----
+
+const AIR = 0
+const FOG = 1
+const WALL = 2
+
+// Rows of a level: cells along x, y and z, and its first cell. The number of
+// levels stands behind them, then the number of all cells.
+fn sizes(p: u64[]) -> u64[] {
+    s = array(DEEP * 4 + 2)
+    x = p[NX]
+    y = p[NY]
+    z = p[NZ]
+    sum = 0
+    count = 0
+    more = true
+    while more {
+        s[count * 4] = x
+        s[count * 4 + 1] = y
+        s[count * 4 + 2] = z
+        s[count * 4 + 3] = sum
+        sum = sum + x * y * z
+        count = count + 1
+        if x <= 4 && y <= 4 && z <= 4 || count == DEEP { more = false }
+        x = (x + 1) / 2
+        y = (y + 1) / 2
+        z = (z + 1) / 2
+    }
+    s[DEEP * 4] = count
+    s[DEEP * 4 + 1] = sum
+    return move s
+}
+
+// A wall makes the whole coarse cell a wall, so that no correction crosses it.
+// The spread of light is averaged as if the cells lay side by side, which keeps
+// thin steam beside a dense roll from being corrected too far.
+fn coarsen(s: u64[], mut tag: u64[], mut dark: f64[], mut far: f64[]) {
+    for l in 1..s[DEEP * 4] {
+        fx = s[l * 4 - 4]
+        fy = s[l * 4 - 3]
+        fz = s[l * 4 - 2]
+        nx = s[l * 4]
+        ny = s[l * 4 + 1]
+        for i in 0..nx * ny * s[l * 4 + 2] {
+            to = s[l * 4 + 3] + i
+            sum = 0.0
+            r = 0.0
+            g = 0.0
+            b = 0.0
+            count = 0
+            walls = 0
+            for k in 0..8 {
+                x = i % nx * 2 + (k & 1)
+                y = i / nx % ny * 2 + (k >> 1 & 1)
+                z = i / (nx * ny) * 2 + (k >> 2)
+                if x < fx && y < fy && z < fz {
+                    c = s[l * 4 - 1] + (z * fy + y) * fx + x
+                    if tag[c] == WALL { walls = walls + 1 }
+                    if tag[c] == FOG {
+                        sum = sum + far[c]
+                        r = r + dark[c * 3]
+                        g = g + dark[c * 3 + 1]
+                        b = b + dark[c * 3 + 2]
+                        count = count + 1
+                    }
+                }
+            }
+            tag[to] = AIR
+            if walls > 0 { tag[to] = WALL } else if count > 0 {
+                tag[to] = FOG
+                far[to] = sum / f64(count)
+                dark[to * 3] = r * 0.125
+                dark[to * 3 + 1] = g * 0.125
+                dark[to * 3 + 2] = b * 0.125
+            }
+        }
+    }
+}
+
+// What a cell loses through its faces, and what comes in, into out[0..4].
+// Light that leaves the steam does not come back.
+fn faces(s: u64[], l: u64, step: vec.V3, tag: u64[], far: f64[], phi: f64[], x: u64, y: u64, z: u64, mut out: f64[]) {
+    nx = s[l * 4]
+    ny = s[l * 4 + 1]
+    nz = s[l * 4 + 2]
+    c = s[l * 4 + 3] + (z * ny + y) * nx + x
+    own = far[c]
+    loss = 0.0
+    r = 0.0
+    g = 0.0
+    b = 0.0
+    for f in 0..6 {
+        j = c
+        h = 1.0 / step.x
+        there = false
+        if f == 0 { there = x > 0 } else if f == 1 { there = x + 1 < nx } else if f == 2 { there = y > 0 } else if f == 3 { there = y + 1 < ny } else if f == 4 { there = z > 0 } else { there = z + 1 < nz }
+        if there { if f == 0 { j = c - 1 } else if f == 1 { j = c + 1 } else if f == 2 { j = c - nx } else if f == 3 { j = c + nx } else if f == 4 { j = c - nx * ny } else { j = c + nx * ny } }
+        if f == 2 || f == 3 { h = 1.0 / step.y }
+        if f > 3 { h = 1.0 / step.z }
+        if there { there = tag[j] == FOG }
+        if there {
+            a = 2.0 * own * far[j] / num.max(own + far[j], 1.0e-30) * h * h
+            loss = loss + a
+            r = r + a * phi[j * 3]
+            g = g + a * phi[j * 3 + 1]
+            b = b + a * phi[j * 3 + 2]
+        } else { loss = loss + 0.5 * h }
+    }
+    out[0] = loss
+    out[1] = r
+    out[2] = g
+    out[3] = b
+}
+
+fn smooth(s: u64[], l: u64, step: vec.V3, tag: u64[], dark: f64[], far: f64[], rhs: f64[], mut phi: f64[], mut next: f64[], times: u64) {
+    nx = s[l * 4]
+    ny = s[l * 4 + 1]
+    base = s[l * 4 + 3]
+    n = nx * ny * s[l * 4 + 2]
+    o = floats(4)
+    for t in 0..times {
+        for i in 0..n {
+            c = base + i
+            if tag[c] == FOG {
+                faces(s, l, step, tag, far, phi, i % nx, i / nx % ny, i / (nx * ny), mut o)
+                for k in 0..3 { next[c * 3 + k] = phi[c * 3 + k] * 0.2 + 0.8 * (rhs[c * 3 + k] + o[1 + k]) / num.max(dark[c * 3 + k] + o[0], 1.0e-30) }
+            }
+        }
+        for i in base * 3..(base + n) * 3 { phi[i] = next[i] }
+    }
+}
+
+fn restrict(s: u64[], l: u64, step: vec.V3, tag: u64[], dark: f64[], far: f64[], mut rhs: f64[], mut phi: f64[]) {
+    nx = s[l * 4]
+    ny = s[l * 4 + 1]
+    cx = s[l * 4 + 4]
+    cy = s[l * 4 + 5]
+    base = s[l * 4 + 7]
+    for i in base * 3..(base + cx * cy * s[l * 4 + 6]) * 3 {
+        rhs[i] = 0.0
+        phi[i] = 0.0
+    }
+    o = floats(4)
+    for i in 0..nx * ny * s[l * 4 + 2] {
+        c = s[l * 4 + 3] + i
+        if tag[c] == FOG {
+            x = i % nx
+            y = i / nx % ny
+            z = i / (nx * ny)
+            faces(s, l, step, tag, far, phi, x, y, z, mut o)
+            to = (base + (z / 2 * cy + y / 2) * cx + x / 2) * 3
+            for k in 0..3 { rhs[to + k] = rhs[to + k] + 0.125 * (rhs[c * 3 + k] + o[1 + k] - (dark[c * 3 + k] + o[0]) * phi[c * 3 + k]) }
+        }
+    }
+}
+
+fn prolong(s: u64[], l: u64, tag: u64[], mut phi: f64[]) {
+    nx = s[l * 4]
+    ny = s[l * 4 + 1]
+    nz = s[l * 4 + 2]
+    cx = s[l * 4 + 4]
+    cy = s[l * 4 + 5]
+    cz = s[l * 4 + 6]
+    base = s[l * 4 + 7]
+    for i in 0..nx * ny * nz {
+        c = s[l * 4 + 3] + i
+        x = i % nx
+        y = i / nx % ny
+        z = i / (nx * ny)
+        if tag[c] == FOG && tag[base + (z / 2 * cy + y / 2) * cx + x / 2] == FOG {
+            u = num.clamp((f64(x) + 0.5) * f64(cx) / f64(nx) - 0.5, 0.0, f64(cx - 1))
+            v = num.clamp((f64(y) + 0.5) * f64(cy) / f64(ny) - 0.5, 0.0, f64(cy - 1))
+            t = num.clamp((f64(z) + 0.5) * f64(cz) / f64(nz) - 0.5, 0.0, f64(cz - 1))
+            x = u64(u)
+            y = u64(v)
+            z = u64(t)
+            u = u - f64(x)
+            v = v - f64(y)
+            t = t - f64(z)
+            sx = 0
+            sy = 0
+            sz = 0
+            if x + 1 < cx { sx = 3 }
+            if y + 1 < cy { sy = cx * 3 }
+            if z + 1 < cz { sz = cx * cy * 3 }
+            at = (base + (z * cy + y) * cx + x) * 3
+            for k in 0..3 {
+                a = num.mix(num.mix(phi[at + k], phi[at + sx + k], u), num.mix(phi[at + sy + k], phi[at + sx + sy + k], u), v)
+                b = num.mix(num.mix(phi[at + sz + k], phi[at + sz + sx + k], u), num.mix(phi[at + sz + sy + k], phi[at + sz + sx + sy + k], u), v)
+                phi[c * 3 + k] = phi[c * 3 + k] + a + (b - a) * t
+            }
+        }
+    }
+}
+
+// How much of the open sky reaches a face of a cell across empty air.
+fn screen(p: u64[], medium: u64, c: u64, axis: u64, up: bool, h: f64, white: vec.V3) -> vec.V3 {
+    nx = p[NX]
+    ny = p[NY]
+    at = c % nx
+    if axis == 1 { at = c / nx % ny }
+    if axis == 2 { at = c / (nx * ny) }
+    jump = 1
+    if axis == 1 { jump = nx }
+    if axis == 2 { jump = nx * ny }
+    many = at
+    if up { many = p[axis] - 1 - at }
+    if many == 0 { return tracesmokebox.gray(1.0) }
+    j = c
+    r = 0.0
+    g = 0.0
+    b = 0.0
+    for k in 0..many {
+        if up { j = j + jump } else { j = j - jump }
+        m = medium + j * 4
+        if real(p, m + 2) > 0.0 { return tracesmokebox.gray(0.0) }
+        all = real(p, m) + real(p, m + 3)
+        if k == 0 {
+            if all > 0.0 { return tracesmokebox.gray(0.0) }
+        } else {
+            wet = real(p, m + 1)
+            r = r + h * num.max(0.0, all - wet * white.x)
+            g = g + h * num.max(0.0, all - wet * white.y)
+            b = b + h * num.max(0.0, all - wet * white.z)
+        }
+    }
+    return vec.V3(num.exp(0.0 - r), num.exp(0.0 - g), num.exp(0.0 - b))
+}
+
+// The light from all sides after the fourth flight, for one layer.
+fn diffuse(mut p: u64[], layer: u64) {
+    n = p[CELLS]
+    nx = p[NX]
+    ny = p[NY]
+    s = sizes(p)
+    all = s[DEEP * 4 + 1]
+    levels = s[DEEP * 4]
+    tag = array(all)
+    dark = floats(all * 3)
+    far = floats(all)
+    rhs = floats(all * 3)
+    phi = floats(all * 3)
+    next = floats(all * 3)
+    step = vec.load(p, STEP)
+    white = vec.load(p, LOOK + tracesmokebox.ALBEDO)
+    sky = vec.load(p, LOOK + tracesmokebox.SKY)
+    lit = sky.x + sky.y + sky.z > 0.0
+    impact = p[LOOK + tracesmokebox.FLAGS] & tracesmokebox.impact != 0
+    l = tracesmokelobe.lobesOf(p, LOOK)
+    g = tracesmokelobe.mean(l)
+    ahead = tracesmokelobe.forward(l, white)
+    least = num.min(step.x, num.min(step.y, step.z))
+    medium = p[MEDIUM_AT] + layer * n * 4
+    last = p[LAST_AT] + layer * p[GROUPS] * n * 4
+    for i in 0..n {
+        total = real(p, medium + i * 4) + real(p, medium + i * 4 + 3)
+        wet = real(p, medium + i * 4 + 1)
+        if real(p, medium + i * 4 + 2) > 0.5 || wet == 0.0 && total * least >= 1.0 { tag[i] = WALL } else if total > 0.0 {
+            tag[i] = FOG
+            turns = wet * tracesmokebox.peak(white)
+            far[i] = 1.0 / (3.0 * (total - turns + turns * (1.0 - g)))
+            f = vec.load(p, last + i * 4)
+            if p[GROUPS] > 1 { f = vec.add(f, vec.load(p, last + (n + i) * 4)) }
+            dark[i * 3] = num.max(0.0, total - wet * white.x)
+            dark[i * 3 + 1] = num.max(0.0, total - wet * white.y)
+            dark[i * 3 + 2] = num.max(0.0, total - wet * white.z)
+            rhs[i * 3] = wet * (white.x - ahead) * f.x
+            rhs[i * 3 + 1] = wet * (white.y - ahead) * f.y
+            rhs[i * 3 + 2] = wet * (white.z - ahead) * f.z
+            if lit {
+                open = tracesmokebox.gray(0.0)
+                for k in 0..3 { for side in 0..2 {
+                    h = step.x
+                    if k == 1 { h = step.y }
+                    if k == 2 { h = step.z }
+                    view = 1.0
+                    // The ground below an impact sends no light of the sky.
+                    if impact {
+                        view = 0.5
+                        if k == 1 { view = f64(side) }
+                    }
+                    open = vec.add(open, vec.mul(screen(p, medium, i, k, side == 1, h, white), view / h))
+                } }
+                rhs[i * 3] = rhs[i * 3] + num.tau() * sky.x * open.x
+                rhs[i * 3 + 1] = rhs[i * 3 + 1] + num.tau() * sky.y * open.y
+                rhs[i * 3 + 2] = rhs[i * 3 + 2] + num.tau() * sky.z * open.z
+            }
+            if impact {
+                phi[i * 3] = num.tau() * sky.x
+                phi[i * 3 + 1] = num.tau() * sky.y
+                phi[i * 3 + 2] = num.tau() * sky.z
+            }
+        }
+    }
+    coarsen(s, mut tag, mut dark, mut far)
+    span = vec.load(p, SPAN)
+    size = floats(DEEP * 3)
+    for k in 0..levels {
+        size[k * 3] = span.x / f64(s[k * 4])
+        size[k * 3 + 1] = span.y / f64(s[k * 4 + 1])
+        size[k * 3 + 2] = span.z / f64(s[k * 4 + 2])
+    }
+    top = levels - 1
+    for cycle in 0..CYCLES {
+        for k in 0..top {
+            h = vec.V3(size[k * 3], size[k * 3 + 1], size[k * 3 + 2])
+            smooth(s, k, h, tag, dark, far, rhs, mut phi, mut next, 4)
+            restrict(s, k, h, tag, dark, far, mut rhs, mut phi)
+        }
+        smooth(s, top, vec.V3(size[top * 3], size[top * 3 + 1], size[top * 3 + 2]), tag, dark, far, rhs, mut phi, mut next, 24)
+        for j in 0..top {
+            k = top - 1 - j
+            prolong(s, k, tag, mut phi)
+            smooth(s, k, vec.V3(size[k * 3], size[k * 3 + 1], size[k * 3 + 2]), tag, dark, far, rhs, mut phi, mut next, 3)
+        }
+    }
+    to = p[FLOW_AT] + layer * n * 4
+    for i in 0..n {
+        f = vec.load(p, last + i * 4)
+        if p[GROUPS] > 1 { f = vec.add(f, vec.load(p, last + (n + i) * 4)) }
+        vec.store(mut p, to + i * 4, vec.add(f, vec.V3(num.max(0.0, phi[i * 3]), num.max(0.0, phi[i * 3 + 1]), num.max(0.0, phi[i * 3 + 2]))))
+        p[to + i * 4 + 3] = p[last + i * 4 + 3]
+    }
+}
+
+// ---- What the solver leaves ----
+
+// Four words a cell at a place from 0 to 1 along each side of the box, with the
+// mean of both layers. `at` is the first layer.
+fn between(p: u64[], at: u64, u: f64, v: f64, t: f64) -> tracesmokebox.Four {
+    nx = p[NX]
+    ny = p[NY]
+    nz = p[NZ]
+    x = num.clamp(u * f64(nx) - 0.5, 0.0, f64(nx - 1))
+    y = num.clamp(v * f64(ny) - 0.5, 0.0, f64(ny - 1))
+    z = num.clamp(t * f64(nz) - 0.5, 0.0, f64(nz - 1))
+    r = 0.0
+    g = 0.0
+    b = 0.0
+    a = 0.0
+    for k in 0..8 {
+        w = 1.0
+        i = u64(x)
+        j = u64(y)
+        l = u64(z)
+        if k & 1 == 1 {
+            w = w * (x - f64(i))
+            i = small(i + 1, nx)
+        } else { w = w * (1.0 - x + f64(i)) }
+        if k >> 1 & 1 == 1 {
+            w = w * (y - f64(j))
+            j = small(j + 1, ny)
+        } else { w = w * (1.0 - y + f64(j)) }
+        if k >> 2 == 1 {
+            w = w * (z - f64(l))
+            l = small(l + 1, nz)
+        } else { w = w * (1.0 - z + f64(l)) }
+        w = w / f64(p[LAYERS])
+        if w > 0.0 { for layer in 0..p[LAYERS] {
+            c = at + (layer * p[CELLS] + (l * ny + j) * nx + i) * 4
+            r = r + w * real(p, c)
+            g = g + w * real(p, c + 1)
+            b = b + w * real(p, c + 2)
+            a = a + w * real(p, c + 3)
+        } }
+    }
+    return tracesmokebox.Four(r, g, b, a)
+}
+
+// The first light for `tracesmokecone.given`, cold from lamps and hot from
+// columns. `grid` only gives the size.
+fn given(p: u64[], grid: u64[]) -> u64[] {
+    n = grid[0] * grid[1] * grid[2]
+    out = array(n * 8)
+    high = tracesmokebox.pitch(grid, 0, 1)
+    for i in 0..n {
+        sigma = 0.0
+        for t in 0..p[LAYERS] { sigma = sigma + real(p, p[SMOKE_AT] + t * n + i) / f64(p[LAYERS]) }
+        full = 1.0 - num.exp(0.0 - sigma * high)
+        u = (f64(i % grid[0]) + 0.5) / f64(grid[0])
+        v = (f64(i / grid[0] % grid[1]) + 0.5) / f64(grid[1])
+        w = (f64(i / (grid[0] * grid[1])) + 0.5) / f64(grid[2])
+        for g in 0..p[GROUPS] {
+            a = between(p, plane(p, 0, g, 0, false), u, v, w)
+            if a.a > 0.0 {
+                k = full * tracesmokebox.FLAT / a.a
+                at = i * 8
+                if g == 0 && p[JETS] > 0 { at = at + 4 }
+                vec.store(mut out, at, vec.V3(a.r * k, a.g * k, a.b * k))
+            }
+        }
+        out[i * 8 + 3] = floatBits(full)
+        out[i * 8 + 7] = floatBits(1.0)
+    }
+    return move out
+}
+
+// The light from all sides goes into `light`, and that of the four flights with
+// the weight of a cell into `turn`.
+fn pack(p: u64[], kind: u64, mut light: u64[], mut turn: u64[]) {
+    n = light[0] * light[1] * light[2]
+    for i in 0..n {
+        u = (f64(i % light[0]) + 0.5) / f64(light[0])
+        v = (f64(i / light[0] % light[1]) + 0.5) / f64(light[1])
+        w = (f64(i / (light[0] * light[1])) + 0.5) / f64(light[2])
+        e = tracesmokebox.gray(0.0)
+        for g in 0..p[GROUPS] {
+            many = 4
+            // Of packets the third plane is what the camera sees.
+            if g == 0 && p[PACKETS_AT] != 0 { many = 2 }
+            for k in 0..many {
+                a = between(p, plane(p, k, g, 0, false), u, v, w)
+                e = vec.add(e, vec.V3(a.r, a.g, a.b))
+            }
+        }
+        a = between(p, p[FLOW_AT], u, v, w)
+        vec.store(mut light, 16 + i * 4, vec.V3(a.r, a.g, a.b))
+        vec.store(mut turn, 16 + i * 4, e)
+        turn[16 + i * 4 + 3] = floatBits(a.a)
+    }
+}
+
+const PARTS = 16
+
+// Columns and lit steam as the coals that light surfaces: 16 parts of each column
+// with their own shadow, then blocks of four cells of steam. Ports
+// `ae_column_cluster` and `ae_steam_cluster`. Upstream has a fixed number of
+// rows and joins blocks of steam to make room for columns. Here rows are added.
+fn coals(p: u64[], open: u64[], close: u64[], light: u64[], turn: u64[], kind: u64) -> u64[] {
+    bx = light[0] / 4
+    by = light[1] / 4
+    bz = light[2] / 4
+    jets = p[JETS]
+    count = jets * PARTS + bx * by * bz
+    out = array(8 + count * 8)
+    out[0] = count
+    out[1] = 8
+    sum = 0.0
+    at = 8
+    for j in 0..jets { for part in 0..PARTS {
+        energy = tracesmokebox.gray(0.0)
+        moment = tracesmokebox.gray(0.0)
+        second = 0.0
+        mass = 0.0
+        for t in 0..p[LAYERS] {
+            time = 0.0
+            if p[LAYERS] == 2 { time = 0.21132486540518713 + f64(t) * 0.5773502691896257 }
+            e = tracesmokejet.poses(p, p[JETS_AT], jets, time)
+            for k in 0..12 {
+                s = tracesmokejet.pick(e, j * tracesmokejet.POSE, (f64(part) + (f64(k) + 0.5) / 12.0) / f64(PARTS), (f64(5 * k % 12) + 0.5) / 12.0, fraction(0.61803399 * f64(k)))
+                x = vec.V3(s.x, s.y, s.z)
+                y = 1.0 - 2.0 * (f64(k) + 0.5) / 12.0
+                r = sqrt(1.0 - y * y)
+                way = vec.V3(r * num.cos(2.39996323 * f64(k)), y, r * num.sin(2.39996323 * f64(k)))
+                c = vec.mul(vec.V3(s.r, s.g, s.b), num.exp(0.0 - tracesmokejet.depth(e, jets, x, way, 1.0e300)) / f64(PARTS * 12 * p[LAYERS]))
+                w = c.x + c.y + c.z
+                energy = vec.add(energy, c)
+                moment = vec.add(moment, vec.mul(x, w))
+                second = second + w * vec.dot(x, x)
+                mass = mass + w
+            }
+        }
+        center = vec.mul(moment, 1.0 / num.max(mass, 1.0e-20))
+        vec.store(mut out, at, center)
+        vec.store(mut out, at + 3, energy)
+        out[at + 6] = floatBits(num.max(0.0, second / num.max(mass, 1.0e-20) - vec.dot(center, center)))
+        sum = sum + mass
+        out[at + 7] = floatBits(sum)
+        at = at + 8
+    } }
+    step = vec.V3(tracesmokebox.pitch(light, 0, 0), tracesmokebox.pitch(light, 0, 1), tracesmokebox.pitch(light, 0, 2))
+    low = vec.load(light, 5)
+    white = vec.load(p, LOOK + tracesmokebox.ALBEDO)
+    for b in 0..bx * by * bz {
+        energy = tracesmokebox.gray(0.0)
+        moment = tracesmokebox.gray(0.0)
+        for k in 0..64 {
+            x = b % bx * 4 + (k & 3)
+            y = b / bx % by * 4 + (k >> 2 & 3)
+            z = b / (bx * by) * 4 + (k >> 4)
+            i = 16 + ((z * light[1] + y) * light[0] + x) * 4
+            full = real(turn, i + 3)
+            if full > 0.0 {
+                wet = 0.0
+                for c in 0..8 {
+                    j = 16 + ((small(z * 2 + (c >> 2), open[2]) * open[1] + small(y * 2 + (c >> 1 & 1), open[1])) * open[0] + small(x * 2 + (c & 1), open[0])) * 4
+                    wet = wet + (real(open, j) + real(close, j)) * 0.0625
+                }
+                l = vec.add(vec.load(turn, i), vec.load(light, i))
+                if kind != u64(tracesmokebox.Kind.MipSH) { l = vec.mul(vec.add(vec.load(turn, i), vec.scale(white, vec.load(light, i))), tracesmokebox.FLAT) }
+                l = vec.mul(l, wet / full)
+                energy = vec.add(energy, l)
+                moment = vec.add(moment, vec.mul(vec.V3(f64(x) + 0.5, f64(y) + 0.5, f64(z) + 0.5), l.x + l.y + l.z))
+            }
+        }
+        mass = energy.x + energy.y + energy.z
+        vec.store(mut out, at, vec.add(low, vec.scale(step, vec.mul(moment, 1.0 / num.max(1.0e-20, mass)))))
+        vec.store(mut out, at + 3, vec.mul(energy, step.x * step.y * step.z))
+        out[at + 6] = floatBits(2.4 * vec.dot(step, step))
+        sum = sum + mass * step.x * step.y * step.z
+        out[at + 7] = floatBits(sum)
+        at = at + 8
+    }
+    return move out
+}
+
+fn copy(mut w: vector, p: u64[], from: u64, many: u64) {
+    for i in 0..many { push(mut w, p[from + i]) }
+}
+
+fn grid(mut w: vector, p: u64[], from: u64) {
+    push(mut w, p[NX])
+    push(mut w, p[NY])
+    push(mut w, p[NZ])
+    push(mut w, 4)
+    push(mut w, p[STEP + 1])
+    copy(mut w, p, LOW, 3)
+    copy(mut w, p, STEP, 3)
+    for i in 0..5 { push(mut w, 0) }
+    copy(mut w, p, from, p[CELLS] * 4)
+}
+
+// Put the part that rays read at the end of a block, and give its place. Its
+// words stand in `tracesmokewet`.
+fn keepAll(p: u64[], kind: u64, blocked: u64[], mut w: vector) -> u64 {
+    first = w.len
+    for i in 0..tracesmokewet.HEAD { push(mut w, 0) }
+    w[first + tracesmokewet.LAYERS] = p[LAYERS]
+    w[first + tracesmokewet.GROUPS] = p[GROUPS]
+    w[first + tracesmokewet.JETS] = p[JETS]
+    w[first + tracesmokewet.LAMPS] = p[LAMPS]
+    w[first + tracesmokewet.WORDS] = 16 + p[CELLS] * 4
+    for k in 0..3 {
+        w[first + tracesmokewet.ZENITH + k] = p[ZENITH + k]
+        w[first + tracesmokewet.AROUND + k] = p[LOOK + tracesmokebox.SKY + k]
+    }
+    w[first + tracesmokewet.POWER] = p[POWER]
+    at = w.len - first
+    w[first + tracesmokewet.JETS_AT] = at
+    copy(mut w, p, p[JETS_AT], p[JETS] * tracesmokejet.PAIR)
+    at = w.len - first
+    w[first + tracesmokewet.LAMPS_AT] = at
+    copy(mut w, p, p[LAMPS_AT], p[LAMPS] * tracesmokelamp.ROW)
+    at = w.len - first
+    w[first + tracesmokewet.TABLES_AT] = at
+    copy(mut w, p, p[TABLES_AT], tracesmokelamp.TABLES * tracesmokelamp.TABLE)
+    if kind == u64(tracesmokebox.Kind.Hybrid) || kind == u64(tracesmokebox.Kind.NeumannP1) {
+        if p[PACKETS_AT] != 0 { w[first + tracesmokewet.PACKETS] = 1 }
+        at = w.len - first
+        w[first + tracesmokewet.ORDERS_AT] = at
+        for i in 0..4 * planes(p) { grid(mut w, p, p[ORDERS_AT] + i * p[CELLS] * 4) }
+        at = w.len - first
+        w[first + tracesmokewet.FLOW_AT] = at
+        for i in 0..p[LAYERS] { grid(mut w, p, p[FLOW_AT] + i * p[CELLS] * 4) }
+    }
+    if blocked.len > 1 {
+        at = w.len - first
+        w[first + tracesmokewet.BLOCKED_AT] = at
+        for x in blocked { push(mut w, x) }
+    }
+    return first
+}
+
+// ---- Everything together ----
+
+fn keep(mut p: u64[], out: u64[], from: u64, light: u64, turn: u64) {
+    for i in 0..p[CELLS] { for k in 0..4 {
+        p[light + i * 4 + k] = out[from + i * 8 + k]
+        if turn != 0 { p[turn + i * 4 + k] = out[from + i * 8 + 4 + k] }
+    } }
+}
+
+fn solve(mut p: u64[], kind: u64, workers: u64) {
+    nx = p[NX]
+    ny = p[NY]
+    nz = p[NZ]
+    n = p[CELLS]
+    groups = p[GROUPS]
+    at = array(3)
+    all = array(n * groups * 8)
+    sorted = array(n * groups * 8)
+    one = array(n * 8)
+    for t in 0..p[LAYERS] {
+        at[0] = t
+        particlework.spread(p, at, nz, nx * ny * groups * 8, workers, first, mut all, 0)
+        // Items hold their groups one after the other.
+        for i in 0..n { for g in 0..groups { for k in 0..8 { sorted[(g * n + i) * 8 + k] = all[((i / (nx * ny) * groups + g) * nx * ny + i % (nx * ny)) * 8 + k] } } }
+        for g in 0..groups {
+            a = plane(p, 0, g, t, false)
+            b = plane(p, 0, g, t, true)
+            keep(mut p, sorted, g * n * 8, a, b)
+        }
+        if kind != u64(tracesmokebox.Kind.MipSH) {
+            if p[PACKETS_AT] != 0 { walk(mut p, t, workers) }
+            for k in 1..5 { for g in 0..groups {
+                at[1] = g
+                at[2] = k
+                if p[PACKETS_AT] != 0 && g == 0 { collect(p, t, k, mut one) } else { particlework.spread(p, at, nz, nx * ny * 8, workers, gather, mut one, 0) }
+                if k == 4 {
+                    a = p[LAST_AT] + (t * groups + g) * n * 4
+                    keep(mut p, one, 0, a, 0)
+                } else {
+                    a = plane(p, k, g, t, false)
+                    b = plane(p, k, g, t, true)
+                    keep(mut p, one, 0, a, b)
+                }
+            } }
+            diffuse(mut p, t)
+        }
+    }
+}

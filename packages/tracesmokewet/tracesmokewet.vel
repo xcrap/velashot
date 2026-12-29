@@ -1,0 +1,596 @@
+// Rays through coupled steam: droplets that scatter, soot or cloth that only
+// absorbs, and plasma columns that shine inside. Ports
+// src/mac/shaders/pathtrace_aether_trace_coupled.metal.inc.
+//
+// Every part of a ray is integrated exactly. Extinction is straight between the
+// middles of cells, so a step ends wherever a ray crosses one, and two samples
+// give the whole depth of that step.
+//
+// `tracesmoke` puts this part behind a block, and its word 7 points to it:
+//
+//   0  layers, 2 when anything moves within the shutter    1  groups of light
+//   2  columns   3  their pairs of `tracesmokejet`
+//   4  lamps     5  their rows of `tracesmokelamp`   6  the profiles
+//   7  the light after one to four flights: Grids of four channels, for each
+//      flight and group first the light for each layer and then its mean
+//      direction for each layer, with use in the fourth channel
+//   8  the light from all sides after the last flight, a Grid for each layer
+//   9  the words of one such Grid
+//  10  a double for each cell of the solver, 1 inside solids, or 0 for none
+//  11  1 when packets carried the light of the columns
+//  12  the light of the zenith, 15 its power, 16 the light from everywhere
+//
+// Offsets count from the first word of the part. Channel 0 of the Grids `open`
+// and `close` of the block is the extinction of the droplets.
+import num
+import tracesmokebox
+import tracesmokejet
+import tracesmokelamp
+import tracesmokelobe
+import tracesmokewalk
+import vec
+
+const LAYERS = 0
+const GROUPS = 1
+const JETS = 2
+const JETS_AT = 3
+const LAMPS = 4
+const LAMPS_AT = 5
+const TABLES_AT = 6
+const ORDERS_AT = 7
+const FLOW_AT = 8
+const WORDS = 9
+const BLOCKED_AT = 10
+const PACKETS = 11
+const ZENITH = 12
+const POWER = 15
+const AROUND = 16
+const HEAD = 24
+
+// Doubles that a step fills: early light, late light, the beam towards the
+// camera, and the first light of the columns.
+const EARLY = 0
+const TAIL = 3
+const BEAM = 6
+const FIRST = 9
+
+fn real(w: u64[], at: u64) -> f64 {
+    return fromBits(w[at])
+}
+
+struct Two {
+    wet: f64
+    all: f64
+}
+
+// The extinction of droplets and of everything at p.
+fn both(w: u64[], block: u64, s: u64, p: vec.V3, time: f64) -> Two {
+    x = (p.x - fromBits(w[s + tracesmokebox.CORNER])) * fromBits(w[s + tracesmokebox.RATE]) - 0.5
+    y = (p.y - fromBits(w[s + tracesmokebox.CORNER + 1])) * fromBits(w[s + tracesmokebox.RATE + 1]) - 0.5
+    z = (p.z - fromBits(w[s + tracesmokebox.CORNER + 2])) * fromBits(w[s + tracesmokebox.RATE + 2]) - 0.5
+    g = block + w[block + tracesmokebox.OPEN]
+    a = tracesmokebox.one(w, g, 0, x, y, z)
+    b = tracesmokebox.one(w, g, 3, x, y, z)
+    if w[s + tracesmokebox.STILL] != 0 { return Two(a, b) }
+    g = block + w[block + tracesmokebox.CLOSE]
+    return Two(a + (tracesmokebox.one(w, g, 0, x, y, z) - a) * time, b + (tracesmokebox.one(w, g, 3, x, y, z) - b) * time)
+}
+
+// The mean over a straight step that crosses no middle of a cell.
+fn average(w: u64[], block: u64, s: u64, a: vec.V3, b: vec.V3, time: f64) -> Two {
+    p = both(w, block, s, vec.mix(a, b, 0.21132486540518713), time)
+    q = both(w, block, s, vec.mix(a, b, 0.7886751345948129), time)
+    return Two(0.5 * (p.wet + q.wet), 0.5 * (p.all + q.all))
+}
+
+fn turnAt(x: f64, rate: f64) -> f64 {
+    if num.abs(rate) <= 1.0e-20 { return 1.0e300 }
+    a = x - 0.5
+    if rate < 0.0 { a = 0.0 - a }
+    return (1.0 - (a - num.floor(a))) / num.abs(rate)
+}
+
+// How far it is from p to the next middle of a cell along any axis.
+fn knot(w: u64[], s: u64, p: vec.V3, d: vec.V3) -> f64 {
+    rx = real(w, s + tracesmokebox.RATE)
+    ry = real(w, s + tracesmokebox.RATE + 1)
+    rz = real(w, s + tracesmokebox.RATE + 2)
+    x = turnAt((p.x - real(w, s + tracesmokebox.CORNER)) * rx, d.x * rx)
+    y = turnAt((p.y - real(w, s + tracesmokebox.CORNER + 1)) * ry, d.y * ry)
+    z = turnAt((p.z - real(w, s + tracesmokebox.CORNER + 2)) * rz, d.z * rz)
+    return num.min(x, num.min(y, z))
+}
+
+fn onward(t: f64, h: f64) -> f64 {
+    return t + num.max(h, num.max(0.0000001, t * 0.0000002))
+}
+
+// ---- Flights ----
+
+fn draw(mut r: u64[]) -> f64 {
+    return 0.0 - num.log(tracesmokebox.draw(mut r) + 0.00000002980232238769531)
+}
+
+// Follow a ray to a random collision, whose distance goes into r[HIT], and give
+// the share of droplets there, or -1 when the ray leaves. With `whole` it gives
+// what is left of light behind the steam instead: the least extinction of each
+// brick counts exactly, and only the rest is left to chance.
+fn track(w: u64[], block: u64, s: u64, p: vec.V3, d: vec.V3, far: f64, time: f64, whole: bool, mut r: u64[]) -> f64 {
+    gone = -1.0
+    if whole { gone = 1.0 }
+    if w[s + tracesmokebox.SOME] == 0 { return gone }
+    c = tracesmokebox.chord(p, d, vec.load(w, s + tracesmokebox.LOW), vec.load(w, s + tracesmokebox.HIGH), far)
+    if c.end <= c.start { return gone }
+    b = block + w[s + tracesmokebox.BRICKS]
+    dense = w[s + tracesmokebox.FLAGS] & tracesmokebox.impact != 0
+    keeps = 1.0
+    t = c.start
+    while t < c.end {
+        stop = tracesmokewalk.brickEnd(w, b, p, d, t, c.end)
+        q = tracesmokebox.along(p, d, 0.5 * (t + stop))
+        at = b + 16 + ((tracesmokewalk.index(w, b, 2, q.z) * w[b + 1] + tracesmokewalk.index(w, b, 1, q.y)) * w[b] + tracesmokewalk.index(w, b, 0, q.x)) * 2
+        most = real(w, at)
+        least = 0.0
+        if whole { least = real(w, at + 1) }
+        m = most - least
+        if dense && m * (stop - t) > 12.0 {
+            // Dense spray beside a dry ray: walk the depth instead of trying
+            // millions of times.
+            flight = 1.0e300
+            if !whole { flight = draw(mut r) }
+            a = t
+            while a < stop {
+                q = tracesmokebox.along(p, d, a)
+                next = num.min(stop, onward(a, knot(w, s, q, d)))
+                h = next - a
+                rho = average(w, block, s, q, tracesmokebox.along(p, d, next), time)
+                depth = h * rho.all
+                if flight < depth {
+                    low = 0.0
+                    high = h
+                    for j in 0..17 {
+                        mid = 0.5 * (low + high)
+                        part = average(w, block, s, q, tracesmokebox.along(q, d, mid), time)
+                        if mid * part.all < flight { low = mid } else { high = mid }
+                    }
+                    at2 = a + 0.5 * (low + high)
+                    r[tracesmokebox.HIT] = floatBits(at2)
+                    e = both(w, block, s, tracesmokebox.along(p, d, at2), time)
+                    if e.all > 0.0 { return e.wet / e.all }
+                    return 1.0
+                }
+                if whole { keeps = keeps * num.exp(0.0 - depth) } else { flight = flight - depth }
+                a = next
+            }
+            if keeps == 0.0 { return 0.0 }
+        } else if stop > t && most > 0.0 {
+            if least > 0.0 { keeps = keeps * num.exp(0.0 - least * (stop - t)) }
+            tau = 0.0
+            inside = m > 0.0
+            while inside {
+                tau = tau + draw(mut r)
+                if tau >= (stop - t) * m { inside = false } else {
+                    a = t + tau / m
+                    e = both(w, block, s, tracesmokebox.along(p, d, a), time)
+                    if whole {
+                        keeps = keeps * num.clamp(1.0 - (e.all - least) / m, 0.0, 1.0)
+                        if keeps == 0.0 { return 0.0 }
+                    } else if tracesmokebox.draw(mut r) * m < e.all {
+                        r[tracesmokebox.HIT] = floatBits(a)
+                        return e.wet / e.all
+                    }
+                }
+            }
+        }
+        t = stop
+    }
+    if whole { return keeps }
+    return -1.0
+}
+
+// Whether a solid stands in the way inside the box.
+fn stopped(w: u64[], block: u64, s: u64, f: u64, p: vec.V3, d: vec.V3, far: f64) -> bool {
+    if w[f + BLOCKED_AT] == 0 { return false }
+    g = block + w[block + tracesmokebox.LIGHT]
+    c = tracesmokebox.chord(p, d, vec.load(w, s + tracesmokebox.CORNER), tracesmokebox.corner(w, g), far)
+    if c.end <= c.start { return false }
+    px = tracesmokebox.pitch(w, g, 0)
+    py = tracesmokebox.pitch(w, g, 1)
+    pz = tracesmokebox.pitch(w, g, 2)
+    ds = 0.5 * num.min(px, num.min(py, pz))
+    t = c.start + 0.5 * ds
+    while t < c.end {
+        q = tracesmokebox.along(p, d, t)
+        x = u64(num.clamp((q.x - real(w, g + 5)) / px, 0.0, f64(w[g]) - 0.5))
+        y = u64(num.clamp((q.y - real(w, g + 6)) / py, 0.0, f64(w[g + 1]) - 0.5))
+        z = u64(num.clamp((q.z - real(w, g + 7)) / pz, 0.0, f64(w[g + 2]) - 0.5))
+        if real(w, f + w[f + BLOCKED_AT] + (z * w[g + 1] + y) * w[g] + x) > 0.99 { return true }
+        t = t + ds
+    }
+    return false
+}
+
+// ---- Light at a collision ----
+
+struct Ray {
+    block: u64
+    s: u64
+    f: u64
+    time: f64
+}
+
+// What is left of light on a way through steam, columns and solids.
+fn connected(w: u64[], y: Ray, e: f64[], p: vec.V3, d: vec.V3, far: f64, mut r: u64[]) -> f64 {
+    keeps = track(w, y.block, y.s, p, d, far, y.time, true, mut r)
+    if keeps == 0.0 { return 0.0 }
+    if stopped(w, y.block, y.s, y.f, p, d, far) { return 0.0 }
+    return keeps * num.exp(0.0 - tracesmokejet.depth(e, w[y.f + JETS], p, d, far))
+}
+
+fn rise(y: f64, power: f64) -> f64 {
+    if power == 0.0 { return 1.0 }
+    if y <= 0.0 { return 0.0 }
+    return num.pow(y, power)
+}
+
+// One sample of every lamp, of the sky, and of every column.
+fn gather(w: u64[], y: Ray, e: f64[], l: tracesmokelobe.Lobes, p: vec.V3, d: vec.V3, even: bool, mut r: u64[]) -> vec.V3 {
+    f = y.f
+    sum = tracesmokebox.gray(0.0)
+    for j in 0..w[f + LAMPS] {
+        a = tracesmokebox.draw(mut r) - 0.5
+        b = tracesmokebox.draw(mut r) - 0.5
+        c = tracesmokelamp.beam(w, f + w[f + LAMPS_AT] + j * tracesmokelamp.ROW, f + w[f + TABLES_AT], p, a, b)
+        if c.r + c.g + c.b > 0.0 {
+            way = vec.V3(c.x, c.y, c.z)
+            k = tracesmokelobe.turned(l, vec.dot(d, way))
+            if k > 0.0 { sum = vec.add(sum, vec.mul(vec.V3(c.r, c.g, c.b), k * connected(w, y, e, p, way, c.far, mut r))) }
+        }
+    }
+    // Hybrid has the light from everywhere in its diffusion already.
+    zenith = vec.load(w, f + ZENITH)
+    around = tracesmokebox.gray(0.0)
+    if even { around = vec.load(w, f + AROUND) }
+    if tracesmokebox.peak(zenith) + tracesmokebox.peak(around) > 0.0 {
+        way = tracesmokelobe.scatter(l, d, mut r)
+        c = vec.add(around, vec.mul(zenith, rise(way.y, real(w, f + POWER))))
+        if tracesmokebox.peak(c) > 0.0 { sum = vec.add(sum, vec.mul(c, connected(w, y, e, p, way, 1.0e300, mut r))) }
+    }
+    for i in 0..w[f + JETS] {
+        a = i * tracesmokejet.POSE
+        // Three points of the column and one more turn of the ray share the
+        // work, so that a collision beside or inside the column stays calm.
+        for j in 0..4 {
+            way = tracesmokebox.gray(0.0)
+            dist = 0.0
+            chord = 0.0
+            if j < 3 {
+                u = (f64(j) + tracesmokebox.draw(mut r)) / 3.0
+                v = tracesmokebox.draw(mut r)
+                x = tracesmokejet.pick(e, a, u, v, tracesmokebox.draw(mut r))
+                way = vec.sub(vec.V3(x.x, x.y, x.z), p)
+                dist = vec.length(way)
+                if dist > 0.0 {
+                    way = vec.mul(way, 1.0 / dist)
+                    c = tracesmokejet.span(e, a, p, way, 1.0e300)
+                    chord = c.end - c.start
+                }
+            } else {
+                way = tracesmokelobe.scatter(l, d, mut r)
+                c = tracesmokejet.span(e, a, p, way, 1.0e300)
+                chord = c.end - c.start
+                dist = c.start + chord * tracesmokebox.draw(mut r)
+            }
+            if chord > 0.0 && dist > 0.0 {
+                x = tracesmokebox.along(p, way, dist)
+                at = vec.dot(vec.sub(x, tracesmokejet.get(e, a)), tracesmokejet.get(e, a + tracesmokejet.P_AXIS)) / e[a + tracesmokejet.P_LENGTH]
+                big = tracesmokejet.radius(e, a, at)
+                rim = num.clamp01(1.0 - tracesmokejet.rim(e, a, x))
+                shape = 1.0
+                if e[a + tracesmokejet.P_SPEED] <= 0.0 { shape = 3.0 * rim * rim }
+                k = tracesmokelobe.turned(l, vec.dot(d, way))
+                odds = 3.0 * shape * dist * dist / (num.pi() * big * big * e[a + tracesmokejet.P_LENGTH]) + k / chord
+                c = vec.mul(tracesmokejet.glow(e, a, x), k / odds)
+                if tracesmokebox.peak(c) > 0.0 { sum = vec.add(sum, vec.mul(c, connected(w, y, e, p, way, dist, mut r))) }
+            }
+        }
+    }
+    return sum
+}
+
+// The scattered light of a whole random path into r[SUM..]. Gives whether the
+// ray met nothing. `once` stops after the first collision, for Hybrid.
+fn path(w: u64[], y: Ray, e: f64[], l: tracesmokelobe.Lobes, from: vec.V3, dIn: vec.V3, far: f64, once: bool, mut r: u64[]) -> bool {
+    white = vec.load(w, y.s + tracesmokebox.ALBEDO)
+    sum = tracesmokebox.gray(0.0)
+    share = tracesmokebox.gray(1.0)
+    p = from
+    d = dIn
+    end = far
+    free = true
+    for b in 0..w[y.s + tracesmokebox.BOUNCES] {
+        wet = track(w, y.block, y.s, p, d, end, y.time, false, mut r)
+        if wet < 0.0 { break }
+        free = false
+        if wet == 0.0 || tracesmokebox.peak(white) == 0.0 { break }
+        t = fromBits(r[tracesmokebox.HIT])
+        if b > 0 { if stopped(w, y.block, y.s, y.f, p, d, t) { break } }
+        share = vec.mul(share, wet * num.exp(0.0 - tracesmokejet.depth(e, w[y.f + JETS], p, d, t)))
+        if tracesmokebox.peak(share) <= 0.0 { break }
+        p = tracesmokebox.along(p, d, t)
+        sum = vec.add(sum, vec.scale(vec.scale(share, white), gather(w, y, e, l, p, d, !once, mut r)))
+        if once { break }
+        share = vec.scale(share, white)
+        if b >= 4 {
+            odds = num.clamp(tracesmokebox.peak(share), 0.05, 1.0)
+            if tracesmokebox.draw(mut r) >= odds { break }
+            share = vec.mul(share, 1.0 / odds)
+        }
+        d = tracesmokelobe.scatter(l, d, mut r)
+        end = 1.0e300
+    }
+    vec.store(mut r, tracesmokebox.SUM, sum)
+    return free
+}
+
+// ---- Light from the fields ----
+
+// The light after a flight that turns towards the ray, for the groups from
+// `start` to `end`. Each layer turns on its own before they blend.
+fn order(w: u64[], f: u64, flight: u64, x: f64, y: f64, z: f64, d: vec.V3, time: f64, l: tracesmokelobe.Lobes, start: u64, end: u64) -> vec.V3 {
+    layers = w[f + LAYERS]
+    size = w[f + WORDS]
+    base = f + w[f + ORDERS_AT] + flight * 2 * w[f + GROUPS] * layers * size
+    sum = tracesmokebox.gray(0.0)
+    for j in start..end {
+        c = tracesmokebox.gray(0.0)
+        full = 0.0
+        for t in 0..layers {
+            a = tracesmokebox.four(w, base + (2 * j * layers + t) * size, x, y, z)
+            if a.a > 0.0 {
+                m = tracesmokebox.four(w, base + (2 * j * layers + layers + t) * size, x, y, z)
+                k = 1.0
+                if layers > 1 { if t == 0 { k = 1.0 - time } else { k = time } }
+                turned = tracesmokelobe.blurred(l, d, vec.V3(m.r / a.a, m.g / a.a, m.b / a.a))
+                c = vec.add(c, vec.mul(vec.V3(a.r, a.g, a.b), k * turned))
+                full = full + k * a.a
+            }
+        }
+        if full > 0.0 { sum = vec.add(sum, vec.mul(c, 1.0 / full)) }
+    }
+    return sum
+}
+
+fn put(mut o: f64[], at: u64, v: vec.V3) {
+    o[at] = v.x
+    o[at + 1] = v.y
+    o[at + 2] = v.z
+}
+
+struct Look {
+    kind: u64
+    ahead: f64
+    project: bool
+}
+
+// What the droplets at p send along the ray, into o.
+fn sources(w: u64[], f: u64, l: tracesmokelobe.Lobes, white: vec.V3, k: Look, p: vec.V3, d: vec.V3, timeIn: f64, wet: f64, mut o: f64[]) {
+    for i in 0..12 { o[i] = 0.0 }
+    layers = w[f + LAYERS]
+    groups = w[f + GROUPS]
+    size = w[f + WORDS]
+    g = f + w[f + FLOW_AT]
+    x = (p.x - real(w, g + 5)) / real(w, g + 8)
+    y = (p.y - real(w, g + 6)) / real(w, g + 9)
+    z = (p.z - real(w, g + 7)) / real(w, g + 10)
+    // Light never spreads into a cell that has none: a thin black wall must
+    // keep its two sides apart.
+    c = 16 + ((u64(num.clamp(z, 0.0, f64(w[g + 2]) - 0.5)) * w[g + 1] + u64(num.clamp(y, 0.0, f64(w[g + 1]) - 0.5))) * w[g] + u64(num.clamp(x, 0.0, f64(w[g]) - 0.5))) * 4 + 3
+    open = real(w, g + c) > 0.0
+    close = false
+    if layers > 1 { close = real(w, g + size + c) > 0.0 }
+    if !open && !close { return }
+    time = timeIn
+    if layers == 1 || !close { time = 0.0 } else if !open { time = 1.0 }
+    x = x - 0.5
+    y = y - 0.5
+    z = z - 0.5
+    packets = 0
+    if w[f + PACKETS] != 0 { packets = 1 }
+    seen = 0
+    if k.project { seen = 1 }
+    low = tracesmokebox.gray(0.0)
+    if k.kind != u64(tracesmokebox.Kind.Hybrid) { low = order(w, f, 0, x, y, z, d, time, l, seen, groups) }
+    if k.project {
+        at = f + w[f + ORDERS_AT] + 4 * groups * layers * size
+        v = tracesmokebox.four(w, at, x, y, z)
+        if layers > 1 {
+            u = tracesmokebox.four(w, at + size, x, y, z)
+            v = tracesmokebox.Four(num.mix(v.r, u.r, time), num.mix(v.g, u.g, time), num.mix(v.b, u.b, time), num.mix(v.a, u.a, time))
+        }
+        if v.a > 0.0 { put(mut o, BEAM, vec.mul(vec.V3(v.r, v.g, v.b), wet / v.a)) }
+        put(mut o, FIRST, vec.mul(order(w, f, 0, x, y, z, d, time, l, 0, 1), wet))
+    }
+    low = vec.add(low, order(w, f, 1, x, y, z, d, time, l, seen, groups))
+    low = vec.add(low, order(w, f, 2, x, y, z, d, time, l, packets, groups))
+    high = order(w, f, 3, x, y, z, d, time, l, packets, groups)
+    v = tracesmokebox.four(w, g, x, y, z)
+    if layers > 1 {
+        u = tracesmokebox.four(w, g + size, x, y, z)
+        v = tracesmokebox.Four(num.mix(v.r, u.r, time), num.mix(v.g, u.g, time), num.mix(v.b, u.b, time), num.mix(v.a, u.a, time))
+    }
+    if v.a > 0.0 {
+        n = tracesmokebox.FLAT / v.a
+        high = vec.add(high, vec.V3((white.x - k.ahead) * v.r * n, (white.y - k.ahead) * v.g * n, (white.z - k.ahead) * v.b * n))
+    }
+    put(mut o, EARLY, vec.mul(low, wet))
+    put(mut o, TAIL, vec.mul(high, wet))
+}
+
+// ---- A ray ----
+
+// The integral of what is left of light over a step, from a start of one.
+fn over(h: f64, sigma: f64) -> f64 {
+    tau = h * sigma
+    if num.abs(tau) < 0.001 { return h * (1.0 - 0.5 * tau + tau * tau / 6.0) }
+    return (1.0 - num.exp(0.0 - tau)) / sigma
+}
+
+fn take(o: f64[], at: u64, k: f64) -> vec.V3 {
+    return vec.V3(o[at] * k, o[at + 1] * k, o[at + 2] * k)
+}
+
+// Light along a ray into r[SUM..], and what is left of what lies behind. `eye`
+// is true for a ray from the camera.
+fn cross(w: u64[], block: u64, p: vec.V3, d: vec.V3, far: f64, time: f64, eye: bool, mut r: u64[]) -> f64 {
+    vec.store(mut r, tracesmokebox.SUM, tracesmokebox.gray(0.0))
+    s = block + w[block + tracesmokebox.SETTINGS]
+    f = block + w[block + tracesmokebox.WET]
+    kind = w[block + tracesmokebox.KIND]
+    jets = w[f + JETS]
+    e = tracesmokejet.poses(w, f + w[f + JETS_AT], jets, time)
+    gas = tracesmokebox.Span(0.0, 0.0)
+    if w[s + tracesmokebox.SOME] != 0 { gas = tracesmokebox.chord(p, d, vec.load(w, s + tracesmokebox.LOW), vec.load(w, s + tracesmokebox.HIGH), far) }
+    steam = gas.end > gas.start
+    t = far
+    finish = 0.0
+    if steam {
+        t = gas.start
+        finish = gas.end
+    }
+    inner = floats(tracesmokejet.MOST * 2)
+    lit = false
+    for k in 0..jets {
+        c = tracesmokejet.span(e, k * tracesmokejet.POSE, p, d, far)
+        inner[k * 2] = c.start
+        inner[k * 2 + 1] = c.end
+        if c.end > c.start {
+            t = num.min(t, c.start)
+            finish = num.max(finish, c.end)
+            lit = true
+        }
+    }
+    if t >= finish { return 1.0 }
+    l = tracesmokelobe.lobesOf(w, s)
+    white = vec.load(w, s + tracesmokebox.ALBEDO)
+    exact = kind == u64(tracesmokebox.Kind.NullScatter)
+    hybrid = kind == u64(tracesmokebox.Kind.Hybrid)
+    sum = tracesmokebox.gray(0.0)
+    if steam && (exact || hybrid) {
+        free = path(w, Ray(block, s, f, time), e, l, p, d, far, hybrid, mut r)
+        sum = vec.load(r, tracesmokebox.SUM)
+        if exact && !lit {
+            if free { return 1.0 }
+            return 0.0
+        }
+    }
+    ahead = tracesmokelobe.forward(l, white)
+    project = eye && w[f + PACKETS] != 0 && (hybrid || kind == u64(tracesmokebox.Kind.NeumannP1))
+    look = Look(kind, ahead, project)
+    straight = tracesmokelobe.spike(l) * (1.0 - l.share) * white.x
+    b = block + w[s + tracesmokebox.BRICKS]
+    o = floats(12)
+    keeps = 1.0
+    tail = 1.0
+    beam = 1.0
+    while t < finish && tail > 0.0 {
+        inGas = steam && t >= gas.start && t < gas.end
+        stop = finish
+        occupied = false
+        if inGas {
+            stop = tracesmokewalk.brickEnd(w, b, p, d, t, gas.end)
+            occupied = tracesmokewalk.brick(w, b, tracesmokebox.along(p, d, 0.5 * (t + stop))) > 0.0
+        } else if steam && t < gas.start { stop = gas.start }
+        ds = 1.0e300
+        shining = false
+        for k in 0..jets {
+            if inner[k * 2 + 1] > inner[k * 2] {
+                if t < inner[k * 2] { stop = num.min(stop, inner[k * 2]) } else if t < inner[k * 2 + 1] {
+                    shining = true
+                    stop = num.min(stop, inner[k * 2 + 1])
+                    a = k * tracesmokejet.POSE
+                    long = inner[k * 2 + 1] - inner[k * 2]
+                    cells = e[a + tracesmokejet.P_CELLS] * long * num.abs(vec.dot(tracesmokejet.get(e, a + tracesmokejet.P_AXIS), d)) / e[a + tracesmokejet.P_LENGTH]
+                    many = 16.0
+                    if e[a + tracesmokejet.P_SPEED] > 0.0 { many = 28.0 }
+                    ds = num.min(ds, long / (many + 6.0 * cells))
+                }
+            }
+        }
+        while (occupied || shining) && t < stop && tail > 0.0 {
+            q = tracesmokebox.along(p, d, t)
+            h = ds
+            if occupied { h = num.min(h, knot(w, s, q, d)) }
+            next = num.min(stop, onward(t, h))
+            h = next - t
+            for k in 0..12 { o[k] = 0.0 }
+            sigma = 0.0
+            smoke = 0.0
+            less = 0.0
+            if occupied {
+                rho = average(w, block, s, q, tracesmokebox.along(p, d, next), time)
+                smoke = rho.all
+                sigma = smoke
+                if rho.wet > 0.0 && tracesmokebox.peak(white) > 0.0 {
+                    mid = tracesmokebox.along(p, d, t + 0.5 * h)
+                    if kind == u64(tracesmokebox.Kind.MipSH) { flat(w, block, s, mid, rho.wet, mut o) } else if !exact {
+                        sources(w, f, l, white, look, mid, d, time, rho.wet, mut o)
+                        less = rho.wet * ahead
+                    }
+                }
+            }
+            // A path has noise already, so it takes one random place of a step.
+            part = 0.5 * h
+            if exact && shining { part = h * tracesmokebox.draw(mut r) }
+            glow = tracesmokebox.gray(0.0)
+            if shining {
+                at = tracesmokebox.along(p, d, t + part)
+                for k in 0..jets { if t >= inner[k * 2] && t < inner[k * 2 + 1] {
+                    glow = vec.add(glow, tracesmokejet.glow(e, k * tracesmokejet.POSE, at))
+                    sigma = sigma + e[k * tracesmokejet.POSE + tracesmokejet.P_ABSORBS]
+                } }
+            }
+            k = keeps * over(h, sigma)
+            sum = vec.add(sum, take(o, EARLY, k))
+            if project {
+                // Any number of last turns that hardly turn, added at once.
+                // Hybrid has its first collision already.
+                n = beam * over(h, sigma - straight * smoke)
+                beam = beam * num.exp(0.0 - h * (sigma - straight * smoke))
+                sum = vec.add(sum, take(o, BEAM, n))
+                if hybrid { sum = vec.add(sum, take(o, FIRST, n - k)) } else { sum = vec.add(sum, take(o, FIRST, n)) }
+            }
+            n = k
+            if exact && shining {
+                thick = sigma - smoke
+                if occupied {
+                    before = average(w, block, s, q, tracesmokebox.along(p, d, t + part), time)
+                    thick = thick + before.all
+                }
+                n = keeps * h * num.exp(0.0 - part * thick)
+            }
+            sum = vec.add(sum, vec.mul(glow, n))
+            keeps = keeps * num.exp(0.0 - h * sigma)
+            sum = vec.add(sum, take(o, TAIL, tail * over(h, sigma - less)))
+            tail = tail * num.exp(0.0 - h * (sigma - less))
+            t = next
+        }
+        t = num.max(t, stop)
+    }
+    // Light from everywhere that hardly turned comes through as well.
+    if !exact && far >= 1.0e299 { sum = vec.add(sum, vec.mul(vec.load(w, s + tracesmokebox.SKY), tail - keeps)) }
+    vec.store(mut r, tracesmokebox.SUM, sum)
+    return keeps
+}
+
+// The light of an impact with MipSH, from the two light grids of the block.
+fn flat(w: u64[], block: u64, s: u64, p: vec.V3, wet: f64, mut o: f64[]) {
+    g = block + w[block + tracesmokebox.LIGHT]
+    t = block + w[s + tracesmokebox.TURN]
+    x = (p.x - real(w, g + 5)) / tracesmokebox.pitch(w, g, 0) - 0.5
+    y = (p.y - real(w, g + 6)) / tracesmokebox.pitch(w, g, 1) - 0.5
+    z = (p.z - real(w, g + 7)) / tracesmokebox.pitch(w, g, 2) - 0.5
+    a = tracesmokebox.four(w, g, x, y, z)
+    b = tracesmokebox.four(w, t, x, y, z)
+    if b.a > 0.0 { put(mut o, EARLY, vec.mul(vec.V3(a.r + b.r, a.g + b.g, a.b + b.b), wet / b.a)) }
+}

@@ -1,0 +1,741 @@
+// Dense smoke and steam with light that scatters many times. Ports the shading
+// half of src/mac/pathtrace_aether_mac.m and `fill_aether_uni` of
+// src/mac/pathtrace_plume_emit.h.
+//
+//   s = tracesmoke.look(p)                      p is a plume of `pyro`
+//   tracesmoke.sun(mut s, way, irradiance)
+//   tracesmoke.sky(mut s, horizon, zenith, 1.0)
+//   block = tracesmoke.plume(mut f, tiles, s, 4)
+//   tracefire.append(mut draft, block)
+//
+// or, with Grids from elsewhere:
+//
+//   block = tracesmoke.bake(s, open, close, burnt, hearths, coals, blocked, 4)
+//
+// A block is the record of `tracesmokebox`, which describes its words. Rays go
+// through it with `tracesmokemany`.
+//
+// Coupled steam follows the light of every lamp and of plasma columns together.
+// A plume with the options `coupled`, `vapor` or `impact` is coupled, and so is
+// any smoke after `exhaust`. Its Grids hold the extinction of the droplets in the
+// first channel and the whole extinction in the last. `air` and `steamBox` make
+// such a Grid from boxes. A block of coupled steam stands alone in a scene.
+import light
+import lighties
+import num
+import pyro
+import pyroair
+import pyrofire
+import pyroflame
+import pyroflare
+import pyrotile
+import tracesmokebox
+import tracesmokecone
+import tracesmokefine
+import tracesmokejet
+import tracesmokelamp
+import tracesmokeorder
+import tracesmokeshot
+import tracesmokesolve
+import tracesmokewalk
+import tracesmokewet
+import vec
+
+// Words behind the settings that only the baker reads.
+const RENDER = 176
+const HORIZON = 177
+const ZENITH = 180
+const POWER = 183
+const DOME = 184
+const FLOOR = 187
+const POINTS = 190
+const PROFILES = 191
+// All lamps of the scene, rows of `tracesmokelamp`.
+const POINT = 192
+const MOST_POINTS = 128
+// For coupled smoke: the number of columns, the mean light of the whole picture
+// of the surroundings, the camera at both ends of the shutter, how many packets
+// leave the columns of an impact, then the pairs of columns and the profiles.
+const COLUMNS = 3264
+const WHOLE = 3265
+const EYE = 3268
+const PACKETS = 3274
+const PAIRS = 3280
+const TABLES = 3472
+const WORDS = 7568
+
+const BOUNCES = 64
+
+fn real(s: u64[], at: u64) -> f64 {
+    return fromBits(s[at])
+}
+
+fn share(a: vec.V3, most: f64) -> bool {
+    return a.x >= 0.0 && a.y >= 0.0 && a.z >= 0.0 && a.x <= most && a.y <= most && a.z <= most
+}
+
+// Why a plume cannot be seen with many collisions, or "".
+fn problem(p: u64[]) -> string {
+    if p.len < pyro.PLUME { return "a plume has 40 words" }
+    kind = p[pyro.RENDER]
+    flags = p[pyro.SOLVER]
+    if kind < 1 || kind > 5 { return "the render must be MipCone, MipSH, NullScatter, Hybrid or NeumannP1" }
+    if flags >= 4096 { return "the solver flags contain unknown bits" }
+    if flags & pyro.impact > 0 {
+        if flags & pyro.vapor == 0 || num.abs(real(p, pyro.SHUTTER) - 1.0 / 120.0) > 0.000001 { return "an impact needs vapor and a shutter of 1/120 s" }
+        if kind < 2 { return "an impact cannot use MipCone" }
+    } else if flags & (pyro.coupled | pyro.vapor) > 0 && kind < 3 { return "coupled smoke needs NullScatter, Hybrid or NeumannP1" }
+    drop = real(p, pyro.DROPLET)
+    if drop != 0.0 && !(drop >= 2.0 && drop <= 200.0) { return "droplets are 0 or from 2 to 200 micrometers" }
+    if !share(vec.load(p, pyro.ALBEDO), 0.999) { return "the albedo is from 0 to 0.999" }
+    if !(num.abs(real(p, pyro.ANISOTROPY)) <= 0.95) { return "the anisotropy is from -0.95 to 0.95" }
+    if !share(vec.load(p, pyro.GROUND), 1.0) { return "the albedo of the ground is from 0 to 1" }
+    if !(real(p, pyro.CURL) >= 0.0 && real(p, pyro.CURL) <= 3.0) { return "the detail is from 0 to 3" }
+    if real(p, pyro.CURL) > 0.0 && flags & (pyro.billowing | pyro.wavelets) == 0 { return "detail needs billowing or wavelets" }
+    return ""
+}
+
+// The settings of a plume, in the dark.
+fn look(p: u64[]) -> u64[] {
+    issue = problem(p)
+    if issue != "" { fail("tracesmoke: " + issue) }
+    s = array(WORDS)
+    flags = p[pyro.SOLVER]
+    s[tracesmokebox.BOUNCES] = BOUNCES
+    s[RENDER] = p[pyro.RENDER]
+    for k in 0..3 {
+        s[tracesmokebox.ALBEDO + k] = p[pyro.ALBEDO + k]
+        s[FLOOR + k] = p[pyro.GROUND + k]
+    }
+    s[tracesmokebox.GEE] = p[pyro.ANISOTROPY]
+    s[tracesmokebox.FLAGS] = flags
+    s[PACKETS] = 131072
+    if flags & (pyro.coupled | pyro.vapor) > 0 {
+        couple(mut s)
+        if flags & pyro.vapor > 0 {
+            vec.store(mut s, tracesmokebox.ALBEDO, tracesmokebox.gray(0.998))
+            if real(p, pyro.ANISOTROPY) == 0.0 { s[tracesmokebox.GEE] = floatBits(0.83) }
+        }
+    }
+    s[tracesmokebox.DROPLET] = p[pyro.DROPLET]
+    s[tracesmokebox.DETAIL] = p[pyro.CURL]
+    s[tracesmokebox.SECONDS] = p[pyro.AGE]
+    h = tracesmokebox.phase(real(s, tracesmokebox.GEE), real(s, tracesmokebox.DROPLET))
+    a = tracesmokebox.PHASE
+    s[a] = floatBits(h.narrow)
+    s[a + 1] = floatBits(h.wide)
+    s[a + 2] = floatBits(h.alpha)
+    s[a + 3] = floatBits(h.share)
+    s[a + 4] = floatBits(h.norm)
+    s[a + 5] = floatBits(h.g)
+    if h.wet { s[a + 6] = 1 }
+    return move s
+}
+
+fn couple(mut s: u64[]) {
+    kind = s[RENDER]
+    if kind < 3 && !(kind == 2 && s[tracesmokebox.FLAGS] & tracesmokebox.impact > 0) { fail("tracesmoke: coupled smoke needs NullScatter, Hybrid or NeumannP1") }
+    s[tracesmokebox.FLAGS] = s[tracesmokebox.FLAGS] | tracesmokebox.coupled | tracesmokebox.steamOnly
+    s[tracesmokebox.BOUNCES] = 256
+}
+
+// ---- Lights ----
+
+// The sun stands in the direction `way`. The first sun counts, as upstream, but
+// coupled smoke sees them all.
+fn sun(mut s: u64[], way: vec.V3, irradiance: vec.V3) {
+    if !(vec.length(way) > 0.0) || !share(irradiance, 1.0e30) { fail("tracesmoke: a sun needs a direction and light") }
+    row = array(tracesmokelamp.ROW)
+    row[tracesmokelamp.KIND] = 2
+    vec.store(mut row, tracesmokelamp.AXIS, vec.unit(way))
+    vec.store(mut row, tracesmokelamp.FLUX, irradiance)
+    lamp(mut s, row)
+    if s[tracesmokebox.SUNNY] != 0 { return }
+    s[tracesmokebox.SUNNY] = 1
+    vec.store(mut s, tracesmokebox.SUN, vec.unit(way))
+    vec.store(mut s, tracesmokebox.SUNLIGHT, irradiance)
+}
+
+// Light from `horizon` everywhere and from `zenith` above, with the height of a
+// direction raised to `power`.
+fn sky(mut s: u64[], horizon: vec.V3, zenith: vec.V3, power: f64) {
+    if !share(horizon, 1.0e30) || !share(zenith, 1.0e30) || !(power >= 0.0) { fail("tracesmoke: the light of a sky cannot be negative") }
+    vec.store(mut s, HORIZON, horizon)
+    vec.store(mut s, ZENITH, zenith)
+    s[POWER] = floatBits(power)
+}
+
+// The mean light of the upper half of a picture of the surroundings, and of all
+// of it. Only coupled smoke needs the second one.
+fn dome(mut s: u64[], upper: vec.V3, whole: vec.V3) {
+    if !share(upper, 1.0e30) || !share(whole, 1.0e30) { fail("tracesmoke: the light of a sky cannot be negative") }
+    vec.store(mut s, DOME, upper)
+    vec.store(mut s, WHOLE, whole)
+}
+
+// Fade the smoke out towards the faces of its box, over this share of a half.
+fn feather(mut s: u64[], wide: f64) {
+    if !(wide >= 0.0 && wide <= 1.0) { fail("tracesmoke: a feather is from 0 to 1") }
+    s[tracesmokebox.FEATHER] = floatBits(wide)
+}
+
+// A light that shines to all sides. `soft` is added to the squared distance.
+fn point(mut s: u64[], place: vec.V3, soft: f64, flux: vec.V3) {
+    row = array(tracesmokelamp.ROW)
+    vec.store(mut row, 0, place)
+    row[3] = floatBits(0.0 - soft)
+    row[7] = floatBits(-1.0)
+    vec.store(mut row, 8, flux)
+    row[11] = floatBits(-1.0)
+    lamp(mut s, row)
+}
+
+// One lamp as in the rows of `tracesmokelamp`.
+fn lamp(mut s: u64[], row: u64[]) {
+    if row.len != tracesmokelamp.ROW { fail("tracesmoke: a lamp has 24 words") }
+    if s[POINTS] >= MOST_POINTS { fail("tracesmoke: too many lamps") }
+    at = POINT + s[POINTS] * tracesmokelamp.ROW
+    s[POINTS] = s[POINTS] + 1
+    for k in 0..tracesmokelamp.ROW { s[at + k] = row[k] }
+}
+
+// Give the last lamp a profile of packages/lighties. It shines along `axis`, and
+// x and y are the ways across it from which the profile counts its turn. Coupled
+// smoke reads it, and other smoke does not, as upstream.
+fn profile(mut s: u64[], shape: u64[], axis: vec.V3, x: vec.V3, y: vec.V3) {
+    if s[POINTS] == 0 { fail("tracesmoke: a profile needs a lamp") }
+    if s[PROFILES] >= tracesmokelamp.TABLES { fail("tracesmoke: at most four lamps have a profile") }
+    at = POINT + (s[POINTS] - 1) * tracesmokelamp.ROW
+    if s[at + tracesmokelamp.KIND] != 0 { fail("tracesmoke: only a point has a profile") }
+    to = TABLES + s[PROFILES] * tracesmokelamp.TABLE
+    s[PROFILES] = s[PROFILES] + 1
+    s[at + tracesmokelamp.PROFILE] = s[PROFILES]
+    vec.store(mut s, at + tracesmokelamp.AXIS, axis)
+    vec.store(mut s, at + tracesmokelamp.U, x)
+    vec.store(mut s, at + tracesmokelamp.V, y)
+    most = num.max(fromBits(shape[2]), 1.0e-30)
+    for j in 0..tracesmokelamp.HIGH { for i in 0..tracesmokelamp.WIDE { s[to + j * tracesmokelamp.WIDE + i] = floatBits(lighties.sample(shape, (f64(j) + 0.5) / f64(tracesmokelamp.HIGH) * num.pi(), (f64(i) + 0.5) / f64(tracesmokelamp.WIDE) * num.tau()) / most) } }
+}
+
+// A plasma column of `tracesmokejet` at both ends of the shutter, up to four.
+fn exhaust(mut s: u64[], open: u64[], close: u64[]) {
+    issue = tracesmokejet.problem(open, close)
+    if issue != "" { fail("tracesmoke: " + issue) }
+    if s[COLUMNS] >= tracesmokejet.MOST { fail("tracesmoke: at most four columns") }
+    couple(mut s)
+    at = PAIRS + s[COLUMNS] * tracesmokejet.PAIR
+    s[COLUMNS] = s[COLUMNS] + 1
+    for k in 0..tracesmokejet.ROW {
+        s[at + k] = open[k]
+        s[at + tracesmokejet.ROW + k] = close[k]
+    }
+}
+
+// Where the camera of an impact stands at both ends of the shutter, and how many
+// packets leave its columns at each.
+fn camera(mut s: u64[], open: vec.V3, close: vec.V3, packets: u64) {
+    if packets == 0 { fail("tracesmoke: an impact needs packets") }
+    vec.store(mut s, EYE, open)
+    vec.store(mut s, EYE + 3, close)
+    s[PACKETS] = packets
+}
+
+// The lamps of a scene: records of packages/light, for example the row
+// `worldwide.lightRow` of a draft. Suns count too. A point with a profile shines
+// without it until `profile` hands it over.
+fn lamps(mut s: u64[], all: vector) {
+    for i in 0..all.len / light.size {
+        at = i * light.size
+        flux = vec.mul(vec.V3(fromBits(all[at + light.powerAt]), fromBits(all[at + light.powerAt + 1]), fromBits(all[at + light.powerAt + 2])), fromBits(all[at + light.scatterAt]))
+        axis = vec.V3(fromBits(all[at + light.axisAt]), fromBits(all[at + light.axisAt + 1]), fromBits(all[at + light.axisAt + 2]))
+        kind = all[at + light.kindAt]
+        if tracesmokebox.peak(flux) > 0.0 {
+            if kind == u64(light.Kind.Sun) { sun(mut s, vec.mul(axis, -1.0), flux) } else {
+                row = array(tracesmokelamp.ROW)
+                for k in 0..3 { row[k] = all[at + light.centerAt + k] }
+                vec.store(mut row, 4, axis)
+                vec.store(mut row, 8, flux)
+                row[3] = all[at + light.areaAt]
+                row[7] = floatBits(-1.0)
+                row[11] = floatBits(-1.0)
+                if kind == u64(light.Kind.Point) { row[3] = floatBits(0.0 - fromBits(all[at + light.softAt])) }
+                if kind == u64(light.Kind.Point) || kind == u64(light.Kind.Spot) {
+                    row[7] = all[at + light.outerAt]
+                    row[11] = all[at + light.innerAt]
+                }
+                if kind != u64(light.Kind.Point) && kind != u64(light.Kind.Star) {
+                    row[tracesmokelamp.KIND] = 1
+                    row[tracesmokelamp.FRONT] = all[at + light.frontAt]
+                    for k in 0..3 {
+                        row[tracesmokelamp.U + k] = all[at + light.uAt + k]
+                        row[tracesmokelamp.V + k] = all[at + light.vAt + k]
+                    }
+                }
+                lamp(mut s, row)
+            }
+        }
+    }
+}
+
+// Put the lamps that matter most for a box into the settings: eight for the
+// light grids and two points for the rays.
+fn rank(mut s: u64[], low: vec.V3, top: vec.V3) {
+    keys = array(9)
+    best = floats(9)
+    first = array(3)
+    strong = floats(3)
+    for i in 0..s[POINTS] {
+        at = POINT + i * tracesmokelamp.ROW
+        p = vec.load(s, at)
+        gap = vec.sub(p, vec.V3(num.clamp(p.x, low.x, top.x), num.clamp(p.y, low.y, top.y), num.clamp(p.z, low.z, top.z)))
+        d2 = vec.dot(gap, gap)
+        area = real(s, at + 3)
+        y = tracesmokebox.luma(vec.load(s, at + 8))
+        dot = area <= 0.0
+        weigh = area * y / (d2 + 1.0)
+        if dot { weigh = y / (d2 + num.max(0.0 - area, 0.01)) }
+        if s[at + tracesmokelamp.KIND] != 2 {
+            insert(mut keys, mut best, 8, i + 1, weigh)
+            if dot { insert(mut first, mut strong, 2, i + 1, weigh) }
+        }
+    }
+    count = 0
+    for j in 0..8 {
+        if keys[j] > 0 {
+            from = POINT + (keys[j] - 1) * tracesmokelamp.ROW
+            to = tracesmokebox.ROWS + count * tracesmokebox.ROW
+            for k in 0..tracesmokebox.ROW { s[to + k] = s[from + k] }
+            count = count + 1
+        }
+    }
+    s[tracesmokebox.LIGHTS] = count
+    for j in 0..2 {
+        to = tracesmokebox.LAMPS + j * 8
+        for k in 0..8 { s[to + k] = 0 }
+        if first[j] > 0 {
+            from = POINT + (first[j] - 1) * tracesmokelamp.ROW
+            for k in 0..3 {
+                s[to + k] = s[from + k]
+                s[to + 4 + k] = s[from + 8 + k]
+            }
+            s[to + 3] = floatBits(num.max(0.0 - real(s, from + 3), 0.01))
+        }
+    }
+}
+
+fn insert(mut keys: u64[], mut best: f64[], most: u64, key: u64, weigh: f64) {
+    id = key
+    w = weigh
+    for j in 0..most {
+        if w > best[j] {
+            other = keys[j]
+            weaker = best[j]
+            keys[j] = id
+            best[j] = w
+            id = other
+            w = weaker
+        }
+    }
+}
+
+// What the sky and the lit ground send into the smoke.
+fn around(mut s: u64[]) {
+    h = vec.load(s, HORIZON)
+    z = vec.load(s, ZENITH)
+    k = real(s, POWER)
+    d = vec.load(s, DOME)
+    vec.store(mut s, tracesmokebox.SKY, vec.add(vec.add(h, vec.mul(z, 1.0 / (k + 1.0))), d))
+    down = vec.mul(vec.load(s, tracesmokebox.SUNLIGHT), num.max(real(s, tracesmokebox.SUN + 1), 0.0) / num.pi())
+    vec.store(mut s, tracesmokebox.GROUND, vec.scale(vec.load(s, FLOOR), vec.add(vec.add(vec.add(h, vec.mul(z, 2.0 / (k + 2.0))), d), down)))
+}
+
+// ---- The block ----
+
+fn copy(mut w: vector, a: u64[]) -> u64 {
+    at = w.len
+    for x in a { push(mut w, x) }
+    return at
+}
+
+fn peaksOf(s: u64[], kind: u64) -> u64[] {
+    if kind == u64(tracesmokebox.Kind.NeumannP1) { return tracesmokeorder.peaks(real(s, tracesmokebox.DROPLET), real(s, tracesmokebox.GEE)) }
+    a = tracesmokeorder.moments(real(s, tracesmokebox.DROPLET), real(s, tracesmokebox.GEE))
+    out = array(1)
+    out[0] = floatBits(a[1])
+    return move out
+}
+
+// The light after one to four collisions of NeumannP1. Fills both light grids.
+fn ordered(p: u64[], blocked: u64[], burnt: u64[], workers: u64, mut light: u64[], mut turn: u64[]) -> u64[] {
+    q = tracesmokeorder.fill(p, blocked, workers)
+    tracesmokeorder.pack(q, p, burnt, mut light, mut turn)
+    return tracesmokeorder.orders(q)
+}
+
+// The same for the other kinds, which need no orders.
+fn mixed(mut p: u64[], kind: u64, burnt: u64[], fine: bool, workers: u64, mut light: u64[], mut turn: u64[]) {
+    tracesmokecone.fill(mut p, kind, workers)
+    more = 0
+    if burnt.len > 1 { more = burnt.len }
+    extra = array(2 + more)
+    extra[0] = kind
+    if fine { extra[1] = 1 }
+    for i in 0..more { extra[2 + i] = burnt[i] }
+    tracesmokecone.spread(p, extra, workers, mut light, mut turn)
+}
+
+fn half(open: u64[]) -> u64[] {
+    nx = (open[0] + 1) / 2
+    ny = (open[1] + 1) / 2
+    nz = (open[2] + 1) / 2
+    g = array(16 + nx * ny * nz * 4)
+    g[0] = nx
+    g[1] = ny
+    g[2] = nz
+    g[3] = 4
+    for k in 0..3 {
+        g[5 + k] = open[5 + k]
+        g[8 + k] = floatBits(tracesmokebox.pitch(open, 0, k) * f64(open[k]) / f64(g[k]))
+    }
+    g[4] = g[9]
+    return move g
+}
+
+// Empty air for coupled steam, for `steamBox` and `bake`.
+fn air(low: vec.V3, span: vec.V3, nx: u64, ny: u64, nz: u64) -> u64[] {
+    if nx < 2 || ny < 2 || nz < 2 || !(span.x > 0.0 && span.y > 0.0 && span.z > 0.0) { fail("tracesmoke: air needs a size and two cells along each side") }
+    g = array(16 + nx * ny * nz * 4)
+    g[0] = nx
+    g[1] = ny
+    g[2] = nz
+    g[3] = 4
+    vec.store(mut g, 5, low)
+    vec.store(mut g, 8, vec.V3(span.x / f64(nx), span.y / f64(ny), span.z / f64(nz)))
+    g[4] = g[9]
+    return move g
+}
+
+// The share of cell i that a box covers along one axis, in cells. A face that
+// two boxes share must not leave a trace of the one in the other.
+fn cover(i: u64, center: f64, radius: f64) -> f64 {
+    wide = num.min(1.0, 2.0 * radius)
+    w = num.clamp(radius + 0.5 - num.abs(f64(i) + 0.5 - center), 0.0, wide)
+    if num.abs(w - num.round(w)) < 1.0e-9 * wide { return num.round(w) }
+    return w
+}
+
+// Add a box of steam to the air: droplets that scatter, and what only absorbs.
+// Cells take their exact share of it, so a sheet thinner than a cell keeps all of
+// its depth. Ports the boxes of `ae_coupled_refine`.
+fn steamBox(mut g: u64[], center: vec.V3, half: vec.V3, extinction: f64, absorption: f64) {
+    if !(half.x > 0.0 && half.y > 0.0 && half.z > 0.0) || !(extinction >= 0.0) || !(absorption >= 0.0) { fail("tracesmoke: a box of steam needs a size, and cannot take less than nothing") }
+    step = vec.load(g, 8)
+    c = vec.sub(center, vec.load(g, 5))
+    for z in 0..g[2] {
+        wz = cover(z, c.z / step.z, half.z / step.z)
+        for y in 0..g[1] {
+            wy = wz * cover(y, c.y / step.y, half.y / step.y)
+            if wy > 0.0 { for x in 0..g[0] {
+                w = wy * cover(x, c.x / step.x, half.x / step.x)
+                at = 16 + ((z * g[1] + y) * g[0] + x) * 4
+                g[at] = floatBits(fromBits(g[at]) + w * extinction)
+                g[at + 3] = floatBits(fromBits(g[at + 3]) + w * (extinction + absorption))
+            } }
+        }
+    }
+}
+
+fn same(a: u64[], b: u64[]) -> bool {
+    for i in 0..a.len { if a[i] != b[i] { return false } }
+    return true
+}
+
+// Follow light through the smoke of two Grids, the flames at both ends of the
+// shutter as `pyroflare` gives them. `burnt` holds the burnt share of the fuel
+// for each cell of the solver, `hearths` the lights of `pyroflame.hearths`,
+// `coals` those of `pyroflame.coals`, and `blocked` 1 for each cell inside a
+// solid. All four may be empty.
+fn bake(look: u64[], open: u64[], close: u64[], burnt: u64[], hearths: vector, coals: u64[], blocked: u64[], workers: u64) -> u64[] {
+    none = vector()
+    return bakeFine(look, open, close, burnt, hearths, coals, blocked, none, workers)
+}
+
+// The same with the finest detail of a plume of dust. `rest` holds words 0, 4, 8
+// and 12 of `tracesmokefine`, its four maps, and the tile of `pyrotile`.
+fn bakeFine(look: u64[], open: u64[], close: u64[], burnt: u64[], hearths: vector, coals: u64[], blocked: u64[], rest: vector, workers: u64) -> u64[] {
+    if look.len != WORDS { fail("tracesmoke: these are not settings of `tracesmoke.look`") }
+    if open.len < 16 || open[3] != 4 || open.len != 16 + open[0] * open[1] * open[2] * 4 || close.len != open.len { fail("tracesmoke: both ends of the shutter need Grids of one size with four channels") }
+    for i in 0..3 { if open[i] != close[i] { fail("tracesmoke: both ends of the shutter need Grids of one size with four channels") } }
+    light = half(open)
+    turn = half(open)
+    n = light[0] * light[1] * light[2]
+    if burnt.len > 1 && burnt.len != n || blocked.len > 1 && blocked.len != n { fail("tracesmoke: burnt and blocked cells need the size of the solver") }
+    if look[tracesmokebox.FLAGS] & tracesmokebox.coupled > 0 { return soaked(look, open, close, burnt, blocked, workers) }
+    s = array(WORDS)
+    for i in 0..WORDS { s[i] = look[i] }
+    kind = s[RENDER]
+    flags = s[tracesmokebox.FLAGS]
+    low = vec.load(open, 5)
+    rank(mut s, low, tracesmokebox.corner(open, 0))
+    around(mut s)
+    measure(mut s, open, close)
+    peaks = peaksOf(s, kind)
+    s[tracesmokebox.MEAN] = peaks[peaks.len - 1]
+    bricks = tracesmokewalk.bricks(open, close)
+    tracesmokewalk.bound(bricks, mut s)
+    if burnt.len > 1 { for i in 0..n { light[16 + i * 4 + 3] = burnt[i] } }
+    settings = array(tracesmokebox.SIZE)
+    for i in 0..tracesmokebox.SIZE { settings[i] = s[i] }
+    at = 0
+    w = vector()
+    for i in 0..tracesmokebox.HEAD { push(mut w, 0) }
+    w[tracesmokebox.KIND] = kind
+    at = copy(mut w, settings)
+    w[tracesmokebox.SETTINGS] = at
+    at = copy(mut w, open)
+    w[tracesmokebox.OPEN] = at
+    // Smoke that does not move is kept once.
+    if s[tracesmokebox.STILL] == 0 { at = copy(mut w, close) }
+    w[tracesmokebox.CLOSE] = at
+    at = copy(mut w, bricks)
+    s[tracesmokebox.BRICKS] = at
+    at = copy(mut w, peaks)
+    s[tracesmokebox.PEAKS] = at
+    bright = false
+    even = kind == u64(tracesmokebox.Kind.NeumannP1)
+    if kind != u64(tracesmokebox.Kind.NullScatter) && s[tracesmokebox.SOME] != 0 {
+        p = tracesmokecone.plan(settings, open, close, hearths)
+        if even {
+            orders = ordered(p, blocked, burnt, workers, mut light, mut turn)
+            at = copy(mut w, orders)
+            s[tracesmokebox.ORDERS] = at
+        } else { mixed(mut p, kind, burnt, rest.len > 0, workers, mut light, mut turn) }
+        if flags & tracesmokebox.steamOnly > 0 && (even || kind == u64(tracesmokebox.Kind.MipSH)) {
+            embers = tracesmokecone.glows(p, light, turn, even)
+            at = copy(mut w, embers)
+            w[tracesmokebox.COALS] = at
+            bright = true
+        }
+        if rest.len > 0 {
+            at = part(mut w, rest, p, light, turn)
+            s[tracesmokebox.FINE] = at
+        }
+    }
+    at = copy(mut w, light)
+    w[tracesmokebox.LIGHT] = at
+    at = copy(mut w, turn)
+    s[tracesmokebox.TURN] = at
+    if !bright {
+        w[tracesmokebox.COALS] = w.len
+        if coals.len < 8 {
+            push(mut w, 0)
+            push(mut w, 8)
+            for i in 0..6 { push(mut w, 0) }
+        } else { for x in coals { push(mut w, x) } }
+    }
+    out = array(w.len)
+    for i in 0..w.len { out[i] = w[i] }
+    for i in 0..tracesmokebox.SIZE { out[tracesmokebox.HEAD + i] = s[i] }
+    return move out
+}
+
+fn measure(mut s: u64[], open: u64[], close: u64[]) {
+    vec.store(mut s, tracesmokebox.CORNER, vec.load(open, 5))
+    small = 1.0e300
+    for k in 0..3 {
+        size = tracesmokebox.pitch(open, 0, k)
+        s[tracesmokebox.RATE + k] = floatBits(1.0 / size)
+        small = num.min(small, size)
+    }
+    s[tracesmokebox.CELL] = floatBits(small)
+    s[tracesmokebox.STILL] = 0
+    if same(open, close) { s[tracesmokebox.STILL] = 1 }
+}
+
+// The same for coupled steam.
+fn soaked(look: u64[], open: u64[], close: u64[], burnt: u64[], blocked: u64[], workers: u64) -> u64[] {
+    s = array(WORDS)
+    for i in 0..WORDS { s[i] = look[i] }
+    kind = s[RENDER]
+    flags = s[tracesmokebox.FLAGS]
+    impact = flags & tracesmokebox.impact > 0
+    whole = vec.load(s, WHOLE)
+    if impact { whole = vec.load(s, DOME) }
+    vec.store(mut s, tracesmokebox.SKY, vec.add(vec.load(s, HORIZON), whole))
+    vec.store(mut s, tracesmokebox.GROUND, vec.load(s, ZENITH))
+    measure(mut s, open, close)
+    bricks = tracesmokewalk.bricks(open, close)
+    tracesmokewalk.bound(bricks, mut s)
+    settings = array(tracesmokebox.SIZE)
+    for i in 0..tracesmokebox.SIZE { settings[i] = s[i] }
+    jets = s[COLUMNS]
+    lamps = s[POINTS]
+    layers = 1
+    if s[tracesmokebox.STILL] == 0 { layers = 2 }
+    for j in 0..jets { for k in 0..tracesmokejet.ROW { if s[PAIRS + j * tracesmokejet.PAIR + k] != s[PAIRS + j * tracesmokejet.PAIR + tracesmokejet.ROW + k] { layers = 2 } } }
+    tables = tracesmokelamp.TABLES * tracesmokelamp.TABLE
+    extra = array(tracesmokesolve.X_ROWS + lamps * tracesmokelamp.ROW + tables + jets * tracesmokejet.PAIR)
+    extra[tracesmokesolve.X_LAMPS] = lamps
+    extra[tracesmokesolve.X_JETS] = jets
+    extra[tracesmokesolve.X_LAYERS] = layers
+    for k in 0..3 { extra[tracesmokesolve.X_ZENITH + k] = s[ZENITH + k] }
+    extra[tracesmokesolve.X_POWER] = s[POWER]
+    for k in 0..6 { extra[tracesmokesolve.X_EYE + k] = s[EYE + k] }
+    extra[tracesmokesolve.X_PACKETS] = s[PACKETS]
+    at = tracesmokesolve.X_ROWS
+    for i in 0..lamps * tracesmokelamp.ROW { extra[at + i] = s[POINT + i] }
+    at = at + lamps * tracesmokelamp.ROW
+    for i in 0..tables { extra[at + i] = s[TABLES + i] }
+    at = at + tables
+    for i in 0..jets * tracesmokejet.PAIR { extra[at + i] = s[PAIRS + i] }
+    p = tracesmokesolve.plan(settings, open, close, blocked, extra, kind)
+    light = half(open)
+    turn = half(open)
+    n = light[0] * light[1] * light[2]
+    if burnt.len > 1 { for i in 0..n { light[16 + i * 4 + 3] = burnt[i] } }
+    if s[tracesmokebox.SOME] != 0 {
+        tracesmokesolve.solve(mut p, kind, workers)
+        if kind == u64(tracesmokebox.Kind.MipSH) {
+            none = vector()
+            q = tracesmokecone.plan(settings, open, close, none)
+            first = tracesmokesolve.given(p, light)
+            tracesmokecone.given(mut q, first)
+            which = array(2)
+            which[0] = kind
+            tracesmokecone.spread(q, which, workers, mut light, mut turn)
+        } else { tracesmokesolve.pack(p, kind, mut light, mut turn) }
+    }
+    embers = tracesmokesolve.coals(p, open, close, light, turn, kind)
+    w = vector()
+    for i in 0..tracesmokebox.HEAD { push(mut w, 0) }
+    w[tracesmokebox.KIND] = kind
+    at = copy(mut w, settings)
+    w[tracesmokebox.SETTINGS] = at
+    at = copy(mut w, open)
+    w[tracesmokebox.OPEN] = at
+    if s[tracesmokebox.STILL] == 0 { at = copy(mut w, close) }
+    w[tracesmokebox.CLOSE] = at
+    at = copy(mut w, bricks)
+    s[tracesmokebox.BRICKS] = at
+    at = copy(mut w, light)
+    w[tracesmokebox.LIGHT] = at
+    at = copy(mut w, turn)
+    s[tracesmokebox.TURN] = at
+    at = copy(mut w, embers)
+    w[tracesmokebox.COALS] = at
+    at = tracesmokesolve.keepAll(p, kind, blocked, mut w)
+    w[tracesmokebox.WET] = at
+    out = array(w.len)
+    for i in 0..w.len { out[i] = w[i] }
+    for i in 0..tracesmokebox.SIZE { out[tracesmokebox.HEAD + i] = s[i] }
+    return move out
+}
+
+// Whether a plume has the finest detail.
+fn fineState(f: u64[]) -> bool {
+    need = pyro.billowing | pyro.flowMap | pyro.scaleInvariant | pyro.steamOnly
+    flags = f[pyrofire.PLUME + pyro.SOLVER]
+    return flags & need == need && flags & (pyro.coupled | pyro.vapor | pyro.impact) == 0 && pyrofire.get(f, pyro.CURL) > 0.55
+}
+
+// Put the part of `tracesmokefine` at the end of a block.
+fn part(mut w: vector, rest: vector, p: u64[], light: u64[], turn: u64[]) -> u64 {
+    first = w.len
+    for i in 0..tracesmokefine.HEAD { push(mut w, 0) }
+    w[first + tracesmokefine.OPEN] = rest[0]
+    w[first + tracesmokefine.CLOSE] = rest[1]
+    w[first + tracesmokefine.RADIUS] = rest[2]
+    w[first + tracesmokefine.SHIFT] = rest[3]
+    for k in 0..4 { w[first + tracesmokefine.mapWord(k)] = tracesmokefine.HEAD + k * light.len }
+    w[first + tracesmokefine.TILE] = tracesmokefine.HEAD + 4 * light.len
+    for i in 4..rest.len { push(mut w, rest[i]) }
+    w[first + tracesmokefine.FLOW] = w.len - first
+    for i in 0..16 { push(mut w, light[i]) }
+    for i in 0..light.len - 16 { push(mut w, p[p[tracesmokecone.FLOW] + i]) }
+    a = tracesmokefine.soften(light, true)
+    at = w.len - first
+    w[first + tracesmokefine.LIGHT] = at
+    for x in a { push(mut w, x) }
+    b = tracesmokefine.soften(turn, false)
+    at = w.len - first
+    w[first + tracesmokefine.TURN] = at
+    for x in b { push(mut w, x) }
+    return first
+}
+
+fn keepMaps(mut rest: vector, f: u64[], age: f64) {
+    a = pyroflare.rest(f, age, false)
+    for x in a { push(mut rest, x) }
+    b = pyroflare.rest(f, age, true)
+    for x in b { push(mut rest, x) }
+}
+
+// The burnt share of the fuel in each cell of the solver, or nothing.
+fn burnt(f: u64[], age: f64) -> u64[] {
+    if f[pyrofire.FUEL] == 0 { return array(1) }
+    now = pyroflame.instant(f, age)
+    n = f[pyrofire.CELLS]
+    out = array(n)
+    for i in 0..n {
+        a = fromBits(f[now.before + n * pyrofire.SKIN + i * 4 + 1])
+        out[i] = floatBits(a + (fromBits(f[now.now + n * pyrofire.SKIN + i * 4 + 1]) - a) * now.blend)
+    }
+    return move out
+}
+
+fn moment(f: u64[], tiles: u64[], wet: bool, age: f64, workers: u64) -> u64[] {
+    if wet { return pyroflare.droplets(f, age, workers) }
+    if f[pyrofire.FLAGS] & pyro.steamOnly > 0 { return pyroflare.steam(f, tiles, age, workers) }
+    return pyroflare.refine(f, tiles, age, workers)
+}
+
+// Run the solver of a plume to its age and through the shutter, and bake it.
+// Steam gives no light of its own. `tiles` comes from `pyrotile.bake`.
+fn plume(mut f: u64[], tiles: u64[], look: u64[], workers: u64) -> u64[] {
+    if look[tracesmokebox.FLAGS] & tracesmokebox.impact > 0 { fail("tracesmoke: an impact comes from recorded shutters, so use `impact`") }
+    age = pyrofire.get(f, pyro.AGE)
+    shutter = pyrofire.get(f, pyro.SHUTTER)
+    pyroair.advance(mut f, age)
+    wet = look[tracesmokebox.FLAGS] & tracesmokebox.coupled > 0
+    open = moment(f, tiles, wet, age, workers)
+    spent = burnt(f, age)
+    n = f[pyrofire.CELLS]
+    blocked = array(n)
+    for i in 0..n { blocked[i] = f[f[pyrofire.SURFACE] + i * 4] }
+    rest = vector()
+    sharp = look[RENDER] == u64(tracesmokebox.Kind.MipSH) && fineState(f)
+    if sharp {
+        push(mut rest, floatBits(age * f64(f[pyrofire.HZ])))
+        push(mut rest, floatBits((age + shutter) * f64(f[pyrofire.HZ])))
+        push(mut rest, floatBits(num.max(pyrofire.get(f, pyro.RADIUS), 4.0 * fromBits(f[pyrofire.PITCH + 1]))))
+        push(mut rest, floatBits(f64(f[pyrofire.PLUME + pyro.SEED] % 257) * 0.137))
+        keepMaps(mut rest, f, age)
+    }
+    if shutter > 0.0 { pyroair.advance(mut f, age + shutter) }
+    close = moment(f, tiles, wet, age + shutter, workers)
+    if sharp {
+        keepMaps(mut rest, f, age + shutter)
+        for i in 0..pyrotile.WAVES { push(mut rest, tiles[i]) }
+    }
+    fires = vector()
+    none = array(1)
+    if wet || f[pyrofire.FLAGS] & pyro.steamOnly > 0 { return bakeFine(look, open, close, spent, fires, none, blocked, rest, workers) }
+    coals = pyroflame.coals(f, open, close)
+    pyroflame.hearths(f, coals, mut fires)
+    return bake(look, open, close, spent, fires, coals, blocked, workers)
+}
+
+// Bake the recorded impact of the plume's age, from the files of
+// `tracesmokeshot` in `folder`. `control` takes the recording without the
+// impact. The box has its corner at `low` and nx, ny and nz cells.
+fn impact(look: u64[], folder: string, control: bool, low: vec.V3, span: vec.V3, nx: u64, ny: u64, nz: u64, workers: u64) -> u64[] {
+    if look[tracesmokebox.FLAGS] & tracesmokebox.impact == 0 { fail("tracesmoke: these settings are not of an impact") }
+    data = tracesmokeshot.load(folder, real(look, tracesmokebox.SECONDS), control)
+    s = tracesmokeshot.index(data)
+    drop = real(look, tracesmokebox.DROPLET)
+    open = tracesmokeshot.field(data, s, 0, low, span, nx, ny, nz, drop)
+    close = tracesmokeshot.field(data, s, 1, low, span, nx, ny, nz, drop)
+    none = array(1)
+    fires = vector()
+    return bake(look, open, close, none, fires, none, none, workers)
+}

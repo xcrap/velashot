@@ -1,0 +1,435 @@
+// The record of dense smoke that a ray walks through, and what one point of it
+// holds: extinction, light, and how it scatters. Ports the shared parts of
+// src/mac/shaders/pathtrace_aether_trace_phase.metal.inc and
+// pathtrace_pyro.metal.inc.
+//
+// `tracesmoke` makes the record. It is a block of words with the head that
+// `tracefire` uses, so a scene can hold a chain of them:
+//
+//   0  flames at the opening of the shutter, a Grid with light and extinction
+//   1  the same at the close
+//   2  the light grid: a Grid of half the size with three channels of light and
+//      the burnt share
+//   3  the coals: a count, the number 8, then rows from word 8 on
+//   4  the kind, a `Kind` below, or 0 for a plain fire of `pyroflame`
+//   5  the distance to the next block, 0 for the last one
+//   6  the settings, words named below
+//   7  the coupled fields of `tracesmokewet`, or 0
+//
+// Offsets count from the first word of the block. A function here takes the
+// words, the block and often the settings, both as places in `w`.
+import num
+import vec
+
+// How light travels in the smoke. The numbers are those of upstream.
+enum Kind { Flame, MipCone, MipSH, NullScatter, Hybrid, NeumannP1 }
+
+const OPEN = 0
+const CLOSE = 1
+const LIGHT = 2
+const COALS = 3
+const KIND = 4
+const NEXT = 5
+const SETTINGS = 6
+const WET = 7
+const HEAD = 8
+const MOST = 16
+
+// Settings. The first eight are whole numbers and the rest are doubles.
+const FLAGS = 0
+const BOUNCES = 1
+// 1 when both ends of the shutter are the same.
+const STILL = 2
+const SUNNY = 3
+// Offsets of the bricks, the second light grid, the orders and the phase table.
+const BRICKS = 4
+const TURN = 5
+const ORDERS = 6
+const PEAKS = 7
+const ALBEDO = 8
+const GEE = 11
+const DROPLET = 12
+const DETAIL = 13
+const SECONDS = 14
+const FEATHER = 15
+const SUN = 16
+// The mean cosine of the whole phase function.
+const MEAN = 19
+const SUNLIGHT = 20
+const SKY = 24
+const GROUND = 28
+// The two strongest point lights: place, squared softness, flux, 0.
+const LAMPS = 32
+// The part of the box with something in it, and 1 when there is any.
+const LOW = 48
+const HIGH = 51
+const SOME = 54
+const PHASE = 56
+// The low corner of the flames and one over the size of a cell.
+const CORNER = 64
+const RATE = 67
+const CELL = 70
+// Offset of the fine detail of `tracesmokefine`, or 0.
+const FINE = 71
+// Up to eight lamps for the light grids, rows of twelve: place, area (negative
+// for the squared softness of a point), axis, outer cosine, flux and inner
+// cosine. An outer cosine below 0 lights to all sides.
+const LIGHTS = 72
+const ROWS = 80
+const ROW = 12
+const SIZE = 176
+
+// Bits of FLAGS, those of `pyro`.
+const billowing = 8
+const steamOnly = 32
+const coupled = 64
+const vapor = 128
+const impact = 256
+const combustion = 2048
+
+const LOW32 = 0xFFFFFFFF
+// 1 / (4 pi)
+const FLAT = 0.07957747154594767
+
+// Words of the scratch that a walk uses. Word 0 is the random state.
+const SEED = 0
+const HEAT = 1
+const SPOT = 5
+const WAY = 8
+const SUM = 11
+const LEFT = 14
+const HIT = 15
+const SCRATCH = 64
+
+fn real(w: u64[], at: u64) -> f64 {
+    return fromBits(w[at])
+}
+
+fn smooth(a: f64, b: f64, x: f64) -> f64 {
+    t = num.clamp01((x - a) / (b - a))
+    return t * t * (3.0 - 2.0 * t)
+}
+
+fn luma(c: vec.V3) -> f64 {
+    return 0.2126 * c.x + 0.7152 * c.y + 0.0722 * c.z
+}
+
+fn peak(c: vec.V3) -> f64 {
+    return num.max(c.x, num.max(c.y, c.z))
+}
+
+fn gray(x: f64) -> vec.V3 {
+    return vec.V3(x, x, x)
+}
+
+// ---- Random numbers ----
+
+// A start for the numbers of one ray. `salt` tells the uses of a seed apart.
+fn begin(mut r: u64[], seed: u64, salt: u64) {
+    s = num.mix64(num.hash2(seed, salt)) & LOW32
+    if s == 0 { s = 1 }
+    r[SEED] = s
+}
+
+// The next number from 0 up to 1, of a 32-bit xorshift.
+fn draw(mut r: u64[]) -> f64 {
+    s = r[SEED]
+    s = (s ^ s << 13) & LOW32
+    s = s ^ s >> 17
+    s = (s ^ s << 5) & LOW32
+    r[SEED] = s
+    return f64(s >> 8) * 0.000000059604644775390625
+}
+
+// ---- The box ----
+
+struct Span {
+    start: f64
+    end: f64
+}
+
+fn chord(p: vec.V3, d: vec.V3, low: vec.V3, high: vec.V3, far: f64) -> Span {
+    from = 0.0
+    to = far
+    if num.abs(d.x) < 1.0e-24 {
+        if p.x < low.x || p.x > high.x { return Span(0.0, 0.0) }
+    } else {
+        a = (low.x - p.x) / d.x
+        b = (high.x - p.x) / d.x
+        from = num.max(from, num.min(a, b))
+        to = num.min(to, num.max(a, b))
+    }
+    if num.abs(d.y) < 1.0e-24 {
+        if p.y < low.y || p.y > high.y { return Span(0.0, 0.0) }
+    } else {
+        a = (low.y - p.y) / d.y
+        b = (high.y - p.y) / d.y
+        from = num.max(from, num.min(a, b))
+        to = num.min(to, num.max(a, b))
+    }
+    if num.abs(d.z) < 1.0e-24 {
+        if p.z < low.z || p.z > high.z { return Span(0.0, 0.0) }
+    } else {
+        a = (low.z - p.z) / d.z
+        b = (high.z - p.z) / d.z
+        from = num.max(from, num.min(a, b))
+        to = num.min(to, num.max(a, b))
+    }
+    if to <= from { return Span(0.0, 0.0) }
+    return Span(from, to)
+}
+
+// The far corner of the Grid at `g`.
+fn corner(w: u64[], g: u64) -> vec.V3 {
+    return vec.V3(real(w, g + 5) + f64(w[g]) * pitch(w, g, 0), real(w, g + 6) + f64(w[g + 1]) * pitch(w, g, 1), real(w, g + 7) + f64(w[g + 2]) * pitch(w, g, 2))
+}
+
+fn pitch(w: u64[], g: u64, k: u64) -> f64 {
+    if w[g + 8 + k] == 0 { return real(w, g + 4) }
+    return real(w, g + 8 + k)
+}
+
+fn along(p: vec.V3, d: vec.V3, t: f64) -> vec.V3 {
+    return vec.V3(p.x + d.x * t, p.y + d.y * t, p.z + d.z * t)
+}
+
+// What is left at a place near the faces of the box, `u` from 0 to 1 inside.
+fn feather(u: vec.V3, wide: f64) -> f64 {
+    if !(wide > 0.0) { return 1.0 }
+    return smooth(0.0, wide, 1.0 - num.abs(2.0 * u.x - 1.0)) * smooth(0.0, wide, 1.0 - num.abs(2.0 * u.y - 1.0)) * smooth(0.0, wide, 1.0 - num.abs(2.0 * u.z - 1.0))
+}
+
+// ---- Samples ----
+
+// A place in the flames of settings `s`, from 0 to 1 along each side.
+fn inside(w: u64[], s: u64, g: u64, p: vec.V3) -> vec.V3 {
+    return vec.V3((p.x - real(w, s + CORNER)) * real(w, s + RATE) / f64(w[g]), (p.y - real(w, s + CORNER + 1)) * real(w, s + RATE + 1) / f64(w[g + 1]), (p.z - real(w, s + CORNER + 2)) * real(w, s + RATE + 2) / f64(w[g + 2]))
+}
+
+// Channel k of a Grid with four channels, between its cells. `x`, `y` and `z`
+// count cells from the middle of the first one, and faces go on outside.
+fn one(w: u64[], g: u64, k: u64, x: f64, y: f64, z: f64) -> f64 {
+    nx = w[g]
+    ny = w[g + 1]
+    nz = w[g + 2]
+    a = x
+    b = y
+    c = z
+    if a > f64(nx) - 1.0 { a = f64(nx) - 1.0 }
+    if !(a > 0.0) { a = 0.0 }
+    if b > f64(ny) - 1.0 { b = f64(ny) - 1.0 }
+    if !(b > 0.0) { b = 0.0 }
+    if c > f64(nz) - 1.0 { c = f64(nz) - 1.0 }
+    if !(c > 0.0) { c = 0.0 }
+    ix = u64(a)
+    iy = u64(b)
+    iz = u64(c)
+    a = a - f64(ix)
+    b = b - f64(iy)
+    c = c - f64(iz)
+    at = g + 16 + k + ((iz * ny + iy) * nx + ix) * 4
+    sx = 0
+    sy = 0
+    sz = 0
+    if ix + 1 < nx { sx = 4 }
+    if iy + 1 < ny { sy = nx * 4 }
+    if iz + 1 < nz { sz = nx * ny * 4 }
+    p = fromBits(w[at])
+    p = p + (fromBits(w[at + sx]) - p) * a
+    q = fromBits(w[at + sy])
+    q = q + (fromBits(w[at + sy + sx]) - q) * a
+    p = p + (q - p) * b
+    at = at + sz
+    u = fromBits(w[at])
+    u = u + (fromBits(w[at + sx]) - u) * a
+    q = fromBits(w[at + sy])
+    q = q + (fromBits(w[at + sy + sx]) - q) * a
+    u = u + (q - u) * b
+    return p + (u - p) * c
+}
+
+struct Four {
+    r: f64
+    g: f64
+    b: f64
+    a: f64
+}
+
+fn four(w: u64[], g: u64, x: f64, y: f64, z: f64) -> Four {
+    return Four(one(w, g, 0, x, y, z), one(w, g, 1, x, y, z), one(w, g, 2, x, y, z), one(w, g, 3, x, y, z))
+}
+
+// The same through a cubic spline, which rounds the corners off.
+fn cubic(w: u64[], g: u64, k: u64, x: f64, y: f64, z: f64) -> f64 {
+    ax = num.floor(x)
+    ay = num.floor(y)
+    az = num.floor(z)
+    fx = x - ax
+    fy = y - ay
+    fz = z - az
+    ux = (1.0 + 3.0 * (fx + fx * fx - fx * fx * fx)) / 6.0 + fx * fx * fx / 6.0
+    uy = (1.0 + 3.0 * (fy + fy * fy - fy * fy * fy)) / 6.0 + fy * fy * fy / 6.0
+    uz = (1.0 + 3.0 * (fz + fz * fz - fz * fz * fz)) / 6.0 + fz * fz * fz / 6.0
+    x0 = ax - 1.0 + (4.0 + 3.0 * fx * fx * fx - 6.0 * fx * fx) / 6.0 / (1.0 - ux)
+    y0 = ay - 1.0 + (4.0 + 3.0 * fy * fy * fy - 6.0 * fy * fy) / 6.0 / (1.0 - uy)
+    z0 = az - 1.0 + (4.0 + 3.0 * fz * fz * fz - 6.0 * fz * fz) / 6.0 / (1.0 - uz)
+    x1 = ax + 1.0 + fx * fx * fx / 6.0 / ux
+    y1 = ay + 1.0 + fy * fy * fy / 6.0 / uy
+    z1 = az + 1.0 + fz * fz * fz / 6.0 / uz
+    a = num.mix(one(w, g, k, x0, y0, z0), one(w, g, k, x1, y0, z0), ux)
+    b = num.mix(one(w, g, k, x0, y1, z0), one(w, g, k, x1, y1, z0), ux)
+    c = num.mix(one(w, g, k, x0, y0, z1), one(w, g, k, x1, y0, z1), ux)
+    d = num.mix(one(w, g, k, x0, y1, z1), one(w, g, k, x1, y1, z1), ux)
+    return num.mix(num.mix(a, b, uy), num.mix(c, d, uy), uz)
+}
+
+fn cubics(w: u64[], g: u64, x: f64, y: f64, z: f64) -> Four {
+    return Four(cubic(w, g, 0, x, y, z), cubic(w, g, 1, x, y, z), cubic(w, g, 2, x, y, z), cubic(w, g, 3, x, y, z))
+}
+
+// Extinction at a point of the box, at a time from 0 to 1 within the shutter.
+fn thick(w: u64[], block: u64, s: u64, p: vec.V3, time: f64) -> f64 {
+    x = (p.x - fromBits(w[s + CORNER])) * fromBits(w[s + RATE]) - 0.5
+    y = (p.y - fromBits(w[s + CORNER + 1])) * fromBits(w[s + RATE + 1]) - 0.5
+    z = (p.z - fromBits(w[s + CORNER + 2])) * fromBits(w[s + RATE + 2]) - 0.5
+    a = one(w, block + w[block + OPEN], 3, x, y, z)
+    if w[s + STILL] != 0 { return a }
+    return a + (one(w, block + w[block + CLOSE], 3, x, y, z) - a) * time
+}
+
+// Light and extinction at a point of the box, into r[HEAT..].
+fn heat(w: u64[], block: u64, s: u64, p: vec.V3, time: f64, mut r: u64[]) {
+    x = (p.x - fromBits(w[s + CORNER])) * fromBits(w[s + RATE]) - 0.5
+    y = (p.y - fromBits(w[s + CORNER + 1])) * fromBits(w[s + RATE + 1]) - 0.5
+    z = (p.z - fromBits(w[s + CORNER + 2])) * fromBits(w[s + RATE + 2]) - 0.5
+    g = block + w[block + OPEN]
+    h = block + w[block + CLOSE]
+    for k in 0..4 {
+        a = one(w, g, k, x, y, z)
+        if w[s + STILL] == 0 { a = a + (one(w, h, k, x, y, z) - a) * time }
+        r[HEAT + k] = floatBits(a)
+    }
+}
+
+// ---- Scattering ----
+
+// Droplets follow Henyey-Greenstein and Draine lobes (Jendersie and d'Eon 2023).
+struct Phase {
+    narrow: f64
+    wide: f64
+    alpha: f64
+    share: f64
+    norm: f64
+    g: f64
+    wet: bool
+}
+
+// `droplet` is a diameter in micrometers, or 0 for one lobe with mean cosine g.
+fn phase(gIn: f64, droplet: f64) -> Phase {
+    g = num.clamp(gIn, -0.95, 0.95)
+    if !(droplet >= 2.0) { return Phase(0.0, 0.0, 0.0, 0.0, 0.0, g, false) }
+    d = num.clamp(droplet, 2.0, 200.0)
+    narrow = num.clamp(num.exp(-0.0990567 / (d - 1.67154)), 0.05, 0.992)
+    wide = num.clamp(num.exp(-2.20679 / (d + 3.91029) - 0.428934), 0.05, 0.95)
+    alpha = num.clamp(num.exp(3.62489 - 8.29288 / (d + 5.52825)), 0.05, 42.0)
+    share = num.clamp(num.exp(-0.599085 / (d - 0.641583) - 0.665888), 0.0, 0.95)
+    square = wide * wide
+    norm = (1.0 - square) / (4.0 * (1.0 + alpha * (1.0 + 2.0 * square) / 3.0) * num.pi())
+    return Phase(narrow, wide, alpha, share, norm, g, true)
+}
+
+fn phaseOf(w: u64[], s: u64) -> Phase {
+    a = s + PHASE
+    return Phase(real(w, a), real(w, a + 1), real(w, a + 2), real(w, a + 3), real(w, a + 4), real(w, a + 5), w[a + 6] != 0)
+}
+
+fn lobe(mu: f64, g: f64) -> f64 {
+    d = num.max(0.00001, 1.0 + g * g - 2.0 * g * num.clamp(mu, -1.0, 1.0))
+    return (1.0 - g * g) * FLAT / (d * sqrt(d))
+}
+
+fn draine(mu: f64, g: f64, alpha: f64, norm: f64) -> f64 {
+    u = num.clamp(mu, -1.0, 1.0)
+    d = num.max(0.00001, 1.0 + g * g - 2.0 * g * u)
+    return norm * (1.0 + alpha * u * u) / (d * sqrt(d))
+}
+
+// The share per steradian that turns by the cosine mu. `relax` blends towards
+// an even spread.
+fn turned(h: Phase, mu: f64, relax: f64) -> f64 {
+    if relax >= 0.99 { return FLAT }
+    p = 0.0
+    if h.wet { p = (1.0 - h.share) * lobe(mu, h.narrow) + h.share * draine(mu, h.wide, h.alpha, h.norm) } else { p = lobe(mu, h.g) }
+    return p + (FLAT - p) * relax
+}
+
+fn pickLobe(u: f64, g: f64) -> f64 {
+    if num.abs(g) < 0.001 { return 2.0 * u - 1.0 }
+    s = (1.0 - g * g) / (1.0 - g + 2.0 * g * u)
+    return num.clamp((1.0 + g * g - s * s) / (2.0 * g), -1.0, 1.0)
+}
+
+fn pickDraine(uIn: f64, g: f64, a: f64) -> f64 {
+    u = num.clamp(uIn, 0.00001, 0.99999)
+    if g < 0.02 || a < 0.001 { return pickLobe(u, g) }
+    g2 = g * g
+    g3 = g * g2
+    g4 = g2 * g2
+    g6 = g2 * g4
+    k = (1.0 + g2) * (1.0 + g2)
+    t1 = a * g4 - a
+    part = a - a * g2
+    t2 = -1296.0 * (g2 - 1.0) * part * t1 * (4.0 * g2 + a * k)
+    t3 = 3.0 * g2 * (1.0 + g * (2.0 * u - 1.0)) + a * (2.0 + g2 + g3 * (1.0 + 2.0 * g2) * (2.0 * u - 1.0))
+    t4a = 432.0 * t1 * t1 * t1 + t2 + 432.0 * part * t3 * t3
+    t4b = -144.0 * a * g2 + 288.0 * a * g4 - 144.0 * a * g6
+    t4 = t4a + sqrt(num.max(0.0, t4a * t4a - 4.0 * t4b * t4b * t4b))
+    root = num.pow(num.max(num.abs(t4), 1.0e-20), 1.0 / 3.0)
+    if t4 < 0.0 { root = 0.0 - root }
+    if num.abs(root) < 1.0e-10 { return pickLobe(u, g) }
+    c = 1.2599210498948732
+    t6 = (2.0 * t1 + 48.0 * c * (2.0 * a * g4 - a * g2 - a * g6) / root + root / (3.0 * c)) / part
+    t5 = sqrt(num.max(0.000001, 6.0 * (1.0 + g2) + t6))
+    r = 0.5 * sqrt(num.max(0.0, 6.0 * (1.0 + g2) - 8.0 * t3 / (a * (g2 - 1.0) * t5) - t6)) - 0.5 * t5
+    return num.clamp((1.0 + g2 - r * r) / (2.0 * g), -1.0, 1.0)
+}
+
+fn pick(h: Phase, u: f64, choose: f64) -> f64 {
+    if !h.wet { return pickLobe(u, h.g) }
+    if choose < h.share { return pickDraine(u, h.wide, h.alpha) }
+    return pickLobe(u, h.narrow)
+}
+
+// Turn `d` by the cosine mu, at the angle `phi` around it.
+fn bend(d: vec.V3, mu: f64, phi: f64) -> vec.V3 {
+    st = sqrt(num.max(0.0, 1.0 - mu * mu))
+    ref = vec.V3(0.0, 1.0, 0.0)
+    if num.abs(d.y) >= 0.95 { ref = vec.V3(1.0, 0.0, 0.0) }
+    t = vec.unit(vec.cross(ref, d))
+    b = vec.cross(d, t)
+    x = st * num.cos(phi)
+    y = st * num.sin(phi)
+    return vec.unit(vec.V3(t.x * x + b.x * y + d.x * mu, t.y * x + b.y * y + d.y * mu, t.z * x + b.z * y + d.z * mu))
+}
+
+// A new way after a collision.
+fn scatter(h: Phase, d: vec.V3, relax: f64, mut r: u64[]) -> vec.V3 {
+    a = draw(mut r)
+    b = draw(mut r)
+    c = draw(mut r)
+    mu = 2.0 * a - 1.0
+    if c >= relax {
+        e = 0.0
+        if h.wet { e = draw(mut r) }
+        mu = pick(h, a, e)
+    }
+    return bend(d, mu, num.tau() * b)
+}
+
+// The albedo that the light grids and walks use.
+fn whiteness(w: u64[], s: u64) -> vec.V3 {
+    a = vec.load(w, s + ALBEDO)
+    a = vec.V3(num.clamp(a.x, 0.0, 0.999), num.clamp(a.y, 0.0, 0.999), num.clamp(a.z, 0.0, 0.999))
+    if a.x + a.y + a.z < 0.0001 { return vec.V3(0.92, 0.93, 0.95) }
+    return a
+}

@@ -1,8 +1,6 @@
 # tracer
 
-The path tracer for scenes with every feature of upstream's CPU renderer. Run `./velashot test world trace bsdf camera light published worldcast worldwide bsdfwide lightdome tracesolid tracesurface tracelens tracewide worldgroom worldrod tracemist tracepane tracefire tracephoton tracereservoir traceprobe tracetime tracestellar traceaov tracereveal tracepick scene scenemodel scenerig camerasupport cameraframe cameracrane`.
-
-The work goes on. "Not ported" below means exactly that.
+The path tracer for scenes with every feature of upstream's CPU renderer. Run `./velashot test world trace bsdf camera light published worldcast worldwide bsdfwide lightdome tracesolid tracesurface tracelens tracewide worldgroom worldrod tracemist tracepane tracefire tracephoton tracereservoir traceprobe tracetime tracestellar traceaov tracereveal tracepick scene scenemodel scenerig camerasupport cameraframe cameracrane tracemap traceweather bsdfcloth tracethin traceball traceskin traceair tracevolume tracelamp tracemask tracefuzz tracefilter tracematte tracescene tracesample tracemirror scenepane`.
 
 Two renderers live side by side:
 
@@ -71,9 +69,31 @@ Numbers from upstream's tests in `host/tests/`:
 
 | Tests | State |
 | --- | --- |
-| pathtrace_shutter, pupil, telephoto, shadow_group, rough_glass, sss, nested, mist, history, matte, light_group, reveal, studio, film, shot (`scene/assembly`), shot_install without its files | ported |
-| pathtrace_aov, pane, optics, photon, photon_spectral, pyro, restir, groom, hair, fiber, footprint, openpbr, crop_pick, sampling | partly ported |
-| pathtrace_texmaps, pom, paint, weathering, weave, cloth_shader, cloth_sheer, mat_ext, finish, spheres, swatch16, hdr16, thin, vol3d, medium, fog_air, air_box, environment, light_tree, spot_flux, transport, kernel | not ported. The code exists, but only other checks cover it |
+| pathtrace_shutter, pupil, telephoto, shadow_group, rough_glass, sss, skin, nested, mist, history, matte, light_group, reveal, studio, film, pane, aov, linux_photon, photon_spectral, restir, hair, fiber, openpbr | ported |
+| pathtrace_texmaps, pom, paint, weathering, weave, cloth_shader, cloth_sheer, mat_ext, linux_mat_ext_masks, finish, fuzz, spheres, spheres_detail, swatch16, hdr16, thin | ported |
+| pathtrace_vol3d, medium_light, linux_medium, volume_boundary, fog_air, air_box, environment, light_tree, spot_flux, lights_fog, point, linux_parity | ported |
+| pathtrace_denoise_albedo, atrous, adaptive, kernel, gpu_pathtrace, gpu_pathtrace_lighting | ported |
+| pathtrace_photon | ported, without its five tests of MetalRT. Caustics of the sun, a cache of caustics in space and bumped receivers exist only in Metal |
+| pathtrace_sampling | ported, without the four that switch Metal's kernels or samplers, and without its orbital lanes |
+| pathtrace_footprint | ported, without the surveyed slopes. The moving bars behind glass have a scene and limits of their own |
+| pathtrace_pyro | the three about rays. The others test the solver and belong to the pyro packages |
+| pathtrace_groom | the comb and its limits. The others test Metal's caches |
+| pathtrace_crop_pick | crops and picks. The options are in `capturepick` |
+| pathtrace_color | the colors of vertices in `tracescene`. `meshio` tests the file |
+| pathtrace_linux_aov, linux_aov_media | the passes, mattes and `specularAa`. The others test wgpu and messages |
+| pathtrace_optics | ported, without the albedo pass of stripes behind clear glass |
+| gpu_optics | the printed holdout and the seam of a dome. The rest tests grading and film writing, which other packages own |
+| shot (`scene/assembly`), shot_install | ported, without the files that shot_install reads |
+| pathtrace_blood_card | not ported. It compares gates of the fluid packages. Here, `published` and `tracescene` check that a plain wall returns its albedo |
+| pathtrace_transport, plume, sparse, multi_plume, cryo, pyro_stier | not here. The smoke of Metal belongs to the `matter` package |
+| pathtrace_ties, deform, dynmesh, temporal_merge, temporal_cloth, overrides, post, oidn, wgpu, sync, blas | not applicable. They test the buffers, queues and options of Metal, wgpu and OIDN |
+
+These parts of ported tests are missing, each for a reason:
+
+- Bit-for-bit comparisons with a second renderer, with banks of buffers and with 8-bit against 16-bit pictures. There is one renderer here, and maps hold doubles.
+- Limits of upstream's tables, such as 64 volumes and the order in which cached textures leave.
+- A flame inside a volume of Metal's plume.
+- Upstream clamps `specular_weight` above 1. `material.problems` refuses it.
 
 ## Layouts
 
@@ -122,6 +142,10 @@ Three words of an object describe cards and shells:
 | 13 `objectDuty` | whole, bits: `isCard` 1 shines like a lamp but blocks nothing, `isFrontOnly` 2 shines to the front only, `isGlossOnly` 4 lights only by reflections, `isShell` 8 a clear shell with a thickness |
 | 14 `objectLoss` | the share of its light that highlights do not get |
 | 15 `objectShell` | the thickness of a shell |
+
+In a scene with a volume, bits 3 to 5 of an object's mask (`objectMask`) repeat bits 0 to 2 for every object that is not the edge of an open volume. A ray that must pass such edges uses its mask shifted by `onlySolid`. A reader that wants only the three kinds of rays takes the low three bits.
+
+`worldwide.build` also makes smaller copies of every map, which stand after the full one, and drops volumes that neither take nor give light.
 
 `worldwide.build` adds words to its copy of each material:
 
@@ -212,6 +236,9 @@ A GPU renderer that learns some of these features should read the bits of word 1
 | fog, air, shafts | plan words 96 and 112 |
 | photons, reservoirs, probes, history | plan words 70, 88, 143 and 90 |
 | fewer or more samples for some pixels | plan words 91 and 92 |
+| rough reflections of rough reflections kept soft, `filterGlossy` | plan word 68 |
+| reflections and what lies behind glass traced one by one, `splitGlass` | plan word 71 |
+| more than one fire, or a fire of `tracesmoke` | the head words 4 to 7 of the fire at word 29 |
 
 Two new meanings hide in words that a plain reader already knows. `rock` changes how the albedo works, and `derived` replaces tests of single words. Both sit in the copy that `worldwide.build` makes.
 
@@ -238,6 +265,7 @@ A scene is a draft, `d = vectors(worldwide.rows)`, that the functions below fill
 | `tracemist.add`, `tracepane.pane`, `tracepane.add`, `tracefire.add` | mists, panes, one fire |
 | `tracewide.render(mut c, w, open, close, plan, jobs)` | draw a finished picture |
 | `tracewide.over(..., plan, plate, jobs)` | the same over a picture behind the scene |
+| `tracewide.shades(w)`, `overWith(..., plan, plate, table, jobs)` | keep the table of reflected light from picture to picture. It serves every World with the same strengths of anisotropy, and `covers(table, w)` tells |
 | `tracewide.part(..., plan, area, jobs)` | only a part, bit for bit as in the whole picture |
 | `tracewide.shoot(w, open, close, plan, plate, wide, high, jobs)`, `develop(mut c, film, plan, jobs)` | the raw film, and the denoiser |
 | `tracetime.record`, `start`, `add`, `finish` | pictures that share the light of earlier frames |
@@ -256,6 +284,8 @@ A scene is a draft, `d = vectors(worldwide.rows)`, that the functions below fill
 | `camerasupport.handheld`, `tripod`, `impulse`, `moved` | movements of a camera in a hand or on a tripod, and shocks |
 | `cameraframe.reframe`, `pin`, `zoomTo`, `zoomed`, `bank`, `withUp`, `fromPose`, `include` | framing |
 | `cameracrane.prime`, `over`, `ride`, `travel`, `spring` | a camera on a crane |
+| `tracefire.append(mut d, fire)` | a ready fire or smoke of `tracesmoke`, up to 16 in one scene. Coupled ones (head word 7) are refused for now |
+| `traceplan.problem(plan)`, `worldwide.volumeProblem(m)` | what is wrong with settings or smoke, or "" |
 | `tracepick` | what one pixel shows and which light reaches it |
 
 ## Differences
@@ -264,9 +294,15 @@ A scene is a draft, `d = vectors(worldwide.rows)`, that the functions below fill
 - The coverage filter of the last denoiser pass is on by default with 0.62, as in `packages/trace`. Upstream's default is 0. Set `traceplan.coverage` to 0 for that.
 - Photons come from spots only. Caustics of the sun exist only in upstream's Metal renderer.
 - Reservoirs use at most four fields, chosen by the number of pixels.
-- The caller keeps the records of earlier frames for `tracetime`. Upstream keeps a cache of its own. A scene with sphere clouds shares no light between frames.
+- The caller keeps the records of earlier frames for `tracetime`. Upstream keeps a cache of its own. A scene with sphere clouds shares no light between frames. As upstream, frames also share none when the sky, dome, fog, air, probes, bounces or a material differ, so air that moves with time ends the shared light.
 - A card that blocks only reflected rays, such as a scrim before a lamp, leaves the lamp its whole light, as in upstream's Metal renderer. Its CPU renderer loses the share that it gives to the reflected ray.
 - Scrims are found by reflected rays only. Upstream's Metal renderer also samples them directly, which is less noisy.
+- Lamps with a surface (panels, spots, stars) stop shadow rays of other lights, as in upstream. `light.unblocking` turns that off.
+- `traceplan.edgeSamples` gives more samples to edges, bent mirrors, contact reflections and the lips of clear covers. Upstream has this only in Metal. Its CPU renderer ignores the setting outside of `history`.
+- Samples that see only a mirror image in a glass surface mix neither the number nor the guides of a pixel, as upstream does. Highlights are also found through panes when `splitGlass` is on.
+- An imported or painted map also colors the ink on a holdout.
+- With depth of field the denoiser gains less at the default coverage filter: noise falls 7 times instead of 10.
+- Walks through volumes draw other random numbers at null crossings. The means agree.
 - `light.point` takes a softening of 0. Upstream asks for more than 0.
 - Between two poses the lamps of a rig stand still, as upstream's do.
 - Stars are exact balls, not meshes. They light no fog and no shafts, and the tree of lights stays off with a star in the scene. A sample cap for matte surfaces does not apply then either.
