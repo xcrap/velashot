@@ -110,7 +110,10 @@ assert 1.001 < float(about('long.mp4', 'a:0', 'duration')) <= 1.2
 
 # Uncompressed sound is cut at the sample, and the tone after the cut stays out.
 status, said = film('slice.mp4', 'bracket.wav', '--from', 'f5', '--to', 'f15')
-assert status == 0 and said == '', said
+# GitHub's virtual Mac can print this one video driver line during a successful cut.
+hosted_mac = sys.platform == 'darwin' and os.environ.get('RUNNER_ENVIRONMENT') == 'github-hosted'
+scaler = 'IOServiceMatchingfailed for: AppleM2ScalerParavirtDriver'
+assert status == 0 and (said == '' or hosted_mac and said in (scaler, scaler + '\n')), said
 silent = raw('slice.mp4', 's24le')
 assert len(silent) == 288000 and not any(silent), len(silent)
 for bits in (24, 16):
