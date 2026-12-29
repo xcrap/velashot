@@ -1,0 +1,842 @@
+// Sand, snow, mud and jelly that share one solver: the moving least squares
+// material point method (Hu et al. 2018). Ports src/sim/mpm/world.blood and
+// src/sim/mpm/solver.blood.
+//
+//   o = mpm.options()
+//   o[mpm.NX] = 40
+//   w = vector()
+//   mpm.world(mut w, o)
+//   wet = mpmmatter.wetSand()
+//   slot = mpm.addMatter(mut w, wet)
+//   mpm.pushBox(mut w, low, high, slot, speed)
+//   stats = mpm.step(mut w, 1.0 / 24.0)
+//   grains = mpm.cloud(w, 1.0 / 48.0)
+//
+// Matter is a set of particles that carry mass, speed and deformation. A step
+// lays them on a grid, moves the grid and reads them back. A frame is cut in as
+// many substeps as the fastest wave needs. Solids are those of `liquid`: make
+// one with `liquid.ball`, `box`, `cylinder`, `cup`, `plane` or `field`, or with
+// `mpmshape` from a `rigidshape`. SI units, y points up. All words are doubles
+// unless a comment says otherwise. The same calls give the same bits.
+import fluid
+import gpumpm
+import gpusolve
+import liquid
+import mesh
+import meshops
+import mpmmatter
+import num
+import vec
+
+// ---- Options ----
+
+// Grid nodes along each axis, whole numbers from 8 up.
+const NX = 0
+const NY = 1
+const NZ = 2
+const CELL = 3
+// The low corner of the grid.
+const ORIGIN = 4
+const GRAVITY = 7
+// The share of a cell that a wave may cross in a substep, 0.05 to 0.5.
+const CFL = 10
+// A whole number.
+const SUBSTEPS = 11
+const LONGEST = 12
+// Particles along the edge of a cell, 1 to 4, and the most in the world. Both
+// whole numbers.
+const PER_AXIS = 13
+const MOST = 14
+const WALL_FRICTION = 15
+// One when the floor holds everything that touches it.
+const STICKY_FLOOR = 16
+// How many nodes the walls are thick, 2 to 6.
+const PAD = 17
+// The radius of a drawn grain, as a share of the space between particles.
+const GRAIN = 18
+const TINT_SPREAD = 19
+const SEED = 20
+const OPTIONS = 21
+
+fn options() -> u64[] {
+    o = array(OPTIONS)
+    o[NX] = 32
+    o[NY] = 32
+    o[NZ] = 32
+    o[CELL] = floatBits(0.02)
+    o[GRAVITY + 1] = floatBits(-9.81)
+    o[CFL] = floatBits(0.35)
+    o[SUBSTEPS] = 256
+    o[LONGEST] = floatBits(2.0e-3)
+    o[PER_AXIS] = 2
+    o[MOST] = 500000
+    o[WALL_FRICTION] = floatBits(0.6)
+    o[PAD] = 3
+    o[GRAIN] = floatBits(0.55)
+    o[TINT_SPREAD] = floatBits(0.16)
+    o[SEED] = 0x6A09E667F3BCC909
+    return move o
+}
+
+// ---- The world ----
+
+// The first words of a world belong to `liquid`, so that its solids work here.
+// The options follow from OWN, cleaned, and then these. The grid comes next,
+// then the matters, the solids, their fields and the particles.
+const OWN = 80
+const TIME = 101
+const RANDOM = 102
+const COUNT = 103
+const MATTERS = 104
+const MATTERS_AT = 105
+const GRID = 112
+
+// Words of a node: mass, then speed.
+const NODE = 4
+// Words of a matter: those of mpmmatter.ready, then its tint.
+const TINT = 12
+const MATTER = 15
+
+// Words of a particle.
+const PLACE = 0
+const SPEED = 3
+const MASS = 6
+const VOLUME = 7   // At rest.
+const PACKED = 8   // How far it was squeezed or stretched for good, 1 at rest.
+const KIND = 9   // The slot of its matter, a whole number.
+const COLOR = 10
+const SHAPE = 13   // The elastic deformation by rows.
+const AFFINE = 22   // The change of speed in space by rows, in 1/s.
+const PARTICLE = 31
+
+// Words of a solid that `liquid` uses for something else.
+const STICKY = 26
+
+struct Stats {
+    particles: u64
+    // Nodes with mass in the last substep.
+    nodes: u64
+    substeps: u64
+    topSpeed: f64
+    // Joules.
+    energy: f64
+    // The mean of PACKED.
+    packed: f64
+    substep: f64
+    time: f64
+}
+
+struct Bounds {
+    i0: u64
+    j0: u64
+    k0: u64
+    i1: u64
+    j1: u64
+    k1: u64
+}
+
+fn least(a: u64, b: u64) -> u64 {
+    if a < b { return a }
+    return b
+}
+
+fn most(a: u64, b: u64) -> u64 {
+    if a > b { return a }
+    return b
+}
+
+fn real(w: vector, at: u64) -> f64 {
+    return fromBits(w[at])
+}
+
+fn at3(w: vector, at: u64) -> vec.V3 {
+    return vec.V3(fromBits(w[at]), fromBits(w[at + 1]), fromBits(w[at + 2]))
+}
+
+fn put3(mut w: vector, at: u64, v: vec.V3) {
+    w[at] = floatBits(v.x)
+    w[at + 1] = floatBits(v.y)
+    w[at + 2] = floatBits(v.z)
+}
+
+fn sound(x: f64, low: f64, other: f64) -> f64 {
+    if mesh.finite(x) && x >= low { return x }
+    return other
+}
+
+// Make an empty world in the empty buffer w. Bad options become the defaults.
+fn world(mut w: vector, o: u64[]) {
+    if w.len != 0 { fail("mpm: a world starts in an empty buffer") }
+    for i in 0..GRID { push(mut w, 0) }
+    for i in 0..OPTIONS { w[OWN + i] = o[i] }
+    pad = most(2, least(o[PAD], 6))
+    w[OWN + PAD] = pad
+    nodes = 1
+    for i in 0..3 {
+        w[OWN + i] = most(o[i], pad * 2 + 4)
+        nodes = nodes * w[OWN + i]
+    }
+    w[OWN + CELL] = floatBits(sound(fromBits(o[CELL]), 1.0e-4, 0.02))
+    if !mesh.finiteV(vec.load(o, ORIGIN)) { put3(mut w, OWN + ORIGIN, vec.V3(0.0, 0.0, 0.0)) }
+    if !mesh.finiteV(vec.load(o, GRAVITY)) { put3(mut w, OWN + GRAVITY, vec.V3(0.0, -9.81, 0.0)) }
+    w[OWN + CFL] = floatBits(mpmmatter.clean(fromBits(o[CFL]), 0.05, 0.5, 0.35))
+    w[OWN + SUBSTEPS] = most(o[SUBSTEPS], 1)
+    w[OWN + LONGEST] = floatBits(sound(fromBits(o[LONGEST]), 1.0e-7, 2.0e-3))
+    w[OWN + PER_AXIS] = most(1, least(o[PER_AXIS], 4))
+    w[OWN + WALL_FRICTION] = floatBits(sound(fromBits(o[WALL_FRICTION]), 0.0, 0.6))
+    w[OWN + GRAIN] = floatBits(sound(fromBits(o[GRAIN]), 0.01, 0.55))
+    w[OWN + TINT_SPREAD] = floatBits(mpmmatter.clean(fromBits(o[TINT_SPREAD]), 0.0, 0.5, 0.16))
+    if o[SEED] == 0 { w[OWN + SEED] = 0x6A09E667F3BCC909 }
+    w[RANDOM] = w[OWN + SEED]
+    for i in 0..nodes * NODE { push(mut w, 0) }
+    w[MATTERS_AT] = w.len
+    w[liquid.solidsAt] = w.len
+    w[liquid.fieldsAt] = w.len
+    w[liquid.particlesAt] = w.len
+}
+
+// Add a matter of `mpmmatter` and return its slot.
+fn addMatter(mut w: vector, m: u64[]) -> u64 {
+    at = w[liquid.solidsAt]
+    liquid.widen(mut w, at, MATTER)
+    c = mpmmatter.ready(m)
+    for i in 0..mpmmatter.READY { w[at + i] = c[i] }
+    for i in 0..3 { w[at + TINT + i] = m[mpmmatter.TINT + i] }
+    w[liquid.solidsAt] = at + MATTER
+    w[liquid.fieldsAt] = w[liquid.fieldsAt] + MATTER
+    w[liquid.particlesAt] = w[liquid.particlesAt] + MATTER
+    slot = w[MATTERS]
+    w[MATTERS] = slot + 1
+    return slot
+}
+
+// ---- Solids ----
+
+// Friction may pass one here. A solid with the word STICKY set to one drags
+// along what touches it.
+fn cleanSolid(mut w: vector, slot: u64) {
+    at = liquid.solidWord(slot, w)
+    w[at + liquid.friction] = floatBits(sound(real(w, at + liquid.friction), 0.0, 0.0))
+    for part in 0..3 {
+        word = liquid.solidPlace
+        if part == 1 { word = liquid.solidMoving }
+        if part == 2 { word = liquid.solidSpin }
+        if !mesh.finiteV(at3(w, at + word)) { put3(mut w, at + word, vec.V3(0.0, 0.0, 0.0)) }
+    }
+}
+
+// Add a solid of `liquid` and return its slot.
+fn addSolid(mut w: vector, s: u64[]) -> u64 {
+    slot = liquid.addSolid(mut w, s)
+    cleanSolid(mut w, slot)
+    return slot
+}
+
+// Replace the solid of a slot, for one that moves. Give its place and speed for
+// every frame.
+fn setSolid(mut w: vector, slot: u64, s: u64[]) {
+    if slot >= w[liquid.solids] { return }
+    liquid.setSolid(mut w, slot, s)
+    cleanSolid(mut w, slot)
+}
+
+fn solidDistance(w: vector, slot: u64, p: vec.V3) -> f64 {
+    at = liquid.solidWord(slot, w)
+    return liquid.distance(w, at, liquid.toLocal(w, at, p))
+}
+
+// The most that a point of a solid can move in a second.
+fn solidSpeed(w: vector, slot: u64) -> f64 {
+    at = liquid.solidWord(slot, w)
+    size = at + liquid.solidSizes
+    a = real(w, size)
+    b = real(w, size + 1)
+    c = real(w, size + 2)
+    r = 0.0
+    shape = w[at + liquid.solidShape]
+    if shape == u64(liquid.Shape.Ball) { r = a }
+    if shape == u64(liquid.Shape.Box) { r = sqrt(a * a + b * b + c * c) }
+    if shape == u64(liquid.Shape.Cylinder) { r = sqrt(a * a + b * b) }
+    if shape == u64(liquid.Shape.Cup) { r = sqrt((a + b) * (a + b) + c * c) }
+    if shape == u64(liquid.Shape.Field) { r = 0.5 }
+    v = vec.length(at3(w, at + liquid.solidMoving)) + vec.length(at3(w, at + liquid.solidSpin)) * r
+    if mesh.finite(v) { return v }
+    return 0.0
+}
+
+// The speed after touching a surface that moves at c with the normal n
+// (Stomakhin et al. 2013).
+fn touch(v: vec.V3, c: vec.V3, n: vec.V3, friction: f64) -> vec.V3 {
+    x = v.x - c.x
+    y = v.y - c.y
+    z = v.z - c.z
+    into = x * n.x + y * n.y + z * n.z
+    if into >= 0.0 { return v }
+    x = x - into * n.x
+    y = y - into * n.y
+    z = z - into * n.z
+    slide = sqrt(x * x + y * y + z * z)
+    grip = 0.0 - friction * into
+    if slide <= grip || slide <= 1.0e-15 { return c }
+    k = 1.0 - grip / slide
+    return vec.V3(c.x + x * k, c.y + y * k, c.z + z * k)
+}
+
+// The same for the solid at `at` with a point p inside it.
+fn touchSolid(w: vector, at: u64, p: vec.V3, n: vec.V3, v: vec.V3) -> vec.V3 {
+    c = liquid.speedAt(w, at, p)
+    if w[at + STICKY] == 1 { return c }
+    return touch(v, c, n, real(w, at + liquid.friction))
+}
+
+// ---- Particles ----
+
+// The space between new particles.
+fn spacing(w: vector) -> f64 {
+    return real(w, OWN + CELL) / f64(w[OWN + PER_AXIS])
+}
+
+fn volume(w: vector) -> f64 {
+    h = spacing(w)
+    return h * h * h
+}
+
+// Whether a particle may start at p: between the walls and outside the solids.
+fn free(w: vector, p: vec.V3) -> bool {
+    dx = real(w, OWN + CELL)
+    q = vec.sub(p, at3(w, OWN + ORIGIN))
+    pad = f64(w[OWN + PAD])
+    low = (pad - 0.5) * dx
+    if q.x < low || q.y < low || q.z < low { return false }
+    if q.x > (f64(w[OWN + NX]) - pad - 0.5) * dx { return false }
+    if q.y > (f64(w[OWN + NY]) - pad - 0.5) * dx { return false }
+    if q.z > (f64(w[OWN + NZ]) - pad - 0.5) * dx { return false }
+    for s in 0..w[liquid.solids] { if solidDistance(w, s, p) < 0.0 { return false } }
+    return true
+}
+
+fn random(mut w: vector) -> f64 {
+    r = w[RANDOM]
+    w[RANDOM] = r + 0x9E3779B97F4A7C15
+    return f64(num.hash(r) >> 40) * 0.000000059604644775390625
+}
+
+// Between -0.425 and 0.425, for the place of a particle in its cell.
+fn shake(mut w: vector) -> f64 {
+    u = random(mut w)
+    return (u - 0.5) * 0.85
+}
+
+fn matterWord(w: vector, slot: u64) -> u64 {
+    return w[MATTERS_AT] + slot * MATTER
+}
+
+fn grainTint(mut w: vector, matter: u64) -> vec.V3 {
+    at = matterWord(w, matter)
+    base = at3(w, at + TINT)
+    spread = real(w, OWN + TINT_SPREAD)
+    if spread <= 0.0 { return base }
+    a = random(mut w)
+    b = random(mut w)
+    c = random(mut w)
+    value = 1.0 + (a * 2.0 - 1.0) * spread
+    hue = (b * 2.0 - 1.0) * spread * 0.35
+    // Some grains of sand are pale.
+    pale = 0.0
+    if w[at + mpmmatter.KIND] == u64(mpmmatter.Matter.Sand) && c > 0.94 { pale = 0.14 * (spread / 0.16) }
+    return vec.V3(num.clamp01(base.x * (value + hue) + pale), num.clamp01(base.y * value + pale * 0.92), num.clamp01(base.z * (value - hue) + pale * 0.78))
+}
+
+// Add one particle at rest in its shape. A mass or volume of zero gives the
+// usual one. Returns false if it does not fit in the world.
+fn add(mut w: vector, matter: u64, p: vec.V3, v: vec.V3, mass: f64, rest: f64, tint: vec.V3) -> bool {
+    if matter >= w[MATTERS] { fail("mpm: there is no such matter") }
+    if w[COUNT] >= w[OWN + MOST] || !mesh.finiteV(p) || !mesh.finiteV(v) { return false }
+    if !free(w, p) { return false }
+    size = rest
+    if !(size > 0.0) || !mesh.finite(size) { size = volume(w) }
+    m = mass
+    if !(m > 0.0) || !mesh.finite(m) { m = size * real(w, matterWord(w, matter) + mpmmatter.DENSITY) }
+    vec.append(mut w, p)
+    vec.append(mut w, v)
+    push(mut w, floatBits(m))
+    push(mut w, floatBits(size))
+    push(mut w, floatBits(1.0))
+    push(mut w, matter)
+    if mesh.finiteV(tint) { vec.append(mut w, tint) } else { vec.append(mut w, at3(w, matterWord(w, matter) + TINT)) }
+    for i in 0..18 {
+        if i == 0 || i == 4 || i == 8 { push(mut w, floatBits(1.0)) } else { push(mut w, 0) }
+    }
+    w[COUNT] = w[COUNT] + 1
+    return true
+}
+
+fn seed(mut w: vector, matter: u64, p: vec.V3, v: vec.V3) {
+    if w[COUNT] < w[OWN + MOST] && free(w, p) {
+        tint = grainTint(mut w, matter)
+        added = add(mut w, matter, p, v, 0.0, 0.0, tint)
+    }
+}
+
+fn cells(size: f64, h: f64) -> u64 {
+    return most(1, u64(num.ceil(size / h - 1.0e-6)))
+}
+
+// Fill a shape between two corners: 0 a box, 1 a ball, 2 an upright cylinder.
+fn fill(mut w: vector, form: u64, low: vec.V3, high: vec.V3, matter: u64, v: vec.V3) {
+    if matter >= w[MATTERS] { fail("mpm: there is no such matter") }
+    if !mesh.finiteV(low) || !mesh.finiteV(high) || !mesh.finiteV(v) { return }
+    if high.x <= low.x || high.y <= low.y || high.z <= low.z { return }
+    h = spacing(w)
+    nx = cells(high.x - low.x, h)
+    ny = cells(high.y - low.y, h)
+    nz = cells(high.z - low.z, h)
+    middle = vec.mix(low, high, 0.5)
+    r = 0.5 * (high.x - low.x)
+    for k in 0..nz {
+        for j in 0..ny {
+            for i in 0..nx {
+                if w[COUNT] >= w[OWN + MOST] { return }
+                a = shake(mut w)
+                b = shake(mut w)
+                c = shake(mut w)
+                p = vec.V3(low.x + (f64(i) + 0.5 + a) * h, low.y + (f64(j) + 0.5 + b) * h, low.z + (f64(k) + 0.5 + c) * h)
+                d = vec.sub(p, middle)
+                inside = p.x >= low.x && p.x <= high.x && p.y >= low.y && p.y <= high.y && p.z >= low.z && p.z <= high.z
+                if form == 1 { inside = vec.dot(d, d) <= r * r }
+                if form == 2 { inside = p.y >= low.y && p.y <= high.y && d.x * d.x + d.z * d.z <= r * r }
+                if inside { seed(mut w, matter, p, v) }
+            }
+        }
+    }
+}
+
+// Fill a box with a matter that moves at v.
+fn pushBox(mut w: vector, low: vec.V3, high: vec.V3, matter: u64, v: vec.V3) {
+    fill(mut w, 0, low, high, matter, v)
+}
+
+fn pushBall(mut w: vector, center: vec.V3, radius: f64, matter: u64, v: vec.V3) {
+    if !(radius > 0.0) { return }
+    r = vec.V3(radius, radius, radius)
+    fill(mut w, 1, vec.sub(center, r), vec.add(center, r), matter, v)
+}
+
+// An upright cylinder at rest that stands on `base`.
+fn pushCylinder(mut w: vector, base: vec.V3, radius: f64, height: f64, matter: u64) {
+    if !(radius > 0.0) || !(height > 0.0) { return }
+    fill(mut w, 2, vec.V3(base.x - radius, base.y, base.z - radius), vec.V3(base.x + radius, base.y + height, base.z + radius), matter, vec.V3(0.0, 0.0, 0.0))
+}
+
+// The first word of particle i.
+fn word(w: vector, i: u64) -> u64 {
+    return w[liquid.particlesAt] + i * PARTICLE
+}
+
+fn place(w: vector, i: u64) -> vec.V3 {
+    return at3(w, word(w, i) + PLACE)
+}
+
+fn speed(w: vector, i: u64) -> vec.V3 {
+    return at3(w, word(w, i) + SPEED)
+}
+
+// ---- A step ----
+
+// The first of the three nodes around a point, in cells from the corner.
+fn first(x: f64, n: u64) -> u64 {
+    b = x - 0.5
+    if !(b > 0.0) { return 0 }
+    return least(u64(b), n - 3)
+}
+
+// Lay the particles on the grid with their stress over dt seconds.
+fn scatter(mut w: vector, mut s: u64[], dt: f64) -> Bounds {
+    dx = real(w, OWN + CELL)
+    inverse = 1.0 / dx
+    push4 = -4.0 * dt * inverse * inverse
+    ox = real(w, OWN + ORIGIN)
+    oy = real(w, OWN + ORIGIN + 1)
+    oz = real(w, OWN + ORIGIN + 2)
+    nx = w[OWN + NX]
+    ny = w[OWN + NY]
+    nz = w[OWN + NZ]
+    matters = w[MATTERS_AT]
+    i0 = nx
+    j0 = ny
+    k0 = nz
+    i1 = 0
+    j1 = 0
+    k1 = 0
+    p = w[liquid.particlesAt]
+    for n in 0..w[COUNT] {
+        // Deform with the speed around it, then return to what the matter holds.
+        for r in 0..3 {
+            c = p + AFFINE + r * 3
+            a = dt * fromBits(w[c])
+            b = dt * fromBits(w[c + 1])
+            d = dt * fromBits(w[c + 2])
+            if r == 0 { a = a + 1.0 }
+            if r == 1 { b = b + 1.0 }
+            if r == 2 { d = d + 1.0 }
+            s[r * 3] = floatBits(a * fromBits(w[p + 13]) + b * fromBits(w[p + 16]) + d * fromBits(w[p + 19]))
+            s[r * 3 + 1] = floatBits(a * fromBits(w[p + 14]) + b * fromBits(w[p + 17]) + d * fromBits(w[p + 20]))
+            s[r * 3 + 2] = floatBits(a * fromBits(w[p + 15]) + b * fromBits(w[p + 18]) + d * fromBits(w[p + 21]))
+        }
+        w[p + PACKED] = floatBits(mpmmatter.settle(mut s, w, matters + w[p + KIND] * MATTER, fromBits(w[p + PACKED]), dt))
+        for i in 0..9 { w[p + SHAPE + i] = s[i] }
+        mass = fromBits(w[p + MASS])
+        k = push4 * fromBits(w[p + VOLUME])
+        t = mpmmatter.TAU
+        a00 = k * fromBits(s[t]) + mass * fromBits(w[p + 22])
+        a01 = k * fromBits(s[t + 1]) + mass * fromBits(w[p + 23])
+        a02 = k * fromBits(s[t + 2]) + mass * fromBits(w[p + 24])
+        a10 = k * fromBits(s[t + 3]) + mass * fromBits(w[p + 25])
+        a11 = k * fromBits(s[t + 4]) + mass * fromBits(w[p + 26])
+        a12 = k * fromBits(s[t + 5]) + mass * fromBits(w[p + 27])
+        a20 = k * fromBits(s[t + 6]) + mass * fromBits(w[p + 28])
+        a21 = k * fromBits(s[t + 7]) + mass * fromBits(w[p + 29])
+        a22 = k * fromBits(s[t + 8]) + mass * fromBits(w[p + 30])
+        mx = mass * fromBits(w[p + SPEED])
+        my = mass * fromBits(w[p + SPEED + 1])
+        mz = mass * fromBits(w[p + SPEED + 2])
+        x = (fromBits(w[p]) - ox) * inverse
+        y = (fromBits(w[p + 1]) - oy) * inverse
+        z = (fromBits(w[p + 2]) - oz) * inverse
+        bx = first(x, nx)
+        by = first(y, ny)
+        bz = first(z, nz)
+        if bx < i0 { i0 = bx }
+        if by < j0 { j0 = by }
+        if bz < k0 { k0 = bz }
+        if bx + 2 > i1 { i1 = bx + 2 }
+        if by + 2 > j1 { j1 = by + 2 }
+        if bz + 2 > k1 { k1 = bz + 2 }
+        fx = x - f64(bx)
+        fy = y - f64(by)
+        fz = z - f64(bz)
+        u0 = 0.5 * (1.5 - fx) * (1.5 - fx)
+        u1 = 0.75 - (fx - 1.0) * (fx - 1.0)
+        u2 = 0.5 * (fx - 0.5) * (fx - 0.5)
+        x0 = (0.0 - fx) * dx
+        x1 = (1.0 - fx) * dx
+        x2 = (2.0 - fx) * dx
+        for dk in 0..3 {
+            ez = (f64(dk) - fz) * dx
+            wz = 0.75 - (fz - 1.0) * (fz - 1.0)
+            if dk == 0 { wz = 0.5 * (1.5 - fz) * (1.5 - fz) }
+            if dk == 2 { wz = 0.5 * (fz - 0.5) * (fz - 0.5) }
+            for dj in 0..3 {
+                ey = (f64(dj) - fy) * dx
+                wy = 0.75 - (fy - 1.0) * (fy - 1.0)
+                if dj == 0 { wy = 0.5 * (1.5 - fy) * (1.5 - fy) }
+                if dj == 2 { wy = 0.5 * (fy - 0.5) * (fy - 0.5) }
+                wy = wy * wz
+                qx = mx + a01 * ey + a02 * ez
+                qy = my + a11 * ey + a12 * ez
+                qz = mz + a21 * ey + a22 * ez
+                g = GRID + (((bz + dk) * ny + by + dj) * nx + bx) * NODE
+                h = u0 * wy
+                w[g] = floatBits(fromBits(w[g]) + h * mass)
+                w[g + 1] = floatBits(fromBits(w[g + 1]) + h * (qx + a00 * x0))
+                w[g + 2] = floatBits(fromBits(w[g + 2]) + h * (qy + a10 * x0))
+                w[g + 3] = floatBits(fromBits(w[g + 3]) + h * (qz + a20 * x0))
+                h = u1 * wy
+                w[g + 4] = floatBits(fromBits(w[g + 4]) + h * mass)
+                w[g + 5] = floatBits(fromBits(w[g + 5]) + h * (qx + a00 * x1))
+                w[g + 6] = floatBits(fromBits(w[g + 6]) + h * (qy + a10 * x1))
+                w[g + 7] = floatBits(fromBits(w[g + 7]) + h * (qz + a20 * x1))
+                h = u2 * wy
+                w[g + 8] = floatBits(fromBits(w[g + 8]) + h * mass)
+                w[g + 9] = floatBits(fromBits(w[g + 9]) + h * (qx + a00 * x2))
+                w[g + 10] = floatBits(fromBits(w[g + 10]) + h * (qy + a10 * x2))
+                w[g + 11] = floatBits(fromBits(w[g + 11]) + h * (qz + a20 * x2))
+            }
+        }
+        p = p + PARTICLE
+    }
+    return Bounds(i0, j0, k0, i1, j1, k1)
+}
+
+// Turn momentum into speed, add gravity and stop at solids and walls. Returns
+// the number of nodes with mass.
+fn drive(mut w: vector, b: Bounds, dt: f64) -> u64 {
+    dx = real(w, OWN + CELL)
+    o = at3(w, OWN + ORIGIN)
+    fall = vec.mul(at3(w, OWN + GRAVITY), dt)
+    pad = w[OWN + PAD]
+    nx = w[OWN + NX]
+    ny = w[OWN + NY]
+    nz = w[OWN + NZ]
+    rub = real(w, OWN + WALL_FRICTION)
+    still = vec.V3(0.0, 0.0, 0.0)
+    solids = w[liquid.solids]
+    active = 0
+    for k in b.k0..b.k1 + 1 {
+        for j in b.j0..b.j1 + 1 {
+            for i in b.i0..b.i1 + 1 {
+                g = GRID + ((k * ny + j) * nx + i) * NODE
+                m = fromBits(w[g])
+                if m > 1.0e-20 {
+                    active = active + 1
+                    v = vec.V3(fromBits(w[g + 1]) / m + fall.x, fromBits(w[g + 2]) / m + fall.y, fromBits(w[g + 3]) / m + fall.z)
+                    if solids > 0 {
+                        p = vec.V3(o.x + f64(i) * dx, o.y + f64(j) * dx, o.z + f64(k) * dx)
+                        for s in 0..solids {
+                            at = liquid.solidWord(s, w)
+                            q = liquid.toLocal(w, at, p)
+                            if liquid.distance(w, at, q) < 0.0 {
+                                normal = liquid.turned(w, at, liquid.normal(w, at, q, 0.1 * dx))
+                                v = touchSolid(w, at, p, normal, v)
+                            }
+                        }
+                    }
+                    if i < pad { v = touch(v, still, vec.V3(1.0, 0.0, 0.0), rub) } else if i >= nx - pad { v = touch(v, still, vec.V3(-1.0, 0.0, 0.0), rub) }
+                    if j < pad {
+                        if w[OWN + STICKY_FLOOR] == 1 { v = still } else { v = touch(v, still, vec.V3(0.0, 1.0, 0.0), rub) }
+                    } else if j >= ny - pad {
+                        v = touch(v, still, vec.V3(0.0, -1.0, 0.0), rub)
+                    }
+                    if k < pad { v = touch(v, still, vec.V3(0.0, 0.0, 1.0), rub) } else if k >= nz - pad { v = touch(v, still, vec.V3(0.0, 0.0, -1.0), rub) }
+                    w[g + 1] = floatBits(v.x)
+                    w[g + 2] = floatBits(v.y)
+                    w[g + 3] = floatBits(v.z)
+                }
+            }
+        }
+    }
+    return active
+}
+
+// Read the speed back, move the particles and keep them out of the solids.
+fn gather(mut w: vector, dt: f64) {
+    dx = real(w, OWN + CELL)
+    inverse = 1.0 / dx
+    four = 4.0 * inverse * inverse
+    ox = real(w, OWN + ORIGIN)
+    oy = real(w, OWN + ORIGIN + 1)
+    oz = real(w, OWN + ORIGIN + 2)
+    nx = w[OWN + NX]
+    ny = w[OWN + NY]
+    nz = w[OWN + NZ]
+    solids = w[liquid.solids]
+    p = w[liquid.particlesAt]
+    for n in 0..w[COUNT] {
+        x = (fromBits(w[p]) - ox) * inverse
+        y = (fromBits(w[p + 1]) - oy) * inverse
+        z = (fromBits(w[p + 2]) - oz) * inverse
+        bx = first(x, nx)
+        by = first(y, ny)
+        bz = first(z, nz)
+        fx = x - f64(bx)
+        fy = y - f64(by)
+        fz = z - f64(bz)
+        u0 = 0.5 * (1.5 - fx) * (1.5 - fx)
+        u1 = 0.75 - (fx - 1.0) * (fx - 1.0)
+        u2 = 0.5 * (fx - 0.5) * (fx - 0.5)
+        x0 = (0.0 - fx) * dx
+        x1 = (1.0 - fx) * dx
+        x2 = (2.0 - fx) * dx
+        vx = 0.0
+        vy = 0.0
+        vz = 0.0
+        c0 = 0.0
+        c1 = 0.0
+        c2 = 0.0
+        c3 = 0.0
+        c4 = 0.0
+        c5 = 0.0
+        c6 = 0.0
+        c7 = 0.0
+        c8 = 0.0
+        for dk in 0..3 {
+            ez = (f64(dk) - fz) * dx
+            wz = 0.75 - (fz - 1.0) * (fz - 1.0)
+            if dk == 0 { wz = 0.5 * (1.5 - fz) * (1.5 - fz) }
+            if dk == 2 { wz = 0.5 * (fz - 0.5) * (fz - 0.5) }
+            for dj in 0..3 {
+                ey = (f64(dj) - fy) * dx
+                wy = 0.75 - (fy - 1.0) * (fy - 1.0)
+                if dj == 0 { wy = 0.5 * (1.5 - fy) * (1.5 - fy) }
+                if dj == 2 { wy = 0.5 * (fy - 0.5) * (fy - 0.5) }
+                wy = wy * wz
+                g = GRID + (((bz + dk) * ny + by + dj) * nx + bx) * NODE
+                // A row of three nodes, summed before it is weighed.
+                a = u0 * fromBits(w[g + 1])
+                b = u1 * fromBits(w[g + 5])
+                c = u2 * fromBits(w[g + 9])
+                sum = (a + b + c) * wy
+                vx = vx + sum
+                c0 = c0 + (a * x0 + b * x1 + c * x2) * wy
+                c1 = c1 + sum * ey
+                c2 = c2 + sum * ez
+                a = u0 * fromBits(w[g + 2])
+                b = u1 * fromBits(w[g + 6])
+                c = u2 * fromBits(w[g + 10])
+                sum = (a + b + c) * wy
+                vy = vy + sum
+                c3 = c3 + (a * x0 + b * x1 + c * x2) * wy
+                c4 = c4 + sum * ey
+                c5 = c5 + sum * ez
+                a = u0 * fromBits(w[g + 3])
+                b = u1 * fromBits(w[g + 7])
+                c = u2 * fromBits(w[g + 11])
+                sum = (a + b + c) * wy
+                vz = vz + sum
+                c6 = c6 + (a * x0 + b * x1 + c * x2) * wy
+                c7 = c7 + sum * ey
+                c8 = c8 + sum * ez
+            }
+        }
+        w[p + 22] = floatBits(c0 * four)
+        w[p + 23] = floatBits(c1 * four)
+        w[p + 24] = floatBits(c2 * four)
+        w[p + 25] = floatBits(c3 * four)
+        w[p + 26] = floatBits(c4 * four)
+        w[p + 27] = floatBits(c5 * four)
+        w[p + 28] = floatBits(c6 * four)
+        w[p + 29] = floatBits(c7 * four)
+        w[p + 30] = floatBits(c8 * four)
+        to = vec.V3(fromBits(w[p]) + vx * dt, fromBits(w[p + 1]) + vy * dt, fromBits(w[p + 2]) + vz * dt)
+        v = vec.V3(vx, vy, vz)
+        for s in 0..solids {
+            at = liquid.solidWord(s, w)
+            q = liquid.toLocal(w, at, to)
+            d = liquid.distance(w, at, q)
+            if d < 0.0 {
+                normal = liquid.turned(w, at, liquid.normal(w, at, q, 0.1 * dx))
+                v = touchSolid(w, at, to, normal, v)
+                to = vec.V3(to.x - normal.x * d, to.y - normal.y * d, to.z - normal.z * d)
+            }
+        }
+        for axis in 0..3 {
+            n1 = w[OWN + axis]
+            corner = fromBits(w[OWN + ORIGIN + axis])
+            low = corner + (f64(w[OWN + PAD]) - 0.98) * dx
+            high = corner + (f64(n1 - w[OWN + PAD]) - 0.02) * dx
+            e = to.x
+            f = v.x
+            if axis == 1 {
+                e = to.y
+                f = v.y
+            }
+            if axis == 2 {
+                e = to.z
+                f = v.z
+            }
+            if e < low {
+                e = low
+                if f < 0.0 { f = 0.0 }
+            }
+            if e > high {
+                e = high
+                if f > 0.0 { f = 0.0 }
+            }
+            w[p + axis] = floatBits(e)
+            w[p + SPEED + axis] = floatBits(f)
+        }
+        p = p + PARTICLE
+    }
+}
+
+fn wipe(mut w: vector, b: Bounds) {
+    for k in b.k0..b.k1 + 1 {
+        for j in b.j0..b.j1 + 1 {
+            g = GRID + ((k * w[OWN + NY] + j) * w[OWN + NX] + b.i0) * NODE
+            for i in 0..(b.i1 + 1 - b.i0) * NODE { w[g + i] = 0 }
+        }
+    }
+}
+
+// Move the world on by dt seconds. With `--gpu` on the command line packages/gpumpm does it.
+fn step(mut w: vector, dt: f64) -> Stats {
+    return stepOn(mut w, dt, gpusolve.wanted())
+}
+
+fn stepOn(mut w: vector, dt: f64, gpu: bool) -> Stats {
+    n = w[COUNT]
+    if !(dt > 0.0) || !mesh.finite(dt) || n == 0 { return Stats(n, 0, 0, 0.0, 0.0, 1.0, 0.0, real(w, TIME)) }
+    wave = 0.0
+    fast = 0.0
+    p = w[liquid.particlesAt]
+    for i in 0..n {
+        at = p + i * PARTICLE
+        wave = num.max(wave, mpmmatter.speed(w, matterWord(w, w[at + KIND]), fromBits(w[at + PACKED])))
+        fast = num.max(fast, vec.length(at3(w, at + SPEED)))
+    }
+    for i in 0..w[liquid.solids] { fast = num.max(fast, solidSpeed(w, i)) }
+    dx = real(w, OWN + CELL)
+    cfl = real(w, OWN + CFL)
+    g = vec.length(at3(w, OWN + GRAVITY))
+    long = cfl * dx / (wave + fast + g * dt + 1.0e-6)
+    if g > 1.0e-6 { long = num.min(long, cfl * sqrt(dx / g)) } else { long = num.min(long, dt) }
+    long = num.max(num.min(long, real(w, OWN + LONGEST)), 1.0e-7)
+    count = most(1, least(u64(num.ceil(dt / long)), w[OWN + SUBSTEPS]))
+    h = dt / f64(count)
+    found = array(1)
+    if !gpu || !gpumpm.steps(mut w, h, count, mut found) {
+        s = array(mpmmatter.SCRATCH)
+        for i in 0..count {
+            b = scatter(mut w, mut s, h)
+            found[0] = drive(mut w, b, h)
+            gather(mut w, h)
+            wipe(mut w, b)
+        }
+    }
+    nodes = found[0]
+    w[TIME] = floatBits(real(w, TIME) + dt)
+    top = 0.0
+    energy = 0.0
+    packed = 0.0
+    for i in 0..n {
+        at = p + i * PARTICLE
+        v = at3(w, at + SPEED)
+        v2 = vec.dot(v, v)
+        top = num.max(top, sqrt(v2))
+        energy = energy + 0.5 * fromBits(w[at + MASS]) * v2
+        packed = packed + fromBits(w[at + PACKED])
+    }
+    return Stats(n, nodes, count, top, energy, packed / f64(n), h, real(w, TIME))
+}
+
+// ---- What to draw ----
+
+// How large a particle is next to a usual one, along an edge.
+fn scale(w: vector, at: u64) -> f64 {
+    ratio = num.clamp(real(w, at + VOLUME) / volume(w), 0.015, 64.0)
+    if num.abs(ratio - 1.0) < 1.0e-5 { return 1.0 }
+    return num.pow(ratio, 1.0 / 3.0)
+}
+
+// Every particle as a grain, a Cloud as `meshops.cloud` makes. A shutter of
+// some seconds blurs them along their speed, zero keeps them sharp.
+fn cloud(w: vector, shutter: f64) -> u64[] {
+    open = 0.0
+    if mesh.finite(shutter) && shutter > 0.0 { open = shutter }
+    base = spacing(w) * real(w, OWN + GRAIN)
+    out = vector()
+    none = vec.V3(0.0, 0.0, 0.0)
+    for i in 0..w[COUNT] {
+        at = word(w, i)
+        u = f64(num.hash(w[OWN + SEED] ^ i * 0x9E3779B1) >> 40) * 0.000000059604644775390625
+        added = meshops.addDroplet(mut out, at3(w, at), base * (0.86 + 0.28 * u) * scale(w, at), vec.mul(at3(w, at + SPEED), open), 1.0, none, at3(w, at + COLOR))
+    }
+    return meshops.cloud(out)
+}
+
+// The particles for `fluidsurface.build`, which wraps snow, mud and jelly in one
+// skin. A radius of zero gives the one that suits the grid.
+fn parcels(w: vector, radius: f64) -> u64[] {
+    share = 0.45
+    if w[OWN + PER_AXIS] <= 1 { share = 0.58 }
+    if w[OWN + PER_AXIS] == 2 { share = 0.63 }
+    if w[OWN + PER_AXIS] == 3 { share = 0.52 }
+    r = share * real(w, OWN + CELL)
+    if radius > 0.0 && mesh.finite(radius) { r = radius }
+    out = vector()
+    for i in 0..w[COUNT] {
+        at = word(w, i)
+        fluid.add(mut out, at3(w, at), at3(w, at + SPEED), r * scale(w, at))
+    }
+    return fluid.particles(out)
+}
