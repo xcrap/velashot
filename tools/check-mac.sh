@@ -30,8 +30,14 @@ main=$(git rev-parse --verify 'main^{commit}') || stop "Clone on main before swi
 [ "$main" = "$(git rev-parse --verify 'origin/main^{commit}')" ] || stop "Local main differs from origin/main."
 [ "$(df -Pk . | awk 'END {print int($4/1048576)}')" -ge 25 ] || stop "Need at least 25 GiB free."
 [ -d "$HOME/Desktop" ] || stop "The current account needs a Desktop."
-report=$(mktemp -d "$HOME/Desktop/Velashot-check-XXXXXX")
-exec > >(tee "$report/report.txt") 2>&1
+if [ -n "${VELASHOT_REPORT_DIR:-}" ]; then
+    # mac-check captures even the earliest preflight messages in this run's log.
+    report=$VELASHOT_REPORT_DIR
+    [ -d "$report" ] && [ "$(dirname "$report")" = "$HOME/Desktop" ] || stop "Invalid report folder."
+else
+    report=$(mktemp -d "$HOME/Desktop/Velashot-check-XXXXXX")
+    exec > >(tee "$report/report.txt") 2>&1
+fi
 echo "Results in $report"
 echo "Main $main"
 echo "Candidate $(git rev-parse HEAD), staged tree $tree"

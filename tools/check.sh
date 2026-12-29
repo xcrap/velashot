@@ -151,15 +151,20 @@ logs = Path(sys.argv[1])
 manifest = logs / "all.txt"
 tests = manifest.read_text().splitlines()
 passed = []
-for log in logs.glob("*.log"):
+failures = []
+for log in sorted(logs.glob("*.log")):
     text = log.read_text(errors="replace")
     passed.extend(re.findall(r"^ok[ \t]+([a-zA-Z0-9_]+)[ \t]*$", text, re.M))
     if re.search(r"^FAIL\b", text, re.M):
+        failures.append(log)
         print(f"Failure in {log}\n{text[-2000:]}", file=sys.stderr)
-        raise SystemExit(1)
+if failures or sys.argv[2] != "0" or sorted(passed) != sorted(tests):
+    missing = sorted(set(tests) - set(passed))
+    print(f"Test count: {len(passed)} of {len(tests)}")
+    if missing:
+        print("Failed tests: " + ", ".join(missing))
+    raise SystemExit(f"Test failure in {logs}")
 print(f"ok: {len(passed)} of {len(tests)}")
-if sys.argv[2] != "0" or sorted(passed) != sorted(tests):
-    raise SystemExit(f"Test failure in {logs}, missing {sorted(set(tests) - set(passed))}")
 for name in tests:
     stage = Path(".build/test") / name
     outputs = [stage / "out.txt", stage / "err.txt"]
