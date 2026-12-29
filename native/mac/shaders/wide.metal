@@ -1,6 +1,6 @@
 // Made by translate.py from wide_core.metal and the packages below. Do not edit:
 // change those and run it again.
-// from 10e9d310dbb2ed29aa55f29ecb75620df77eb2b0: bsdf bsdfcloth bsdffiber bsdffuzz bsdfwide light lightdome lightstar lighttree material materialvolume num oidn pyronoise pyrotile scene texture trace traceair tracefire tracegrain tracelamp tracelens tracemap tracemist tracepane tracepath traceplan traceprobe tracereservoir traceskin tracesmokebox tracesmokefine tracesmokejet tracesmokelamp tracesmokelobe tracesmokemany tracesmokewalk tracesmokewet tracestack tracestellar tracesurface traceveil tracevolume traceweather tracewide vec world worldcast worldwide
+// from 3f5c445d2bac4b05843763377caf0d83c50c0871: bsdf bsdfcloth bsdffiber bsdffuzz bsdfwide light lightdome lightstar lighttree material materialvolume num oidn pyronoise pyrotile scene texture trace traceair tracefire tracegrain tracelamp tracelens tracemap tracemist tracepane tracepath traceplan traceprobe tracereservoir traceskin tracesmokebox tracesmokefine tracesmokejet tracesmokelamp tracesmokelobe tracesmokemany tracesmokewalk tracesmokewet tracestack tracestellar tracesurface traceveil tracevolume traceweather tracewide vec world worldcast worldwide
 
 // The part of the wide path tracer that is written by hand: numbers, random
 // keys, ray casts through Metal's structures. wide_paths.metal follows it, made

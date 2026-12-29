@@ -1,0 +1,361 @@
+// fluidsurface.build on the Mac's GPU, with the kernels of solve_surface.metal. The
+// package itself calls it when a film runs with `--gpu`.
+//
+// The steps are those of the CPU: leave out lonely particles, turn the others into
+// ellipsoids, add them up on a grid of bricks, contour it with marching cubes, smooth the
+// mesh and take its normals and speeds from the exact field. Triangles come in the same
+// order. Vertices have other numbers, because the CPU counts them as it meets them.
+import fluid
+import gpusolve
+import num
+import sdf
+import vec
+
+// Words of fluidsurface: its options, a kernel and the head of a prepared surface. That
+// package imports this one, so it cannot lend them. tests/gpusurface.vel compares them.
+const voxel = 0
+const reach = 1
+const level = 2
+const mode = 3
+const lonelyBelow = 9
+const smoothing = 11
+const shrink = 12
+const swell = 13
+const maxBricks = 14
+const maxTris = 15
+const optionWords = 16
+
+const kernelWords = 14
+
+const kernelCount = 3
+const kernelsAt = 4
+const hashAt = 5
+const hashSize = 6
+const gridAt = 7
+const bricksAt = 8
+const brickCount = 9
+const valuesAt = 10
+const mapAt = 11
+const speedsAt = 12
+const reachAt = 13
+const planMode = 14
+const planLevel = 15
+const planReach = 16
+const lanesAt = 17
+const planHead = 24
+
+// Buffers.
+const POINTS = 0
+const INDEX = 1
+const STARTS = 2
+const USED = 3
+const ITEMS = 4
+const FLAGS = 5
+const OPTIONS = 6
+const KERNELS = 7
+const SUMS = 8
+const MARKS = 9
+const ORDER = 10
+const SURFACE = 11
+const EDGES = 12
+const COUNTS = 13   // Where the vertices of a sample start.
+const FACES = 14   // And its triangles.
+const TABLE = 15
+const MESH = 16
+const RING = 17
+const RINGS = 18
+const PACKED = 19
+const OTHER = 20
+const ENDS = 21
+
+// Registers.
+const farthest = 0
+const lowest = 1   // Three with the sign turned, and then the three highest.
+const active = 7
+const vertices = 8
+const triangles = 9
+const heldWords = 16
+
+// Words of the head of a prepared surface that only the GPU has.
+const fixedAt = 18
+const firstUnit = 19
+const restUnit = 20
+
+fn real(x: f64) -> string { return text(floatBits(x)) }
+
+fn least(a: u64, b: u64) -> u64 {
+    if a < b { return a }
+    return b
+}
+
+// The places of the table in fluid.index for n points.
+fn headsFor(n: u64) -> u64 {
+    room = 64
+    while room < n * 2 && room < 1 << 30 { room = room << 1 }
+    return room
+}
+
+fn indexWords(n: u64) -> u64 { return fluid.hashHead + headsFor(n) + n * 4 }
+
+// An index of n points that starts at word `at` of a buffer. `cells` is the step that
+// finds the cell of every point.
+fn index(mut s: stringVector, slot: u64, at: u64, n: u64, cell: f64, cells: string) -> Result {
+    room = headsFor(n)
+    gpusolve.room(STARTS, room + 1)?
+    gpusolve.room(USED, room)?
+    gpusolve.room(ITEMS, n)?
+    gpusolve.room(gpusolve.scratch, gpusolve.scratchFor(room))?
+    push(mut s, "fillReal 1 to=" + text(slot) + " at=" + text(at + fluid.hashInverse) + " value=" + real(1.0 / cell))
+    gpusolve.fill(mut s, slot, at + fluid.hashMask, 1, room - 1)
+    gpusolve.fill(mut s, slot, at + fluid.hashNext, 1, fluid.hashHead + room)
+    gpusolve.fill(mut s, slot, at + fluid.hashCells, 1, fluid.hashHead + room + n)
+    gpusolve.fill(mut s, slot, at + fluid.hashHead, room, 0)
+    gpusolve.fill(mut s, STARTS, 0, room, 0)
+    gpusolve.fill(mut s, USED, 0, room, 0)
+    push(mut s, cells)
+    push(mut s, "indexCount " + text(n))
+    gpusolve.scan(mut s, STARTS, 0, room)
+    push(mut s, "indexFill " + text(n))
+    push(mut s, "indexNext " + text(n))
+    return success("")
+}
+
+fn indexUses(slot: u64, at: u64) -> string {
+    return ": h=" + text(slot) + " starts=" + text(STARTS) + " used=" + text(USED) + " items=" + text(ITEMS) + " at=" + text(at)
+}
+
+fn put(mut words: u64[], at: u64, v: vec.V3) {
+    words[at] = floatBits(v.x)
+    words[at + 1] = floatBits(v.y)
+    words[at + 2] = floatBits(v.z)
+}
+
+// Mark the particles with enough others around them, and count them.
+fn crowds(c: u64[], o: u64[], mut keep: u64[]) -> Result {
+    n = c[0]
+    if o[lonelyBelow] == 0 {
+        for i in 0..n { keep[i] = 1 }
+        return success("")
+    }
+    size = fromBits(o[reach])
+    points = array(n * 6)
+    far = 0.0
+    for i in 0..n {
+        p = fluid.position(c, i)
+        x = num.floor(p.x * (1.0 / size))
+        y = num.floor(p.y * (1.0 / size))
+        z = num.floor(p.z * (1.0 / size))
+        far = num.max(far, num.max(num.abs(x), num.max(num.abs(y), num.abs(z))))
+        if far > 1.0e9 { return failure("a particle is too far away") }
+        put(mut points, i * 6, vec.V3(p.x - x * size, p.y - y * size, p.z - z * size))
+        points[i * 6 + 3] = u64(i64(x)) & 0xFFFFFFFF
+        points[i * 6 + 4] = u64(i64(y)) & 0xFFFFFFFF
+        points[i * 6 + 5] = u64(i64(z)) & 0xFFFFFFFF
+    }
+    gpusolve.room(POINTS, n * 6)?
+    gpusolve.room(INDEX, indexWords(n))?
+    gpusolve.room(FLAGS, n)?
+    gpusolve.load(POINTS, points, 0, 0, n * 6)?
+    s = stringVector()
+    push(mut s, indexUses(INDEX, 0) + " c=" + text(POINTS) + " flags=" + text(FLAGS))
+    index(mut s, INDEX, 0, n, size, "indexGiven " + text(n))?
+    push(mut s, "crowd " + text(n) + " size=" + real(size) + " lonely=" + text(o[lonelyBelow]))
+    gpusolve.run("surface", mut s)?
+    return gpusolve.take(FLAGS, mut keep, 0, 0, n, gpusolve.whole)
+}
+
+// How many bricks hold a part of the surface, and how many there are.
+struct Found {
+    bricks: u64
+    total: u64
+}
+
+fn floored(x: f64) -> f64 { return num.max(1.0, num.ceil(x)) }
+
+fn number(words: u64[], place: u64) -> f64 { return gpusolve.single(words[place]) }
+
+// Everything up to the counts of vertices and triangles, for the marked particles.
+fn contour(c: u64[], keep: u64[], kept: u64, origin: vec.V3, o: u64[], mut held: u64[]) -> Result<Found> {
+    points = array(fluid.cloudHead + kept * fluid.particleWords)
+    points[0] = kept
+    points[1] = fluid.particleWords
+    to = fluid.cloudHead
+    for i in 0..c[0] {
+        if keep[i] == 1 {
+            put(mut points, to, vec.sub(fluid.position(c, i), origin))
+            points[to + fluid.radiusAt] = floatBits(fluid.radius(c, i))
+            put(mut points, to + fluid.velocityAt, fluid.velocity(c, i))
+            to = to + fluid.particleWords
+        }
+    }
+    wide = fromBits(o[reach])
+    ellipsoids = o[mode] == 0
+    n = text(kept)
+    gpusolve.room(POINTS, points.len)?
+    gpusolve.load(POINTS, points, 0, 0, points.len)?
+    gpusolve.room(OPTIONS, optionWords)?
+    gpusolve.load(OPTIONS, o, 0, 0, optionWords)?
+    gpusolve.room(KERNELS, kept * kernelWords)?
+    gpusolve.room(INDEX, indexWords(kept))?
+    gpusolve.room(SUMS, kept * 6)?
+    s = stringVector()
+    push(mut s, indexUses(INDEX, 0) + " c=" + text(POINTS) + " near=" + text(POINTS) + " o=" + text(OPTIONS) + " kernels=" + text(KERNELS) + " sums_=" + text(SUMS))
+    if ellipsoids {
+        index(mut s, INDEX, 0, kept, wide, "indexCells " + n + " from=" + text(fluid.cloudHead) + " stride=" + text(fluid.particleWords))?
+        push(mut s, "ellipsoids " + n)
+        gpusolve.fold(mut s, "foldMax", SUMS, 0, kept, farthest)
+    } else {
+        gpusolve.room(gpusolve.scratch, gpusolve.scratchFor(kept))?
+        push(mut s, "balls " + n)
+        gpusolve.holdReal(mut s, farthest, wide)
+    }
+    push(mut s, "bounds " + n)
+    for a in 0..6 { gpusolve.fold(mut s, "foldMax", SUMS, a * kept, kept, lowest + a) }
+    gpusolve.run("surface", mut s)?
+    gpusolve.held(mut held)?
+    far = number(held, farthest)
+    for a in 0..7 {
+        if !fluid.finite(number(held, a)) { return failure("the kernels of the surface have no size") }
+    }
+
+    // The grid, as in fluidsurface.prepare.
+    step = fromBits(o[voxel])
+    low = vec.V3(0.0 - number(held, lowest) - 2.0 * step, 0.0 - number(held, lowest + 1) - 2.0 * step, 0.0 - number(held, lowest + 2) - 2.0 * step)
+    fx = floored((number(held, lowest + 3) + 2.0 * step - low.x) / step)
+    fy = floored((number(held, lowest + 4) + 2.0 * step - low.y) / step)
+    fz = floored((number(held, lowest + 5) + 2.0 * step - low.z) / step)
+    if !(fx <= 1024.0 && fy <= 1024.0 && fz <= 1024.0) { fail("fluidsurface: the liquid is more than 1024 voxels wide, take a larger voxel") }
+    g = sdf.grid(low, vec.V3(low.x + fx * step, low.y + fy * step, low.z + fz * step), u64(fx), u64(fy), u64(fz))
+    nbx = (u64(fx) + 7) / 8
+    nby = (u64(fy) + 7) / 8
+    nbz = (u64(fz) + 7) / 8
+    all = nbx * nby * nbz
+    gpusolve.room(MARKS, all)?
+    gpusolve.room(ORDER, all + 1)?
+    gpusolve.room(gpusolve.scratch, gpusolve.scratchFor(all))?
+    gpusolve.fill(mut s, MARKS, 0, all, 0)
+    push(mut s, "marks " + n + " kernels=" + text(KERNELS) + " marks=" + text(MARKS) + " x=" + real(low.x) + " y=" + real(low.y) + " z=" + real(low.z) + " step=" + real(step) + " nbx=" + text(nbx) + " nby=" + text(nby) + " nbz=" + text(nbz))
+    gpusolve.copy(mut s, MARKS, 0, ORDER, 0, all)
+    gpusolve.scan(mut s, ORDER, 0, all)
+    gpusolve.run("surface", mut s)?
+    one = array(1)
+    gpusolve.take(ORDER, mut one, 0, all, 1, gpusolve.whole)?
+    bricks = one[0]
+    held[active] = bricks
+    if bricks > o[maxBricks] { fail("fluidsurface: more active bricks than maxBricks") }
+
+    // The layout of a prepared surface, with room for the sums in fixed point behind it.
+    lanes = 5
+    if ellipsoids { lanes = 1 }
+    samples = bricks * 512
+    head = array(planHead)
+    head[kernelCount] = kept
+    head[kernelsAt] = planHead
+    head[speedsAt] = planHead + kept * kernelWords
+    head[hashAt] = head[speedsAt] + kept * 3
+    head[hashSize] = indexWords(kept)
+    head[gridAt] = head[hashAt] + indexWords(kept)
+    head[bricksAt] = head[gridAt] + 16
+    head[brickCount] = bricks
+    head[mapAt] = head[bricksAt] + bricks
+    head[valuesAt] = head[mapAt] + all
+    head[reachAt] = floatBits(far)
+    head[planMode] = o[mode]
+    head[planLevel] = o[level]
+    head[planReach] = o[reach]
+    head[lanesAt] = lanes
+    head[fixedAt] = head[valuesAt] + samples * lanes
+    // The unit of the sums. Balls divide by their weight, which is very small at the rim,
+    // so theirs is finer. 100,000 balls at one place still fit.
+    head[firstUnit] = floatBits(70368744177664.0)
+    head[restUnit] = floatBits(70368744177664.0 / wide)
+    if ellipsoids { head[firstUnit] = floatBits(1099511627776.0 / fromBits(o[level])) }
+    words = head[fixedAt] + 2 * samples * lanes
+    if words >= 0xFFFFFFFF { return failure("the surface has too many samples") }
+    gpusolve.room(SURFACE, words)?
+    gpusolve.load(SURFACE, head, 0, 0, planHead)?
+    gpusolve.load(SURFACE, g, 0, head[gridAt], 16)?
+    push(mut s, indexUses(SURFACE, head[hashAt]) + " c=" + text(SURFACE) + " s=" + text(SURFACE) + " marks=" + text(MARKS) + " order=" + text(ORDER))
+    gpusolve.copy(mut s, KERNELS, 0, SURFACE, planHead, kept * kernelWords)
+    push(mut s, "speeds " + n + " near=" + text(POINTS))
+    index(mut s, SURFACE, head[hashAt], kept, far, "indexCells " + n + " from=" + text(planHead) + " stride=" + text(kernelWords))?
+    push(mut s, "mapBricks " + text(all))
+    gpusolve.fill(mut s, SURFACE, head[fixedAt], 2 * samples * lanes, 0)
+    push(mut s, "splat " + n)
+    push(mut s, "settle " + text(samples * lanes))
+    counts(mut s, samples)?
+    gpusolve.run("surface", mut s)?
+    gpusolve.take(COUNTS, mut one, 0, samples, 1, gpusolve.whole)?
+    held[vertices] = one[0]
+    gpusolve.take(FACES, mut one, 0, samples, 1, gpusolve.whole)?
+    held[triangles] = one[0]
+    if held[triangles] > o[maxTris] { fail("sdf_v2: mesh exceeds max_tris") }
+    return success(Found(bricks, all))
+}
+
+// How many vertices and triangles come before those of each sample.
+fn counts(mut s: stringVector, samples: u64) -> Result {
+    table = sdf.cases()
+    halves = array(512)
+    for i in 0..256 {
+        halves[i * 2] = table[i] & 0xFFFFFFFF
+        halves[i * 2 + 1] = table[i] >> 32
+    }
+    gpusolve.room(TABLE, 512)?
+    gpusolve.load(TABLE, halves, 0, 0, 512)?
+    gpusolve.room(EDGES, samples)?
+    gpusolve.room(COUNTS, samples + 1)?
+    gpusolve.room(FACES, samples + 1)?
+    gpusolve.room(gpusolve.scratch, gpusolve.scratchFor(samples))?
+    push(mut s, "edges " + text(samples) + " edges=" + text(EDGES) + " counts=" + text(COUNTS))
+    push(mut s, "faces " + text(samples) + " table=" + text(TABLE) + " counts=" + text(FACES))
+    gpusolve.scan(mut s, COUNTS, 0, samples)
+    gpusolve.scan(mut s, FACES, 0, samples)
+    return success("")
+}
+
+// The mesh, smoothed, and its normals and speeds. `m` and `ends` have the layouts of
+// mesh and of fluidsurface.finish.
+fn finish(o: u64[], held: u64[], mut m: u64[], mut ends: u64[]) -> Result {
+    n = held[vertices]
+    t = held[triangles]
+    samples = held[active] * 512
+    base = 8 + n * 6
+    uvs = base + t * 3
+    gpusolve.room(MESH, uvs + n * 2)?
+    gpusolve.room(RING, n + 1)?
+    gpusolve.room(USED, n)?
+    gpusolve.room(RINGS, t * 6)?
+    gpusolve.room(PACKED, n + 1 + t * 6)?
+    gpusolve.room(OTHER, n * 3)?
+    gpusolve.room(ENDS, n * 6)?
+    gpusolve.room(gpusolve.scratch, gpusolve.scratchFor(n))?
+    s = stringVector()
+    push(mut s, ": s=" + text(SURFACE) + " m=" + text(MESH) + " base=" + text(base) + " uvs=" + text(uvs) + " table=" + text(TABLE) + " edges=" + text(EDGES) + " starts=" + text(COUNTS) + " order=" + text(FACES) + " used=" + text(USED) + " list=" + text(RINGS) + " packed=" + text(PACKED))
+    push(mut s, "vertices " + text(samples))
+    push(mut s, "triangles " + text(samples))
+    if o[smoothing] > 0 {
+        gpusolve.fill(mut s, RING, 0, n, 0)
+        gpusolve.fill(mut s, USED, 0, n, 0)
+        push(mut s, "ringCount " + text(t * 3) + " ring=" + text(RING))
+        gpusolve.scan(mut s, RING, 0, n)
+        push(mut s, "ringFill " + text(t * 3) + " ring=" + text(RING))
+        push(mut s, "ringSort " + text(n) + " ring=" + text(RING) + " counts=" + text(PACKED))
+        gpusolve.scan(mut s, PACKED, 0, n)
+        push(mut s, "ringPack " + text(n) + " ring=" + text(RING) + " many=" + text(n))
+        for pass in 0..o[smoothing] {
+            push(mut s, "laplacian " + text(n) + " ring=" + text(PACKED) + " listAt=" + text(n + 1) + " source=" + text(MESH) + " from=8 out=" + text(OTHER) + " to=0 factor=" + text(o[shrink]))
+            push(mut s, "laplacian " + text(n) + " ring=" + text(PACKED) + " listAt=" + text(n + 1) + " source=" + text(OTHER) + " from=0 out=" + text(MESH) + " to=8 factor=" + text(o[swell]))
+        }
+    }
+    gpusolve.fill(mut s, ENDS, 0, n * 6, 0)
+    push(mut s, "finish " + text(n) + " out=" + text(ENDS) + " from=0")
+    gpusolve.run("surface", mut s)?
+    m[0] = n
+    m[1] = t
+    m[2] = uvs
+    gpusolve.take(MESH, mut m, 8, 8, n * 3, gpusolve.real)?
+    gpusolve.take(MESH, mut m, base, base, t * 3, gpusolve.whole)?
+    gpusolve.take(MESH, mut m, uvs, uvs, n * 2, gpusolve.real)?
+    return gpusolve.take(ENDS, mut ends, 0, 0, n * 6, gpusolve.real)
+}

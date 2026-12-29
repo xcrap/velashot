@@ -51,6 +51,7 @@ static float vec_dot(float3 a, float3 b) { return dot(a, b); }
 static float3 vec_cross(float3 a, float3 b) { return cross(a, b); }
 static float3 vec_mix(float3 a, float3 b, float u) { return a + (b - a) * u; }
 template <typename A> static float3 vec_load(A a, uint at) { return as_type<float3>(uint3(a[at], a[at + 1], a[at + 2])); }
+template <typename A> static uint3 vec_words(A a, uint at) { return uint3(a[at], a[at + 1], a[at + 2]); }
 template <typename A> static void vec_store(A a, uint at, float3 v) {
     a[at] = word_of(v.x);
     a[at + 1] = word_of(v.y);

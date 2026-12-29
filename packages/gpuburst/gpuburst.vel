@@ -1,0 +1,340 @@
+// tracesmokeburst.advance on the Mac's GPU, with the kernels of solve_burst.metal. That
+// package calls it when a film runs with `--gpu`.
+//
+// The CPU finds the bricks that an interval needs, places the bells and chooses the length
+// of each step, all in doubles. The GPU does the steps. There each grid has a pool of just
+// the bricks in use, because the pool of a film has room for 60,000.
+import exr
+import gpusolve
+import tracesmokebrick
+import tracesmokespray
+import vec
+
+const BRICK = 512
+const PRESSURE_ROUNDS = 6   // As ITERATIONS in tracesmokeburst.
+
+// Buffers.
+const FINE = 0
+const COARSE = 1
+const SEAM = 2
+const CONSTANTS = 3
+const INLET = 4
+const SUMS = 5
+
+// Registers. The first ones belong to the pressure solver, as in solve_core.metal.
+const PRODUCT = 2
+const NEXT = 6
+const rate = 16   // And one more for the coarse grid.
+const water = 18
+const heat = 19
+const heldWords = 20
+
+// What `begin` and `step` leave for the caller and for `finish`: the fastest flow of both
+// grids, the water and heat that came in and that left each of them, and a mark for a
+// state that gas cannot have.
+const RATES = 0
+const CAME = 2
+const LEFT = 6
+const BROKEN = 10
+const noteWords = 11
+
+const layoutWords = 97   // The header, the words behind the fields, and the size of all.
+const OUTER = 0xFFFFFFF0   // As burst_none in solve_burst_core.metal.
+
+// Where everything is on the GPU: the header of tracesmokebrick, then the words of
+// tracesmokespray.
+fn layout(v: u64[]) -> u64[] {
+    h = array(layoutWords)
+    live = v[tracesmokebrick.LIVE]
+    pages = v[tracesmokebrick.PAGES]
+    n = live * BRICK
+    for i in 0..tracesmokebrick.HEAD { h[i] = v[i] }
+    h[tracesmokebrick.CAP] = live
+    at = tracesmokebrick.HEAD
+    h[tracesmokebrick.PAGE] = at
+    at = at + pages
+    h[tracesmokebrick.HOME] = at
+    at = at + live
+    h[tracesmokebrick.BACK] = at
+    at = at + pages
+    h[tracesmokebrick.NEXT] = at
+    at = at + live * 6
+    h[tracesmokebrick.SPOT] = at
+    at = at + BRICK * 3
+    for l in 0..4 {
+        m = tracesmokebrick.cells(l)
+        h[tracesmokebrick.NEAR + l] = at
+        at = at + live * m * 6
+        h[tracesmokebrick.FACES + l] = at
+        at = at + (live * m + 3) * 4
+        h[tracesmokebrick.GUESS + l] = at
+        at = at + live * m + 3
+        h[tracesmokebrick.RIGHT + l] = at
+        at = at + live * m
+        h[tracesmokebrick.PARENT + l] = at
+        at = at + m
+    }
+    h[tracesmokebrick.FIELDS] = at
+    at = at + tracesmokebrick.COUNT * (n + 3)
+    h[tracesmokebrick.EXTRA] = at
+    at = at + tracesmokespray.EXTRAS
+    x = tracesmokebrick.HEAD
+    for i in 0..tracesmokespray.EXTRAS { h[x + i] = v[v[tracesmokebrick.EXTRA] + i] }
+    h[x + tracesmokespray.GAS] = at
+    at = at + n * 4
+    h[x + tracesmokespray.NEXT] = at
+    at = at + n * 4
+    h[x + tracesmokespray.WALLS] = at
+    at = at + n
+    h[x + tracesmokespray.CROSS] = at
+    at = at + n * 6
+    h[x + tracesmokespray.CURL] = at
+    at = at + n * 4
+    h[x + tracesmokespray.RIM] = at
+    at = at + live * 192
+    // No kernel reads these.
+    h[x + tracesmokespray.RIM_OLD] = 0
+    h[x + tracesmokespray.SOLID] = 0
+    h[x + tracesmokespray.SOLID_PAGE] = 0
+    h[x + tracesmokespray.GHOST] = at
+    at = at + pages * 4
+    h[x + tracesmokespray.EXTRAS] = at
+    return move h
+}
+
+fn total(h: u64[]) -> u64 { return h[layoutWords - 1] }
+
+fn part(h: u64[], k: u64) -> u64 { return h[tracesmokebrick.HEAD + k] }
+
+// Bring a grid to the GPU.
+fn bring(slot: u64, v: u64[], h: u64[]) -> Result {
+    live = v[tracesmokebrick.LIVE]
+    pages = v[tracesmokebrick.PAGES]
+    n = live * BRICK
+    gpusolve.room(slot, total(h))?
+    gpusolve.load(slot, h, 0, 0, tracesmokebrick.HEAD)?
+    gpusolve.load(slot, h, tracesmokebrick.HEAD, h[tracesmokebrick.EXTRA], tracesmokespray.EXTRAS)?
+    gpusolve.load(slot, v, v[tracesmokebrick.PAGE], h[tracesmokebrick.PAGE], pages)?
+    gpusolve.load(slot, v, v[tracesmokebrick.HOME], h[tracesmokebrick.HOME], live)?
+    gpusolve.load(slot, v, v[tracesmokebrick.BACK], h[tracesmokebrick.BACK], pages)?
+    gpusolve.load(slot, v, v[tracesmokebrick.SPOT], h[tracesmokebrick.SPOT], BRICK * 3)?
+    for l in 0..4 { gpusolve.load(slot, v, v[tracesmokebrick.PARENT + l], h[tracesmokebrick.PARENT + l], tracesmokebrick.cells(l))? }
+    next = array(live * 6)
+    for i in 0..next.len {
+        b = v[v[tracesmokebrick.NEXT] + i]
+        if b > tracesmokebrick.NONE { next[i] = OUTER + b - tracesmokebrick.NONE - 1 } else { next[i] = b }
+    }
+    gpusolve.load(slot, next, 0, h[tracesmokebrick.NEXT], next.len)?
+    for f in 0..3 { gpusolve.load(slot, v, tracesmokebrick.field(v, f), tracesmokebrick.field(h, f), n)? }
+    gpusolve.load(slot, v, tracesmokebrick.field(v, tracesmokebrick.PHI), tracesmokebrick.field(h, tracesmokebrick.PHI), n)?
+    gpusolve.load(slot, v, tracesmokespray.part(v, tracesmokespray.GAS), part(h, tracesmokespray.GAS), n * 4)?
+    gpusolve.load(slot, v, tracesmokespray.part(v, tracesmokespray.WALLS), part(h, tracesmokespray.WALLS), n)?
+    return gpusolve.load(slot, v, tracesmokespray.part(v, tracesmokespray.RIM), part(h, tracesmokespray.RIM), live * 192)
+}
+
+// The neighbors of all cells, and zeros at the three places behind the last cell.
+fn link(mut s: stringVector, slot: u64, h: u64[]) {
+    live = h[tracesmokebrick.LIVE]
+    for l in 0..4 {
+        m = live * tracesmokebrick.cells(l)
+        push(mut s, "link " + text(m) + " v=" + text(slot) + " s=0 l=" + text(l))
+        gpusolve.fill(mut s, slot, h[tracesmokebrick.FACES + l] + m * 4, 12, 0)
+        gpusolve.fill(mut s, slot, h[tracesmokebrick.GUESS + l] + m, 3, 0)
+    }
+    for f in 0..tracesmokebrick.COUNT { gpusolve.fill(mut s, slot, tracesmokebrick.field(h, f) + live * BRICK, 3, 0) }
+}
+
+// The fastest flow of a grid goes to its register.
+fn rush(mut s: stringVector, slot: u64, h: u64[]) {
+    n = h[tracesmokebrick.LIVE] * BRICK
+    push(mut s, "rush " + text(n) + " v=" + text(slot))
+    gpusolve.fold(mut s, "foldMax", SUMS, 0, n, rate + slot)
+}
+
+fn common() -> string {
+    return ": c=" + text(SEAM) + " k=" + text(CONSTANTS) + " i=" + text(INLET) + " sums_=" + text(SUMS)
+}
+
+fn rates(mut o: u64[]) -> Result {
+    held = array(heldWords)
+    gpusolve.held(mut held)?
+    for g in 0..2 {
+        x = gpusolve.single(held[rate + g])
+        if !(x < 1.0e30) { return failure("the flow has no speed any more") }
+        o[RATES + g] = floatBits(x)
+    }
+    return success("")
+}
+
+// Whether the GPU can do it at all. Only then `advance` rounds the air of new bricks to
+// what the GPU can hold, so that no water or heat gets lost on the way there.
+fn ready() -> Result {
+    gpusolve.room(SUMS, BRICK)?
+    s = stringVector()
+    gpusolve.hold(mut s, rate, 0)
+    return gpusolve.run("burst", mut s)
+}
+
+fn round(mut k: u64[]) {
+    for w in 0..4 { k[tracesmokespray.K_AIR + w] = floatBits(exr.fromSingle(exr.single(fromBits(k[tracesmokespray.K_AIR + w])))) }
+}
+
+// Everything goes to the GPU. `ha` and `hb` are the layouts of both grids.
+fn begin(a: u64[], b: u64[], c: u64[], k: u64[], i: u64[], ha: u64[], hb: u64[], mut o: u64[]) -> Result {
+    if total(ha) >= 0xFFFFFF00 || total(hb) >= 0xFFFFFF00 { return failure("a grid has too many bricks") }
+    if a[tracesmokebrick.OPEN] == 0 || b[tracesmokebrick.OPEN] == 0 { return failure("a grid is closed on all sides") }
+    most = ha[tracesmokebrick.LIVE]
+    if hb[tracesmokebrick.LIVE] > most { most = hb[tracesmokebrick.LIVE] }
+    gpusolve.room(SUMS, most * BRICK * 2)?
+    gpusolve.room(gpusolve.scratch, gpusolve.scratchFor(most * BRICK))?
+    bring(FINE, a, ha)?
+    bring(COARSE, b, hb)?
+    gpusolve.room(SEAM, c.len)?
+    gpusolve.load(SEAM, c, 0, 0, c.len)?
+    gpusolve.room(CONSTANTS, k.len)?
+    gpusolve.load(CONSTANTS, k, 0, 0, k.len)?
+    gpusolve.room(INLET, i.len)?
+    gpusolve.load(INLET, i, 0, 0, i.len)?
+    s = stringVector()
+    link(mut s, FINE, ha)
+    link(mut s, COARSE, hb)
+    push(mut s, common())
+    push(mut s, "rest 1")
+    rush(mut s, FINE, ha)
+    rush(mut s, COARSE, hb)
+    gpusolve.run("burst", mut s)?
+    return rates(mut o)
+}
+
+// One V-cycle, as tracesmokebrick.cycle.
+fn cycle(mut s: stringVector, live: u64) {
+    for l in 0..3 {
+        half = text(live * tracesmokebrick.cells(l) / 2)
+        push(mut s, "sweep " + half + " color=0 zero=1 level=" + text(l))
+        push(mut s, "sweep " + half + " color=1 zero=0 level=" + text(l))
+        push(mut s, "restrict " + text(live * tracesmokebrick.cells(l + 1)) + " level=" + text(l))
+    }
+    push(mut s, "sweep " + text(live) + " level=3 color=0 zero=1")
+    push(mut s, "sweep " + text(live) + " level=3 color=1 zero=0")
+    push(mut s, "sweep " + text(live) + " level=3 color=1 zero=0")
+    push(mut s, "sweep " + text(live) + " level=3 color=0 zero=0")
+    for up in 0..3 {
+        l = 2 - up
+        half = text(live * tracesmokebrick.cells(l) / 2)
+        push(mut s, "prolong " + half + " up=" + text(up) + " coarse=" + text(floatBits(1.0)))
+        push(mut s, "sweep " + half + " color=1 zero=0 level=" + text(l))
+        push(mut s, "sweep " + half + " color=0 zero=0 level=" + text(l))
+    }
+}
+
+fn dot(mut s: stringVector, n: u64, x: u64, y: u64) {
+    push(mut s, "cgProduct " + text(n) + " x=" + text(x) + " y=" + text(y))
+    gpusolve.fold(mut s, "foldSum", SUMS, 0, n, NEXT)
+}
+
+// As tracesmokebrick.solve.
+fn solve(mut s: stringVector, slot: u64, h: u64[]) {
+    live = h[tracesmokebrick.LIVE]
+    n = live * BRICK
+    all = text(n)
+    x = tracesmokebrick.field(h, tracesmokebrick.PHI)
+    p = tracesmokebrick.field(h, tracesmokebrick.P)
+    q = tracesmokebrick.field(h, tracesmokebrick.AP)
+    r = h[tracesmokebrick.RIGHT]
+    z = h[tracesmokebrick.GUESS]
+    for l in 1..4 { push(mut s, "coarsen " + text(live * tracesmokebrick.cells(l)) + " level=" + text(l)) }
+    push(mut s, "residual " + all)
+    cycle(mut s, live)
+    dot(mut s, n, r, z)
+    push(mut s, "firstPower 1")
+    gpusolve.copy(mut s, slot, z, slot, p, n)
+    for k in 0..PRESSURE_ROUNDS {
+        push(mut s, "product " + all)
+        gpusolve.fold(mut s, "foldSum", SUMS, 0, n, PRODUCT)
+        push(mut s, "alpha 1")
+        push(mut s, "cgStep " + all + " x=" + text(x) + " r=" + text(r) + " p=" + text(p) + " q=" + text(q))
+        if k + 1 < PRESSURE_ROUNDS {
+            cycle(mut s, live)
+            dot(mut s, n, r, z)
+            push(mut s, "beta 1")
+            push(mut s, "cgTurn " + all + " p=" + text(p) + " z=" + text(z))
+        }
+    }
+}
+
+// The sums of water and heat go to registers, the ones of what came in behind the others.
+fn both(mut s: stringVector, n: u64, more: u64) {
+    gpusolve.fold(mut s, "foldSum", SUMS, 0, n, water + more)
+    gpusolve.fold(mut s, "foldSum", SUMS, n, n, heat + more)
+}
+
+// One step of the fine grid (0) or the coarse one (1), with the clock in `c`.
+fn step(slot: u64, c: u64[], h: u64[], ha: u64[], i: u64[], mut o: u64[]) -> Result {
+    gpusolve.load(SEAM, c, 0, 0, tracesmokespray.CLOCK)?
+    n = h[tracesmokebrick.LIVE] * BRICK
+    all = " " + text(n)
+    s = stringVector()
+    push(mut s, common() + " v=" + text(slot) + " a=" + text(FINE) + " b=" + text(COARSE))
+    if slot == FINE {
+        push(mut s, "feed " + text(h[tracesmokebrick.PAGES]))
+        for d in 0..6 { push(mut s, "note " + text(c[tracesmokespray.SEAM + (d / 2 + 1) % 3] * c[tracesmokespray.SEAM + (d / 2 + 2) % 3]) + " d=" + text(d)) }
+    }
+    push(mut s, "transport" + all)
+    both(mut s, n, 0)
+    push(mut s, "momentum" + all)
+    push(mut s, "feedIn" + all)
+    both(mut s, n, 2)
+    if fromBits(i[tracesmokespray.CONFINE]) > 0.0 {
+        push(mut s, "curls" + all)
+        push(mut s, "vortices" + all)
+    }
+    push(mut s, "force" + all)
+    if slot == COARSE { push(mut s, "gather" + all) }
+    push(mut s, "projectFaces" + all)
+    // The kernels of conjugate gradients call their buffer `a`.
+    push(mut s, common() + " v=" + text(slot) + " a=" + text(slot))
+    solve(mut s, slot, h)
+    push(mut s, "projectSpeeds" + all)
+    rush(mut s, slot, h)
+    gpusolve.run("burst", mut s)?
+    held = array(heldWords + 2)
+    gpusolve.held(mut held)?
+    for w in 0..2 {
+        add(mut o, LEFT + slot * 2 + w, gpusolve.single(held[water + w]))
+        add(mut o, CAME + slot * 2 + w, gpusolve.single(held[water + 2 + w]))
+    }
+    one = array(1)
+    gpusolve.take(SEAM, mut one, 0, tracesmokespray.FAILED, 1, gpusolve.whole)?
+    if one[0] & 4 != 0 { return failure("the gas has a state that it cannot have") }
+    return rates(mut o)
+}
+
+fn add(mut o: u64[], at: u64, x: f64) {
+    o[at] = floatBits(fromBits(o[at]) + x)
+}
+
+// All that lasts comes back. Words that a step only needs for itself stay as they were.
+fn back(slot: u64, mut v: u64[], h: u64[], o: u64[]) -> Result {
+    n = v[tracesmokebrick.LIVE] * BRICK
+    for f in 0..tracesmokebrick.COUNT {
+        if f < 3 || (f >= tracesmokebrick.SMOKE && f <= tracesmokebrick.RHS) { gpusolve.take(slot, mut v, tracesmokebrick.field(v, f), tracesmokebrick.field(h, f), n, gpusolve.real)? }
+    }
+    gpusolve.take(slot, mut v, tracesmokespray.part(v, tracesmokespray.GAS), part(h, tracesmokespray.GAS), n * 4, gpusolve.real)?
+    gpusolve.take(slot, mut v, tracesmokespray.part(v, tracesmokespray.RIM), part(h, tracesmokespray.RIM), v[tracesmokebrick.LIVE] * 192, gpusolve.real)?
+    if slot == FINE {
+        gpusolve.take(slot, mut v, tracesmokespray.part(v, tracesmokespray.GHOST), part(h, tracesmokespray.GHOST), v[tracesmokebrick.PAGES] * 4, gpusolve.real)?
+        gpusolve.take(slot, mut v, v[tracesmokebrick.BACK], h[tracesmokebrick.BACK], v[tracesmokebrick.PAGES], gpusolve.real)?
+    }
+    e = v[tracesmokebrick.EXTRA]
+    for w in 0..2 {
+        add(mut v, e + tracesmokespray.IN + w, fromBits(o[CAME + slot * 2 + w]))
+        add(mut v, e + tracesmokespray.OUT + w, fromBits(o[LEFT + slot * 2 + w]))
+    }
+    return success("")
+}
+
+fn finish(mut a: u64[], mut b: u64[], mut c: u64[], ha: u64[], hb: u64[], o: u64[]) -> Result {
+    gpusolve.take(SEAM, mut c, tracesmokespray.CLOCK, tracesmokespray.CLOCK, c.len - tracesmokespray.CLOCK, gpusolve.real)?
+    back(FINE, mut a, ha, o)?
+    return back(COARSE, mut b, hb, o)
+}

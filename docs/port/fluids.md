@@ -1,10 +1,10 @@
 # fluids
 
-Seas, ripples and rivulets, splashes and films, a particle liquid solver, and rivers that flood a rocky map. Run `./velashot test` with these names, which takes about 11 seconds:
+Seas, ripples and rivulets, splashes and films, a particle liquid solver, and rivers that flood a rocky map. Run `./velashot test` with these names, which takes about 11 seconds, and 14 more for `liquidcalm`:
 
 ```
 fluid fluidcache fluidfilm fluidplate fluidshell fluidskin fluidspill fluidsurface fluidweb fluidwet fluidwhite
-liquid liquidgrid liquidpressure liquidshape liquidsheet liquidsolid liquidsolver liquidsystem liquidtension liquidviscosity
+liquid liquidcalm liquidgrid liquidpressure liquidshape liquidsheet liquidsolid liquidsolver liquidsystem liquidtension liquidviscosity
 river riverair riverflood riverlight riveroptics riverrapids riverrock riverstone riverview
 wave wavecoast wavefoam wavelean waveoptics waveripple waverivulet wavespray waveview
 ```
@@ -145,6 +145,45 @@ g = liquid.levels(w)                      // a Grid of distances
 | `liquid.pressure(w, p)`, `level(w, p)`, `flowAt(w, p)`, `position(w, i)`, `velocity(w, i)` | the state |
 | `liquidshape.takes(s)`, `solid(s, id)`, `addTo(mut w, s, id)` | a `rigidshape` collider as a solid |
 
+### Fine liquid: `liquid.calm`
+
+With 64 or more cells on a side, a splash can gain energy out of nothing after about 0.7 s. `o[liquid.calm] = 1` prevents that. Bloodshot has no such setting, so it is off by default, and every result is then the same to the last bit as without it. When a film simulates such a box without the setting, `liquidsolver` prints one line that names it.
+
+**The cause is Bloodshot's method, not the port.** The formulas were compared with upstream one by one. Its programs may not be run here, and its own tests use the band only in tiny boxes for a fraction of a second. Two things go wrong, both only with a band of particles (`liquid.band`):
+
+1. **Below the band** a face of the grid can be reached by a single distant particle. Its speed then comes from the slopes of that particle alone (`liquid.affine`), and the error feeds itself. The level of the water already keeps its carried value there. With the setting the speeds do too, below `max(0.75, band - 1)` cells.
+2. **At an open side** water that touches the side counts as deep, so new water flows in from outside. With the setting, air begins half a cell beyond an open side, as the pressure solver already has it.
+
+Both rules are needed. With only the second, the energy of an open box still climbs by 2,125 J.
+
+A dam falls in a box of 64 x 64 x 64 cells of 1 cm, at 60 frames a second. "Climb" is the most that the energy rises above its lowest value so far:
+
+| | Off | On |
+| --- | --- | --- |
+| Open top, water with tension and sheets, CPU, 60 frames: top speed | 70 m/s | 8.3 m/s |
+| The same run: most water, from 63 l | 114 l | 66 l |
+| The same run: time | 15 min | 3 min |
+| Closed lid, GPU, 72 frames, five starts: climb | 33 to 1,334 J | 15 to 49 J |
+| Closed lid, two of these starts with particles everywhere (`band` 0): climb | 15 and 22 J | |
+| Open top, GPU, 180 frames: climb | | 9 to 11 J |
+| 32 x 32 x 32 cells of 2 cm, 240 frames: climb | 5.8 J | 4.8 J |
+| The same run: water, from 70 l | 68.6 to 73.5 l | 69.1 to 73.5 l |
+
+**Still open: under a closed lid the water grows**, also with the setting. That comes with Bloodshot's method too and was left as it is. After 72 frames (1.2 s):
+
+| Closed lid | From | To | |
+| --- | --- | --- | --- |
+| Setting off | 62.6 l | 100.4 l | +60% |
+| Setting on | 62.6 l | 80.9 l | +29% |
+| `affine` 0, setting off | 62.6 l | 70.8 l | +13% |
+| `band` 0 | 62.6 l | 56.8 l | -9% |
+
+Part of the growth comes from the way the band is refilled: a cell deeper than 0.75 cells with fewer than 4 particles gets up to 8. In trials with the setting's first rule, refilling only empty cells ended at 74.0 l, only empty cells deeper than 1.25 cells at 72.0 l, and only those deeper than 2 cells at 70.5 l.
+
+The dam needs 559,000 particles at the start, and `liquid.mostParticles` stops it at 500,000. That is why it starts with 62.6 l and not with 69.9 l. With a higher limit it grows by 19% with the setting on and by 29% with it off, by 9% without affine motion and by 5% without a band.
+
+`tests/liquidcalm` checks both rules, the line and a dam of 24 x 64 x 24 cells on the CPU. `tests/gpuliquidcalm` checks the box of 64 cells on the GPU. Both fail when the setting is off.
+
 ### Rivers
 
 Maps are in map units with z up. Everything about a river is in one `u64[]`, the chart. A shot holds the lens, the time and the weather of one picture.
@@ -203,6 +242,7 @@ One core, on a machine that other agents were using. Upstream has no benchmark f
 - **`fluidsurface`** splats each kernel into the bricks it touches instead of asking every sample for its neighbors.
 - **`fluidskin`** tags cells exactly and does not use fused multiply-add.
 - **Liquid solids** hold a rotation matrix instead of a quaternion, and a free shape is a Grid (`liquid.field`). As upstream, a capsule and a field collider have no liquid solid.
+- **`liquid.calm`** is not in Bloodshot. It is off by default and described above.
 - **The volume of the splash picture reads 77.6 ml at first and 82.6 ml after 8 frames**, measured from the level set. Sheets thinner than a cell count as thicker.
 - **Tests that count allocations** are left out, because Vela cannot count them.
 

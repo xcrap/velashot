@@ -1,6 +1,6 @@
 // Made by solve.py from solve_core.metal, solve_liquid_core.metal and the
 // packages below. Do not edit: change those and run it again.
-// from 98faeecdbc819090e6e8d4471dcd33180ba23e64: fluid liquid liquidgrid liquidpressure liquidsheet liquidsolid liquidsolver liquidsystem liquidtension liquidviscosity num solve vec
+// from bf384b0101eeccabbb1bacd05d7c6d00e7a8cae1: fluid liquid liquidgrid liquidpressure liquidsheet liquidsolid liquidsolver liquidsystem liquidtension liquidviscosity num solve vec
 // What every solver on the GPU shares: numbers, vectors, sums over all cells and
 // prefix sums. solve.py puts the kernels that it makes from the packages behind it.
 #include <metal_stdlib>
@@ -54,6 +54,7 @@ static float vec_dot(float3 a, float3 b) { return dot(a, b); }
 static float3 vec_cross(float3 a, float3 b) { return cross(a, b); }
 static float3 vec_mix(float3 a, float3 b, float u) { return a + (b - a) * u; }
 template <typename A> static float3 vec_load(A a, uint at) { return as_type<float3>(uint3(a[at], a[at + 1], a[at + 2])); }
+template <typename A> static uint3 vec_words(A a, uint at) { return uint3(a[at], a[at + 1], a[at + 2]); }
 template <typename A> static void vec_store(A a, uint at, float3 v) {
     a[at] = word_of(v.x);
     a[at + 1] = word_of(v.y);
@@ -339,6 +340,7 @@ static void solve_mgBottom(device uint *a, uint at, uint size, uint nx, uint ny,
 constant uint liquid_adhesion = 24u;
 constant uint liquid_affine = 26u;
 constant uint liquid_band = 27u;
+constant uint liquid_calm = 41u;
 constant uint liquid_cellSize = 6u;
 constant uint liquid_cells = 3u;
 constant uint liquid_contactAngle = 23u;
@@ -1081,6 +1083,53 @@ static void liquidgrid_k_average(W_ w, CARRIED_ carried, uint axis, uint carries
     }
 }
 
+template <typename W_, typename LEVEL_, typename CARRIED_>
+static void liquidgrid_k_below(W_ w, LEVEL_ level, CARRIED_ carried, uint axis, uint index_) {
+    uint nx = w[liquid_cells];
+    uint ny = w[liquid_cells + 1u];
+    uint size[3u] = {};
+    for (uint a = 0u; a < 3u; a++) {
+        size[a] = w[liquid_cells + a];
+    }
+    uint last = size[axis];
+    size[axis] = last + 1u;
+    uint stride = 1u;
+    if (axis == 1u) {
+        stride = nx;
+    }
+    if (axis == 2u) {
+        stride = nx * ny;
+    }
+    uint at = w[liquid_faceAt + axis];
+    float inner = 0.0f - num_max(0.75f, real_of(w[liquid_band]) - 1.0f) * real_of(w[liquid_cellSize]);
+    uint f = 0u;
+    uint at_ = index_;
+    f = f + index_;
+    uint i = at_ % (size[0u]);
+    at_ = at_ / (size[0u]);
+    uint j = at_ % (size[1u]);
+    at_ = at_ / (size[1u]);
+    uint k = at_;
+    uint n = i;
+    if (axis == 1u) {
+        n = j;
+    }
+    if (axis == 2u) {
+        n = k;
+    }
+    uint r = (k * ny + j) * nx + i;
+    uint l = r;
+    if (n > 0u) {
+        l = r - stride;
+    }
+    if (n == last) {
+        r = l;
+    }
+    if (0.5f * (real_of(level[l]) + real_of(level[r])) < inner) {
+        w[at + f] = carried[f];
+    }
+}
+
 template <typename W_, typename CARRIED_>
 static void liquidgrid_k_levelCarried(W_ w, CARRIED_ carried, uint index_) {
     float h = real_of(w[liquid_cellSize]);
@@ -1141,6 +1190,13 @@ static void liquidgrid_k_soak(W_ w, BEFORE_ before, uint index_) {
     }
 }
 
+static bool liquidgrid_beside(uint closed, uint i, uint n, uint bit) {
+    if ((i == 0u) && ((closed & (1u << bit)) == 0u)) {
+        return true;
+    }
+    return (i + 1u == n) && ((closed & (2u << bit)) == 0u);
+}
+
 template <typename W_, typename FROZEN_, typename D_>
 static void liquidgrid_k_distanceEdge(W_ w, FROZEN_ frozen, D_ d, uint index_) {
     uint nx = w[liquid_cells];
@@ -1148,7 +1204,10 @@ static void liquidgrid_k_distanceEdge(W_ w, FROZEN_ frozen, D_ d, uint index_) {
     uint nz = w[liquid_cells + 2u];
     uint nxy = nx * ny;
     uint level = w[liquid_levelAt];
+    float h = real_of(w[liquid_cellSize]);
     float far = real_of(w[liquid_farValue]);
+    bool calm = w[liquid_calm] != 0u;
+    uint closed = w[liquid_walls];
     uint at_ = index_;
     uint i = at_ % (nx);
     at_ = at_ / (nx);
@@ -1181,6 +1240,10 @@ static void liquidgrid_k_distanceEdge(W_ w, FROZEN_ frozen, D_ d, uint index_) {
     if (edge) {
         frozen[c] = 1u;
         d[c] = word_of(num_min(num_abs(real_of(w[at])), far));
+    }
+    if ((calm && wet) && (liquidgrid_beside(closed, i, nx, 0u) || liquidgrid_beside(closed, j, ny, 2u) || liquidgrid_beside(closed, k, nz, 4u))) {
+        frozen[c] = 1u;
+        d[c] = word_of(num_min(real_of(d[c]), 0.5f * h));
     }
 }
 
@@ -3874,6 +3937,12 @@ kernel void advect(device uint *buffer0 [[buffer(0)]], device uint *buffer1 [[bu
 kernel void average(device uint *buffer0 [[buffer(0)]], device uint *buffer1 [[buffer(1)]], constant uint *words_ [[buffer(29)]], device uint *held_ [[buffer(30)]], uint index_ [[thread_position_in_grid]], uint total_ [[threads_per_grid]]) {
     if (words_[63] && held_[words_[63] - 1u]) return;
     liquidgrid_k_average(buffer0, buffer1, words_[0], words_[1], index_);
+}
+
+// kernel below: w=buffer level=buffer carried=buffer axis=whole
+kernel void below(device uint *buffer0 [[buffer(0)]], device uint *buffer1 [[buffer(1)]], device uint *buffer2 [[buffer(2)]], constant uint *words_ [[buffer(29)]], device uint *held_ [[buffer(30)]], uint index_ [[thread_position_in_grid]], uint total_ [[threads_per_grid]]) {
+    if (words_[63] && held_[words_[63] - 1u]) return;
+    liquidgrid_k_below(buffer0, buffer1, buffer2, words_[0], index_);
 }
 
 // kernel levelCarried: w=buffer carried=buffer

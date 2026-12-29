@@ -54,7 +54,6 @@ Relative square error against 4,096 samples with another seed, times 1,000, at 9
 
 ## Requests
 
-- `packages/film`: call `oidn.ready()` before the first frame, add `oidn.mark()` to the key of `--resume`, and start workers as new processes.
 - `packages/stamp`: a `denoise` option that calls `oidn.develop`.
 
 ## Language gaps

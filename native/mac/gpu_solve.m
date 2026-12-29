@@ -12,9 +12,17 @@ enum { SLOTS = 64, HELD = SLOTS - 1, HELD_WORDS = 4096, WORDS_AT = 29, HELD_AT =
 static const char liquid_source[] = {
 #embed "shaders/solve_liquid.metal"
     , 0};
+static const char surface_source[] = {
+#embed "shaders/solve_surface.metal"
+    , 0};
+static const char burst_source[] = {
+#embed "shaders/solve_burst.metal"
+    , 0};
 
 static const char *source_of(const char *library) {
     if (!strcmp(library, "liquid")) return liquid_source;
+    if (!strcmp(library, "surface")) return surface_source;
+    if (!strcmp(library, "burst")) return burst_source;
     return NULL;
 }
 

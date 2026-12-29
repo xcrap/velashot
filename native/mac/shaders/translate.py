@@ -249,6 +249,14 @@ class Parser:
             e = self.expr()
             self.take(')')
             e = ('paren', e, line)
+        elif word == '[':
+            items = []
+            while not self.at(']'):
+                items.append(self.expr())
+                if self.at(','):
+                    self.take()
+            self.take(']')
+            e = ('list', items, line)
         elif kind == 'name' and word in ('mut', 'move'):
             return self.postfix()
         elif kind == 'name':

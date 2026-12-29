@@ -39,12 +39,17 @@ class Loop:
     change   replacements in the Metal text, each of which must fit exactly once
     more     arguments for those replacements, as 'name=kind'
     drop     local numbers that the kernel has no use for: nothing sets them
+    own      temps that every thread has for itself, as 'name=words'
+    inside   replacements in functions that the loop calls: {'module.function': [...]}
     """
-    def __init__(self, source, loop=0, deep=1, temps='', given=None, reduce=None, pushes=None, change=(), more='', drop=''):
+    def __init__(self, source, loop=0, deep=1, temps='', given=None, reduce=None, pushes=None, change=(), more='', drop='', own='', inside=None):
         self.module, self.function = source.split('.')
         self.loop, self.deep, self.temps = loop, deep, temps.split()
         self.given, self.reduce, self.pushes = given or {}, reduce or {}, pushes or {}
         self.change, self.more, self.drop = change, more.split(), set(drop.split())
+        self.own = dict(o.split('=') for o in own.split())
+        self.temps += self.own
+        self.inside = inside or {}
 
 
 def name(n):
@@ -82,6 +87,12 @@ class Solve(Translator):
         if e[0] == 'call' and e[1][:2] == ('name', 'vector'):
             return 'u64[]'
         return super().type_of(mod, env, e)
+
+    # A vector that a function fills is something of ours with solve_push and solve_clear.
+    def call(self, key, env, e):
+        if e[1][:2] in (('name', 'push'), ('name', 'clear')) and not self.resolve(key[0], e[1]):
+            return f'solve_{e[1][1]}({", ".join(self.text(key, env, a) for a in e[2])})'
+        return super().call(key, env, e)
 
     # Every array here is plain words.
     def element(self, key, env, e):
@@ -295,14 +306,14 @@ class Solve(Translator):
         self.module(spec.module)['fns'][f'k_{kernel}'] = {'params': params, 'ret': None, 'body': text, 'line': 0}
         listed = []
         for p, t, _ in params:
-            if p in ('index_', 'total_') or p.startswith('push_'):
+            if p in ('index_', 'total_') or p.startswith('push_') or p in spec.own:
                 continue
             kind = 'buffer' if self.full(spec.module, t).endswith('[]') else 'real' if t == 'f64' else 'flag' if t == 'bool' else 'whole'
             listed.append((p, ('held-' if p in spec.given else '') + kind))
         return listed, [p for p, _, _ in params]
 
 
-def wrapper(kernel, call, listed, order, extra):
+def wrapper(kernel, call, listed, order, extra, own={}):
     """The kernel around a function. `order` names its parameters."""
     binds, args, buffers, words = [], {}, 0, 0
     for p, kind in listed:
@@ -316,11 +327,12 @@ def wrapper(kernel, call, listed, order, extra):
         if kind.startswith('held-'):
             w = f'held_[{w}]'
         args[p] = f'real_of({w})' if kind.endswith('real') else f'{w} != 0u' if kind.endswith('flag') else w
-    args |= {'index_': 'index_', 'total_': 'total_', 'held_': 'held_', **extra}
+    args |= {'index_': 'index_', 'total_': 'total_', 'held_': 'held_', **extra, **{n: f'own_{n}' for n in own}}
     out = [f'// kernel {kernel}: ' + ' '.join(f'{p}={k}' for p, k in listed)]
     top = binds + ['constant uint *words_ [[buffer(29)]]', 'device uint *held_ [[buffer(30)]]', 'uint index_ [[thread_position_in_grid]]', 'uint total_ [[threads_per_grid]]']
     out.append(f'kernel void {kernel}({", ".join(top)}) {{')
     out.append('    if (words_[63] && held_[words_[63] - 1u]) return;')
+    out += [f'    uint own_{n}[{size}];' for n, size in own.items()]
     out.append(f'    {call}({", ".join(args[p] for p in order)});')
     out.append('}')
     return '\n'.join(out)
@@ -356,10 +368,11 @@ def build(library, loops, root, here):
     kernels = []
     for kernel, spec in loops.items():
         key = (spec.module, f'k_{kernel}')
-        for old, new in spec.change:
-            if texts[key].count(old) != 1:
-                raise SystemExit(f'{kernel}: {old!r} is there {texts[key].count(old)} times')
-            texts[key] = texts[key].replace(old, new)
+        for where, changes in [(key, spec.change)] + [(tuple(n.split('.')), c) for n, c in spec.inside.items()]:
+            for old, new in changes:
+                if texts[where].count(old) != 1:
+                    raise SystemExit(f'{kernel}: {old!r} is there {texts[where].count(old)} times')
+                texts[where] = texts[where].replace(old, new)
         listed, order = made[kernel]
         # A replacement can leave a buffer without use.
         head, body = texts[key].split('{', 1)
@@ -372,7 +385,7 @@ def build(library, loops, root, here):
                 order.remove(p)
         texts[key] = head + '{' + body
         extra = {f'push_{n}': p for n, p in spec.pushes.items()}
-        kernels.append(wrapper(kernel, f'{spec.module}_k_{kernel}', listed, order, extra))
+        kernels.append(wrapper(kernel, f'{spec.module}_k_{kernel}', listed, order, extra, spec.own))
     # The kernels written by hand get the same wrapper.
     for m in HAND.finditer(core + '\n' + hand):
         kernel, args, fn = m[1], m[2].split(), m[4]
@@ -437,6 +450,7 @@ LIBRARIES = {
         # liquidgrid
         'advect': Loop('liquidgrid.advect', 0, 3, 'out'),
         'average': Loop('liquidgrid.average', 0, change=[('carried.len', 'carries')], more='carries=whole'),
+        'below': Loop('liquidgrid.below', 1, 3),
         'levelCarried': Loop('liquidgrid.surface', 7),
         'soak': Loop('liquidgrid.soak', 1, 3, 'before'),
         'distanceEdge': Loop('liquidgrid.distances', 0, 3, 'frozen d'),
@@ -494,6 +508,62 @@ LIBRARIES = {
         'seedsWanted': Loop('liquidsheet.maintain', 1, 3, 'counts', reduce={'added': 'count'}),
         'measure': Loop('liquidsolver.measure', 0, reduce={'wet': 'count', 'sum': 'sum'}),
         'fastest': Loop('liquidsolver.fastest', 0, reduce={'top': 'max'}),
+    },
+    'surface': {
+        # The neighbors of a particle are too many to keep, so the second loop finds them again.
+        'ellipsoids': Loop('fluidsurface.prepare', 2, 1, 'near h kernels', own='list=1 a=9 v=9', reduce={'far': 'max'}, inside={'fluidsurface.kernel': [
+            ('near.len / 4u - 1u', 'near[0] - 1u'),
+            ('for (uint n = 0u, n_end = others + 1u; n < n_end; n++) {\n            float w = real_of(near[n * 4u + 3u]) / sum;',
+             '''for (uint t = 0u; t < 27u; t++) for (uint one = fluid_first(h, x + int(t % 3u), y + int(t / 3u % 3u), z + int(t / 9u)); one != 0u; one = fluid_after(h, one, x + int(t % 3u), y + int(t / 3u % 3u), z + int(t / 9u))) {
+            float3 d = vec_sub(fluid_position(c, one - 1u), p);
+            float d2 = vec_dot(d, d);
+            if (!(d2 < far * far)) continue;
+            float q = sqrt(d2) / far;
+            float w = (1.0f - q * q * q) / sum;'''),
+            ('real_of(near[n * 4u])', 'd.x'), ('real_of(near[n * 4u + 1u])', 'd.y'), ('real_of(near[n * 4u + 2u])', 'd.z')]}),
+        'balls': Loop('fluidsurface.prepare', 3, 1, 'near kernels'),
+        'speeds': Loop('fluidsurface.prepare', 12, 1, 'near s'),
+        'splat': Loop('fluidsurface.prepare', 16, 1, 's', inside={'fluidsurface.splat': [
+            ('s[to] = word_of(real_of(s[to]) + weight * w)', 'coat_add(s, to, weight * w)'),
+            ('s[to] = word_of(real_of(s[to]) + w)', 'coat_add(s, to, w)'),
+            ('s[to + 1u] = word_of(real_of(s[to + 1u]) - w * rx)', 'coat_add(s, to + 1u, -w * rx)'),
+            ('s[to + 2u] = word_of(real_of(s[to + 2u]) - w * ry)', 'coat_add(s, to + 2u, -w * ry)'),
+            ('s[to + 3u] = word_of(real_of(s[to + 3u]) - w * rz)', 'coat_add(s, to + 3u, -w * rz)'),
+            ('s[to + 4u] = word_of(real_of(s[to + 4u]) + w * r)', 'coat_add(s, to + 4u, w * r)')]}),
+        'laplacian': Loop('fluidsurface.laplacian', 0, change=[('ring[k]', 'ring[k + listAt]')], more='listAt=whole'),
+        'finish': Loop('fluidsurface.finish', 0, 1, 'out', own='sums=40'),
+    },
+    'burst': {
+        # tracesmokebrick
+        'link': Loop('tracesmokebrick.link', 3, 3, change=[
+            ('uint near = ', 's = index_ / m;\n    uint near = '), ('uint at_ = index_;', 'uint at_ = index_ % m;'),
+            ('b > tracesmokebrick_NONE', 'b >= burst_none'), ('b - tracesmokebrick_NONE - 1u', 'b - burst_none')]),
+        'residual': Loop('tracesmokebrick.solve', 2),
+        'product': Loop('tracesmokebrick.solve', 5, reduce={'sum': 'sum'}),
+        'prolong': Loop('tracesmokebrick.cycle', 6, 2),
+        # tracesmokeburst
+        'rush': Loop('tracesmokeburst.rush', 0, reduce={'most': 'max'}),
+        'feed': Loop('tracesmokeburst.feed', 0),
+        'note': Loop('tracesmokeburst.note', 1, change=[
+            ('uint spare = a[tracesmokebrick_EXTRA] + tracesmokespray_OUTSIDE;', 'uint outside_[8] = {};\n    uint spare = burst_outside;'),
+            ('a[spare + q] = value;', 'outside_[q] = value;'),
+            ('cross(a, speed, rate, inside,', 'cross(Beside{a, outside_}, speed, rate, inside,'),
+            ('cross(a, speed, rate, spare,', 'cross(Beside{a, outside_}, speed, rate, spare,')]),
+        'transport': Loop('tracesmokeburst.transport', 0, 2, reduce={'water': 'sum', 'heat': 'sum'}, change=[
+            ('uint spare = e + tracesmokespray_AIR;', 'uint outside_[8] = {};\n    uint spare = e + tracesmokespray_AIR;'),
+            ('spare = e + tracesmokespray_OUTSIDE;', 'spare = burst_outside;'),
+            ('tracesmokeburst_edge(v, c,', 'tracesmokeburst_edge(outside_, c,'),
+            ('cross(v, real_of(', 'cross(Beside{v, outside_}, real_of('),
+            ('cross(v, tracesmokeburst_positive(', 'cross(Beside{v, outside_}, tracesmokeburst_positive(')]),
+        'momentum': Loop('tracesmokeburst.momentum', 0, 2),
+        'feedIn': Loop('tracesmokeburst.feedIn', 0, 2, reduce={'water': 'sum', 'heat': 'sum'}, change=[
+            ('t.volume - 1.0f', 't.volume - real_of(k[burst_rest])')]),
+        'curls': Loop('tracesmokeburst.vortices', 0),
+        'vortices': Loop('tracesmokeburst.vortices', 1),
+        'force': Loop('tracesmokeburst.force', 0),
+        'gather': Loop('tracesmokeburst.gather', 0, 2),
+        'projectFaces': Loop('tracesmokeburst.project', 0),
+        'projectSpeeds': Loop('tracesmokeburst.project', 3),
     },
 }
 
