@@ -1,0 +1,1630 @@
+// Pixel buffers in the shared Texture layout: sampling, arithmetic, filters,
+// resizing, mip levels, inpainting, drawing and byte encodings. Ports
+// Bloodshot's shading/texture: tex2d, tex2d_color, tex2d_filter, tex2d_inpaint
+// and the shapes of tex2d_gen, in doubles.
+//
+// One channel is upstream's Field2D, two its Slope2D and four its Color2D with
+// straight alpha. Upstream passes a wrap mode to every call. Here the texture
+// carries it in word 4, and results inherit it. UVs run from 0 to 1 with v down
+// the image and pixel centers at (x + 0.5) / width.
+//
+// Generators that need more than four maps return a sheet: the same layout
+// with more channels. Only texture.channel should read one.
+import color
+import host
+import num
+
+// Header words. Pixels start at `head`, row by row, channels interleaved.
+const width = 0
+const height = 1
+const channels = 2
+const space = 3
+const wrap = 4
+const levels = 5
+const head = 8
+
+const coordMax = 134217728.0
+const directSigma = 8.0
+const nan = 0x7FF8000000000000
+
+// In the order of the shared layout, not upstream's.
+enum Wrap { Repeat, Clamp, Mirror }
+
+// Sampling with Area reads as Bilinear. Only resize averages whole pixels.
+enum Filter { Nearest, Bilinear, Bicubic, Area }
+
+enum Op { Add, Sub, Mul, Min, Max }
+
+struct Rgba {
+    r: f64
+    g: f64
+    b: f64
+    a: f64
+}
+
+struct Pair {
+    x: f64
+    y: f64
+}
+
+// Two neighboring texels and the position between them.
+struct Tap {
+    a: u64
+    b: u64
+    t: f64
+}
+
+fn finite(x: f64) -> bool {
+    return (floatBits(x) & 0x7FF0000000000000) != 0x7FF0000000000000
+}
+
+fn finiteOr(x: f64, other: f64) -> f64 {
+    if finite(x) { return x }
+    return other
+}
+
+// NaN gives zero, as upstream's clamp01.
+fn unit(x: f64) -> f64 {
+    if !(x > 0.0) { return 0.0 }
+    if x > 1.0 { return 1.0 }
+    return x
+}
+
+// NaN gives the low end.
+fn limit(x: f64, lo: f64, hi: f64) -> f64 {
+    if !(x >= lo) { return lo }
+    if x > hi { return hi }
+    return x
+}
+
+fn smoothstep(e0: f64, e1: f64, x: f64) -> f64 {
+    span = e1 - e0
+    if !finite(span) || span == 0.0 {
+        if x >= e1 { return 1.0 }
+        return 0.0
+    }
+    t = unit((x - e0) / span)
+    return t * t * (3.0 - 2.0 * t)
+}
+
+// ---- Buffers, from tex2d.blood and tex2d_color.blood ----
+
+// Zeros, linear and repeating.
+fn make(w: u64, h: u64, count: u64) -> u64[] {
+    if count == 0 { fail("a texture needs at least one channel") }
+    if w > 65536 || h > 65536 { fail("a texture side must not exceed 65536 pixels") }
+    t = array(head + w * h * count)
+    t[width] = w
+    t[height] = h
+    t[channels] = count
+    return move t
+}
+
+// The same size and settings with other channels, all zero.
+fn like(t: u64[], count: u64) -> u64[] {
+    out = make(t[width], t[height], count)
+    out[space] = t[space]
+    out[wrap] = t[wrap]
+    return move out
+}
+
+fn fill(w: u64, h: u64, value: f64) -> u64[] {
+    t = make(w, h, 1)
+    v = floatBits(value)
+    for i in head..t.len { t[i] = v }
+    return move t
+}
+
+fn fillRgba(w: u64, h: u64, c: Rgba) -> u64[] {
+    t = make(w, h, 4)
+    for i in 0..w * h {
+        at = head + i * 4
+        t[at] = floatBits(c.r)
+        t[at + 1] = floatBits(c.g)
+        t[at + 2] = floatBits(c.b)
+        t[at + 3] = floatBits(c.a)
+    }
+    return move t
+}
+
+// Level zero of a texture without its mip levels.
+fn copy(t: u64[]) -> u64[] {
+    out = like(t, t[channels])
+    for i in head..out.len { out[i] = t[i] }
+    return move out
+}
+
+fn count(t: u64[]) -> u64 {
+    return t[width] * t[height]
+}
+
+// Zero outside the image.
+fn get(t: u64[], x: u64, y: u64, c: u64) -> f64 {
+    if x >= t[width] || y >= t[height] || c >= t[channels] { return 0.0 }
+    return fromBits(t[head + (y * t[width] + x) * t[channels] + c])
+}
+
+// Nothing happens outside the image.
+fn set(mut t: u64[], x: u64, y: u64, c: u64, value: f64) {
+    if x < t[width] && y < t[height] && c < t[channels] { t[head + (y * t[width] + x) * t[channels] + c] = floatBits(value) }
+}
+
+// One pixel as color. One channel is gray, and textures with fewer than four
+// are opaque.
+fn pixel(t: u64[], at: u64) -> Rgba {
+    n = t[channels]
+    r = fromBits(t[at])
+    if n == 1 { return Rgba(r, r, r, 1.0) }
+    g = fromBits(t[at + 1])
+    if n == 2 { return Rgba(r, g, 0.0, 1.0) }
+    b = fromBits(t[at + 2])
+    if n == 3 { return Rgba(r, g, b, 1.0) }
+    return Rgba(r, g, b, fromBits(t[at + 3]))
+}
+
+fn getRgba(t: u64[], x: u64, y: u64) -> Rgba {
+    if x >= t[width] || y >= t[height] { return Rgba(0.0, 0.0, 0.0, 0.0) }
+    return pixel(t, head + (y * t[width] + x) * t[channels])
+}
+
+fn setRgba(mut t: u64[], x: u64, y: u64, c: Rgba) {
+    if t[channels] != 4 { fail("texture.setRgba needs four channels") }
+    if x < t[width] && y < t[height] {
+        at = head + (y * t[width] + x) * 4
+        t[at] = floatBits(c.r)
+        t[at + 1] = floatBits(c.g)
+        t[at + 2] = floatBits(c.b)
+        t[at + 3] = floatBits(c.a)
+    }
+}
+
+// ---- Baking a function of the pixel ----
+
+fn rowsOf(data: u64[], kernel: scoped fn(u64[], u64, u64) -> f64, w: u64, first: u64, stop: u64, mut out: u64[], from: u64) {
+    at = from
+    for y in first..stop {
+        for x in 0..w {
+            out[at] = floatBits(kernel(data, x, y))
+            at = at + 1
+        }
+    }
+}
+
+fn rowsOfRgba(data: u64[], kernel: scoped fn(u64[], u64, u64) -> Rgba, w: u64, first: u64, stop: u64, mut out: u64[], from: u64) {
+    at = from
+    for y in first..stop {
+        for x in 0..w {
+            c = kernel(data, x, y)
+            out[at] = floatBits(c.r)
+            out[at + 1] = floatBits(c.g)
+            out[at + 2] = floatBits(c.b)
+            out[at + 3] = floatBits(c.a)
+            at = at + 4
+        }
+    }
+}
+
+fn save(path: string, words: u64[]) {
+    raw = heap(words.len * 8)
+    for i in 0..words.len {
+        x = words[i]
+        for j in 0..8 { raw[i * 8 + j] = x >> j * 8 & 255 }
+    }
+    host.write(path, raw)
+}
+
+fn restore(path: string, mut words: u64[], from: u64) {
+    raw = host.read(path)
+    for i in 0..raw.len / 8 {
+        x = 0
+        for j in 0..8 { x = x | raw[i * 8 + j] << j * 8 }
+        words[from + i] = x
+    }
+}
+
+// How many processes to use for n pixels in h rows. Small images stay in one.
+fn split(n: u64, h: u64, workers: u64) -> u64 {
+    if n < 4096 || h <= 1 || workers <= 1 { return 1 }
+    if workers > h { return h }
+    return workers
+}
+
+// Fill one channel from kernel(data, x, y). More than one worker forks that
+// many processes and gives the same bits.
+fn bake(data: u64[], w: u64, h: u64, kernel: scoped fn(u64[], u64, u64) -> f64, workers: u64) -> u64[] {
+    out = make(w, h, 1)
+    k = split(w * h, h, workers)
+    if k == 1 { rowsOf(data, kernel, w, 0, h, mut out, head) } else {
+        name = "/tmp/velashot-texture-" + text(host.process()) + "-"
+        pids = array(k)
+        for i in 0..k {
+            first = h * i / k
+            stop = h * (i + 1) / k
+            pid = host.fork()
+            if pid == 0 {
+                part = array((stop - first) * w)
+                rowsOf(data, kernel, w, first, stop, mut part, 0)
+                save(name + text(i), part)
+                host.exit(0)
+            }
+            pids[i] = u64(pid)
+        }
+        gather(name, pids, mut out, h, w)
+    }
+    return move out
+}
+
+fn bakeRgba(data: u64[], w: u64, h: u64, kernel: scoped fn(u64[], u64, u64) -> Rgba, workers: u64) -> u64[] {
+    out = make(w, h, 4)
+    k = split(w * h, h, workers)
+    if k == 1 { rowsOfRgba(data, kernel, w, 0, h, mut out, head) } else {
+        name = "/tmp/velashot-texture-" + text(host.process()) + "-"
+        pids = array(k)
+        for i in 0..k {
+            first = h * i / k
+            stop = h * (i + 1) / k
+            pid = host.fork()
+            if pid == 0 {
+                part = array((stop - first) * w * 4)
+                rowsOfRgba(data, kernel, w, first, stop, mut part, 0)
+                save(name + text(i), part)
+                host.exit(0)
+            }
+            pids[i] = u64(pid)
+        }
+        gather(name, pids, mut out, h, w * 4)
+    }
+    return move out
+}
+
+// Fill a sheet of n channels a row at a time. The kernel gets the data, the row,
+// `spare` words of scratch, and writes w * n words to out from the given index.
+fn bakeRows(data: u64[], w: u64, h: u64, n: u64, spare: u64, kernel: scoped fn(u64[], u64, mut u64[], mut u64[], u64), workers: u64) -> u64[] {
+    out = make(w, h, n)
+    k = split(w * h, h, workers)
+    if k == 1 {
+        scratch = array(spare)
+        for y in 0..h { kernel(data, y, mut scratch, mut out, head + y * w * n) }
+    } else {
+        name = "/tmp/velashot-texture-" + text(host.process()) + "-"
+        pids = array(k)
+        for i in 0..k {
+            first = h * i / k
+            stop = h * (i + 1) / k
+            pid = host.fork()
+            if pid == 0 {
+                scratch = array(spare)
+                part = array((stop - first) * w * n)
+                for y in first..stop { kernel(data, y, mut scratch, mut part, (y - first) * w * n) }
+                save(name + text(i), part)
+                host.exit(0)
+            }
+            pids[i] = u64(pid)
+        }
+        gather(name, pids, mut out, h, w * n)
+    }
+    return move out
+}
+
+// Wait for the workers and collect their rows of `stride` words.
+fn gather(name: string, pids: u64[], mut out: u64[], h: u64, stride: u64) {
+    good = true
+    for i in 0..pids.len {
+        if !host.wait(i64(pids[i])) { good = false }
+    }
+    for i in 0..pids.len {
+        if good { restore(name + text(i), mut out, head + h * i / pids.len * stride) }
+        host.remove(name + text(i))
+    }
+    if !good { fail("a texture worker failed") }
+}
+
+// ---- Sampling, from tex2d.blood ----
+
+fn wrapIndex(i: i64, n: u64, mode: u64) -> u64 {
+    if n <= 1 { return 0 }
+    size = i64(n)
+    if mode == 0 {
+        if i >= 0 && i < size { return u64(i) }
+        r = i % size
+        if r < 0 { return u64(r + size) }
+        return u64(r)
+    }
+    if mode == 1 {
+        if i <= 0 { return 0 }
+        if i >= size { return n - 1 }
+        return u64(i)
+    }
+    p = size * 2
+    r = i % p
+    if r < 0 { r = r + p }
+    if r >= size { return u64(p - 1 - r) }
+    return u64(r)
+}
+
+fn safeCoord(x: f64) -> f64 {
+    if !finite(x) { return 0.0 }
+    if x > coordMax { return coordMax }
+    if x < -coordMax { return -coordMax }
+    return x
+}
+
+// The two texels around a normalized coordinate.
+fn tap(u: f64, n: u64, mode: u64) -> Tap {
+    f = safeCoord(safeCoord(u) * f64(n) - 0.5)
+    whole = num.floor(f)
+    i = i64(whole)
+    return Tap(wrapIndex(i, n, mode), wrapIndex(i + 1, n, mode), f - whole)
+}
+
+fn nearestIndex(u: f64, n: u64, mode: u64) -> u64 {
+    return wrapIndex(i64(num.floor(safeCoord(safeCoord(u) * f64(n)))), n, mode)
+}
+
+// Catmull-Rom weight of tap k from 0 to 3 at offset t.
+fn cubic(k: u64, t: f64) -> f64 {
+    t2 = t * t
+    t3 = t2 * t
+    if k == 0 { return -0.5 * t + t2 - 0.5 * t3 }
+    if k == 1 { return 1.0 - 2.5 * t2 + 1.5 * t3 }
+    if k == 2 { return 0.5 * t + 2.0 * t2 - 1.5 * t3 }
+    return -0.5 * t2 + 0.5 * t3
+}
+
+// One channel at (u, v) from level `base` words into the buffer, w by h.
+fn sampleAt(t: u64[], base: u64, w: u64, h: u64, u: f64, v: f64, c: u64, filter: Filter) -> f64 {
+    if w == 0 || h == 0 { return 0.0 }
+    n = t[channels]
+    mode = t[wrap]
+    if filter == Filter.Nearest { return fromBits(t[base + (nearestIndex(v, h, mode) * w + nearestIndex(u, w, mode)) * n + c]) }
+    if filter == Filter.Bicubic {
+        fx = safeCoord(safeCoord(u) * f64(w) - 0.5)
+        fy = safeCoord(safeCoord(v) * f64(h) - 0.5)
+        x0 = num.floor(fx)
+        y0 = num.floor(fy)
+        sum = 0.0
+        for j in 0..4 {
+            row = base + wrapIndex(i64(y0) + i64(j) - 1, h, mode) * w * n + c
+            line = 0.0
+            for i in 0..4 { line = line + fromBits(t[row + wrapIndex(i64(x0) + i64(i) - 1, w, mode) * n]) * cubic(i, fx - x0) }
+            sum = sum + line * cubic(j, fy - y0)
+        }
+        return sum
+    }
+    x = tap(u, w, mode)
+    y = tap(v, h, mode)
+    row0 = base + y.a * w * n + c
+    row1 = base + y.b * w * n + c
+    p = fromBits(t[row0 + x.a * n])
+    q = fromBits(t[row1 + x.a * n])
+    p = p + (fromBits(t[row0 + x.b * n]) - p) * x.t
+    q = q + (fromBits(t[row1 + x.b * n]) - q) * x.t
+    return p + (q - p) * y.t
+}
+
+fn sample(t: u64[], u: f64, v: f64, c: u64, filter: Filter) -> f64 {
+    if c >= t[channels] { return 0.0 }
+    return sampleAt(t, head, t[width], t[height], u, v, c, filter)
+}
+
+fn mixRgba(a: Rgba, b: Rgba, u: f64) -> Rgba {
+    return Rgba(a.r + (b.r - a.r) * u, a.g + (b.g - a.g) * u, a.b + (b.b - a.b) * u, a.a + (b.a - a.a) * u)
+}
+
+fn sampleRgbaAt(t: u64[], base: u64, w: u64, h: u64, u: f64, v: f64, filter: Filter) -> Rgba {
+    if w == 0 || h == 0 { return Rgba(0.0, 0.0, 0.0, 0.0) }
+    n = t[channels]
+    mode = t[wrap]
+    if filter == Filter.Nearest { return pixel(t, base + (nearestIndex(v, h, mode) * w + nearestIndex(u, w, mode)) * n) }
+    if filter == Filter.Bicubic {
+        r = sampleAt(t, base, w, h, u, v, 0, filter)
+        if n == 1 { return Rgba(r, r, r, 1.0) }
+        g = sampleAt(t, base, w, h, u, v, 1, filter)
+        if n == 2 { return Rgba(r, g, 0.0, 1.0) }
+        b = sampleAt(t, base, w, h, u, v, 2, filter)
+        if n == 3 { return Rgba(r, g, b, 1.0) }
+        return Rgba(r, g, b, sampleAt(t, base, w, h, u, v, 3, filter))
+    }
+    x = tap(u, w, mode)
+    y = tap(v, h, mode)
+    row0 = base + y.a * w * n
+    row1 = base + y.b * w * n
+    p = mixRgba(pixel(t, row0 + x.a * n), pixel(t, row0 + x.b * n), x.t)
+    q = mixRgba(pixel(t, row1 + x.a * n), pixel(t, row1 + x.b * n), x.t)
+    return mixRgba(p, q, y.t)
+}
+
+fn sampleRgba(t: u64[], u: f64, v: f64, filter: Filter) -> Rgba {
+    return sampleRgbaAt(t, head, t[width], t[height], u, v, filter)
+}
+
+// Read t at the UVs held by two one-channel maps of the same size.
+fn remapUv(t: u64[], us: u64[], vs: u64[], filter: Filter) -> u64[] {
+    same(us, vs)
+    n = t[channels]
+    out = make(us[width], us[height], n)
+    out[space] = t[space]
+    out[wrap] = t[wrap]
+    for i in 0..count(us) {
+        u = fromBits(us[head + i * us[channels]])
+        v = fromBits(vs[head + i * vs[channels]])
+        for c in 0..n { out[head + i * n + c] = floatBits(sample(t, u, v, c, filter)) }
+    }
+    return move out
+}
+
+// ---- Mip levels ----
+// Upstream leaves these to Metal's generateMipmaps. A texture with levels has
+// their count in word 5 and stores each smaller level after the one before.
+// Level zero is unchanged, so every other function still reads it.
+
+fn half(n: u64, level: u64) -> u64 {
+    m = n >> level
+    if m == 0 { return 1 }
+    return m
+}
+
+// Average down to a single pixel. Normals shorten where they disagree, which a
+// shader can turn into roughness.
+fn mips(t: u64[]) -> u64[] {
+    n = t[channels]
+    if count(t) == 0 { return copy(t) }
+    depth = 1
+    total = count(t)
+    while half(t[width], depth - 1) > 1 || half(t[height], depth - 1) > 1 {
+        total = total + half(t[width], depth) * half(t[height], depth)
+        depth = depth + 1
+    }
+    out = array(head + total * n)
+    for i in 0..head { out[i] = t[i] }
+    out[levels] = depth
+    for i in head..head + count(t) * n { out[i] = t[i] }
+    from = head
+    to = head + count(t) * n
+    for level in 1..depth {
+        sw = half(t[width], level - 1)
+        sh = half(t[height], level - 1)
+        fine = make(sw, sh, n)
+        fine[wrap] = t[wrap]
+        for i in 0..sw * sh * n { fine[head + i] = out[from + i] }
+        small = resize(fine, half(sw, 1), half(sh, 1), Filter.Area)
+        for i in 0..small.len - head { out[to + i] = small[head + i] }
+        from = to
+        to = to + small.len - head
+    }
+    return move out
+}
+
+// Where one level starts, in words.
+fn levelBase(t: u64[], level: u64) -> u64 {
+    at = head
+    for i in 0..level { at = at + half(t[width], i) * half(t[height], i) * t[channels] }
+    return at
+}
+
+// The level whose texels match a footprint given in UV units.
+fn levelFor(t: u64[], du: f64, dv: f64) -> f64 {
+    size = num.max(num.abs(du) * f64(t[width]), num.abs(dv) * f64(t[height]))
+    if !(size > 1.0) || !finite(size) { return 0.0 }
+    return num.log2(size)
+}
+
+// Bilinear in two levels and linear between them.
+fn sampleLevel(t: u64[], u: f64, v: f64, c: u64, level: f64) -> f64 {
+    if t[levels] < 2 || !(level > 0.0) { return sample(t, u, v, c, Filter.Bilinear) }
+    if c >= t[channels] { return 0.0 }
+    k = num.min(level, f64(t[levels] - 1))
+    i = u64(k)
+    a = sampleAt(t, levelBase(t, i), half(t[width], i), half(t[height], i), u, v, c, Filter.Bilinear)
+    if k == f64(i) { return a }
+    b = sampleAt(t, levelBase(t, i + 1), half(t[width], i + 1), half(t[height], i + 1), u, v, c, Filter.Bilinear)
+    return a + (b - a) * (k - f64(i))
+}
+
+fn sampleRgbaLevel(t: u64[], u: f64, v: f64, level: f64) -> Rgba {
+    if t[levels] < 2 || !(level > 0.0) { return sampleRgba(t, u, v, Filter.Bilinear) }
+    k = num.min(level, f64(t[levels] - 1))
+    i = u64(k)
+    a = sampleRgbaAt(t, levelBase(t, i), half(t[width], i), half(t[height], i), u, v, Filter.Bilinear)
+    if k == f64(i) { return a }
+    b = sampleRgbaAt(t, levelBase(t, i + 1), half(t[width], i + 1), half(t[height], i + 1), u, v, Filter.Bilinear)
+    return mixRgba(a, b, k - f64(i))
+}
+
+// ---- Arithmetic on every channel, from tex2d.blood and tex2d_color.blood ----
+
+// Two textures of one size. The channel count may differ.
+fn same(a: u64[], b: u64[]) {
+    if a[width] != b[width] || a[height] != b[height] { fail("the textures differ in size") }
+}
+
+fn matching(a: u64[], b: u64[]) {
+    same(a, b)
+    if a[channels] != b[channels] { fail("the textures differ in channels") }
+}
+
+fn combine(a: u64[], b: u64[], op: Op) -> u64[] {
+    matching(a, b)
+    out = like(a, a[channels])
+    for i in head..out.len {
+        x = fromBits(a[i])
+        y = fromBits(b[i])
+        z = x
+        match op {
+            Add { z = x + y }
+            Sub { z = x - y }
+            Mul { z = x * y }
+            Min { if !(x < y) { z = y } }
+            Max { if !(x > y) { z = y } }
+        }
+        out[i] = floatBits(z)
+    }
+    return move out
+}
+
+fn add(a: u64[], b: u64[]) -> u64[] {
+    return combine(a, b, Op.Add)
+}
+
+fn sub(a: u64[], b: u64[]) -> u64[] {
+    return combine(a, b, Op.Sub)
+}
+
+fn mul(a: u64[], b: u64[]) -> u64[] {
+    return combine(a, b, Op.Mul)
+}
+
+fn least(a: u64[], b: u64[]) -> u64[] {
+    return combine(a, b, Op.Min)
+}
+
+fn most(a: u64[], b: u64[]) -> u64[] {
+    return combine(a, b, Op.Max)
+}
+
+// Zero where the divisor is within eps of zero or a value is not finite.
+fn divSafe(a: u64[], b: u64[], eps: f64) -> u64[] {
+    matching(a, b)
+    out = like(a, a[channels])
+    tolerance = num.max(eps, 0.0)
+    for i in head..out.len {
+        x = fromBits(a[i])
+        y = fromBits(b[i])
+        if finite(x) && finite(y) && num.abs(y) > tolerance { out[i] = floatBits(x / y) }
+    }
+    return move out
+}
+
+// a * k + b
+fn fma(a: u64[], k: f64, b: f64) -> u64[] {
+    out = like(a, a[channels])
+    for i in head..out.len { out[i] = floatBits(fromBits(a[i]) * k + b) }
+    return move out
+}
+
+fn scale(a: u64[], k: f64) -> u64[] {
+    return fma(a, k, 0.0)
+}
+
+fn bias(a: u64[], b: f64) -> u64[] {
+    return fma(a, 1.0, b)
+}
+
+fn invert(a: u64[]) -> u64[] {
+    return fma(a, -1.0, 1.0)
+}
+
+fn lerp(a: u64[], b: u64[], t: f64) -> u64[] {
+    matching(a, b)
+    out = like(a, a[channels])
+    for i in head..out.len {
+        x = fromBits(a[i])
+        out[i] = floatBits(x + (fromBits(b[i]) - x) * t)
+    }
+    return move out
+}
+
+// Mix with the first channel of t.
+fn lerpField(a: u64[], b: u64[], t: u64[]) -> u64[] {
+    matching(a, b)
+    same(a, t)
+    n = a[channels]
+    out = like(a, n)
+    for i in 0..count(a) {
+        k = fromBits(t[head + i * t[channels]])
+        for c in 0..n {
+            at = head + i * n + c
+            x = fromBits(a[at])
+            out[at] = floatBits(x + (fromBits(b[at]) - x) * k)
+        }
+    }
+    return move out
+}
+
+fn clampTo(a: u64[], lo: f64, hi: f64) -> u64[] {
+    out = like(a, a[channels])
+    for i in head..out.len { out[i] = floatBits(limit(fromBits(a[i]), lo, hi)) }
+    return move out
+}
+
+fn smooth(a: u64[], edge0: f64, edge1: f64) -> u64[] {
+    out = like(a, a[channels])
+    for i in head..out.len { out[i] = floatBits(smoothstep(edge0, edge1, fromBits(a[i]))) }
+    return move out
+}
+
+// Negative and NaN bases count as zero.
+fn pow(a: u64[], exponent: f64) -> u64[] {
+    out = like(a, a[channels])
+    e = finiteOr(exponent, 1.0)
+    for i in head..out.len {
+        x = fromBits(a[i])
+        if !(x > 0.0) { x = 0.0 }
+        out[i] = floatBits(num.pow(x, e))
+    }
+    return move out
+}
+
+// The input saturates at 88 either side of zero.
+fn exp(a: u64[]) -> u64[] {
+    out = like(a, a[channels])
+    for i in head..out.len {
+        x = fromBits(a[i])
+        if x > 88.0 { x = 88.0 }
+        if x >= -88.0 { out[i] = floatBits(num.exp(x)) }
+    }
+    return move out
+}
+
+fn abs(a: u64[]) -> u64[] {
+    out = like(a, a[channels])
+    for i in head..out.len { out[i] = a[i] & 0x7FFFFFFFFFFFFFFF }
+    return move out
+}
+
+fn mean(t: u64[], c: u64) -> f64 {
+    n = count(t)
+    if n == 0 { return 0.0 }
+    sum = 0.0
+    for i in 0..n { sum = sum + fromBits(t[head + i * t[channels] + c]) }
+    return sum / f64(n)
+}
+
+// One channel on its own. A channel that is not there gives zeros.
+fn channel(t: u64[], c: u64) -> u64[] {
+    out = like(t, 1)
+    if c < t[channels] {
+        for i in 0..count(t) { out[head + i] = t[head + i * t[channels] + c] }
+    }
+    return move out
+}
+
+// Neighboring channels, such as the two slopes of a sheet.
+fn part(t: u64[], first: u64, n: u64) -> u64[] {
+    if first + n > t[channels] { fail("the texture has too few channels") }
+    out = like(t, n)
+    for i in 0..count(t) {
+        for c in 0..n { out[head + i * n + c] = t[head + i * t[channels] + first + c] }
+    }
+    return move out
+}
+
+// Rec.709 luminance.
+fn luma(t: u64[]) -> u64[] {
+    out = like(t, 1)
+    for i in 0..count(t) {
+        p = pixel(t, head + i * t[channels])
+        out[head + i] = floatBits(0.2126 * p.r + 0.7152 * p.g + 0.0722 * p.b)
+    }
+    return move out
+}
+
+// Four one-channel planes as one color texture.
+fn fromPlanes(r: u64[], g: u64[], b: u64[], a: u64[]) -> u64[] {
+    same(r, g)
+    same(r, b)
+    same(r, a)
+    out = like(r, 4)
+    for i in 0..count(r) {
+        at = head + i * 4
+        out[at] = r[head + i * r[channels]]
+        out[at + 1] = g[head + i * g[channels]]
+        out[at + 2] = b[head + i * b[channels]]
+        out[at + 3] = a[head + i * a[channels]]
+    }
+    return move out
+}
+
+// ---- Resizing, from tex2d_filter.blood ----
+
+// Average whole and partial pixels along x or along y.
+fn areaAlong(t: u64[], to: u64, alongX: bool) -> u64[] {
+    n = t[channels]
+    from = t[height]
+    w = t[width]
+    h = to
+    if alongX {
+        from = t[width]
+        w = to
+        h = t[height]
+    }
+    out = make(w, h, n)
+    out[space] = t[space]
+    out[wrap] = t[wrap]
+    ratio = f64(from) / f64(to)
+    inverse = f64(to) / f64(from)
+    for d in 0..to {
+        s0 = f64(d) * ratio
+        s1 = f64(d + 1) * ratio
+        for k in u64(s0)..u64(num.ceil(s1)) {
+            part = (num.min(f64(k + 1), s1) - num.max(f64(k), s0)) * inverse
+            if part > 0.0 {
+                s = wrapIndex(i64(k), from, t[wrap])
+                if alongX {
+                    for y in 0..h {
+                        a = head + (y * t[width] + s) * n
+                        b = head + (y * w + d) * n
+                        for c in 0..n { out[b + c] = floatBits(fromBits(out[b + c]) + fromBits(t[a + c]) * part) }
+                    }
+                } else {
+                    a = head + s * w * n
+                    b = head + d * w * n
+                    for i in 0..w * n { out[b + i] = floatBits(fromBits(out[b + i]) + fromBits(t[a + i]) * part) }
+                }
+            }
+        }
+    }
+    return move out
+}
+
+fn resize(t: u64[], w: u64, h: u64, filter: Filter) -> u64[] {
+    n = t[channels]
+    if w == t[width] && h == t[height] { return copy(t) }
+    if filter == Filter.Area && count(t) > 0 && w > 0 && h > 0 {
+        if w == t[width] { return areaAlong(t, h, false) }
+        across = areaAlong(t, w, true)
+        if h == t[height] { return move across }
+        return areaAlong(across, h, false)
+    }
+    out = make(w, h, n)
+    out[space] = t[space]
+    out[wrap] = t[wrap]
+    at = head
+    for y in 0..h {
+        v = (f64(y) + 0.5) / f64(h)
+        for x in 0..w {
+            u = (f64(x) + 0.5) / f64(w)
+            for c in 0..n {
+                out[at] = floatBits(sample(t, u, v, c, filter))
+                at = at + 1
+            }
+        }
+    }
+    return move out
+}
+
+// ---- Gaussian blur ----
+
+// Half of a kernel that sums to one: the center, then each distance.
+fn gaussHalf(sigma: f64) -> u64[] {
+    r = u64(num.max(1.0, num.ceil(3.0 * sigma)))
+    out = array(r + 1)
+    k = 0.5 / (sigma * sigma)
+    sum = 1.0
+    for i in 0..r + 1 {
+        w = num.exp(0.0 - f64(i * i) * k)
+        out[i] = floatBits(w)
+        if i > 0 { sum = sum + 2.0 * w }
+    }
+    for i in 0..r + 1 { out[i] = floatBits(fromBits(out[i]) / sum) }
+    return move out
+}
+
+fn blurAlong(t: u64[], sigma: f64, alongX: bool) -> u64[] {
+    n = t[channels]
+    w = t[width]
+    h = t[height]
+    size = h
+    if alongX { size = w }
+    if size <= 1 || !(sigma > 0.0) || !finite(sigma) { return copy(t) }
+    half = gaussHalf(sigma)
+    out = like(t, n)
+    center = fromBits(half[0])
+    for i in head..out.len { out[i] = floatBits(fromBits(t[i]) * center) }
+    for i in 0..size {
+        for k in 1..half.len {
+            part = fromBits(half[k])
+            lo = wrapIndex(i64(i) - i64(k), size, t[wrap])
+            hi = wrapIndex(i64(i + k), size, t[wrap])
+            if alongX {
+                for y in 0..h {
+                    row = head + y * w * n
+                    for c in 0..n {
+                        at = row + i * n + c
+                        out[at] = floatBits(fromBits(out[at]) + (fromBits(t[row + lo * n + c]) + fromBits(t[row + hi * n + c])) * part)
+                    }
+                }
+            } else {
+                to = head + i * w * n
+                a = head + lo * w * n
+                b = head + hi * w * n
+                for j in 0..w * n { out[to + j] = floatBits(fromBits(out[to + j]) + (fromBits(t[a + j]) + fromBits(t[b + j])) * part) }
+            }
+        }
+    }
+    return move out
+}
+
+// Sigma is in pixels. Up to 8 the kernel is exact. Wider blurs average the
+// image down first, blur it and scale it back up, less the variance that the
+// two resizes add.
+fn blurGaussian(t: u64[], sigma: f64) -> u64[] {
+    w = t[width]
+    h = t[height]
+    if count(t) == 0 || !(sigma > 0.0) || !finite(sigma) { return copy(t) }
+    if sigma <= directSigma || (w == 1 && h == 1) {
+        across = blurAlong(t, sigma, true)
+        return blurAlong(across, sigma, false)
+    }
+    cw = w
+    ch = h
+    more = true
+    current = vector(t.len)
+    for i in 0..head + count(t) * t[channels] { push(mut current, t[i]) }
+    while more {
+        needX = cw > 1 && sigma / (f64(w) / f64(cw)) > directSigma
+        needY = ch > 1 && sigma / (f64(h) / f64(ch)) > directSigma
+        more = needX || needY
+        if more {
+            if needX { cw = cw / 2 }
+            if needY { ch = ch / 2 }
+            fine = array(current.len)
+            for i in 0..current.len { fine[i] = current[i] }
+            small = resize(fine, cw, ch, Filter.Area)
+            clear(mut current)
+            for word in small { push(mut current, word) }
+        }
+    }
+    small = array(current.len)
+    for i in 0..current.len { small[i] = current[i] }
+    sx = f64(w) / f64(cw)
+    sy = f64(h) / f64(ch)
+    vx = sigma * sigma - (sx * sx - 1.0) / 12.0 - sx * sx / 6.0
+    vy = sigma * sigma - (sy * sy - 1.0) / 12.0 - sy * sy / 6.0
+    sigmaX = 0.0
+    if cw > 1 && vx > 0.0 { sigmaX = sqrt(vx) / sx }
+    sigmaY = 0.0
+    if ch > 1 && vy > 0.0 { sigmaY = sqrt(vy) / sy }
+    across = blurAlong(small, sigmaX, true)
+    both = blurAlong(across, sigmaY, false)
+    return resize(both, w, h, Filter.Bilinear)
+}
+
+// ---- Bilateral blur ----
+
+// Smooth while keeping edges. The range weight uses the distance between the
+// first three channels. The radius stops at 16 pixels.
+fn blurBilateral(t: u64[], sigmaSpace: f64, sigmaRange: f64) -> u64[] {
+    if count(t) == 0 || !(sigmaSpace > 0.0) || !(sigmaRange > 0.0) || !finite(sigmaSpace) || !finite(sigmaRange) { return copy(t) }
+    r = i64(num.min(16.0, num.max(1.0, num.ceil(2.5 * sigmaSpace))))
+    side = u64(r) + 1
+    near = array(side)
+    for i in 0..side { near[i] = floatBits(num.exp(0.0 - f64(i * i) * 0.5 / (sigmaSpace * sigmaSpace))) }
+    k = 0.5 / (sigmaRange * sigmaRange)
+    n = t[channels]
+    colors = n
+    if n > 3 { colors = 3 }
+    w = t[width]
+    h = t[height]
+    out = like(t, n)
+    sums = array(n)
+    for y in 0..h {
+        for x in 0..w {
+            here = head + (y * w + x) * n
+            for c in 0..n { sums[c] = 0 }
+            total = 0.0
+            for j in 0..2 * side - 1 {
+                dy = i64(j) - r
+                row = head + wrapIndex(i64(y) + dy, h, t[wrap]) * w * n
+                wy = fromBits(near[distance(j, side - 1)])
+                for i in 0..2 * side - 1 {
+                    at = row + wrapIndex(i64(x) + i64(i) - r, w, t[wrap]) * n
+                    d2 = 0.0
+                    for c in 0..colors {
+                        d = fromBits(t[at + c]) - fromBits(t[here + c])
+                        d2 = d2 + d * d
+                    }
+                    part = wy * fromBits(near[distance(i, side - 1)]) * num.exp(0.0 - d2 * k)
+                    for c in 0..n { sums[c] = floatBits(fromBits(sums[c]) + fromBits(t[at + c]) * part) }
+                    total = total + part
+                }
+            }
+            for c in 0..n {
+                if total > 0.0 { out[here + c] = floatBits(fromBits(sums[c]) / total) } else { out[here + c] = t[here + c] }
+            }
+        }
+    }
+    return move out
+}
+
+fn distance(a: u64, b: u64) -> u64 {
+    if a > b { return a - b }
+    return b - a
+}
+
+// ---- Convolution ----
+
+// A normalized size by size kernel that smears along an angle. Zero is along x.
+fn lineKernel(size: u64, angle: f64) -> u64[] {
+    k = array(size * size)
+    if size == 1 { k[0] = floatBits(1.0) }
+    if size < 2 { return move k }
+    half = f64(size - 1) * 0.5
+    a = finiteOr(angle, 0.0)
+    ca = num.cos(a)
+    sa = num.sin(a)
+    sum = 0.0
+    for y in 0..size {
+        dy = f64(y) - half
+        for x in 0..size {
+            dx = f64(x) - half
+            along = num.abs(dx * ca + dy * sa)
+            across = num.abs(dy * ca - dx * sa)
+            part = num.max(0.0, 1.0 - across) * num.clamp01(half + 1.0 - along)
+            k[y * size + x] = floatBits(part)
+            sum = sum + part
+        }
+    }
+    if sum > 0.0 {
+        for i in 0..k.len { k[i] = floatBits(fromBits(k[i]) / sum) }
+    }
+    return move k
+}
+
+// Weigh each pixel's neighborhood with a kw by kh kernel anchored at
+// (kw / 2, kh / 2).
+fn convolve(t: u64[], kernel: u64[], kw: u64, kh: u64) -> u64[] {
+    if kw == 0 || kh == 0 || kernel.len != kw * kh { fail("tex2d.convolve_2d: invalid kernel dimensions") }
+    n = t[channels]
+    w = t[width]
+    out = like(t, n)
+    for y in 0..t[height] {
+        for x in 0..w {
+            to = head + (y * w + x) * n
+            for ky in 0..kh {
+                row = head + wrapIndex(i64(y + ky) - i64(kh / 2), t[height], t[wrap]) * w * n
+                for kx in 0..kw {
+                    part = fromBits(kernel[ky * kw + kx])
+                    if part != 0.0 {
+                        at = row + wrapIndex(i64(x + kx) - i64(kw / 2), w, t[wrap]) * n
+                        for c in 0..n { out[to + c] = floatBits(fromBits(out[to + c]) + fromBits(t[at + c]) * part) }
+                    }
+                }
+            }
+        }
+    }
+    return move out
+}
+
+// Local detail as a ratio: blur(fine) / blur(coarse), clamped to [lo, hi].
+// Upstream's defaults are 1, 4, 0.5 and 1.5.
+fn unsharpRatio(t: u64[], sigmaFine: f64, sigmaCoarse: f64, lo: f64, hi: f64) -> u64[] {
+    fine = blurGaussian(t, sigmaFine)
+    coarse = blurGaussian(t, sigmaCoarse)
+    out = like(t, t[channels])
+    for i in head..out.len {
+        a = fromBits(fine[i])
+        b = fromBits(coarse[i])
+        r = 1.0
+        if finite(a) && finite(b) {
+            if num.abs(b) > 1.0e-6 { r = a / b } else if num.abs(a) > 1.0e-6 {
+                r = lo
+                if a > 0.0 { r = hi }
+            }
+        }
+        out[i] = floatBits(limit(r, lo, hi))
+    }
+    return move out
+}
+
+// ---- Slopes and normals ----
+
+// Height to two channels of image-space slope, +x right and +y down.
+fn toSlope(t: u64[], strength: f64) -> u64[] {
+    n = t[channels]
+    w = t[width]
+    h = t[height]
+    k = 0.5 * finiteOr(strength, 0.0)
+    out = like(t, 2)
+    for y in 0..h {
+        up = wrapIndex(i64(y) - 1, h, t[wrap]) * w
+        down = wrapIndex(i64(y) + 1, h, t[wrap]) * w
+        for x in 0..w {
+            left = y * w + wrapIndex(i64(x) - 1, w, t[wrap])
+            right = y * w + wrapIndex(i64(x) + 1, w, t[wrap])
+            at = head + (y * w + x) * 2
+            out[at] = floatBits((fromBits(t[head + right * n]) - fromBits(t[head + left * n])) * k)
+            out[at + 1] = floatBits((fromBits(t[head + (down + x) * n]) - fromBits(t[head + (up + x) * n])) * k)
+        }
+    }
+    return move out
+}
+
+// The unit tangent-space normal of a slope: (-dx, dy, 1), with +V up.
+fn slopeNormal(dx: f64, dy: f64) -> Rgba {
+    if !finite(dx) || !finite(dy) { return Rgba(0.0, 0.0, 1.0, 1.0) }
+    k = 1.0 / sqrt(dx * dx + dy * dy + 1.0)
+    return Rgba(0.0 - dx * k, dy * k, k, 1.0)
+}
+
+// Two channels of slope to a normal in RGB from -1 to 1 with alpha 1.
+fn slopeToNormal(t: u64[]) -> u64[] {
+    if t[channels] != 2 { fail("a slope map has two channels") }
+    out = like(t, 4)
+    for i in 0..count(t) {
+        p = slopeNormal(fromBits(t[head + i * 2]), fromBits(t[head + i * 2 + 1]))
+        at = head + i * 4
+        out[at] = floatBits(p.r)
+        out[at + 1] = floatBits(p.g)
+        out[at + 2] = floatBits(p.b)
+        out[at + 3] = floatBits(1.0)
+    }
+    return move out
+}
+
+fn toNormal(t: u64[], strength: f64) -> u64[] {
+    s = toSlope(t, strength)
+    return slopeToNormal(s)
+}
+
+// ---- Inpainting, from tex2d_inpaint.blood ----
+
+// Fill holes from their surroundings with a pull-push pyramid. The mask is 0
+// on known pixels, 1 in holes, and feathers between. Known pixels keep their
+// bits. An image without known pixels comes out as zeros.
+fn inpaint(t: u64[], mask: u64[]) -> u64[] {
+    same(t, mask)
+    out = like(t, t[channels])
+    for c in 0..t[channels] { inpaintPlane(t, mask, c, mut out) }
+    return move out
+}
+
+fn inpaintPlane(t: u64[], mask: u64[], c: u64, mut out: u64[]) {
+    n = count(t)
+    if n > 0 {
+        w = t[width]
+        h = t[height]
+        // Every level holds its values, then their weights.
+        total = n
+        depth = 1
+        lw = w
+        lh = h
+        while lw > 1 || lh > 1 {
+            lw = (lw + 1) / 2
+            lh = (lh + 1) / 2
+            total = total + lw * lh
+            depth = depth + 1
+        }
+        values = array(total)
+        trust = array(total)
+        for i in 0..n {
+            known = 1.0 - unit(fromBits(mask[head + i * mask[channels]]))
+            x = t[head + i * t[channels] + c]
+            if known > 0.0 && finite(fromBits(x)) {
+                values[i] = x
+                trust[i] = floatBits(known)
+            }
+        }
+        starts = array(depth)
+        wides = array(depth)
+        highs = array(depth)
+        wides[0] = w
+        highs[0] = h
+        for level in 1..depth {
+            fw = wides[level - 1]
+            fh = highs[level - 1]
+            cw = (fw + 1) / 2
+            ch = (fh + 1) / 2
+            wides[level] = cw
+            highs[level] = ch
+            starts[level] = starts[level - 1] + fw * fh
+            for y in 0..ch {
+                for x in 0..cw {
+                    sum = 0.0
+                    sure = 0.0
+                    for j in 0..4 {
+                        px = x * 2 + (j & 1)
+                        py = y * 2 + (j >> 1)
+                        if px < fw && py < fh {
+                            at = starts[level - 1] + py * fw + px
+                            sum = sum + fromBits(values[at]) * fromBits(trust[at])
+                            sure = sure + fromBits(trust[at])
+                        }
+                    }
+                    if sure > 0.0 {
+                        values[starts[level] + y * cw + x] = floatBits(sum / sure)
+                        trust[starts[level] + y * cw + x] = floatBits(num.min(sure, 1.0))
+                    }
+                }
+            }
+        }
+        for step in 1..depth {
+            level = depth - step
+            fw = wides[level - 1]
+            fh = highs[level - 1]
+            cw = wides[level]
+            ch = highs[level]
+            fine = starts[level - 1]
+            coarse = starts[level]
+            for y in 0..fh {
+                ty = (f64(y) + 0.5) * 0.5 - 0.5
+                y0 = num.floor(ty)
+                fy = ty - y0
+                for x in 0..fw {
+                    at = fine + y * fw + x
+                    sure = fromBits(trust[at])
+                    if sure < 0.999999 {
+                        tx = (f64(x) + 0.5) * 0.5 - 0.5
+                        x0 = num.floor(tx)
+                        fx = tx - x0
+                        sum = 0.0
+                        parts = 0.0
+                        for j in 0..4 {
+                            px = wrapIndex(i64(x0) + i64(j & 1), cw, 1)
+                            py = wrapIndex(i64(y0) + i64(j >> 1), ch, 1)
+                            part = 1.0 - fx
+                            if (j & 1) == 1 { part = fx }
+                            if j > 1 { part = part * fy } else { part = part * (1.0 - fy) }
+                            from = coarse + py * cw + px
+                            part = part * fromBits(trust[from])
+                            sum = sum + fromBits(values[from]) * part
+                            parts = parts + part
+                        }
+                        if parts > 0.0 {
+                            values[at] = floatBits(fromBits(values[at]) * sure + sum / parts * (1.0 - sure))
+                            trust[at] = floatBits(1.0)
+                        }
+                    }
+                }
+            }
+        }
+        for i in 0..n { out[head + i * t[channels] + c] = values[i] }
+    }
+}
+
+// ---- Drawing into a color texture, from tex2d_color.blood ----
+// Positions are pixels from the top left. Ink has straight alpha and goes over
+// what is there.
+
+fn finiteInk(c: Rgba) -> Rgba {
+    return Rgba(finiteOr(c.r, 0.0), finiteOr(c.g, 0.0), finiteOr(c.b, 0.0), unit(c.a))
+}
+
+fn blendOver(mut t: u64[], x: u64, y: u64, ink: Rgba, coverage: f64) {
+    sa = ink.a * coverage
+    if sa > 0.0 {
+        p = getRgba(t, x, y)
+        rest = unit(p.a) * (1.0 - sa)
+        a = sa + rest
+        if a > 1.0e-7 {
+            r = (ink.r * sa + finiteOr(p.r, 0.0) * rest) / a
+            g = (ink.g * sa + finiteOr(p.g, 0.0) * rest) / a
+            b = (ink.b * sa + finiteOr(p.b, 0.0) * rest) / a
+            setRgba(mut t, x, y, Rgba(r, g, b, a))
+        }
+    }
+}
+
+// Pixel columns or rows that a span from lo to hi may touch, clipped to n.
+fn firstPixel(lo: f64, n: u64) -> u64 {
+    return u64(num.clamp(num.floor(lo), 0.0, f64(n)))
+}
+
+fn lastPixel(hi: f64, n: u64) -> u64 {
+    return u64(num.clamp(num.ceil(hi), 0.0, f64(n)))
+}
+
+// A line with round caps.
+fn inkLine(mut t: u64[], ax: f64, ay: f64, bx: f64, by: f64, thickness: f64, ink: Rgba) {
+    c = finiteInk(ink)
+    if finite(ax + ay + bx + by) && thickness > 0.0 && finite(thickness) && c.a > 0.0 {
+        half = 0.5 * thickness
+        reach = half + 1.0
+        dx = bx - ax
+        dy = by - ay
+        d2 = dx * dx + dy * dy
+        inverse = 0.0
+        if d2 > 1.0e-12 { inverse = 1.0 / d2 }
+        for y in firstPixel(num.min(ay, by) - reach, t[height])..lastPixel(num.max(ay, by) + reach, t[height]) {
+            py = f64(y) + 0.5 - ay
+            for x in firstPixel(num.min(ax, bx) - reach, t[width])..lastPixel(num.max(ax, bx) + reach, t[width]) {
+                px = f64(x) + 0.5 - ax
+                k = unit((px * dx + py * dy) * inverse)
+                ex = px - dx * k
+                ey = py - dy * k
+                blendOver(mut t, x, y, c, unit(0.5 - (sqrt(ex * ex + ey * ey) - half)))
+            }
+        }
+    }
+}
+
+// A ring, or an arc with round caps. Angles run from +x towards +y. A sweep of
+// a full turn closes the ring.
+fn inkArc(mut t: u64[], cx: f64, cy: f64, radius: f64, thickness: f64, start: f64, stop: f64, ink: Rgba) {
+    c = finiteInk(ink)
+    if radius > 0.0 && thickness > 0.0 && finite(radius + thickness + cx + cy + start + stop) && c.a > 0.0 {
+        half = 0.5 * thickness
+        reach = radius + half + 1.0
+        sweep = num.abs(stop - start)
+        full = sweep >= num.tau() - 1.0e-5
+        middle = 0.5 * (start + stop)
+        cm = num.cos(middle)
+        sm = num.sin(middle)
+        ca = num.cos(0.5 * sweep)
+        sa = num.sin(0.5 * sweep)
+        for y in firstPixel(cy - reach, t[height])..lastPixel(cy + reach, t[height]) {
+            py = f64(y) + 0.5 - cy
+            for x in firstPixel(cx - reach, t[width])..lastPixel(cx + reach, t[width]) {
+                px = f64(x) + 0.5 - cx
+                d = num.abs(sqrt(px * px + py * py) - radius)
+                if !full {
+                    rx = px * cm + py * sm
+                    ry = num.abs(py * cm - px * sm)
+                    if ca * ry > sa * rx {
+                        ex = rx - radius * ca
+                        ey = ry - radius * sa
+                        d = sqrt(ex * ex + ey * ey)
+                    }
+                }
+                blendOver(mut t, x, y, c, unit(0.5 - (d - half)))
+            }
+        }
+    }
+}
+
+fn inkDisc(mut t: u64[], cx: f64, cy: f64, radius: f64, ink: Rgba) {
+    c = finiteInk(ink)
+    if radius > 0.0 && finite(radius + cx + cy) && c.a > 0.0 {
+        reach = radius + 1.0
+        for y in firstPixel(cy - reach, t[height])..lastPixel(cy + reach, t[height]) {
+            dy = f64(y) + 0.5 - cy
+            for x in firstPixel(cx - reach, t[width])..lastPixel(cx + reach, t[width]) {
+                dx = f64(x) + 0.5 - cx
+                blendOver(mut t, x, y, c, unit(0.5 - (sqrt(dx * dx + dy * dy) - radius)))
+            }
+        }
+    }
+}
+
+// ---- Shapes in a mask, from tex2d_gen.blood ----
+// Each pulls the first channel towards a value. Feather is the width in pixels
+// of the soft edge.
+
+fn pull(mut t: u64[], x: u64, y: u64, value: f64, coverage: f64) {
+    if coverage > 0.0 {
+        at = head + (y * t[width] + x) * t[channels]
+        old = fromBits(t[at])
+        t[at] = floatBits(old + (value - old) * coverage)
+    }
+}
+
+// A band along an edge, such as a folded hem. Upstream's defaults: offset 0,
+// width 16, feather 3, value 1, horizontal and from the start.
+fn drawHem(mut t: u64[], offset: f64, wide: f64, feather: f64, value: f64, horizontal: bool, fromEnd: bool) {
+    fe = num.max(feather, 0.0)
+    if wide > 0.0 {
+        span = f64(t[width])
+        if horizontal { span = f64(t[height]) }
+        for y in 0..t[height] {
+            for x in 0..t[width] {
+                p = f64(x) + 0.5
+                if horizontal { p = f64(y) + 0.5 }
+                if fromEnd { p = span - p }
+                enter = 1.0
+                if offset > 0.0 { enter = smoothstep(offset - fe, offset + fe, p) }
+                leave = 1.0 - smoothstep(offset + wide - fe, offset + wide + fe, p)
+                pull(mut t, x, y, value, enter * leave)
+            }
+        }
+    }
+}
+
+// Dashes with round ends. Upstream's defaults: dash 8, gap 4, width 2,
+// feather 1 and value 1.
+fn drawStitch(mut t: u64[], x0: f64, y0: f64, x1: f64, y1: f64, dash: f64, gap: f64, wide: f64, feather: f64, value: f64) {
+    vx = x1 - x0
+    vy = y1 - y0
+    len = sqrt(vx * vx + vy * vy)
+    if dash > 0.0 && wide > 0.0 && len > 1.0e-4 && finite(len) {
+        ux = vx / len
+        uy = vy / len
+        period = dash + num.max(gap, 0.0)
+        r = wide * 0.5
+        fe = num.max(feather, 0.0)
+        pad = r + fe + 1.0
+        for y in firstPixel(num.min(y0, y1) - pad, t[height])..lastPixel(num.max(y0, y1) + pad, t[height]) {
+            py = f64(y) + 0.5 - y0
+            for x in firstPixel(num.min(x0, x1) - pad, t[width])..lastPixel(num.max(x0, x1) + pad, t[width]) {
+                px = f64(x) + 0.5 - x0
+                along = px * ux + py * uy
+                across = num.abs(py * ux - px * uy)
+                if along >= 0.0 - pad && along <= len + pad && across <= r + fe {
+                    first = num.floor(num.clamp(along, 0.0, len) / period) * period
+                    d = num.abs(along - num.clamp(along, first, num.min(first + dash, len)))
+                    if first + period <= len { d = num.min(d, num.abs(along - first - period)) }
+                    pull(mut t, x, y, value, 1.0 - smoothstep(r - fe * 0.5, r + fe * 0.5, sqrt(d * d + across * across)))
+                }
+            }
+        }
+    }
+}
+
+fn drawDisc(mut t: u64[], cx: f64, cy: f64, radius: f64, feather: f64, value: f64) {
+    if radius > 0.0 {
+        soft = num.max(feather, 0.0) * 0.5
+        reach = radius + soft + 1.0
+        for y in firstPixel(cy - reach, t[height])..lastPixel(cy + reach, t[height]) {
+            dy = f64(y) + 0.5 - cy
+            for x in firstPixel(cx - reach, t[width])..lastPixel(cx + reach, t[width]) {
+                dx = f64(x) + 0.5 - cx
+                pull(mut t, x, y, value, 1.0 - smoothstep(radius - soft, radius + soft, sqrt(dx * dx + dy * dy)))
+            }
+        }
+    }
+}
+
+fn drawEllipse(mut t: u64[], cx: f64, cy: f64, rx: f64, ry: f64, angle: f64, feather: f64, value: f64) {
+    if rx > 0.0 && ry > 0.0 {
+        soft = num.max(feather, 0.0) * 0.5
+        reach = num.max(rx, ry) + soft + 1.0
+        ca = num.cos(finiteOr(angle, 0.0))
+        sa = num.sin(finiteOr(angle, 0.0))
+        for y in firstPixel(cy - reach, t[height])..lastPixel(cy + reach, t[height]) {
+            dy = f64(y) + 0.5 - cy
+            for x in firstPixel(cx - reach, t[width])..lastPixel(cx + reach, t[width]) {
+                dx = f64(x) + 0.5 - cx
+                qx = (dx * ca + dy * sa) / rx
+                qy = (dy * ca - dx * sa) / ry
+                k = sqrt(qx * qx + qy * qy)
+                // Quilez's first-order distance to an ellipse.
+                d = 0.0 - num.min(rx, ry)
+                if k >= 1.0e-6 { d = k * (k - 1.0) / sqrt(qx * qx / (rx * rx) + qy * qy / (ry * ry)) }
+                pull(mut t, x, y, value, 1.0 - smoothstep(0.0 - soft, soft, d))
+            }
+        }
+    }
+}
+
+fn drawRect(mut t: u64[], x0: f64, y0: f64, w: f64, h: f64, feather: f64, value: f64) {
+    if w > 0.0 && h > 0.0 {
+        soft = num.max(feather, 0.0) * 0.5
+        for y in firstPixel(y0 - soft - 1.0, t[height])..lastPixel(y0 + h + soft + 1.0, t[height]) {
+            qy = num.abs(f64(y) + 0.5 - y0 - h * 0.5) - h * 0.5
+            for x in firstPixel(x0 - soft - 1.0, t[width])..lastPixel(x0 + w + soft + 1.0, t[width]) {
+                qx = num.abs(f64(x) + 0.5 - x0 - w * 0.5) - w * 0.5
+                ox = num.max(qx, 0.0)
+                oy = num.max(qy, 0.0)
+                d = sqrt(ox * ox + oy * oy) + num.min(num.max(qx, qy), 0.0)
+                pull(mut t, x, y, value, 1.0 - smoothstep(0.0 - soft, soft, d))
+            }
+        }
+    }
+}
+
+// One in the middle, falling to 1 - strength between radius inner and outer.
+// The image spans -1 to 1 both ways, so its corners lie at radius 1.41.
+fn vignette(w: u64, h: u64, inner: f64, outer: f64, strength: f64) -> u64[] {
+    t = make(w, h, 1)
+    s = unit(strength)
+    for y in 0..h {
+        ny = (f64(y) + 0.5) * 2.0 / f64(h) - 1.0
+        for x in 0..w {
+            nx = (f64(x) + 0.5) * 2.0 / f64(w) - 1.0
+            t[head + y * w + x] = floatBits(1.0 - s * smoothstep(inner, outer, sqrt(nx * nx + ny * ny)))
+        }
+    }
+    return move t
+}
+
+// ---- Bytes ----
+
+fn byte(x: f64) -> u64 {
+    return u64(unit(x) * 255.0 + 0.5)
+}
+
+fn srgbByte(x: f64) -> u64 {
+    return byte(color.encode(unit(x)))
+}
+
+fn word16(x: f64) -> u64 {
+    return u64(unit(x) * 65535.0 + 0.5)
+}
+
+fn put16(mut out: u8[], at: u64, x: u64) {
+    out[at] = x & 255
+    out[at + 1] = x >> 8
+}
+
+fn toBytes(t: u64[], stride: u64, coded: bool) -> u8[] {
+    out = heap(count(t) * stride)
+    for i in 0..count(t) {
+        p = pixel(t, head + i * t[channels])
+        at = i * stride
+        if coded {
+            out[at] = srgbByte(p.r)
+            out[at + 1] = srgbByte(p.g)
+            out[at + 2] = srgbByte(p.b)
+        } else {
+            out[at] = byte(p.r)
+            out[at + 1] = byte(p.g)
+            out[at + 2] = byte(p.b)
+        }
+        if stride == 4 { out[at + 3] = byte(p.a) }
+    }
+    return move out
+}
+
+// Straight RGBA, 8 bits, linear or with the sRGB curve on RGB.
+fn toLinear8(t: u64[]) -> u8[] {
+    return toBytes(t, 4, false)
+}
+
+fn toSrgb8(t: u64[]) -> u8[] {
+    return toBytes(t, 4, true)
+}
+
+// RGB without alpha, for png.encode.
+fn toPicture(t: u64[]) -> u8[] {
+    return toBytes(t, 3, true)
+}
+
+fn fromBytes(w: u64, h: u64, raw: u8[], coded: bool) -> u64[] {
+    if raw.len != w * h * 4 { fail("tex2d: RGBA8 byte length mismatch") }
+    t = make(w, h, 4)
+    for i in 0..raw.len {
+        x = f64(raw[i]) / 255.0
+        if coded && (i & 3) != 3 { x = color.decode(x) }
+        t[head + i] = floatBits(x)
+    }
+    return move t
+}
+
+fn fromLinear8(w: u64, h: u64, raw: u8[]) -> u64[] {
+    return fromBytes(w, h, raw, false)
+}
+
+fn fromSrgb8(w: u64, h: u64, raw: u8[]) -> u64[] {
+    return fromBytes(w, h, raw, true)
+}
+
+// A normal map as image files store it, RGBA with 0 to 255 for -1 to 1.
+fn fromNormal8(w: u64, h: u64, raw: u8[]) -> u64[] {
+    t = fromBytes(w, h, raw, false)
+    for i in 0..w * h {
+        for c in 0..3 { t[head + i * 4 + c] = floatBits(fromBits(t[head + i * 4 + c]) * 2.0 - 1.0) }
+    }
+    return move t
+}
+
+// Turn a texture marked as sRGB in word 3 into linear light. Alpha is linear
+// already. Textures that are linear come back unchanged.
+fn linearize(t: u64[]) -> u64[] {
+    out = copy(t)
+    if t[space] == 1 {
+        for i in head..out.len {
+            c = (i - head) % t[channels]
+            if c < 3 { out[i] = floatBits(color.decode(fromBits(out[i]))) }
+        }
+        out[space] = 0
+    }
+    return move out
+}
+
+// Four masks in one RGBA image.
+fn packMasks(r: u64[], g: u64[], b: u64[], a: u64[]) -> u8[] {
+    t = fromPlanes(r, g, b, a)
+    return toLinear8(t)
+}
+
+// Signed normals as four little-endian 16-bit words, alpha 65535.
+fn toNormal16(t: u64[]) -> u8[] {
+    out = heap(count(t) * 8)
+    for i in 0..count(t) {
+        p = pixel(t, head + i * t[channels])
+        d2 = p.r * p.r + p.g * p.g + p.b * p.b
+        k = 0.0
+        if finite(d2) && d2 > 1.0e-20 { k = 1.0 / sqrt(d2) } else { p.b = 1.0 }
+        if k == 0.0 {
+            p.r = 0.0
+            p.g = 0.0
+            k = 1.0
+        }
+        put16(mut out, i * 8, word16(p.r * k * 0.5 + 0.5))
+        put16(mut out, i * 8 + 2, word16(p.g * k * 0.5 + 0.5))
+        put16(mut out, i * 8 + 4, word16(p.b * k * 0.5 + 0.5))
+        put16(mut out, i * 8 + 6, 65535)
+    }
+    return move out
+}
+
+// Slopes as two 16-bit words that hold -dx and dy from -1 to 1.
+fn toSlope16(t: u64[]) -> u8[] {
+    if t[channels] != 2 { fail("a slope map has two channels") }
+    out = heap(count(t) * 4)
+    for i in 0..count(t) {
+        put16(mut out, i * 4, word16(0.5 - finiteOr(fromBits(t[head + i * 2]), 0.0) * 0.5))
+        put16(mut out, i * 4 + 2, word16(finiteOr(fromBits(t[head + i * 2 + 1]), 0.0) * 0.5 + 0.5))
+    }
+    return move out
+}
+
+// The nearest 16-bit float, ties to even. Negatives and NaN give zero and
+// large values stop at 65504.
+fn halfFloat(x: f64) -> u64 {
+    if !(x > 0.0) { return 0 }
+    if x >= 65504.0 { return 0x7BFF }
+    bits = floatBits(x)
+    e = bits >> 52
+    // 2^-25 is half the smallest step.
+    if e < 998 { return 0 }
+    significand = bits & 0xFFFFFFFFFFFFF | 0x10000000000000
+    drop = 42
+    base = 0
+    if e < 1009 { drop = 1051 - e } else { base = (e - 1009) << 10 }
+    q = significand >> drop
+    rest = significand & ((1 << drop) - 1)
+    tie = 1 << drop - 1
+    if rest > tie || (rest == tie && (q & 1) == 1) { q = q + 1 }
+    if base + q > 0x7BFF { return 0x7BFF }
+    return base + q
+}
+
+// RGBA as four 16-bit floats.
+fn toHdr16(t: u64[]) -> u8[] {
+    out = heap(count(t) * 8)
+    for i in 0..count(t) {
+        p = pixel(t, head + i * t[channels])
+        put16(mut out, i * 8, halfFloat(p.r))
+        put16(mut out, i * 8 + 2, halfFloat(p.g))
+        put16(mut out, i * 8 + 4, halfFloat(p.b))
+        put16(mut out, i * 8 + 6, halfFloat(p.a))
+    }
+    return move out
+}
+
+// Zero for negatives and NaN, and the largest RGBE value for infinity.
+fn rgbeRange(x: f64) -> f64 {
+    if !(x > 0.0) { return 0.0 }
+    // 255 * 2^119
+    ceiling = fromBits(1142 << 52) * 255.0
+    if x > ceiling { return ceiling }
+    return x
+}
+
+// Radiance .hdr, uncompressed. Alpha is dropped.
+fn toRgbe(t: u64[]) -> u8[] {
+    start = "#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y " + text(t[height]) + " +X " + text(t[width]) + "\n"
+    out = heap(start.len + count(t) * 4)
+    for i in 0..start.len { out[i] = start[i] }
+    for i in 0..count(t) {
+        p = pixel(t, head + i * t[channels])
+        r = rgbeRange(p.r)
+        g = rgbeRange(p.g)
+        b = rgbeRange(p.b)
+        peak = num.max(r, num.max(g, b))
+        if peak >= 1.0e-32 {
+            e = (floatBits(peak) >> 52) - 894
+            k = fromBits((1159 - e) << 52)
+            if peak * k + 0.5 >= 256.0 && e < 255 {
+                e = e + 1
+                k = k * 0.5
+            }
+            at = start.len + i * 4
+            out[at] = u64(num.min(num.floor(r * k + 0.5), 255.0))
+            out[at + 1] = u64(num.min(num.floor(g * k + 0.5), 255.0))
+            out[at + 2] = u64(num.min(num.floor(b * k + 0.5), 255.0))
+            out[at + 3] = e
+        }
+    }
+    return move out
+}

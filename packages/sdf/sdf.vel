@@ -1,0 +1,1612 @@
+// Signed distance fields: primitives, booleans, a postfix program, a dense
+// mesher and a sparse mesher for up to 1024 cells along each axis. Negative
+// distances are inside. Ports Bloodshot's geometry/sdf in doubles.
+//
+// A field is a function fn(data: u64[], p: vec.V3) -> f64. The meshers pass
+// data through untouched, so a field can read a compiled program, a grid or
+// its own numbers. Pass array(0) when it needs none.
+import host
+import noise
+import num
+import vec
+
+enum Mesher { MarchingCubes, SurfaceNets }
+
+// Operations of a postfix program, in upstream's order. Shell and Onion are
+// the same operation.
+enum Op {
+    Sphere, Box, Capsule, Torus, Cylinder, Plane,
+    Union, Subtract, Intersect, SmoothUnion, SmoothSubtract, SmoothIntersect,
+    Round, Shell
+}
+
+// Words of a sampling domain from sdf.grid. Integers are plain words and the
+// rest are doubles: g[sdf.iso] = floatBits(0.1).
+const nx = 0
+const ny = 1
+const nz = 2
+const low = 3
+const high = 6
+const iso = 9
+const lipschitz = 10
+const maxActiveBricks = 11
+const maxTris = 12
+const mesher = 13
+
+const stackCap = 64
+const maxCells = 4194304
+const maxDim = 1024
+const brick = 8
+const axisEpsilon = 1.0e-20
+const noKey = 0xFFFFFFFFFFFFFFFF
+
+// One operation: tag, a xyz, b xyz, two scalars and, after sdf.compile, the
+// index of the boolean that consumes the operand starting here.
+const opWords = 10
+
+// One extracted vertex: position, normal, uv and a key. Vertices on the border
+// of a brick carry the key of their grid edge or cell, the others noKey.
+const vertWords = 9
+
+struct Near {
+    distance: f64
+    width: f64
+}
+
+struct Crack {
+    jitterU: f64
+    jitterV: f64
+    leanU: f64
+    leanV: f64
+    depthMul: f64
+    maxDepth: f64
+    jag: f64
+}
+
+struct Stats {
+    totalBricks: u64
+    activeBricks: u64
+    verts: u64
+    tris: u64
+}
+
+fn finite(x: f64) -> bool {
+    return (floatBits(x) & 0x7FF0000000000000) != 0x7FF0000000000000
+}
+
+fn finite3(v: vec.V3) -> bool {
+    return finite(v.x) && finite(v.y) && finite(v.z)
+}
+
+fn notNegative(x: f64) -> bool {
+    return finite(x) && x >= 0.0
+}
+
+fn positive(x: f64) -> bool {
+    return finite(x) && x > 0.0
+}
+
+// Upstream's fallback for a vector without length is +Y.
+fn unit(v: vec.V3) -> vec.V3 {
+    d = vec.length(v)
+    if finite(d) && d > 1.0e-12 { return vec.mul(v, 1.0 / d) }
+    return vec.V3(0.0, 1.0, 0.0)
+}
+
+// ---- Primitives and booleans, from sdf3d_ops.blood and sdf3d.blood ----
+
+fn sphere(p: vec.V3, r: f64) -> f64 {
+    return sqrt(p.x * p.x + p.y * p.y + p.z * p.z) - r
+}
+
+// Half is the outer half extent and r rounds the corners inward.
+fn roundBox(p: vec.V3, half: vec.V3, r: f64) -> f64 {
+    qx = num.abs(p.x) - half.x + r
+    qy = num.abs(p.y) - half.y + r
+    qz = num.abs(p.z) - half.z + r
+    return corner(qx, qy, qz) - r
+}
+
+// Distance to a box corner region from the three signed face distances.
+fn corner(qx: f64, qy: f64, qz: f64) -> f64 {
+    s = 0.0
+    if qx > 0.0 { s = s + qx * qx }
+    if qy > 0.0 { s = s + qy * qy }
+    if qz > 0.0 { s = s + qz * qz }
+    if s > 0.0 { return sqrt(s) }
+    m = qx
+    if qy > m { m = qy }
+    if qz > m { m = qz }
+    return m
+}
+
+fn capsule(p: vec.V3, a: vec.V3, b: vec.V3, r: f64) -> f64 {
+    ba = vec.sub(b, a)
+    d = vec.dot(ba, ba)
+    inverse = 0.0
+    if d > axisEpsilon { inverse = 1.0 / d }
+    return along(vec.sub(p, a), ba, inverse) - r
+}
+
+// Distance from pa to the segment from the origin to ba.
+fn along(pa: vec.V3, ba: vec.V3, inverse: f64) -> f64 {
+    h = 0.0
+    if inverse > 0.0 { h = num.clamp01(vec.dot(pa, ba) * inverse) }
+    x = pa.x - ba.x * h
+    y = pa.y - ba.y * h
+    z = pa.z - ba.z * h
+    return sqrt(x * x + y * y + z * z)
+}
+
+// A ring in the XZ plane around Y.
+fn torus(p: vec.V3, major: f64, minor: f64) -> f64 {
+    q = sqrt(p.x * p.x + p.z * p.z) - major
+    return sqrt(q * q + p.y * p.y) - minor
+}
+
+// Capped. Coincident ends give a sphere.
+fn cylinder(p: vec.V3, a: vec.V3, b: vec.V3, r: f64) -> f64 {
+    ba = vec.sub(b, a)
+    len = vec.length(ba)
+    if len <= 1.0e-10 { return sphere(vec.sub(p, a), r) }
+    u = vec.mul(ba, 1.0 / len)
+    half = len * 0.5
+    return drum(vec.sub(p, vec.add(a, vec.mul(u, half))), u, r, half)
+}
+
+fn drum(q: vec.V3, u: vec.V3, r: f64, half: f64) -> f64 {
+    y = vec.dot(q, u)
+    dx = vec.length(vec.sub(q, vec.mul(u, y))) - r
+    dy = num.abs(y) - half
+    ox = num.max(dx, 0.0)
+    oy = num.max(dy, 0.0)
+    return sqrt(ox * ox + oy * oy) + num.min(num.max(dx, dy), 0.0)
+}
+
+// The normal must have unit length.
+fn plane(p: vec.V3, point: vec.V3, normal: vec.V3) -> f64 {
+    return vec.dot(vec.sub(p, point), normal)
+}
+
+// Smooth minimum and maximum. A k that is not positive gives the hard result.
+fn sminQuad(a: f64, b: f64, k: f64) -> f64 {
+    if k <= 0.0 { return num.min(a, b) }
+    h = num.max(k - num.abs(a - b), 0.0) / k
+    return num.min(a, b) - h * h * k * 0.25
+}
+
+fn smaxQuad(a: f64, b: f64, k: f64) -> f64 {
+    return 0.0 - sminQuad(0.0 - a, 0.0 - b, k)
+}
+
+fn sminCubic(a: f64, b: f64, k: f64) -> f64 {
+    m = a
+    if b < a { m = b }
+    if k <= 0.0 { return m }
+    h = k - num.abs(a - b)
+    if h <= 0.0 { return m }
+    h = h / k
+    return m - h * h * h * k * (1.0 / 6.0)
+}
+
+fn smaxCubic(a: f64, b: f64, k: f64) -> f64 {
+    return 0.0 - sminCubic(0.0 - a, 0.0 - b, k)
+}
+
+fn onion(d: f64, thickness: f64) -> f64 {
+    return num.abs(d) - thickness
+}
+
+fn repeatAxis(x: f64, s: f64) -> f64 {
+    if s <= 0.0 { return x }
+    return x - s * num.floor(x / s + 0.5)
+}
+
+// Endless copies, each centered in [-period / 2, period / 2). An axis whose
+// period is not positive does not repeat.
+fn repeat(p: vec.V3, period: vec.V3) -> vec.V3 {
+    return vec.V3(repeatAxis(p.x, period.x), repeatAxis(p.y, period.y), repeatAxis(p.z, period.z))
+}
+
+// ---- Cracks, from sdf3d_ops.blood ----
+
+// Distance to a polyline of (u, v, width) triples, with the width interpolated
+// at the closest point. No points give 1e30 and zero.
+fn polyline(points: u64[], u: f64, v: f64) -> Near {
+    n = points.len / 3
+    if n == 0 { return Near(1.0e30, 0.0) }
+    width = fromBits(points[2])
+    if n == 1 {
+        du = u - fromBits(points[0])
+        dv = v - fromBits(points[1])
+        return Near(sqrt(du * du + dv * dv), width)
+    }
+    best = 1.0e30
+    for i in 0..n - 1 {
+        at = i * 3
+        au = fromBits(points[at])
+        av = fromBits(points[at + 1])
+        aw = fromBits(points[at + 2])
+        su = fromBits(points[at + 3]) - au
+        sv = fromBits(points[at + 4]) - av
+        pu = u - au
+        pv = v - av
+        d = su * su + sv * sv
+        t = 0.0
+        if d > axisEpsilon { t = num.clamp01((pu * su + pv * sv) / d) }
+        du = pu - su * t
+        dv = pv - sv * t
+        d2 = du * du + dv * dv
+        if d2 < best {
+            best = d2
+            width = aw + (fromBits(points[at + 5]) - aw) * t
+        }
+    }
+    return Near(sqrt(best), width)
+}
+
+// Upstream's CrackSpec defaults.
+fn crack() -> Crack {
+    return Crack(0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 0.0)
+}
+
+// Cut a tapered V groove along the polyline out of distance d. The sample lies
+// at (u, v) on the surface and dep below it.
+fn carveCrack(d: f64, points: u64[], u: f64, v: f64, dep: f64, c: Crack) -> f64 {
+    if points.len < 3 || c.maxDepth <= 0.0 || c.depthMul <= 0.0 { return d }
+    near = polyline(points, u + c.jitterU + dep * c.leanU, v + c.jitterV + dep * c.leanV)
+    if near.width <= 0.0 { return d }
+    cut = num.min(near.width * c.depthMul, c.maxDepth)
+    if cut <= 0.0 { return d }
+    half = near.width * (1.0 - num.clamp01(dep / cut))
+    groove = num.max(near.distance - half + c.jag, dep - cut)
+    return num.max(d, 0.0 - groove)
+}
+
+// Bisect the field to zero along a ray between low and high. The bracket may
+// start inside or outside. Upstream's defaults are 0, 1 and 24 steps.
+fn project(data: u64[], field: scoped fn(u64[], vec.V3) -> f64, origin: vec.V3, dir: vec.V3, from: f64, to: f64, iterations: u64) -> f64 {
+    a = from
+    b = to
+    inside = field(data, vec.add(origin, vec.mul(dir, a))) <= 0.0
+    for i in 0..iterations {
+        middle = 0.5 * (a + b)
+        same = (field(data, vec.add(origin, vec.mul(dir, middle))) <= 0.0) == inside
+        if same { a = middle } else { b = middle }
+    }
+    return 0.5 * (a + b)
+}
+
+// ---- Flakes, from sdf3d_ops.blood ----
+
+// The two nearest cells to a point as steps from its own cell, 0 to 26, with
+// their squared distances.
+struct Flakes {
+    d1: f64
+    d2: f64
+    c1: u64
+    c2: u64
+}
+
+// The offset from the site of a neighboring cell to p.
+fn fromSite(p: vec.V3, seed: u64, step: u64) -> vec.V3 {
+    x = noise.cell(p.x) + i64(step % 3) - 1
+    y = noise.cell(p.y) + i64(step / 3 % 3) - 1
+    z = noise.cell(p.z) + i64(step / 9) - 1
+    h = noise.hash(seed, x, y, z, 0)
+    deep = noise.hash(seed ^ 0xB5297A4D, x, y, z, 0)
+    return vec.V3(p.x - f64(x) - noise.jitter(h), p.y - f64(y) - noise.jitter(h >> 16), p.z - f64(z) - noise.jitter(deep))
+}
+
+fn nearestFlakes(p: vec.V3, seed: u64) -> Flakes {
+    out = Flakes(16.0, 16.0, 13, 13)
+    for step in 0..27 {
+        r = fromSite(p, seed, step)
+        d = vec.dot(r, r)
+        if d < out.d1 { out = Flakes(d, out.d1, step, out.c1) } else if d < out.d2 {
+            out.d2 = d
+            out.c2 = step
+        }
+    }
+    return out
+}
+
+fn bounded(p: vec.V3) -> vec.V3 {
+    return vec.V3(noise.coord(p.x), noise.coord(p.y), noise.coord(p.z))
+}
+
+fn flakeNormal(p: vec.V3, seed: u64, step: u64) -> vec.V3 {
+    x = noise.cell(p.x) + i64(step % 3) - 1
+    y = noise.cell(p.y) + i64(step / 3 % 3) - 1
+    z = noise.cell(p.z) + i64(step / 9) - 1
+    return unit(vec.V3(noise.signed(seed, x, y, z, 1), noise.signed(seed, x, y, z, 2), noise.signed(seed, x, y, z, 3)))
+}
+
+fn flakePlane(p: vec.V3, seed: u64, step: u64, tilt: f64) -> f64 {
+    x = noise.cell(p.x) + i64(step % 3) - 1
+    y = noise.cell(p.y) + i64(step / 3 % 3) - 1
+    z = noise.cell(p.z) + i64(step / 9) - 1
+    h = 0.5 * noise.signed(seed, x, y, z, 4)
+    if tilt == 0.0 { return h }
+    return h + tilt * vec.dot(fromSite(p, seed, step), flakeNormal(p, seed, step))
+}
+
+// Tilted planes in Voronoi cells of size one, for crystals and split stone.
+// Every cell has an offset from -0.5 to 0.5 and the slope `tilt`. `soft` is the
+// width of the blend between cells, and zero leaves sharp steps.
+fn flakes(at: vec.V3, seed: u64, tilt: f64, soft: f64) -> f64 {
+    p = bounded(at)
+    hit = nearestFlakes(p, seed)
+    first = flakePlane(p, seed, hit.c1, tilt)
+    gap = sqrt(hit.d2) - sqrt(hit.d1)
+    if soft <= 0.0 || gap >= soft { return first }
+    t = num.clamp01(gap / soft)
+    w = t * t * (3.0 - 2.0 * t)
+    return first + 0.5 * (flakePlane(p, seed, hit.c2, tilt) - first) * (1.0 - w)
+}
+
+// The unit normal of the flake at a point, for perturbNormals.
+fn flakeLean(at: vec.V3, seed: u64) -> vec.V3 {
+    p = bounded(at)
+    hit = nearestFlakes(p, seed)
+    return flakeNormal(p, seed, hit.c1)
+}
+
+// ---- Postfix programs, from sdf3d.blood ----
+
+fn record(mut ops: vector, op: Op, a: vec.V3, b: vec.V3, p0: f64, p1: f64) {
+    push(mut ops, u64(op))
+    vec.append(mut ops, a)
+    vec.append(mut ops, b)
+    push(mut ops, floatBits(p0))
+    push(mut ops, floatBits(p1))
+    push(mut ops, 0)
+}
+
+fn modifier(mut ops: vector, op: Op, k: f64) {
+    zero = vec.V3(0.0, 0.0, 0.0)
+    record(mut ops, op, zero, zero, k, 0.0)
+}
+
+// Primitives push a distance.
+fn addSphere(mut ops: vector, center: vec.V3, radius: f64) {
+    record(mut ops, Op.Sphere, center, vec.V3(0.0, 0.0, 0.0), radius, 0.0)
+}
+
+// Here the radius grows the box outward, unlike in roundBox.
+fn addBox(mut ops: vector, center: vec.V3, half: vec.V3, radius: f64) {
+    record(mut ops, Op.Box, center, half, radius, 0.0)
+}
+
+fn addCapsule(mut ops: vector, a: vec.V3, b: vec.V3, radius: f64) {
+    record(mut ops, Op.Capsule, a, b, radius, 0.0)
+}
+
+fn addTorus(mut ops: vector, center: vec.V3, axis: vec.V3, major: f64, minor: f64) {
+    record(mut ops, Op.Torus, center, axis, major, minor)
+}
+
+fn addCylinder(mut ops: vector, a: vec.V3, b: vec.V3, radius: f64) {
+    record(mut ops, Op.Cylinder, a, b, radius, 0.0)
+}
+
+fn addPlane(mut ops: vector, point: vec.V3, normal: vec.V3) {
+    record(mut ops, Op.Plane, point, normal, 0.0, 0.0)
+}
+
+// Booleans take the last two distances. Subtract removes the last one.
+fn addUnion(mut ops: vector) {
+    modifier(mut ops, Op.Union, 0.0)
+}
+
+fn addSubtract(mut ops: vector) {
+    modifier(mut ops, Op.Subtract, 0.0)
+}
+
+fn addIntersect(mut ops: vector) {
+    modifier(mut ops, Op.Intersect, 0.0)
+}
+
+fn addSmoothUnion(mut ops: vector, k: f64) {
+    modifier(mut ops, Op.SmoothUnion, k)
+}
+
+fn addSmoothSubtract(mut ops: vector, k: f64) {
+    modifier(mut ops, Op.SmoothSubtract, k)
+}
+
+fn addSmoothIntersect(mut ops: vector, k: f64) {
+    modifier(mut ops, Op.SmoothIntersect, k)
+}
+
+// Round grows the last distance. Shell and onion leave a wall around it.
+fn addRound(mut ops: vector, radius: f64) {
+    modifier(mut ops, Op.Round, radius)
+}
+
+fn addShell(mut ops: vector, thickness: f64) {
+    modifier(mut ops, Op.Shell, thickness)
+}
+
+fn addOnion(mut ops: vector, thickness: f64) {
+    modifier(mut ops, Op.Shell, thickness)
+}
+
+fn real(ops: vector, at: u64) -> f64 {
+    return fromBits(ops[at])
+}
+
+fn triple(ops: vector, at: u64) -> vec.V3 {
+    return vec.V3(fromBits(ops[at]), fromBits(ops[at + 1]), fromBits(ops[at + 2]))
+}
+
+// What is wrong with one operation taken alone, or "".
+fn badOp(ops: vector, at: u64) -> string {
+    a = triple(ops, at + 1)
+    b = triple(ops, at + 4)
+    p0 = real(ops, at + 7)
+    p1 = real(ops, at + 8)
+    match Op(ops[at]) {
+        Sphere { if !finite3(a) || !notNegative(p0) { return "sdf: invalid Sphere" } }
+        Box {
+            if !finite3(a) || !notNegative(b.x) || !notNegative(b.y) || !notNegative(b.z) || !notNegative(p0) { return "sdf: invalid Box" }
+        }
+        Capsule { if !finite3(a) || !finite3(b) || !notNegative(p0) { return "sdf: invalid Capsule" } }
+        Torus {
+            if !finite3(a) || !finite3(b) || !notNegative(p0) || !notNegative(p1) || !(vec.dot(b, b) > axisEpsilon) { return "sdf: invalid Torus" }
+        }
+        Cylinder { if !finite3(a) || !finite3(b) || !notNegative(p0) { return "sdf: invalid Cylinder" } }
+        Plane { if !finite3(a) || !finite3(b) || !(vec.dot(b, b) > axisEpsilon) { return "sdf: invalid Plane" } }
+        Union, Subtract, Intersect { return "" }
+        SmoothUnion, SmoothSubtract, SmoothIntersect {
+            if !positive(p0) { return "sdf: smooth k must be finite and > 0" }
+        }
+        Round { if !notNegative(p0) { return "sdf: Round radius must be finite and >= 0" } }
+        Shell { if !notNegative(p0) { return "sdf: wall thickness must be finite and >= 0" } }
+    }
+    return ""
+}
+
+// The first problem in a program, or "" when sdf.compile will accept it.
+fn problem(ops: vector) -> string {
+    depth = 0
+    for i in 0..ops.len / opWords {
+        at = i * opWords
+        bad = badOp(ops, at)
+        if bad != "" { return bad }
+        tag = ops[at]
+        if tag <= u64(Op.Plane) {
+            if depth >= stackCap { return "sdf: stack overflow" }
+            depth = depth + 1
+        } else if tag <= u64(Op.SmoothIntersect) {
+            if depth < 2 { return "sdf: stack underflow" }
+            depth = depth - 1
+        } else if depth < 1 { return "sdf: stack underflow" }
+    }
+    if depth != 1 { return "sdf: program must finish with 1 value on the stack" }
+    return ""
+}
+
+// Check a program and prepare its constants. The result is the data of the
+// field sdf.distance.
+fn compile(ops: vector) -> u64[] {
+    bad = problem(ops)
+    if bad != "" { fail(bad) }
+    out = array(ops.len)
+    starts = vector(stackCap)
+    for i in 0..ops.len / opWords {
+        at = i * opWords
+        for j in 0..opWords - 1 { out[at + j] = ops[at + j] }
+        a = triple(ops, at + 1)
+        b = triple(ops, at + 4)
+        match Op(ops[at]) {
+            Capsule {
+                ba = vec.sub(b, a)
+                d = vec.dot(ba, ba)
+                vec.store(mut out, at + 4, ba)
+                if d > axisEpsilon { out[at + 8] = floatBits(1.0 / d) }
+            }
+            Torus, Plane { vec.store(mut out, at + 4, vec.mul(b, 1.0 / vec.length(b))) }
+            Cylinder {
+                ba = vec.sub(b, a)
+                len = vec.length(ba)
+                if len <= 1.0e-10 { out[at] = u64(Op.Sphere) } else {
+                    u = vec.mul(ba, 1.0 / len)
+                    vec.store(mut out, at + 1, vec.add(a, vec.mul(u, len * 0.5)))
+                    vec.store(mut out, at + 4, u)
+                    out[at + 8] = floatBits(len * 0.5)
+                }
+            }
+            Sphere, Box, Union, Subtract, Intersect, SmoothUnion, SmoothSubtract, SmoothIntersect, Round, Shell { }
+        }
+        tag = ops[at]
+        if tag <= u64(Op.Plane) { push(mut starts, at) } else if tag <= u64(Op.SmoothIntersect) {
+            second = pop(mut starts)
+            out[second + 9] = at
+        }
+    }
+    return move out
+}
+
+fn primitive(ops: u64[], at: u64, p: vec.V3) -> f64 {
+    q = vec.V3(p.x - fromBits(ops[at + 1]), p.y - fromBits(ops[at + 2]), p.z - fromBits(ops[at + 3]))
+    tag = ops[at]
+    p0 = fromBits(ops[at + 7])
+    if tag == 0 { return sqrt(q.x * q.x + q.y * q.y + q.z * q.z) - p0 }
+    b = vec.V3(fromBits(ops[at + 4]), fromBits(ops[at + 5]), fromBits(ops[at + 6]))
+    if tag == 1 { return corner(num.abs(q.x) - b.x, num.abs(q.y) - b.y, num.abs(q.z) - b.z) - p0 }
+    if tag == 2 { return along(q, b, fromBits(ops[at + 8])) - p0 }
+    if tag == 4 { return drum(q, b, p0, fromBits(ops[at + 8])) }
+    y = q.x * b.x + q.y * b.y + q.z * b.z
+    if tag == 5 { return y }
+    r = vec.length(vec.sub(q, vec.mul(b, y))) - p0
+    return sqrt(r * r + y * y) - fromBits(ops[at + 8])
+}
+
+fn combine(tag: u64, a: f64, b: f64, k: f64) -> f64 {
+    if tag == 6 { return num.min(a, b) }
+    if tag == 7 { return num.max(a, 0.0 - b) }
+    if tag == 8 { return num.max(a, b) }
+    if tag == 9 { return sminCubic(a, b, k) }
+    if tag == 10 { return 0.0 - sminCubic(0.0 - a, b, k) }
+    return 0.0 - sminCubic(0.0 - a, 0.0 - b, k)
+}
+
+// Evaluate the operations from start up to stop. The running value stays in a
+// local. Only a second operand that is itself an expression recurses, so the
+// depth never passes upstream's stack of 64.
+fn run(ops: u64[], start: u64, stop: u64, p: vec.V3) -> f64 {
+    value = primitive(ops, start, p)
+    at = start + opWords
+    while at < stop {
+        tag = ops[at]
+        if tag <= 5 {
+            use = ops[at + 9]
+            b = 0.0
+            if use == at + opWords { b = primitive(ops, at, p) } else { b = run(ops, at, use, p) }
+            value = combine(ops[use], value, b, fromBits(ops[use + 7]))
+            at = use + opWords
+        } else {
+            k = fromBits(ops[at + 7])
+            if tag == 12 { value = value - k } else { value = num.abs(value) - k }
+            at = at + opWords
+        }
+    }
+    return value
+}
+
+// A compiled program as a field.
+fn distance(program: u64[], p: vec.V3) -> f64 {
+    return run(program, 0, program.len, p)
+}
+
+// ---- Sampling domains ----
+
+// The box from low to high in nx by ny by nz cells, with the defaults of
+// upstream's SdfGrid: iso 0, lipschitz 1.5, 262,144 active bricks, 16,777,216
+// triangles and marching cubes.
+fn grid(from: vec.V3, to: vec.V3, cellsX: u64, cellsY: u64, cellsZ: u64) -> u64[] {
+    g = array(16)
+    g[nx] = cellsX
+    g[ny] = cellsY
+    g[nz] = cellsZ
+    vec.store(mut g, low, from)
+    vec.store(mut g, high, to)
+    g[lipschitz] = floatBits(1.5)
+    g[maxActiveBricks] = 262144
+    g[maxTris] = 16777216
+    return move g
+}
+
+// The same with the triangle limit of upstream's SdfGrid3D, for sdf.dense.
+fn denseGrid(from: vec.V3, to: vec.V3, cellsX: u64, cellsY: u64, cellsZ: u64) -> u64[] {
+    g = grid(from, to, cellsX, cellsY, cellsZ)
+    g[maxTris] = 524288
+    return move g
+}
+
+fn badBounds(g: u64[], who: string) -> string {
+    a = vec.load(g, low)
+    b = vec.load(g, high)
+    if !finite3(a) || !finite3(b) || !finite(fromBits(g[iso])) { return who + ": grid bounds and iso must be finite" }
+    if a.x >= b.x || a.y >= b.y || a.z >= b.z { return who + ": grid min must be strictly less than max" }
+    s = vec.sub(b, a)
+    if !positive(s.x) || !positive(s.y) || !positive(s.z) { return who + ": grid span must be finite and positive" }
+    if g[nx] == 0 || g[ny] == 0 || g[nz] == 0 { return who + ": grid dimensions must be > 0" }
+    return ""
+}
+
+// Problems that sdf.dense would stop on, or "".
+fn denseProblem(g: u64[]) -> string {
+    bad = badBounds(g, "sdf")
+    if bad != "" { return bad }
+    over = "sdf: grid cell count exceeds 4194304"
+    if g[nx] > maxCells || g[ny] > maxCells || g[nz] > maxCells { return over }
+    xy = g[nx] * g[ny]
+    if xy > maxCells { return over }
+    if xy * g[nz] > maxCells { return over }
+    return ""
+}
+
+// Problems that the sparse mesher would stop on, or "".
+fn gridProblem(g: u64[]) -> string {
+    bad = badBounds(g, "sdf_v2")
+    if bad != "" { return bad }
+    if !notNegative(fromBits(g[lipschitz])) { return "sdf_v2: lipschitz must be finite and >= 0" }
+    if g[nx] > maxDim || g[ny] > maxDim || g[nz] > maxDim { return "sdf_v2: grid dimension exceeds 1024" }
+    if g[mesher] >= Mesher.len { return "sdf_v2: unknown mesher" }
+    return ""
+}
+
+fn cellSize(g: u64[]) -> vec.V3 {
+    s = vec.sub(vec.load(g, high), vec.load(g, low))
+    return vec.V3(s.x / f64(g[nx]), s.y / f64(g[ny]), s.z / f64(g[nz]))
+}
+
+// ---- Vertices and triangles shared by the meshers ----
+
+// Box projection along the dominant axis of the normal, over the grid extent.
+fn vertex(mut verts: vector, g: u64[], p: vec.V3, n: vec.V3, key: u64) -> u64 {
+    id = verts.len / vertWords
+    vec.append(mut verts, p)
+    vec.append(mut verts, n)
+    at = verts.len
+    push(mut verts, 0)
+    push(mut verts, 0)
+    push(mut verts, key)
+    project2(mut verts, at, g, p, n)
+    return id
+}
+
+fn project2(mut verts: vector, at: u64, g: u64[], p: vec.V3, n: vec.V3) {
+    a = vec.load(g, low)
+    b = vec.load(g, high)
+    rx = (p.x - a.x) * (1.0 / (b.x - a.x))
+    ry = (p.y - a.y) * (1.0 / (b.y - a.y))
+    rz = (p.z - a.z) * (1.0 / (b.z - a.z))
+    ax = num.abs(n.x)
+    ay = num.abs(n.y)
+    az = num.abs(n.z)
+    u = rx
+    v = ry
+    if ay >= ax && ay >= az { v = rz } else if ax >= az { u = rz }
+    verts[at] = floatBits(u)
+    verts[at + 1] = floatBits(v)
+}
+
+fn point(verts: vector, id: u64) -> vec.V3 {
+    at = id * vertWords
+    return vec.V3(fromBits(verts[at]), fromBits(verts[at + 1]), fromBits(verts[at + 2]))
+}
+
+fn triangle(mut tris: vector, a: u64, b: u64, c: u64) {
+    push(mut tris, a)
+    push(mut tris, b)
+    push(mut tris, c)
+}
+
+// Split a quad along its shorter diagonal. Ties take the first.
+fn quad(mut tris: vector, verts: vector, a: u64, b: u64, c: u64, d: u64) {
+    if vec.length(vec.sub(point(verts, a), point(verts, c))) <= vec.length(vec.sub(point(verts, b), point(verts, d))) {
+        triangle(mut tris, a, b, c)
+        triangle(mut tris, a, c, d)
+    } else {
+        triangle(mut tris, a, b, d)
+        triangle(mut tris, b, c, d)
+    }
+}
+
+// The shared mesh layout with a UV section.
+fn pack(verts: vector, tris: vector) -> u64[] {
+    n = verts.len / vertWords
+    uvs = 8 + n * 6 + tris.len
+    m = array(uvs + n * 2)
+    m[0] = n
+    m[1] = tris.len / 3
+    m[2] = uvs
+    for i in 0..n {
+        at = i * vertWords
+        for j in 0..3 {
+            m[8 + i * 3 + j] = verts[at + j]
+            m[8 + (n + i) * 3 + j] = verts[at + 3 + j]
+        }
+        m[uvs + i * 2] = verts[at + 6]
+        m[uvs + i * 2 + 1] = verts[at + 7]
+    }
+    base = 8 + n * 6
+    for i in 0..tris.len { m[base + i] = tris[i] }
+    return move m
+}
+
+// Where the surface crosses an edge whose ends hold a and b.
+fn crossing(a: f64, b: f64, level: f64) -> f64 {
+    d = b - a
+    if num.abs(d) > axisEpsilon { return num.clamp((level - a) / d, 1.0e-5, 0.99999) }
+    return 0.5
+}
+
+// ---- Dense marching tetrahedra, from sdf3d.blood ----
+
+fn slope(values: u64[], g: u64[], step: vec.V3, x: u64, y: u64, z: u64) -> vec.V3 {
+    sx = g[nx] + 1
+    layer = sx * (g[ny] + 1)
+    xm = x
+    if x > 0 { xm = x - 1 }
+    xp = x
+    if x < g[nx] { xp = x + 1 }
+    ym = y
+    if y > 0 { ym = y - 1 }
+    yp = y
+    if y < g[ny] { yp = y + 1 }
+    zm = z
+    if z > 0 { zm = z - 1 }
+    zp = z
+    if z < g[nz] { zp = z + 1 }
+    row = z * layer + y * sx
+    gx = (fromBits(values[row + xp]) - fromBits(values[row + xm])) / (f64(xp - xm) * step.x)
+    gy = (fromBits(values[z * layer + yp * sx + x]) - fromBits(values[z * layer + ym * sx + x])) / (f64(yp - ym) * step.y)
+    gz = (fromBits(values[zp * layer + y * sx + x]) - fromBits(values[zm * layer + y * sx + x])) / (f64(zp - zm) * step.z)
+    return vec.V3(gx, gy, gz)
+}
+
+fn denseVertex(mut verts: vector, mut edges: wordMap, values: u64[], g: u64[], step: vec.V3, c0: u64, c1: u64) -> u64 {
+    lo = c0
+    hi = c1
+    if c1 < c0 {
+        lo = c1
+        hi = c0
+    }
+    key = (lo << 32) | hi
+    if hasKey(edges, key) { return edges[key] }
+    t = crossing(fromBits(values[lo]), fromBits(values[hi]), fromBits(g[iso]))
+    sx = g[nx] + 1
+    sy = g[ny] + 1
+    lx = lo % sx
+    ly = lo / sx % sy
+    lz = lo / sx / sy
+    hx = hi % sx
+    hy = hi / sx % sy
+    hz = hi / sx / sy
+    a = vec.load(g, low)
+    p0 = vec.V3(a.x + f64(lx) * step.x, a.y + f64(ly) * step.y, a.z + f64(lz) * step.z)
+    p1 = vec.V3(a.x + f64(hx) * step.x, a.y + f64(hy) * step.y, a.z + f64(hz) * step.z)
+    p = vec.add(p0, vec.mul(vec.sub(p1, p0), t))
+    n = unit(vec.add(vec.mul(slope(values, g, step, lx, ly, lz), 1.0 - t), vec.mul(slope(values, g, step, hx, hy, hz), t)))
+    id = vertex(mut verts, g, p, n, noKey)
+    edges[key] = id
+    return id
+}
+
+// The crossed edges of a positively oriented tetrahedron abcd for each mask of
+// inside corners, as pairs of corner digits. Four pairs make a quad.
+fn tetEdges(mask: u64) -> string {
+    if mask == 1 { return "010203" }
+    if mask == 14 { return "010302" }
+    if mask == 2 { return "101312" }
+    if mask == 13 { return "101213" }
+    if mask == 4 { return "202123" }
+    if mask == 11 { return "202321" }
+    if mask == 8 { return "303231" }
+    if mask == 7 { return "303132" }
+    if mask == 3 { return "02031312" }
+    if mask == 12 { return "20213130" }
+    if mask == 5 { return "03012123" }
+    if mask == 10 { return "12103032" }
+    if mask == 6 { return "10132320" }
+    return "01023231"
+}
+
+// Mesh (nx + 1)(ny + 1)(nz + 1) samples, x fastest, then y, then z.
+fn denseSamples(values: u64[], g: u64[], mut verts: vector, mut tris: vector) -> Result<u64> {
+    bad = denseProblem(g)
+    if bad != "" { return failure(bad) }
+    sx = g[nx] + 1
+    layer = sx * (g[ny] + 1)
+    if values.len != layer * (g[nz] + 1) { return failure("sdf: sample count must equal (nx+1)*(ny+1)*(nz+1)") }
+    for v in values {
+        if !finite(fromBits(v)) { return failure("sdf: non-finite grid sample") }
+    }
+    step = cellSize(g)
+    level = fromBits(g[iso])
+    limit = g[maxTris] * 3
+    edges = wordMap()
+    // Six tetrahedra around the diagonal from corner 0 to corner 7.
+    tets = "013705170327026704570647"
+    corners = array(8)
+    ids = array(4)
+    for iz in 0..g[nz] {
+        for iy in 0..g[ny] {
+            for ix in 0..g[nx] {
+                first = iz * layer + iy * sx + ix
+                mask = 0
+                for c in 0..8 {
+                    at = first + (c & 1) + (c >> 1 & 1) * sx + (c >> 2) * layer
+                    corners[c] = at
+                    if fromBits(values[at]) <= level { mask = mask | 1 << c }
+                }
+                if mask != 0 && mask != 255 {
+                    for t in 0..6 {
+                        inside = 0
+                        for j in 0..4 {
+                            if (mask >> (tets[t * 4 + j] - '0') & 1) == 1 { inside = inside | 1 << j }
+                        }
+                        if inside != 0 && inside != 15 {
+                            pairs = tetEdges(inside)
+                            count = pairs.len / 2
+                            if tris.len + (count - 2) * 3 > limit { return failure("sdf: mesh exceeds max_tris") }
+                            for j in 0..count {
+                                a = corners[tets[t * 4 + pairs[j * 2] - '0'] - '0']
+                                b = corners[tets[t * 4 + pairs[j * 2 + 1] - '0'] - '0']
+                                ids[j] = denseVertex(mut verts, mut edges, values, g, step, a, b)
+                            }
+                            if count == 3 { triangle(mut tris, ids[0], ids[1], ids[2]) } else { quad(mut tris, verts, ids[0], ids[1], ids[2], ids[3]) }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    return success(tris.len / 3)
+}
+
+fn samples(values: u64[], g: u64[]) -> u64[] {
+    verts = vector()
+    tris = vector()
+    r = denseSamples(values, g, mut verts, mut tris)
+    if !r.ok { fail(r.error) }
+    return pack(verts, tris)
+}
+
+// Sample a field at every corner of the grid, in the order sdf.samples reads.
+fn sample(data: u64[], field: scoped fn(u64[], vec.V3) -> f64, g: u64[]) -> u64[] {
+    bad = denseProblem(g)
+    if bad != "" { fail(bad) }
+    step = cellSize(g)
+    a = vec.load(g, low)
+    values = array((g[nx] + 1) * (g[ny] + 1) * (g[nz] + 1))
+    at = 0
+    for iz in 0..g[nz] + 1 {
+        for iy in 0..g[ny] + 1 {
+            for ix in 0..g[nx] + 1 {
+                d = field(data, vec.V3(a.x + f64(ix) * step.x, a.y + f64(iy) * step.y, a.z + f64(iz) * step.z))
+                values[at] = floatBits(d)
+                at = at + 1
+            }
+        }
+    }
+    return move values
+}
+
+// Upstream's sdf_mesh: marching tetrahedra on a full grid of at most 4,194,304
+// cells, with normals from central differences of the field.
+fn dense(data: u64[], field: scoped fn(u64[], vec.V3) -> f64, g: u64[]) -> u64[] {
+    values = sample(data, field, g)
+    verts = vector()
+    tris = vector()
+    r = denseSamples(values, g, mut verts, mut tris)
+    if !r.ok { fail(r.error) }
+    step = cellSize(g)
+    e = num.max(1.0e-5, 0.25 * num.min(step.x, num.min(step.y, step.z)))
+    for i in 0..verts.len / vertWords {
+        p = point(verts, i)
+        gx = field(data, vec.V3(p.x + e, p.y, p.z)) - field(data, vec.V3(p.x - e, p.y, p.z))
+        gy = field(data, vec.V3(p.x, p.y + e, p.z)) - field(data, vec.V3(p.x, p.y - e, p.z))
+        gz = field(data, vec.V3(p.x, p.y, p.z + e)) - field(data, vec.V3(p.x, p.y, p.z - e))
+        n = unit(vec.mul(vec.V3(gx, gy, gz), 0.5 / e))
+        at = i * vertWords
+        verts[at + 3] = floatBits(n.x)
+        verts[at + 4] = floatBits(n.y)
+        verts[at + 5] = floatBits(n.z)
+        project2(mut verts, at + 6, g, p, n)
+    }
+    return pack(verts, tris)
+}
+
+// ---- Sparse bricks, from sdf_grid.blood and sdf3d_mc.blood ----
+
+// Collect the bricks of 8 by 8 by 8 cells that may touch the surface, in z, y,
+// x order, and return how many the grid has in all. A brick is skipped when
+// the distance at its center exceeds lipschitz times its half diagonal, and a
+// near one is tested again at the centers of its octants. A lipschitz of zero
+// keeps every brick. A brick is one word: bx | by << 16 | bz << 32.
+fn plan(data: u64[], field: scoped fn(u64[], vec.V3) -> f64, g: u64[], mut bricks: vector) -> Result<u64> {
+    bad = gridProblem(g)
+    if bad != "" { return failure(bad) }
+    step = cellSize(g)
+    a = vec.load(g, low)
+    level = fromBits(g[iso])
+    lip = fromBits(g[lipschitz])
+    bx1 = (g[nx] + brick - 1) / brick
+    by1 = (g[ny] + brick - 1) / brick
+    bz1 = (g[nz] + brick - 1) / brick
+    for bz in 0..bz1 {
+        z0 = bz * brick
+        z1 = least(z0 + brick, g[nz])
+        hz = 0.5 * f64(z1 - z0) * step.z
+        cz = a.z + 0.5 * f64(z0 + z1) * step.z
+        for by in 0..by1 {
+            y0 = by * brick
+            y1 = least(y0 + brick, g[ny])
+            hy = 0.5 * f64(y1 - y0) * step.y
+            cy = a.y + 0.5 * f64(y0 + y1) * step.y
+            for bx in 0..bx1 {
+                keep = true
+                if lip > 0.0 {
+                    x0 = bx * brick
+                    x1 = least(x0 + brick, g[nx])
+                    hx = 0.5 * f64(x1 - x0) * step.x
+                    cx = a.x + 0.5 * f64(x0 + x1) * step.x
+                    bound = lip * sqrt(hx * hx + hy * hy + hz * hz)
+                    dc = field(data, vec.V3(cx, cy, cz))
+                    if !finite(dc) { return failure("sdf_v2: non-finite field sample") }
+                    ad = num.abs(dc - level)
+                    if ad > bound { keep = false } else if ad > 0.25 * bound && x1 - x0 >= 2 && y1 - y0 >= 2 && z1 - z0 >= 2 {
+                        keep = false
+                        o = 0
+                        while o < 8 && !keep {
+                            sx = 0.5 * hx
+                            if (o & 1) == 0 { sx = 0.0 - sx }
+                            sy = 0.5 * hy
+                            if (o & 2) == 0 { sy = 0.0 - sy }
+                            sz = 0.5 * hz
+                            if (o & 4) == 0 { sz = 0.0 - sz }
+                            ds = field(data, vec.V3(cx + sx, cy + sy, cz + sz))
+                            if !finite(ds) { return failure("sdf_v2: non-finite field sample") }
+                            keep = num.abs(ds - level) <= 0.5 * bound
+                            o = o + 1
+                        }
+                    }
+                }
+                if keep {
+                    if bricks.len >= g[maxActiveBricks] { return failure("sdf_v2: active bricks exceed max_active_bricks") }
+                    push(mut bricks, bx | by << 16 | bz << 32)
+                }
+            }
+        }
+    }
+    return success(bx1 * by1 * bz1)
+}
+
+fn least(a: u64, b: u64) -> u64 {
+    if a < b { return a }
+    return b
+}
+
+fn hexDigit(c: u64) -> u64 {
+    if c >= 'a' { return c - 'a' + 10 }
+    return c - '0'
+}
+
+fn casesFrom(s: string, mut table: u64[], from: u64) {
+    for i in 0..64 {
+        word = 0
+        for j in 0..16 { word = word << 4 | hexDigit(s[i * 16 + j]) }
+        table[from + i] = word
+    }
+}
+
+// One word for each mask of inside corners c = z << 2 | y << 1 | x. The top
+// four bits count triangles and every triangle takes three edges of four bits.
+// Edges 0-3 run along x, 4-7 along y and 8-11 along z.
+fn cases() -> u64[] {
+    table = array(256)
+    casesFrom(cases0, mut table, 0)
+    casesFrom(cases1, mut table, 64)
+    casesFrom(cases2, mut table, 128)
+    casesFrom(cases3, mut table, 192)
+    return move table
+}
+
+// The lower corner of each edge, one digit for each. The upper corner adds one
+// along the edge's axis.
+fn edgeCorner(e: u64) -> u64 {
+    return 0x321054106420 >> e * 4 & 15
+}
+
+fn key(x: u64, y: u64, z: u64, axis: u64) -> u64 {
+    return axis << 36 | z << 24 | y << 12 | x
+}
+
+// The cells that brick k covers along one axis and where it starts.
+fn extent(start: u64, cells: u64) -> u64 {
+    return least(brick, cells - start)
+}
+
+// Sample a block of sx by sy by sz corners from cell (x0, y0, z0) into rows of
+// stride words. The result has bit 0 for a corner inside and bit 1 for one
+// outside, or 4 when a sample is not finite.
+fn fillBlock(data: u64[], field: scoped fn(u64[], vec.V3) -> f64, g: u64[], x0: u64, y0: u64, z0: u64, sx: u64, sy: u64, sz: u64, stride: u64, mut vals: u64[]) -> u64 {
+    step = cellSize(g)
+    a = vec.load(g, low)
+    level = fromBits(g[iso])
+    seen = 0
+    for lz in 0..sz {
+        pz = a.z + f64(z0 + lz) * step.z
+        for ly in 0..sy {
+            py = a.y + f64(y0 + ly) * step.y
+            row = (lz * stride + ly) * stride
+            for lx in 0..sx {
+                d = field(data, vec.V3(a.x + f64(x0 + lx) * step.x, py, pz))
+                if !finite(d) { return 4 }
+                vals[row + lx] = floatBits(d)
+                if d <= level { seen = seen | 1 } else { seen = seen | 2 }
+            }
+        }
+    }
+    return seen
+}
+
+// Differences inside one brick, one-sided on its border.
+fn brickSlope(vals: u64[], sx: u64, sy: u64, sz: u64, step: vec.V3, x: u64, y: u64, z: u64) -> vec.V3 {
+    xm = x
+    if x > 0 { xm = x - 1 }
+    xp = least(x + 1, sx - 1)
+    ym = y
+    if y > 0 { ym = y - 1 }
+    yp = least(y + 1, sy - 1)
+    zm = z
+    if z > 0 { zm = z - 1 }
+    zp = least(z + 1, sz - 1)
+    row = (z * 9 + y) * 9
+    gx = (fromBits(vals[row + xp]) - fromBits(vals[row + xm])) / (f64(xp - xm) * step.x)
+    gy = (fromBits(vals[(z * 9 + yp) * 9 + x]) - fromBits(vals[(z * 9 + ym) * 9 + x])) / (f64(yp - ym) * step.y)
+    gz = (fromBits(vals[(zp * 9 + y) * 9 + x]) - fromBits(vals[(zm * 9 + y) * 9 + x])) / (f64(zp - zm) * step.z)
+    return vec.V3(gx, gy, gz)
+}
+
+fn cubeVertex(mut verts: vector, vals: u64[], g: u64[], x0: u64, y0: u64, z0: u64, lx: u64, ly: u64, lz: u64, axis: u64) -> u64 {
+    bnx = extent(x0, g[nx])
+    bny = extent(y0, g[ny])
+    bnz = extent(z0, g[nz])
+    hx = lx
+    hy = ly
+    hz = lz
+    border = false
+    if axis == 0 {
+        hx = lx + 1
+        border = ly == 0 || ly == bny || lz == 0 || lz == bnz
+    } else if axis == 1 {
+        hy = ly + 1
+        border = lx == 0 || lx == bnx || lz == 0 || lz == bnz
+    } else {
+        hz = lz + 1
+        border = lx == 0 || lx == bnx || ly == 0 || ly == bny
+    }
+    t = crossing(fromBits(vals[(lz * 9 + ly) * 9 + lx]), fromBits(vals[(hz * 9 + hy) * 9 + hx]), fromBits(g[iso]))
+    step = cellSize(g)
+    a = vec.load(g, low)
+    p = vec.V3(a.x + f64(x0 + lx) * step.x, a.y + f64(y0 + ly) * step.y, a.z + f64(z0 + lz) * step.z)
+    if axis == 0 { p.x = p.x + t * step.x } else if axis == 1 { p.y = p.y + t * step.y } else { p.z = p.z + t * step.z }
+    n0 = brickSlope(vals, bnx + 1, bny + 1, bnz + 1, step, lx, ly, lz)
+    n1 = brickSlope(vals, bnx + 1, bny + 1, bnz + 1, step, hx, hy, hz)
+    n = unit(vec.add(vec.mul(n0, 1.0 - t), vec.mul(n1, t)))
+    k = noKey
+    if border { k = key(x0 + lx, y0 + ly, z0 + lz, axis) }
+    return vertex(mut verts, g, p, n, k)
+}
+
+// Marching cubes in one brick. A vertex is found again through a table with
+// three edges for each corner.
+fn cubes(data: u64[], field: scoped fn(u64[], vec.V3) -> f64, g: u64[], table: u64[], b: u64, mut vals: u64[], mut ids: u64[], mut verts: vector, mut tris: vector) -> string {
+    x0 = (b & 0xFFFF) * brick
+    y0 = (b >> 16 & 0xFFFF) * brick
+    z0 = (b >> 32) * brick
+    bnx = extent(x0, g[nx])
+    bny = extent(y0, g[ny])
+    bnz = extent(z0, g[nz])
+    seen = fillBlock(data, field, g, x0, y0, z0, bnx + 1, bny + 1, bnz + 1, 9, mut vals)
+    if seen == 4 { return "sdf_v2: non-finite field sample" }
+    if seen != 3 { return "" }
+    for i in 0..2187 { ids[i] = 0 }
+    level = fromBits(g[iso])
+    limit = g[maxTris] * 3
+    for lz in 0..bnz {
+        for ly in 0..bny {
+            for lx in 0..bnx {
+                row = (lz * 9 + ly) * 9 + lx
+                mask = 0
+                if fromBits(vals[row]) <= level { mask = 1 }
+                if fromBits(vals[row + 1]) <= level { mask = mask | 2 }
+                if fromBits(vals[row + 9]) <= level { mask = mask | 4 }
+                if fromBits(vals[row + 10]) <= level { mask = mask | 8 }
+                if fromBits(vals[row + 81]) <= level { mask = mask | 16 }
+                if fromBits(vals[row + 82]) <= level { mask = mask | 32 }
+                if fromBits(vals[row + 90]) <= level { mask = mask | 64 }
+                if fromBits(vals[row + 91]) <= level { mask = mask | 128 }
+                if mask != 0 && mask != 255 {
+                    packed = table[mask]
+                    count = (packed >> 60) * 3
+                    if tris.len + count > limit { return "sdf_v2: mesh exceeds max_tris" }
+                    for j in 0..count {
+                        e = packed >> j * 4 & 15
+                        c = edgeCorner(e)
+                        ex = lx + (c & 1)
+                        ey = ly + (c >> 1 & 1)
+                        ez = lz + (c >> 2)
+                        slot = ((ez * 9 + ey) * 9 + ex) * 3 + (e >> 2)
+                        if ids[slot] == 0 { ids[slot] = cubeVertex(mut verts, vals, g, x0, y0, z0, ex, ey, ez, e >> 2) + 1 }
+                        push(mut tris, ids[slot] - 1)
+                    }
+                }
+            }
+        }
+    }
+    return ""
+}
+
+// The dual vertex of cell (cx, cy, cz) in a block that starts at (ox, oy, oz):
+// the mean of its edge crossings.
+fn netVertex(mut verts: vector, vals: u64[], g: u64[], b: u64, ox: u64, oy: u64, oz: u64, cx: u64, cy: u64, cz: u64) -> u64 {
+    level = fromBits(g[iso])
+    at = (cz * 10 + cy) * 10 + cx
+    c0 = fromBits(vals[at])
+    c1 = fromBits(vals[at + 1])
+    c2 = fromBits(vals[at + 10])
+    c3 = fromBits(vals[at + 11])
+    c4 = fromBits(vals[at + 100])
+    c5 = fromBits(vals[at + 101])
+    c6 = fromBits(vals[at + 110])
+    c7 = fromBits(vals[at + 111])
+    sumX = 0.0
+    sumY = 0.0
+    sumZ = 0.0
+    count = 0
+    for e in 0..12 {
+        c = edgeCorner(e)
+        axis = e >> 2
+        da = fromBits(vals[at + (c & 1) + (c >> 1 & 1) * 10 + (c >> 2) * 100])
+        far = 1
+        if axis == 1 { far = 10 } else if axis == 2 { far = 100 }
+        db = fromBits(vals[at + (c & 1) + (c >> 1 & 1) * 10 + (c >> 2) * 100 + far])
+        if (da <= level) != (db <= level) {
+            t = crossing(da, db, level)
+            sumX = sumX + f64(c & 1)
+            sumY = sumY + f64(c >> 1 & 1)
+            sumZ = sumZ + f64(c >> 2)
+            if axis == 0 { sumX = sumX + t } else if axis == 1 { sumY = sumY + t } else { sumZ = sumZ + t }
+            count = count + 1
+        }
+    }
+    fx = 0.5
+    fy = 0.5
+    fz = 0.5
+    if count > 0 {
+        fx = sumX / f64(count)
+        fy = sumY / f64(count)
+        fz = sumZ / f64(count)
+    }
+    gx = ox + cx
+    gy = oy + cy
+    gz = oz + cz
+    step = cellSize(g)
+    a = vec.load(g, low)
+    p = vec.V3(a.x + (f64(gx) + fx) * step.x, a.y + (f64(gy) + fy) * step.y, a.z + (f64(gz) + fz) * step.z)
+    ix = 1.0 - fx
+    iy = 1.0 - fy
+    iz = 1.0 - fz
+    dx = (iy * iz * (c1 - c0) + fy * iz * (c3 - c2) + iy * fz * (c5 - c4) + fy * fz * (c7 - c6)) / step.x
+    dy = (ix * iz * (c2 - c0) + fx * iz * (c3 - c1) + ix * fz * (c6 - c4) + fx * fz * (c7 - c5)) / step.y
+    dz = (ix * iy * (c4 - c0) + fx * iy * (c5 - c1) + ix * fy * (c6 - c2) + fx * fy * (c7 - c3)) / step.z
+    x0 = (b & 0xFFFF) * brick
+    y0 = (b >> 16 & 0xFFFF) * brick
+    z0 = (b >> 32) * brick
+    border = gx < x0 || gx + 1 >= x0 + extent(x0, g[nx]) || gy < y0 || gy + 1 >= y0 + extent(y0, g[ny]) || gz < z0 || gz + 1 >= z0 + extent(z0, g[nz])
+    k = noKey
+    if border { k = key(gx, gy, gz, 3) }
+    return vertex(mut verts, g, p, unit(vec.V3(dx, dy, dz)), k)
+}
+
+// Surface nets in one brick. The block starts one cell early, so exactly one
+// brick owns each grid edge.
+fn nets(data: u64[], field: scoped fn(u64[], vec.V3) -> f64, g: u64[], b: u64, mut vals: u64[], mut ids: u64[], mut verts: vector, mut tris: vector) -> string {
+    x0 = (b & 0xFFFF) * brick
+    y0 = (b >> 16 & 0xFFFF) * brick
+    z0 = (b >> 32) * brick
+    hx = least(x0, 1)
+    hy = least(y0, 1)
+    hz = least(z0, 1)
+    ox = x0 - hx
+    oy = y0 - hy
+    oz = z0 - hz
+    bnx = extent(x0, g[nx])
+    bny = extent(y0, g[ny])
+    bnz = extent(z0, g[nz])
+    seen = fillBlock(data, field, g, ox, oy, oz, bnx + 1 + hx, bny + 1 + hy, bnz + 1 + hz, 10, mut vals)
+    if seen == 4 { return "sdf_v2: non-finite field sample" }
+    if seen != 3 { return "" }
+    for i in 0..729 { ids[i] = 0 }
+    level = fromBits(g[iso])
+    limit = g[maxTris] * 3
+    for lz in 0..bnz {
+        for ly in 0..bny {
+            for lx in 0..bnx {
+                cx = hx + lx
+                cy = hy + ly
+                cz = hz + lz
+                at = (cz * 10 + cy) * 10 + cx
+                inside = fromBits(vals[at]) <= level
+                for axis in 0..3 {
+                    // The grid edge from this corner along the axis, and the
+                    // four cells around it in the order that faces outward.
+                    far = 1
+                    fits = y0 + ly > 0 && z0 + lz > 0
+                    if axis == 1 {
+                        far = 10
+                        fits = x0 + lx > 0 && z0 + lz > 0
+                    } else if axis == 2 {
+                        far = 100
+                        fits = x0 + lx > 0 && y0 + ly > 0
+                    }
+                    if fits && (fromBits(vals[at + far]) <= level) != inside {
+                        if tris.len + 6 > limit { return "sdf_v2: mesh exceeds max_tris" }
+                        corners = 0
+                        for j in 0..4 {
+                            // Offsets of the two other axes run 11, 01, 00, 10.
+                            s = 0
+                            if j == 0 || j == 3 { s = 1 }
+                            t = 0
+                            if j < 2 { t = 1 }
+                            nxc = cx
+                            nyc = cy
+                            nzc = cz
+                            if axis == 0 {
+                                nyc = cy - s
+                                nzc = cz - t
+                            } else if axis == 1 {
+                                nzc = cz - s
+                                nxc = cx - t
+                            } else {
+                                nxc = cx - s
+                                nyc = cy - t
+                            }
+                            slot = (nzc * 9 + nyc) * 9 + nxc
+                            if ids[slot] == 0 { ids[slot] = netVertex(mut verts, vals, g, b, ox, oy, oz, nxc, nyc, nzc) + 1 }
+                            ids[729 + j] = ids[slot] - 1
+                        }
+                        v0 = ids[729]
+                        v1 = ids[730]
+                        v2 = ids[731]
+                        v3 = ids[732]
+                        if inside { quad(mut tris, verts, v0, v1, v2, v3) } else { backQuad(mut tris, verts, v0, v1, v2, v3) }
+                    }
+                }
+            }
+        }
+    }
+    return ""
+}
+
+// The same diagonal as quad with the winding reversed.
+fn backQuad(mut tris: vector, verts: vector, a: u64, b: u64, c: u64, d: u64) {
+    if vec.length(vec.sub(point(verts, a), point(verts, c))) <= vec.length(vec.sub(point(verts, b), point(verts, d))) {
+        triangle(mut tris, a, c, b)
+        triangle(mut tris, a, d, c)
+    } else {
+        triangle(mut tris, a, d, b)
+        triangle(mut tris, b, d, c)
+    }
+}
+
+// Mesh bricks start up to stop of a plan into verts and tris, which the caller
+// starts empty. Disjoint ranges are independent.
+fn meshRange(data: u64[], field: scoped fn(u64[], vec.V3) -> f64, g: u64[], bricks: vector, start: u64, stop: u64, mut verts: vector, mut tris: vector) -> Result<u64> {
+    if start > stop || stop > bricks.len { return failure("sdf_v2: invalid brick range") }
+    vals = array(1000)
+    ids = array(2187)
+    table = cases()
+    byCubes = g[mesher] == u64(Mesher.MarchingCubes)
+    for i in start..stop {
+        bad = ""
+        if byCubes { bad = cubes(data, field, g, table, bricks[i], mut vals, mut ids, mut verts, mut tris) } else { bad = nets(data, field, g, bricks[i], mut vals, mut ids, mut verts, mut tris) }
+        if bad != "" { return failure(bad) }
+    }
+    return success(tris.len / 3)
+}
+
+// Add one range to the whole mesh and weld the vertices on brick borders.
+// Appending the ranges in plan order gives the same bits however they were cut.
+fn weld(mut allVerts: vector, mut allTris: vector, mut border: wordMap, g: u64[], verts: vector, tris: vector) -> Result<u64> {
+    if tris.len % 3 != 0 { return failure("sdf_v2: chunk index count not a multiple of 3") }
+    if (allTris.len + tris.len) / 3 > g[maxTris] { return failure("sdf_v2: mesh exceeds max_tris") }
+    n = verts.len / vertWords
+    remap = array(n)
+    for i in 0..n {
+        at = i * vertWords
+        k = verts[at + 8]
+        id = allVerts.len / vertWords
+        fresh = true
+        if k != noKey {
+            if hasKey(border, k) {
+                fresh = false
+                id = border[k]
+            } else { border[k] = id }
+        }
+        if fresh {
+            for j in 0..vertWords { push(mut allVerts, verts[at + j]) }
+        }
+        remap[i] = id
+    }
+    for t in tris { push(mut allTris, remap[t]) }
+    return success(allTris.len / 3)
+}
+
+fn meshInto(data: u64[], field: scoped fn(u64[], vec.V3) -> f64, g: u64[], mut allVerts: vector, mut allTris: vector) -> Result<Stats> {
+    bricks = vector()
+    total = plan(data, field, g, mut bricks)?
+    verts = vector()
+    tris = vector()
+    a = meshRange(data, field, g, bricks, 0, bricks.len, mut verts, mut tris)?
+    border = wordMap()
+    b = weld(mut allVerts, mut allTris, mut border, g, verts, tris)?
+    if a != b { return failure("sdf_v2: lost a triangle while welding") }
+    return success(Stats(total, bricks.len, allVerts.len / vertWords, b))
+}
+
+// Upstream's sdf_mesh_field. A closed surface inside the grid gives a closed
+// mesh that faces outward.
+fn mesh(data: u64[], field: scoped fn(u64[], vec.V3) -> f64, g: u64[]) -> u64[] {
+    verts = vector()
+    tris = vector()
+    r = meshInto(data, field, g, mut verts, mut tris)
+    if !r.ok { fail(r.error) }
+    return pack(verts, tris)
+}
+
+fn saveWords(path: string, v: vector) {
+    out = heap(v.len * 8)
+    at = 0
+    for x in v {
+        for j in 0..8 { out[at + j] = x >> j * 8 & 255 }
+        at = at + 8
+    }
+    host.write(path, out)
+}
+
+fn loadWords(path: string, mut v: vector) {
+    raw = host.read(path)
+    for i in 0..raw.len / 8 {
+        x = 0
+        for j in 0..8 { x = x | raw[i * 8 + j] << j * 8 }
+        push(mut v, x)
+    }
+}
+
+// Upstream's sdf_mesh_field_par: the same mesh, bit for bit, from up to
+// workers processes.
+fn meshParallel(data: u64[], field: scoped fn(u64[], vec.V3) -> f64, g: u64[], workers: u64) -> u64[] {
+    bricks = vector()
+    total = plan(data, field, g, mut bricks)
+    if !total.ok { fail(total.error) }
+    n = bricks.len
+    k = least(workers, n)
+    if k <= 1 { return mesh(data, field, g) }
+    name = "/tmp/velashot-sdf-" + text(host.process()) + "-"
+    pids = array(k)
+    for w in 0..k {
+        pid = host.fork()
+        if pid == 0 {
+            verts = vector()
+            tris = vector()
+            r = meshRange(data, field, g, bricks, n * w / k, n * (w + 1) / k, mut verts, mut tris)
+            if !r.ok {
+                print(r.error)
+                host.exit(1)
+            }
+            saveWords(name + text(w) + "v", verts)
+            saveWords(name + text(w) + "t", tris)
+            host.exit(0)
+        }
+        pids[w] = u64(pid)
+    }
+    good = true
+    for w in 0..k {
+        if !host.wait(i64(pids[w])) { good = false }
+    }
+    allVerts = vector()
+    allTris = vector()
+    border = wordMap()
+    trouble = ""
+    for w in 0..k {
+        if good && trouble == "" {
+            verts = vector()
+            tris = vector()
+            loadWords(name + text(w) + "v", mut verts)
+            loadWords(name + text(w) + "t", mut tris)
+            r = weld(mut allVerts, mut allTris, mut border, g, verts, tris)
+            if !r.ok { trouble = r.error }
+        }
+        host.remove(name + text(w) + "v")
+        host.remove(name + text(w) + "t")
+    }
+    if !good { fail("sdf_v2: a worker failed") }
+    if trouble != "" { fail(trouble) }
+    return pack(allVerts, allTris)
+}
+
+// ---- Normals after meshing ----
+
+// Smooth normals from another, usually finer field, with four samples each.
+fn recomputeNormals(mut m: u64[], data: u64[], fine: scoped fn(u64[], vec.V3) -> f64, eps: f64) {
+    h = 1.0e-4
+    if finite(eps) && eps > 1.0e-7 { h = eps }
+    for i in 0..m[0] {
+        p = vec.load(m, 8 + i * 3)
+        d0 = fine(data, vec.V3(p.x + h, p.y - h, p.z - h))
+        d1 = fine(data, vec.V3(p.x - h, p.y - h, p.z + h))
+        d2 = fine(data, vec.V3(p.x - h, p.y + h, p.z - h))
+        d3 = fine(data, vec.V3(p.x + h, p.y + h, p.z + h))
+        n = unit(vec.V3(d0 - d1 - d2 + d3, d2 + d3 - d0 - d1, d1 + d3 - d0 - d2))
+        vec.store(mut m, 8 + (m[0] + i) * 3, n)
+    }
+}
+
+// Tilt every normal by strength times a vector that depends on its position.
+fn perturbNormals(mut m: u64[], strength: f64, data: u64[], tilt: scoped fn(u64[], vec.V3) -> vec.V3) {
+    if finite(strength) && strength != 0.0 {
+        for i in 0..m[0] {
+            at = 8 + (m[0] + i) * 3
+            t = tilt(data, vec.load(m, 8 + i * 3))
+            vec.store(mut m, at, unit(vec.add(vec.load(m, at), vec.mul(t, strength))))
+        }
+    }
+}
+
+// ---- Crack walls, from sdf3d_ops.blood ----
+
+fn wallQuad(mut verts: vector, mut tris: vector, a: vec.V3, b: vec.V3, c: vec.V3, d: vec.V3, u0: f64, u1: f64) {
+    n = unit(vec.cross(vec.sub(b, a), vec.sub(c, a)))
+    base = verts.len / vertWords
+    for j in 0..4 {
+        p = a
+        u = u0
+        v = 0.0
+        if j == 1 { p = b }
+        if j == 2 { p = c }
+        if j == 3 { p = d }
+        if j == 1 || j == 2 { u = u1 }
+        if j > 1 { v = 1.0 }
+        vec.append(mut verts, p)
+        vec.append(mut verts, n)
+        push(mut verts, floatBits(u))
+        push(mut verts, floatBits(v))
+        push(mut verts, noKey)
+    }
+    triangle(mut tris, base, base + 1, base + 2)
+    triangle(mut tris, base, base + 2, base + 3)
+}
+
+// A thin wall below the polyline (u, v, width), from topOffset to topOffset +
+// depth against the normal. A thickness that is not positive gives one sheet.
+// Upstream's defaults: origin 0, axes +X and +Z, normal +Y, offset 0, depth
+// 0.1 and thickness 0.
+fn extrudeWall(points: u64[], origin: vec.V3, axisU: vec.V3, axisV: vec.V3, normal: vec.V3, topOffset: f64, depth: f64, thickness: f64) -> u64[] {
+    verts = vector()
+    tris = vector()
+    n = points.len / 3
+    if n < 2 || depth <= 0.0 { return pack(verts, tris) }
+    half = 0.0
+    if thickness > 0.0 { half = 0.5 * thickness }
+    up = unit(normal)
+    // For each point: left top, right top, left bottom, right bottom.
+    rail = array(n * 12)
+    arc = array(n)
+    walked = 0.0
+    for i in 0..n {
+        before = i
+        if i > 0 { before = i - 1 }
+        after = least(i + 1, n - 1)
+        pu = fromBits(points[i * 3])
+        pv = fromBits(points[i * 3 + 1])
+        if i > 0 {
+            du = pu - fromBits(points[before * 3])
+            dv = pv - fromBits(points[before * 3 + 1])
+            walked = walked + sqrt(du * du + dv * dv)
+        }
+        arc[i] = floatBits(walked)
+        tu = fromBits(points[after * 3]) - fromBits(points[before * 3])
+        tv = fromBits(points[after * 3 + 1]) - fromBits(points[before * 3 + 1])
+        tl = sqrt(tu * tu + tv * tv)
+        nu = 0.0
+        nv = 1.0
+        if tl > 1.0e-10 {
+            nu = 0.0 - tv / tl
+            nv = tu / tl
+        }
+        base = vec.add(origin, vec.add(vec.mul(axisU, pu), vec.mul(axisV, pv)))
+        side = vec.add(vec.mul(axisU, nu * half), vec.mul(axisV, nv * half))
+        top = vec.sub(base, vec.mul(up, topOffset))
+        bottom = vec.sub(base, vec.mul(up, topOffset + depth))
+        vec.store(mut rail, i * 12, vec.add(top, side))
+        vec.store(mut rail, i * 12 + 3, vec.sub(top, side))
+        vec.store(mut rail, i * 12 + 6, vec.add(bottom, side))
+        vec.store(mut rail, i * 12 + 9, vec.sub(bottom, side))
+    }
+    for i in 0..n - 1 {
+        u0 = fromBits(arc[i])
+        u1 = fromBits(arc[i + 1])
+        lt = vec.load(rail, i * 12)
+        rt = vec.load(rail, i * 12 + 3)
+        lb = vec.load(rail, i * 12 + 6)
+        rb = vec.load(rail, i * 12 + 9)
+        lt1 = vec.load(rail, i * 12 + 12)
+        rt1 = vec.load(rail, i * 12 + 15)
+        lb1 = vec.load(rail, i * 12 + 18)
+        rb1 = vec.load(rail, i * 12 + 21)
+        if half <= 0.0 { wallQuad(mut verts, mut tris, lb, lb1, lt1, lt, u0, u1) } else {
+            wallQuad(mut verts, mut tris, lb, lt, lt1, lb1, u0, u1)
+            wallQuad(mut verts, mut tris, rb, rb1, rt1, rt, u0, u1)
+            wallQuad(mut verts, mut tris, rt, rt1, lt1, lt, u0, u1)
+            wallQuad(mut verts, mut tris, lb, lb1, rb1, rb, u0, u1)
+        }
+    }
+    if half > 0.0 {
+        e = (n - 1) * 12
+        wallQuad(mut verts, mut tris, vec.load(rail, 6), vec.load(rail, 9), vec.load(rail, 3), vec.load(rail, 0), 0.0, thickness)
+        wallQuad(mut verts, mut tris, vec.load(rail, e + 9), vec.load(rail, e + 6), vec.load(rail, e), vec.load(rail, e + 3), 0.0, thickness)
+    }
+    return pack(verts, tris)
+}
+
+// ---- The shared dense Grid layout ----
+
+// Bake a field into the shared Grid layout, sampled at cell centers. Not in
+// upstream. It lets other packages read a shape without calling its field.
+fn toGrid(data: u64[], field: scoped fn(u64[], vec.V3) -> f64, corner: vec.V3, cell: f64, cellsX: u64, cellsY: u64, cellsZ: u64) -> u64[] {
+    if !positive(cell) { fail("sdf: the cell size must be positive") }
+    out = array(16 + cellsX * cellsY * cellsZ)
+    out[0] = cellsX
+    out[1] = cellsY
+    out[2] = cellsZ
+    out[3] = 1
+    out[4] = floatBits(cell)
+    vec.store(mut out, 5, corner)
+    at = 16
+    for iz in 0..cellsZ {
+        for iy in 0..cellsY {
+            for ix in 0..cellsX {
+                p = vec.V3(corner.x + (f64(ix) + 0.5) * cell, corner.y + (f64(iy) + 0.5) * cell, corner.z + (f64(iz) + 0.5) * cell)
+                out[at] = floatBits(field(data, p))
+                at = at + 1
+            }
+        }
+    }
+    return move out
+}
+
+// Which of n samples lies at or below position x, leaving one above it.
+fn cellBelow(x: f64, n: u64) -> u64 {
+    if x <= 0.0 || n < 2 { return 0 }
+    return least(u64(x), n - 2)
+}
+
+// The first channel of a shared Grid as a field: trilinear between cell
+// centers and constant outside them.
+fn fromGrid(cells: u64[], p: vec.V3) -> f64 {
+    size = fromBits(cells[4])
+    x = (p.x - fromBits(cells[5])) / size - 0.5
+    y = (p.y - fromBits(cells[6])) / size - 0.5
+    z = (p.z - fromBits(cells[7])) / size - 0.5
+    ix = cellBelow(x, cells[0])
+    iy = cellBelow(y, cells[1])
+    iz = cellBelow(z, cells[2])
+    fx = num.clamp01(x - f64(ix))
+    fy = num.clamp01(y - f64(iy))
+    fz = num.clamp01(z - f64(iz))
+    channels = cells[3]
+    dx = channels * least(1, cells[0] - 1)
+    dy = channels * cells[0] * least(1, cells[1] - 1)
+    dz = channels * cells[0] * cells[1] * least(1, cells[2] - 1)
+    at = 16 + ((iz * cells[1] + iy) * cells[0] + ix) * channels
+    a = num.mix(fromBits(cells[at]), fromBits(cells[at + dx]), fx)
+    b = num.mix(fromBits(cells[at + dy]), fromBits(cells[at + dy + dx]), fx)
+    c = num.mix(fromBits(cells[at + dz]), fromBits(cells[at + dz + dx]), fx)
+    d = num.mix(fromBits(cells[at + dz + dy]), fromBits(cells[at + dz + dy + dx]), fx)
+    return num.mix(num.mix(a, b, fy), num.mix(c, d, fy), fz)
+}
+
+// The 256 cases as hex text, 16 digits each, because a number table would be
+// rebuilt on every call. From src/geometry/sdf/sdf3d_mc_table.blood.
+const cases0 = "000000000000000010000000000008401000000000000590200000000059858410000000000004a120000000008a181020000000004a159030000005988a15811000000000000b512000000000b5184020000000001b91903000000984941b912000000000ab5a543000000ab5a508a030000004abb904b02000000000ab9a98100000000000068220000000002642402000000000682590300000045949264220000000006824a13000000a106a026030000006824a1590400059252656a5a12000000000682b513000000b5126424030000006821b91904000926b96b64b413000000ab5a54682400026a2abb502b04000682ab94a949030000006abb926b2100000000000097220000000009728402000000000572520300000084557285220000000009724a130000009728a181030000004a1572520400072857858a5a12000000000972b513000000972b518403000000720b701b04000b72b28b84b413000000ab5a5497240009728ab8b58504000b72ab2a204a03000000ab7a728a2200000000089787630000009766409603000000768780570200000000057656430000008978764a140006a176171097040004a1576568580300000076a7a15713000000897876b514000b5176497494040001b71766801603000000b76641b614000897876ab5a545b50ab06a07609705680760b70ab04a02000000000ab7a76"
+const cases1 = "1000000000000a632000000000a638402000000000a635903000000598584a6320000000004634313000000631861810300000046343159040008639839315912000000000a63b513000000a63b518403000000a631b91904000a63b98b84b413000000b54463b43400086383b8b5850400063b46b4b94903000000986963b9320000000003a8382300000023a2a424030000003a838259040003a4345592352300000082348343120000000002312104000482231421590300000092359353130000003a8382b514000b513a434023040003a83821b919053a4234924b94b4140003b5354482342300000023b2b5250548242343b4b949020000000003b93922000000000a639723000000a639728403000000a635725204000a6345784787230000009724634314000972863310830400046343157252057285788638315813000000a63972b514000a63972b518404000a631b71721205a63b72b28b84b414000546b56b63972597286383b8b5850563b46bb72b204b0400086383b8b78723000000897873a83400097393a9a4940400073a57a5a85803000000a45573a5340009738938314813000000731971910514831873857858020000000005735314000a89a97a73b515b5197393a9a494051b773a7a8780170400073a7a4b74b415973893483543b5340009733b53509302000000000b734801000000000000b73"
+const cases2 = "10000000000007b320000000007b384020000000007b359030000005985847b320000000007b34a130000007b38a181030000007b34a159040007b398a59a5a12000000000375351300000037535184030000001371791904000379398841381300000054a5a37534000a378a787585040004a343747949030000007988a378320000000007b368230000007b326424030000007b368259040007b364565969230000007b36824a140007b326a2a121040007b36824a159057b359252656a5a13000000682375351400037535126424040006823793901305379926964941391400075474a7a3682526aa37a75a502a056824a34374794904000a37a796a969220000000009b393230000009b39328403000000b325b252040005b345343284230000009b39324a140009b39328a181040004a15b332053055b353252858a5a1300000032939535140002952513218402000000000132120300000032838434140004a35435329525295325a358a58503000000a324a242020000000008a383230000006899b36934000b369b696494040005b3536568580300000045b4b3643400089b68b6b34a15b369b66a161096054a15b353656858040005b353656a5a1400036838995139159519139369649403000000136168180200000000036434154a354395389368320000000006a395040004a336838043010000000000006a3"
+const cases3 = "20000000007ba7a630000007ba7a684030000007ba7a659040007ba7a6598584300000067b6b146140007b1671610860400046747b4b159057b16718619815913000000a67751a714000675a65a5184040001a61677901705841981791671a61200000000067565430000008677508703000000679690460200000000079878630000007baa827a2400027b2baa402a04000ba87b87825905592452a42ba27b2400048242747b4b13000000b107b0270548242747b4b1590400059227b2b15214000827a87a75a51551a75a27aa402a05827a871a77901702000000000792a4130000005485827522000000000275250400048242747949010000000000007923000000ba6b629b240009ba9a69628404000a62ba2b205b05a62ba25b2452842400062946949b4b1562969b6b16108605b14b46b62b205b020000000008625b14000a62a29a95a515a62a29a95a518403000000620a601a04000a62284241a21300000095446294240006296958658502000000000462420100000000000086220000000009ba9a83000000ba4b409b030000005baa805a020000000005ba5a430000004899b149120000000009b19104000b14b485b858010000000000005b13000000895851a81400095191a9a494020000000001a81801000000000000a412000000000895854100000000000095010000000000004800000000000000000"

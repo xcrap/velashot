@@ -1,0 +1,1352 @@
+// Seamless mineral tiles in real units: cast and broken concrete, sand, basalt,
+// limestone and lime plaster. Ports Bloodshot's shading/texture/tex2d_mineral
+// with its _kernels and _lime files, in doubles.
+//
+// Lengths are meters. A tile repeats in both directions and drops detail finer
+// than its pixels. Pits and cracks are lower, darker and rougher together.
+//
+// tile() returns a sheet of five channels: linear red, green and blue from 0.02
+// to 0.85, height in meters around a mean of zero, and roughness.
+import noise
+import num
+import texture
+
+const red = 0
+const height = 3
+const rough = 4
+const sheetChannels = 5
+
+// Words of the context that every function reads, and its table of sixteen
+// directions.
+const cKind = 0
+const cPx = 1
+const cSize = 2
+const cTexel = 3
+const cNyquist = 4
+const cAge = 5
+const cSeed = 6
+const cTint = 7
+const cosines = 16
+const sines = 32
+const contextWords = 48
+
+// Scratch words: 50 for the cells of a crack, nine trowel strokes of six words,
+// and two gravel layers of nine.
+const strokes = 50
+const gravel = 104
+const scratchWords = 122
+
+const albedoLow = 0.02
+const albedoHigh = 0.85
+const maxTurned = 16000000
+
+enum Kind { ConcreteCast, ConcreteBroken, Sand, Basalt, Limestone, Plaster }
+
+// A size of zero takes the natural one. The tint multiplies the color. Age runs
+// from 0, fresh, to 1, stained and dusty.
+struct Spec {
+    px: u64
+    size: f64
+    tintR: f64
+    tintG: f64
+    tintB: f64
+    age: f64
+    seed: u64
+}
+
+struct Texel {
+    r: f64
+    g: f64
+    b: f64
+    h: f64
+    rough: f64
+}
+
+// The cell that holds a point, and the point's place in it.
+struct Grid {
+    n: i64
+    cell: f64
+    ix: i64
+    iy: i64
+    fx: f64
+    fy: f64
+}
+
+struct Pit {
+    depth: f64
+    lip: f64
+    cavity: f64
+}
+
+// Sizes and chances of one range of air holes.
+struct Holes {
+    mu: f64
+    sigma: f64
+    dMin: f64
+    dMax: f64
+    pLow: f64
+    pHigh: f64
+    seed: u64
+    cluster: u64
+}
+
+struct Edge {
+    distance: f64
+    id: u64
+}
+
+struct Grain {
+    h: f64
+    q: f64
+    id: u64
+}
+
+struct Pores {
+    open: f64
+    filled: f64
+    depth: f64
+}
+
+struct Trowel {
+    h: f64
+    ridge: f64
+    burnish: f64
+    tone: f64
+}
+
+// ---- tex2d_mineral.blood ----
+
+fn spec() -> Spec {
+    return Spec(2048, 0.0, 1.0, 1.0, 1.0, 0.35, 1)
+}
+
+// The edge length of a tile. Anything but a positive number gives the natural
+// size of the kind.
+fn sizeOf(kind: Kind, size: f64) -> f64 {
+    if texture.finite(size) && size > 0.0 { return num.clamp(size, 0.0001, 10000.0) }
+    match kind {
+        ConcreteCast { return 1.2 }
+        ConcreteBroken { return 0.6 }
+        Sand { return 0.24 }
+        Basalt { return 0.7 }
+        Limestone { return 0.9 }
+        Plaster { return 1.8 }
+    }
+}
+
+// The rough-diffuse roughness of a kind.
+fn diffuse(kind: Kind) -> f64 {
+    match kind {
+        ConcreteCast { return 0.65 }
+        ConcreteBroken { return 0.85 }
+        Sand { return 0.8 }
+        Basalt { return 0.75 }
+        Limestone { return 0.38 }
+        Plaster { return 0.55 }
+    }
+}
+
+fn context(kind: Kind, s: Spec) -> u64[] {
+    c = array(contextWords)
+    size = sizeOf(kind, s.size)
+    c[cKind] = u64(kind)
+    c[cPx] = s.px
+    c[cSize] = floatBits(size)
+    c[cTexel] = floatBits(size / f64(s.px))
+    c[cNyquist] = floatBits(0.48 * f64(s.px))
+    c[cAge] = floatBits(texture.unit(texture.finiteOr(s.age, 0.35)))
+    c[cSeed] = s.seed & 0xFFFFFFFF
+    c[cTint] = floatBits(num.max(0.0, texture.finiteOr(s.tintR, 1.0)))
+    c[cTint + 1] = floatBits(num.max(0.0, texture.finiteOr(s.tintG, 1.0)))
+    c[cTint + 2] = floatBits(num.max(0.0, texture.finiteOr(s.tintB, 1.0)))
+    for i in 0..16 {
+        c[cosines + i] = floatBits(num.cos(f64(i) * num.tau() / 16.0))
+        c[sines + i] = floatBits(num.sin(f64(i) * num.tau() / 16.0))
+    }
+    return move c
+}
+
+// The five-channel sheet, the same for any number of workers.
+fn tile(kind: Kind, s: Spec, workers: u64) -> u64[] {
+    if s.px == 0 { return texture.make(0, 0, sheetChannels) }
+    c = context(kind, s)
+    out = texture.bakeRows(c, s.px, s.px, sheetChannels, scratchWords, row, workers)
+    middle = texture.mean(out, height)
+    if texture.finite(middle) {
+        for i in 0..s.px * s.px {
+            at = texture.head + i * sheetChannels + height
+            out[at] = floatBits(fromBits(out[at]) - middle)
+        }
+    }
+    return move out
+}
+
+// Opaque color from a sheet.
+fn albedo(t: u64[]) -> u64[] {
+    out = texture.like(t, 4)
+    for i in 0..texture.count(t) {
+        for j in 0..3 { out[texture.head + i * 4 + j] = t[texture.head + i * t[texture.channels] + j] }
+        out[texture.head + i * 4 + 3] = floatBits(1.0)
+    }
+    return move out
+}
+
+// Tangent-space normals from the height of a sheet that spans `size` meters.
+fn normals(t: u64[], size: f64) -> u64[] {
+    h = texture.channel(t, height)
+    return texture.toNormal(h, f64(t[texture.width]) / size)
+}
+
+fn row(c: u64[], y: u64, mut s: u64[], mut out: u64[], at: u64) {
+    inverse = 1.0 / f64(c[cPx])
+    v = (f64(y) + 0.5) * inverse
+    to = at
+    for x in 0..c[cPx] {
+        t = texel(c, (f64(x) + 0.5) * inverse, v, mut s)
+        out[to] = floatBits(t.r)
+        out[to + 1] = floatBits(t.g)
+        out[to + 2] = floatBits(t.b)
+        out[to + 3] = floatBits(t.h)
+        out[to + 4] = floatBits(t.rough)
+        to = to + sheetChannels
+    }
+}
+
+fn texel(c: u64[], u: f64, v: f64, mut s: u64[]) -> Texel {
+    match Kind(c[cKind]) {
+        ConcreteCast { return concreteCast(c, u, v, mut s) }
+        ConcreteBroken { return concreteBroken(c, u, v, mut s) }
+        Sand { return sand(c, u, v) }
+        Basalt { return basalt(c, u, v, mut s) }
+        Limestone { return limestone(c, u, v, mut s) }
+        Plaster { return plaster(c, u, v, mut s) }
+    }
+}
+
+fn wrapInto(i: i64, n: i64) -> i64 {
+    r = i % n
+    if r < 0 { return r + n }
+    return r
+}
+
+fn seedOf(c: u64[], tag: u64) -> u64 {
+    return noise.mix32(c[cSeed] ^ (tag * 0x9E3779B1))
+}
+
+// A standard normal number, clamped to three deviations.
+fn gauss(h1: u64, h2: u64) -> f64 {
+    r = sqrt(-2.0 * num.log(num.max(noise.toUnit(h1), 0.00001)))
+    return texture.limit(r * num.cos(num.tau() * noise.toUnit(h2)), -3.0, 3.0)
+}
+
+// How many cells of about this size fit across the tile.
+fn cells(c: u64[], cell: f64, least: i64) -> i64 {
+    raw = fromBits(c[cSize]) / cell
+    if !texture.finite(raw) || raw >= 16384.0 { return 16384 }
+    n = i64(num.floor(raw + 0.5))
+    if n < least { return least }
+    return n
+}
+
+fn grid(c: u64[], u: f64, v: f64, cell: f64, least: i64) -> Grid {
+    n = cells(c, cell, least)
+    x = noise.wrap(u) * f64(n)
+    y = noise.wrap(v) * f64(n)
+    ix = i64(x)
+    iy = i64(y)
+    return Grid(n, fromBits(c[cSize]) / f64(n), ix, iy, x - f64(ix), y - f64(iy))
+}
+
+// How visible a feature of this size is, between two sizes in pixels.
+fn band(c: u64[], feature: f64, low: f64, high: f64) -> f64 {
+    texelSize = fromBits(c[cTexel])
+    return texture.smoothstep(low * texelSize, high * texelSize, feature)
+}
+
+fn slope(c: u64[], h: u64, dx: f64, dy: f64) -> f64 {
+    return fromBits(c[cosines + (h & 15)]) * dx + fromBits(c[sines + (h & 15)]) * dy
+}
+
+// Periodic gradient noise on a turned lattice with a * a + b * b cells, which
+// hides the grid and still tiles.
+fn turned(c: u64[], u: f64, v: f64, a: i64, b: i64, seed: u64) -> f64 {
+    n = a * a + b * b
+    if n <= 0 { return 0.0 }
+    wu = noise.wrap(u)
+    wv = noise.wrap(v)
+    x = f64(a) * wu - f64(b) * wv
+    y = f64(b) * wu + f64(a) * wv
+    ix = noise.cell(x)
+    iy = noise.cell(y)
+    fx = x - f64(ix)
+    fy = y - f64(iy)
+    x0 = wrapInto(a * ix + b * iy, n)
+    y0 = wrapInto(a * iy - b * ix, n)
+    x1 = wrapInto(x0 + a, n)
+    y1 = wrapInto(y0 - b, n)
+    d00 = slope(c, noise.hash(seed, x0, y0, 0, 0), fx, fy)
+    d10 = slope(c, noise.hash(seed, x1, y1, 0, 0), fx - 1.0, fy)
+    d01 = slope(c, noise.hash(seed, wrapInto(x0 + b, n), wrapInto(y0 + a, n), 0, 0), fx, fy - 1.0)
+    d11 = slope(c, noise.hash(seed, wrapInto(x1 + b, n), wrapInto(y1 + a, n), 0, 0), fx - 1.0, fy - 1.0)
+    sx = noise.fade(fx)
+    low = d00 + (d10 - d00) * sx
+    high = d01 + (d11 - d01) * sx
+    return texture.limit((low + (high - low) * noise.fade(fy)) * 1.414, -1.0, 1.0)
+}
+
+// Periodic gradient noise with its own count of cells each way, for strata.
+fn strata(c: u64[], u: f64, v: f64, nx: i64, ny: i64, seed: u64) -> f64 {
+    if nx <= 0 || ny <= 0 { return 0.0 }
+    x = noise.wrap(u) * f64(nx)
+    y = noise.wrap(v) * f64(ny)
+    ix = i64(x)
+    iy = i64(y)
+    fx = x - f64(ix)
+    fy = y - f64(iy)
+    x0 = ix % nx
+    y0 = iy % ny
+    x1 = (x0 + 1) % nx
+    y1 = (y0 + 1) % ny
+    d00 = slope(c, noise.hash(seed, x0, y0, 0, 0), fx, fy)
+    d10 = slope(c, noise.hash(seed, x1, y0, 0, 0), fx - 1.0, fy)
+    d01 = slope(c, noise.hash(seed, x0, y1, 0, 0), fx, fy - 1.0)
+    d11 = slope(c, noise.hash(seed, x1, y1, 0, 0), fx - 1.0, fy - 1.0)
+    sx = noise.fade(fx)
+    low = d00 + (d10 - d00) * sx
+    high = d01 + (d11 - d01) * sx
+    return texture.limit((low + (high - low) * noise.fade(fy)) * 1.414, -1.0, 1.0)
+}
+
+// Octaves of turned noise that stop below the pixel limit, from -1 to 1, or
+// ridged from 0 to 1. Each octave turns by 26.6 degrees and is sqrt(5) finer.
+fn fractal(c: u64[], u: f64, v: f64, a0: i64, b0: i64, octaves: u64, gain: f64, seed: u64, ridged: bool) -> f64 {
+    nyquist = fromBits(c[cNyquist])
+    a = a0
+    b = b0
+    amplitude = 1.0
+    sum = 0.0
+    total = 0.0
+    o = 0
+    while o < octaves {
+        n = a * a + b * b
+        frequency = sqrt(f64(n))
+        if n <= 0 || n > maxTurned || frequency >= nyquist { o = octaves } else {
+            fade = 1.0
+            if frequency > nyquist * 0.65 { fade = 1.0 - texture.smoothstep(nyquist * 0.65, nyquist, frequency) }
+            g = turned(c, u, v, a, b, seed ^ (o * 0x85EBCA77 & 0xFFFFFFFF))
+            if ridged {
+                r = 1.0 - num.abs(g)
+                sum = sum + amplitude * (0.5 + (r * r - 0.5) * fade)
+            } else {
+                sum = sum + amplitude * fade * g
+            }
+            total = total + amplitude
+            next = a + a - b
+            b = a + b + b
+            a = next
+            amplitude = amplitude * gain
+            o = o + 1
+        }
+    }
+    if total <= 0.0 {
+        if ridged { return 0.5 }
+        return 0.0
+    }
+    if ridged { return num.clamp01(sum / total) }
+    return texture.limit(sum / total, -1.0, 1.0)
+}
+
+fn fbm(c: u64[], u: f64, v: f64, a: i64, b: i64, octaves: u64, gain: f64, seed: u64) -> f64 {
+    return fractal(c, u, v, a, b, octaves, gain, seed, false)
+}
+
+fn ridges(c: u64[], u: f64, v: f64, a: i64, b: i64, octaves: u64, gain: f64, seed: u64) -> f64 {
+    return fractal(c, u, v, a, b, octaves, gain, seed, true)
+}
+
+fn atLeastOne(n: i64) -> i64 {
+    if n < 1 { return 1 }
+    return n
+}
+
+// Dense fine grain from a coarse size down to a sixteenth of it.
+fn grit(c: u64[], u: f64, v: f64, coarse: f64, seed: u64) -> f64 {
+    p1 = f64(cells(c, coarse, 4))
+    p2 = f64(cells(c, coarse * 0.67, 5))
+    g1 = fbm(c, u, v, i64(p1 * 0.894), atLeastOne(i64(p1 * 0.447)), 4, 0.82, seed)
+    g2 = fbm(c, u, v, i64(p2 * 0.6), i64(0) - atLeastOne(i64(p2 * 0.8)), 4, 0.82, seed ^ 0x517CC1B7)
+    return texture.limit(0.72 * (g1 + g2), -1.0, 1.0)
+}
+
+// Distance to the nearest border between periodic Voronoi cells, in cells, and
+// the hash of the cell.
+fn border(u: f64, v: f64, period: i64, seed: u64, mut s: u64[]) -> Edge {
+    if period <= 1 { return Edge(1.0, 0) }
+    x = noise.wrap(u) * f64(period)
+    y = noise.wrap(v) * f64(period)
+    ix = i64(x)
+    iy = i64(y)
+    fx = x - f64(ix)
+    fy = y - f64(iy)
+    best = 16.0
+    near = 0
+    id = 0
+    for k in 0..25 {
+        i = i64(k % 5) - 2
+        j = i64(k / 5) - 2
+        h = noise.hash(seed, wrapInto(ix + i, period), wrapInto(iy + j, period), 0, 0)
+        sx = f64(i) + 0.05 + 0.9 * noise.jitter(h) - fx
+        sy = f64(j) + 0.05 + 0.9 * noise.jitter(h >> 16) - fy
+        s[k] = floatBits(sx)
+        s[25 + k] = floatBits(sy)
+        d2 = sx * sx + sy * sy
+        if d2 < best {
+            best = d2
+            near = k
+            id = h
+        }
+    }
+    nx = fromBits(s[near])
+    ny = fromBits(s[25 + near])
+    edge = 8.0
+    for k in 0..25 {
+        sx = fromBits(s[k])
+        sy = fromBits(s[25 + k])
+        dx = sx - nx
+        dy = sy - ny
+        len2 = dx * dx + dy * dy
+        if len2 > 0.00000001 { edge = num.min(edge, 0.5 * ((nx + sx) * dx + (ny + sy) * dy) / sqrt(len2)) }
+    }
+    return Edge(num.max(0.0, edge), id)
+}
+
+// The same with ragged borders, in meters.
+fn jagged(c: u64[], u: f64, v: f64, cell: f64, warp: f64, seed: u64, mut s: u64[]) -> Edge {
+    size = fromBits(c[cSize])
+    n = cells(c, cell, 3)
+    wp = cells(c, cell * 0.45, 5)
+    wb = wp / 2
+    if wb < 2 { wb = i64(2) }
+    wx = fbm(c, u, v, wp, wb, 4, 0.46, seed ^ 0x1111) * warp / size
+    wy = fbm(c, u, v, i64(0) - wb, wp, 4, 0.46, seed ^ 0x2222) * warp / size
+    e = border(u + wx, v + wy, n, seed, mut s)
+    return Edge(e.distance * size / f64(n), e.id)
+}
+
+// Coverage of a hairline crack. Cracks finer than a pixel keep their energy.
+fn crackCover(c: u64[], distance: f64, wide: f64) -> f64 {
+    texelSize = fromBits(c[cTexel])
+    aa = 0.65 * texelSize
+    half = num.max(0.5 * wide, 0.5 * texelSize)
+    cover = 1.0 - texture.smoothstep(num.max(0.0, half - aa), half + aa, distance)
+    return cover * num.clamp01(wide / num.max(wide, 0.85 * texelSize))
+}
+
+// Clustered round air holes with sizes from a log-normal distribution.
+fn bugholes(c: u64[], u: f64, v: f64, cell: f64, t: Holes, rim: f64) -> Pit {
+    out = Pit(0.0, 0.0, 0.0)
+    if band(c, t.dMax, 0.9, 2.2) <= 0.0 { return out }
+    g = grid(c, u, v, cell, 3)
+    for k in 0..9 { out = bughole(c, g, i64(k % 3) - 1, i64(k / 3) - 1, t, rim, out) }
+    return out
+}
+
+fn bughole(c: u64[], g: Grid, i: i64, j: i64, t: Holes, rim: f64, before: Pit) -> Pit {
+    aa = 0.65 * fromBits(c[cTexel])
+    farthest = 0.5 * t.dMax * 1.45 + aa
+    wx = wrapInto(g.ix + i, g.n)
+    wy = wrapInto(g.iy + j, g.n)
+    h0 = noise.hash(t.seed, wx, wy, 0, 0)
+    h1 = noise.mix32(h0 ^ 0x27D4EB2F)
+    roll = noise.toUnit(h1)
+    if roll > t.pHigh { return before }
+    ox = noise.jitter(h0)
+    oy = noise.jitter(h0 >> 16)
+    dx = (g.fx - (f64(i) + ox)) * g.cell
+    dy = (g.fy - (f64(j) + oy)) * g.cell
+    d2 = dx * dx + dy * dy
+    if d2 > farthest * farthest { return before }
+    // The density at the hole's own center, so no hole is cut.
+    cu = (f64(wx) + ox) / f64(g.n)
+    cv = (f64(wy) + oy) / f64(g.n)
+    k1 = 0.5 + 0.5 * turned(c, cu, cv, 3, 2, t.cluster)
+    k2 = 0.5 + 0.5 * turned(c, cu, cv, 5, -4, t.cluster ^ 0x517CC1B7)
+    dense = texture.smoothstep(0.36, 0.78, 0.6 * k1 + 0.4 * k2)
+    if roll > num.mix(t.pLow, t.pHigh, dense * dense) { return before }
+    h2 = noise.mix32(h1)
+    h3 = noise.mix32(h2)
+    diameter = texture.limit(num.exp(t.mu + t.sigma * gauss(h2, h3)), t.dMin, t.dMax)
+    radius = num.min(0.5 * diameter, 0.46 * g.cell)
+    seen = band(c, diameter, 0.7, 1.8)
+    if seen <= 0.0 { return before }
+    distance = sqrt(d2)
+    angle = num.atan2(dy, dx)
+    phase = noise.toUnit(noise.mix32(h3)) * num.tau()
+    re = radius * (1.0 + 0.09 * num.cos(2.0 * angle + phase) + 0.055 * num.sin(3.0 * angle - 1.7 * phase) + 0.08 * rim)
+    if distance >= re + aa + 0.22 * radius { return before }
+    out = before
+    inside = 1.0 - texture.smoothstep(re - num.max(aa, 0.14 * re), re + aa * 0.5, distance)
+    if inside > 0.0 {
+        q = texture.limit(distance / num.max(re, 0.000001), 0.0, 1.0)
+        bowl = sqrt(num.max(0.0, 1.0 - q * q * q))
+        deep = texture.limit(diameter * (0.48 + 0.36 * noise.toUnit(noise.mix32(h3 ^ 0x9E37))), 0.001, 0.004)
+        floor = 1.0 + 0.16 * rim * (1.0 - q)
+        out.depth = num.max(out.depth, num.min(deep * bowl * floor, 0.004) * inside * seen)
+        out.cavity = num.max(out.cavity, (0.3 + 0.7 * bowl) * inside * seen)
+    }
+    lip = 1.0 - texture.smoothstep(0.0, num.max(aa, 0.13 * re), num.abs(distance - re * 1.05))
+    out.lip = num.max(out.lip, lip * (1.0 - inside) * num.min(0.00012, 0.045 * radius) * seen)
+    return out
+}
+
+fn finish(c: u64[], r: f64, g: f64, b: f64, h: f64, roughness: f64) -> Texel {
+    return Texel(texture.limit(r * fromBits(c[cTint]), albedoLow, albedoHigh), texture.limit(g * fromBits(c[cTint + 1]), albedoLow, albedoHigh), texture.limit(b * fromBits(c[cTint + 2]), albedoLow, albedoHigh), texture.finiteOr(h, 0.0), texture.unit(texture.finiteOr(roughness, 0.5)))
+}
+
+fn concreteCast(c: u64[], u: f64, v: f64, mut s: u64[]) -> Texel {
+    age = fromBits(c[cAge])
+    sWarp = seedOf(c, 101)
+    sMottle = seedOf(c, 102)
+    sSand = seedOf(c, 105)
+    sCrack = seedOf(c, 107)
+    sCluster = seedOf(c, 108)
+
+    wx = fbm(c, u, v, 3, 2, 4, 0.55, sWarp) * 0.06
+    wy = fbm(c, u, v, -2, 3, 4, 0.55, sWarp ^ 0x6D2B79F5) * 0.06
+    wu = u + wx
+    wv = v + wy
+    cloud = fbm(c, wu, wv, 3, 2, 5, 0.62, sMottle)
+    cloud2 = fbm(c, u - wy * 0.8, v + wx * 0.8, 5, -3, 4, 0.6, sMottle ^ 0x13579BDF)
+    mottle = 0.52 * cloud + 0.48 * cloud2
+
+    // Blotches of 1 to 6 cm, then sand and paste down to 0.3 mm.
+    mp = cells(c, 0.032, 4)
+    skin = fbm(c, wu, wv, mp, mp / 2, 4, 0.65, sSand)
+    fine = grit(c, u, v, 0.006, sSand ^ 0x9E3779B9)
+    speck = grit(c, u, v, 0.0026, sSand ^ 0x3C6EF372)
+    pinhole = texture.smoothstep(0.32, 0.62, 0.22 * skin - speck)
+    grains = texture.smoothstep(0.36, 0.68, speck)
+    blotch = texture.smoothstep(-0.35, 0.45, skin * 0.7 + cloud2 * 0.6) - 0.5
+
+    base = 0.448 + 0.095 * mottle + 0.052 * blotch + 0.028 * fine + 0.032 * speck + 0.028 * grains - 0.088 * pinhole
+    warm = 0.018 * cloud2 + 0.009 * skin
+    r = base + 0.011 + warm
+    g = base + 0.001 + warm * 0.35
+    b = base - 0.019 - warm * 0.55
+
+    // Damp patches, rust and pale lime.
+    damp = fbm(c, wu, wv, 4, -2, 4, 0.6, seedOf(c, 103))
+    moist = texture.smoothstep(-0.02, 0.46, damp + 0.25 * skin) * (0.22 + 0.78 * age)
+    mk = 1.0 - 0.24 * moist
+    r = r * mk
+    g = g * mk * (1.0 - 0.014 * moist)
+    b = b * mk * (1.0 - 0.032 * moist)
+
+    bleed = fbm(c, wu, wv, 5, 3, 4, 0.64, seedOf(c, 104))
+    rust = texture.smoothstep(0.12, 0.54, bleed + 0.22 * skin) * age * 0.44
+    r = num.mix(r, 0.27, rust)
+    g = num.mix(g, 0.168, rust)
+    b = num.mix(b, 0.1, rust)
+
+    lime = texture.smoothstep(0.16, 0.56, 0.38 * skin - cloud2) * (0.08 + 0.22 * age)
+    r = num.mix(r, 0.58, lime)
+    g = num.mix(g, 0.57, lime)
+    b = num.mix(b, 0.54, lime)
+
+    h = 0.0002 * cloud + 0.000075 * skin + 0.000052 * fine + 0.000068 * speck - 0.00024 * pinhole
+    sheen = fbm(c, wu, wv, 4, -3, 3, 0.55, seedOf(c, 106))
+    matte = texture.limit(0.75 + 0.12 * sheen + 0.05 * skin + 0.05 * fine - 0.05 * moist + 0.06 * lime + 0.08 * pinhole, 0.62, 0.9)
+
+    // Air holes 1 to 9 mm wide and 1 to 4 mm deep.
+    p1 = bugholes(c, u, v, 0.021, Holes(-5.85, 0.56, 0.0014, 0.009, 0.015, 0.36, seedOf(c, 109), sCluster), fine)
+    p2 = bugholes(c, u, v, 0.0085, Holes(-6.34, 0.38, 0.001, 0.0038, 0.012, 0.26, seedOf(c, 110), sCluster), fine)
+    depth = num.max(p1.depth, p2.depth)
+    lip = num.max(p1.lip, p2.lip)
+    hollow = num.max(p1.cavity, p2.cavity)
+
+    // Hairline cracks 0.1 to 0.3 mm wide.
+    crack = 0.0
+    if fromBits(c[cTexel]) < 0.003 {
+        gate = texture.smoothstep(0.14 - 0.14 * age, 0.42 - 0.1 * age, fbm(c, u, v, 3, 2, 3, 0.55, sCrack ^ 0x4242) + 0.25 * skin)
+        if gate > 0.001 {
+            e = jagged(c, u, v, 0.16, 0.024, sCrack, mut s)
+            crack = crackCover(c, e.distance, 0.00014 + 0.00016 * gate) * gate
+        }
+    }
+
+    h = h + lip * (1.0 - hollow) - depth - 0.0005 * crack
+    shine = texture.limit(lip / 0.00012, 0.0, 1.0) * 0.03
+    r = r + shine
+    g = g + shine
+    b = b + shine * 0.9
+    cavity = num.max(hollow, crack * 0.85)
+    dark = 1.0 - 0.82 * cavity
+    r = r * dark
+    g = g * dark * (1.0 - 0.02 * cavity)
+    b = b * dark * (1.0 - 0.04 * cavity)
+    dust = hollow * hollow * age * 0.22
+    r = num.mix(r, 0.3, dust)
+    g = num.mix(g, 0.28, dust)
+    b = num.mix(b, 0.24, dust)
+    return finish(c, r, g, b, h, num.mix(matte, 0.95, cavity))
+}
+
+// ---- tex2d_mineral_kernels.blood: broken concrete ----
+
+// Crushed stones and the sockets that lost theirs. Nine words from `to` hold the
+// topmost one: stone, rim, socket, height, red, green, blue, roughness, order.
+fn stones(c: u64[], u: f64, v: f64, cell: f64, dMin: f64, dMax: f64, chance: f64, lost: f64, ragged: f64, seed: u64, mut s: u64[], to: u64) {
+    for i in 0..4 { s[to + i] = 0 }
+    for i in 4..7 { s[to + i] = floatBits(0.3) }
+    s[to + 7] = floatBits(0.65)
+    s[to + 8] = floatBits(-1.0)
+    seen = band(c, dMax, 0.9, 2.2)
+    if seen > 0.0 {
+        g = grid(c, u, v, cell, 3)
+        for k in 0..9 { stone(c, g, i64(k % 3) - 1, i64(k / 3) - 1, dMin, dMax, chance, lost, ragged, seed, seen, mut s, to) }
+    }
+}
+
+fn stone(c: u64[], g: Grid, i: i64, j: i64, dMin: f64, dMax: f64, chance: f64, lost: f64, ragged: f64, seed: u64, seen: f64, mut s: u64[], to: u64) {
+    aa = 0.7 * fromBits(c[cTexel])
+    h0 = noise.hash(seed, wrapInto(g.ix + i, g.n), wrapInto(g.iy + j, g.n), 0, 0)
+    h1 = noise.mix32(h0)
+    if noise.toUnit(h1) > chance { return }
+    dx = (g.fx - (f64(i) + 0.08 + 0.84 * noise.jitter(h0))) * g.cell
+    dy = (g.fy - (f64(j) + 0.08 + 0.84 * noise.jitter(h0 >> 16))) * g.cell
+    h2 = noise.mix32(h1)
+    diameter = num.mix(dMin, dMax, noise.toUnit(h2))
+    radius = num.min(0.5 * diameter, 0.45 * g.cell)
+    reach = radius * 1.72 + 1.58 * (aa + 0.0003)
+    if dx * dx + dy * dy > reach * reach { return }
+    h3 = noise.mix32(h2)
+    turn = noise.toUnit(h3) * num.tau()
+    sr = num.sin(turn)
+    cr = num.cos(turn)
+    aspect = 0.56 + 0.44 * noise.toUnit(noise.mix32(h3 ^ 0x7777))
+    lx = dx * cr + dy * sr
+    ly = (dy * cr - dx * sr) / aspect
+    // Six planes cut the stone.
+    d = 0.0 - radius
+    hs = h3
+    for k in 0..6 {
+        hs = noise.mix32(hs)
+        a = f64(k) * 1.0471976 + noise.toSigned(hs) * 0.36
+        far = radius * (0.62 + 0.34 * noise.toUnit(noise.mix32(hs ^ 0x3333)))
+        d = num.max(d, lx * num.cos(a) + ly * num.sin(a) - far)
+    }
+    d = d + ragged * radius * 0.13
+    if d > aa + 0.0003 { return }
+    h4 = noise.mix32(hs)
+    order = noise.toUnit(h4)
+    m = (1.0 - texture.smoothstep(0.0 - aa, aa, d)) * seen
+    gate = texture.smoothstep(-0.15, 0.45, ragged + noise.toSigned(noise.mix32(h4 ^ 0x19)) * 0.3)
+    rim = (1.0 - texture.smoothstep(0.0, num.max(aa, 0.00028), num.abs(d))) * gate * seen
+    if m > 0.01 && order > fromBits(s[to + 8]) {
+        s[to + 8] = floatBits(order)
+        h5 = noise.mix32(h4)
+        if noise.toUnit(h5) < lost {
+            deep = texture.limit((0.0 - d) / num.max(radius * 0.5, 0.00001), 0.0, 1.0)
+            drop = (0.0014 + 0.0022 * (diameter / dMax)) * sqrt(deep)
+            s[to] = 0
+            s[to + 1] = floatBits(rim * 0.6)
+            s[to + 2] = floatBits(m)
+            s[to + 3] = floatBits(0.0 - drop * m)
+            for k in 4..7 { s[to + k] = floatBits(0.3) }
+            s[to + 7] = floatBits(0.91)
+            return
+        }
+        h6 = noise.mix32(h5)
+        tx = noise.toSigned(h6) * 0.42
+        ty = noise.toSigned(noise.mix32(h6 ^ 0x5555)) * 0.42
+        c1 = 0.0 - num.abs(lx * 0.18 - ly * 0.12 + radius * 0.04 * noise.toSigned(h5))
+        c2 = 0.0 - num.abs(lx * 0.08 + ly * 0.16)
+        ridge = num.max(c1, c2) * 0.8
+        if (h6 & 1) == 0 { ridge = c1 }
+        if (h6 & 3) == 0 { ridge = 0.0 }
+        edge = radius * (0.06 + 0.12 * noise.toUnit(noise.mix32(h6 ^ 0x2222)))
+        bevel = texture.limit((0.0 - d) / num.max(edge, aa), 0.0, 1.0)
+        burial = num.mix(-0.0002, 0.0015, noise.toUnit(noise.mix32(h6 ^ 0x9999)))
+        sort = noise.toUnit(noise.mix32(h6))
+        tv = noise.toUnit(noise.mix32(h5 ^ 0x1234))
+        base = 0.46 + 0.16 * tv
+        r = base + 0.012
+        gr = base
+        b = base - 0.025
+        matte = 0.34 + 0.22 * tv
+        if sort < 0.54 {
+            base = 0.19 + 0.16 * tv
+            r = base + 0.006
+            gr = base + 0.002
+            b = base - 0.006
+            matte = 0.6 + 0.18 * tv
+        } else if sort < 0.82 {
+            base = 0.16 + 0.14 * tv
+            r = base * 1.12
+            gr = base * 0.89
+            b = base * 0.66
+            matte = 0.46 + 0.18 * tv
+        }
+        s[to] = floatBits(m)
+        s[to + 1] = floatBits(rim)
+        s[to + 2] = 0
+        s[to + 3] = floatBits((burial + lx * tx + ly * ty + ridge) * bevel * m)
+        s[to + 4] = floatBits(r)
+        s[to + 5] = floatBits(gr)
+        s[to + 6] = floatBits(b)
+        s[to + 7] = floatBits(matte)
+    } else if rim > fromBits(s[to + 1]) && fromBits(s[to]) < 0.5 {
+        s[to + 1] = floatBits(rim)
+    }
+}
+
+fn sandInPaste(c: u64[], g: Grid, i: i64, j: i64, seed: u64, micro: f64, seen: f64, before: Texel) -> Texel {
+    aa = 0.6 * fromBits(c[cTexel])
+    h0 = noise.hash(seed, wrapInto(g.ix + i, g.n), wrapInto(g.iy + j, g.n), 0, 0)
+    h1 = noise.mix32(h0)
+    if noise.toUnit(h1) > 0.78 { return before }
+    dx = (g.fx - (f64(i) + noise.jitter(h0))) * g.cell
+    dy = (g.fy - (f64(j) + noise.jitter(h0 >> 16))) * g.cell
+    h2 = noise.mix32(h1)
+    us = noise.toUnit(h2)
+    radius = num.min(0.5 * num.mix(0.0006, 0.0029, us * (0.45 + 0.55 * us)), 0.45 * g.cell)
+    reach = radius * 1.35 + aa
+    if dx * dx + dy * dy > reach * reach { return before }
+    turn = noise.toUnit(noise.mix32(h2 ^ 0x31)) * num.pi()
+    sa = num.sin(turn)
+    ca = num.cos(turn)
+    lx = dx * ca + dy * sa
+    ly = (dy * ca - dx * sa) * (1.15 + 0.55 * noise.toUnit(noise.mix32(h1 ^ 0x7)))
+    d = sqrt(lx * lx + ly * ly) + micro * radius * 0.35
+    m = (1.0 - texture.smoothstep(radius - aa, radius + aa, d)) * seen * 0.85
+    if m <= 0.0 { return before }
+    h3 = noise.mix32(h2)
+    sort = noise.toUnit(h3)
+    tv = noise.toUnit(noise.mix32(h3 ^ 0x55))
+    base = 0.09 + 0.08 * tv
+    r = base
+    gr = base
+    b = base * 1.04
+    matte = 0.52
+    if sort < 0.44 {
+        r = 0.54 + 0.14 * tv
+        gr = r * 0.96
+        b = r * 0.88
+        matte = 0.38
+    } else if sort < 0.82 {
+        base = 0.32 + 0.14 * tv
+        r = base * 1.12
+        gr = base * 0.9
+        b = base * 0.65
+        matte = 0.65
+    }
+    q = texture.limit(d / num.max(radius, 0.000001), 0.0, 1.0)
+    lift = (1.0 - q) * radius * 0.5 * m
+    if (h3 & 7) == 0 { lift = lift * -0.8 }
+    return Texel(num.mix(before.r, r, m), num.mix(before.g, gr, m), num.mix(before.b, b, m), before.h + lift, num.mix(before.rough, matte, m))
+}
+
+fn concreteBroken(c: u64[], u: f64, v: f64, mut s: u64[]) -> Texel {
+    age = fromBits(c[cAge])
+    s0 = seedOf(c, 201)
+    wu = u + fbm(c, u, v, 3, 2, 4, 0.58, s0) * 0.045
+    wv = v + fbm(c, u, v, -2, 3, 4, 0.58, s0 ^ 0x4321) * 0.045
+    broadRidge = ridges(c, wu, wv, 3, 1, 5, 0.62, seedOf(c, 202)) - 0.5
+    broad = fbm(c, wu, wv, 4, -2, 4, 0.58, seedOf(c, 203))
+    mp = cells(c, 0.012, 6)
+    mid = ridges(c, wu, wv, mp, mp / 2, 3, 0.68, seedOf(c, 204)) - 0.5
+    fine = grit(c, u, v, 0.0045, seedOf(c, 205))
+    micro = grit(c, u, v, 0.0018, seedOf(c, 209))
+
+    hBroad = 0.0034 * broad + 0.0028 * broadRidge
+    base = 0.445 + 0.072 * broad + 0.058 * mid + 0.046 * fine + 0.052 * micro
+    t = Texel(base + 0.018, base + 0.004, base - 0.028, hBroad + 0.0009 * mid + 0.00032 * fine + 0.00028 * micro, texture.limit(0.89 + 0.06 * micro - 0.05 * mid, 0.78, 0.97))
+
+    // Sand grains of 0.5 to 3 mm: clear, tan and dark.
+    seen = band(c, 0.0022, 0.8, 2.0)
+    if seen > 0.0 {
+        g = grid(c, u, v, 0.0024, 4)
+        seed = seedOf(c, 206)
+        for k in 0..9 { t = sandInPaste(c, g, i64(k % 3) - 1, i64(k / 3) - 1, seed, micro, seen, t) }
+    }
+    r = t.r
+    gr = t.g
+    b = t.b
+    h = t.h
+    matte = t.rough
+
+    // Stones, on coordinates bent a little so their edges break unevenly.
+    bend = 0.00085 / fromBits(c[cSize])
+    au = u + fine * bend
+    av = v + mid * bend
+    ragged = 0.65 * fine + 0.35 * micro
+    stones(c, au, av, 0.0128, 0.006, 0.012, 0.66, 0.18, ragged, seedOf(c, 207), mut s, gravel)
+    stones(c, au, av, 0.0076, 0.004, 0.0076, 0.6, 0.16, ragged, seedOf(c, 208), mut s, gravel + 9)
+    at = gravel
+    if fromBits(s[at]) + fromBits(s[at + 2]) < fromBits(s[at + 9]) + fromBits(s[at + 11]) { at = at + 9 }
+    m = fromBits(s[at])
+    socket = fromBits(s[at + 2])
+    lift = fromBits(s[at + 3])
+    if m > 0.0 {
+        h = num.mix(h, hBroad + 0.00007 * mid + 0.000045 * fine + 0.00003 * micro + lift, m)
+        grain = 1.0 + 0.18 * fine + 0.1 * micro
+        cling = texture.smoothstep(0.1, 0.55, mid + 0.4 * fine) * (0.22 + 0.28 * age)
+        r = num.mix(r, num.mix(fromBits(s[at + 4]) * grain, 0.46, cling), m)
+        gr = num.mix(gr, num.mix(fromBits(s[at + 5]) * grain, 0.44, cling), m)
+        b = num.mix(b, num.mix(fromBits(s[at + 6]) * grain, 0.4, cling), m)
+        matte = num.mix(matte, num.mix(fromBits(s[at + 7]), 0.9, cling), m)
+    } else if socket > 0.0 {
+        h = h + lift + 0.00015 * micro * socket
+        dim = 1.0 - 0.36 * socket
+        r = r * dim
+        gr = gr * dim
+        b = b * dim
+        matte = num.mix(matte, 0.93, socket)
+    }
+    rim = num.max(fromBits(s[gravel + 1]), fromBits(s[gravel + 10])) * (1.0 - 0.65 * m)
+    h = h - 0.00028 * rim
+    dark = 1.0 - 0.26 * rim
+    matte = num.mix(matte, 0.95, rim)
+
+    // Low places are darker and hold pale dust.
+    low = texture.smoothstep(0.0003, -0.0028, hBroad + lift * 0.5)
+    dark = dark * (1.0 - 0.22 * low)
+    dust = (low * 0.52 + socket * 0.32) * (0.28 + 0.62 * age)
+    r = num.mix(r * dark, 0.49, dust)
+    gr = num.mix(gr * dark, 0.468, dust)
+    b = num.mix(b * dark, 0.425, dust)
+    return finish(c, r, gr, b, h, num.mix(matte, 0.95, dust))
+}
+
+// ---- Sand ----
+
+// The highest grain over a point.
+fn packed(c: u64[], u: f64, v: f64, cell: f64, dMin: f64, dMax: f64, sunk: f64, seed: u64, before: Grain) -> Grain {
+    g = grid(c, u, v, cell, 4)
+    best = before
+    for k in 0..9 {
+        i = i64(k % 3) - 1
+        j = i64(k / 3) - 1
+        h0 = noise.hash(seed, wrapInto(g.ix + i, g.n), wrapInto(g.iy + j, g.n), 0, 0)
+        dx = (g.fx - (f64(i) + 0.06 + 0.88 * noise.jitter(h0))) * g.cell
+        dy = (g.fy - (f64(j) + 0.06 + 0.88 * noise.jitter(h0 >> 16))) * g.cell
+        h1 = noise.mix32(h0)
+        radius = num.min(0.5 * num.mix(dMin, dMax, noise.toUnit(h1)), 0.98 * g.cell)
+        if dx * dx + dy * dy < radius * radius * 1.18 {
+            h2 = noise.mix32(h1)
+            turn = noise.toUnit(h2) * num.pi()
+            sa = num.sin(turn)
+            ca = num.cos(turn)
+            aspect = 1.0 + 0.42 * noise.toUnit(noise.mix32(h2 ^ 0x1357))
+            lx = (dx * ca + dy * sa) / (radius * 1.06)
+            ly = (dy * ca - dx * sa) * aspect / (radius * 1.06)
+            q2 = lx * lx + ly * ly
+            if q2 < 1.0 {
+                h3 = noise.mix32(h2)
+                dome = radius * 0.7 * sqrt(1.0 - q2)
+                tilt = (dx * noise.toSigned(h3) + dy * noise.toSigned(noise.mix32(h3 ^ 0x5A5A))) * 0.3 * (1.0 - q2)
+                top = sunk + noise.toUnit(noise.mix32(h1 ^ 0x3C3C)) * 0.000085 + dome + tilt
+                if top > best.h { best = Grain(top, sqrt(q2), h3) }
+            }
+        }
+    }
+    return best
+}
+
+fn sand(c: u64[], u: f64, v: f64) -> Texel {
+    age = fromBits(c[cAge])
+    s0 = seedOf(c, 301)
+    wx = fbm(c, u, v, 3, 1, 3, 0.52, s0) * 0.05
+    wy = fbm(c, u, v, -1, 3, 3, 0.52, s0 ^ 0x99) * 0.05
+    cp = cells(c, 0.03, 3)
+    clump = fbm(c, u + wx, v + wy, cp, cp / 3, 3, 0.55, seedOf(c, 302))
+    streak = band(c, 0.018, 1.0, 2.5)
+    if streak > 0.0 {
+        s1 = strata(c, u + wx * 1.6, v + wy * 2.0, cells(c, 0.042, 4), cells(c, 0.016, 6), seedOf(c, 303))
+        s2 = strata(c, u - wy * 1.2, v + wx * 1.4, cells(c, 0.029, 5), cells(c, 0.011, 8), seedOf(c, 306))
+        streak = texture.smoothstep(0.08, 0.68, 0.6 * s1 + 0.4 * s2) * streak
+    }
+    meanR = 0.566 * (1.0 + 0.042 * clump - 0.055 * streak)
+    meanG = 0.384 * (1.0 + 0.038 * clump - 0.058 * streak)
+    meanB = 0.212 * (1.0 + 0.032 * clump - 0.052 * streak)
+    seen = band(c, 0.00022, 0.7, 1.55)
+    if seen <= 0.0 { return finish(c, meanR, meanG, meanB, 0.00028 * clump, texture.limit(0.78 - 0.03 * clump + 0.04 * age, 0.65, 0.9)) }
+
+    grain = packed(c, u, v, 0.00022, 0.00016, 0.00032, 0.0, seedOf(c, 304), Grain(-1.0, 1.0, 0))
+    grain = packed(c, u, v, 0.00017, 0.00012, 0.00025, -0.00004, seedOf(c, 305), grain)
+    r = 0.31
+    g = 0.195
+    b = 0.1
+    matte = 0.94
+    h = -0.00008
+    if grain.h > -0.5 {
+        hm = noise.mix32(grain.id)
+        hv = noise.toUnit(noise.mix32(hm))
+        roll = noise.toUnit(hm)
+        // About one grain in 25 is a dark mineral, more in the streaks.
+        dark = texture.limit(0.032 + 0.048 * streak, 0.02, 0.085)
+        r = num.mix(0.55, 0.74, hv)
+        g = num.mix(0.35, 0.52, hv)
+        b = num.mix(0.165, 0.285, hv)
+        matte = 0.46 + 0.18 * (1.0 - hv)
+        if roll < dark {
+            g = 0.055 + 0.045 * hv
+            r = g * 1.12
+            b = g * 0.92
+            matte = 0.34 + 0.18 * hv
+        } else if roll < dark + 0.06 {
+            r = 0.66 + 0.1 * hv
+            g = 0.3 + 0.07 * hv
+            b = 0.125 + 0.045 * hv
+            matte = 0.5 + 0.16 * hv
+        } else if roll < dark + 0.18 {
+            r = 0.69 + 0.11 * hv
+            g = r * 0.86
+            b = r * 0.66
+            matte = 0.24 + 0.16 * hv
+        }
+        crevice = texture.smoothstep(0.52, 1.0, grain.q)
+        shade = 1.0 - 0.3 * crevice
+        r = r * shade
+        g = g * shade * (1.0 - 0.04 * crevice)
+        b = b * shade * (1.0 - 0.07 * crevice)
+        matte = num.mix(matte, 0.92, crevice)
+        h = grain.h
+    }
+    k = 1.012 + 0.036 * clump - 0.022 * streak
+    return finish(c, num.mix(meanR, r * k, seen), num.mix(meanG, g * k, seen), num.mix(meanB, b * k, seen), 0.00028 * clump + h * seen, num.mix(0.78, matte + 0.06 * age, seen))
+}
+
+// ---- Basalt ----
+
+// Gas bubbles stretched along the flow.
+fn vesicles(c: u64[], u: f64, v: f64, cell: f64, dMin: f64, dMax: f64, pLow: f64, pHigh: f64, flow: f64, rim: f64, seed: u64, cluster: u64) -> Pit {
+    out = Pit(0.0, 0.0, 0.0)
+    if band(c, dMax, 0.9, 2.2) <= 0.0 { return out }
+    g = grid(c, u, v, cell, 3)
+    for k in 0..9 { out = vesicle(c, g, i64(k % 3) - 1, i64(k / 3) - 1, dMin, dMax, pLow, pHigh, flow, rim, seed, cluster, out) }
+    return out
+}
+
+fn vesicle(c: u64[], g: Grid, i: i64, j: i64, dMin: f64, dMax: f64, pLow: f64, pHigh: f64, flow: f64, rim: f64, seed: u64, cluster: u64, before: Pit) -> Pit {
+    aa = 0.65 * fromBits(c[cTexel])
+    wx = wrapInto(g.ix + i, g.n)
+    wy = wrapInto(g.iy + j, g.n)
+    h0 = noise.hash(seed, wx, wy, 0, 0)
+    h1 = noise.mix32(h0)
+    roll = noise.toUnit(h1)
+    if roll > pHigh { return before }
+    ox = noise.jitter(h0)
+    oy = noise.jitter(h0 >> 16)
+    dx = (g.fx - (f64(i) + ox)) * g.cell
+    dy = (g.fy - (f64(j) + oy)) * g.cell
+    h2 = noise.mix32(h1)
+    us = noise.toUnit(h2)
+    diameter = num.mix(dMin, dMax, us * us)
+    rx = num.min(0.5 * diameter, 0.46 * g.cell)
+    reach = rx * 1.34 + 1.08 * aa
+    if dx * dx + dy * dy > reach * reach { return before }
+    dense = 0.5 + 0.5 * turned(c, (f64(wx) + ox) / f64(g.n), (f64(wy) + oy) / f64(g.n), 3, -2, cluster)
+    if roll > num.mix(pLow, pHigh, texture.smoothstep(0.25, 0.78, dense)) { return before }
+    h3 = noise.mix32(h2)
+    ry = rx / (1.2 + 0.95 * noise.toUnit(h3))
+    seen = band(c, 2.0 * ry, 0.65, 1.8)
+    if seen <= 0.0 { return before }
+    turn = flow + noise.toSigned(noise.mix32(h3 ^ 0x4444)) * 0.36
+    sa = num.sin(turn)
+    ca = num.cos(turn)
+    lx = (dx * ca + dy * sa) / num.max(rx, 0.000001)
+    ly = (dy * ca - dx * sa) / num.max(ry, 0.000001)
+    q = sqrt(lx * lx + ly * ly) + 0.34 * rim
+    soft = aa / num.max(ry, 0.000001)
+    if q >= 1.0 + soft { return before }
+    inside = 1.0 - texture.smoothstep(num.max(0.0, 1.0 - num.max(0.2, soft)), 1.0 + 0.5 * soft, q)
+    qc = texture.limit(q, 0.0, 1.0)
+    bowl = sqrt(num.max(0.0, 1.0 - qc * qc))
+    deep = texture.limit(diameter * 0.55, 0.00045, 0.0038) * bowl * (1.0 + 0.22 * rim) * inside * seen
+    return Pit(num.max(before.depth, deep), 0.0, num.max(before.cavity, (0.42 + 0.58 * bowl) * inside * seen))
+}
+
+// Pale feldspar needles about 1 mm long.
+fn lath(c: u64[], g: Grid, i: i64, j: i64, seed: u64, seen: f64, before: Texel) -> Texel {
+    aa = 0.55 * fromBits(c[cTexel])
+    longest = num.min(0.00066, 0.45 * g.cell)
+    widest = num.min(0.00013, 0.45 * g.cell)
+    h0 = noise.hash(seed, wrapInto(g.ix + i, g.n), wrapInto(g.iy + j, g.n), 0, 0)
+    h1 = noise.mix32(h0)
+    if noise.toUnit(h1) > 0.3 { return before }
+    dx = (g.fx - (f64(i) + noise.jitter(h0))) * g.cell
+    dy = (g.fy - (f64(j) + noise.jitter(h0 >> 16))) * g.cell
+    if dx * dx + dy * dy > (longest + aa) * (longest + aa) + (widest + aa) * (widest + aa) { return before }
+    h2 = noise.mix32(h1)
+    turn = noise.toUnit(h2) * num.pi()
+    sa = num.sin(turn)
+    ca = num.cos(turn)
+    hl = num.min(0.00032 + 0.00034 * noise.toUnit(noise.mix32(h2 ^ 0x11)), longest)
+    hw = num.min(0.00008 + 0.00005 * noise.toUnit(noise.mix32(h2 ^ 0x22)), widest)
+    d = num.max(num.abs(dx * ca + dy * sa) - hl, num.abs(dy * ca - dx * sa) - hw)
+    m = (1.0 - texture.smoothstep(aa * -0.3, aa, d)) * seen * 0.68
+    if m <= 0.0 { return before }
+    pale = 0.1 + 0.055 * noise.toUnit(noise.mix32(h1 ^ 0x55))
+    return Texel(num.mix(before.r, pale * 0.96, m), num.mix(before.g, pale, m), num.mix(before.b, pale * 1.05, m), before.h + 0.00003 * m, num.mix(before.rough, 0.42, m))
+}
+
+// Dark green olivine specks.
+fn olivine(c: u64[], g: Grid, i: i64, j: i64, seed: u64, micro: f64, seen: f64, before: Texel) -> Texel {
+    aa = 0.55 * fromBits(c[cTexel])
+    h0 = noise.hash(seed, wrapInto(g.ix + i, g.n), wrapInto(g.iy + j, g.n), 0, 0)
+    h1 = noise.mix32(h0)
+    if noise.toUnit(h1) > 0.22 { return before }
+    dx = (g.fx - (f64(i) + noise.jitter(h0))) * g.cell
+    dy = (g.fy - (f64(j) + noise.jitter(h0 >> 16))) * g.cell
+    radius = num.min(0.0003 + 0.00055 * noise.toUnit(noise.mix32(h1)), 0.45 * g.cell)
+    reach = radius * 1.45 + aa
+    if dx * dx + dy * dy > reach * reach { return before }
+    d = sqrt(dx * dx + dy * dy) + micro * radius * 0.45
+    m = (1.0 - texture.smoothstep(radius - aa, radius + aa, d)) * seen * 0.72
+    if m <= 0.0 { return before }
+    tv = noise.toUnit(noise.mix32(h1 ^ 0x73))
+    return Texel(num.mix(before.r, 0.082 + 0.032 * tv, m), num.mix(before.g, 0.078 + 0.024 * (1.0 - tv), m), num.mix(before.b, 0.038 + 0.01 * tv, m), before.h + 0.00004 * m, num.mix(before.rough, 0.36, m))
+}
+
+fn basalt(c: u64[], u: f64, v: f64, mut s: u64[]) -> Texel {
+    age = fromBits(c[cAge])
+    s0 = seedOf(c, 401)
+    wu = u + fbm(c, u, v, 3, 2, 4, 0.56, s0) * 0.045
+    wv = v + fbm(c, u, v, -2, 3, 4, 0.56, s0 ^ 0x88) * 0.045
+    broad = fbm(c, wu, wv, 3, 2, 5, 0.6, seedOf(c, 402))
+    ridge = ridges(c, wu, wv, 4, -3, 5, 0.64, seedOf(c, 403)) - 0.5
+    mp = cells(c, 0.018, 5)
+    mid = ridges(c, wu, wv, mp, mp / 2, 3, 0.66, seedOf(c, 413)) - 0.5
+    fine = grit(c, u, v, 0.0055, seedOf(c, 404))
+    micro = grit(c, u, v, 0.0022, seedOf(c, 414))
+
+    base = 0.052 + 0.016 * broad + 0.012 * ridge + 0.009 * mid + 0.01 * fine + 0.007 * micro
+    t = Texel(base * 0.94, base, base * 1.11, 0.0017 * broad + 0.0011 * ridge + 0.00042 * mid + 0.00014 * fine + 0.00017 * micro, texture.limit(0.76 - 0.08 * broad + 0.07 * fine + 0.05 * micro, 0.6, 0.9))
+
+    seen = band(c, 0.0011, 0.8, 2.0)
+    if seen > 0.0 {
+        g = grid(c, u, v, 0.0026, 4)
+        seed = seedOf(c, 405)
+        for k in 0..9 { t = lath(c, g, i64(k % 3) - 1, i64(k / 3) - 1, seed, seen, t) }
+    }
+    seen = band(c, 0.0014, 0.8, 2.0)
+    if seen > 0.0 {
+        g = grid(c, u, v, 0.0085, 3)
+        seed = seedOf(c, 406)
+        for k in 0..9 { t = olivine(c, g, i64(k % 3) - 1, i64(k / 3) - 1, seed, micro, seen, t) }
+    }
+
+    // Bubbles of 0.5 to 8 mm.
+    flow = 0.32 + 0.22 * broad
+    cluster = seedOf(c, 415)
+    rim = 0.65 * fine + 0.35 * micro
+    v1 = vesicles(c, u, v, 0.012, 0.002, 0.008, 0.18, 0.64, flow, rim, seedOf(c, 407), cluster)
+    v2 = vesicles(c, u, v, 0.0044, 0.0005, 0.0028, 0.28, 0.78, flow, rim, seedOf(c, 408), cluster)
+    depth = num.max(v1.depth, v2.depth)
+    hollow = num.max(v1.cavity, v2.cavity)
+
+    // Cooling cracks, with blocks that sit a little higher or lower.
+    h = t.h
+    crack = 0.0
+    halo = 0.0
+    if f64(cells(c, 0.13, 4)) < fromBits(c[cNyquist]) * 0.6 {
+        e = jagged(c, u, v, 0.13, 0.013, seedOf(c, 411), mut s)
+        gate = texture.smoothstep(-0.08, 0.36, broad * 0.75 + ridge * 0.65 + 0.08)
+        crack = crackCover(c, e.distance, 0.00014 + 0.00048 * gate) * gate
+        halo = (1.0 - texture.smoothstep(0.0, 0.018, e.distance)) * gate
+        h = h + noise.toSigned(e.id) * 0.00022 * gate * texture.smoothstep(0.0, 0.003, e.distance)
+    }
+
+    // Brown weathering along cracks and in patches.
+    stain = fbm(c, wu, wv, 4, 3, 4, 0.58, seedOf(c, 412))
+    rind = texture.limit((texture.smoothstep(0.08, 0.58, stain + 0.25 * mid) * 0.5 + halo * 0.45) * age * 0.65, 0.0, 0.72)
+    cavity = num.max(hollow, crack)
+    dark = 1.0 - 0.68 * cavity
+    dust = (hollow * hollow * 0.48 + crack * 0.38) * age * (0.25 + 0.75 * age)
+    r = num.mix(num.mix(t.r, 0.125, rind) * dark, 0.22, dust)
+    gr = num.mix(num.mix(t.g, 0.078, rind) * dark, 0.198, dust)
+    b = num.mix(num.mix(t.b, 0.046, rind) * dark, 0.168, dust)
+    return finish(c, r, gr, b, h - depth - 0.0014 * crack, num.mix(num.mix(t.rough, 0.88, rind), 0.95, cavity))
+}
+
+// ---- tex2d_mineral_lime.blood: limestone ----
+
+// Ragged pores along the bedding, some open and some filled.
+fn pores(c: u64[], u: f64, bv: f64, cellX: f64, cellY: f64, small: f64, large: f64, pLow: f64, pHigh: f64, jag: f64, seed: u64, bed: u64) -> Pores {
+    out = Pores(0.0, 0.0, 0.0)
+    seen = band(c, large * 0.45, 0.8, 2.0)
+    if seen <= 0.0 { return out }
+    nx = cells(c, cellX, 3)
+    ny = cells(c, cellY, 4)
+    cx = fromBits(c[cSize]) / f64(nx)
+    cy = fromBits(c[cSize]) / f64(ny)
+    sx = noise.wrap(u) * f64(nx)
+    sy = noise.wrap(bv) * f64(ny)
+    ix = i64(sx)
+    iy = i64(sy)
+    aa = 0.6 * fromBits(c[cTexel])
+    for k in 0..9 {
+        i = i64(k % 3) - 1
+        j = i64(k / 3) - 1
+        wx = wrapInto(ix + i, nx)
+        wy = wrapInto(iy + j, ny)
+        h0 = noise.hash(seed, wx, wy, 0, 0)
+        h1 = noise.mix32(h0)
+        roll = noise.toUnit(h1)
+        if roll <= pHigh {
+            ox = noise.jitter(h0)
+            oy = noise.jitter(h0 >> 16)
+            dx = (sx - f64(ix) - (f64(i) + ox)) * cx
+            dy = (sy - f64(iy) - (f64(j) + oy)) * cy
+            h2 = noise.mix32(h1)
+            us = noise.toUnit(h2)
+            rx = num.min(num.mix(small, large, us * us), 0.46 * cx)
+            ry = num.min(rx / (2.6 + 3.4 * noise.toUnit(noise.mix32(h2 ^ 0x77))), 0.44 * cy)
+            if num.abs(dx) <= rx * 1.505 + 0.5 * aa * rx / ry && num.abs(dy) <= ry * 1.505 + 0.5 * aa {
+                // The bed at the pore's own center, so no pore is cut.
+                gate = texture.smoothstep(-0.2, 0.45, 0.0 - strata(c, (f64(wx) + ox) / f64(nx), (f64(wy) + oy) / f64(ny), 3, 11, bed))
+                if roll <= num.mix(pLow, pHigh, gate) {
+                    q = sqrt(dx * dx / (rx * rx) + dy * dy / (ry * ry)) + 0.48 * jag
+                    soft = aa / num.max(ry, 0.000001)
+                    m = (1.0 - texture.smoothstep(num.max(0.0, 1.0 - num.max(0.22, soft)), 1.0 + 0.5 * soft, q)) * seen
+                    if m > 0.0 {
+                        if noise.toUnit(noise.mix32(h2)) < 0.44 {
+                            qc = texture.limit(q, 0.0, 1.0)
+                            bowl = sqrt(num.max(0.0, 1.0 - qc * qc)) * (0.75 + 0.45 * (0.5 - jag))
+                            out.open = num.max(out.open, m)
+                            out.depth = num.max(out.depth, (0.0006 + 0.0015 * us) * bowl * m)
+                        } else { out.filled = num.max(out.filled, m) }
+                    }
+                }
+            }
+        }
+    }
+    return out
+}
+
+// Curved flecks of shell.
+fn fossil(c: u64[], g: Grid, i: i64, j: i64, seed: u64, micro: f64, seen: f64, before: Texel) -> Texel {
+    aa = 0.6 * fromBits(c[cTexel])
+    h0 = noise.hash(seed, wrapInto(g.ix + i, g.n), wrapInto(g.iy + j, g.n), 0, 0)
+    h1 = noise.mix32(h0)
+    if noise.toUnit(h1) > 0.36 { return before }
+    dx = (g.fx - (f64(i) + noise.jitter(h0))) * g.cell
+    dy = (g.fy - (f64(j) + noise.jitter(h0 >> 16))) * g.cell
+    h2 = noise.mix32(h1)
+    radius = num.min(0.0009 + 0.0018 * noise.toUnit(h2), 0.45 * g.cell)
+    thick = num.max(aa, 0.0004)
+    reach = radius * 0.72 + thick + 0.00025
+    if dx * dx + dy * dy > reach * reach { return before }
+    turn = noise.toUnit(noise.mix32(h2 ^ 0x17)) * num.tau()
+    sa = num.sin(turn)
+    ca = num.cos(turn)
+    lx = dx * ca + dy * sa
+    ly = dy * ca - dx * sa
+    d = sqrt(lx * lx + ly * ly * 2.0) + 0.00025 * micro
+    m = (1.0 - texture.smoothstep(0.0, thick, num.abs(d - radius * 0.72))) * texture.smoothstep(-0.0002, 0.0005, ly) * seen * 0.6
+    matte = num.mix(before.rough, 0.35, m)
+    if (h1 & 1) == 0 { return Texel(num.mix(before.r, 0.71, m), num.mix(before.g, 0.67, m), num.mix(before.b, 0.58, m), before.h, matte) }
+    return Texel(num.mix(before.r, 0.41, m), num.mix(before.g, 0.37, m), num.mix(before.b, 0.3, m), before.h, matte)
+}
+
+// One bed of strata, or nothing where the pixels cannot show it.
+fn bedding(c: u64[], u: f64, bv: f64, nx: i64, ny: i64, tag: u64) -> f64 {
+    if f64(ny) >= fromBits(c[cNyquist]) { return 0.0 }
+    return strata(c, u, bv, nx, ny, seedOf(c, tag))
+}
+
+fn limestone(c: u64[], u: f64, v: f64, mut s: u64[]) -> Texel {
+    age = fromBits(c[cAge])
+    s0 = seedOf(c, 501)
+    bed2 = seedOf(c, 503)
+    bv = v + fbm(c, u, v, 3, 1, 4, 0.54, s0) * 0.032 + strata(c, u, v, 3, 7, s0 ^ 0x33) * 0.012
+    b1 = strata(c, u, bv, 2, 5, seedOf(c, 502))
+    b2 = strata(c, u, bv, 3, 11, bed2)
+    b3 = bedding(c, u, bv, 4, 23, 504)
+    b4 = bedding(c, u, bv, 6, 47, 505)
+    b5 = bedding(c, u, bv, 9, 97, 515)
+    b6 = bedding(c, u, bv, 14, 193, 516)
+    bed = 0.15 * b1 + 0.25 * b2 + 0.24 * b3 + 0.17 * b4 + 0.12 * b5 + 0.07 * b6
+    ribbon = texture.smoothstep(-0.35, 0.35, bed) - 0.5
+
+    cloud = fbm(c, u, bv, 4, -2, 4, 0.58, seedOf(c, 506))
+    fine = grit(c, u, v, 0.008, seedOf(c, 507))
+    micro = grit(c, u, v, 0.003, seedOf(c, 517))
+    tone = 0.135 * bed + 0.075 * ribbon + 0.045 * cloud + 0.028 * fine + 0.024 * micro - 0.028 * age
+    hue = 0.024 * b2 - 0.018 * b3 + 0.012 * b4
+    polish = fbm(c, u, v, 3, 2, 3, 0.52, seedOf(c, 508))
+    t = Texel(0.568 + tone + hue * 0.5, 0.502 + tone * 0.93, 0.396 + tone * 0.82 - hue, 0.00009 * bed + 0.000035 * cloud + 0.000028 * fine + 0.000018 * micro, texture.limit(0.46 + 0.1 * polish - 0.06 * bed + 0.04 * fine + 0.05 * age, 0.35, 0.6))
+
+    seen = band(c, 0.0035, 0.9, 2.2)
+    if seen > 0.0 {
+        g = grid(c, u, bv, 0.022, 3)
+        seed = seedOf(c, 509)
+        for k in 0..9 { t = fossil(c, g, i64(k % 3) - 1, i64(k / 3) - 1, seed, micro, seen, t) }
+    }
+    r = t.r
+    gr = t.g
+    b = t.b
+    h = t.h
+    matte = t.rough
+
+    // A fresh slab is filled and honed. Wear opens the pores again.
+    jag = 0.55 * bedding(c, u, bv, 45, 160, 519) + 0.25 * b6 + 0.25 * fine
+    open = num.mix(0.06, 1.0, num.min(age / 0.35, 1.0))
+    p1 = pores(c, u, bv, 0.026, 0.0085, 0.0025, 0.011, 0.1 * open, 0.5 * open, jag, seedOf(c, 510), bed2)
+    p2 = pores(c, u, bv, 0.01, 0.004, 0.0009, 0.0038, 0.14 * open, 0.54 * open, jag, seedOf(c, 518), bed2)
+    filled = num.max(p1.filled, p2.filled)
+    if filled > 0.0 {
+        fillTone = 0.63
+        if p1.filled > p2.filled { fillTone = 0.43 }
+        r = num.mix(r, fillTone + 0.03 * micro, filled * 0.68)
+        gr = num.mix(gr, fillTone * 0.89, filled * 0.68)
+        b = num.mix(b, fillTone * 0.71, filled * 0.68)
+        h = h - 0.00009 * filled
+        matte = num.mix(matte, 0.64, filled)
+    }
+
+    // Calcite veins.
+    if f64(cells(c, 0.3, 3)) < fromBits(c[cNyquist]) * 0.5 {
+        gate = texture.smoothstep(0.02, 0.42, fbm(c, u, v, 3, 2, 3, 0.55, seedOf(c, 511)) + 0.25 * cloud)
+        if gate > 0.001 {
+            e = jagged(c, u, v, 0.3, 0.032, seedOf(c, 514), mut s)
+            core = crackCover(c, e.distance, 0.00035 + 0.001 * gate) * gate
+            halo = (1.0 - texture.smoothstep(0.0, 0.004, e.distance)) * gate * 0.22
+            vein = texture.limit(core * 0.62 + halo, 0.0, 0.78)
+            r = num.mix(r, 0.73, vein)
+            gr = num.mix(gr, 0.695, vein)
+            b = num.mix(b, 0.625, vein)
+            matte = num.mix(matte, 0.32, core)
+            h = h + 0.000018 * core
+        }
+    }
+    hollow = num.max(p1.open, p2.open)
+    if hollow > 0.0 {
+        h = h - num.max(p1.depth, p2.depth)
+        dark = num.mix(0.19, 0.28, age * 0.4) * (1.0 + 0.28 * micro)
+        r = num.mix(r, dark, hollow * 0.82)
+        gr = num.mix(gr, dark * 0.83, hollow * 0.82)
+        b = num.mix(b, dark * 0.63, hollow * 0.82)
+        matte = num.mix(matte, 0.92, hollow)
+    }
+    return finish(c, r, gr, b, h, matte)
+}
+
+// ---- Plaster ----
+
+// Overlapping trowel strokes in the order they were made.
+fn trowels(c: u64[], u: f64, v: f64, cell: f64, wobble: f64, seed: u64, before: Trowel, mut s: u64[]) -> Trowel {
+    g = grid(c, u, v, cell, 3)
+    drag = band(c, 0.006, 1.2, 3.0)
+    made = 0
+    for k in 0..9 {
+        if stroke(c, g, i64(k % 3) - 1, i64(k / 3) - 1, wobble, seed, drag, mut s, strokes + made * 6) {
+            // Sort by order as they come.
+            at = strokes + made * 6
+            while at > strokes && fromBits(s[at - 6]) > fromBits(s[at]) {
+                for i in 0..6 {
+                    x = s[at + i]
+                    s[at + i] = s[at - 6 + i]
+                    s[at - 6 + i] = x
+                }
+                at = at - 6
+            }
+            made = made + 1
+        }
+    }
+    out = before
+    for k in 0..made {
+        at = strokes + k * 6
+        cover = fromBits(s[at + 1])
+        out.h = num.mix(out.h, fromBits(s[at + 2]), cover)
+        out.ridge = num.max(out.ridge * (1.0 - cover * 0.75), fromBits(s[at + 3]) * cover)
+        out.burnish = num.mix(out.burnish, fromBits(s[at + 4]), cover)
+        out.tone = num.mix(out.tone, fromBits(s[at + 5]), cover)
+    }
+    return out
+}
+
+// One stroke into six words: order, cover, height, ridge, burnish and tone.
+fn stroke(c: u64[], g: Grid, i: i64, j: i64, wobble: f64, seed: u64, drag: f64, mut s: u64[], to: u64) -> bool {
+    aa = num.max(0.0024, fromBits(c[cTexel]))
+    h0 = noise.hash(seed, wrapInto(g.ix + i, g.n), wrapInto(g.iy + j, g.n), 0, 0)
+    dx = (g.fx - (f64(i) + 0.2 + 0.6 * noise.jitter(h0))) * g.cell
+    dy = (g.fy - (f64(j) + 0.2 + 0.6 * noise.jitter(h0 >> 16))) * g.cell
+    farthest = g.cell * 0.78
+    if dx * dx + dy * dy > farthest * farthest { return false }
+    h1 = noise.mix32(h0)
+    h2 = noise.mix32(h1)
+    turn = noise.toUnit(h2) * num.tau()
+    sa = num.sin(turn)
+    ca = num.cos(turn)
+    lx = dx * ca + dy * sa
+    ly = dy * ca - dx * sa
+    arc = g.cell * (1.35 + 0.85 * noise.toUnit(noise.mix32(h2 ^ 0x13)))
+    blade = g.cell * (0.36 + 0.16 * noise.toUnit(noise.mix32(h2 ^ 0x27)))
+    half = g.cell * (0.42 + 0.18 * noise.toUnit(noise.mix32(h2 ^ 0x3B)))
+    cy = ly + arc
+    if cy <= 0.0 { return false }
+    d = sqrt(lx * lx + cy * cy) - arc + wobble
+    ends = 1.0 - texture.smoothstep(half * 0.3, half, num.abs(lx))
+    inner = texture.smoothstep(-0.5 * blade, 0.1 * blade, d)
+    outer = 0.5 * blade
+    cover = ends * inner * (1.0 - texture.smoothstep(outer - aa, outer + aa, d))
+    if cover <= 0.001 { return false }
+    h3 = noise.mix32(h2)
+    step = 0.00022 + 0.00046 * noise.toUnit(h3)
+    across = texture.limit((d + 0.5 * blade) / blade, 0.0, 1.0)
+    lip = (1.0 - texture.smoothstep(0.0, num.max(aa * 2.2, 0.0075), num.abs(d - (outer - aa)))) * ends
+    phase = noise.toUnit(noise.mix32(h3 ^ 0x31)) * num.tau()
+    lines = (0.6 * num.sin(d * 820.0 + phase) + 0.4 * num.sin(d * 1370.0 - phase)) * 0.000018 * drag
+    s[to] = floatBits(noise.toUnit(h1))
+    s[to + 1] = floatBits(cover)
+    s[to + 2] = floatBits(noise.toSigned(noise.mix32(h3 ^ 0x51)) * 0.00012 + across * step * 0.62 + lip * step * 0.42 + lines)
+    s[to + 3] = floatBits(lip)
+    s[to + 4] = floatBits(texture.smoothstep(0.12, 0.88, across) * (0.42 + 0.58 * noise.toUnit(noise.mix32(h3 ^ 0x79))))
+    s[to + 5] = floatBits(noise.toSigned(noise.mix32(h3 ^ 0x9D)) * 0.022)
+    return true
+}
+
+fn plaster(c: u64[], u: f64, v: f64, mut s: u64[]) -> Texel {
+    age = fromBits(c[cAge])
+    s0 = seedOf(c, 601)
+    wx = fbm(c, u, v, 3, 2, 3, 0.52, s0) * 0.045
+    wy = fbm(c, u, v, -2, 3, 3, 0.52, s0 ^ 0x77) * 0.045
+    cloud = fbm(c, u + wx, v + wy, 3, 2, 5, 0.58, seedOf(c, 602))
+    cloud2 = fbm(c, u - wy, v + wx, 5, -2, 4, 0.56, seedOf(c, 613))
+    mp = cells(c, 0.035, 4)
+    mid = fbm(c, u + wx * 0.4, v + wy * 0.4, mp, mp / 3, 3, 0.6, seedOf(c, 603))
+    tooth = grit(c, u, v, 0.009, seedOf(c, 604))
+    fine = grit(c, u, v, 0.0038, seedOf(c, 614))
+
+    wobble = 0.0045 * mid + 0.009 * cloud
+    t = trowels(c, u, v, 0.42, wobble, seedOf(c, 605), Trowel(0.0, 0.0, 0.0, 0.0), mut s)
+    t = trowels(c, u, v, 0.26, wobble * 0.75, seedOf(c, 606), t, mut s)
+    t = trowels(c, u, v, 0.19, wobble * 0.5, seedOf(c, 615), t, mut s)
+    matte = 1.0 - 0.68 * t.burnish
+    skip = texture.smoothstep(0.18, 0.58, 0.35 * tooth - mid) * matte
+
+    base = 0.692 + 0.055 * cloud + 0.03 * cloud2 + t.tone - 0.038 * t.burnish + (0.022 * tooth + 0.016 * fine) * matte - 0.035 * skip - 0.045 * age
+    warm = 0.012 * cloud2 + 0.01 * t.burnish
+    r = base + 0.018 + warm + 0.008 * age
+    g = base - 0.003 + warm * 0.3
+    b = base - 0.05 - warm * 0.6 - 0.012 * age
+    h = 0.00024 * cloud + t.h + (0.00012 * mid + 0.000095 * tooth + 0.00006 * fine) * matte - 0.00022 * skip
+    roughness = texture.limit(num.mix(0.76, 0.46, t.burnish) + 0.05 * cloud + 0.05 * tooth * matte + 0.06 * skip + 0.04 * t.ridge, 0.45, 0.8)
+    shade = 1.0 - 0.045 * t.ridge * (0.3 + 0.7 * age)
+
+    pit = bugholes(c, u, v, 0.022, Holes(-6.2, 0.42, 0.0008, 0.0036, 0.05, 0.32, seedOf(c, 607), seedOf(c, 608)), tooth)
+    crack = 0.0
+    if fromBits(c[cTexel]) < 0.004 {
+        gate = texture.smoothstep(0.24 - 0.14 * age, 0.54 - 0.1 * age, fbm(c, u, v, 3, -2, 3, 0.55, seedOf(c, 609)) + 0.25 * mid)
+        if gate > 0.001 {
+            e = jagged(c, u, v, 0.32, 0.045, seedOf(c, 612), mut s)
+            crack = crackCover(c, e.distance, 0.00018 + 0.00022 * gate) * gate * 0.75
+        }
+    }
+    h = h - pit.depth * 0.32 * matte - 0.0005 * crack
+    cavity = num.max(pit.cavity * 0.65 * matte, crack * 0.8)
+    dark = (1.0 - 0.58 * cavity) * shade
+    return finish(c, r * dark, g * dark * (1.0 - 0.02 * cavity), b * dark * (1.0 - 0.04 * cavity), h, num.mix(roughness, 0.92, cavity))
+}
