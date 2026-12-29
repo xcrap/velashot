@@ -14,15 +14,15 @@ SIZES.update({"relay.png": (1920, 1080), "cup.png": (640, 360), "rd41.png": (960
 STILLS = (("write_it_plain", 165), ("write_it_plain", 630), ("release_day", 41), ("copper_relay", 92))
 
 
-def run(root, *args):
+def run(root, *args, env=None):
     print("+", *args, flush=True)
-    p = sp.run(args, cwd=root, stdout=sp.PIPE, stderr=sp.STDOUT, text=True, errors="replace")
+    p = sp.run(args, cwd=root, env=env, stdout=sp.PIPE, stderr=sp.STDOUT, text=True, errors="replace")
     print(p.stdout, end="", flush=True)
     p.check_returncode()
-    if "--gpu" in args and re.search(
-        r"--gpu:|--gpu changed nothing|\b(warning|skipped|not checked|fallback)\b", p.stdout, re.I
-    ):
-        raise SystemExit(f"GPU warning or skipped work in {args[0]}")
+    if "--gpu" in args:
+        for line in p.stdout.splitlines():
+            if re.search(r"--gpu:|--gpu changed nothing|\b(warning|skipped|not checked|fallback)\b", line, re.I):
+                raise RuntimeError(f"GPU warning or skipped work: {line[:240]}")
     return p.stdout.strip()
 
 
@@ -31,7 +31,8 @@ def cpu(root, output):
     for film in ("write_it_plain", "copper_relay", "celadon", "release_day"):
         log = run(root, "./velashot", "build", film)
         binary = root / ".build" / film
-        if not log.endswith(str(binary)) or not os.access(binary, os.X_OK):
+        # macOS may print /var instead of its physical path /private/var.
+        if not log or Path(log.splitlines()[-1]).resolve() != binary.resolve() or not os.access(binary, os.X_OK):
             raise SystemExit(f"Missing build result for {film}")
     output.mkdir()
     run(root, "./.build/write_it_plain", "--stills", output, "--at", ",".join(PLAIN),
@@ -59,7 +60,7 @@ def rgb(path):
     data = path.read_bytes()
     header = b"P6\n1920 1080\n255\n"
     if not data.startswith(header) or len(data) != len(header) + 1920 * 1080 * 3:
-        raise SystemExit(f"Invalid or wrong-sized RGB frame {path}")
+        raise RuntimeError(f"Invalid or wrong-sized RGB frame {path.name} ({len(data)} bytes)")
     return data[len(header):]
 
 
@@ -67,18 +68,27 @@ def compare_gpu(root, temp, film, frame):
     stem = f"{film}-f{frame}"
     a, b = temp / (stem + "-cpu.ppm"), temp / (stem + "-gpu.ppm")
     flags = ("--at", f"f{frame}", "--size", "1920x1080", "--samples", "8", "--jobs", "1")
-    run(root, f"./.build/{film}", "--still", a, *flags)
+    # Keep the paired reference CPU-only. Each GPU still gets its own process,
+    # so film.noteGpu can flag zero dispatches or fallback for this frame alone.
+    run(root, f"./.build/{film}", "--still", a, *flags, env=dict(os.environ, VELASHOT_NO_GPU="1"))
     run(root, f"./.build/{film}", "--still", b, "--gpu", *flags)
-    pixels = rgb(a)
-    peak = total = 0
-    for x, y in zip(pixels, rgb(b)):
+    cpu_pixels, gpu_pixels = rgb(a), rgb(b)
+    peak = total = changed = over = worst = 0
+    for i, (x, y) in enumerate(zip(cpu_pixels, gpu_pixels)):
         if x != y:
             diff = abs(x - y)
-            peak = max(peak, diff)
+            if diff > peak:
+                peak, worst = diff, i
             total += diff
-    print(f"{stem}  max {peak}  mean {total / len(pixels):.8f}")
-    if peak > 1 or total * 50 >= len(pixels):
-        raise SystemExit(f"GPU frame outside tolerance for {stem}")
+            changed += 1
+            over += diff > 1
+    count = len(cpu_pixels)
+    print(f"{stem}  max {peak}  mean {total / count:.8f}  {changed}/{count} channels changed, {over} over 1", flush=True)
+    if peak > 1 or total * 50 >= count:
+        pixel, channel = divmod(worst, 3)
+        row, col = divmod(pixel, 1920)
+        raise RuntimeError(f"GPU frame outside tolerance at x={col} y={row} {'RGB'[channel]}, "
+                           f"CPU={cpu_pixels[worst]} GPU={gpu_pixels[worst]}")
 
 
 def main():
@@ -99,16 +109,28 @@ def main():
     reference, candidate = temp / "reference", temp / "candidate"
     cpu(base, reference)
     cpu(root, candidate)
+    failures = []
     for name, size in SIZES.items():
         if png(reference / name, size) != png(candidate / name, size):
-            raise SystemExit(f"CPU frame changed since main: {name}")
-    print(f"All {len(SIZES)} CPU frames match main byte for byte.")
+            failures.append(f"CPU frame changed since main: {name}")
+    if not failures:
+        print(f"All {len(SIZES)} CPU frames match main byte for byte.")
     if args.gpu:
+        passed = 0
         for film, frame in STILLS:
-            compare_gpu(root, temp, film, frame)
-        print(f"All {len(STILLS)} 2D GPU frames passed.")
+            try:
+                compare_gpu(root, temp, film, frame)
+                passed += 1
+            except (OSError, sp.CalledProcessError, RuntimeError) as error:
+                failures.append(f"{film}-f{frame}: {error}")
+        if passed == len(STILLS):
+            print(f"All {passed} 2D GPU frames passed.")
+        else:
+            print(f"{passed} of {len(STILLS)} 2D GPU frames passed.")
     else:
         print("CPU only. No GPU frames were tested.")
+    if failures:
+        raise SystemExit("\n".join(f"FAIL {message}" for message in failures))
 
 
 if __name__ == "__main__":
