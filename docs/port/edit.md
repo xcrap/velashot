@@ -179,7 +179,7 @@ look(mut d: vector, what: projectdocvalid.Ask, v: u64, id: string, base: string,
 | --- | --- | --- |
 | `File` | the path as authored, a text | a media record |
 | `Take`, `Sequence` | the source object | a media record |
-| `Plate` | the source object | a media record |
+| `Plate` | `{source, width, height, rate}`: a live source, with the canvas and rate of the project | a media record |
 | `Plate` with an empty `id` | `{media}`, once after all sources | anything. Fail when the plates do not fit together |
 | `Face` | a text source with a font file | `{font, sha256}` |
 | `Pin` | the `pin` of a clip | the pin, packed. For a pin with `clone` also `track_size`, `[width, height]` of the track. The check compares it with the canvas and takes it out |
@@ -269,7 +269,7 @@ These functions of other packages answer the questions, of the form `fn(mut d, v
 | `projectdocvalid.Ask` | `projectmedia.look` (live plates are missing) |
 | `projectdocscene.Need.Bias` | `projectmedia.bias` |
 | `projectdocscene.Need.Surface` | `projecttracksurface.bound` |
-| `projectdocscene.Need.Plates` | nothing yet |
+| `projectdocscene.Need.Plates` | nothing yet. `platelive.layers` is being written |
 | `projectdocpose.Need.Starts`, `Select` | `projectmedia.starts`, `projectmedia.select` |
 | `projectdocpose.Need.Mesh` | `projecttracksurface.mesh` |
 | `projectdocpose.Need.Surface` | `projecttrackpin.surface` |
@@ -308,7 +308,7 @@ Measured on a Mac that was also busy with other builds, so these are upper bound
 - A path with a line break is refused where another program has to be asked about it.
 - Saving and packing take no lock on the folder. The revision is checked again right before the file appears.
 - A `scale_keys` whose key times overflow is an error here. Upstream stops the program.
-- `init` with a `plate.take/1` or `motion.take/1` answers `not_implemented` until the media package reads them.
+- `projectdocsave.start` answers `not_implemented` for a `plate.take/1`. `platetake.start` takes the same inputs and opens such a take too. A `motion.take/1` is refused by both, as upstream refuses live takes.
 - The scene names the hash of a font only for font collections, as upstream does on a Mac. Upstream does more on other systems.
 - `ffprobe` is found through the search path and has no time limit.
 - The edge distance of `sample` can differ from upstream in the last digit. Upstream uses the `hypot` of the system.

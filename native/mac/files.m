@@ -11,6 +11,7 @@
 #include <fcntl.h>
 #include <pthread.h>
 #include <stdio.h>
+#include <sys/file.h>
 #include <sys/mount.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -64,6 +65,29 @@ int64_t vx_ext_hostFolderMake(int64_t dir, const char *name) { return outcome(mk
 
 int64_t vx_ext_hostFolderDrop(int64_t dir, const char *name, uint64_t whole) {
     return outcome(unlinkat(folder(dir), name, whole ? AT_REMOVEDIR : 0));
+}
+
+// The permission bits of a file or folder that is no link. An empty name means the
+// folder itself. Without a folder only the last part of the path must not be a link.
+int64_t vx_ext_hostFolderMode(int64_t dir, const char *name, uint64_t bits) {
+    int link = dir < 0 ? O_NOFOLLOW : O_NOFOLLOW_ANY;
+    int file = *name ? openat(folder(dir), name, O_RDONLY | O_NONBLOCK | O_CLOEXEC | link) : (int)dir;
+    if (file < 0) return *name ? trouble(errno) : -9;
+    int64_t done = outcome(fchmod(file, (mode_t)(bits & 07777)));
+    if (*name) close(file);
+    return done;
+}
+
+// Hold an open folder with others (1) or alone (2) until it is closed, or let go of it
+// (0). With `now` this gives 0 instead of waiting for somebody else, and 1 otherwise.
+int64_t vx_ext_hostFolderLock(int64_t dir, uint64_t hold, uint64_t now) {
+    if (dir < 0 || hold > 2) return -9;
+    int how = hold == 2 ? LOCK_EX : hold == 1 ? LOCK_SH : LOCK_UN;
+    while (flock((int)dir, now ? how | LOCK_NB : how)) {
+        if (errno == EWOULDBLOCK) return 0;
+        if (errno != EINTR) return trouble(errno);
+    }
+    return 1;
 }
 
 // Never over something that is there.

@@ -120,21 +120,17 @@ int64_t vx_ext_hostWorker(uint64_t lane, const char *share) {
     return pid;
 }
 
+// native/host.c: the lines of a command as a list of arguments.
+char **host_arguments(const char *command, char **copy);
+
 // Start another program as worker `lane`, with one argument per line, in a
 // folder of its own unless that is empty. It leads a process group, so that
 // hostWorkerStop also reaches the processes it starts. -1 on failure.
 int64_t vx_ext_hostWorkerRun(uint64_t lane, const char *command, const char *folder) {
     int ends[4];
     if (lane >= LANES || !pipes(ends)) return -1;
-    char *copy = strdup(command), *argv[128];
-    if (!copy) abort();
-    size_t n = 0;
-    for (char *p = copy; p && n < 127;) {
-        argv[n++] = p;
-        p = strchr(p, '\n');
-        if (p) *p++ = 0;
-    }
-    argv[n] = NULL;
+    char *copy, **argv = host_arguments(command, &copy);
+    if (!argv) abort();
     posix_spawn_file_actions_t moves;
     posix_spawn_file_actions_init(&moves);
     posix_spawn_file_actions_addopen(&moves, 0, "/dev/null", O_RDONLY, 0);
@@ -153,6 +149,7 @@ int64_t vx_ext_hostWorkerRun(uint64_t lane, const char *command, const char *fol
     if (posix_spawn(&pid, argv[0], &moves, &how, argv, *_NSGetEnviron())) pid = -1;
     posix_spawnattr_destroy(&how);
     posix_spawn_file_actions_destroy(&moves);
+    free(argv);
     free(copy);
     close(ends[1]);
     close(ends[2]);

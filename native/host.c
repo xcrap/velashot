@@ -3,6 +3,7 @@
 #include <CommonCrypto/CommonDigest.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <signal.h>
 #include <spawn.h>
 #include <stdint.h>
@@ -39,6 +40,14 @@ uint64_t vx_ext_hostWrite(const char *path, const uint8_t *data, uint64_t len, u
     FILE *f = fopen(path, "wb");
     if (!f) return 0;
     size_t n = count ? fwrite(data, 1, count, f) : 0;
+    return (fclose(f) == 0) & (n == count);
+}
+
+// The same at the end of a file, for words as they lie in memory.
+uint64_t vx_ext_hostAppend(const char *path, const uint64_t *words, uint64_t count) {
+    FILE *f = fopen(path, "ab");
+    if (!f) return 0;
+    size_t n = count ? fwrite(words, sizeof *words, count, f) : 0;
     return (fclose(f) == 0) & (n == count);
 }
 
@@ -79,24 +88,39 @@ void vx_ext_hostExit(uint64_t code) {
     _exit((int)code);
 }
 
-// Start a program with one argument per line and `input` as its standard input,
-// or this program's own when that is negative. Zero on failure.
-static pid_t start(const char *command, int input) {
-    char *copy = strdup(command), *argv[128];
-    size_t n = 0;
-    if (!copy) return 0;
-    for (char *p = copy; p && n < 127;) {
+// The arguments of a command with one on every line. The caller frees the list and
+// then `*copy`, which holds the words. NULL without memory.
+char **host_arguments(const char *command, char **copy) {
+    size_t lines = 1, n = 0;
+    for (const char *p = command; (p = strchr(p, '\n')); p++) lines++;
+    char **argv = calloc(lines + 1, sizeof *argv);
+    *copy = strdup(command);
+    if (!argv || !*copy) {
+        free(argv);
+        free(*copy);
+        return NULL;
+    }
+    for (char *p = *copy; p;) {
         argv[n++] = p;
         p = strchr(p, '\n');
         if (p) *p++ = 0;
     }
-    argv[n] = NULL;
+    return argv;
+}
+
+// Start a program with one argument per line and `input` as its standard input,
+// or this program's own when that is negative. Zero on failure.
+static pid_t start(const char *command, int input) {
+    char *copy, **argv = host_arguments(command, &copy);
+    if (!argv) return 0;
     posix_spawn_file_actions_t moves;
     posix_spawn_file_actions_init(&moves);
     if (input >= 0) posix_spawn_file_actions_adddup2(&moves, input, 0);
     pid_t pid;
     int failed = posix_spawnp(&pid, argv[0], &moves, NULL, argv, environ);
     posix_spawn_file_actions_destroy(&moves);
+    if (failed && failed != ENOENT) fprintf(stderr, "cannot start %s: %s\n", argv[0], strerror(failed));
+    free(argv);
     free(copy);
     return failed ? 0 : pid;
 }
@@ -270,9 +294,54 @@ void vx_ext_hostShelfKeep(const uint64_t *key, uint64_t n, const uint64_t *data,
     }
 }
 
+// The path without links, "." and "..", empty when something on the way is missing.
+vx_buffer vx_ext_hostRealPath(const char *path) {
+    char *real = realpath(path, NULL);
+    return (vx_buffer){(uint8_t *)(real ? real : calloc(1, 1)), real ? strlen(real) : 0};
+}
+
+// Where a link leads, as it is written in the link. Empty for anything else.
+vx_buffer vx_ext_hostReadLink(const char *path) {
+    char *aim = malloc(PATH_MAX);
+    ssize_t n = aim ? readlink(path, aim, PATH_MAX) : 0;
+    return (vx_buffer){(uint8_t *)aim, n > 0 ? (uint64_t)n : 0};
+}
+
+// Four big-endian words from the end of a hash.
+static void digested(CC_SHA256_CTX *state, uint64_t *words, uint64_t n) {
+    uint8_t digest[CC_SHA256_DIGEST_LENGTH];
+    CC_SHA256_Final(digest, state);
+    for (uint64_t i = 0; i < 4 && i < n; i++) {
+        words[i] = 0;
+        for (int k = 0; k < 8; k++) words[i] = words[i] << 8 | digest[i * 8 + (uint64_t)k];
+    }
+}
+
+// SHA-256 of a regular file, read a megabyte at a time. Zero on failure.
+uint64_t vx_ext_hostHashFile(const char *path, uint64_t *words, uint64_t n) {
+    enum { PART = 1 << 20 };
+    struct stat s;
+    CC_SHA256_CTX state;
+    int file = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC), e = 0;
+    if (file < 0) return 0;
+    uint8_t *part = malloc(PART);
+    if (!part) e = ENOMEM;
+    else if (fstat(file, &s)) e = errno;
+    else if (!S_ISREG(s.st_mode)) e = EISDIR;
+    CC_SHA256_Init(&state);
+    for (ssize_t got = 1; !e && got;) {
+        got = read(file, part, PART);
+        if (got > 0) CC_SHA256_Update(&state, part, (CC_LONG)got);
+        else if (got < 0 && errno != EINTR) e = errno;
+    }
+    free(part);
+    close(file);
+    if (!e) digested(&state, words, n);
+    return !e;
+}
+
 // SHA-256 as four big-endian words.
 void vx_ext_hostSha256(const uint8_t *data, uint64_t len, uint64_t *words, uint64_t n) {
-    uint8_t digest[CC_SHA256_DIGEST_LENGTH];
     CC_SHA256_CTX state;
     CC_SHA256_Init(&state);
     // The length of one update has 32 bits.
@@ -280,9 +349,5 @@ void vx_ext_hostSha256(const uint8_t *data, uint64_t len, uint64_t *words, uint6
         part = len - at < 1u << 30 ? len - at : 1u << 30;
         CC_SHA256_Update(&state, data + at, (CC_LONG)part);
     }
-    CC_SHA256_Final(digest, &state);
-    for (uint64_t i = 0; i < 4 && i < n; i++) {
-        words[i] = 0;
-        for (int k = 0; k < 8; k++) words[i] = words[i] << 8 | digest[i * 8 + (uint64_t)k];
-    }
+    digested(&state, words, n);
 }

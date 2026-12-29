@@ -14,6 +14,9 @@
 
 extern char **environ;
 
+// native/host.c: the lines of a command as a list of arguments.
+char **host_arguments(const char *command, char **copy);
+
 static vx_result words(NSData *data) {
     NSString *s = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
     if (!s) return vx_error("expected UTF-8 text");
@@ -24,17 +27,11 @@ static vx_result words(NSData *data) {
 // of what it says about its failure.
 vx_result vx_ext_hostAsk(const char *command) {
     @autoreleasepool {
-        char *copy = strdup(command), *argv[128];
-        size_t n = 0;
-        for (char *p = copy; p && n < 127;) {
-            argv[n++] = p;
-            p = strchr(p, '\n');
-            if (p) *p++ = 0;
-        }
-        argv[n] = NULL;
         int ends[2][2];
-        if (pipe(ends[0])) { free(copy); return vx_error("no pipe is left"); }
-        if (pipe(ends[1])) { close(ends[0][0]); close(ends[0][1]); free(copy); return vx_error("no pipe is left"); }
+        if (pipe(ends[0])) return vx_error("no pipe is left");
+        if (pipe(ends[1])) { close(ends[0][0]); close(ends[0][1]); return vx_error("no pipe is left"); }
+        char *copy, **argv = host_arguments(command, &copy);
+        if (!argv) abort();
         posix_spawn_file_actions_t moves;
         posix_spawn_file_actions_init(&moves);
         posix_spawn_file_actions_addopen(&moves, 0, "/dev/null", O_RDONLY, 0);
@@ -49,6 +46,7 @@ vx_result vx_ext_hostAsk(const char *command) {
         close(ends[0][1]);
         close(ends[1][1]);
         NSString *name = @(argv[0]);
+        free(argv);
         free(copy);
         NSMutableData *said[2] = {[NSMutableData data], [NSMutableData data]};
         struct pollfd wait[2] = {{ends[0][0], POLLIN, 0}, {ends[1][0], POLLIN, 0}};
@@ -65,7 +63,8 @@ vx_result vx_ext_hostAsk(const char *command) {
         }
         close(ends[0][0]);
         close(ends[1][0]);
-        if (failed) return vx_error([name stringByAppendingString:@" is not installed"].UTF8String);
+        if (failed == ENOENT) return vx_error([name stringByAppendingString:@" is not installed"].UTF8String);
+        if (failed) return vx_error([NSString stringWithFormat:@"cannot start %@: %s", name, strerror(failed)].UTF8String);
         int status = 0;
         while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
         if (WIFEXITED(status) && !WEXITSTATUS(status)) return words(said[0]);
