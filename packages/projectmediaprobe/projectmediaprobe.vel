@@ -1,0 +1,1185 @@
+import color
+import exr
+import host
+import linalg
+import mediafolder
+import num
+import png
+import projectdoc
+import projectdoccheck
+import projectdocpath
+import projectdocramp
+import projectdocvalid
+import scan
+
+// What a media file is: its size, turn, rate, length and streams. Nothing is decoded,
+// except that a PNG has to unpack to the right size and a JPEG has to decode once.
+//
+//     probe(mut d, id, path)     a media record, see projectdocvalid, for one file
+//     picture(data, path)        size and turn of a PNG file in memory
+//
+// `path` counts from the root. A movie record also has, beside `json`: video_start (where
+// the first picture stands in the file, "" for zero), video_time_base, format_name,
+// color_space and color_range. ffprobe reads everything but PNG, EXR and .cube files.
+
+const IMAGE_BYTES = 134217728
+const IMAGE_PIXELS = 67108864
+const IMAGE_SIDE = 16384
+const INFLATED_BYTES = 268435456
+const LUT_BYTES = 12582912
+const ERROR_BYTES = 1000
+const ENTRIES = "stream=index,codec_type,codec_name,pix_fmt,color_space,color_range,width,height,sample_aspect_ratio,duration,duration_ts,start_pts,start_time,bit_rate,time_base,avg_frame_rate,r_frame_rate,nb_frames,sample_rate,channels:stream_tags=DURATION,duration:stream_disposition=attached_pic:stream_side_data=rotation:format=duration,format_name,start_time"
+const QUIET = "ffprobe\n-v\nerror\n-protocol_whitelist\nfile\n"
+
+// Pixels as they show, and the EXIF orientation from 1 to 8 that the file asks for.
+struct Still {
+    width: u64
+    height: u64
+    turn: u64
+}
+
+fn broken(path: string, message: string) -> string {
+    return projectdoc.trouble("probe_failed", path, message, "")
+}
+
+// ---- project/media/probe.blood: bytes ----
+
+fn big16(b: u8[], at: u64) -> u64 {
+    return b[at] << 8 | b[at + 1]
+}
+
+fn big32(b: u8[], at: u64) -> u64 {
+    return big16(b, at) << 16 | big16(b, at + 2)
+}
+
+fn tagged(b: u8[], at: u64, tag: string) -> bool {
+    for i in 0..tag.len { if b[at + i] != tag[i] { return false } }
+    return true
+}
+
+// A number of the TIFF block that starts at `from`, in its own byte order.
+fn tiff(b: u8[], at: u64, bytes: u64, little: bool) -> u64 {
+    n = 0
+    for i in 0..bytes {
+        k = i
+        if little { k = bytes - 1 - i }
+        n = n << 8 | b[at + k]
+    }
+    return n
+}
+
+fn orientation(b: u8[], from: u64, to: u64, path: string) -> Result<u64> {
+    header = broken(path, "invalid EXIF header")
+    folder = broken(path, "invalid EXIF directory")
+    if to - from < 8 { return failure(header) }
+    little = tagged(b, from, "II")
+    if !little && !tagged(b, from, "MM") { return failure(header) }
+    if tiff(b, from + 2, 2, little) != 42 { return failure(header) }
+    offset = tiff(b, from + 4, 4, little)
+    if offset < 8 || offset + 2 > to - from { return failure(folder) }
+    count = tiff(b, from + offset, 2, little)
+    if offset + 2 + count * 12 > to - from { return failure(folder) }
+    for i in 0..count {
+        at = from + offset + 2 + i * 12
+        if tiff(b, at, 2, little) == 274 {
+            value = tiff(b, at + 8, 2, little)
+            if tiff(b, at + 2, 2, little) != 3 || tiff(b, at + 4, 4, little) != 1 || value < 1 || value > 8 {
+                return failure(broken(path, "invalid EXIF orientation"))
+            }
+            return success(value)
+        }
+    }
+    return success(1)
+}
+
+fn tooLarge(path: string, w: u64, h: u64) -> string {
+    return broken(path, "unsupported image size " + text(w) + "x" + text(h) + ": maximum 16384 per side and 67108864 pixels")
+}
+
+fn sizeFits(w: u64, h: u64) -> bool {
+    return w > 0 && h > 0 && w <= IMAGE_SIDE && h <= IMAGE_SIDE && w * h <= IMAGE_PIXELS
+}
+
+// ---- PNG ----
+
+// Channels of a PNG color type, or 0 for a depth that the type does not allow.
+fn channels(kind: u64, depth: u64) -> u64 {
+    wide = depth == 8 || depth == 16
+    low = depth == 1 || depth == 2 || depth == 4
+    if kind == 0 && (low || wide) { return 1 }
+    if kind == 2 && wide { return 3 }
+    if kind == 3 && (low || depth == 8) { return 1 }
+    if kind == 4 && wide { return 2 }
+    if kind == 6 && wide { return 4 }
+    return 0
+}
+
+fn passSize(start: u64, limit: u64, step: u64) -> u64 {
+    if start >= limit { return 0 }
+    return (limit - 1 - start) / step + 1
+}
+
+// Bytes in a row and rows of each pass, in pairs.
+fn passes(w: u64, h: u64, bits: u64, laced: bool, mut out: vector) {
+    if !laced {
+        push(mut out, 1 + (w * bits + 7) / 8)
+        push(mut out, h)
+        return
+    }
+    x0 = [0, 4, 0, 2, 0, 1, 0]
+    y0 = [0, 0, 4, 0, 2, 0, 1]
+    dx = [8, 8, 4, 4, 2, 2, 1]
+    dy = [8, 8, 8, 4, 4, 2, 2]
+    for p in 0..7 {
+        pw = passSize(x0[p], w, dx[p])
+        ph = passSize(y0[p], h, dy[p])
+        if pw > 0 && ph > 0 {
+            push(mut out, 1 + (pw * bits + 7) / 8)
+            push(mut out, ph)
+        }
+    }
+}
+
+// The size of a zlib stream and of what it holds.
+struct Sizes {
+    packed: u64
+    made: u64
+}
+
+// The next bits of a deflate stream. The state is the place in bits, the end in bytes and
+// 1 once the stream ran out or made no sense.
+fn take(src: u8[], mut s: u64[], count: u64) -> u64 {
+    v = 0
+    for i in 0..count {
+        at = s[0]
+        if at >> 3 >= s[1] {
+            s[2] = 1
+            return 0
+        }
+        v = v | ((src[at >> 3] >> (at & 7)) & 1) << i
+        s[0] = at + 1
+    }
+    return v
+}
+
+// The next symbol of a code given as counts per length and symbols in order.
+fn symbol(src: u8[], mut s: u64[], counts: u64[], order: u64[]) -> u64 {
+    code = 0
+    first = 0
+    index = 0
+    for size in 1..16 {
+        code = code | take(src, mut s, 1)
+        if s[2] == 1 { return 0 }
+        count = counts[size]
+        if code < first + count { return order[index + code - first] }
+        index = index + count
+        first = (first + count) << 1
+        code = code << 1
+    }
+    s[2] = 1
+    return 0
+}
+
+fn code(lens: u64[], from: u64, count: u64, mut counts: u64[], mut order: u64[]) -> bool {
+    for i in 0..16 { counts[i] = 0 }
+    for i in 0..count { counts[lens[from + i]] = counts[lens[from + i]] + 1 }
+    left = 1
+    for size in 1..16 {
+        left = left << 1
+        if counts[size] > left { return false }
+        left = left - counts[size]
+    }
+    at = 0
+    for size in 1..16 {
+        for i in 0..count {
+            if lens[from + i] == size {
+                order[at] = i
+                at = at + 1
+            }
+        }
+    }
+    return true
+}
+
+// How long a zlib stream is and what it unpacks to, slowly. Only for a stream that
+// exr.inflate refused, to say why: the two sizes, or 0 and 0 when it is damaged or
+// unpacks to more than `most`.
+fn measured(src: u8[], end: u64, most: u64) -> Sizes {
+    none = Sizes(0, 0)
+    if end < 6 || src[0] & 15 != 8 || (src[0] * 256 + src[1]) % 31 != 0 || src[1] & 32 != 0 { return none }
+    s = array(3)
+    s[0] = 16
+    s[1] = end
+    out = heap(most)
+    made = 0
+    lens = array(320)
+    counts = array(16)
+    order = array(320)
+    farCounts = array(16)
+    farOrder = array(320)
+    places = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15]
+    last = false
+    while !last {
+        last = take(src, mut s, 1) == 1
+        kind = take(src, mut s, 2)
+        if s[2] == 1 || kind == 3 { return none }
+        if kind == 0 {
+            s[0] = (s[0] + 7) >> 3 << 3
+            count = take(src, mut s, 16)
+            other = take(src, mut s, 16)
+            if s[2] == 1 || count ^ other != 65535 || (s[0] >> 3) + count > end || made + count > most { return none }
+            for i in 0..count { out[made + i] = src[(s[0] >> 3) + i] }
+            made = made + count
+            s[0] = s[0] + count * 8
+            continue
+        }
+        near = 288
+        far = 32
+        if kind == 1 {
+            for i in 0..288 {
+                lens[i] = 8
+                if i >= 144 && i < 256 { lens[i] = 9 }
+                if i >= 256 && i < 280 { lens[i] = 7 }
+            }
+            for i in 288..320 { lens[i] = 5 }
+        } else {
+            near = 257 + take(src, mut s, 5)
+            far = 1 + take(src, mut s, 5)
+            many = 4 + take(src, mut s, 4)
+            if near > 286 || far > 30 { return none }
+            for i in 0..19 { lens[i] = 0 }
+            for i in 0..many { lens[places[i]] = take(src, mut s, 3) }
+            if s[2] == 1 || !code(lens, 0, 19, mut counts, mut order) { return none }
+            i = 0
+            while i < near + far {
+                k = symbol(src, mut s, counts, order)
+                value = k
+                times = 1
+                if k >= 16 {
+                    value = 0
+                    if k == 16 {
+                        if i == 0 { return none }
+                        value = lens[i - 1]
+                        times = 3 + take(src, mut s, 2)
+                    }
+                    if k == 17 { times = 3 + take(src, mut s, 3) }
+                    if k == 18 { times = 11 + take(src, mut s, 7) }
+                }
+                if s[2] == 1 || i + times > near + far { return none }
+                for j in 0..times { lens[i + j] = value }
+                i = i + times
+            }
+        }
+        if !code(lens, 0, near, mut counts, mut order) || !code(lens, near, far, mut farCounts, mut farOrder) { return none }
+        while true {
+            k = symbol(src, mut s, counts, order)
+            if s[2] == 1 || k > 285 { return none }
+            if k == 256 { break }
+            if k < 256 {
+                if made >= most { return none }
+                out[made] = k
+                made = made + 1
+                continue
+            }
+            k = k - 257
+            count = k + 3
+            if k >= 8 {
+                extra = k / 4 - 1
+                count = ((4 + k % 4) << extra) + 3
+                if k == 28 { count = 258 } else { count = count + take(src, mut s, extra) }
+            }
+            k = symbol(src, mut s, farCounts, farOrder)
+            if s[2] == 1 || k > 29 { return none }
+            back = k + 1
+            if k >= 4 {
+                extra = k / 2 - 1
+                back = ((2 + k % 2) << extra) + 1 + take(src, mut s, extra)
+            }
+            if s[2] == 1 || back > made || made + count > most { return none }
+            for i in 0..count { out[made + i] = out[made + i - back] }
+            made = made + count
+        }
+    }
+    stop = (s[0] + 7) >> 3
+    if stop + 4 > end { return none }
+    if big32(src, stop) != png.adler(out, made) { return none }
+    return Sizes(stop + 4, made)
+}
+
+// Checks a whole PNG file: the order and the checksum of every chunk, one complete picture
+// that unpacks to exactly its size, and a known filter on every row.
+fn picture(data: u8[], path: string) -> Result<Still> {
+    n = data.len
+    cut = broken(path, "invalid or truncated still image")
+    whole = broken(path, "expected one complete PNG image")
+    ok = n >= 33
+    if ok { ok = data[0] == 137 && tagged(data, 1, "PNG") && data[4] == 13 && data[5] == 10 && data[6] == 26 && data[7] == 10 && big32(data, 8) == 13 && tagged(data, 12, "IHDR") }
+    if !ok { return failure(broken(path, "invalid PNG header")) }
+    w = big32(data, 16)
+    h = big32(data, 20)
+    if !sizeFits(w, h) { return failure(tooLarge(path, w, h)) }
+    kind = data[25]
+    many = channels(kind, data[24])
+    if many == 0 || data[26] != 0 || data[27] != 0 || data[28] > 1 { return failure(broken(path, "invalid PNG format")) }
+    table = png.crcTable()
+    turn = 0
+    palette = false
+    started = false
+    running = false
+    ended = false
+    parts = vector()
+    packed = 0
+    at = 8
+    while at < n {
+        if at + 12 > n { return failure(cut) }
+        size = big32(data, at)
+        start = at + 8
+        end = start + size
+        if end + 4 > n { return failure(cut) }
+        if big32(data, end) != png.crc(data, at + 4, end, table) { return failure(broken(path, "invalid PNG checksum")) }
+        if tagged(data, at + 4, "acTL") || tagged(data, at + 4, "fcTL") || tagged(data, at + 4, "fdAT") {
+            return failure(broken(path, "animated PNG is not a still"))
+        }
+        body = tagged(data, at + 4, "IDAT")
+        if tagged(data, at + 4, "eXIf") {
+            if turn > 0 { return failure(broken(path, "multiple PNG EXIF chunks")) }
+            turn = orientation(data, start, end, path)?
+        } else if tagged(data, at + 4, "PLTE") {
+            if palette || started || kind == 0 || kind == 4 || size == 0 || size > 768 || size % 3 != 0 { return failure(broken(path, "invalid PNG palette")) }
+            palette = true
+        } else if body {
+            if (started && !running) || (kind == 3 && !palette) { return failure(broken(path, "invalid PNG data order")) }
+            started = true
+            push(mut parts, start)
+            push(mut parts, size)
+            packed = packed + size
+        } else if tagged(data, at + 4, "IEND") {
+            if size != 0 || end + 4 != n || !started { return failure(whole) }
+            ended = true
+            break
+        } else if at != 8 && data[at + 4] & 32 == 0 {
+            return failure(broken(path, "unexpected critical PNG chunk"))
+        }
+        running = body
+        at = end + 4
+    }
+    if !ended { return failure(broken(path, "missing PNG end marker")) }
+    rows = vector()
+    passes(w, h, data[24] * many, data[28] == 1, mut rows)
+    expected = 0
+    for p in 0..rows.len / 2 { expected = expected + rows[2 * p] * rows[2 * p + 1] }
+    if expected > INFLATED_BYTES { return failure(broken(path, "PNG decoded scanline stream exceeds 256 MiB")) }
+    stream = heap(packed)
+    to = 0
+    for p in 0..parts.len / 2 {
+        from = parts[2 * p]
+        for i in 0..parts[2 * p + 1] { stream[to + i] = data[from + i] }
+        to = to + parts[2 * p + 1]
+    }
+    raw = heap(expected)
+    if !exr.inflate(stream, 0, packed, mut raw, expected) {
+        sizes = measured(stream, packed, expected)
+        if sizes.packed == 0 { return failure(cut) }
+        if sizes.packed != packed { return failure(broken(path, "excess PNG data")) }
+        return failure(whole)
+    }
+    at = 0
+    for p in 0..rows.len / 2 {
+        for row in 0..rows[2 * p + 1] {
+            if raw[at] > 4 { return failure(broken(path, "invalid PNG scanline")) }
+            at = at + rows[2 * p]
+        }
+    }
+    if turn == 0 { turn = 1 }
+    return success(Still(w, h, turn))
+}
+
+// ---- project/media/probe_media.blood: JPEG ----
+
+// Where the next marker after the coded data of a scan starts, or 0.
+fn nextMarker(b: u8[], from: u64) -> u64 {
+    i = from
+    while i + 1 < b.len {
+        if b[i] == 255 {
+            m = b[i + 1]
+            if m != 0 && m != 255 && (m < 208 || m > 215) { return i }
+        }
+        i = i + 1
+    }
+    return 0
+}
+
+// The markers of a JPEG file. That its pixels decode is for `decodes` to say.
+fn photo(data: u8[], path: string) -> Result<Still> {
+    n = data.len
+    cut = broken(path, "invalid or truncated still image")
+    w = 0
+    h = 0
+    parts = 0
+    turn = 0
+    scanned = false
+    quantized = false
+    huffman = false
+    at = 2
+    while at < n {
+        if data[at] != 255 { return failure(broken(path, "invalid JPEG marker")) }
+        while at < n && data[at] == 255 { at = at + 1 }
+        if at >= n { return failure(cut) }
+        marker = data[at]
+        at = at + 1
+        if marker == 217 {
+            if !scanned || at != n { return failure(broken(path, "expected one complete JPEG image")) }
+            if turn == 0 { turn = 1 }
+            return success(Still(w, h, turn))
+        }
+        if at + 2 > n { return failure(cut) }
+        length = big16(data, at)
+        if length < 2 || length > n - at { return failure(broken(path, "invalid JPEG segment size")) }
+        s = at + 2
+        size = length - 2
+        at = at + length
+        exif = marker == 225 && size >= 6
+        if exif { exif = tagged(data, s, "Exif") && data[s + 4] == 0 && data[s + 5] == 0 }
+        if exif {
+            if turn > 0 { return failure(broken(path, "multiple JPEG EXIF headers")) }
+            turn = orientation(data, s + 6, s + size, path)?
+        } else if marker >= 192 && marker <= 194 {
+            if size < 6 { return failure(cut) }
+            many = data[s + 5]
+            if w > 0 || data[s] != 8 || (many != 1 && many != 3 && many != 4) || length != 8 + 3 * many {
+                return failure(broken(path, "invalid or unsupported JPEG frame"))
+            }
+            h = big16(data, s + 1)
+            w = big16(data, s + 3)
+            if !sizeFits(w, h) { return failure(tooLarge(path, w, h)) }
+            parts = many
+        } else if marker == 219 {
+            if length < 67 { return failure(broken(path, "invalid JPEG quantization table")) }
+            quantized = true
+        } else if marker == 196 {
+            if length < 20 { return failure(broken(path, "invalid JPEG Huffman table")) }
+            huffman = true
+        } else if marker == 218 {
+            wrong = broken(path, "invalid JPEG scan header")
+            if w == 0 || !quantized || !huffman { return failure(wrong) }
+            if size == 0 { return failure(cut) }
+            many = data[s]
+            if many < 1 || many > parts || length != 6 + 2 * many { return failure(wrong) }
+            next = nextMarker(data, at)
+            if next <= at { return failure(broken(path, "empty or truncated JPEG scan")) }
+            at = next
+            scanned = true
+        } else if !((marker >= 224 && marker <= 239) || marker == 221 || marker == 254) {
+            return failure(broken(path, "unsupported JPEG marker"))
+        }
+    }
+    return failure(broken(path, "missing JPEG end marker"))
+}
+
+fn decodes(path: string) -> Result<bool> {
+    said = host.ask("ffprobe\n-v\nquiet\n-protocol_whitelist\nfile\n-f\nimage2pipe\n-c:v\nmjpeg\n-threads\n1\n-max_pixels\n67108864\n-err_detect\nexplode\n-count_frames\n-show_entries\nstream=nb_read_frames\n-of\ndefault=nw=1:nk=1\n-i\n" + projectdocramp.pathLine(path)?)
+    if !said.ok && projectdocvalid.endsWith(said.error, "is not installed") { return failure(broken(path, "cannot run ffprobe")) }
+    if !said.ok || projectdocramp.trimmed(said.value) != "1" { return failure(broken(path, "invalid JPEG pixel data")) }
+    return success(true)
+}
+
+// ---- records ----
+
+// The members that every still has, in upstream's order.
+fn stillPairs(mut d: vector, path: string, codec: string, s: Still, mut e: vector) {
+    w = s.width
+    h = s.height
+    if s.turn >= 5 {
+        w = s.height
+        h = s.width
+    }
+    projectdoc.addText(mut d, mut e, "path", path)
+    projectdoc.add(mut d, mut e, "still", projectdoc.TRUE)
+    projectdoc.add(mut d, mut e, "video", projectdoc.TRUE)
+    projectdoc.add(mut d, mut e, "audio", projectdoc.FALSE)
+    projectdoc.addInt(mut d, mut e, "width", i64(w))
+    projectdoc.addInt(mut d, mut e, "height", i64(h))
+    projectdoc.addInt(mut d, mut e, "rotation", 0)
+    projectdoc.addInt(mut d, mut e, "orientation", i64(s.turn))
+    projectdoc.addText(mut d, mut e, "duration", "0.000000000000")
+    projectdoc.addText(mut d, mut e, "seconds", "0")
+    projectdoc.addInt(mut d, mut e, "frames", 1)
+    projectdoc.addText(mut d, mut e, "rate", "0/1")
+    projectdoc.addText(mut d, mut e, "nominal_rate", "0/1")
+    projectdoc.addText(mut d, mut e, "video_codec", codec)
+    projectdoc.add(mut d, mut e, "audio_codec", projectdoc.NULL)
+    projectdoc.addInt(mut d, mut e, "sample_rate", 0)
+}
+
+fn still(mut d: vector, id: string, path: string, codec: string, s: Still) -> u64 {
+    e = vector()
+    stillPairs(mut d, path, codec, s, mut e)
+    json = projectdoc.made(mut d, e)
+    return projectdocvalid.record(mut d, id, json, path)
+}
+
+// ---- LUTs ----
+
+fn issueName(issue: color.CubeIssue) -> string {
+    match issue {
+        None { return "None" }
+        MissingSize { return "MissingSize" }
+        InvalidSize { return "InvalidSize" }
+        DuplicateHeader { return "DuplicateHeader" }
+        LateHeader { return "LateHeader" }
+        UnknownHeader { return "UnknownHeader" }
+        InvalidTitle { return "InvalidTitle" }
+        ColumnCount { return "ColumnCount" }
+        InvalidNumber { return "InvalidNumber" }
+        InvalidDomain { return "InvalidDomain" }
+        TooFewRows { return "TooFewRows" }
+        TooManyRows { return "TooManyRows" }
+    }
+}
+
+// The table of a .cube file as color.cube lays it out, with the limits a project puts on
+// it, from project/host/project_lut.blood. `slot` only names it in errors.
+fn table(source: string, slot: u64, mut out: vector) -> Result<u64> {
+    name = "luts[" + text(slot) + "]"
+    e = color.readCube(source, 65, mut out)
+    if e.issue != color.CubeIssue.None {
+        return failure(name + " line " + text(e.line) + ": " + issueName(e.issue) + " (expected 2..65 3D cube)")
+    }
+    for i in 3..9 { if !(num.abs(fromBits(out[i])) <= 65504.0) { return failure(name + ": domain outside ±65504") } }
+    for i in 0..3 { if fromBits(out[6 + i]) - fromBits(out[3 + i]) < 0.0000001 { return failure(name + ": domain too narrow") } }
+    for i in color.CUBE_HEADER..out.len { if !(num.abs(fromBits(out[i])) <= 65504.0) { return failure(name + ": output outside ±65504") } }
+    return success(out[0])
+}
+
+fn lut(mut d: vector, id: string, path: string) -> Result<u64> {
+    about = projectdocpath.info(path)
+    fits = about.ok
+    if fits {
+        entry = about.value
+        fits = entry.kind == mediafolder.Kind.File && entry.size > 0 && entry.size <= LUT_BYTES
+    }
+    if !fits { return failure(projectdoc.invalid(path, "expected a local .cube file up to 12 MiB")) }
+    data = host.read(path)
+    source = scan.asText(data)
+    if !source.ok { return failure(broken(path, "project_render: luts[0]: invalid UTF-8")) }
+    rows = vector()
+    edge = table(source.value, 0, mut rows)
+    if !edge.ok { return failure(broken(path, "project_render: " + edge.error)) }
+    e = vector()
+    projectdoc.addText(mut d, mut e, "path", path)
+    projectdoc.addInt(mut d, mut e, "lut_edge", i64(edge.value))
+    projectdoc.add(mut d, mut e, "video", projectdoc.FALSE)
+    projectdoc.add(mut d, mut e, "audio", projectdoc.FALSE)
+    json = projectdoc.made(mut d, e)
+    info = projectdocvalid.record(mut d, id, json, path)
+    return success(projectdoc.with(mut d, info, "is_lut", projectdoc.TRUE))
+}
+
+// ---- EXR ----
+
+fn packingName(p: exr.Packing) -> string {
+    match p {
+        None { return "none" }
+        Rle { return "rle" }
+        Zips { return "zips" }
+        Zip { return "zip" }
+    }
+}
+
+// One EXR picture. `layer` names the colors inside the file, "" for the plain ones.
+fn linear(mut d: vector, id: string, path: string, layer: string) -> Result<u64> {
+    if !projectdocpath.isFile(path) { return failure(projectdoc.trouble("source_missing", path, "expected a local media file", "")) }
+    data = host.read(path)
+    good = exr.rec709(data, layer)
+    if !good.ok { return failure(broken(path, "project_render: " + good.error)) }
+    found = exr.probe(data, layer)
+    if !found.ok { return failure(broken(path, "project_render: " + found.error)) }
+    info = found.value
+    t = exr.table()
+    exr.parse(data, layer, mut t)?
+    marked = info.color != "" || exr.attribute(data, t[11], "chromaticities", "chromaticities") != 0
+    kind = "half"
+    if info.kind == exr.floatKind { kind = "float" }
+    e = vector()
+    stillPairs(mut d, path, "exr", Still(info.width, info.height, 1), mut e)
+    projectdoc.add(mut d, mut e, "alpha_capable", projectdoc.flag(info.alpha))
+    projectdoc.addText(mut d, mut e, "pixel_format", "rgba16f")
+    projectdoc.addText(mut d, mut e, "exr_compression", packingName(info.packing))
+    projectdoc.add(mut d, mut e, "exr_tagged", projectdoc.flag(marked))
+    projectdoc.addText(mut d, mut e, "exr_pixel_type", kind)
+    json = projectdoc.made(mut d, e)
+    return success(projectdocvalid.record(mut d, id, json, path))
+}
+
+// ---- project/media/probe_media.blood: numbers from ffprobe ----
+
+fn fraction(d: vector, v: u64) -> Result<linalg.Ratio> {
+    if projectdoc.isInt(d, v) { return success(projectdoccheck.whole(projectdoc.whole(d, v, 0))) }
+    if projectdoc.isText(d, v) { return linalg.parseRatio(projectdoc.textOf(d, v)) }
+    return failure("no fraction")
+}
+
+fn positive(r: Result<linalg.Ratio>) -> bool {
+    if !r.ok { return false }
+    q = r.value
+    return q.top > 0
+}
+
+// The shape of a pixel, or 1:1 for anything that makes no sense.
+fn aspect(raw: string) -> linalg.Ratio {
+    s = projectdocramp.trimmed(raw)
+    cut = s.len
+    for i in 0..s.len { if cut == s.len && s[i] == ':' { cut = i } }
+    for i in 0..s.len { if cut == s.len && s[i] == '/' { cut = i } }
+    square = linalg.Ratio(1, 1)
+    if cut == 0 || cut + 1 >= s.len { return square }
+    a = projectdocramp.pyInt(projectdocpath.cut(s, 0, cut))
+    b = projectdocramp.pyInt(projectdocpath.cut(s, cut + 1, s.len))
+    if !a.ok || !b.ok { return square }
+    if a.value <= 0 || b.value <= 0 { return square }
+    r = linalg.ratio(a.value, b.value)
+    if !r.ok { return square }
+    q = r.value
+    if q.top > 1000000 || q.bottom > 1000000 { return square }
+    return q
+}
+
+fn hasAlpha(format: string) -> bool {
+    names = stringVector()
+    projectdoccheck.eachName("yuva gbrap rgba bgra argb abgr ayuv vuya uyva ya pal8", mut names)
+    for name in names { if projectdoc.starts(format, 0, name) { return true } }
+    return false
+}
+
+// Seconds with twelve decimals, exactly as C prints the nearest double.
+fn decimals(r: linalg.Ratio) -> string {
+    bits = floatBits(linalg.ratioValue(r))
+    power = bits >> 52 & 2047
+    m = bits & 4503599627370495 | 4503599627370496
+    // The value is m / 2^down.
+    down = 1075 - power
+    if power == 0 || down > 116 { return "0.000000000000" }
+    if power >= 1075 { return text(m << (power - 1075)) + ".000000000000" }
+    whole = 0
+    rest = m
+    if down < 64 {
+        whole = m >> down
+        rest = m & ((1 << down) - 1)
+    }
+    p = linalg.wideProduct(rest, 1000000000000)
+    q = 0
+    over = linalg.Wide(0, 0)
+    half = linalg.Wide(0, 0)
+    if down < 64 {
+        q = p.high << (64 - down) | p.low >> down
+        over = linalg.Wide(0, p.low & ((1 << down) - 1))
+        half = linalg.Wide(0, 1 << (down - 1))
+    } else {
+        k = down - 64
+        q = p.high >> k
+        over = linalg.Wide(p.high & ((1 << k) - 1), p.low)
+        half = linalg.Wide(0, 1 << 63)
+        if k > 0 { half = linalg.Wide(1 << (k - 1), 0) }
+    }
+    if linalg.wideLess(half, over) || (over.high == half.high && over.low == half.low && q % 2 == 1) { q = q + 1 }
+    if q == 1000000000000 {
+        whole = whole + 1
+        q = 0
+    }
+    s = text(q)
+    while s.len < 12 { s = "0" + s }
+    return text(whole) + "." + s
+}
+
+// The end of what ffprobe says, at most a thousand bytes and never half a character.
+fn detail(said: string) -> string {
+    s = projectdocramp.trimmed(said)
+    if s.len <= ERROR_BYTES { return s }
+    at = s.len - ERROR_BYTES
+    while at < s.len && s[at] & 192 == 128 { at = at + 1 }
+    return projectdocpath.cut(s, at, s.len)
+}
+
+// ---- first and last picture ----
+
+// Where the first picture stands, from the first 16 packets, for a short Matroska file that
+// says nothing about it.
+fn firstStart(mut d: vector, path: string, tick: linalg.Ratio) -> Result<linalg.Ratio> {
+    if tick.top <= 0 { return failure("no clock") }
+    said = host.ask(QUIET + "-nofind_stream_info\n-select_streams\nv:0\n-read_intervals\n%+#16\n-show_entries\npacket=pts\n-of\njson\n" + path)?
+    data = projectdoc.parse(mut d, said)?
+    packets = projectdoc.get(d, data, "packets")
+    if !projectdoc.isList(d, packets) { return failure("no packets") }
+    seen = false
+    least = i64(0)
+    for i in 0..projectdoc.count(d, packets) {
+        at = projectdocramp.jsonInt(d, projectdoc.get(d, projectdoc.item(d, packets, i), "pts"))
+        if at.ok {
+            if !seen || at.value < least { least = at.value }
+            seen = true
+        }
+    }
+    if !seen { return failure("no packets") }
+    return linalg.ratioProduct(projectdoccheck.whole(least), tick)
+}
+
+// ---- project/media/probe_mkv.blood ----
+
+struct Packet {
+    at: i64
+    span: i64
+}
+
+// "00:01:02.345000000" as seconds.
+fn clock(raw: string) -> Result<linalg.Ratio> {
+    s = projectdocramp.trimmed(raw)
+    marks = vector()
+    for i in 0..s.len { if s[i] == ':' { push(mut marks, i) } }
+    no = "not a duration"
+    if marks.len < 2 { return failure(no) }
+    if marks[0] == 0 || marks[1] <= marks[0] + 1 || marks[1] + 1 >= s.len { return failure(no) }
+    hours = projectdocramp.pyInt(projectdocpath.cut(s, 0, marks[0]))?
+    minutes = projectdocramp.pyInt(projectdocpath.cut(s, marks[0] + 1, marks[1]))?
+    if hours < 0 || minutes < 0 || minutes >= 60 { return failure(no) }
+    from = marks[1] + 1
+    dot = s.len
+    for i in from..s.len { if s[i] == '.' && dot == s.len { dot = i } }
+    seconds = projectdocramp.pyInt(projectdocpath.cut(s, from, dot))?
+    if seconds < 0 || seconds >= 60 { return failure(no) }
+    whole = projectdoccheck.whole(hours * 3600 + minutes * 60 + seconds)
+    if dot + 1 >= s.len { return success(whole) }
+    stop = s.len
+    if stop > dot + 10 { stop = dot + 10 }
+    top = i64(0)
+    bottom = i64(1)
+    for i in dot + 1..stop {
+        if s[i] < '0' || s[i] > '9' { return failure(no) }
+        top = top * 10 + i64(s[i] - '0')
+        bottom = bottom * 10
+    }
+    part = linalg.ratio(top, bottom)?
+    return linalg.ratioSum(whole, part)
+}
+
+fn durationTag(d: vector, stream: u64) -> Result<linalg.Ratio> {
+    tags = projectdoc.get(d, stream, "tags")
+    big = clock(projectdoc.getText(d, tags, "DURATION"))
+    if big.ok { return big }
+    return clock(projectdoc.getText(d, tags, "duration"))
+}
+
+// The latest packet in the lines "pts,duration" that ffprobe prints.
+fn latest(said: string) -> Result<Packet> {
+    seen = false
+    best = Packet(0, 0)
+    at = 0
+    while at < said.len {
+        end = at
+        while end < said.len && said[end] != 10 { end = end + 1 }
+        comma = at
+        while comma < end && said[comma] != ',' { comma = comma + 1 }
+        stop = comma + 1
+        while stop < end && said[stop] != ',' { stop = stop + 1 }
+        start = projectdocramp.pyInt(projectdocpath.cut(said, at, comma))
+        if start.ok {
+            span = i64(0)
+            if comma + 1 < end {
+                long = projectdocramp.pyInt(projectdocpath.cut(said, comma + 1, stop))
+                if long.ok { if long.value > 0 { span = long.value } }
+            }
+            if !seen || start.value > best.at || (start.value == best.at && span > best.span) { best = Packet(start.value, span) }
+            seen = true
+        }
+        at = end + 1
+    }
+    if !seen { return failure("no packets") }
+    return success(best)
+}
+
+fn lastPacket(path: string, stream: string, from: i64) -> Result<Packet> {
+    window = ""
+    if from > 0 { window = "-read_intervals\n" + text(from) + "%\n" }
+    said = host.ask(QUIET + "-nofind_stream_info\n-select_streams\n" + stream + "\n" + window + "-show_entries\npacket=pts,duration\n-of\ncsv=p=0\n" + path)?
+    return latest(said)
+}
+
+// The same for a whole film. In a long one the tail is enough, and much quicker.
+fn endPacket(path: string, stream: string, seconds: i64) -> Result<Packet> {
+    if seconds > 10 {
+        near = lastPacket(path, stream, seconds - 2)
+        if near.ok { return near }
+    }
+    return lastPacket(path, stream, 0)
+}
+
+fn far(a: linalg.Ratio, b: linalg.Ratio, most: linalg.Ratio) -> Result<bool> {
+    gap = linalg.ratioAbs(linalg.ratioDifference(a, b)?)?
+    return success(linalg.ratioCompare(gap, most) > 0)
+}
+
+// Matroska rounds every time to its clock, usually a millisecond. When the last picture
+// starts within one tick of a whole number of frames, the length is that many frames.
+fn snapped(span: linalg.Ratio, last: i64, tick: linalg.Ratio, rate: linalg.Ratio) -> Result<linalg.Ratio> {
+    no = "not a constant rate"
+    if rate.top <= 0 || tick.top <= 0 { return failure(no) }
+    step = linalg.ratioProduct(tick, rate)?
+    if linalg.ratioCompare(step, linalg.Ratio(1, 2)) >= 0 { return failure(no) }
+    index = linalg.ratioRound(linalg.ratioProduct(span, rate)?)
+    if index < 0 { return failure(no) }
+    if far(span, linalg.ratioQuotient(projectdoccheck.whole(index), rate)?, tick)? { return failure(no) }
+    if last > 0 {
+        shown = linalg.ratioProduct(projectdoccheck.whole(last), tick)?
+        if far(shown, linalg.ratioReciprocal(rate)?, tick)? { return failure(no) }
+    }
+    return linalg.ratioQuotient(projectdoccheck.whole(index + 1), rate)
+}
+
+fn tagEnd(d: vector, stream: u64, start: linalg.Ratio) -> Result<linalg.Ratio> {
+    end = durationTag(d, stream)?
+    if linalg.ratioCompare(end, start) <= 0 { return failure("no length") }
+    return linalg.ratioDifference(end, start)
+}
+
+fn pictureSpan(d: vector, path: string, v: u64, pictures: bool, start: linalg.Ratio, container: linalg.Ratio) -> Result<linalg.Ratio> {
+    if !pictures { return failure("no pictures") }
+    tick = matroskaTick(d, v)?
+    return matroska(d, path, v, tick, start, container)
+}
+
+// The length of the picture stream of a Matroska or WebM file from its first picture on.
+// Those files only give the length of the longest stream, which may be the sound.
+fn matroska(d: vector, path: string, v: u64, tick: linalg.Ratio, start: linalg.Ratio, container: linalg.Ratio) -> Result<linalg.Ratio> {
+    if tick.top <= 0 { return failure("no clock") }
+    hint = durationTag(d, v)
+    end = container
+    if hint.ok { end = hint.value }
+    stream = "v:0"
+    index = projectdocramp.jsonInt(d, projectdoc.get(d, v, "index"))
+    if index.ok { if index.value >= 0 { stream = text(index.value) } }
+    found = endPacket(path, stream, linalg.ratioFloor(end))
+    if !found.ok { return tagEnd(d, v, start) }
+    last = found.value
+    at = linalg.ratioProduct(projectdoccheck.whole(last.at), tick)?
+    if linalg.ratioCompare(at, start) < 0 { return failure("no length") }
+    span = linalg.ratioDifference(at, start)?
+    average = fraction(d, projectdoc.get(d, v, "avg_frame_rate"))
+    nominal = fraction(d, projectdoc.get(d, v, "r_frame_rate"))
+    if positive(average) && nominal.ok {
+        if linalg.ratioCompare(average.value, nominal.value) == 0 {
+            exact = snapped(span, last.span, tick, average.value)
+            if exact.ok { return exact }
+        }
+    }
+    if last.span > 0 { return linalg.ratioSum(span, linalg.ratioProduct(projectdoccheck.whole(last.span), tick)?) }
+    if positive(nominal) { return linalg.ratioSum(span, linalg.ratioReciprocal(nominal.value)?) }
+    return tagEnd(d, v, start)
+}
+
+// ---- project/media/probe_media.blood: movies and sound ----
+
+// The first picture stream that is no cover art and the first sound stream, counted from 1.
+struct Streams {
+    video: u64
+    audio: u64
+}
+
+fn pick(d: vector, streams: u64) -> Streams {
+    found = Streams(0, 0)
+    if !projectdoc.isList(d, streams) { return found }
+    for i in 0..projectdoc.count(d, streams) {
+        s = projectdoc.item(d, streams, i)
+        if projectdoc.is(d, projectdoc.get(d, s, "codec_type"), "audio") && found.audio == 0 { found.audio = i + 1 }
+        if projectdoc.is(d, projectdoc.get(d, s, "codec_type"), "video") && found.video == 0 {
+            if !projectdoc.truthy(d, projectdoc.get(d, projectdoc.get(d, s, "disposition"), "attached_pic")) { found.video = i + 1 }
+        }
+    }
+    return found
+}
+
+struct Span {
+    top: i64
+    bottom: i64
+    // It is the length of the file and not of the stream.
+    container: bool
+}
+
+fn lengthOf(d: vector, data: u64, stream: u64, path: string) -> Result<Span> {
+    wrong = broken(path, "invalid media duration")
+    if projectdoc.has(d, stream, "duration_ts") && projectdoc.has(d, stream, "time_base") {
+        count = projectdocramp.jsonInt(d, projectdoc.get(d, stream, "duration_ts"))
+        tick = fraction(d, projectdoc.get(d, stream, "time_base"))
+        if !count.ok || !tick.ok { return failure(wrong) }
+        long = linalg.ratioProduct(projectdoccheck.whole(count.value), tick.value)
+        if !long.ok { return failure(wrong) }
+        r = long.value
+        return success(Span(r.top, r.bottom, false))
+    }
+    own = projectdoc.has(d, stream, "duration")
+    said = projectdoc.get(d, stream, "duration")
+    if !own {
+        said = projectdoc.get(d, projectdoc.get(d, data, "format"), "duration")
+        if said == projectdoc.NONE { return success(Span(0, 1, true)) }
+    }
+    long = fraction(d, said)
+    if !long.ok { return failure(wrong) }
+    r = long.value
+    return success(Span(r.top, r.bottom, !own))
+}
+
+struct Start {
+    top: i64
+    bottom: i64
+    // Read from the packets, because the file did not say it.
+    counted: bool
+}
+
+fn startOf(mut d: vector, data: u64, v: u64, alone: bool, path: string) -> Start {
+    if projectdoc.has(d, v, "start_pts") && projectdoc.has(d, v, "time_base") {
+        at = projectdocramp.jsonInt(d, projectdoc.get(d, v, "start_pts"))
+        tick = fraction(d, projectdoc.get(d, v, "time_base"))
+        if at.ok && positive(tick) {
+            r = linalg.ratioProduct(projectdoccheck.whole(at.value), tick.value)
+            if r.ok {
+                q = r.value
+                return Start(q.top, q.bottom, false)
+            }
+        }
+    }
+    own = fraction(d, projectdoc.get(d, v, "start_time"))
+    if own.ok {
+        q = own.value
+        return Start(q.top, q.bottom, false)
+    }
+    format = projectdoc.get(d, data, "format")
+    if alone {
+        all = fraction(d, projectdoc.get(d, format, "start_time"))
+        if all.ok {
+            q = all.value
+            return Start(q.top, q.bottom, false)
+        }
+    }
+    if projectdoc.is(d, projectdoc.get(d, format, "format_name"), MATROSKA) {
+        tick = matroskaTick(d, v)
+        if tick.ok {
+            first = firstStart(mut d, path, tick.value)
+            if first.ok {
+                q = first.value
+                return Start(q.top, q.bottom, true)
+            }
+        }
+    }
+    return Start(0, 1, false)
+}
+
+const MATROSKA = "matroska,webm"
+
+fn matroskaTick(d: vector, v: u64) -> Result<linalg.Ratio> {
+    if !projectdoc.has(d, v, "time_base") { return success(linalg.Ratio(1, 1000)) }
+    return fraction(d, projectdoc.get(d, v, "time_base"))
+}
+
+fn orElse(mut d: vector, v: u64, name: string, other: u64) -> u64 {
+    x = projectdoc.get(d, v, name)
+    if x == projectdoc.NONE { return other }
+    return x
+}
+
+fn bitRate(mut d: vector, v: u64) -> u64 {
+    x = projectdoc.get(d, v, "bit_rate")
+    n = i64(-1)
+    if projectdoc.isInt(d, x) { n = projectdoc.whole(d, x, -1) }
+    if projectdoc.isText(d, x) {
+        s = projectdoc.textOf(d, x)
+        read = projectdocramp.pyInt(s)
+        if read.ok && s.len > 0 && projectdoccheck.digitsOnly(s, 0, s.len) { n = read.value }
+    }
+    if n < 0 { return projectdoc.NULL }
+    return projectdoc.int(mut d, n)
+}
+
+fn rotationOf(mut d: vector, v: u64) -> u64 {
+    list = projectdoc.get(d, v, "side_data_list")
+    if projectdoc.isList(d, list) {
+        for i in 0..projectdoc.count(d, list) {
+            if projectdoc.has(d, projectdoc.item(d, list, i), "rotation") { return projectdoc.get(d, projectdoc.item(d, list, i), "rotation") }
+        }
+    }
+    return projectdoc.int(mut d, 0)
+}
+
+fn integerOf(d: vector, v: u64) -> i64 {
+    n = projectdocramp.jsonInt(d, v)
+    if !n.ok { return 0 }
+    return n.value
+}
+
+// A record from what ffprobe printed about a file.
+fn described(mut d: vector, id: string, path: string, said: string) -> Result<u64> {
+    data = projectdoc.parse(mut d, said)?
+    streams = projectdoc.get(d, data, "streams")
+    found = pick(d, streams)
+    if found.video == 0 && found.audio == 0 { return failure(projectdoc.invalid(path, "no usable video or audio stream")) }
+    v = projectdoc.NULL
+    a = projectdoc.NULL
+    if found.video > 0 { v = projectdoc.item(d, streams, found.video - 1) }
+    if found.audio > 0 { a = projectdoc.item(d, streams, found.audio - 1) }
+    main = v
+    if found.video == 0 { main = a }
+    span = lengthOf(d, data, main, path)?
+    none = projectdoc.invalid(path, "no positive finite media duration")
+    if span.top <= 0 { return failure(none) }
+    seconds = linalg.Ratio(span.top, span.bottom)
+    count = projectdoc.NULL
+    if projectdoc.has(d, v, "nb_frames") {
+        n = projectdocramp.jsonInt(d, projectdoc.get(d, v, "nb_frames"))
+        if !n.ok { return failure(broken(path, "invalid frame count")) }
+        count = projectdoc.int(mut d, n.value)
+    }
+    format = projectdoc.get(d, data, "format")
+    formatName = projectdoc.getText(d, format, "format_name")
+    begin = Start(0, 1, false)
+    if found.video > 0 { begin = startOf(mut d, data, v, found.audio == 0, path) }
+    start = linalg.Ratio(begin.top, begin.bottom)
+    // Such a file counts its length from zero, also when its first picture comes later.
+    fromZero = span.container
+    if begin.counted {
+        all = fraction(d, projectdoc.get(d, format, "duration"))
+        if all.ok { fromZero = fromZero || linalg.ratioCompare(all.value, seconds) == 0 }
+    }
+    if fromZero && formatName == MATROSKA {
+        own = pictureSpan(d, path, v, found.video > 0, start, seconds)
+        if positive(own) {
+            seconds = own.value
+        } else if start.top > 0 {
+            if linalg.ratioCompare(seconds, start) <= 0 { return failure(none) }
+            rest = linalg.ratioDifference(seconds, start)
+            if !rest.ok { return failure(broken(path, "invalid media duration")) }
+            seconds = rest.value
+        }
+    }
+    pixels = projectdoc.getText(d, v, "pix_fmt")
+    square = linalg.Ratio(1, 1)
+    if found.video > 0 { square = aspect(projectdoc.getText(d, v, "sample_aspect_ratio")) }
+    zero = projectdoc.int(mut d, 0)
+    never = projectdoc.words(mut d, "0/1")
+    e = vector()
+    projectdoc.addText(mut d, mut e, "path", path)
+    projectdoc.add(mut d, mut e, "video", projectdoc.flag(found.video > 0))
+    projectdoc.add(mut d, mut e, "audio", projectdoc.flag(found.audio > 0))
+    if pixels == "" { projectdoc.add(mut d, mut e, "pixel_format", projectdoc.NULL) } else { projectdoc.addText(mut d, mut e, "pixel_format", pixels) }
+    projectdoc.add(mut d, mut e, "alpha_capable", projectdoc.flag(hasAlpha(pixels)))
+    projectdoc.add(mut d, mut e, "width", orElse(mut d, v, "width", zero))
+    projectdoc.add(mut d, mut e, "height", orElse(mut d, v, "height", zero))
+    if found.video > 0 { projectdoc.addText(mut d, mut e, "sample_aspect_ratio", text(square.top) + ":" + text(square.bottom)) }
+    projectdoc.addText(mut d, mut e, "duration", decimals(seconds))
+    projectdoc.addText(mut d, mut e, "seconds", linalg.ratioText(seconds))
+    projectdoc.add(mut d, mut e, "rate", orElse(mut d, v, "avg_frame_rate", never))
+    projectdoc.add(mut d, mut e, "nominal_rate", orElse(mut d, v, "r_frame_rate", never))
+    projectdoc.add(mut d, mut e, "frames", count)
+    projectdoc.add(mut d, mut e, "video_codec", orElse(mut d, v, "codec_name", projectdoc.NULL))
+    projectdoc.add(mut d, mut e, "audio_codec", orElse(mut d, a, "codec_name", projectdoc.NULL))
+    projectdoc.add(mut d, mut e, "video_bitrate_bps", bitRate(mut d, v))
+    projectdoc.addInt(mut d, mut e, "sample_rate", integerOf(d, projectdoc.get(d, a, "sample_rate")))
+    turned = rotationOf(mut d, v)
+    projectdoc.add(mut d, mut e, "rotation", turned)
+    json = projectdoc.made(mut d, e)
+    info = projectdocvalid.record(mut d, id, json, path)
+    more = vector()
+    // The numbers as Python reads them, for a file that gives them as text.
+    projectdoc.addInt(mut d, mut more, "width", integerOf(d, projectdoc.get(d, v, "width")))
+    projectdoc.addInt(mut d, mut more, "height", integerOf(d, projectdoc.get(d, v, "height")))
+    projectdoc.addInt(mut d, mut more, "rotation", integerOf(d, turned))
+    projectdoc.addInt(mut d, mut more, "sar_num", square.top)
+    projectdoc.addInt(mut d, mut more, "sar_den", square.bottom)
+    begins = ""
+    if start.top > 0 { begins = linalg.ratioText(start) }
+    projectdoc.addText(mut d, mut more, "video_start", begins)
+    projectdoc.addText(mut d, mut more, "video_time_base", projectdoc.getText(d, v, "time_base"))
+    projectdoc.addText(mut d, mut more, "format_name", formatName)
+    projectdoc.addText(mut d, mut more, "color_space", projectdoc.getText(d, v, "color_space"))
+    projectdoc.addText(mut d, mut more, "color_range", projectdoc.getText(d, v, "color_range"))
+    extra = projectdoc.made(mut d, more)
+    return success(projectdoc.merged(mut d, info, extra))
+}
+
+fn movie(mut d: vector, id: string, path: string) -> Result<u64> {
+    said = host.ask(QUIET + "-show_entries\n" + ENTRIES + "\n-of\njson\n" + projectdocramp.pathLine(path)?)
+    if !said.ok {
+        if said.error == "ffprobe is not installed" { return failure(broken(path, "cannot run ffprobe")) }
+        return failure(broken(path, detail(said.error)))
+    }
+    return described(mut d, id, path, said.value)
+}
+
+// ---- project/media/probe.blood: any file ----
+
+// The first eight bytes of a file as one big-endian number and how many there are.
+struct Head {
+    word: u64
+    count: u64
+}
+
+const SMALL = 1048576
+
+fn headOf(path: string, size: u64) -> Result<Head> {
+    if size <= SMALL {
+        data = host.read(path)
+        word = 0
+        count = 0
+        for i in 0..8 {
+            word = word << 8
+            if i < data.len {
+                word = word | data[i]
+                count = count + 1
+            }
+        }
+        return success(Head(word, count))
+    }
+    // host.read would load a whole movie for these eight bytes.
+    said = host.ask("/usr/bin/xxd\n-p\n-l\n8\n" + projectdocramp.pathLine(path)?)?
+    word = 0
+    count = 0
+    for c in said {
+        h = projectdoc.hexValue(c)
+        if h >= 0 {
+            word = word << 4 | u64(h)
+            count = count + 1
+        }
+    }
+    return success(Head(word, count / 2))
+}
+
+fn probe(mut d: vector, id: string, path: string) -> Result<u64> {
+    lower = projectdocvalid.lower(path)
+    if projectdocvalid.endsWith(lower, ".cube") { return lut(mut d, id, path) }
+    about = projectdocpath.info(path)
+    missing = projectdoc.trouble("source_missing", path, "expected a local media file", "")
+    if !about.ok { return failure(missing) }
+    entry = about.value
+    if entry.kind != mediafolder.Kind.File { return failure(missing) }
+    unread = broken(path, "cannot read media file")
+    if !host.exists(path) { return failure(unread) }
+    first = headOf(path, entry.size)
+    if !first.ok { return failure(unread) }
+    head = first.value
+    if (head.count >= 4 && head.word >> 32 == 0x762F3101) || projectdocvalid.endsWith(lower, ".exr") { return linear(mut d, id, path, "") }
+    if head.count == 0 { return failure(broken(path, "empty media file")) }
+    isPng = head.count == 8 && head.word == 0x89504E470D0A1A0A
+    isJpeg = head.count >= 2 && head.word >> 48 == 0xFFD8
+    if !isPng && !isJpeg { return movie(mut d, id, path) }
+    if entry.size > IMAGE_BYTES { return failure(broken(path, "image file exceeds 128 MiB")) }
+    data = host.read(path)
+    changed = broken(path, "image changed during probe")
+    if data.len != entry.size { return failure(changed) }
+    if isPng { return success(still(mut d, id, path, "png", picture(data, path)?)) }
+    found = photo(data, path)?
+    decodes(path)?
+    after = projectdocpath.info(path)
+    if !after.ok { return failure(changed) }
+    if !same(after.value, entry) { return failure(changed) }
+    return success(still(mut d, id, path, "mjpeg", found))
+}
+
+fn same(a: mediafolder.Info, b: mediafolder.Info) -> bool {
+    return a.device == b.device && a.number == b.number && a.size == b.size && a.written == b.written && a.changed == b.changed
+}

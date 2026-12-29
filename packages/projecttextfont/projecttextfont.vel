@@ -1,0 +1,553 @@
+import font
+import host
+import mediafolder
+import projectdoc
+import projectdoccheck
+import projectdocgen
+import projectdocpath
+import projecttextargs
+import scan
+
+// Finds the exact font file of a title and searches the installed ones.
+// Upstream's src/project/text/font_list.blood.
+//
+// A face is a map {path, postscript, sha256} and `collection: true` when the file holds
+// several. `resolve` refuses anything that could look different on another Mac: variable
+// fonts, a name that is not in the file, a name two faces share.
+
+const MAX_FONT_BYTES = 134217728
+
+fn lower(s: string) -> string {
+    b = byteVector()
+    for c in s { if c >= 'A' && c <= 'Z' { push(mut b, c + 32) } else { push(mut b, c) } }
+    return projectdoc.asString(b)
+}
+
+fn ends(s: string, end: string) -> bool {
+    if s.len < end.len { return false }
+    return projectdoc.starts(s, s.len - end.len, end)
+}
+
+fn cut(s: string, from: u64, to: u64) -> string {
+    part = slice(s, from, to)
+    if !part.ok { return "" }
+    return part.value
+}
+
+// A text in quotes as Python shows it.
+fn quoted(s: string) -> string {
+    quote = 39
+    if contains(s, "'") && !contains(s, "\"") { quote = 34 }
+    b = byteVector()
+    push(mut b, quote)
+    for c in s {
+        if c == '\n' || c == '\r' || c == '\t' || c == '\\' || c == quote {
+            push(mut b, '\\')
+            shown = c
+            if c == '\n' { shown = 'n' }
+            if c == '\r' { shown = 'r' }
+            if c == '\t' { shown = 't' }
+            push(mut b, shown)
+        } else {
+            push(mut b, c)
+        }
+    }
+    push(mut b, quote)
+    return projectdoc.asString(b)
+}
+
+// ---- the tables of a font file ----
+
+// 0 one when it varies, 1 and 2 where the names are and how long, 3 one when it has a
+// character map.
+fn tables(d: u8[], start: u64) -> Result<Directory> {
+    good = start + 12 <= d.len
+    if good { good = font.fontMark(d, start) }
+    if !good {
+        if start > 0 { return failure("invalid font collection member") }
+        return failure("expected a standalone TrueType or OpenType font, not a collection")
+    }
+    n = font.b16(d, start + 4)
+    end = start + 12 + 16 * n
+    if end > d.len { return failure("truncated font table directory") }
+    seen = wordMap()
+    varies = false
+    mapped = false
+    names = 0
+    size = 0
+    for i in 0..n {
+        at = start + 12 + 16 * i
+        offset = font.b32(d, at + 8)
+        length = font.b32(d, at + 12)
+        overlaps = offset < end && (start == 0 || offset + length > start)
+        if hasKey(seen, font.b32(d, at)) || overlaps || offset + length > d.len { return failure("invalid font table directory") }
+        seen[font.b32(d, at)] = 1
+        if font.tagged(d, at, "fvar") { varies = true }
+        if font.tagged(d, at, "name") && length > 0 {
+            names = offset
+            size = length
+        }
+        if font.tagged(d, at, "cmap") && length > 0 { mapped = true }
+    }
+    return success(Directory(varies, mapped, names, size))
+}
+
+struct Directory {
+    varies: bool
+    mapped: bool
+    names: u64
+    size: u64
+}
+
+// Whether a name table holds exactly this PostScript name.
+fn holds(d: u8[], at: u64, size: u64, name: string) -> bool {
+    if size < 6 || !font.validName(name) { return false }
+    n = font.b16(d, at + 2)
+    strings = font.b16(d, at + 4)
+    if 6 + 12 * n > strings || strings > size { return false }
+    for i in 0..n {
+        r = at + 6 + 12 * i
+        if font.b16(d, r + 6) == 6 {
+            platform = font.b16(d, r)
+            length = font.b16(d, r + 8)
+            from = strings + font.b16(d, r + 10)
+            wide = 1
+            if platform == 0 || platform == 3 { wide = 2 }
+            if from + length <= size && length == name.len * wide {
+                same = true
+                for j in 0..name.len {
+                    if wide == 2 {
+                        if font.b16(d, at + from + 2 * j) != name[j] { same = false }
+                    } else if d[at + from + j] != name[j] {
+                        same = false
+                    }
+                }
+                if same { return true }
+            }
+        }
+    }
+    return false
+}
+
+// The one face of a collection with this name.
+fn member(d: u8[], name: string) -> Result<Directory> {
+    good = d.len >= 12
+    if good { good = font.tagged(d, 0, "ttcf") && d[4] == 0 && (d[5] == 1 || d[5] == 2) && d[6] == 0 && d[7] == 0 }
+    if !good { return failure("invalid font collection header") }
+    n = font.b32(d, 8)
+    header = 12 + 4 * n
+    if d[5] == 2 { header = header + 12 }
+    if n < 1 || n > 4096 || header > d.len { return failure("invalid font collection directory") }
+    count = 0
+    found = Directory(false, false, 0, 0)
+    for i in 0..n {
+        at = font.b32(d, 12 + 4 * i)
+        if at < header { return failure("invalid font collection offset") }
+        t = tables(d, at)?
+        if t.size > 0 {
+            if holds(d, t.names, t.size, name) {
+                if count > 0 { return failure("ambiguous PostScript name " + quoted(name) + " in collection") }
+                count = 1
+                found = t
+            }
+        }
+    }
+    if count == 0 { return failure("missing embedded PostScript name " + quoted(name) + " in collection") }
+    return success(found)
+}
+
+// ---- the installed fonts ----
+//
+// Upstream asks Core Text. This looks through the folders macOS takes fonts from. Fonts
+// that a running app adds for itself are not among them.
+
+fn isFont(name: string) -> bool {
+    s = lower(name)
+    return ends(s, ".ttf") || ends(s, ".otf") || ends(s, ".ttc") || ends(s, ".otc")
+}
+
+fn gather(folder: string, depth: u64, mut files: stringVector) {
+    f = mediafolder.open(folder)
+    if !f.ok { return }
+    names = stringVector()
+    listed = mediafolder.names(f.value, mut names)
+    folders = stringVector()
+    if listed.ok {
+        for name in names {
+            if name[0] != '.' {
+                if isFont(name) {
+                    push(mut files, folder + "/" + name)
+                } else if depth > 0 {
+                    about = mediafolder.info(f.value, name)
+                    if projectdocpath.kindOf(about) == mediafolder.Kind.Folder { push(mut folders, folder + "/" + name) }
+                }
+            }
+        }
+    }
+    mediafolder.close(f.value)
+    for one in folders { gather(one, depth - 1, mut files) }
+}
+
+// Every installed font file, a user's own ones first.
+fn fontFiles(mut out: stringVector) {
+    home = host.setting("HOME")
+    if home != "" { gather(home + "/Library/Fonts", 3, mut out) }
+    gather("/Library/Fonts", 3, mut out)
+    gather("/System/Library/Fonts", 3, mut out)
+    gather("/System/Library/PrivateFrameworks/FontServices.framework/Resources/Reserved", 0, mut out)
+    assets = "/System/Library/AssetsV2"
+    f = mediafolder.open(assets)
+    if !f.ok { return }
+    names = stringVector()
+    listed = mediafolder.names(f.value, mut names)
+    mediafolder.close(f.value)
+    if !listed.ok { return }
+    for name in names {
+        if projectdoc.starts(name, 0, "com_apple_MobileAsset_Font") { gather(assets + "/" + name, 3, mut out) }
+    }
+}
+
+// Letters and digits only, so that "ArialMT" and "Arial MT.ttf" start alike.
+fn squeezed(s: string) -> string {
+    b = byteVector()
+    low = lower(s)
+    for c in low { if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') { push(mut b, c) } }
+    return projectdoc.asString(b)
+}
+
+fn agree(a: string, b: string) -> u64 {
+    n = 0
+    while n < a.len && n < b.len {
+        if a[n] != b[n] { return n }
+        n = n + 1
+    }
+    return n
+}
+
+// The file that holds an installed face. Files whose own name starts like the face are
+// opened first, which only saves time: the name inside the file decides.
+fn installed(name: string) -> Result {
+    all = stringVector()
+    fontFiles(mut all)
+    want = squeezed(name)
+    order = vector()
+    for i in 0..all.len {
+        same = agree(want, squeezed(projectdocpath.lastName(all[i])))
+        push(mut order, (1000 - same) << 32 | i)
+    }
+    sort(mut order)
+    for o in order {
+        path = all[o & 0xFFFFFFFF]
+        data = host.read(path)
+        starts = vector()
+        sound = font.starts(data, mut starts)
+        if sound.ok {
+            for at in starts {
+                own = font.nameAt(data, at)
+                if own.ok { if own.value == name { return success(path) } }
+            }
+        }
+    }
+    return failure("no installed font with exact PostScript name " + quoted(name))
+}
+
+// ---- one exact face ----
+
+fn face(mut d: vector, words: string, base: string) -> Result<u64> {
+    low = lower(words)
+    if ends(low, ".ttc") || ends(low, ".otc") {
+        return failure("font collections require an exact installed PostScript name, not a path")
+    }
+    byPath = ends(low, ".ttf") || ends(low, ".otf")
+    joined = ""
+    if byPath {
+        joined = projectdocpath.joined(base, words)
+    } else {
+        if !font.validName(words) { return failure(projectdocgen.FONT_SYNTAX) }
+        joined = installed(words)?
+    }
+    way = projectdocpath.real(joined)
+    if !way.ok { return failure("[Errno 2] No such file or directory: '" + projectdocpath.absolute(joined) + "'") }
+    path = way.value
+    suffix = lower(projectdocpath.suffix(path))
+    collection = !byPath && (suffix == ".ttc" || suffix == ".otc")
+    if !collection && suffix != ".ttf" && suffix != ".otf" { return failure("expected a standalone .ttf or .otf file: " + path) }
+    entry = mediafolder.infoOf(path)
+    if !entry.ok { return failure(projectdocpath.systemError(entry.error, path)) }
+    about = entry.value
+    if about.kind != mediafolder.Kind.File || about.size > MAX_FONT_BYTES {
+        return failure("expected a regular font file up to 128 MiB: " + path)
+    }
+    folder = mediafolder.open(projectdocpath.parent(path))
+    if !folder.ok { return failure(projectdocpath.systemError(folder.error, path)) }
+    got = mediafolder.read(folder.value, projectdocpath.lastName(path), MAX_FONT_BYTES)
+    mediafolder.close(folder.value)
+    if !got.ok { return failure(projectdocpath.systemError(got.error, path)) }
+    data = thaw(got.value)
+    name = words
+    if collection {
+        t = member(data, words)?
+        sane(t)?
+    } else {
+        t = tables(data, 0)?
+        sane(t)?
+        own = font.nameAt(data, 0)
+        if !own.ok { return failure("invalid font or missing font metadata") }
+        name = own.value
+        if name == "" { return failure("invalid font or missing font metadata") }
+        if !holds(data, t.names, t.size, name) { return failure("missing or invalid embedded PostScript name") }
+    }
+    digest = host.sha256(data)
+    again = mediafolder.infoOf(path)
+    if !again.ok { return failure(projectdocpath.systemError(again.error, path)) }
+    now = again.value
+    if now.size != about.size || now.written != about.written || now.number != about.number || data.len != about.size {
+        return failure("font changed while reading it: " + path)
+    }
+    if !byPath && name != words { return failure("font file does not contain " + quoted(words) + ": " + path) }
+    out = vector()
+    projectdoc.addText(mut d, mut out, "path", path)
+    projectdoc.addText(mut d, mut out, "postscript", name)
+    projectdoc.addText(mut d, mut out, "sha256", digest)
+    if collection { projectdoc.add(mut d, mut out, "collection", projectdoc.TRUE) }
+    return success(projectdoc.made(mut d, out))
+}
+
+fn sane(t: Directory) -> Result {
+    if t.varies { return failure("variable fonts are unsupported; use a static face") }
+    if t.size == 0 || !t.mapped { return failure("missing font name or character map") }
+    return success("")
+}
+
+// The face that a title's `font` means, looked up beside the project in `base`.
+fn resolve(mut d: vector, words: string, base: string, field: string) -> Result<u64> {
+    blank = !projectdocgen.nonblank(words)
+    projectdoc.require(!blank, field, projectdocgen.FONT_SYNTAX)?
+    found = face(mut d, words, base)
+    if !found.ok { return failure(projectdoc.trouble("invalid_font", field, found.error, "")) }
+    return found
+}
+
+// ---- the search ----
+
+// Upstream takes family and style from Core Text, which prefers the typographic names
+// 16 and 17 to the plain ones 1 and 2.
+fn named(d: u8[], at: u64, size: u64, first: u64, second: u64) -> string {
+    if size < 6 { return "" }
+    n = font.b16(d, at + 2)
+    strings = font.b16(d, at + 4)
+    if 6 + 12 * n > strings || strings > size { return "" }
+    best = ""
+    rank = 0
+    for i in 0..n {
+        r = at + 6 + 12 * i
+        id = font.b16(d, r + 6)
+        if id == first || id == second {
+            platform = font.b16(d, r)
+            language = font.b16(d, r + 4)
+            length = font.b16(d, r + 8)
+            from = strings + font.b16(d, r + 10)
+            score = 0
+            if platform == 3 && language == 0x409 { score = 3 }
+            if platform == 1 && language == 0 { score = 2 }
+            if platform == 0 && language == 0 { score = 1 }
+            if score > 0 && id == first { score = score + 8 }
+            if score > rank && from + length <= size && length > 0 {
+                s = decoded(d, at + from, length, platform != 1)
+                if s != "" {
+                    best = s
+                    rank = score
+                }
+            }
+        }
+    }
+    return best
+}
+
+fn decoded(d: u8[], at: u64, length: u64, wide: bool) -> string {
+    b = byteVector()
+    if !wide {
+        for i in 0..length {
+            if d[at + i] >= 128 { return "" }
+            push(mut b, d[at + i])
+        }
+        return projectdoc.asString(b)
+    }
+    i = 0
+    while i + 1 < length {
+        c = font.b16(d, at + i)
+        i = i + 2
+        if c >= 0xD800 && c < 0xDC00 && i + 1 < length {
+            c = 0x10000 + ((c - 0xD800) << 10) + (font.b16(d, at + i) & 0x3FF)
+            i = i + 2
+        }
+        if c >= 0xD800 && c < 0xE000 { return "" }
+        projectdoc.pushRune(mut b, c)
+    }
+    return projectdoc.asString(b)
+}
+
+// Four texts for every installed face: PostScript name, family, style and path. Faces
+// whose name starts with a dot belong to the system and stay out, as in Core Text's list.
+fn catalog(mut out: stringVector) {
+    all = stringVector()
+    fontFiles(mut all)
+    for path in all {
+        data = host.read(path)
+        starts = vector()
+        sound = font.starts(data, mut starts)
+        if sound.ok {
+            for at in starts {
+                own = font.nameAt(data, at)
+                t = tables(data, at)
+                if own.ok && t.ok {
+                    name = own.value
+                    place = t.value
+                    hidden = name == ""
+                    if !hidden { hidden = name[0] == '.' }
+                    if !hidden {
+                        push(mut out, name)
+                        push(mut out, named(data, place.names, place.size, 16, 1))
+                        push(mut out, named(data, place.names, place.size, 17, 2))
+                        push(mut out, path)
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn space(c: u64) -> bool {
+    return c == ' ' || (c >= 9 && c <= 13)
+}
+
+// Which words of a query the names of a face hold, all of them or it is no match.
+fn matches(low: string, query: string) -> bool {
+    at = 0
+    while at < query.len {
+        while at < query.len && space(query[at]) { at = at + 1 }
+        from = at
+        while at < query.len && !space(query[at]) { at = at + 1 }
+        if at > from { if !contains(low, cut(query, from, at)) { return false } }
+    }
+    return true
+}
+
+fn digitIf(same: bool) -> string {
+    if same { return "0" }
+    return "1"
+}
+
+// Sorts exact hits first, then by family, with Regular before the other styles. A tab
+// comes before any letter and keeps the parts apart.
+fn rank(query: string, name: string, family: string, style: string, path: string) -> string {
+    a = lower(name)
+    f = lower(family)
+    s = lower(style)
+    return (digitIf(a == query) + digitIf(f == query) + digitIf(f + " " + s == query) + f + "\t" + digitIf(style == "Regular")
+        + s + "\t" + name + "\t" + path)
+}
+
+// Why a listed face cannot be used, or nothing.
+fn rejection(mut d: vector, name: string, path: string) -> string {
+    got = resolve(mut d, name, ".", "font")
+    if !got.ok {
+        p = projectdoc.problem(got.error)
+        return p.message
+    }
+    if projectdoc.getText(d, got.value, "postscript") != name || !projectdocpath.sameFile(path, projectdoc.getText(d, got.value, "path")) {
+        return "PostScript name resolves to a different face or file"
+    }
+    return ""
+}
+
+fn replaced(s: string, old: string, new: string) -> string {
+    if old == "" { return s }
+    b = byteVector()
+    i = 0
+    while i < s.len {
+        if projectdoc.starts(s, i, old) {
+            for c in new { push(mut b, c) }
+            i = i + old.len
+        } else {
+            push(mut b, s[i])
+            i = i + 1
+        }
+    }
+    return projectdoc.asString(b)
+}
+
+// The verb `fonts`. `args` are the words after it, and the answer is one line of JSON.
+fn fonts(mut d: vector, args: stringVector) -> Result {
+    names = stringVector()
+    values = stringVector()
+    rest = stringVector()
+    projecttextargs.parse(args, "search limit include-unavailable! json!", mut names, mut values, mut rest)?
+    projecttextargs.none(rest)?
+    limit = projecttextargs.integer(names, values, "limit", 8)?
+    asked = projectdoc.int(mut d, limit)
+    projectdoccheck.integer(d, asked, "limit", 1, 50)?
+    hidden = projecttextargs.has(names, "include-unavailable")
+    query = lower(projecttextargs.value(names, values, "search", ""))
+    from = 0
+    to = query.len
+    while from < to && space(query[from]) { from = from + 1 }
+    while to > from && space(query[to - 1]) { to = to - 1 }
+    query = cut(query, from, to)
+    rows = stringVector()
+    catalog(mut rows)
+    keys = stringVector()
+    where = dict()
+    for i in 0..rows.len / 4 {
+        r = 4 * i
+        if matches(lower(rows[r] + " " + rows[r + 1] + " " + rows[r + 2]), query) {
+            key = rank(query, rows[r], rows[r + 1], rows[r + 2], rows[r + 3])
+            if !hasKey(where, key) {
+                where[key] = r
+                push(mut keys, key)
+            }
+        }
+    }
+    sort(mut keys)
+    list = vector()
+    first = ""
+    usable = false
+    truncated = false
+    for key in keys {
+        if i64(list.len) == limit {
+            truncated = true
+            break
+        }
+        r = where[key]
+        name = rows[r]
+        path = rows[r + 3]
+        reason = rejection(mut d, name, path)
+        if reason != "" && !hidden {
+            if first == "" { first = replaced(reason, path, projectdocpath.lastName(path)) }
+            continue
+        }
+        if reason == "" { usable = true }
+        one = vector()
+        projectdoc.addText(mut d, mut one, "postscript", name)
+        projectdoc.addText(mut d, mut one, "family", rows[r + 1])
+        projectdoc.addText(mut d, mut one, "style", rows[r + 2])
+        projectdoc.addText(mut d, mut one, "path", path)
+        projectdoc.add(mut d, mut one, "available", projectdoc.flag(reason == ""))
+        if reason != "" {
+            if ends(reason, ": " + path) { reason = cut(reason, 0, reason.len - path.len - 2) }
+            projectdoc.addText(mut d, mut one, "reason", reason)
+        }
+        push(mut list, projectdoc.made(mut d, one))
+    }
+    out = vector()
+    projectdoc.add(mut d, mut out, "ok", projectdoc.TRUE)
+    projectdoc.addInt(mut d, mut out, "matches", i64(keys.len))
+    projectdoc.add(mut d, mut out, "fonts", projectdoc.listed(mut d, list))
+    if truncated { projectdoc.add(mut d, mut out, "truncated", projectdoc.TRUE) }
+    if keys.len > 0 && list.len == 0 {
+        projectdoc.addText(mut d, mut out, "hint", "No usable matches: " + first + ". See --include-unavailable.")
+    } else if list.len > 0 && !usable {
+        projectdoc.addText(mut d, mut out, "hint", "No usable faces shown. Try a standalone font file.")
+    }
+    return projectdoc.encode(d, projectdoc.made(mut d, out))
+}

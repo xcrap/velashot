@@ -1,0 +1,767 @@
+import linalg
+import plateexr
+import projectdoc
+import projectdoccheck
+import projectdocgen
+import projectdocpose
+import projectdocramp
+import projectdocvalid
+import projectpack
+import projectpackfx
+import projectpackkeys
+import projectpacklayers
+
+// The scene manifest: everything the renderer needs for a range of frames, with every default
+// filled in. From Bloodshot's src/project/doc/manifest_scene.blood, manifest.blood and
+// manifest_exr.blood.
+//
+//   how = projectdocscene.Scene(start, end, "png", 17, false)
+//   s = projectdocscene.scene(mut d, doc, summary, how, mut fonts, projectdocscene.alone)?
+//   json = projectdocscene.dumps(mut d, s)?
+//
+// The scene is a map in the same vector as the project: width, height, rate_num, rate_den,
+// comps, start, end, codec, quality, shutter_deg, shutter_samples, files, images, groups,
+// clips, exr_sequences, linear, optical_glow, surfaces, luts. `comps`, `exr_sequences`,
+// `linear`, `optical_glow`, `surfaces` and `luts` are only there when they are used.
+//
+// A row of `clips` has id, what it draws (generator, glyph, gradient, path, particles or
+// adjustment), pan, pts_bias_ns, ramp, picture_clock, curve_in and curve_duration when they
+// are used, and then image, exr_seq, parent, pin, file, at, duration, source_in, speed_num,
+// speed_den, reverse, rect, crop, opacity, blend, effects, curves, matte_route and comp.
+// `image` and `exr_seq` count from 1, `file` from 0. A row named "#mask:ID" is the matte that
+// clip ID gives. These come first.
+
+// What the document alone cannot tell. The caller answers with a node.
+enum Need {
+    // v: {pins}, the packed pins of the rows that have one, in the order of the rows.
+    // Gives {pins, surfaces}: the pin of each row, and the table they point into.
+    Surface
+    // v: {media, rate}. How far the picture times of a movie have to move, in nanoseconds.
+    Bias
+    // v: {clips, media}. Every layer in painting order, [{index, clip, source}], with a live
+    // plate once for each of its passes. `source` is the object of the media record.
+    Plates
+}
+
+// What to make a scene for: the frames from `start` up to `end`, how they are written, and
+// whether the linear engine draws them.
+struct Scene {
+    start: i64
+    end: i64
+    codec: string
+    quality: i64
+    linear: bool
+}
+
+// The answer for projects without tracking, movies with coarse picture times and live plates.
+fn alone(mut d: vector, what: Need, v: u64, field: string) -> Result<u64> {
+    match what {
+        Bias { return success(projectdoc.int(mut d, 0)) }
+        Surface { return failure(projectdoc.delegate("surface tracking")) }
+        Plates { return failure(projectdoc.delegate("live plates")) }
+    }
+}
+
+const TEXTURES = 536870912
+
+// ---- the linear engine ----
+
+// What the linear engine can do with a clip: its opacity curve and one exposure. Both go to
+// `out`, as {curves, effects}.
+fn linearClip(mut d: vector, c: u64, media: u64, w: i64, h: i64, field: string) -> Result<u64> {
+    src = field + ".src"
+    json = projectdoc.get(d, media, "json")
+    codec = projectdoc.getText(d, json, "video_codec")
+    pixels = projectdoc.getText(d, json, "pixel_format")
+    projectdoc.require(!projectdoc.getFlag(d, media, "is_generator", false), src, "linear does not support generators")?
+    if projectdoc.getFlag(d, media, "still", false) {
+        projectdoc.require(codec == "exr", src, "linear requires EXR stills")?
+    } else if projectdoc.truthy(d, projectdoc.get(d, json, "exr_sequence")) {
+        projectdoc.require(codec == "exr" && pixels == "rgba16f", src, "linear requires a HALF EXR take")?
+    } else {
+        projectdoc.require(codec == "hevc" && (projectdocvalid.endsWith(pixels, "10le") || projectdocvalid.endsWith(pixels, "10be")), src, "linear requires 10-bit HEVC camera footage")?
+    }
+    s = projectdocvalid.shape(d, media)
+    projectdoc.require(s.sarNum <= 0 || s.sarDen <= 0 || s.sarNum == s.sarDen, src, "linear requires square pixels (pixel aspect ratio / SAR 1:1, got " + text(s.sarNum) + ":" + text(s.sarDen) + "); rescale or conform to square pixels first")?
+    size = projectdoccheck.turned(s.width, s.height, s.rotation)
+    projectdoc.require(s.rotation % 90 == 0 && size.a == w && size.b == h, src, "linear requires the upright picture size to match the canvas")?
+    free = projectdoc.isNothing(projectdoc.get(d, c, "parent")) && projectdoc.isNothing(projectdoc.get(d, c, "pin")) && projectdoc.isNothing(projectdoc.get(d, c, "matte")) && !projectdoc.truthy(d, projectdoc.get(d, c, "matte_visible"))
+    projectdoc.require(free, field, "linear does not support groups, pins or mattes")?
+    blend = projectdoc.textOr(d, c, "blend", "normal")
+    projectdoc.require(blend == "normal" || blend == "add" || blend == "multiply" || blend == "matte", field + ".blend", "linear supports normal, add, multiply or matte blending")?
+    whole = projectdocpose.wholeBox(mut d, 0, 0, w, h)
+    rect = projectdoc.get(d, c, "rect")
+    plain = !projectdoc.has(d, c, "fit") && !projectdoc.has(d, c, "fit_align")
+    if rect != projectdoc.NONE && !projectdoc.equal(d, rect, whole) { plain = false }
+    projectdoc.require(plain, field, "linear requires a full-canvas rectangle without fitting")?
+    curves = vector()
+    transform = projectdoc.get(d, c, "transform")
+    for i in 0..projectdoc.count(d, transform) { projectdoc.require(projectdoc.keyOf(d, transform, i) == "opacity", field + ".transform", "linear supports only transform.opacity")? }
+    opacity = projectdoc.get(d, transform, "opacity")
+    if opacity != projectdoc.NONE {
+        keys = projectpackkeys.keys(mut d, opacity, field + ".transform.opacity", 0.0, 1.0)?
+        push(mut curves, projectpackkeys.curve(mut d, "opacity", keys))
+    }
+    effects = vector()
+    list = projectdoc.get(d, c, "effects")
+    projectdoc.require(projectdoc.count(d, list) <= 1, field + ".effects", "linear supports at most one grade effect")?
+    if projectdoc.count(d, list) == 1 {
+        grade = projectdoc.item(d, list, 0)
+        only = projectdoc.typeIs(d, grade, "grade")
+        for i in 0..projectdoc.count(d, grade) {
+            name = projectdoc.keyOf(d, grade, i)
+            if name != "type" && name != "stops" { only = false }
+        }
+        projectdoc.require(only, field + ".effects[0]", "linear supports only grade.stops")?
+        stops = projectdoc.get(d, grade, "stops")
+        if stops == projectdoc.NONE { stops = projectdoc.int(mut d, 0) }
+        keys = projectpackkeys.keys(mut d, stops, field + ".effects[0].stops", -16.0, 16.0)?
+        args = vector()
+        push(mut args, projectdoc.real(mut d, 0.0))
+        moves = vector()
+        push(mut moves, projectpackkeys.curve(mut d, "stops", keys))
+        row = vector()
+        projectdoc.addText(mut d, mut row, "kind", "exposure")
+        projectdoc.add(mut d, mut row, "args", projectdoc.listed(mut d, args))
+        projectdoc.add(mut d, mut row, "curves", projectdoc.listed(mut d, moves))
+        push(mut effects, projectdoc.made(mut d, row))
+    }
+    both = vector()
+    projectdoc.add(mut d, mut both, "curves", projectdoc.listed(mut d, curves))
+    projectdoc.add(mut d, mut both, "effects", projectdoc.listed(mut d, effects))
+    return success(projectdoc.made(mut d, both))
+}
+
+// ---- parts of a row ----
+
+// Effects with the rectangle they work in filled in.
+fn filled(mut d: vector, list: u64, visible: u64) -> u64 {
+    out = vector()
+    for i in 0..projectdoc.count(d, list) {
+        fx = projectdoc.item(d, list, i)
+        if projectdoc.typeIs(d, fx, "frame") && !projectdoc.has(d, fx, "rect") { fx = projectdoc.with(mut d, fx, "rect", visible) }
+        if projectdoc.typeIs(d, fx, "corner_pin") && !projectdoc.has(d, fx, "src") { fx = projectdoc.with(mut d, fx, "src", visible) }
+        push(mut out, fx)
+    }
+    return projectdoc.listed(mut d, out)
+}
+
+// Curves whose keys start `head` frames later. A single key holds all the time and stays.
+fn shifted(mut d: vector, curves: u64, head: i64) -> u64 {
+    out = vector()
+    for i in 0..projectdoc.count(d, curves) {
+        row = projectdoc.item(d, curves, i)
+        keys = projectdoc.get(d, row, "keys")
+        if projectdoc.count(d, keys) > 1 {
+            moved = vector()
+            for j in 0..projectdoc.count(d, keys) {
+                key = projectdoc.item(d, keys, j)
+                when = projectdoc.int(mut d, projectdoc.getInt(d, key, "at", 0) + head)
+                push(mut moved, projectdoc.with(mut d, key, "at", when))
+            }
+            later = projectdoc.listed(mut d, moved)
+            row = projectdoc.with(mut d, row, "keys", later)
+        }
+        push(mut out, row)
+    }
+    return projectdoc.listed(mut d, out)
+}
+
+fn shiftedEffects(mut d: vector, list: u64, head: i64) -> u64 {
+    out = vector()
+    for i in 0..projectdoc.count(d, list) {
+        fx = projectdoc.item(d, list, i)
+        curves = projectdoc.get(d, fx, "curves")
+        if curves != projectdoc.NONE {
+            later = shifted(mut d, curves, head)
+            fx = projectdoc.with(mut d, fx, "curves", later)
+        }
+        push(mut out, fx)
+    }
+    return projectdoc.listed(mut d, out)
+}
+
+// The project without the overhang of its curves, which does not count when a moving path
+// goes on across a cut.
+fn timeline(mut d: vector, doc: u64) -> u64 {
+    clips = projectdoc.get(d, doc, "clips")
+    any = false
+    out = vector()
+    for i in 0..projectdoc.count(d, clips) {
+        c = projectdoc.item(d, clips, i)
+        if projectdoc.has(d, c, "curve_handles") {
+            any = true
+            c = projectdoc.without(mut d, c, "curve_handles")
+        }
+        push(mut out, c)
+    }
+    if !any { return doc }
+    list = projectdoc.listed(mut d, out)
+    return projectdoc.with(mut d, doc, "clips", list)
+}
+
+// A generator, packed. A text can carry `__ink_clusters`, which asks the renderer to measure
+// its letters. No project file can: the checks refuse that field.
+fn drawn(mut d: vector, v: u64, field: string) -> Result<u64> {
+    ink = projectdoc.get(d, v, "__ink_clusters")
+    if !projectdoc.isList(d, ink) { return projectpack.source(mut d, v, field) }
+    clean = projectdoc.without(mut d, v, "__ink_clusters")
+    packed = projectpack.source(mut d, clean, field)?
+    spec = projectdoc.get(d, packed, "glyph")
+    if projectdoc.count(d, spec) == 0 {
+        rest = vector()
+        projectdoc.addInt(mut d, mut rest, "at", 0)
+        projectdoc.addInt(mut d, mut rest, "value", 0)
+        projectdoc.addText(mut d, mut rest, "ease", "linear")
+        keys = vector()
+        push(mut keys, projectdoc.made(mut d, rest))
+        list = projectdoc.listed(mut d, keys)
+        curves = vector()
+        push(mut curves, projectpackkeys.curve(mut d, "tracking_em", list))
+        list = projectdoc.listed(mut d, curves)
+        spec = projectpack.only(mut d, "curves", list)
+    }
+    spec = projectdoc.with(mut d, spec, "ink_clusters", ink)
+    return success(projectdoc.with(mut d, packed, "glyph", spec))
+}
+
+// ---- EXR sequences ----
+
+// The row of a sequence in the table: kind 1 is a pattern as C prints it, 2 a list of files
+// and 3 the index of a live plate.
+fn sequence(mut d: vector, json: u64, field: string) -> Result<u64> {
+    kind = i64(1)
+    spec = ""
+    live = projectdoc.get(d, json, "live_index")
+    if live != projectdoc.NONE {
+        kind = i64(3)
+        if projectdoc.isText(d, live) { spec = projectdoc.textOf(d, live) } else { spec = projectdoc.encode(d, live)? }
+    } else if projectdoc.truthy(d, projectdoc.get(d, json, "files")) {
+        kind = i64(2)
+        files = projectdoc.get(d, json, "frame_paths")
+        b = byteVector()
+        for i in 0..projectdoc.count(d, files) {
+            if i > 0 { push(mut b, '\n') }
+            push(mut b, projectdoc.textOf(d, projectdoc.item(d, files, i)))
+        }
+        spec = projectdoc.asString(b)
+    } else {
+        pattern = projectdoc.getText(d, json, "pattern")
+        projectdoc.require(projectdoc.starts(pattern, 0, "/"), field, "expected an absolute EXR frame pattern")?
+        folder = projectdocvalid.folderOf(pattern)
+        cut = 0
+        for i in 0..pattern.len { if pattern[i] == '/' { cut = i + 1 } }
+        name = slice(pattern, cut, pattern.len)?
+        printed = plateexr.printedPattern(name)?
+        if folder != "/" { folder = folder + "/" }
+        spec = folder + printed
+    }
+    row = vector()
+    projectdoc.addInt(mut d, mut row, "kind", kind)
+    projectdoc.addInt(mut d, mut row, "frame_origin", projectdoc.getInt(d, json, "frame_origin", 0))
+    projectdoc.addInt(mut d, mut row, "count", projectdoc.getInt(d, json, "frames", 0))
+    projectdoc.addText(mut d, mut row, "spec", spec)
+    projectdoc.addText(mut d, mut row, "layer", projectdoc.getText(d, json, "layer"))
+    return success(projectdoc.made(mut d, row))
+}
+
+// The number of a row in `rows`, from 1. Equal sequences share one.
+fn slotOf(d: vector, mut rows: vector, row: u64) -> i64 {
+    for i in 0..rows.len { if projectdoc.equal(d, rows[i], row) { return i64(i) + 1 } }
+    push(mut rows, row)
+    return i64(rows.len)
+}
+
+// The place of a text in a table, which grows when it is new.
+fn placeOf(mut table: stringVector, mut places: dict, name: string) -> u64 {
+    if !hasKey(places, name) {
+        places[name] = table.len
+        push(mut table, name)
+    }
+    return places[name]
+}
+
+// ---- the scene ----
+
+fn scene(mut d: vector, doc: u64, summary: u64, how: Scene, mut fonts: dict, ask: scoped fn(mut vector, Need, u64, string) -> Result<u64>) -> Result<u64> {
+    return build(mut d, doc, summary, projectdoc.get(d, summary, "children"), how, mut fonts, ask)
+}
+
+// `part` is the summary, or one of its children. Children never have children of their own.
+fn build(mut d: vector, doc: u64, part: u64, children: u64, how: Scene, mut fonts: dict, ask: scoped fn(mut vector, Need, u64, string) -> Result<u64>) -> Result<u64> {
+    size = projectdoc.get(d, doc, "size")
+    projectdoc.require(projectdoc.count(d, size) == 2, "size", "expected [width,height]")?
+    w = projectdoc.whole(d, projectdoc.item(d, size, 0), 0)
+    h = projectdoc.whole(d, projectdoc.item(d, size, 1), 0)
+    rate = projectdoccheck.rateOf(d, doc)?
+    projectdoc.require(how.linear || !projectdoc.has(d, doc, "optical_glow"), "optical_glow", "optical glow requires --engine linear")?
+    clips = projectdoc.get(d, doc, "clips")
+    projectdoc.require(projectdoc.isList(d, clips), "clips", "expected an array")?
+    records = projectdoc.get(d, part, "media")
+    groups = vector()
+    places = dict()
+    ranks = dict()
+    routes = projectdoc.NONE
+    guides = projectdoc.NONE
+    if how.linear {
+        codec = how.codec
+        projectdoc.require(codec == "prores" || codec == "exr" || codec == "exr_sequence" || codec == "png", "codec", "linear requires ProRes, EXR, an EXR sequence or PNG")?
+        projectdoc.require(codec != "exr" || how.end == how.start + 1, "range", "an EXR still requires exactly one frame")?
+        projectdoc.require(w <= 4096 && h <= 4096 && w * h <= 8847360, "size", "linear supports at most 4096 per axis and 4096x2160 total pixels")?
+        projectdoc.require(!projectdoc.truthy(d, projectdoc.get(d, doc, "groups")), "groups", "linear does not support groups")?
+        projectdoc.require(!projectdoccheck.usesShutter(d, doc), "shutter", "linear does not support shutter sampling")?
+    } else {
+        pictures = dict()
+        projectpacklayers.videos(d, part, mut pictures)
+        projectpacklayers.compile(mut d, doc, pictures, mut groups, mut places, mut ranks)?
+        routes = projectpackfx.routes(mut d, clips, how.start, how.end)?
+        guides = projectpack.textPaths(mut d, projectdoc.get(d, doc, "media"))?
+    }
+    takes = dict()
+    for i in 0..projectdoc.count(d, records) {
+        m = projectdoc.item(d, records, i)
+        if projectdoc.has(d, projectdoc.get(d, m, "json"), "take") { takes[projectdoc.getText(d, m, "id")] = takes.len }
+    }
+    if takes.len > 0 {
+        projectdoc.require(!how.linear, "engine", "live takes require the native BGRA compositor")?
+        projectdoc.require(takes.len <= 32, "media", "at most 32 procedural sources")?
+    }
+
+    // The rows, and beside each when it runs, the child project it shows and its name.
+    rows = vector()
+    rowAt = vector()
+    rowEnd = vector()
+    rowChild = stringVector()
+    rowName = stringVector()
+    masks = vector()
+    plain = vector()
+    images = stringVector()
+    imageAt = dict()
+    files = stringVector()
+    fileAt = dict()
+    luts = stringVector()
+    lutAt = dict()
+    lutOf = dict()
+    sequences = vector()
+    biases = dict()
+    pins = vector()
+    pinned = vector()
+    edges = vector()
+
+    layers = expanded(mut d, clips, records, ask)?
+    for l in 0..projectdoc.count(d, layers) {
+        layer = projectdoc.item(d, layers, l)
+        i = projectdoc.getInt(d, layer, "index", 0)
+        c = projectdoc.get(d, layer, "clip")
+        id = projectdoc.getText(d, c, "id")
+        source = projectdoc.getText(d, c, "src")
+        media = projectdocvalid.mediaOf(d, part, source)
+        json = projectdoc.get(d, media, "json")
+        if projectdoc.has(d, projectdoc.get(d, layer, "source"), "live_index") {
+            json = projectdoc.get(d, layer, "source")
+            media = projectdoc.with(mut d, media, "json", json)
+        }
+        field = "clips[" + text(i) + "]"
+        at = projectdoc.getInt(d, c, "at", 0)
+        long = projectdoc.getInt(d, c, "duration", 0)
+        last = at + long
+        wanted = projectdoc.getFlag(d, media, "video", false) && projectdoc.getFlag(d, c, "video", true)
+        exr = projectdoc.truthy(d, projectdoc.get(d, json, "exr_sequence"))
+        byPicture = projectdoc.is(d, projectdoc.get(d, c, "clock"), "pictures")
+        curves = projectdoc.NONE
+        effects = projectdoc.NONE
+        if wanted && how.linear {
+            projectdoc.require(!byPicture || exr, field + ".clock", "picture clock requires --engine metal")?
+            projectdoc.require(!projectdoc.has(d, json, "comp"), field + ".src", "child compositions require --engine metal")?
+            both = linearClip(mut d, c, media, w, h, field)?
+            curves = projectdoc.get(d, both, "curves")
+            effects = projectdoc.get(d, both, "effects")
+        } else if wanted {
+            projectdoc.require(exr || projectdoc.getText(d, json, "video_codec") != "exr", field + ".src", "EXR stills require --engine linear (or wrap as exr_sequence)")?
+            projectdoc.require(!projectdoc.is(d, projectdoc.get(d, c, "blend"), "matte"), field + ".blend", "matte blend requires --engine linear")?
+        }
+        route = projectdoc.get(d, routes, id)
+        opacity = projectdoc.get(d, c, "opacity")
+        if opacity == projectdoc.NONE { opacity = projectdoc.int(mut d, 1) }
+        alsoShown = projectdoc.truthy(d, projectdoc.get(d, c, "matte_visible"))
+        if !projectdoc.truthy(d, opacity) || (route == projectdoc.NULL && !alsoShown) { wanted = false }
+        inside = at < how.end && last > how.start
+        if wanted && (how.linear || inside) {
+            push(mut edges, u64(at) << 1 | 1)
+            push(mut edges, u64(last) << 1)
+        }
+        if wanted && inside {
+            where = projectdocpose.placement(mut d, c, media, w, h, 0)
+            art = vector()
+            moves = projectdocpose.pan(d, c, media, w, h)
+            if moves != projectdoc.NONE { projectdoc.add(mut d, mut art, "pan", projectpackkeys.keysOf(mut d, moves)) }
+            child = ""
+            image = i64(0)
+            file = i64(0)
+            series = i64(0)
+            made = projectdoc.get(d, json, "generator")
+            if projectdoc.getFlag(d, media, "is_comp", false) {
+                child = projectdoc.getText(d, media, "path")
+            } else if made != projectdoc.NONE {
+                packed = drawn(mut d, made, "media." + source)?
+                projectdoc.pairsOf(d, packed, mut art)
+                if projectdoc.has(d, made, "text_path") {
+                    rail = projectdoc.getBy(d, guides, projectdoc.get(d, made, "text_path"))
+                    projectdoc.require(rail != projectdoc.NONE, "media." + source + ".text_path", "expected a path media source, got '" + projectdoc.getText(d, made, "text_path") + "'")?
+                    spec = projectdoc.get(d, packed, "glyph")
+                    if spec != projectdoc.NONE { projectdoc.add(mut d, mut art, "glyph", projectdoc.with(mut d, spec, "rail", rail)) }
+                }
+                face = projectdoc.get(d, json, "font")
+                label = projectdoc.get(d, packed, "generator")
+                if face != projectdoc.NONE && label != projectdoc.NONE {
+                    bound = projectpack.bindFont(mut d, label, face, mut fonts, "media." + source)?
+                    projectdoc.add(mut d, mut art, "generator", bound)
+                }
+            } else if exr {
+                row = sequence(mut d, json, field + ".src")?
+                series = slotOf(d, mut sequences, row)
+            } else if projectdoc.getFlag(d, media, "still", false) {
+                image = i64(placeOf(mut images, mut imageAt, projectdoc.getText(d, media, "path"))) + 1
+                projectdoc.require(!how.linear || image <= 16, field + ".src", "linear accepts up to 16 EXR plates per render window")?
+            } else {
+                projectdoc.require(projectdoc.getInt(d, media, "rotation", 0) % 90 == 0, field + ".src", "Metal accepts quarter-turn display rotations")?
+                name = projectdoc.getText(d, media, "path")
+                live = projectdoc.has(d, json, "take")
+                if live { name = takeName(d, media, takes[source]) }
+                file = i64(placeOf(mut files, mut fileAt, name))
+                if how.linear {
+                    projectdoc.require(file < 2, field + ".src", "linear accepts up to 2 camera files per render window")?
+                } else {
+                    projectdoc.require(file < 32, field + ".src", "Metal accepts up to 32 video sources per render window")?
+                    if !live && !projectdoc.has(d, c, "ramp") && !byPicture {
+                        if !hasKey(biases, source) {
+                            both = vector()
+                            projectdoc.add(mut d, mut both, "media", media)
+                            projectdoc.addText(mut d, mut both, "rate", linalg.ratioText(rate))
+                            asked = projectdoc.made(mut d, both)
+                            answer = ask(mut d, Need.Bias, asked, field + ".src")?
+                            biases[source] = u64(projectdoc.whole(d, answer, 0))
+                        }
+                        if biases[source] > 0 { projectdoc.addInt(mut d, mut art, "pts_bias_ns", i64(biases[source])) }
+                    }
+                }
+            }
+            if projectdoc.has(d, c, "ramp") {
+                r = vector()
+                frames = projectdocramp.against(mut d, c, media, rate, field, mut r)?
+                projectdoc.add(mut d, mut art, "ramp", projectdocramp.pack(mut d, r, frames))
+            }
+            if byPicture { projectdoc.add(mut d, mut art, "picture_clock", projectdoc.TRUE) }
+            speed = projectdoccheck.speedOf(d, c, field)?
+            if !how.linear {
+                list = projectdoc.get(d, c, "effects")
+                for k in 0..projectdoc.count(d, list) {
+                    fx = projectdoc.item(d, list, k)
+                    if projectdoc.typeIs(d, fx, "lut") {
+                        name = projectdoc.getText(d, fx, "src")
+                        lutOf[name] = placeOf(mut luts, mut lutAt, projectdoc.getText(d, projectdocvalid.mediaOf(d, part, name), "path"))
+                        projectdoc.require(luts.len <= 4, field + ".effects", "use at most four distinct LUTs per render window")?
+                    }
+                }
+                transform = projectdoc.get(d, c, "transform")
+                if transform == projectdoc.NONE { transform = projectdoc.emptyMap(mut d) }
+                curves = projectpack.transform(mut d, transform, field + ".transform", projectdoccheck.clipRect(d, c, w, h), long)?
+                if projectdoc.typeIs(d, made, "adjustment") {
+                    kept = vector()
+                    for k in 0..projectdoc.count(d, curves) {
+                        row = projectdoc.item(d, curves, k)
+                        if projectdoc.has(d, transform, projectdoc.getText(d, row, "name")) { push(mut kept, row) }
+                    }
+                    curves = projectdoc.listed(mut d, kept)
+                }
+                box = projectdoccheck.Box(where.x, where.y, where.width, where.height)
+                full = filled(mut d, list, where.visible)
+                effects = projectpackfx.effects(mut d, full, field + ".effects", true, box, lutOf)?
+                if projectdoccheck.usesShutter(d, doc) && projectdoc.has(d, c, "curve_handles") {
+                    over = projectdoccheck.curveHandles(d, c, field)?
+                    projectdoc.addInt(mut d, mut art, "curve_in", over.a)
+                    projectdoc.addInt(mut d, mut art, "curve_duration", over.a + long + over.b)
+                    if over.a != 0 {
+                        curves = shifted(mut d, curves, over.a)
+                        effects = shiftedEffects(mut d, effects, over.a)
+                    }
+                }
+            }
+            parent = i64(-1)
+            if !projectdoc.isNothing(projectdoc.get(d, c, "parent")) {
+                name = projectdoc.getText(d, c, "parent")
+                projectdoc.require(hasKey(places, name), field + ".parent", "unknown group ID: " + name)?
+                parent = i64(places[name])
+            }
+            out = vector()
+            projectdoc.addText(mut d, mut out, "id", id)
+            for k in 0..art.len { push(mut out, art[k]) }
+            projectdoc.addInt(mut d, mut out, "image", image)
+            projectdoc.addInt(mut d, mut out, "exr_seq", series)
+            projectdoc.addInt(mut d, mut out, "parent", parent)
+            projectdoc.add(mut d, mut out, "pin", projectdoc.NULL)
+            projectdoc.addInt(mut d, mut out, "file", file)
+            projectdoc.addInt(mut d, mut out, "at", at)
+            projectdoc.addInt(mut d, mut out, "duration", long)
+            projectdoc.addInt(mut d, mut out, "source_in", projectdoc.getInt(d, c, "in", 0))
+            top = speed.top
+            if top < 0 { top = i64(0) - top }
+            projectdoc.addInt(mut d, mut out, "speed_num", top)
+            projectdoc.addInt(mut d, mut out, "speed_den", speed.bottom)
+            if speed.top < 0 { projectdoc.add(mut d, mut out, "reverse", projectdoc.TRUE) }
+            projectdoc.add(mut d, mut out, "rect", where.image)
+            projectdoc.add(mut d, mut out, "crop", where.crop)
+            projectdoc.add(mut d, mut out, "opacity", opacity)
+            projectdoc.addText(mut d, mut out, "blend", projectdoc.textOr(d, c, "blend", "normal"))
+            projectdoc.add(mut d, mut out, "effects", effects)
+            projectdoc.add(mut d, mut out, "curves", curves)
+            row = projectdoc.made(mut d, out)
+            pin = projectdoc.NONE
+            if projectdoc.truthy(d, projectdoc.get(d, c, "pin")) {
+                pin = projectdocvalid.pinOf(d, part, id)
+                if pin == projectdoc.NONE { return failure(projectdoc.broken("missing pin for clip " + id)) }
+                push(mut pins, pin)
+            }
+            way = projectdoc.whole(d, route, 0)
+            first = rows.len
+            if way < 0 {
+                mask = projectdoc.words(mut d, "#mask:" + id)
+                masked = projectdoc.with(mut d, row, "id", mask)
+                push(mut masks, rows.len)
+                push(mut rows, projectdoc.with(mut d, masked, "matte_route", route))
+                push(mut rowName, "#mask:" + id)
+                push(mut rowAt, u64(at))
+                push(mut rowEnd, u64(last))
+                push(mut rowChild, child)
+                if alsoShown {
+                    push(mut edges, u64(at) << 1 | 1)
+                    push(mut edges, u64(last) << 1)
+                }
+            }
+            if way >= 0 || alsoShown {
+                if way > 0 { row = projectdoc.with(mut d, row, "matte_route", route) }
+                push(mut plain, rows.len)
+                push(mut rows, row)
+                push(mut rowName, id)
+                push(mut rowAt, u64(at))
+                push(mut rowEnd, u64(last))
+                push(mut rowChild, child)
+            }
+            for k in first..rows.len {
+                if pin == projectdoc.NONE { push(mut pinned, 0) } else { push(mut pinned, pins.len) }
+            }
+        }
+    }
+    projectdoc.require(!how.linear || images.len + sequences.len <= 16, "clips", "linear accepts up to 16 EXR plates and sequences per render window")?
+
+    surfaces = projectdoc.NONE
+    if pins.len > 0 {
+        asked = projectpack.only(mut d, "pins", projectdoc.listed(mut d, pins))
+        answer = ask(mut d, Need.Surface, asked, "clips")?
+        surfaces = projectdoc.get(d, answer, "surfaces")
+        list = projectdoc.get(d, answer, "pins")
+        projectdoc.require(projectdoc.count(d, list) == pins.len, "clips", "expected one surface for each pin")?
+        for k in 0..rows.len { if pinned[k] > 0 { rows[k] = projectdoc.with(mut d, rows[k], "pin", projectdoc.item(d, list, pinned[k] - 1)) } }
+    }
+
+    // Masks first, then the clips in painting order.
+    order = vector()
+    for k in masks { push(mut order, k) }
+    if ranks.len > 0 {
+        level = vector()
+        for k in plain { push(mut level, ranks[rowName[k]]) }
+        sorted = vector()
+        projectdocvalid.ranked(level, mut sorted)
+        for k in sorted { push(mut order, plain[k]) }
+    } else {
+        for k in plain { push(mut order, k) }
+    }
+    painted = vector()
+    for k in order { push(mut painted, rows[k]) }
+    if !how.linear {
+        projectpack.splits(mut d, mut painted, timeline(mut d, doc))?
+        shownAt = dict()
+        for k in masks.len..order.len { shownAt[rowName[order[k]]] = k }
+        for k in 0..masks.len {
+            label = rowName[order[k]]
+            name = slice(label, 6, label.len)?
+            if hasKey(shownAt, name) {
+                other = painted[shownAt[name]]
+                if projectdoc.has(d, other, "path") { painted[k] = projectdoc.with(mut d, painted[k], "path", projectdoc.get(d, other, "path")) }
+                if projectdoc.has(d, other, "glyph") { painted[k] = projectdoc.with(mut d, painted[k], "glyph", projectdoc.get(d, other, "glyph")) }
+            }
+        }
+        textures(d, records, imageAt)?
+    }
+    sort(mut edges)
+    depth = i64(0)
+    limit = i64(64)
+    engine = "Metal"
+    if how.linear {
+        limit = i64(8)
+        engine = "linear"
+    }
+    for e in edges {
+        if e & 1 == 1 { depth = depth + 1 } else { depth = depth - 1 }
+        frame = i64(e >> 1)
+        if !how.linear && frame < how.start { frame = how.start }
+        projectdoc.require(depth <= limit, "clips", engine + " allows " + text(limit) + " simultaneous video layers; exceeded at f" + text(frame))?
+    }
+
+    // Each child project gets a canvas, which clips that follow each other share.
+    starts = vector()
+    whose = vector()
+    for k in 0..order.len {
+        if rowChild[order[k]] != "" {
+            push(mut whose, k)
+            push(mut starts, rowAt[order[k]])
+        }
+    }
+    turn = vector()
+    projectdocvalid.ranked(starts, mut turn)
+    slotPath = stringVector()
+    slotEnd = vector()
+    comps = vector()
+    pixels = i64(0)
+    for t in turn {
+        k = whose[t]
+        path = rowChild[order[k]]
+        slot = slotPath.len
+        for s in 0..slotPath.len { if slot == slotPath.len && slotPath[s] == path && slotEnd[s] <= rowAt[order[k]] { slot = s } }
+        if slot == slotPath.len {
+            n = projectdoc.rowWith(d, children, "path", path)
+            projectdoc.require(n < projectdoc.count(d, children), "clips", "missing child project: " + path)?
+            child = projectdoc.item(d, children, n)
+            pixels = pixels + projectdoc.getInt(d, child, "width", 0) * projectdoc.getInt(d, child, "height", 0)
+            projectdoc.require(slotPath.len < 4 && pixels <= 8294400, "clips", "precomps need at most four child canvases totaling 3840x2160 pixels; split the range")?
+            plan = projectdoc.NONE
+            for s in 0..slotPath.len { if slotPath[s] == path { plan = comps[s] } }
+            if plan == projectdoc.NONE {
+                inner = projectdoc.get(d, child, "doc")
+                plan = build(mut d, inner, child, children, Scene(0, projectdoccheck.extent(d, inner), "png", 17, false), mut fonts, ask)?
+                plan = projectdoc.with(mut d, plan, "transparent", projectdoc.TRUE)
+            }
+            push(mut slotPath, path)
+            push(mut slotEnd, 0)
+            push(mut comps, plan)
+        }
+        slotEnd[slot] = rowEnd[order[k]]
+        number = projectdoc.int(mut d, i64(slot) + 1)
+        painted[k] = projectdoc.with(mut d, painted[k], "comp", number)
+    }
+
+    out = vector()
+    projectdoc.addInt(mut d, mut out, "width", w)
+    projectdoc.addInt(mut d, mut out, "height", h)
+    projectdoc.addInt(mut d, mut out, "rate_num", rate.top)
+    projectdoc.addInt(mut d, mut out, "rate_den", rate.bottom)
+    if comps.len > 0 { projectdoc.add(mut d, mut out, "comps", projectdoc.listed(mut d, comps)) }
+    projectdoc.addInt(mut d, mut out, "start", how.start)
+    projectdoc.addInt(mut d, mut out, "end", how.end)
+    projectdoc.addText(mut d, mut out, "codec", how.codec)
+    projectdoc.addInt(mut d, mut out, "quality", how.quality)
+    projectdoc.add(mut d, mut out, "shutter_deg", projectdocpose.taken(mut d, doc, "shutter_deg", 0))
+    projectdoc.add(mut d, mut out, "shutter_samples", projectdocpose.taken(mut d, doc, "shutter_samples", 1))
+    projectdoc.add(mut d, mut out, "files", names(mut d, files))
+    projectdoc.add(mut d, mut out, "images", names(mut d, images))
+    projectdoc.add(mut d, mut out, "groups", projectdoc.listed(mut d, groups))
+    projectdoc.add(mut d, mut out, "clips", projectdoc.listed(mut d, painted))
+    if sequences.len > 0 { projectdoc.add(mut d, mut out, "exr_sequences", projectdoc.listed(mut d, sequences)) }
+    if how.linear { projectdoc.add(mut d, mut out, "linear", projectdoc.TRUE) }
+    if projectdoc.has(d, doc, "optical_glow") {
+        glow = projectdoccheck.opticalGlow(mut d, projectdoc.get(d, doc, "optical_glow"))?
+        projectdoc.add(mut d, mut out, "optical_glow", glow)
+    }
+    if projectdoc.count(d, surfaces) > 0 { projectdoc.add(mut d, mut out, "surfaces", surfaces) }
+    if luts.len > 0 { projectdoc.add(mut d, mut out, "luts", names(mut d, luts)) }
+    return success(projectdoc.made(mut d, out))
+}
+
+fn names(mut d: vector, list: stringVector) -> u64 {
+    out = vector()
+    for s in list { push(mut out, projectdoc.words(mut d, s)) }
+    return projectdoc.listed(mut d, out)
+}
+
+// Every clip in painting order as {index, clip, source}. Live plates become one row for each
+// of their passes, which the caller knows.
+fn expanded(mut d: vector, clips: u64, records: u64, ask: scoped fn(mut vector, Need, u64, string) -> Result<u64>) -> Result<u64> {
+    tracks = vector()
+    live = false
+    n = projectdoc.count(d, clips)
+    sources = vector()
+    for i in 0..n {
+        c = projectdoc.item(d, clips, i)
+        push(mut tracks, u64(projectdoc.getInt(d, c, "track", 0)))
+        at = projectdoc.rowWith(d, records, "id", projectdoc.getText(d, c, "src"))
+        if at >= projectdoc.count(d, records) { return failure(projectdoc.broken("'" + projectdoc.getText(d, c, "src") + "'")) }
+        json = projectdoc.get(d, projectdoc.item(d, records, at), "json")
+        if projectdoc.has(d, json, "stream_plate") { live = true }
+        push(mut sources, json)
+    }
+    if live {
+        both = vector()
+        projectdoc.add(mut d, mut both, "clips", clips)
+        projectdoc.add(mut d, mut both, "media", records)
+        asked = projectdoc.made(mut d, both)
+        return ask(mut d, Need.Plates, asked, "clips")
+    }
+    order = vector()
+    projectdocvalid.ranked(tracks, mut order)
+    out = vector()
+    for i in order {
+        row = vector()
+        projectdoc.addInt(mut d, mut row, "index", i64(i))
+        projectdoc.add(mut d, mut row, "clip", projectdoc.item(d, clips, i))
+        projectdoc.add(mut d, mut row, "source", sources[i])
+        push(mut out, projectdoc.made(mut d, row))
+    }
+    return success(projectdoc.listed(mut d, out))
+}
+
+// The name a live take has among the files: its slot, size, rate and length.
+fn takeName(d: vector, media: u64, slot: u64) -> string {
+    rate = projectdoc.getText(d, media, "rate")
+    fps = i64(0)
+    whole = 0
+    while whole < rate.len && rate[whole] >= '0' && rate[whole] <= '9' { whole = whole + 1 }
+    if whole > 0 && whole < 19 && (whole == rate.len || rate[whole] == '/') { fps = projectdoccheck.plain(rate, 0, whole) }
+    w = text(projectdoc.getInt(d, media, "width", 0))
+    h = text(projectdoc.getInt(d, media, "height", 0))
+    return "motion-take:" + text(slot) + ":" + w + ":" + h + ":" + text(fps) + ":" + text(projectdoc.getInt(d, media, "frames", 0))
+}
+
+// Stills are held in memory all at once.
+fn textures(d: vector, records: u64, used: dict) -> Result<bool> {
+    sizes = dict()
+    count = 0
+    total = 0
+    for i in 0..projectdoc.count(d, records) {
+        m = projectdoc.item(d, records, i)
+        path = projectdoc.getText(d, m, "path")
+        if projectdoc.getFlag(d, m, "still", false) && hasKey(used, path) {
+            bytes4 = u64(projectdoc.getInt(d, m, "width", 0) * projectdoc.getInt(d, m, "height", 0) * 4)
+            if !hasKey(sizes, path) { count = count + 1 }
+            total = total + bytes4 - sizes[path]
+            sizes[path] = bytes4
+        }
+    }
+    projectdoc.require(count <= 64, "clips", "render range uses more than 64 distinct stills")?
+    return projectdoc.require(total <= TEXTURES, "clips", "still textures exceed 512 MiB; resize images or split the range")
+}
+
+// ---- the text ----
+
+// The scene as the renderer reads it. Child scenes are texts inside the text.
+fn dumps(mut d: vector, scene: u64) -> Result {
+    comps = projectdoc.get(d, scene, "comps")
+    if comps == projectdoc.NONE { return projectdoc.line(d, scene, true) }
+    out = vector()
+    for i in 0..projectdoc.count(d, comps) {
+        inner = projectdoc.line(d, projectdoc.item(d, comps, i), false)?
+        push(mut out, projectdoc.words(mut d, inner))
+    }
+    list = projectdoc.listed(mut d, out)
+    whole = projectdoc.with(mut d, scene, "comps", list)
+    return projectdoc.line(d, whole, true)
+}

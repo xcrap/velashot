@@ -1,0 +1,406 @@
+import exr
+import host
+import linalg
+import mediafolder
+import projectdoc
+import projectdoccheck
+import projectdocgen
+import projectdocpath
+import projectdocsave
+import projectdocvalid
+import projectmediaprobe
+import scan
+
+// A numbered row of EXR files as one source of a project. Ported from Bloodshot's
+// src/project/plate/exr_input.blood.
+//
+//     { "type": "exr_sequence", "pattern": "shot/beauty_%04d.exr", "count": 48 }
+//     { "type": "exr_sequence", "files": ["a.exr", "b.exr"] }
+//     { "type": "exr_sequence", "manifest": "shot/sequence.json" }
+//
+// and with any of them `rate`, `layer`, `camera`, `events` and `frame_origin`, the number
+// of the first file.
+//
+//     resolve(mut d, id, spec, base, field)   the media record. Every file has to exist; only
+//                                             the first one is opened
+//     framePath(d, json, picture)             the file of a picture, counted from 0
+//
+// The record's json lists the files in frame_paths. projectdocsave has the frame patterns,
+// moves a source to another folder and lists its files without opening them.
+
+const MOST_FRAMES = 100000
+const FARTHEST = 1000000000
+const MANIFEST_BYTES = 1048576
+const CAMERA_BYTES = 16777216
+
+// ---- paths ----
+
+fn relative(d: vector, v: u64, field: string) -> Result {
+    if !projectdoc.isText(d, v) { return failure(projectdoc.invalid(field, "expected a path")) }
+    projectdoc.require(projectdoc.count(d, v) > 0 && !projectdocgen.hasNul(d, v), field, "expected a path")?
+    name = projectdoc.textOf(d, v)
+    projectdoc.require(!projectdocpath.isAbsolute(name), field, "expected a path relative to the project")?
+    return success(name)
+}
+
+// The path without links when something is there, and its plain spelling when not.
+fn placed(base: string, name: string) -> string {
+    return projectdocpath.realOr(projectdocpath.joined(base, name))
+}
+
+// The files of one folder, without walking down to it again for each.
+fn placedAll(base: string, names: stringVector, mut out: stringVector) {
+    last = ""
+    folder = ""
+    for name in names {
+        whole = projectdocpath.joined(base, name)
+        parent = projectdocpath.parent(whole)
+        if parent != last {
+            last = parent
+            folder = projectdocpath.realOr(parent)
+        }
+        path = projectdocpath.joined(folder, projectdocpath.lastName(whole))
+        if projectdocpath.lastName(whole) == ".." || projectdocpath.isLink(path) { path = projectdocpath.realOr(whole) }
+        push(mut out, path)
+    }
+}
+
+fn numbered(pattern: string, origin: i64, count: i64, mut out: stringVector) -> Result<bool> {
+    slot = projectdocsave.slotOf(pattern, "frame")?
+    for i in 0..u64(count) { push(mut out, projectdocsave.frameName(pattern, slot, origin + i64(i))) }
+    return success(true)
+}
+
+// ---- members ----
+
+fn number(d: vector, v: u64, field: string) -> Result<i64> {
+    return projectdoccheck.integer(d, v, field, i64(0) - i64(FARTHEST), i64(FARTHEST))
+}
+
+fn originOf(d: vector, spec: u64, field: string, other: i64) -> Result<i64> {
+    if !projectdoc.has(d, spec, "frame_origin") { return success(other) }
+    return number(d, projectdoc.get(d, spec, "frame_origin"), field + ".frame_origin")
+}
+
+fn layerOf(d: vector, spec: u64, field: string) -> Result {
+    if !projectdoc.has(d, spec, "layer") { return success("") }
+    v = projectdoc.get(d, spec, "layer")
+    name = projectdoc.textOf(d, v)
+    ok = projectdoc.isText(d, v) && name.len >= 1 && name.len <= 128
+    for c in name { if c < 32 || c > 126 { ok = false } }
+    projectdoc.require(ok, field, "expected 1..128 printable ASCII characters")?
+    return success(name)
+}
+
+fn isOne(mut d: vector, v: u64) -> bool {
+    one = projectdoc.int(mut d, 1)
+    return v != projectdoc.NONE && projectdoc.equal(d, v, one)
+}
+
+fn smallFile(path: string, most: u64) -> bool {
+    about = projectdocpath.info(path)
+    if !about.ok { return false }
+    entry = about.value
+    return entry.kind == mediafolder.Kind.File && entry.size <= most
+}
+
+// A JSON file that belongs to a source. Its errors get the code and the field of the source.
+fn readJson(mut d: vector, path: string, code: string, field: string) -> Result<u64> {
+    head = "cannot read " + path + ": "
+    if !host.exists(path) { return failure(projectdoc.trouble(code, field, head + "[Errno 13] Permission denied: '" + path + "'", "")) }
+    data = host.read(path)
+    words = scan.asText(data)
+    if !words.ok { return failure(projectdoc.trouble(code, field, head + "invalid UTF-8", "")) }
+    v = projectdoc.parse(mut d, words.value)
+    if v.ok { return v }
+    p = projectdoc.problem(v.error)
+    return failure(projectdoc.trouble(code, field, head + p.message, ""))
+}
+
+fn cameraOf(mut d: vector, spec: u64, base: string, field: string) -> Result {
+    path = placed(base, relative(d, projectdoc.get(d, spec, "camera"), field)?)
+    projectdoc.require(smallFile(path, CAMERA_BYTES), field, "expected a bm.camera/1 JSON file")?
+    data = readJson(mut d, path, "invalid_camera", field)?
+    ok = projectdoc.isMap(d, data) && projectdoc.isList(d, projectdoc.get(d, data, "frames"))
+    if ok { ok = isOne(mut d, projectdoc.get(d, data, "version")) }
+    projectdoc.require(ok, field, "expected a bm.camera/1 JSON with a frames list")?
+    return success(path)
+}
+
+// ---- manifests ----
+
+struct Manifest {
+    count: i64
+    origin: i64
+    pattern: string
+    path: string
+    width: i64
+    height: i64
+}
+
+// The rate of a source: 0/1 when it has none.
+struct Rate {
+    top: i64
+    bottom: i64
+    given: bool
+}
+
+fn listOfTwo(d: vector, v: u64) -> bool {
+    if !projectdoc.isList(d, v) { return false }
+    return projectdoc.count(d, v) == 2
+}
+
+// The manifest that a sequence render leaves beside its frames.
+fn manifestOf(mut d: vector, spec: u64, base: string, field: string, rate: Rate, mut names: stringVector) -> Result<Manifest> {
+    key = field + ".manifest"
+    path = placed(base, relative(d, projectdoc.get(d, spec, "manifest"), key)?)
+    projectdoc.require(smallFile(path, MANIFEST_BYTES), key, "expected a rendered sequence manifest up to 1 MiB")?
+    data = readJson(mut d, path, "invalid_manifest", key)?
+    ok = projectdoc.isMap(d, data)
+    if ok { ok = isOne(mut d, projectdoc.get(d, data, "version")) }
+    projectdoc.require(ok, key, "expected a version 1 sequence manifest")?
+    v = projectdoc.get(d, data, "pattern")
+    if !projectdoc.isText(d, v) { return failure(projectdoc.invalid(key + ".pattern", "expected a frame pattern")) }
+    pattern = projectdoc.textOf(d, v)
+    slot = projectdocsave.slotOf(pattern, key + ".pattern")?
+    span = projectdoc.get(d, data, "range")
+    projectdoc.require(listOfTwo(d, span), key, "expected a [first,last) frame range")?
+    first = number(d, projectdoc.item(d, span, 0), key + ".range[0]")?
+    last = number(d, projectdoc.item(d, span, 1), key + ".range[1]")?
+    count = projectdoccheck.integer(d, projectdoc.get(d, data, "frames"), key + ".frames", 1, i64(MOST_FRAMES))?
+    projectdoc.require(last > first && count == last - first, key, "expected frames == range end - start")?
+    size = projectdoc.get(d, data, "size")
+    projectdoc.require(listOfTwo(d, size), key, "expected [width,height]")?
+    w = projectdoccheck.integer(d, projectdoc.item(d, size, 0), key + ".size", 1, 32768)?
+    h = projectdoccheck.integer(d, projectdoc.item(d, size, 1), key + ".size", 1, 32768)?
+    own = projectdoccheck.ratio(d, projectdoc.get(d, data, "rate"), key + ".rate", projectdoccheck.whole(1), projectdoccheck.whole(240))?
+    if projectdoc.has(d, spec, "rate") {
+        projectdoc.require(rate.given, field + ".rate", projectdoc.FRACTION)?
+        projectdoc.require(own.top == rate.top && own.bottom == rate.bottom, field + ".rate", "conflicts with the manifest rate")?
+    }
+    origin = originOf(d, spec, field, first)?
+    projectdoc.require(origin == first, field + ".frame_origin", "conflicts with the manifest range")?
+    folder = projectdocpath.parent(path)
+    files = stringVector()
+    numbered(pattern, first, count, mut files)?
+    placedAll(folder, files, mut names)
+    return success(Manifest(count, origin, placed(folder, pattern), path, w, h))
+}
+
+// ---- events ----
+
+// One event with every member in its fixed place.
+fn tidy(mut d: vector, event: u64) -> u64 {
+    e = vector()
+    projectdoc.addText(mut d, mut e, "id", projectdoc.getText(d, event, "id"))
+    projectdoc.addText(mut d, mut e, "kind", projectdoc.getText(d, event, "kind"))
+    projectdoc.addInt(mut d, mut e, "picture", projectdoc.getInt(d, event, "picture", 0))
+    projectdoc.addInt(mut d, mut e, "sub_frame_ppm", projectdoc.getInt(d, event, "sub_frame_ppm", 0))
+    projectdoc.addInt(mut d, mut e, "sample_offset", projectdoc.getInt(d, event, "sample_offset", 0))
+    tags = projectdoc.get(d, event, "tags")
+    if !projectdoc.isList(d, tags) { tags = projectdoc.emptyList(mut d) }
+    projectdoc.add(mut d, mut e, "tags", tags)
+    projectdoc.addFrom(mut d, mut e, event, "world_pos_mm")
+    projectdoc.addFrom(mut d, mut e, event, "uv_ppm")
+    projectdoc.addFrom(mut d, mut e, event, "intensity_ppm")
+    projectdoc.addFrom(mut d, mut e, event, "meta")
+    return projectdoc.made(mut d, e)
+}
+
+// Whether event b belongs before event a.
+fn later(d: vector, a: u64, b: u64) -> bool {
+    p = projectdoc.getInt(d, a, "picture", 0) - projectdoc.getInt(d, b, "picture", 0)
+    if p != 0 { return p > 0 }
+    s = projectdoc.getInt(d, a, "sub_frame_ppm", 0) - projectdoc.getInt(d, b, "sub_frame_ppm", 0)
+    if s != 0 { return s > 0 }
+    o = projectdoc.getInt(d, a, "sample_offset", 0) - projectdoc.getInt(d, b, "sample_offset", 0)
+    if o != 0 { return o > 0 }
+    return projectdoc.compareText(d, projectdoc.get(d, a, "id"), projectdoc.get(d, b, "id")) > 0
+}
+
+// The events of a source in the order of their time. `pictures` is how many there are.
+fn events(mut d: vector, list: u64, field: string, pictures: i64) -> Result<u64> {
+    projectdocvalid.events(d, list, field, pictures)?
+    rows = vector()
+    for i in 0..projectdoc.count(d, list) { push(mut rows, tidy(mut d, projectdoc.item(d, list, i))) }
+    // Merges runs that double in length, which keeps equal events in place.
+    run = 1
+    while run < rows.len {
+        next = vector()
+        start = 0
+        while start < rows.len {
+            half = start + run
+            if half > rows.len { half = rows.len }
+            stop = half + run
+            if stop > rows.len { stop = rows.len }
+            i = start
+            j = half
+            while i < half || j < stop {
+                right = i == half
+                if !right && j < stop { right = later(d, rows[i], rows[j]) }
+                if right {
+                    push(mut next, rows[j])
+                    j = j + 1
+                } else {
+                    push(mut next, rows[i])
+                    i = i + 1
+                }
+            }
+            start = stop
+        }
+        for i in 0..rows.len { rows[i] = next[i] }
+        run = run * 2
+    }
+    return success(projectdoc.listed(mut d, rows))
+}
+
+// ---- the source ----
+
+fn rateOf(d: vector, spec: u64, field: string) -> Result<Rate> {
+    v = projectdoc.get(d, spec, "rate")
+    if projectdoc.isNothing(v) { return success(Rate(0, 1, false)) }
+    r = projectdoccheck.ratio(d, v, field + ".rate", projectdoccheck.whole(1), projectdoccheck.whole(240))?
+    return success(Rate(r.top, r.bottom, true))
+}
+
+fn textOrNull(mut d: vector, s: string) -> u64 {
+    if s == "" { return projectdoc.NULL }
+    return projectdoc.words(mut d, s)
+}
+
+fn resolve(mut d: vector, id: string, spec: u64, base: string, field: string) -> Result<u64> {
+    projectdoc.require(projectdocsave.isSequence(d, spec), field, "expected an exr_sequence source")?
+    projectdoccheck.fields(d, spec, field, "type", "pattern count frame_origin files manifest layer rate camera events")?
+    byFiles = projectdoc.has(d, spec, "files")
+    byManifest = projectdoc.has(d, spec, "manifest")
+    byPattern = projectdoc.has(d, spec, "pattern")
+    projectdoc.require(byFiles || byManifest || byPattern, field, "expected a pattern with count, files or a manifest")?
+    several = (byFiles && byManifest) || (byFiles && byPattern) || (byManifest && byPattern)
+    projectdoc.require(!several, field, "use one of a pattern with count, files or a manifest")?
+    projectdoc.require(byPattern || !projectdoc.has(d, spec, "count"), field + ".count", "count belongs to a frame pattern")?
+    layer = layerOf(d, spec, field + ".layer")?
+    rate = rateOf(d, spec, field)?
+    count = i64(0)
+    origin = i64(0)
+    w = i64(0)
+    h = i64(0)
+    pattern = ""
+    manifest = ""
+    paths = stringVector()
+    if byPattern {
+        v = projectdoc.get(d, spec, "pattern")
+        if !projectdoc.isText(d, v) { return failure(projectdoc.invalid(field + ".pattern", "expected a frame pattern")) }
+        words = projectdoc.textOf(d, v)
+        slot = projectdocsave.slotOf(words, field + ".pattern")?
+        projectdoc.require(projectdoc.has(d, spec, "count"), field + ".count", "a frame pattern needs count")?
+        count = projectdoccheck.integer(d, projectdoc.get(d, spec, "count"), field + ".count", 1, i64(MOST_FRAMES))?
+        origin = originOf(d, spec, field, 0)?
+        names = stringVector()
+        numbered(words, origin, count, mut names)?
+        placedAll(base, names, mut paths)
+        pattern = placed(base, words)
+    } else if byFiles {
+        list = projectdoc.get(d, spec, "files")
+        wrong = projectdoc.invalid(field + ".files", "expected 1..100000 frame paths")
+        if !projectdoc.isList(d, list) { return failure(wrong) }
+        if projectdoc.count(d, list) < 1 || projectdoc.count(d, list) > MOST_FRAMES { return failure(wrong) }
+        names = stringVector()
+        for i in 0..projectdoc.count(d, list) { push(mut names, relative(d, projectdoc.item(d, list, i), field + ".files[" + text(i) + "]")?) }
+        placedAll(base, names, mut paths)
+        origin = originOf(d, spec, field, 0)?
+        count = i64(names.len)
+    } else {
+        m = manifestOf(mut d, spec, base, field, rate, mut paths)?
+        count = m.count
+        origin = m.origin
+        pattern = m.pattern
+        manifest = m.path
+        w = m.width
+        h = m.height
+    }
+    camera = ""
+    if projectdoc.has(d, spec, "camera") { camera = cameraOf(mut d, spec, base, field + ".camera")? }
+    list = projectdoc.NULL
+    if projectdoc.has(d, spec, "events") { list = events(mut d, projectdoc.get(d, spec, "events"), field + ".events", count)? }
+    for p in paths {
+        about = mediafolder.infoOf(p)
+        if !about.ok { return failure(projectdoc.trouble("source_missing", p, "expected every EXR frame to exist", "")) }
+        entry = about.value
+        projectdoc.require(entry.kind == mediafolder.Kind.File, p, "expected a regular file")?
+    }
+    head = projectmediaprobe.linear(mut d, id, paths[0], layer)?
+    info = projectdoc.get(d, head, "json")
+    if manifest != "" {
+        fits = projectdoc.getInt(d, info, "width", 0) == w && projectdoc.getInt(d, info, "height", 0) == h
+        projectdoc.require(fits, field, "frame 0 does not match the manifest size")?
+    }
+    seconds = linalg.Ratio(0, 1)
+    if rate.given {
+        long = linalg.ratioQuotient(projectdoccheck.whole(count), linalg.Ratio(rate.top, rate.bottom))
+        if !long.ok { return failure(projectdoc.broken("EXR sequence duration overflow")) }
+        seconds = long.value
+    }
+    shown = projectdoc.textOr(d, spec, "rate", "0/1")
+    rows = vector()
+    for p in paths { push(mut rows, projectdoc.words(mut d, p)) }
+    all = projectdoc.listed(mut d, rows)
+    files = projectdoc.NULL
+    if byFiles { files = all }
+    e = vector()
+    projectdoc.addText(mut d, mut e, "type", "exr_sequence")
+    projectdoc.add(mut d, mut e, "exr_sequence", projectdoc.TRUE)
+    projectdoc.add(mut d, mut e, "still", projectdoc.FALSE)
+    projectdoc.add(mut d, mut e, "video", projectdoc.TRUE)
+    projectdoc.add(mut d, mut e, "audio", projectdoc.FALSE)
+    projectdoc.addText(mut d, mut e, "video_codec", "exr")
+    projectdoc.addText(mut d, mut e, "pixel_format", "rgba16f")
+    projectdoc.add(mut d, mut e, "alpha_capable", projectdoc.TRUE)
+    projectdoc.addInt(mut d, mut e, "rotation", 0)
+    projectdoc.addInt(mut d, mut e, "orientation", 1)
+    projectdoc.addFrom(mut d, mut e, info, "width")
+    projectdoc.addFrom(mut d, mut e, info, "height")
+    projectdoc.addInt(mut d, mut e, "frames", count)
+    projectdoc.addInt(mut d, mut e, "frame_origin", origin)
+    projectdoc.addText(mut d, mut e, "layer", layer)
+    projectdoc.add(mut d, mut e, "pattern", textOrNull(mut d, pattern))
+    projectdoc.add(mut d, mut e, "files", files)
+    projectdoc.add(mut d, mut e, "manifest", textOrNull(mut d, manifest))
+    projectdoc.add(mut d, mut e, "camera", textOrNull(mut d, camera))
+    projectdoc.add(mut d, mut e, "events", list)
+    projectdoc.addText(mut d, mut e, "rate", shown)
+    projectdoc.addText(mut d, mut e, "nominal_rate", shown)
+    projectdoc.addText(mut d, mut e, "seconds", linalg.ratioText(seconds))
+    projectdoc.addText(mut d, mut e, "duration", projectmediaprobe.decimals(seconds))
+    projectdoc.addText(mut d, mut e, "path", paths[0])
+    projectdoc.add(mut d, mut e, "frame_paths", all)
+    projectdoc.addFrom(mut d, mut e, info, "exr_compression")
+    projectdoc.addFrom(mut d, mut e, info, "exr_tagged")
+    projectdoc.addFrom(mut d, mut e, info, "exr_pixel_type")
+    json = projectdoc.made(mut d, e)
+    return success(projectdocvalid.record(mut d, id, json, paths[0]))
+}
+
+// The file of a picture, counted from 0. `json` is that of the record.
+fn framePath(d: vector, json: u64, picture: i64) -> Result {
+    list = projectdoc.get(d, json, "frame_paths")
+    count = i64(projectdoc.count(d, list))
+    if picture < 0 || picture >= count { return failure(projectdoc.invalid("picture", "expected an integer in 0.." + text(count - 1))) }
+    return success(projectdocpath.clean(projectdoc.textOf(d, projectdoc.item(d, list, u64(picture)))))
+}
+
+// The pattern the way C prints it: "shot_%04d.exr" for "shot_####.exr".
+fn printedPattern(pattern: string) -> Result {
+    slot = projectdocsave.slotOf(pattern, "pattern")?
+    mark = "%d"
+    if slot.digits > 0 { mark = "%0" + text(slot.digits) + "d" }
+    return success(escaped(projectdocsave.unescaped(projectdocpath.cut(pattern, 0, slot.from))) + mark + escaped(projectdocsave.unescaped(projectdocpath.cut(pattern, slot.to, pattern.len))))
+}
+
+fn escaped(s: string) -> string {
+    b = byteVector()
+    for c in s {
+        push(mut b, c)
+        if c == '%' { push(mut b, c) }
+    }
+    return projectdoc.asString(b)
+}
