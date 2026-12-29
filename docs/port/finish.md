@@ -28,6 +28,8 @@ Project titles, captions and SVG artwork, tracks and the cameras that follow the
 | cleanup/color_holdout.blood | done | `cleanupholdout` |
 | cleanup/color_holdout_lut.blood | done | `cleanupcube` |
 | cleanup/qualify.blood, qualify_plan.blood | done | `cleanuphue`, `cleanupqualify` |
+| cli/picture_host.blood | done | `picturesolids` and `tools/solids.vel`: the two path traced scenes of the picture check |
+| tools/picture_check.blood, the two path traced scenes | done | in `commandspictures`, which draws them with `tools/run.sh solids`. The rest is in commands.md |
 
 The measuring half of project/host/project_generator, project_glyph and project_path .blood is here too, in `projecttextglyph`.
 
@@ -163,6 +165,31 @@ The tests make their own films, so the right answer is known.
 | `qualify`: orange to green | every orange pixel turns, no other pixel changes, hue 0.05 degrees off |
 
 Two runs of `stabilize`, `match`, `clone`, `occlude`, `holdout` and `qualify` give the same bytes, and so do two trackers that run at once. None of these packages starts workers, so their number cannot change a result.
+
+### The two path traced pictures
+
+```text
+picturesolids.light(name, seed, samples, soft, jobs) -> u64[]     finish(name, jobs, mut c)
+picturesolids.save(path, name, jobs) -> Result<bool>              run(args, mut out, mut err) -> u64
+```
+
+`velashot pictures solids solids-lens` checks them against `tests/pictures`. Each has 320 x 180 pixels, 128 samples and 6 bounces, and takes about 3 seconds.
+
+Bloodshot's pictures of the same scenes are in `tests/solids`. Its random numbers are others, so a pixel says little: it holds the noise of both pictures. The test compares the means of areas of 8 x 9 pixels, which have about a ninth of that noise and still show a wrong light, color or edge. The unit is a code of 0 to 255.
+
+| Scene | Mean of all | Spread of the areas | Worst area |
+| --- | --- | --- | --- |
+| `solids-lens`, reflections softened as in their picture | -0.06 | 0.74 | 8.1 |
+| `solids`, as approved | -0.40 | 1.05 | 13.1 |
+| `solids-lens`, as approved | -0.45 | 1.10 | 12.0 |
+
+The test takes 13 seconds and has limits for the first two rows. I broke the scenes in nine ways to see what they catch. They catch a tenth less light from one lamp, brass of roughness 0.2 instead of 0.16, glass of index 1.45 instead of 1.5, and five coarser mistakes. They miss a lens opening of 0.07 instead of 0.09. The approved pictures in `tests/pictures` catch that one.
+
+What is left between the pictures:
+
+- **Bright dots.** Ours have more of them on the walls, the block and the floor. They are light that goes from a matte surface to the brass ball and on to a lamp. Bloodshot's pictures look as if drawn with `filterGlossy` 3, which softens such reflections. Its source at c3226e3 has 0 and the scene does not change it, so ours has 0. With 3 the two agree, as the first row shows. The history of its source is not here, so I cannot prove when its pictures were drawn.
+- **A dark band** on the backdrop of their `solids`, in the rows 91 to 99 and up to 30 % of a lamp. It is an error of theirs. Their rays start very close to the surface where a coordinate is just above 1/32, and in 32-bit numbers some hit the triangle that they leave. A count with their formula gives the same rows and about the same loss. Ours has no band.
+- **Coarser noise under the lamp** in their `solids-lens`. The mean light is the same and so is the light of one hit, but the hits are less even: 1.27 times the variance of chance. Their sampler at c3226e3 gives 0.84 in a count with its table and hash, so their picture was not drawn with that one either. This is noise, not light. I did not find what drew it.
 
 ### Time
 
