@@ -17,7 +17,7 @@ Velashot is a Vela port of the core of [Bloodshot](https://github.com/anomalyco/
 
 **Mesh** `u64[]`. Header of 8 words: 0 vertex count `n`, 1 triangle count `m`, 2 UV offset, 3 colour offset, 4 tangent offset, 5–7 zero. Then `3n` position doubles, `3n` unit normal doubles and `3m` vertex indices. Optional sections follow in any order: `2n` UV doubles, `3n` linear colour doubles and `4n` tangent doubles (xyz and a sign). An offset is an absolute word index, and zero means the mesh has no such section. Every reader must accept a mesh without them.
 
-**Plate** `u64[]`. A layer with transparency. The header is the same as a canvas, except that word 4 is 4. Pixels are premultiplied linear-light doubles (r, g, b, a) from word 8. A canvas has 0 in word 4.
+**Plate** `u64[]`. A layer with transparency. The header is the same as a canvas, except that word 4 is 4. Pixels are premultiplied linear-light doubles (r, g, b, a) from word 8. A canvas has 0 in word 4. Words 5 and 6 of a plate give its place, in pixels, in the frame it is a window of.
 
 **Path** `u64[]`. Header of 8 words: 0 command count, 1 point count, 2 fill rule (0 nonzero, 1 even-odd), 3–7 zero. Then one word per command (0 move, 1 line, 2 quadratic, 3 cubic, 4 close), followed by x and y doubles for each point in order: one point for a move or line, two for a quadratic, three for a cubic, none for a close.
 
@@ -76,6 +76,8 @@ Later packages document their functions in `docs/port/`:
 | [surface](docs/port/surface.md) | `sdf`, `texture*`, `material*` |
 | [mesh](docs/port/mesh.md) | `mesh`, `meshops`, `spline`, `meshio` |
 | [audio](docs/port/audio.md) | `sfx`, `loudness`, `wav`, `mix`, `music`, `audio*` |
+| [vector2d](docs/port/vector2d.md) | `draw`, `shape`, `svg`, `layer`, `effect`, `transition` |
+| [text](docs/port/text.md) | `font`, `lettering`, `typeset`, `reveal`, `caption` |
 | [bodies](docs/port/bodies.md) | `rigid*`, `deform*`, `fracture*` |
 | [cloth](docs/port/cloth.md) | `xpbd*`, `avbd*`. A simulated world is one `vector` |
 | [native](docs/port/native.md) | `film`, `host`, `gpu`, `encode`, `exr`, `picture`, `preview` |

@@ -1,0 +1,2276 @@
+// Layers: a group of drawings flattened onto a transparent plate, then moved,
+// blurred, faded and blended over a frame as one object. Ported from
+// Bloodshot's src/stage/layer/transform.blood, src/linux/layer.c, layer_map.h
+// and layer_blur.h, and the kernels in src/mac/layer_msl_mac.m.
+//
+//     card = layer.like(c)
+//     draw.fill(mut card, path, ink, 1.0)
+//     pose = layer.turned(layer.about(640.0, 360.0), 4.0)
+//     layer.composite(mut c, card, layer.map(pose), layer.faded(layer.plain(), 0.8))
+//
+// A Plate holds premultiplied linear-light doubles (ARCHITECTURE.md). Any plate
+// can go onto a canvas or onto another plate, so a group is a plate of plates.
+//
+// The lens cards at the end are the other kind of layer: pictures of screens that stand
+// in space in front of a lens.
+import color
+import num
+import shape
+
+// The largest blur of a look, in output pixels of a 1080-line frame.
+const BLUR_MAX = 32
+// Lengths and coefficients past this draw nothing.
+const FAR = 1.0e30
+
+enum Blend { Normal, Multiply, Screen, Overlay, Add, Difference, SoftLight, Darken, Lighten }
+
+// How a plate is laid down: scale and clockwise turn in degrees about the
+// anchor, then a move. Lengths are stage points.
+struct Pose {
+    x: f64
+    y: f64
+    scaleX: f64
+    scaleY: f64
+    turn: f64
+    anchorX: f64
+    anchorY: f64
+}
+
+// Opacity from 0 to 1 and blur in output pixels of a 1080-line frame. The blur
+// is a Gaussian whose sigma is half that.
+struct Look {
+    opacity: f64
+    blur: f64
+    blend: Blend
+}
+
+// Half-open pixel ranges.
+struct Area {
+    x0: u64
+    y0: u64
+    x1: u64
+    y1: u64
+}
+
+// Sides past which the edge pixel repeats. The other sides are transparent.
+struct Sides {
+    left: bool
+    top: bool
+    right: bool
+    bottom: bool
+}
+
+struct Span {
+    lo: f64
+    hi: f64
+}
+
+// ---------------------------------------------------------------------------
+// Plates.
+
+fn make(width: u64, height: u64, stageW: f64, stageH: f64) -> u64[] {
+    if width == 0 || height == 0 || width > 1_000_000 || height > 1_000_000 {
+        fail("a plate side must be from 1 to 1000000 pixels")
+    }
+    if !(stageW > 0.0) || !(stageH > 0.0) { fail("a plate needs a positive size in points") }
+    p = array(8 + width * height * 4)
+    p[0] = width
+    p[1] = height
+    p[2] = floatBits(stageW)
+    p[3] = floatBits(stageH)
+    p[4] = 4
+    return move p
+}
+
+// A clear plate the size of a canvas or plate.
+fn like(c: u64[]) -> u64[] {
+    p = make(c[0], c[1], fromBits(c[2]), fromBits(c[3]))
+    return move p
+}
+
+fn erase(mut p: u64[]) {
+    checkPlate(p)
+    for i in 8..p.len { p[i] = 0 }
+}
+
+fn duplicate(p: u64[]) -> u64[] {
+    checkPlate(p)
+    q = like(p)
+    area = touched(p)
+    w = p[0]
+    for y in area.y0..area.y1 {
+        for i in 8 + (y * w + area.x0) * 4..8 + (y * w + area.x1) * 4 { q[i] = p[i] }
+    }
+    return move q
+}
+
+// The opaque plate of a canvas, or a copy of a plate: the input of an adjustment.
+fn opaque(c: u64[]) -> u64[] {
+    if c[4] == 4 {
+        same = duplicate(c)
+        return move same
+    }
+    p = like(c)
+    one = floatBits(1.0)
+    for i in 0..c[0] * c[1] {
+        p[8 + i * 4] = c[8 + i * 3]
+        p[9 + i * 4] = c[9 + i * 3]
+        p[10 + i * 4] = c[10 + i * 3]
+        p[11 + i * 4] = one
+    }
+    return move p
+}
+
+fn checkPlate(p: u64[]) {
+    if p.len < 8 || p[4] != 4 || p.len != 8 + p[0] * p[1] * 4 { fail("this needs a plate from layer.make") }
+}
+
+// The bounds of every pixel that is not zero. x0 >= x1 when there is none.
+fn touched(p: u64[]) -> Area {
+    w = p[0]
+    h = p[1]
+    x0 = w
+    x1 = 0
+    y0 = h
+    y1 = 0
+    for y in 0..h {
+        row = 8 + y * w * 4
+        end = row + w * 4
+        i = row
+        while i < end && p[i] == 0 { i = i + 1 }
+        if i < end {
+            if y0 == h { y0 = y }
+            y1 = y + 1
+            if (i - row) / 4 < x0 { x0 = (i - row) / 4 }
+            j = end
+            stop = row + x1 * 4
+            while j > stop && p[j - 1] == 0 { j = j - 1 }
+            if j > stop { x1 = (j - row + 3) / 4 }
+        }
+    }
+    if x1 == 0 { return Area(0, 0, 0, 0) }
+    return Area(x0, y0, x1, y1)
+}
+
+// ---------------------------------------------------------------------------
+// Poses and looks (transform.blood).
+
+fn rest() -> Pose { return Pose(0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 0.0) }
+
+fn about(x: f64, y: f64) -> Pose { return Pose(0.0, 0.0, 1.0, 1.0, 0.0, x, y) }
+
+fn scaled(pose: Pose, s: f64) -> Pose {
+    o = pose
+    o.scaleX = pose.scaleX * s
+    o.scaleY = pose.scaleY * s
+    return o
+}
+
+fn turned(pose: Pose, degrees: f64) -> Pose {
+    o = pose
+    o.turn = pose.turn + degrees
+    return o
+}
+
+fn moved(pose: Pose, dx: f64, dy: f64) -> Pose {
+    o = pose
+    o.x = pose.x + dx
+    o.y = pose.y + dy
+    return o
+}
+
+// Between two poses, field by field. Both ends are exact and u is clamped.
+fn between(a: Pose, b: Pose, u: f64) -> Pose {
+    k = num.clamp01(u)
+    if k <= 0.0 { return a }
+    if k >= 1.0 { return b }
+    return Pose(a.x + (b.x - a.x) * k, a.y + (b.y - a.y) * k, a.scaleX + (b.scaleX - a.scaleX) * k,
+        a.scaleY + (b.scaleY - a.scaleY) * k, a.turn + (b.turn - a.turn) * k,
+        a.anchorX + (b.anchorX - a.anchorX) * k, a.anchorY + (b.anchorY - a.anchorY) * k)
+}
+
+fn plain() -> Look { return Look(1.0, 0.0, Blend.Normal) }
+
+// The opacity multiplied by a, which is clamped to [0, 1].
+fn faded(look: Look, a: f64) -> Look {
+    o = look
+    o.opacity = look.opacity * num.clamp01(a)
+    return o
+}
+
+fn blurred(look: Look, px: f64) -> Look {
+    o = look
+    o.blur = px
+    return o
+}
+
+fn blended(look: Look, blend: Blend) -> Look {
+    o = look
+    o.blend = blend
+    return o
+}
+
+// The blend mode switches halfway.
+fn betweenLooks(a: Look, b: Look, u: f64) -> Look {
+    k = num.clamp01(u)
+    if k <= 0.0 { return a }
+    if k >= 1.0 { return b }
+    o = Look(a.opacity + (b.opacity - a.opacity) * k, a.blur + (b.blur - a.blur) * k, b.blend)
+    if k < 0.5 { o.blend = a.blend }
+    return o
+}
+
+// Where the pose shows a point: A + T + R S (p - A). A scale under 0.001 is
+// drawn at 0.001, as the native map does.
+fn map(pose: Pose) -> shape.Affine {
+    sx = pose.scaleX
+    sy = pose.scaleY
+    if num.abs(sx) < 0.001 { if sx < 0.0 { sx = -0.001 } else { sx = 0.001 } }
+    if num.abs(sy) < 0.001 { if sy < 0.0 { sy = -0.001 } else { sy = 0.001 } }
+    c = num.cos(pose.turn * (num.pi() / 180.0))
+    s = num.sin(pose.turn * (num.pi() / 180.0))
+    return pivot(shape.Affine(c * sx, s * sx, -s * sy, c * sy, 0.0, 0.0), pose)
+}
+
+// The same with a basis before scale and turn: A + T + R S B (p - A). Only a to
+// d of the basis count. Scale 0 or a flat basis draws nothing.
+fn mapBasis(pose: Pose, basis: shape.Affine) -> shape.Affine {
+    if pose.scaleX == 1.0 && pose.scaleY == 1.0 && pose.turn == 0.0 { return pivot(basis, pose) }
+    if pose.scaleX == 0.0 || pose.scaleY == 0.0 || determinant(basis) == 0.0 {
+        return shape.Affine(0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+    }
+    c = num.cos(pose.turn * (num.pi() / 180.0))
+    s = num.sin(pose.turn * (num.pi() / 180.0))
+    trs = shape.Affine(c * pose.scaleX, s * pose.scaleX, -s * pose.scaleY, c * pose.scaleY, 0.0, 0.0)
+    flat = shape.Affine(basis.a, basis.b, basis.c, basis.d, 0.0, 0.0)
+    return pivot(shape.compose(trs, flat), pose)
+}
+
+// The linear part of m about the pose's anchor. An identity part ignores the
+// anchor, so a far pivot still samples exact pixel centres.
+fn pivot(m: shape.Affine, pose: Pose) -> shape.Affine {
+    if m.a == 1.0 && m.d == 1.0 && m.b == 0.0 && m.c == 0.0 {
+        return shape.Affine(1.0, 0.0, 0.0, 1.0, pose.x, pose.y)
+    }
+    e = pose.anchorX + pose.x - (m.a * pose.anchorX + m.c * pose.anchorY)
+    f = pose.anchorY + pose.y - (m.b * pose.anchorX + m.d * pose.anchorY)
+    return shape.Affine(m.a, m.b, m.c, m.d, e, f)
+}
+
+// Between two maps, coefficient by coefficient.
+fn betweenMaps(a: shape.Affine, b: shape.Affine, u: f64) -> shape.Affine {
+    k = num.clamp01(u)
+    if k <= 0.0 { return a }
+    if k >= 1.0 { return b }
+    return shape.Affine(a.a + (b.a - a.a) * k, a.b + (b.b - a.b) * k, a.c + (b.c - a.c) * k,
+        a.d + (b.d - a.d) * k, a.e + (b.e - a.e) * k, a.f + (b.f - a.f) * k)
+}
+
+fn determinant(m: shape.Affine) -> f64 { return m.a * m.d - m.c * m.b }
+
+// The smallest singular value: how thin the map makes things.
+fn minScale(m: shape.Affine) -> f64 {
+    p = m.a + m.d
+    q = m.c - m.b
+    r = m.a - m.d
+    s = m.c + m.b
+    sum = sqrt(p * p + q * q) + sqrt(r * r + s * s)
+    if sum > 0.0 { return 2.0 * num.abs(determinant(m)) / sum }
+    return 0.0
+}
+
+// False for a flat map and for coefficients that are not finite or overflow.
+fn valid(m: shape.Affine) -> bool {
+    det = num.abs(determinant(m))
+    largest = num.max(num.max(num.abs(m.a), num.abs(m.b)), num.max(num.abs(m.c), num.abs(m.d)))
+    if !(det > 0.0) || !(det <= 1.0e300) { return false }
+    if m.a != m.a || m.b != m.b || m.c != m.c || m.d != m.d { return false }
+    return largest <= FAR && largest <= det * FAR && num.abs(m.e) <= FAR && num.abs(m.f) <= FAR
+}
+
+// Whether a composite leaves any pixel.
+fn visible(m: shape.Affine, look: Look) -> bool { return look.opacity > 0.002 && valid(m) }
+
+fn isRest(m: shape.Affine, look: Look) -> bool {
+    normal = false
+    match look.blend {
+        Normal { normal = true }
+        Multiply, Screen, Overlay, Add, Difference, SoftLight, Darken, Lighten { normal = false }
+    }
+    if !normal || !(look.opacity >= 1.0) || !(look.blur < 0.01) { return false }
+    return m.a == 1.0 && m.d == 1.0 && m.b == 0.0 && m.c == 0.0 && m.e == 0.0 && m.f == 0.0
+}
+
+fn place(m: shape.Affine, x: f64, y: f64) -> shape.Point {
+    return shape.Point(m.a * x + m.c * y + m.e, m.b * x + m.d * y + m.f)
+}
+
+// The inverse of place. Returns the point itself for an invalid map or one that
+// makes things thinner than `least`.
+fn unplace(m: shape.Affine, x: f64, y: f64, least: f64) -> shape.Point {
+    if !valid(m) || minScale(m) < least { return shape.Point(x, y) }
+    det = determinant(m)
+    u = x - m.e
+    v = y - m.f
+    return shape.Point((m.d * u - m.c * v) / det, (m.a * v - m.b * u) / det)
+}
+
+// The upright bounds of a box once mapped.
+fn placeBox(m: shape.Affine, b: shape.Box) -> shape.Box {
+    p = place(m, b.x, b.y)
+    q = place(m, b.x + b.w, b.y)
+    r = place(m, b.x, b.y + b.h)
+    s = place(m, b.x + b.w, b.y + b.h)
+    x0 = num.min(num.min(p.x, q.x), num.min(r.x, s.x))
+    y0 = num.min(num.min(p.y, q.y), num.min(r.y, s.y))
+    x1 = num.max(num.max(p.x, q.x), num.max(r.x, s.x))
+    y1 = num.max(num.max(p.y, q.y), num.max(r.y, s.y))
+    return shape.Box(x0, y0, x1 - x0, y1 - y0)
+}
+
+// ---------------------------------------------------------------------------
+// Gaussian blur (layer_blur.h). The kernel is cut at 3 sigma and normalised.
+// From sigma 2.5 the plate is halved until sigma is 1.25 to 2.5 cells, blurred
+// there and spread back with cubic B-splines. The weights of the blur in between
+// are fitted so that the whole chain answers a step as the cut kernel does,
+// within 0.0005 of the step on each axis. It writes nothing beyond the reach of
+// the cut kernel.
+
+// Word 0 is the radius, then the weights from the centre out.
+fn kernel(sigma: f64) -> u64[] {
+    radius = u64(num.ceil(3.0 * sigma))
+    k = array(radius + 2)
+    k[0] = radius
+    mass = 0.0
+    for i in 0..radius + 1 {
+        w = num.exp(-0.5 * f64(i) * f64(i) / (sigma * sigma))
+        k[1 + i] = floatBits(w)
+        mass = mass + w
+        if i > 0 { mass = mass + w }
+    }
+    for i in 0..radius + 1 { k[1 + i] = floatBits(fromBits(k[1 + i]) / mass) }
+    return move k
+}
+
+// Blurs a plate in place. sigma is in the plate's pixels, up to 125. `clamped`
+// repeats the edge pixels outward; otherwise the outside is transparent.
+fn blur(mut p: u64[], sigma: f64, clamped: bool) {
+    checkPlate(p)
+    if !(sigma > 0.0001) { return }
+    s = num.min(sigma, 125.0)
+    a = touched(p)
+    if a.x0 >= a.x1 { return }
+    sides = Sides(clamped && a.x0 == 0, clamped && a.y0 == 0, clamped && a.x1 == p[0], clamped && a.y1 == p[1])
+    k = kernel(s)
+    if s < 2.5 {
+        blurNear(mut p, a, sides, k)
+        return
+    }
+    n = 2
+    while s / f64(n * 2) >= 1.25 { n = n * 2 }
+    blurFar(mut p, a, sides, k, n)
+}
+
+fn grown(a: Area, by: u64, w: u64, h: u64) -> Area {
+    o = Area(0, 0, w, h)
+    if a.x0 > by { o.x0 = a.x0 - by }
+    if a.y0 > by { o.y0 = a.y0 - by }
+    if a.x1 + by < w { o.x1 = a.x1 + by }
+    if a.y1 + by < h { o.y1 = a.y1 + by }
+    return o
+}
+
+// The inner loops are functions of their own with few values alive, so that the
+// compiler keeps them all in registers.
+
+fn putRow(mut out: u64[], to: u64, a: u64[], from: u64, n: u64, f: f64) {
+    for i in 0..n { out[to + i] = floatBits(fromBits(a[from + i]) * f) }
+}
+
+fn addRow(mut out: u64[], to: u64, a: u64[], from: u64, n: u64, f: f64) {
+    for i in 0..n { out[to + i] = floatBits(fromBits(out[to + i]) + fromBits(a[from + i]) * f) }
+}
+
+fn addPair(mut out: u64[], to: u64, a: u64[], p: u64, q: u64, n: u64, f: f64) {
+    for i in 0..n { out[to + i] = floatBits(fromBits(out[to + i]) + (fromBits(a[p + i]) + fromBits(a[q + i])) * f) }
+}
+
+fn addPairs(mut out: u64[], to: u64, a: u64[], p: u64, q: u64, r: u64, s: u64, n: u64, f: f64, g: f64) {
+    for i in 0..n {
+        out[to + i] = floatBits(fromBits(out[to + i]) + (fromBits(a[p + i]) + fromBits(a[q + i])) * f
+            + (fromBits(a[r + i]) + fromBits(a[s + i])) * g)
+    }
+}
+
+// Repeats the first and last pixel of a line whose pixels lead..lead + count
+// are filled, or clears the margins.
+fn margins(mut line: u64[], lead: u64, count: u64, end: u64, left: bool, right: bool) {
+    first = lead * 4
+    for i in 0..first {
+        v = 0
+        if left { v = line[first + i % 4] }
+        line[i] = v
+    }
+    last = (lead + count - 1) * 4
+    for i in last + 4..end * 4 {
+        v = 0
+        if right { v = line[last + i % 4] }
+        line[i] = v
+    }
+}
+
+// Both passes directly, keeping the last rows in a ring.
+fn blurNear(mut p: u64[], a: Area, sides: Sides, k: u64[]) {
+    r = k[0]
+    w = p[0]
+    o = grown(a, r, w, p[1])
+    wide = (o.x1 - o.x0) * 4
+    // The line starts r pixels before the first output pixel.
+    lead = a.x0 + r - o.x0
+    count = a.x1 - a.x0
+    line = array(wide + r * 8)
+    slots = 2 * r + 2
+    ring = array(slots * wide)
+    middle = fromBits(k[1])
+    next = a.y0
+    for y in o.y0..o.y1 {
+        while next < a.y1 && next <= y + r {
+            copyRow(mut line, lead * 4, p, 8 + (next * w + a.x0) * 4, count * 4)
+            margins(mut line, lead, count, wide / 4 + r * 2, sides.left, sides.right)
+            to = next % slots * wide
+            putRow(mut ring, to, line, r * 4, wide, middle)
+            j = 1
+            while j + 1 <= r {
+                f = fromBits(k[1 + j])
+                g = fromBits(k[2 + j])
+                l = (r - j) * 4
+                m = (r + j) * 4
+                addPairs(mut ring, to, line, l, m, l - 4, m + 4, wide, f, g)
+                j = j + 2
+            }
+            if j == r { addPair(mut ring, to, line, 0, r * 8, wide, fromBits(k[1 + r])) }
+            next = next + 1
+        }
+        out = 8 + (y * w + o.x0) * 4
+        if y >= a.y0 + r && y + r < a.y1 {
+            putRow(mut p, out, ring, y % slots * wide, wide, middle)
+            j = 1
+            while j + 1 <= r {
+                f = fromBits(k[1 + j])
+                g = fromBits(k[2 + j])
+                addPairs(mut p, out, ring, (y - j) % slots * wide, (y + j) % slots * wide,
+                    (y - j - 1) % slots * wide, (y + j + 1) % slots * wide, wide, f, g)
+                j = j + 2
+            }
+            if j == r {
+                addPair(mut p, out, ring, (y - r) % slots * wide, (y + r) % slots * wide, wide, fromBits(k[1 + r]))
+            }
+        } else {
+            for i in 0..wide { p[out + i] = 0 }
+            for j in 0..2 * r + 1 {
+                // The row j - r below, if it exists.
+                at = held(y + j, r, a.y0, a.y1, sides.top, sides.bottom)
+                weight = middle
+                if j < r { weight = fromBits(k[1 + r - j]) }
+                if j > r { weight = fromBits(k[1 + j - r]) }
+                if at != NONE { addRow(mut p, out, ring, at % slots * wide, wide, weight) }
+            }
+        }
+    }
+}
+
+const NONE = 0xffffffffffffffff
+
+// The index y - back held to [lo, hi), or NONE where the outside is clear.
+fn held(y: u64, back: u64, lo: u64, hi: u64, before: bool, after: bool) -> u64 {
+    if y < lo + back {
+        if before { return lo }
+        return NONE
+    }
+    if y - back >= hi {
+        if after { return hi - 1 }
+        return NONE
+    }
+    return y - back
+}
+
+fn copyRow(mut out: u64[], to: u64, a: u64[], from: u64, n: u64) {
+    for i in 0..n { out[to + i] = a[from + i] }
+}
+
+// The cells of the next level that can differ from its outside.
+fn halved(a: Area) -> Area {
+    return Area((a.x0 - 3) / 2 - 1, (a.y0 - 3) / 2 - 1, (a.x1 + 2) / 2 + 2, (a.y1 + 2) / 2 + 2)
+}
+
+fn sevenRows(mut out: u64[], to: u64, a: u64[], from: u64, stride: u64, n: u64, w0: f64, w1: f64, w2: f64, w3: f64) {
+    r1 = from + stride
+    r2 = r1 + stride
+    r3 = r2 + stride
+    r4 = r3 + stride
+    r5 = r4 + stride
+    r6 = r5 + stride
+    for i in 0..n {
+        out[to + i] = floatBits(fromBits(a[r3 + i]) * w3 + (fromBits(a[r2 + i]) + fromBits(a[r4 + i])) * w2
+            + (fromBits(a[r1 + i]) + fromBits(a[r5 + i])) * w1 + (fromBits(a[from + i]) + fromBits(a[r6 + i])) * w0)
+    }
+}
+
+fn sevenAcross(mut out: u64[], to: u64, a: u64[], n: u64, w0: f64, w1: f64, w2: f64, w3: f64) {
+    i = to
+    j = 0
+    for x in 0..n {
+        out[i] = floatBits(fromBits(a[j + 12]) * w3 + (fromBits(a[j + 8]) + fromBits(a[j + 16])) * w2
+            + (fromBits(a[j + 4]) + fromBits(a[j + 20])) * w1 + (fromBits(a[j]) + fromBits(a[j + 24])) * w0)
+        out[i + 1] = floatBits(fromBits(a[j + 13]) * w3 + (fromBits(a[j + 9]) + fromBits(a[j + 17])) * w2
+            + (fromBits(a[j + 5]) + fromBits(a[j + 21])) * w1 + (fromBits(a[j + 1]) + fromBits(a[j + 25])) * w0)
+        out[i + 2] = floatBits(fromBits(a[j + 14]) * w3 + (fromBits(a[j + 10]) + fromBits(a[j + 18])) * w2
+            + (fromBits(a[j + 6]) + fromBits(a[j + 22])) * w1 + (fromBits(a[j + 2]) + fromBits(a[j + 26])) * w0)
+        out[i + 3] = floatBits(fromBits(a[j + 15]) * w3 + (fromBits(a[j + 11]) + fromBits(a[j + 19])) * w2
+            + (fromBits(a[j + 7]) + fromBits(a[j + 23])) * w1 + (fromBits(a[j + 3]) + fromBits(a[j + 27])) * w0)
+        i = i + 4
+        j = j + 8
+    }
+}
+
+// One level down: every second pixel after the binomial 1 6 15 20 15 6 1. The
+// first pixel of area a is at word `from` and rows are `stride` words apart.
+fn halve(src: u64[], from: u64, stride: u64, a: Area, sides: Sides) -> u64[] {
+    b = halved(a)
+    cols = b.x1 - b.x0
+    rows = b.y1 - b.y0
+    out = array(cols * rows * 4)
+    end = cols * 2 + 5
+    line = array(end * 4)
+    lead = a.x0 + 3 - b.x0 * 2
+    count = a.x1 - a.x0
+    for j in 0..rows {
+        y = (b.y0 + j) * 2
+        if y >= a.y0 + 3 && y + 3 < a.y1 {
+            sevenRows(mut line, lead * 4, src, from + (y - 3 - a.y0) * stride, stride, count * 4, 0.015625, 0.09375,
+                0.234375, 0.3125)
+        } else {
+            for i in 0..line.len { line[i] = 0 }
+            for t in 0..7 {
+                at = held(y + t, 3, a.y0, a.y1, sides.top, sides.bottom)
+                if at != NONE { addRow(mut line, lead * 4, src, from + (at - a.y0) * stride, count * 4, binomial(t)) }
+            }
+        }
+        margins(mut line, lead, count, end, sides.left, sides.right)
+        sevenAcross(mut out, j * cols * 4, line, cols, 0.015625, 0.09375, 0.234375, 0.3125)
+    }
+    return move out
+}
+
+fn binomial(t: u64) -> f64 {
+    if t == 0 || t == 6 { return 0.015625 }
+    if t == 1 || t == 5 { return 0.09375 }
+    if t == 2 || t == 4 { return 0.234375 }
+    return 0.3125
+}
+
+// Halves an image log2(n) times, at least once.
+fn deeper(level: u64[], b: Area, sides: Sides, n: u64) -> u64[] {
+    smaller = halve(level, 0, (b.x1 - b.x0) * 4, b, sides)
+    if n <= 2 { return move smaller }
+    lowest = deeper(smaller, halved(b), sides, n / 2)
+    return move lowest
+}
+
+fn blurFar(mut p: u64[], a: Area, sides: Sides, k: u64[], n: u64) {
+    w = p[0]
+    // Coordinates are shifted by whole cells to keep them positive.
+    shift = n * 64
+    b = Area(a.x0 + shift, a.y0 + shift, a.x1 + shift, a.y1 + shift)
+    f = fitted(k, n)
+    o = grown(a, k[0], w, p[1])
+    q = Area((o.x0 + shift) / n - 1, (o.y0 + shift) / n - 1, (o.x1 + shift - 1) / n + 3, (o.y1 + shift - 1) / n + 3)
+    half = halve(p, 8 + (a.y0 * w + a.x0) * 4, w * 4, b, sides)
+    b = halved(b)
+    if n == 2 {
+        small = smoothed(half, b, sides, q, f)
+        widen(small, q, n, shift, o, mut p)
+        return
+    }
+    lowest = deeper(half, b, sides, n / 2)
+    size = 2
+    while size < n {
+        b = halved(b)
+        size = size * 2
+    }
+    low = smoothed(lowest, b, sides, q, f)
+    widen(low, q, n, shift, o, mut p)
+}
+
+// How far each pixel of a cell-n halving reaches: 1 6 15 20 15 6 1 convolved with
+// itself at steps 1, 2, 4 and so on. The centre is at 3 (n - 1).
+fn tower(n: u64) -> u64[] {
+    t = array(6 * (n - 1) + 1)
+    t[0] = floatBits(1.0)
+    size = 1
+    step = 1
+    while step < n {
+        // Backwards, so that each value is read before it is replaced.
+        for i in 0..size + 6 * step {
+            x = size + 6 * step - 1 - i
+            sum = 0.0
+            for j in 0..7 {
+                if x >= j * step && x - j * step < size { sum = sum + binomial(j) * fromBits(t[x - j * step]) }
+            }
+            t[x] = floatBits(sum)
+        }
+        size = size + 6 * step
+        step = step * 2
+    }
+    return move t
+}
+
+fn spline(x: f64) -> f64 {
+    u = num.abs(x)
+    if u < 1.0 { return (4.0 - 6.0 * u * u + 3.0 * u * u * u) / 6.0 }
+    if u < 2.0 { return (2.0 - u) * (2.0 - u) * (2.0 - u) / 6.0 }
+    return 0.0
+}
+
+// A running sum stored for -reach..reach: zero before it, constant after it.
+fn runningAt(g: u64[], reach: i64, x: i64) -> f64 {
+    if x < -reach { return 0.0 }
+    if x > reach { return fromBits(g[g.len - 1]) }
+    return fromBits(g[u64(x + reach)])
+}
+
+// The weights of the coarse blur, from the centre out: the least squares fit of
+// the step response of the chain to that of the cut kernel, with the step at
+// three places in a cell.
+fn fitted(k: u64[], n: u64) -> u64[] {
+    r = k[0]
+    size = (r + n - 1) / n + 1
+    m = i64(n)
+    fall = tower(n)
+    middle = i64(3) * (m - 1)
+    reach = i64(6) * m
+    step = 1
+    if n > 8 { step = n / 8 }
+    wide = size + 1
+    a = array(size * wide)
+    terms = array(wide)
+    chain = array(12 * n + 1)
+    phases = 3
+    if n == 2 { phases = 2 }
+    for q in 0..phases {
+        at = i64(q * n / 4)
+        if n == 2 { at = i64(q) }
+        // The running answer of a single coarse weight.
+        total = 0.0
+        for i in 0..chain.len {
+            x = i64(i) - reach
+            for c in 0..9 {
+                cell = i64(c) - 4
+                d = cell * m - at + middle
+                if d >= 0 && d <= middle + middle { total = total + fromBits(fall[u64(d)]) * spline(f64(x) / f64(m) - f64(cell)) }
+            }
+            chain[i] = floatBits(total)
+        }
+        want = array(2 * r + 1)
+        total = 0.0
+        for i in 0..want.len {
+            j = r - i
+            if i > r { j = i - r }
+            total = total + fromBits(k[1 + j])
+            want[i] = floatBits(total)
+        }
+        far = i64((size - 1) * n) + reach
+        x = -far
+        while x <= far {
+            terms[0] = floatBits(runningAt(chain, reach, x))
+            for j in 1..size {
+                s = i64(j) * m
+                terms[j] = floatBits(runningAt(chain, reach, x - s) + runningAt(chain, reach, x + s))
+            }
+            terms[size] = floatBits(runningAt(want, i64(r), x - at))
+            for i in 0..size {
+                for j in i..wide {
+                    a[i * wide + j] = floatBits(fromBits(a[i * wide + j]) + fromBits(terms[i]) * fromBits(terms[j]))
+                }
+            }
+            x = x + i64(step)
+        }
+    }
+    for i in 1..size {
+        for j in 0..i { a[i * wide + j] = a[j * wide + i] }
+    }
+    // The matrix is positive definite, so plain elimination is safe.
+    for i in 0..size {
+        for j in i + 1..size {
+            f = fromBits(a[j * wide + i]) / fromBits(a[i * wide + i])
+            for c in i..wide { a[j * wide + c] = floatBits(fromBits(a[j * wide + c]) - f * fromBits(a[i * wide + c])) }
+        }
+    }
+    out = array(size)
+    mass = 0.0
+    for t in 0..size {
+        i = size - 1 - t
+        sum = fromBits(a[i * wide + size])
+        for j in i + 1..size { sum = sum - fromBits(a[i * wide + j]) * fromBits(out[j]) }
+        sum = sum / fromBits(a[i * wide + i])
+        out[i] = floatBits(sum)
+        mass = mass + sum
+        if i > 0 { mass = mass + sum }
+    }
+    for i in 0..size { out[i] = floatBits(fromBits(out[i]) / mass) }
+    return move out
+}
+
+// A small image blurred with weights k, for the cells of area q.
+fn smoothed(src: u64[], b: Area, sides: Sides, q: Area, k: u64[]) -> u64[] {
+    r = k.len - 1
+    cols = q.x1 - q.x0
+    wide = cols * 4
+    count = b.x1 - b.x0
+    stride = count * 4
+    // A column of `middle` holds the cells from x0 to x1, which cover both the
+    // image and every cell the kernel reaches.
+    x0 = b.x0
+    if q.x0 - r < x0 { x0 = q.x0 - r }
+    x1 = b.x1
+    if q.x1 + r > x1 { x1 = q.x1 + r }
+    lead = b.x0 - x0
+    line = array((x1 - x0) * 4)
+    out = array((q.y1 - q.y0) * wide)
+    for y in 0..q.y1 - q.y0 {
+        here = q.y0 + y
+        if here >= b.y0 + r && here + r < b.y1 {
+            row = (here - b.y0) * stride
+            putRow(mut line, lead * 4, src, row, stride, fromBits(k[0]))
+            j = 1
+            while j < r {
+                m = j * stride
+                addPairs(mut line, lead * 4, src, row - m, row + m, row - m - stride, row + m + stride, stride,
+                    fromBits(k[j]), fromBits(k[j + 1]))
+                j = j + 2
+            }
+            if j == r { addPair(mut line, lead * 4, src, row - r * stride, row + r * stride, stride, fromBits(k[r])) }
+        } else {
+            for i in 0..line.len { line[i] = 0 }
+            for j in 0..2 * r + 1 {
+                at = held(here + j, r, b.y0, b.y1, sides.top, sides.bottom)
+                weight = fromBits(k[0])
+                if j < r { weight = fromBits(k[r - j]) }
+                if j > r { weight = fromBits(k[j - r]) }
+                if at != NONE { addRow(mut line, lead * 4, src, (at - b.y0) * stride, stride, weight) }
+            }
+        }
+        margins(mut line, lead, count, x1 - x0, sides.left, sides.right)
+        to = y * wide
+        start = (q.x0 - x0) * 4
+        putRow(mut out, to, line, start, wide, fromBits(k[0]))
+        j = 1
+        while j < r {
+            m = j * 4
+            addPairs(mut out, to, line, start - m, start + m, start - m - 4, start + m + 4, wide, fromBits(k[j]), fromBits(k[j + 1]))
+            j = j + 2
+        }
+        if j == r { addPair(mut out, to, line, start - r * 4, start + r * 4, wide, fromBits(k[r])) }
+    }
+    return move out
+}
+
+fn fourRows(mut out: u64[], a: u64[], from: u64, n: u64, w0: f64, w1: f64, w2: f64, w3: f64) {
+    r1 = from + n
+    r2 = r1 + n
+    r3 = r2 + n
+    for i in 0..n {
+        out[i] = floatBits(fromBits(a[from + i]) * w0 + fromBits(a[r1 + i]) * w1 + fromBits(a[r2 + i]) * w2 + fromBits(a[r3 + i]) * w3)
+    }
+}
+
+// Four taps for one phase of every cell.
+fn phase(mut out: u64[], to: u64, step: u64, a: u64[], from: u64, n: u64, w0: f64, w1: f64, w2: f64, w3: f64) {
+    i = to
+    j = from
+    for x in 0..n {
+        out[i] = floatBits(fromBits(a[j]) * w0 + fromBits(a[j + 4]) * w1 + fromBits(a[j + 8]) * w2 + fromBits(a[j + 12]) * w3)
+        out[i + 1] = floatBits(fromBits(a[j + 1]) * w0 + fromBits(a[j + 5]) * w1 + fromBits(a[j + 9]) * w2 + fromBits(a[j + 13]) * w3)
+        out[i + 2] = floatBits(fromBits(a[j + 2]) * w0 + fromBits(a[j + 6]) * w1 + fromBits(a[j + 10]) * w2 + fromBits(a[j + 14]) * w3)
+        out[i + 3] = floatBits(fromBits(a[j + 3]) * w0 + fromBits(a[j + 7]) * w1 + fromBits(a[j + 11]) * w2 + fromBits(a[j + 15]) * w3)
+        i = i + step
+        j = j + 4
+    }
+}
+
+// Cubic B-spline interpolation of cells of n pixels back onto area o of a plate.
+fn widen(small: u64[], q: Area, n: u64, shift: u64, o: Area, mut p: u64[]) {
+    wide = (q.x1 - q.x0) * 4
+    line = array(wide)
+    w = p[0]
+    // Four weights for each phase of a cell.
+    b = array(n * 4)
+    for i in 0..n {
+        t = f64(i) / f64(n)
+        s = 1.0 - t
+        b[i * 4] = floatBits(s * s * s / 6.0)
+        b[i * 4 + 1] = floatBits((t * t * (3.0 * t - 6.0) + 4.0) / 6.0)
+        b[i * 4 + 2] = floatBits((t * (3.0 + t * (3.0 - 3.0 * t)) + 1.0) / 6.0)
+        b[i * 4 + 3] = floatBits(t * t * t / 6.0)
+    }
+    x0 = o.x0 + shift
+    x1 = o.x1 + shift
+    for y in o.y0..o.y1 {
+        cell = (y + shift) / n
+        f = (y + shift - cell * n) * 4
+        fourRows(mut line, small, (cell - 1 - q.y0) * wide, wide, fromBits(b[f]), fromBits(b[f + 1]), fromBits(b[f + 2]),
+            fromBits(b[f + 3]))
+        row = 8 + (y * w) * 4
+        for i in 0..n {
+            // The first pixel of this phase, then one for every cell.
+            x = x0 + (i + n - x0 % n) % n
+            if x < x1 {
+                f = i * 4
+                phase(mut p, row + (x - shift) * 4, n * 4, line, (x / n - 1 - q.x0) * 4, (x1 - x - 1) / n + 1,
+                    fromBits(b[f]), fromBits(b[f + 1]), fromBits(b[f + 2]), fromBits(b[f + 3]))
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Compositing (layer.c, layer_map.h, layer_msl_mac.m). A plate lands on a canvas
+// or a plate through a map from its own points to the points of the target.
+
+// Lays a plate over a canvas or another plate. An opacity up to 0.002 or a map
+// that is not valid draws nothing.
+fn composite(mut c: u64[], p: u64[], m: shape.Affine, look: Look) {
+    if !visible(m, look) { return }
+    none = array(0)
+    lay(mut c, p, m, look, none, false, false)
+}
+
+// The same with the coverage of a matte (see `matte`). `luma` reads its light in
+// place of its alpha and `invert` keeps what lies outside it.
+fn compositeMatte(mut c: u64[], p: u64[], m: shape.Affine, look: Look, mask: u64[], luma: bool, invert: bool) {
+    if mask.len < 8 || mask[4] != 2 || mask[0] != c[0] || mask[1] != c[1] {
+        fail("a matte must be made for the canvas it is used on")
+    }
+    if !visible(m, look) { return }
+    lay(mut c, p, m, look, mask, luma, invert)
+}
+
+// Lays a filtered copy of the frame back over it. Unlike a layer, even the
+// smallest opacity counts, since it can change a dark pixel.
+fn adjust(mut c: u64[], filtered: u64[], look: Look) {
+    if !(look.opacity > 0.0) { return }
+    none = array(0)
+    lay(mut c, filtered, shape.Affine(1.0, 0.0, 0.0, 1.0, 0.0, 0.0), look, none, false, false)
+}
+
+// The coverage of a plate that is not itself drawn, for the frame `like`: the
+// layout of a canvas with word 4 at 2 and two doubles a pixel, alpha then light.
+// The blend mode does not count.
+fn matte(like: u64[], p: u64[], m: shape.Affine, look: Look) -> u64[] {
+    checkPlate(p)
+    o = array(8 + like[0] * like[1] * 2)
+    for i in 0..4 { o[i] = like[i] }
+    o[4] = 2
+    if !visible(m, look) { return move o }
+    sigma = sigmaOn(like, p, look.blur)
+    fade = num.clamp01(look.opacity)
+    if sigma > 0.0 {
+        soft = duplicate(p)
+        blur(mut soft, sigma, false)
+        coverage(mut o, soft, m, fade, true)
+    } else {
+        coverage(mut o, p, m, fade, false)
+    }
+    return move o
+}
+
+fn perPoint(c: u64[]) -> f64 { return f64(c[0]) / fromBits(c[2]) }
+
+// The sigma of a look in the plate's pixels. Under 0.3 output pixels it is zero.
+fn sigmaOn(c: u64[], p: u64[], px: f64) -> f64 {
+    sigma = num.clamp(px, 0.0, f64(BLUR_MAX)) * 0.5 * f64(c[1]) / 1080.0
+    if !(sigma >= 0.3) { return 0.0 }
+    return sigma * perPoint(p) / perPoint(c)
+}
+
+fn lay(mut c: u64[], p: u64[], m: shape.Affine, look: Look, mask: u64[], luma: bool, invert: bool) {
+    checkPlate(p)
+    if c[4] != 0 && c[4] != 4 { fail("a layer goes onto a canvas or a plate") }
+    sigma = sigmaOn(c, p, look.blur)
+    if sigma > 0.0 {
+        soft = duplicate(p)
+        blur(mut soft, sigma, false)
+        layRows(mut c, soft, m, look, true, mask, luma, invert)
+    } else {
+        layRows(mut c, p, m, look, false, mask, luma, invert)
+    }
+}
+
+// From pixel centres of the target to pixel indexes of the plate.
+fn inverse(c: u64[], p: u64[], m: shape.Affine) -> shape.Affine {
+    from = perPoint(c)
+    to = perPoint(p)
+    k = to / from
+    det = determinant(m)
+    a = m.d / det * k
+    b = -m.b / det * k
+    cc = -m.c / det * k
+    d = m.a / det * k
+    e = (m.c * m.f - m.d * m.e) / det * to - 0.5
+    f = (m.b * m.e - m.a * m.f) / det * to - 0.5
+    return shape.Affine(a, b, cc, d, e, f)
+}
+
+// Exact copies texels, Grid keeps rows as rows, Free is everything else.
+enum Route { Exact, Grid, Free }
+
+fn route(g: shape.Affine) -> Route {
+    if g.b != 0.0 || g.c != 0.0 { return Route.Free }
+    u = g.e + 0.5
+    v = g.f + 0.5
+    if g.a == 1.0 && g.d == 1.0 && num.abs(u - num.round(u)) < 1.0e-9 && num.abs(v - num.round(v)) < 1.0e-9 {
+        return Route.Exact
+    }
+    return Route.Grid
+}
+
+struct Run {
+    lo: u64
+    hi: u64
+}
+
+// The x where low <= slope x + base <= high, within s.
+fn within(s: Span, slope: f64, base: f64, low: f64, high: f64) -> Span {
+    if slope == 0.0 {
+        if base < low || base > high { return Span(1.0, 0.0) }
+        return s
+    }
+    a = (low - base) / slope
+    b = (high - base) / slope
+    if slope < 0.0 { return Span(num.max(s.lo, b), num.min(s.hi, a)) }
+    return Span(num.max(s.lo, a), num.min(s.hi, b))
+}
+
+// The pixels of row y whose place in the plate lies within the given bounds.
+fn runOf(g: shape.Affine, y: u64, width: u64, u0: f64, u1: f64, v0: f64, v1: f64) -> Run {
+    s = Span(0.0, f64(width) - 1.0)
+    s = within(s, g.a, g.a * 0.5 + g.c * (f64(y) + 0.5) + g.e, u0, u1)
+    s = within(s, g.b, g.b * 0.5 + g.d * (f64(y) + 0.5) + g.f, v0, v1)
+    if !(s.lo <= s.hi) { return Run(0, 0) }
+    return Run(u64(num.ceil(s.lo)), u64(num.floor(s.hi)) + 1)
+}
+
+// The rows of the target that the area can reach.
+fn rowsOf(c: u64[], p: u64[], m: shape.Affine, a: Area) -> Run {
+    from = 1.0 / perPoint(p)
+    b = placeBox(m, shape.Box((f64(a.x0) - 2.0) * from, (f64(a.y0) - 2.0) * from, (f64(a.x1 - a.x0) + 4.0) * from,
+        (f64(a.y1 - a.y0) + 4.0) * from))
+    top = num.floor(b.y * perPoint(c)) - 1.0
+    bottom = num.ceil((b.y + b.h) * perPoint(c)) + 1.0
+    // The conversions send negatives to 0.
+    lo = u64(num.min(top, f64(c[1])))
+    hi = u64(num.min(bottom, f64(c[1])))
+    return Run(lo, hi)
+}
+
+// The four taps for a place t past a texel: Catmull-Rom, or the two of a line.
+fn tap(i: u64, t: f64, soft: bool) -> f64 {
+    if soft {
+        if i == 1 { return 1.0 - t }
+        if i == 2 { return t }
+        return 0.0
+    }
+    if i == 0 { return t * (-0.5 + t * (1.0 - 0.5 * t)) }
+    if i == 1 { return 1.0 + t * t * (-2.5 + 1.5 * t) }
+    if i == 2 { return t * (0.5 + t * (2.0 - 1.5 * t)) }
+    return t * t * (-0.5 + 0.5 * t)
+}
+
+// A texel index held to the plate.
+fn texel(i: f64, n: u64) -> u64 { return u64(num.clamp(i, 0.0, f64(n - 1))) }
+
+// How much of an output pixel the plate's own edge leaves, where `inside` is the
+// distance to it in texels.
+fn edgeCover(x: f64, n: u64, edge: f64) -> f64 {
+    if !(x >= -0.5) || !(x < f64(n) - 0.5) { return 0.0 }
+    return num.clamp01((num.min(x, f64(n - 1) - x) + 0.5) * edge + 0.5)
+}
+
+// Nine words for each column of a run: four word offsets, four weights, cover.
+fn columns(g: shape.Affine, w: u64, r: Run, soft: bool, edge: f64) -> u64[] {
+    tab = array((r.hi - r.lo) * 9)
+    for x in r.lo..r.hi {
+        at = (x - r.lo) * 9
+        u = g.a * (f64(x) + 0.5) + g.e
+        cover = edgeCover(u, w, edge)
+        if soft { u = num.clamp(u, 0.0, f64(w - 1)) }
+        i = num.floor(u)
+        for k in 0..4 {
+            tab[at + k] = texel(i - 1.0 + f64(k), w) * 4
+            tab[at + 4 + k] = floatBits(tap(k, u - i, soft))
+        }
+        tab[at + 8] = floatBits(cover)
+    }
+    return move tab
+}
+
+// Four rows of n words, each with its own start.
+fn foldRows(mut out: u64[], to: u64, a: u64[], r0: u64, r1: u64, r2: u64, r3: u64, n: u64, w0: f64, w1: f64, w2: f64, w3: f64) {
+    for i in 0..n {
+        out[to + i] = floatBits(fromBits(a[r0 + i]) * w0 + fromBits(a[r1 + i]) * w1 + fromBits(a[r2 + i]) * w2 + fromBits(a[r3 + i]) * w3)
+    }
+}
+
+fn foldColumns(mut line: u64[], row: u64[], tab: u64[], n: u64) {
+    at = 0
+    o = 0
+    for x in 0..n {
+        a = tab[at]
+        b = tab[at + 1]
+        c = tab[at + 2]
+        d = tab[at + 3]
+        w0 = fromBits(tab[at + 4])
+        w1 = fromBits(tab[at + 5])
+        w2 = fromBits(tab[at + 6])
+        w3 = fromBits(tab[at + 7])
+        line[o] = floatBits(fromBits(row[a]) * w0 + fromBits(row[b]) * w1 + fromBits(row[c]) * w2 + fromBits(row[d]) * w3)
+        line[o + 1] = floatBits(fromBits(row[a + 1]) * w0 + fromBits(row[b + 1]) * w1 + fromBits(row[c + 1]) * w2 + fromBits(row[d + 1]) * w3)
+        line[o + 2] = floatBits(fromBits(row[a + 2]) * w0 + fromBits(row[b + 2]) * w1 + fromBits(row[c + 2]) * w2 + fromBits(row[d + 2]) * w3)
+        line[o + 3] = floatBits(fromBits(row[a + 3]) * w0 + fromBits(row[b + 3]) * w1 + fromBits(row[c + 3]) * w2 + fromBits(row[d + 3]) * w3)
+        at = at + 9
+        o = o + 4
+    }
+}
+
+fn coverAt(tab: u64[], x: u64, cover: f64) -> f64 { return num.min(fromBits(tab[x * 9 + 8]), cover) }
+
+fn fadePixel(mut line: u64[], x: u64, k: f64) {
+    for l in x * 4..x * 4 + 4 { line[l] = floatBits(fromBits(line[l]) * k) }
+}
+
+// One row of a Grid map. `low` and `count` are the words of a plate row in use.
+fn gridRow(p: u64[], g: shape.Affine, y: u64, r: Run, soft: bool, edge: f64, tab: u64[], low: u64, count: u64,
+    mut row: u64[], mut line: u64[]) {
+    n = r.hi - r.lo
+    v = g.d * (f64(y) + 0.5) + g.f
+    cover = edgeCover(v, p[1], edge)
+    if cover == 0.0 {
+        for i in 0..n * 4 { line[i] = 0 }
+        return
+    }
+    if soft { v = num.clamp(v, 0.0, f64(p[1] - 1)) }
+    j = num.floor(v)
+    t = v - j
+    s = p[0] * 4
+    r0 = 8 + texel(j - 1.0, p[1]) * s + low
+    r1 = 8 + texel(j, p[1]) * s + low
+    r2 = 8 + texel(j + 1.0, p[1]) * s + low
+    r3 = 8 + texel(j + 2.0, p[1]) * s + low
+    foldRows(mut row, low, p, r0, r1, r2, r3, count, tap(0, t, soft), tap(1, t, soft), tap(2, t, soft), tap(3, t, soft))
+    foldColumns(mut line, row, tab, n)
+    // Only the ends of a run can lie on the plate's edge.
+    x = 0
+    while x < n && coverAt(tab, x, cover) < 1.0 {
+        fadePixel(mut line, x, coverAt(tab, x, cover))
+        x = x + 1
+    }
+    z = n
+    while z > x && coverAt(tab, z - 1, cover) < 1.0 {
+        z = z - 1
+        fadePixel(mut line, z, coverAt(tab, z, cover))
+    }
+}
+
+// Sixteen taps a pixel, for pixels whose taps all lie in the plate.
+fn freeRow(p: u64[], g: shape.Affine, y: u64, lo: u64, hi: u64, to: u64, mut line: u64[]) {
+    w = p[0]
+    s = w * 4
+    ub = g.c * (f64(y) + 0.5) + g.e
+    vb = g.d * (f64(y) + 0.5) + g.f
+    ua = g.a
+    va = g.b
+    o = to
+    for x in lo..hi {
+        h = f64(x) + 0.5
+        u = ua * h + ub
+        v = va * h + vb
+        i = u64(u)
+        j = u64(v)
+        t = u - f64(i)
+        e = v - f64(j)
+        at = 4 + ((j - 1) * w + i) * 4
+        x0 = t * (-0.5 + t * (1.0 - 0.5 * t))
+        x1 = 1.0 + t * t * (-2.5 + 1.5 * t)
+        x2 = t * (0.5 + t * (2.0 - 1.5 * t))
+        x3 = t * t * (-0.5 + 0.5 * t)
+        y0 = e * (-0.5 + e * (1.0 - 0.5 * e))
+        y1 = 1.0 + e * e * (-2.5 + 1.5 * e)
+        y2 = e * (0.5 + e * (2.0 - 1.5 * e))
+        y3 = e * e * (-0.5 + 0.5 * e)
+        for l in 0..4 {
+            a = at + l
+            sum = (fromBits(p[a]) * x0 + fromBits(p[a + 4]) * x1 + fromBits(p[a + 8]) * x2 + fromBits(p[a + 12]) * x3) * y0
+            a = a + s
+            sum = sum + (fromBits(p[a]) * x0 + fromBits(p[a + 4]) * x1 + fromBits(p[a + 8]) * x2 + fromBits(p[a + 12]) * x3) * y1
+            a = a + s
+            sum = sum + (fromBits(p[a]) * x0 + fromBits(p[a + 4]) * x1 + fromBits(p[a + 8]) * x2 + fromBits(p[a + 12]) * x3) * y2
+            a = a + s
+            sum = sum + (fromBits(p[a]) * x0 + fromBits(p[a + 4]) * x1 + fromBits(p[a + 8]) * x2 + fromBits(p[a + 12]) * x3) * y3
+            line[o + l] = floatBits(sum)
+        }
+        o = o + 4
+    }
+}
+
+// Four taps a pixel, enough for a blurred plate.
+fn softRow(p: u64[], g: shape.Affine, y: u64, lo: u64, hi: u64, to: u64, mut line: u64[]) {
+    w = p[0]
+    ub = g.c * (f64(y) + 0.5) + g.e
+    vb = g.d * (f64(y) + 0.5) + g.f
+    o = to
+    for x in lo..hi {
+        u = g.a * (f64(x) + 0.5) + ub
+        v = g.b * (f64(x) + 0.5) + vb
+        i = u64(u)
+        j = u64(v)
+        t = u - f64(i)
+        e = v - f64(j)
+        a = 8 + (j * w + i) * 4
+        b = a + w * 4
+        k3 = t * e
+        k2 = e - k3
+        k1 = t - k3
+        k0 = 1.0 - t - k2
+        line[o] = floatBits(fromBits(p[a]) * k0 + fromBits(p[a + 4]) * k1 + fromBits(p[b]) * k2 + fromBits(p[b + 4]) * k3)
+        line[o + 1] = floatBits(fromBits(p[a + 1]) * k0 + fromBits(p[a + 5]) * k1 + fromBits(p[b + 1]) * k2 + fromBits(p[b + 5]) * k3)
+        line[o + 2] = floatBits(fromBits(p[a + 2]) * k0 + fromBits(p[a + 6]) * k1 + fromBits(p[b + 2]) * k2 + fromBits(p[b + 6]) * k3)
+        line[o + 3] = floatBits(fromBits(p[a + 3]) * k0 + fromBits(p[a + 7]) * k1 + fromBits(p[b + 3]) * k2 + fromBits(p[b + 7]) * k3)
+        o = o + 4
+    }
+}
+
+// Pixels near the plate's edge, one at a time.
+fn edgeRow(p: u64[], g: shape.Affine, y: u64, lo: u64, hi: u64, to: u64, soft: bool, edge: f64, mut line: u64[]) {
+    w = p[0]
+    h = p[1]
+    for x in lo..hi {
+        u = g.a * (f64(x) + 0.5) + g.c * (f64(y) + 0.5) + g.e
+        v = g.b * (f64(x) + 0.5) + g.d * (f64(y) + 0.5) + g.f
+        cover = num.min(edgeCover(u, w, edge), edgeCover(v, h, edge))
+        o = to + (x - lo) * 4
+        for l in 0..4 { line[o + l] = 0 }
+        if cover > 0.0 {
+            if soft {
+                u = num.clamp(u, 0.0, f64(w - 1))
+                v = num.clamp(v, 0.0, f64(h - 1))
+            }
+            i = num.floor(u)
+            j = num.floor(v)
+            for b in 0..4 {
+                row = 8 + texel(j - 1.0 + f64(b), h) * w * 4
+                ky = tap(b, v - j, soft) * cover
+                for a in 0..4 {
+                    k = tap(a, u - i, soft) * ky
+                    from = row + texel(i - 1.0 + f64(a), w) * 4
+                    for l in 0..4 { line[o + l] = floatBits(fromBits(line[o + l]) + fromBits(p[from + l]) * k) }
+                }
+            }
+        }
+    }
+}
+
+// One row of a Free map: the edges slowly and what lies between them fast.
+fn turnedRow(p: u64[], g: shape.Affine, y: u64, r: Run, soft: bool, edge: f64, mut line: u64[]) {
+    low = num.max(1.001, 0.5 / edge - 0.499)
+    high = num.max(2.001, 0.5 / edge - 0.499)
+    f = runOf(g, y, r.hi, low, f64(p[0] - 1) - high, low, f64(p[1] - 1) - high)
+    lo = f.lo
+    hi = f.hi
+    if lo < r.lo { lo = r.lo }
+    if hi > r.hi { hi = r.hi }
+    if lo >= hi {
+        edgeRow(p, g, y, r.lo, r.hi, 0, soft, edge, mut line)
+        return
+    }
+    edgeRow(p, g, y, r.lo, lo, 0, soft, edge, mut line)
+    if soft {
+        softRow(p, g, y, lo, hi, (lo - r.lo) * 4, mut line)
+    } else {
+        freeRow(p, g, y, lo, hi, (lo - r.lo) * 4, mut line)
+    }
+    edgeRow(p, g, y, hi, r.hi, (hi - r.lo) * 4, soft, edge, mut line)
+}
+
+// The pixels of row y that the area can reach, or an empty run.
+fn reached(g: shape.Affine, y: u64, width: u64, p: u64[], a: Area) -> Run {
+    return runOf(g, y, width, num.max(f64(a.x0) - 2.0, -0.5), num.min(f64(a.x1) + 1.0, f64(p[0]) - 0.5),
+        num.max(f64(a.y0) - 2.0, -0.5), num.min(f64(a.y1) + 1.0, f64(p[1]) - 0.5))
+}
+
+fn layRows(mut c: u64[], p: u64[], m: shape.Affine, look: Look, soft: bool, mask: u64[], luma: bool, invert: bool) {
+    area = touched(p)
+    if area.x0 >= area.x1 { return }
+    fade = num.clamp01(look.opacity)
+    g = inverse(c, p, m)
+    way = route(g)
+    w = c[0]
+    masked = mask.len > 0
+    normal = false
+    match look.blend {
+        Normal { normal = true }
+        Multiply, Screen, Overlay, Add, Difference, SoftLight, Darken, Lighten { normal = false }
+    }
+    lanes = 3
+    if c[4] == 4 { lanes = 4 }
+    if way == Route.Exact {
+        // Whole pixels: target x is texel x - dx.
+        dx = -i64(num.round(g.e + 0.5))
+        dy = -i64(num.round(g.f + 0.5))
+        x0 = held64(i64(area.x0) + dx, w)
+        x1 = held64(i64(area.x1) + dx, w)
+        y0 = held64(i64(area.y0) + dy, c[1])
+        y1 = held64(i64(area.y1) + dy, c[1])
+        if x0 >= x1 { return }
+        n = x1 - x0
+        line = array(n * 4)
+        for y in y0..y1 {
+            from = 8 + (u64(i64(y) - dy) * p[0] + u64(i64(x0) - dx)) * 4
+            to = 8 + (y * w + x0) * lanes
+            if normal && !masked {
+                if lanes == 3 { overCanvas(mut c, to, p, from, n, fade) } else { overPlate(mut c, to, p, from, n, fade) }
+            } else {
+                copyRow(mut line, 0, p, from, n * 4)
+                inkRow(mut line, n, fade, normal)
+                if masked { maskRow(mut line, mask, 8 + (y * w + x0) * 2, n, luma, invert) }
+                blendRow(mut c, to, lanes, line, n, look.blend)
+            }
+        }
+        return
+    }
+    edge = minScale(m) * perPoint(c) / perPoint(p)
+    rows = rowsOf(c, p, m, area)
+    line = array(w * 4)
+    row = array(p[0] * 4)
+    grid = way == Route.Grid
+    run = Run(0, w)
+    low = 0
+    count = 0
+    if grid {
+        // Every row of an upright map covers the same columns.
+        run = reachedColumns(g, w, p, area)
+        if run.lo >= run.hi { return }
+    }
+    tab = columns(g, p[0], run, soft, edge)
+    if grid {
+        span = tapsOf(tab)
+        low = span.lo
+        count = span.hi - span.lo
+    }
+    for y in rows.lo..rows.hi {
+        r = run
+        if !grid { r = reached(g, y, w, p, area) }
+        if r.lo < r.hi {
+            n = r.hi - r.lo
+            if grid {
+                gridRow(p, g, y, r, soft, edge, tab, low, count, mut row, mut line)
+            } else {
+                turnedRow(p, g, y, r, soft, edge, mut line)
+            }
+            to = 8 + (y * w + r.lo) * lanes
+            if normal && !masked {
+                if lanes == 3 { overCanvas(mut c, to, line, 0, n, fade) } else { overPlate(mut c, to, line, 0, n, fade) }
+            } else {
+                inkRow(mut line, n, fade, normal)
+                if masked { maskRow(mut line, mask, 8 + (y * w + r.lo) * 2, n, luma, invert) }
+                blendRow(mut c, to, lanes, line, n, look.blend)
+            }
+        }
+    }
+}
+
+fn held64(x: i64, most: u64) -> u64 {
+    if x < 0 { return 0 }
+    if u64(x) > most { return most }
+    return u64(x)
+}
+
+fn reachedColumns(g: shape.Affine, width: u64, p: u64[], a: Area) -> Run {
+    s = within(Span(0.0, f64(width) - 1.0), g.a, g.a * 0.5 + g.e, num.max(f64(a.x0) - 2.0, -0.5),
+        num.min(f64(a.x1) + 1.0, f64(p[0]) - 0.5))
+    if !(s.lo <= s.hi) { return Run(0, 0) }
+    return Run(u64(num.ceil(s.lo)), u64(num.floor(s.hi)) + 1)
+}
+
+// The words of a row that a table of columns reads.
+fn tapsOf(tab: u64[]) -> Run {
+    lo = NONE
+    hi = 0
+    for i in 0..tab.len / 9 {
+        for k in 0..4 {
+            at = tab[i * 9 + k]
+            if at < lo { lo = at }
+            if at + 4 > hi { hi = at + 4 }
+        }
+    }
+    return Run(lo, hi)
+}
+
+// Alpha and light of a plate, clamped and faded, into a matte.
+fn coverage(mut o: u64[], p: u64[], m: shape.Affine, fade: f64, soft: bool) {
+    area = touched(p)
+    if area.x0 >= area.x1 { return }
+    g = inverse(o, p, m)
+    edge = minScale(m) * perPoint(o) / perPoint(p)
+    w = o[0]
+    rows = rowsOf(o, p, m, area)
+    line = array(w * 4)
+    for y in rows.lo..rows.hi {
+        r = reached(g, y, w, p, area)
+        if r.lo < r.hi {
+            turnedRow(p, g, y, r, soft, edge, mut line)
+            for x in 0..r.hi - r.lo {
+                a = num.clamp01(fromBits(line[x * 4 + 3])) * fade
+                light = num.clamp01(fromBits(line[x * 4])) * 0.2126 + num.clamp01(fromBits(line[x * 4 + 1])) * 0.7152
+                light = light + num.clamp01(fromBits(line[x * 4 + 2])) * 0.0722
+                at = 8 + (y * w + r.lo + x) * 2
+                o[at] = floatBits(a)
+                o[at + 1] = floatBits(num.min(a, light * fade))
+            }
+        }
+    }
+}
+
+// The bits of 1.0. Every double from 0 to 1 has bits up to this, and every
+// negative, larger or invalid one has bits above it.
+const ONE = 0x3ff0000000000000
+
+fn unit(x: f64) -> f64 {
+    if !(x > 0.0) { return 0.0 }
+    if x > 1.0 { return 1.0 }
+    return x
+}
+
+// Normal blending. The plate is clamped to [0, 1] and then faded.
+fn overCanvas(mut c: u64[], to: u64, a: u64[], from: u64, n: u64, fade: f64) {
+    o = to
+    i = from
+    for x in 0..n {
+        r = fromBits(a[i])
+        g = fromBits(a[i + 1])
+        b = fromBits(a[i + 2])
+        s = fromBits(a[i + 3])
+        if a[i] > ONE { r = unit(r) }
+        if a[i + 1] > ONE { g = unit(g) }
+        if a[i + 2] > ONE { b = unit(b) }
+        if a[i + 3] > ONE { s = unit(s) }
+        k = 1.0 - s * fade
+        c[o] = floatBits(fromBits(c[o]) * k + r * fade)
+        c[o + 1] = floatBits(fromBits(c[o + 1]) * k + g * fade)
+        c[o + 2] = floatBits(fromBits(c[o + 2]) * k + b * fade)
+        o = o + 3
+        i = i + 4
+    }
+}
+
+fn overPlate(mut c: u64[], to: u64, a: u64[], from: u64, n: u64, fade: f64) {
+    o = to
+    i = from
+    for x in 0..n {
+        r = fromBits(a[i])
+        g = fromBits(a[i + 1])
+        b = fromBits(a[i + 2])
+        s = fromBits(a[i + 3])
+        if a[i] > ONE { r = unit(r) }
+        if a[i + 1] > ONE { g = unit(g) }
+        if a[i + 2] > ONE { b = unit(b) }
+        if a[i + 3] > ONE { s = unit(s) }
+        k = 1.0 - s * fade
+        c[o] = floatBits(fromBits(c[o]) * k + r * fade)
+        c[o + 1] = floatBits(fromBits(c[o + 1]) * k + g * fade)
+        c[o + 2] = floatBits(fromBits(c[o + 2]) * k + b * fade)
+        c[o + 3] = floatBits(fromBits(c[o + 3]) * k + s * fade)
+        o = o + 4
+        i = i + 4
+    }
+}
+
+// Clamps and fades a line in place. A blend mode keeps light above 1.
+fn inkRow(mut line: u64[], n: u64, fade: f64, normal: bool) {
+    for i in 0..n * 4 {
+        v = fromBits(line[i])
+        if !(v > 0.0) { v = 0.0 }
+        if v > 1.0 && (normal || i % 4 == 3) { v = 1.0 }
+        line[i] = floatBits(v * fade)
+    }
+}
+
+fn maskRow(mut line: u64[], mask: u64[], at: u64, n: u64, luma: bool, invert: bool) {
+    from = at
+    if luma { from = at + 1 }
+    for x in 0..n {
+        k = fromBits(mask[from + x * 2])
+        if invert { k = 1.0 - k }
+        for l in x * 4..x * 4 + 4 { line[l] = floatBits(fromBits(line[l]) * k) }
+    }
+}
+
+// Only the overlap of source s and backdrop d is blended:
+//     s (1 - da) + d (1 - sa) + sa da B(d / da, s / sa)
+// The alphas are factored out where the mode allows, which keeps light above 1.
+fn blendRow(mut c: u64[], to: u64, lanes: u64, line: u64[], n: u64, blend: Blend) {
+    match blend {
+        Normal { overRow(mut c, to, lanes, line, n) }
+        Multiply { productRow(mut c, to, lanes, line, n) }
+        Screen { curveRow(mut c, to, lanes, line, n, 2) }
+        Overlay { curveRow(mut c, to, lanes, line, n, 3) }
+        Add { sumRow(mut c, to, lanes, line, n) }
+        Difference { pickRow(mut c, to, lanes, line, n, 5) }
+        SoftLight { curveRow(mut c, to, lanes, line, n, 6) }
+        Darken { pickRow(mut c, to, lanes, line, n, 7) }
+        Lighten { pickRow(mut c, to, lanes, line, n, 8) }
+    }
+}
+
+fn overRow(mut c: u64[], to: u64, lanes: u64, line: u64[], n: u64) {
+    for x in 0..n {
+        k = 1.0 - fromBits(line[x * 4 + 3])
+        o = to + x * lanes
+        for l in 0..lanes { c[o + l] = floatBits(fromBits(line[x * 4 + l]) + fromBits(c[o + l]) * k) }
+    }
+}
+
+fn sumRow(mut c: u64[], to: u64, lanes: u64, line: u64[], n: u64) {
+    for x in 0..n {
+        sa = fromBits(line[x * 4 + 3])
+        o = to + x * lanes
+        if sa > 0.0 {
+            for l in 0..3 { c[o + l] = floatBits(fromBits(c[o + l]) + fromBits(line[x * 4 + l])) }
+            if lanes == 4 { c[o + 3] = floatBits(sa + fromBits(c[o + 3]) * (1.0 - sa)) }
+        }
+    }
+}
+
+fn productRow(mut c: u64[], to: u64, lanes: u64, line: u64[], n: u64) {
+    for x in 0..n {
+        sa = fromBits(line[x * 4 + 3])
+        o = to + x * lanes
+        if sa > 0.0 {
+            da = 1.0
+            if lanes == 4 {
+                da = fromBits(c[o + 3])
+                c[o + 3] = floatBits(sa + da * (1.0 - sa))
+            }
+            for l in 0..3 {
+                s = fromBits(line[x * 4 + l])
+                d = fromBits(c[o + l])
+                c[o + l] = floatBits(s * (1.0 - da) + d * (1.0 - sa) + s * d)
+            }
+        }
+    }
+}
+
+// Difference 5, darken 7 and lighten 8.
+fn pickRow(mut c: u64[], to: u64, lanes: u64, line: u64[], n: u64, mode: u64) {
+    for x in 0..n {
+        sa = fromBits(line[x * 4 + 3])
+        o = to + x * lanes
+        if sa > 0.0 {
+            da = 1.0
+            if lanes == 4 {
+                da = fromBits(c[o + 3])
+                c[o + 3] = floatBits(sa + da * (1.0 - sa))
+            }
+            for l in 0..3 {
+                s = fromBits(line[x * 4 + l])
+                d = fromBits(c[o + l])
+                p = s * da
+                q = d * sa
+                v = p
+                if mode == 5 {
+                    v = q - p
+                    if v < 0.0 { v = p - q }
+                }
+                if mode == 7 && q < p { v = q }
+                if mode == 8 && q > p { v = q }
+                c[o + l] = floatBits(s * (1.0 - da) + d * (1.0 - sa) + v)
+            }
+        }
+    }
+}
+
+// Screen 2, overlay 3 and soft light 6, whose curves need straight colours in [0, 1].
+fn curveRow(mut c: u64[], to: u64, lanes: u64, line: u64[], n: u64, mode: u64) {
+    for x in 0..n {
+        sa = fromBits(line[x * 4 + 3])
+        o = to + x * lanes
+        if sa > 0.0 {
+            da = 1.0
+            if lanes == 4 {
+                da = fromBits(c[o + 3])
+                c[o + 3] = floatBits(sa + da * (1.0 - sa))
+            }
+            if da > 0.0 {
+                up = 1.0 / sa
+                down = 1.0 / da
+                for l in 0..3 {
+                    s = fromBits(line[x * 4 + l])
+                    d = fromBits(c[o + l])
+                    i = s * up
+                    b = d * down
+                    if i > 1.0 { i = 1.0 }
+                    if b > 1.0 { b = 1.0 }
+                    if !(b > 0.0) { b = 0.0 }
+                    v = b + i - b * i
+                    if mode == 3 {
+                        if b <= 0.5 { v = 2.0 * b * i } else { v = 1.0 - 2.0 * (1.0 - b) * (1.0 - i) }
+                    }
+                    if mode == 6 {
+                        if i <= 0.5 {
+                            v = b - (1.0 - 2.0 * i) * b * (1.0 - b)
+                        } else {
+                            curve = sqrt(b)
+                            if b <= 0.25 { curve = ((16.0 * b - 12.0) * b + 4.0) * b }
+                            v = b + (2.0 * i - 1.0) * (curve - b)
+                        }
+                    }
+                    c[o + l] = floatBits(s * (1.0 - da) + d * (1.0 - sa) + sa * da * v)
+                }
+            } else {
+                for l in 0..3 { c[o + l] = line[x * 4 + l] }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Lens cards
+// stage/layer/lens_cards.blood, src/mac/lens_cards_mac.m and
+// src/mac/shaders/lens_cards_msl_cards.metal.inc
+
+// Pictures of screens that stand in space in front of a lens with a wide aperture. All
+// lengths of a pose are in pixels of a 1080-line frame, whatever the size of the film.
+//
+//     screen = layer.fromTexture(picture.load("screen.png", picture.Use.Photo))
+//     none = array(8)
+//     photo = layer.develop(screen, none, layer.wholeCard(), 0.0)
+//     soft = layer.pupils(photo)
+//     pose = layer.cardAt(960.0, 540.0, 1.2, 0.5)
+//     layer.photograph(mut c, photo, soft, layer.cardLens(), pose, 1.0, 1.0)?
+//
+// `develop` and `pupils` take the time and do not depend on the pose. Keep their results
+// for as long as the picture stays.
+
+// `aperture * |1 / z - 1 / focus|` is the radius of a point that is out of focus.
+// `fringe` is how much larger that is in red than in green, and smaller in blue.
+struct CardLens {
+    focal: f64
+    focus: f64
+    aperture: f64
+    fringe: f64
+}
+
+fn cardLens() -> CardLens { return CardLens(1700.0, 1.0, 58.0, 0.012) }
+
+// Where a card stands. (x, y) is where its pin shows up, and a pixel of the picture spans
+// `scale / z` there. The angles are degrees. `swing` turns the plane of focus with the
+// card: at 1 the whole tilted card is sharp when its pin is.
+struct CardPose {
+    x: f64
+    y: f64
+    z: f64
+    scale: f64
+    yaw: f64
+    pitch: f64
+    roll: f64
+    swing: f64
+}
+
+fn cardAt(x: f64, y: f64, z: f64, scale: f64) -> CardPose { return CardPose(x, y, z, scale, 0.0, 0.0, 0.0, 0.0) }
+
+// The part of the picture to keep, in its pixels: a rounded rectangle around the pin, or
+// everything with a width of 0. A pin below zero is the middle. `bevel` runs light along
+// the cut edge and `shadow` darkens what lies behind. Only the picture is cut, not the
+// lights over it.
+struct CardCut {
+    pinX: f64
+    pinY: f64
+    width: f64
+    height: f64
+    radius: f64
+    bevel: f64
+    shadow: f64
+    alpha: f64
+}
+
+fn wholeCard() -> CardCut { return CardCut(-1.0, -1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0) }
+
+// A texture (ARCHITECTURE.md) as a plate with one point a pixel.
+fn fromTexture(t: u64[]) -> u64[] {
+    n = t[2]
+    if n < 1 || n > 4 { fail("layer.fromTexture needs 1 to 4 channels") }
+    p = make(t[0], t[1], f64(t[0]), f64(t[1]))
+    for i in 0..t[0] * t[1] {
+        a = 1.0
+        if n == 2 || n == 4 { a = num.clamp01(fromBits(t[8 + i * n + n - 1])) }
+        for l in 0..3 {
+            from = 8 + i * n
+            if n > 2 { from = from + l }
+            v = fromBits(t[from])
+            if t[3] == 1 { v = color.decode(v) }
+            p[8 + i * 4 + l] = floatBits(v * a)
+        }
+        p[8 + i * 4 + 3] = floatBits(a)
+    }
+    return move p
+}
+
+// Empty pixels around a developed picture, so that it can spread out of focus.
+const GUTTER = 160
+const SHARP = 7
+const SOFT = 6
+// A pyramid has 16 words of header: 0 width, 1 height, 2 levels, 3 and 4 the size of the
+// picture, 5 and 6 its pin, 7 zero, and from 8 on where each level starts.
+const LEVELS = 8
+
+fn pyramid(wide: u64, tall: u64, levels: u64) -> u64[] {
+    total = 16
+    for i in 0..levels { total = total + (wide >> i) * (tall >> i) * 4 }
+    t = array(total)
+    t[0] = wide
+    t[1] = tall
+    t[2] = levels
+    at = 16
+    for i in 0..levels {
+        t[LEVELS + i] = at
+        at = at + (wide >> i) * (tall >> i) * 4
+    }
+    return move t
+}
+
+// The light of a photographed display, with more energy in its brightest parts.
+fn screenLight(x: f64) -> f64 { return 0.0046 + x * (0.85 + 2.25 * x * x) }
+
+fn edgeDistance(x: f64, y: f64, halfW: f64, halfH: f64, radius: f64) -> f64 {
+    dx = num.abs(x) - halfW + radius
+    dy = num.abs(y) - halfH + radius
+    ox = num.max(dx, 0.0)
+    oy = num.max(dy, 0.0)
+    return sqrt(ox * ox + oy * oy) + num.min(0.0, num.max(dx, dy)) - radius
+}
+
+// Adds a pass of light, smoke or a cursor to `lights`, a clear plate as large as the
+// picture. The passes were made over black, so their faint parts stay faint.
+fn addLight(mut lights: u64[], pass: u64[], radiance: f64) {
+    checkPlate(lights)
+    checkPlate(pass)
+    if lights[0] != pass[0] || lights[1] != pass[1] { fail("lens card alpha passes must match the plate dimensions") }
+    if !(radiance > 0.0) { return }
+    for i in 0..pass[0] * pass[1] {
+        at = 8 + i * 4
+        a = fromBits(pass[at + 3])
+        if a > 0.0 {
+            low = 0.85 * (0.052 + 0.948 * a)
+            for l in at..at + 3 {
+                x = fromBits(pass[l]) / a
+                light = 0.0046 + x * (low + 2.25 * x * x * a * a * a)
+                lights[l] = floatBits(fromBits(lights[l]) * (1.0 - a) + light * radiance * a)
+            }
+            lights[at + 3] = floatBits(fromBits(lights[at + 3]) * (1.0 - a) + a)
+        }
+    }
+}
+
+// Turns the picture on a plate into light and makes smaller copies of it. `lights` is a
+// plate from `addLight` or empty. They fade out over `feather` pixels at the border.
+fn develop(p: u64[], lights: u64[], cut: CardCut, feather: f64) -> u64[] {
+    checkPlate(p)
+    w = p[0]
+    h = p[1]
+    lit = lights.len > 8
+    if lit && (lights[0] != w || lights[1] != h) { fail("lens card alpha passes must match the plate dimensions") }
+    pinX = cut.pinX
+    if pinX < 0.0 { pinX = 0.5 * f64(w) }
+    pinY = cut.pinY
+    if pinY < 0.0 { pinY = 0.5 * f64(h) }
+    t = pyramid((w + 2 * GUTTER + 127) / 128 * 128, (h + 2 * GUTTER + 127) / 128 * 128, SHARP)
+    t[3] = w
+    t[4] = h
+    t[5] = floatBits(pinX + f64(GUTTER))
+    t[6] = floatBits(pinY + f64(GUTTER))
+    matted = cut.width > 0.0 && cut.height > 0.0
+    halfW = cut.width * 0.5
+    halfH = cut.height * 0.5
+    for y in 0..h {
+        for x in 0..w {
+            from = 8 + (y * w + x) * 4
+            to = 16 + ((y + GUTTER) * t[0] + x + GUTTER) * 4
+            a = fromBits(p[from + 3])
+            m = a * cut.alpha
+            rim = 0.0
+            key = 0.0
+            behind = 0.0
+            if matted {
+                lx = f64(x) + 0.5 - pinX
+                ly = f64(y) + 0.5 - pinY
+                away = edgeDistance(lx, ly, halfW, halfH, cut.radius)
+                m = m * num.clamp01(0.5 - away)
+                key = num.clamp01(0.5 - (lx / halfW * 0.21 + ly / halfH * 0.32))
+                rim = color.exp2(num.abs(away + 0.57) * -1.72) * cut.bevel * (0.15 + 0.85 * key)
+                far = num.max(0.0, edgeDistance(lx - 1.0, ly - 27.0, halfW, halfH, cut.radius))
+                behind = cut.shadow * num.exp(0.0 - far * (0.018 + 0.000094 * far))
+            }
+            r = 0.0
+            g = 0.0
+            b = 0.0
+            if a > 0.0 {
+                r = (screenLight(fromBits(p[from]) / a) + rim * (0.85 - 0.05 * key)) * m
+                g = (screenLight(fromBits(p[from + 1]) / a) + rim * (0.83 + 0.17 * key)) * m
+                b = (screenLight(fromBits(p[from + 2]) / a) + rim * (1.0 - 0.04 * key)) * m
+            }
+            cover = m + behind * (1.0 - m)
+            if lit && lights[from + 3] != 0 {
+                k = 1.0
+                if feather > 0.0 {
+                    near = num.min(num.min(f64(x), f64(w - 1 - x)), num.min(f64(y), f64(h - 1 - y))) + 0.5
+                    k = num.clamp01(near / feather)
+                    k = k * k * (3.0 - 2.0 * k)
+                }
+                keep = 1.0 - fromBits(lights[from + 3]) * k
+                r = r * keep + fromBits(lights[from]) * k
+                g = g * keep + fromBits(lights[from + 1]) * k
+                b = b * keep + fromBits(lights[from + 2]) * k
+                cover = cover * keep + fromBits(lights[from + 3]) * k
+            }
+            t[to] = floatBits(r)
+            t[to + 1] = floatBits(g)
+            t[to + 2] = floatBits(b)
+            t[to + 3] = floatBits(cover)
+        }
+    }
+    for i in 1..SHARP { reduce(mut t, i) }
+    return move t
+}
+
+// The next smaller copy: a low-pass of 5 bilinear samples 1.35 texels apart, which read 12
+// texels in 4 rows.
+fn reduce(mut t: u64[], level: u64) {
+    wide = t[0] >> level
+    tall = t[1] >> level
+    n = wide * 2 * 4
+    from = t[LEVELS + level - 1]
+    to = t[LEVELS + level]
+    inner = array(n)
+    outer = array(n)
+    for y in 0..tall {
+        at = from + y * 2 * n
+        putRow(mut inner, 0, t, at, n, 1.0)
+        addRow(mut inner, 0, t, at + n, n, 1.0)
+        for i in 0..n { outer[i] = 0 }
+        if y > 0 { addRow(mut outer, 0, t, at - n, n, 0.0255) }
+        if y + 1 < tall { addRow(mut outer, 0, t, at + 2 * n, n, 0.0255) }
+        for i in 0..wide * 4 {
+            a = i / 4 * 8 + i % 4
+            sum = (fromBits(inner[a]) + fromBits(inner[a + 4])) * 0.199 + fromBits(outer[a]) + fromBits(outer[a + 4])
+            if i >= 4 { sum = sum + fromBits(inner[a - 4]) * 0.0255 }
+            if i + 4 < wide * 4 { sum = sum + fromBits(inner[a + 8]) * 0.0255 }
+            t[to + y * wide * 4 + i] = floatBits(sum)
+        }
+    }
+}
+
+// The weights of a round pupil of `r` texels on the texels around a point, 2 r + 3 on a
+// side from -r on. It adds up horizontal chords and reads two texels with every sample.
+// `shifted` is for an image as large as its source, where the samples lie between texels.
+fn pupilWeights(r: u64, shifted: bool) -> u64[] {
+    side = 2 * r + 3
+    k = array(side * side)
+    total = 0.0
+    shift = 0.0
+    if shifted { shift = 0.5 }
+    reach = f64(r)
+    for row in 0..2 * r {
+        chord = array(2 * r)
+        for i in 0..32 {
+            v = f64(row) - reach + (f64(i) + 0.5) / 32.0
+            half = sqrt(reach * reach - v * v)
+            for x in 0..2 * r {
+                left = f64(x) - reach
+                long = num.max(0.0, num.min(left + 1.0, half) - num.max(left, 0.0 - half))
+                chord[x] = floatBits(fromBits(chord[x]) + long)
+            }
+        }
+        for pair in 0..r {
+            a = fromBits(chord[pair * 2])
+            b = fromBits(chord[pair * 2 + 1])
+            weight = a + b
+            if weight > 0.0 {
+                x = f64(pair * 2) + b / weight + shift
+                y = f64(row) + shift
+                total = total + weight
+                for j in 0..4 {
+                    column = u64(x) + j % 2
+                    line = u64(y) + j / 2
+                    share = (1.0 - num.abs(x - f64(column))) * (1.0 - num.abs(y - f64(line)))
+                    if share > 0.0 { k[line * side + column] = floatBits(fromBits(k[line * side + column]) + weight * share) }
+                }
+            }
+        }
+    }
+    for i in 0..k.len { k[i] = floatBits(fromBits(k[i]) / total) }
+    return move k
+}
+
+// The same photo seen through a round pupil of 4, 8, 16 ... 128 texels. Each one comes
+// from a sharp copy, so the discs stay discs.
+fn pupils(photo: u64[]) -> u64[] {
+    t = pyramid(photo[0], photo[1], SOFT)
+    for i in 3..7 { t[i] = photo[i] }
+    near = pupilWeights(4, true)
+    far = pupilWeights(8, false)
+    openUp(mut t, photo, 0, near, 4)
+    for i in 1..SOFT { openUp(mut t, photo, i, far, 8) }
+    return move t
+}
+
+fn openUp(mut t: u64[], photo: u64[], level: u64, k: u64[], r: u64) {
+    side = 2 * r + 3
+    wide = t[0] >> level
+    tall = t[1] >> level
+    source = level
+    step = 1
+    if level > 0 {
+        source = level - 1
+        step = 2
+    }
+    n = t[0] >> source
+    rows = t[1] >> source
+    // Only what lies within the pupil's reach of the picture.
+    gutter = GUTTER >> level
+    x0 = gutter - fewer(gutter, 8)
+    y0 = x0
+    x1 = fewer(wide, ((GUTTER + t[3]) >> level) + 9)
+    y1 = fewer(tall, ((GUTTER + t[4]) >> level) + 9)
+    count = x1 - x0
+    line = array(count * 4)
+    // A row of the source with room for the pupil on both sides.
+    long = (n + 2 * side) * 4
+    padded = array(long)
+    for y in y0..y1 {
+        for i in 0..line.len { line[i] = 0 }
+        for j in 0..side {
+            row = i64(y * step + step - 1 + j) - i64(r)
+            if row >= 0 && row < i64(rows) {
+                putRow(mut padded, side * 4, photo, photo[LEVELS + source] + u64(row) * n * 4, n * 4, 1.0)
+                for i in 0..side {
+                    if k[j * side + i] != 0 { spread(mut line, padded, (x0 * step + step - 1 + i + side - r) * 4, step * 4, count, fromBits(k[j * side + i])) }
+                }
+            }
+        }
+        to = t[LEVELS + level] + (y * wide + x0) * 4
+        for i in 0..line.len { t[to + i] = line[i] }
+    }
+}
+
+fn fewer(a: u64, b: u64) -> u64 {
+    if a < b { return a }
+    return b
+}
+
+fn spread(mut out: u64[], a: u64[], from: u64, step: u64, n: u64, f: f64) {
+    at = from
+    for i in 0..n {
+        to = i * 4
+        out[to] = floatBits(fromBits(out[to]) + fromBits(a[at]) * f)
+        out[to + 1] = floatBits(fromBits(out[to + 1]) + fromBits(a[at + 1]) * f)
+        out[to + 2] = floatBits(fromBits(out[to + 2]) + fromBits(a[at + 2]) * f)
+        out[to + 3] = floatBits(fromBits(out[to + 3]) + fromBits(a[at + 3]) * f)
+        at = at + step
+    }
+}
+
+// Adds a bilinear sample of one level times k. (x, y) is in texels of the largest level.
+fn sampleLevel(mut out: u64[], t: u64[], level: u64, x: f64, y: f64, k: f64) {
+    wide = t[0] >> level
+    tall = t[1] >> level
+    size = f64(1 << level)
+    // One texel to the right and down, so the numbers stay positive.
+    u = x / size + 0.5
+    v = y / size + 0.5
+    if !(u > 0.0 && v > 0.0) || u >= f64(wide + 1) || v >= f64(tall + 1) { return }
+    i = u64(u)
+    j = u64(v)
+    fx = u - f64(i)
+    fy = v - f64(j)
+    if i >= 1 && j >= 1 && i < wide && j < tall {
+        at = t[LEVELS + level] + ((j - 1) * wide + i - 1) * 4
+        below = at + wide * 4
+        k3 = k * fx * fy
+        k2 = k * fy - k3
+        k1 = k * fx - k3
+        k0 = k - k1 - k * fy
+        out[0] = floatBits(fromBits(out[0]) + fromBits(t[at]) * k0 + fromBits(t[at + 4]) * k1 + fromBits(t[below]) * k2 + fromBits(t[below + 4]) * k3)
+        out[1] = floatBits(fromBits(out[1]) + fromBits(t[at + 1]) * k0 + fromBits(t[at + 5]) * k1 + fromBits(t[below + 1]) * k2 + fromBits(t[below + 5]) * k3)
+        out[2] = floatBits(fromBits(out[2]) + fromBits(t[at + 2]) * k0 + fromBits(t[at + 6]) * k1 + fromBits(t[below + 2]) * k2 + fromBits(t[below + 6]) * k3)
+        out[3] = floatBits(fromBits(out[3]) + fromBits(t[at + 3]) * k0 + fromBits(t[at + 7]) * k1 + fromBits(t[below + 3]) * k2 + fromBits(t[below + 7]) * k3)
+        return
+    }
+    for n in 0..4 {
+        column = i + n % 2
+        row = j + n / 2
+        if column >= 1 && column <= wide && row >= 1 && row <= tall {
+            f = k * fx
+            if n % 2 == 0 { f = k * (1.0 - fx) }
+            if n < 2 { f = f * (1.0 - fy) } else { f = f * fy }
+            at = t[LEVELS + level] + ((row - 1) * wide + column - 1) * 4
+            for l in 0..4 { out[l] = floatBits(fromBits(out[l]) + fromBits(t[at + l]) * f) }
+        }
+    }
+}
+
+fn sampleBetween(mut out: u64[], t: u64[], lod: f64, x: f64, y: f64, k: f64) {
+    deep = num.clamp(lod, 0.0, f64(t[2] - 1))
+    level = u64(deep)
+    f = deep - f64(level)
+    sampleLevel(mut out, t, level, x, y, k * (1.0 - f))
+    if f > 0.0 { sampleLevel(mut out, t, level + 1, x, y, k * f) }
+}
+
+// Up to 16 samples along the longer side of the area that one film pixel sees.
+fn sampleArea(mut out: u64[], t: u64[], x: f64, y: f64, ax: f64, ay: f64, bx: f64, by: f64) {
+    a = sqrt(ax * ax + ay * ay)
+    b = sqrt(bx * bx + by * by)
+    long = a
+    short = b
+    dx = ax
+    dy = ay
+    if b > a {
+        long = b
+        short = a
+        dx = bx
+        dy = by
+    }
+    if long <= 1.0 {
+        sampleLevel(mut out, t, 0, x, y, 1.0)
+        return
+    }
+    n = 16
+    if long < short * 16.0 { n = u64(num.ceil(long / short)) }
+    lod = num.log2(long / f64(n))
+    for i in 0..n {
+        u = f64(i + 1) / f64(n + 1) - 0.5
+        sampleBetween(mut out, t, lod, x + dx * u, y + dy * u, 1.0 / f64(n))
+    }
+}
+
+// Puts a developed card onto the film, a canvas or a plate. `soft` comes from `pupils` and
+// may be empty for a card that is always in focus. Place cards from back to front.
+fn photograph(mut c: u64[], photo: u64[], soft: u64[], lens: CardLens, pose: CardPose, alpha: f64, exposure: f64) -> Result {
+    if !color.finite(lens.focal + lens.focus + lens.aperture + lens.fringe + alpha + exposure) || !color.finite(pose.x + pose.y + pose.z + pose.scale + pose.yaw + pose.pitch + pose.roll + pose.swing) {
+        return failure("non-finite card lens or transform")
+    }
+    if lens.focal <= 0.0 || lens.focus <= 0.0 || lens.aperture < 0.0 || lens.fringe < 0.0 || lens.fringe >= 1.0 {
+        return failure("invalid focus, focal length or aperture")
+    }
+    if pose.z <= 0.0 || pose.scale <= 0.0 { return failure("invalid lens card depth or scale") }
+    m = homography(lens, pose)
+    if m[0] == 0 { return failure("singular card projection") }
+    opacity = num.clamp01(alpha)
+    if opacity == 0.0 { return success("") }
+    width = f64(c[0])
+    height = f64(c[1])
+    // Film pixels to lines of the 1080-line frame.
+    unit = 1080.0 / height
+    for i in 1..4 {
+        m[i + 6] = floatBits(fromBits(m[i + 6]) + (0.5 - width * 0.5) * unit * fromBits(m[i]) + (0.5 - height * 0.5) * unit * fromBits(m[i + 3]))
+        m[i] = floatBits(fromBits(m[i]) * unit)
+        m[i + 3] = floatBits(fromBits(m[i + 3]) * unit)
+    }
+    m[10] = floatBits(1.0 / pose.z)
+    m[11] = floatBits(num.clamp01(pose.swing))
+    m[12] = floatBits(1.0 / lens.focus)
+    m[13] = floatBits(lens.aperture / unit)
+    m[14] = floatBits(num.log2(1.0 + lens.fringe))
+    m[15] = floatBits(num.log2(1.0 - lens.fringe))
+    m[16] = floatBits(opacity)
+    m[17] = floatBits(exposure)
+    m[18] = floatBits(lens.fringe)
+    a = cardArea(c, photo, lens, pose)
+    if soft.len > 16 { exposeRows(mut c, photo, soft, m, a) } else { exposeRows(mut c, photo, photo, m, a) }
+    return success("")
+}
+
+// The way from the frame back to the card. Word 0 is 1, or 0 when the card is seen from its
+// edge. Then come the three columns of the matrix, with x and y measured from the middle.
+fn homography(lens: CardLens, pose: CardPose) -> u64[] {
+    m = array(20)
+    k = forward(lens, pose)
+    ax = fromBits(k[0])
+    ay = fromBits(k[1])
+    az = fromBits(k[2])
+    bx = fromBits(k[3])
+    by = fromBits(k[4])
+    bz = fromBits(k[5])
+    cx = fromBits(k[6])
+    cy = fromBits(k[7])
+    cz = fromBits(k[8])
+    det = ax * (by * cz - bz * cy) + ay * (bz * cx - bx * cz) + az * (bx * cy - by * cx)
+    if num.abs(det) < 1.0e-7 { return move m }
+    m[0] = 1
+    m[1] = floatBits((by * cz - bz * cy) / det)
+    m[2] = floatBits((cy * az - cz * ay) / det)
+    m[3] = floatBits((ay * bz - az * by) / det)
+    m[4] = floatBits((bz * cx - bx * cz) / det)
+    m[5] = floatBits((cz * ax - cx * az) / det)
+    m[6] = floatBits((az * bx - ax * bz) / det)
+    m[7] = floatBits((bx * cy - by * cx) / det)
+    m[8] = floatBits((cx * ay - cy * ax) / det)
+    m[9] = floatBits((ax * by - ay * bx) / det)
+    return move m
+}
+
+// Card pixels from the pin to the frame, column by column. The third row is the depth.
+fn forward(lens: CardLens, pose: CardPose) -> u64[] {
+    turn = num.pi() / 180.0
+    sy = num.sin(pose.yaw * turn)
+    cy = num.cos(pose.yaw * turn)
+    sp = num.sin(pose.pitch * turn)
+    cp = num.cos(pose.pitch * turn)
+    sr = num.sin(pose.roll * turn)
+    cr = num.cos(pose.roll * turn)
+    k = array(9)
+    k[0] = floatBits(cy * cr * pose.scale)
+    k[1] = floatBits(cy * sr * pose.scale)
+    k[2] = floatBits(0.0 - sy / lens.focal * pose.scale)
+    k[3] = floatBits((sy * sp * cr - cp * sr) * pose.scale)
+    k[4] = floatBits((sy * sp * sr + cp * cr) * pose.scale)
+    k[5] = floatBits(cy * sp / lens.focal * pose.scale)
+    k[6] = floatBits((pose.x - 960.0) * pose.z)
+    k[7] = floatBits((pose.y - 540.0) * pose.z)
+    k[8] = floatBits(pose.z)
+    return move k
+}
+
+// The film pixels a card with its gutter can reach. All of them when a corner lies behind
+// the lens.
+fn cardArea(c: u64[], photo: u64[], lens: CardLens, pose: CardPose) -> Area {
+    k = forward(lens, pose)
+    unit = 1080.0 / f64(c[1])
+    x0 = 1.0e300
+    y0 = 1.0e300
+    x1 = -1.0e300
+    y1 = -1.0e300
+    for i in 0..4 {
+        qx = f64(i % 2) * f64(photo[0]) - fromBits(photo[5])
+        qy = f64(i / 2) * f64(photo[1]) - fromBits(photo[6])
+        z = qx * fromBits(k[2]) + qy * fromBits(k[5]) + fromBits(k[8])
+        if z <= 1.0e-6 { return Area(0, 0, c[0], c[1]) }
+        x = (qx * fromBits(k[0]) + qy * fromBits(k[3]) + fromBits(k[6])) / z / unit + f64(c[0]) * 0.5
+        y = (qx * fromBits(k[1]) + qy * fromBits(k[4]) + fromBits(k[7])) / z / unit + f64(c[1]) * 0.5
+        x0 = num.min(x0, x)
+        y0 = num.min(y0, y)
+        x1 = num.max(x1, x)
+        y1 = num.max(y1, y)
+    }
+    w = f64(c[0])
+    h = f64(c[1])
+    return Area(u64(num.clamp(x0, 0.0, w)), u64(num.clamp(y0, 0.0, h)), u64(num.ceil(num.clamp(x1, 0.0, w))), u64(num.ceil(num.clamp(y1, 0.0, h))))
+}
+
+fn exposeRows(mut c: u64[], photo: u64[], soft: u64[], m: u64[], area: Area) {
+    lanes = 3
+    if c[4] == 4 { lanes = 4 }
+    pinX = fromBits(photo[5])
+    pinY = fromBits(photo[6])
+    wide = f64(photo[0])
+    tall = f64(photo[1])
+    inverseZ = fromBits(m[10])
+    swing = fromBits(m[11])
+    focus = fromBits(m[12])
+    aperture = fromBits(m[13])
+    fringe = fromBits(m[18])
+    opacity = fromBits(m[16])
+    exposure = fromBits(m[17])
+    x = array(4)
+    red = array(4)
+    blue = array(4)
+    for py in area.y0..area.y1 {
+        for px in area.x0..area.x1 {
+            hz = fromBits(m[9]) + f64(px) * fromBits(m[3]) + f64(py) * fromBits(m[6])
+            if hz > 0.0 {
+                qx = (fromBits(m[7]) + f64(px) * fromBits(m[1]) + f64(py) * fromBits(m[4])) / hz
+                qy = (fromBits(m[8]) + f64(px) * fromBits(m[2]) + f64(py) * fromBits(m[5])) / hz
+                u = qx + pinX
+                v = qy + pinY
+                if u > 0.0 && v > 0.0 && u < wide && v < tall {
+                    ax = (fromBits(m[1]) - qx * fromBits(m[3])) / hz
+                    ay = (fromBits(m[2]) - qy * fromBits(m[3])) / hz
+                    bx = (fromBits(m[4]) - qx * fromBits(m[6])) / hz
+                    by = (fromBits(m[5]) - qy * fromBits(m[6])) / hz
+                    depth = hz + (inverseZ - hz) * swing
+                    radius = num.min(128.0, num.abs(depth - focus) * aperture * sqrt(num.abs(ax * by - ay * bx)))
+                    for l in 0..4 { x[l] = 0 }
+                    seen = u > f64(GUTTER) && v > f64(GUTTER) && u < f64(GUTTER + photo[3]) && v < f64(GUTTER + photo[4])
+                    if !seen {
+                        // In the gutter, count only what can still reach the picture: a pupil
+                        // and its bilinear texels, or the area under the pixel.
+                        long = num.max(sqrt(ax * ax + ay * ay), sqrt(bx * bx + by * by))
+                        if radius < 4.0 { long = long * num.max(1.0, 1.12 * radius / num.max(0.001, sqrt(ax * ax + ay * ay))) }
+                        reach = 2.0 + 8.0 * long + 4.0 * radius * (1.0 + fringe)
+                        seen = u > f64(GUTTER) - reach && v > f64(GUTTER) - reach && u < f64(GUTTER + photo[3]) + reach && v < f64(GUTTER + photo[4]) + reach
+                    }
+                    if seen && radius < 4.0 {
+                        f = num.max(1.0, 1.12 * radius / num.max(0.001, sqrt(ax * ax + ay * ay)))
+                        sampleArea(mut x, photo, u, v, ax * f, ay * f, bx * f, by * f)
+                    }
+                    if seen && radius > 1.0 {
+                        mix = num.clamp01((radius - 1.0) / 3.0)
+                        for l in 0..4 { x[l] = floatBits(fromBits(x[l]) * (1.0 - mix)) }
+                        lod = num.log2(0.25 * num.max(4.0, radius))
+                        if fringe == 0.0 { sampleBetween(mut x, soft, lod, u, v, mix) } else {
+                            for l in 0..4 {
+                                red[l] = x[l]
+                                blue[l] = x[l]
+                            }
+                            sampleBetween(mut red, soft, lod + fromBits(m[14]), u, v, mix)
+                            sampleBetween(mut x, soft, lod, u, v, mix)
+                            sampleBetween(mut blue, soft, lod + fromBits(m[15]), u, v, mix)
+                            x[0] = red[0]
+                            x[2] = blue[2]
+                        }
+                    }
+                    a = fromBits(x[3]) * opacity
+                    if a > 0.0 {
+                        at = 8 + (py * c[0] + px) * lanes
+                        for l in 0..3 { c[at + l] = floatBits(fromBits(c[at + l]) * (1.0 - a) + fromBits(x[l]) * opacity * exposure) }
+                        if lanes == 4 { c[at + 3] = floatBits(fromBits(c[at + 3]) * (1.0 - a) + a) }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// Shows a captured frame flat on the whole film: no lens, no display light, one filter.
+// (x, y) is the middle and `width` the width of the part to show, as fractions of the
+// picture. The height follows from the film. It never enlarges and never leaves the
+// picture. `opacity` fades to black.
+fn crop(mut c: u64[], p: u64[], x: f64, y: f64, width: f64, opacity: f64) -> Result {
+    return cutFrame(mut c, p, x, y, width, 0.0, 0.0, opacity)
+}
+
+// A still on a neutral matte. `size` is its width in heights of the film and `grey` the
+// matte as an sRGB signal.
+fn inset(mut c: u64[], p: u64[], size: f64, grey: f64, opacity: f64) -> Result {
+    if !(size > 0.0) { return failure("invalid frame or crop") }
+    return cutFrame(mut c, p, 0.5, 0.5, 1.0, size, grey, opacity)
+}
+
+fn cutFrame(mut c: u64[], p: u64[], x: f64, y: f64, width: f64, size: f64, grey: f64, opacity: f64) -> Result {
+    checkPlate(p)
+    if !color.finite(x + y + width + size + grey + opacity) { return failure("non-finite exposure") }
+    if opacity < 0.0 || opacity > 1.0 || width <= 0.0 || width > 1.0 || size < 0.0 || grey < 0.0 || grey > 1.0 { return failure("invalid frame or crop") }
+    w = f64(p[0])
+    h = f64(p[1])
+    wide = f64(c[0])
+    tall = f64(c[1])
+    matted = size > 0.0
+    step = width * w / wide
+    if matted { step = w / (size * tall) }
+    if !(step >= 1.0 && step <= 16.0) { return failure("screen crop would upscale or exceed 16:1") }
+    left = x * w - 0.5 * wide * step
+    top = y * h - 0.5 * tall * step
+    if !matted && (left < -0.001 || top < -0.001 || left + wide * step > w + 0.001 || top + tall * step > h + 0.001) {
+        return failure("screen crop exceeds the capture")
+    }
+    matte = 0.0
+    if matted { matte = color.decode(grey) }
+    across = lanczos(c[0], left, step)
+    down = lanczos(c[1], top, step)
+    taps = across[0]
+    // The source rows that count, filtered along x.
+    n = c[0] * 4
+    first = held64(i64(down[1]), p[1] - 1)
+    last = held64(i64(down[1 + (c[1] - 1) * (taps + 1)]) + i64(taps), p[1] - 1)
+    rows = array((last + 1 - first) * n)
+    for row in first..last + 1 { filterRow(mut rows, (row - first) * n, p, row, across, matted, c[0]) }
+    line = array(n)
+    lanes = 3
+    if c[4] == 4 { lanes = 4 }
+    for py in 0..c[1] {
+        for i in 0..n { line[i] = 0 }
+        at = 1 + py * (taps + 1)
+        for i in 0..taps {
+            j = i64(down[at]) + i64(i)
+            row = held64(j, p[1] - 1)
+            if down[at + 1 + i] != 0 && !(matted && i64(row) != j) { addRow(mut line, 0, rows, (row - first) * n, n, fromBits(down[at + 1 + i])) }
+        }
+        for px in 0..c[0] {
+            to = 8 + (py * c[0] + px) * lanes
+            under = matte * (1.0 - fromBits(line[px * 4 + 3]) * opacity)
+            for l in 0..3 { c[to + l] = floatBits(num.clamp01(fromBits(line[px * 4 + l]) * opacity + under)) }
+            if lanes == 4 { c[to + 3] = floatBits(1.0) }
+        }
+    }
+    return success("")
+}
+
+// For each of n pixels the first texel, then the weights of a Lanczos filter with 3 lobes,
+// which add up to 1. Word 0 is the number of weights.
+fn lanczos(n: u64, origin: f64, step: f64) -> u64[] {
+    taps = u64(6.0 * step) + 2
+    t = array(1 + n * (taps + 1))
+    t[0] = taps
+    for i in 0..n {
+        at = origin + (f64(i) + 0.5) * step - 0.5
+        low = num.ceil(at - 3.0 * step)
+        word = 1 + i * (taps + 1)
+        t[word] = u64(i64(low))
+        sum = 0.0
+        for j in 0..taps {
+            d = (low + f64(j) - at) / step
+            if d <= 3.0 {
+                k = sinc(d) * sinc(d / 3.0)
+                t[word + 1 + j] = floatBits(k)
+                sum = sum + k
+            }
+        }
+        for j in 0..taps { t[word + 1 + j] = floatBits(fromBits(t[word + 1 + j]) / sum) }
+    }
+    return move t
+}
+
+fn sinc(x: f64) -> f64 {
+    t = num.pi() * x
+    if num.abs(t) < 0.0001 { return 1.0 }
+    return num.sin(t) / t
+}
+
+fn filterRow(mut out: u64[], to: u64, p: u64[], row: u64, across: u64[], matted: bool, n: u64) {
+    taps = across[0]
+    most = p[0] - 1
+    base = 8 + row * p[0] * 4
+    for x in 0..n {
+        at = 1 + x * (taps + 1)
+        r = 0.0
+        g = 0.0
+        b = 0.0
+        a = 0.0
+        for i in 0..taps {
+            j = i64(across[at]) + i64(i)
+            column = held64(j, most)
+            if !(matted && i64(column) != j) {
+                k = fromBits(across[at + 1 + i])
+                from = base + column * 4
+                r = r + fromBits(p[from]) * k
+                g = g + fromBits(p[from + 1]) * k
+                b = b + fromBits(p[from + 2]) * k
+                a = a + fromBits(p[from + 3]) * k
+            }
+        }
+        o = to + x * 4
+        out[o] = floatBits(r)
+        out[o + 1] = floatBits(g)
+        out[o + 2] = floatBits(b)
+        out[o + 3] = floatBits(a)
+    }
+}

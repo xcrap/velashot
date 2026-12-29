@@ -1,0 +1,477 @@
+import clock
+import color
+import draw
+import layer
+import motion
+import num
+import reveal
+import shape
+import typeset
+
+// Small motions between two states of a film: a kick, a breath, a handoff, light that
+// runs around a card, a strike, and words that rise. Times are nanoseconds, lengths are
+// points and opacities go from 0 to 1. The springs, the slot roll and the other arrivals
+// of a line are in `reveal`, and the ease that Bloodshot calls ease_quint_out is
+// `clock.quintOut`.
+
+// ---------------------------------------------------------------------------
+// stage/transitions/impulse.blood
+
+// A damped sine. `omega` is in radians a second and `duration` in seconds.
+struct Impulse {
+    amplitude: f64
+    decay: f64
+    omega: f64
+    duration: f64
+}
+
+fn defaultImpulse() -> Impulse { return Impulse(1.0, 20.0, 38.0, 0.22) }
+
+// The offset of a thing struck at `at`: 0 before it, and exactly 0 again after the
+// duration.
+fn impulse(t: u64, at: u64, spec: Impulse) -> f64 {
+    if t <= at || !(spec.duration > 0.0) { return 0.0 }
+    s = clock.secs(t - at)
+    if s >= spec.duration { return 0.0 }
+    tail = 1.0 - clock.smoother(num.clamp01((s - spec.duration * 0.62) / (spec.duration * 0.38)))
+    return spec.amplitude * num.exp(0.0 - spec.decay * s) * num.sin(spec.omega * s) * tail
+}
+
+// How far a word dips when a strike cuts it, first downward by about half of `points`.
+fn recoil(t: u64, at: u64, points: f64) -> f64 { return impulse(t, at, Impulse(points, 20.0, 38.0, 0.22)) }
+
+// The opacity of a caret that has been still since `idle`: it breathes from 1 to 0.51
+// every 0.8 s, after 115 ms.
+fn caretBreath(t: u64, idle: u64) -> f64 {
+    lead = later(idle, clock.ms(115))
+    if t <= lead { return 1.0 }
+    return 1.0 - 0.49 * (0.5 - 0.5 * num.cos(num.tau() * clock.secs(t - lead) / 0.8))
+}
+
+// a + b, at most the last moment there is.
+fn later(a: u64, b: u64) -> u64 {
+    if clock.forever() - a < b { return clock.forever() }
+    return a + b
+}
+
+// Characters from..to of a line of type, seen through a box.
+fn through(mut c: u64[], l: u64[], from: u64, to: u64, x: f64, y: f64, ink: color.Rgb, alpha: f64, x0: f64, y0: f64, w: f64, h: f64) {
+    list = vector()
+    reveal.addClipped(mut list, from, to, x, y, ink, alpha, reveal.Clip(x0, y0, w, h, 0.0))
+    reveal.paintRuns(mut c, l, list)
+}
+
+fn whole(mut c: u64[], l: u64[], x: f64, y: f64, ink: color.Rgb, alpha: f64) {
+    list = vector()
+    reveal.addRun(mut list, 0, l[0], x, y, ink, alpha)
+    reveal.paintRuns(mut c, l, list)
+}
+
+// Turns the first letters of a word into others, as from "hide" to "Hide", while the
+// rest slides to its new place. (x, y) is the top left of the line box.
+fn caseRoll(mut c: u64[], d: u8[], before: string, after: string, suffix: string, x: f64, y: f64, pt: f64, ink: color.Rgb, alpha: f64, u: f64) {
+    if alpha <= 0.002 || !(pt > 0.0) { return }
+    old = reveal.line(d, before + suffix, pt)
+    new = reveal.line(d, after + suffix, pt)
+    if !(u > 0.0) {
+        whole(mut c, old, x, y, ink, alpha)
+        return
+    }
+    if u >= 1.0 {
+        whole(mut c, new, x, y, ink, alpha)
+        return
+    }
+    wide = typeset.measure(d, after, pt)
+    high = pt * typeset.LINE_EM
+    dx = (wide - typeset.measure(d, before, pt)) * (1.0 - clock.smoother(u))
+    rest = reveal.half(x + wide - dx)
+    if suffix.len > 0 { through(mut c, new, 0, new[0], x - dx, y, ink, alpha, rest, y - 4.0, fromBits(new[23]) + 0.22 * pt - (rest - x), high + 8.0) }
+    left = x - 0.26 * pt
+    top = y + high * 0.5 - 0.38 * pt
+    goes = clock.smoother(num.clamp01(u / 0.34))
+    if before.len > 0 {
+        single = reveal.line(d, before, pt)
+        through(mut c, single, 0, single[0], x, y - 0.48 * pt * goes, ink, alpha * (1.0 - goes), left, top, rest - left, 0.8 * pt)
+    }
+    if after.len > 0 {
+        next = reveal.line(d, after, pt)
+        lift = clock.cubicOut(num.clamp01((u - 0.24) / 0.76))
+        comes = alpha * clock.smoother(num.clamp01((u - 0.24) / 0.58))
+        through(mut c, next, 0, next[0], x - dx, y + 0.4 * pt * (1.0 - lift), ink, comes, left, top, rest - left, 0.8 * pt)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// stage/transitions/timing.blood
+
+// A length moved to the nearest whole pixel of a display with `scale` pixels a point.
+fn snapDevice(v: f64, scale: f64) -> f64 {
+    if !color.finite(v) { return 0.0 }
+    s = scale
+    if !color.finite(s) || !(s > 0.0) { s = 2.0 }
+    // Halves go away from zero, so a line and its mirror image stay alike.
+    pixels = num.floor(num.abs(v * s) + 0.5)
+    if pixels == 0.0 { return 0.0 }
+    out = pixels / s
+    if v < 0.0 { out = 0.0 - out }
+    if color.finite(out) { return out }
+    return v
+}
+
+// The time of the whole frame nearest to t, half up. The samples of a shutter around a
+// frame then all read the same number on a counter. An fps of 0 counts as 60.
+fn quantize(t: u64, fps: u64) -> u64 {
+    f = fps
+    if f == 0 { f = 60 }
+    second = clock.perSecond()
+    if f >= second { return t }
+    frame = t / second * f + (t % second * f * 2 + second) / (2 * second)
+    part = (frame % f * second * 2 + f) / (2 * f)
+    n = frame / f
+    most = clock.forever()
+    if n > most / second || n == most / second && part > most % second { return most }
+    return n * second + part
+}
+
+// A slow drift of the camera by up to `points`. It holds still for `hold` from `freeze`
+// on and then goes on from there.
+fn breathe(t: u64, freeze: u64, hold: u64, points: f64) -> shape.Point {
+    if !(points > 0.0001) { return shape.Point(0.0, 0.0) }
+    now = t
+    if hold > 0 && t > freeze {
+        now = freeze
+        if t - freeze >= hold { now = t - hold }
+    }
+    s = clock.secs(now)
+    return shape.Point(num.sin(s * 4.0840704) * points * 0.55, num.cos(s * 2.8902652) * points)
+}
+
+// Two shots that pass each other: the opacity and the way down of the one that leaves,
+// then of the one that comes. They never show together.
+struct Handoff {
+    outAlpha: f64
+    outY: f64
+    inAlpha: f64
+    inY: f64
+}
+
+fn handoff(u: f64, travel: f64) -> Handoff {
+    x = num.clamp01(u)
+    gone = clock.smoother(num.clamp01(x / 0.42))
+    comes = clock.smoother(num.clamp01((x - 0.5) / 0.44))
+    up = travel * clock.quintOut(num.clamp01(x / 0.55))
+    return Handoff(1.0 - gone, 0.0 - up, comes, travel * (1.0 - clock.quintOut(num.clamp01((x - 0.38) / 0.62))))
+}
+
+// ---------------------------------------------------------------------------
+// stage/transitions/transitions_shapes.blood
+
+// Light that runs down both sides of a rounded card, from a gap of twice `gap` at the
+// middle of its top.
+struct Comets {
+    radius: f64
+    gap: f64
+    progress: f64
+    alpha: f64
+}
+
+fn defaultComets() -> Comets { return Comets(12.0, 0.0, 0.0, 1.0) }
+
+// The part of one half of the outline between two fractions of its length. `side` is 1
+// for the right and -1 for the left. The end overlaps the other half a little.
+fn half(b: shape.Box, r: f64, gap: f64, side: f64, tail: f64, head: f64) -> u64[] {
+    pen = vector()
+    middle = b.x + b.w * 0.5
+    corner = middle + side * (b.w * 0.5 - r)
+    edge = middle + side * b.w * 0.5
+    bottom = b.y + b.h
+    turn = num.pi() * 0.5
+    top = num.max(1.0, b.w * 0.5 - r - gap)
+    arc = turn * r
+    down = num.max(1.0, b.h - 2.0 * r)
+    last = num.max(1.0, b.w * 0.5 - r + 1.2)
+    total = top + 2.0 * arc + down + last
+    from = tail * total
+    to = head * total
+    begin = 0.0
+    for i in 0..5 {
+        long = top
+        if i == 1 || i == 3 { long = arc }
+        if i == 2 { long = down }
+        if i == 4 { long = last }
+        if to > begin && from < begin + long && long > 0.0 {
+            u = num.clamp01((from - begin) / long)
+            v = num.clamp01((to - begin) / long)
+            if i == 0 {
+                start = middle + side * gap
+                shape.sketchLine(mut pen, start + side * top * u, b.y, start + side * top * v, b.y)
+            }
+            if i == 1 {
+                a = 0.0 - turn
+                shape.sketchArc(mut pen, corner, b.y + r, r, a + side * turn * u, a + side * turn * v)
+            }
+            if i == 2 { shape.sketchLine(mut pen, edge, b.y + r + long * u, edge, b.y + r + long * v) }
+            if i == 3 {
+                a = 0.0
+                if side < 0.0 { a = num.pi() }
+                shape.sketchArc(mut pen, corner, bottom - r, r, a + side * turn * u, a + side * turn * v)
+            }
+            if i == 4 { shape.sketchLine(mut pen, corner - side * long * u, bottom, corner - side * long * v, bottom) }
+        }
+        begin = begin + long
+    }
+    return shape.finish(pen, false)
+}
+
+fn comets(mut c: u64[], b: shape.Box, spec: Comets, core: color.Rgb, halo: color.Rgb) {
+    p = spec.progress
+    if !(p > 0.005) || p >= 0.995 || !(spec.alpha > 0.005) { return }
+    head = clock.quintOut(num.clamp01(p / 0.72))
+    tail = clock.smoother(num.clamp01((p - 0.18) / 0.82))
+    alpha = spec.alpha * clock.smoother(num.clamp01(p / 0.08)) * (1.0 - clock.smoother(num.clamp01((p - 0.76) / 0.23)))
+    if !(alpha > 0.005) || head <= tail { return }
+    for i in 0..2 {
+        path = half(b, spec.radius, spec.gap, 1.0 - 2.0 * f64(i), tail, head)
+        draw.stroke(mut c, path, draw.roundLine(2.8), halo, 0.24 * alpha)
+        draw.stroke(mut c, path, draw.roundLine(1.5), core, 0.92 * alpha)
+    }
+}
+
+// A straight line through a word, drawn from x0 toward x1 from `at` on. While `wipe`
+// goes to 1 it moves 8 points left, behind `edge`.
+struct Strike {
+    x0: f64
+    x1: f64
+    y: f64
+    at: u64
+    ms: u64
+    edge: f64
+    wipe: f64
+    width: f64
+}
+
+fn strike(x0: f64, x1: f64, y: f64, at: u64) -> Strike { return Strike(x0, x1, y, at, 200, 0.0, 0.0, 2.0) }
+
+fn drawStrike(mut c: u64[], s: Strike, t: u64, ink: color.Rgb, alpha: f64) {
+    k = clock.smoother(clock.ramp(t, s.at, clock.ms(s.ms)))
+    if k <= 0.004 || !(alpha > 0.004) { return }
+    from = num.max(s.x0 - 8.0 * s.wipe, s.edge)
+    to = s.x1 - 8.0 * s.wipe
+    if !(to > from + 0.6) { return }
+    y = snapDevice(s.y, 2.0)
+    pen = vector()
+    shape.moveTo(mut pen, from, y)
+    shape.lineTo(mut pen, from + (to - from) * k, y)
+    path = shape.finish(pen, false)
+    draw.stroke(mut c, path, draw.line(s.width), ink, alpha * num.clamp01(k / 0.06))
+}
+
+// Which columns or rows of a picture a pixel reads: the first and last one, then how
+// much of each, for four samples across the pixel. At most `most` words a pixel.
+fn tapsAcross(pixels: u64, scale: f64, low: f64, size: f64, n: u64, most: u64) -> u64[] {
+    out = array(pixels * most)
+    for i in 0..pixels {
+        at = i * most
+        out[at] = n
+        for pass in 0..2 {
+            for j in 0..4 {
+                u = ((f64(i) + (f64(j) + 0.5) * 0.25) / scale - low) / size
+                if u >= 0.0 && u < 1.0 {
+                    x = num.clamp(u * f64(n) - 0.5, 0.0, f64(n - 1))
+                    a = u64(x)
+                    b = a
+                    if a + 1 < n { b = a + 1 }
+                    if pass == 0 {
+                        if a < out[at] { out[at] = a }
+                        if b >= out[at + 1] { out[at + 1] = b + 1 }
+                    } else {
+                        f = (x - f64(a)) * 0.25
+                        k = at + 2 + a - out[at]
+                        out[k] = floatBits(fromBits(out[k]) + 0.25 - f)
+                        k = at + 2 + b - out[at]
+                        out[k] = floatBits(fromBits(out[k]) + f)
+                    }
+                }
+            }
+        }
+    }
+    return move out
+}
+
+// Draws a plate as a picture into a box, with 4 x 4 bilinear samples in each pixel, so
+// that one shown at a quarter of its size has clean edges.
+fn picture(mut c: u64[], p: u64[], b: shape.Box, alpha: f64) {
+    a = num.clamp01(alpha)
+    layer.checkPlate(p)
+    if !(a > 0.001) || !(b.w > 0.0) || !(b.h > 0.0) || !color.finite(b.x + b.y + b.w + b.h) { return }
+    scale = f64(c[0]) / fromBits(c[2])
+    // Four samples span 3/4 of a pixel, and each reads two texels.
+    wide = u64(num.ceil(0.75 * f64(p[0]) / (b.w * scale))) + 5
+    tall = u64(num.ceil(0.75 * f64(p[1]) / (b.h * scale))) + 5
+    across = tapsAcross(c[0], scale, b.x, b.w, p[0], wide)
+    down = tapsAcross(c[1], scale, b.y, b.h, p[1], tall)
+    x0 = c[0]
+    x1 = 0
+    for x in 0..c[0] {
+        if across[x * wide + 1] > 0 {
+            if x < x0 { x0 = x }
+            x1 = x + 1
+        }
+    }
+    if x0 >= x1 { return }
+    first = across[x0 * wide]
+    last = across[(x1 - 1) * wide + 1]
+    row = array((last - first) * 4)
+    lanes = 3
+    if c[4] == 4 { lanes = 4 }
+    for y in 0..c[1] {
+        at = y * tall
+        if down[at + 1] > 0 {
+            for i in down[at]..down[at + 1] {
+                k = fromBits(down[at + 2 + i - down[at]])
+                from = 8 + (i * p[0] + first) * 4
+                if i == down[at] { layer.putRow(mut row, 0, p, from, row.len, k) } else { layer.addRow(mut row, 0, p, from, row.len, k) }
+            }
+            for x in x0..x1 { picturePixel(mut c, 8 + (y * c[0] + x) * lanes, lanes, row, first, across, x * wide, a) }
+        }
+    }
+}
+
+fn picturePixel(mut c: u64[], to: u64, lanes: u64, row: u64[], first: u64, across: u64[], at: u64, alpha: f64) {
+    r = 0.0
+    g = 0.0
+    b = 0.0
+    a = 0.0
+    for i in across[at]..across[at + 1] {
+        k = fromBits(across[at + 2 + i - across[at]])
+        from = (i - first) * 4
+        r = r + fromBits(row[from]) * k
+        g = g + fromBits(row[from + 1]) * k
+        b = b + fromBits(row[from + 2]) * k
+        a = a + fromBits(row[from + 3]) * k
+    }
+    keep = 1.0 - a * alpha
+    c[to] = floatBits(fromBits(c[to]) * keep + r * alpha)
+    c[to + 1] = floatBits(fromBits(c[to + 1]) * keep + g * alpha)
+    c[to + 2] = floatBits(fromBits(c[to + 2]) * keep + b * alpha)
+    if lanes == 4 { c[to + 3] = floatBits(fromBits(c[to + 3]) * keep + a * alpha) }
+}
+
+// ---------------------------------------------------------------------------
+// stage/transitions/transitions_type.blood
+
+// A time in milliseconds that runs up to `target`, as "4.2 ms". It changes only from
+// one whole frame to the next.
+fn odometer(t: u64, fps: u64, start: u64, ms: u64, target: f64) -> string {
+    u = clock.quintOut(clock.ramp(quantize(t, fps), start, clock.ms(ms)))
+    tenths = u64(num.max(target * u, 0.0) * 10.0 + 0.5)
+    return text(tenths / 10) + "." + text(tenths % 10) + " ms"
+}
+
+// A line from `reveal.line` that rises by `lift` out of the bottom of its own box.
+// Returns the width of the line.
+fn introRise(mut c: u64[], l: u64[], x: f64, y: f64, ink: color.Rgb, alpha: f64, u: f64, lift: f64) -> f64 {
+    wide = fromBits(l[23])
+    k = num.clamp01(u)
+    if k <= 0.003 || alpha <= 0.003 { return wide }
+    dy = lift * (1.0 - clock.quintOut(k))
+    shown = alpha * clock.smoother(num.clamp01(k * 1.8))
+    if k < 0.995 {
+        through(mut c, l, 0, l[0], x, y + dy, ink, shown, x - 4.0, y - 2.0, wide + 16.0, fromBits(l[30]) + 4.0)
+    } else {
+        whole(mut c, l, x, y + dy, ink, shown)
+    }
+    return wide
+}
+
+const SEAT = 270
+const FADE = 120
+
+// The delay from one letter to the next, in milliseconds, for a word of n letters.
+fn risingLag(n: u64) -> u64 {
+    if n <= 4 { return 14 }
+    if n <= 8 { return 12 }
+    return 10
+}
+
+// When the last letter of `risingWord` stands still.
+fn risingSeated(n: u64, start: u64) -> u64 {
+    last = 0
+    if n > 0 { last = n - 1 }
+    return start + clock.ms(risingLag(n)) * last + clock.ms(SEAT)
+}
+
+// When the word is a plain line again.
+fn risingDone(n: u64, start: u64) -> u64 { return risingSeated(n, start) + clock.ms(FADE) }
+
+// The way of one letter up, 0 to 1: a crisp spring, brought to an exact end.
+fn risingAt(t: u64, start: u64) -> f64 {
+    if t <= start { return 0.0 }
+    snap = clock.smoother(clock.ramp(t, start + clock.ms(170), clock.ms(70)))
+    if snap >= 1.0 { return 1.0 }
+    u = reveal.spring(t, start, motion.Spring(0.17, 0.16))
+    return u + (1.0 - u) * snap
+}
+
+// A line from `reveal.line` whose letters spring up one after another out of a floor at
+// the baseline, each with a glint from silver over white to the ink. A veil in the color
+// of the flat background softens the floor. (x, y) is the top left of the line box.
+fn risingWord(mut c: u64[], l: u64[], x: f64, y: f64, ink: color.Rgb, alpha: f64, background: color.Rgb, start: u64, t: u64) {
+    n = l[0]
+    pt = fromBits(l[20])
+    if n == 0 || alpha <= 0.003 || !(pt > 0.0) || t <= start { return }
+    if t >= risingDone(n, start) {
+        whole(mut c, l, x, y, ink, alpha)
+        return
+    }
+    lag = clock.ms(risingLag(n))
+    seat = clock.ms(SEAT)
+    seated = 0
+    if t - start >= seat { seated = (t - start - seat) / lag + 1 }
+    if seated > n { seated = n }
+    lift = 0.26 * pt + 1.5
+    base = y + fromBits(l[30]) * 0.77
+    below = 0.33 * pt + 1.0
+    top = y - 0.3 * pt - 2.0
+    left = reveal.half(x - 0.12 * pt)
+    right = reveal.half(x + fromBits(l[23]) + 0.12 * pt)
+    curtain = left + (right - left) * clock.quintOut(clock.ramp(t, start, clock.ms(90) + clock.ms(9) * n))
+    if seated >= n { whole(mut c, l, x, y, ink, alpha) }
+    if seated > 0 && seated < n {
+        edge = reveal.half(x + columnOf(l, seated))
+        through(mut c, l, 0, n, x, y, ink, alpha, left, top, edge - left, base + below - top)
+    }
+    for k in seated..n {
+        on = start + lag * k
+        a = left
+        if k > 0 { a = reveal.half(x + columnOf(l, k)) }
+        if t > on && curtain > a + 0.1 {
+            b = right
+            if k + 1 < n { b = reveal.half(x + columnOf(l, k + 1)) }
+            risingLetter(mut c, l, x, y + (1.0 - risingAt(t, on)) * lift, ink, alpha, background, on, t, a, num.min(b, curtain) - a, top, base, below)
+        }
+    }
+}
+
+// The left edge of character k from the start of the line.
+fn columnOf(l: u64[], k: u64) -> f64 { return fromBits(l[l[4] + k * typeset.CHARACTER + 2]) }
+
+fn risingLetter(mut c: u64[], l: u64[], x: f64, y: f64, ink: color.Rgb, alpha: f64, background: color.Rgb, on: u64, t: u64, left: f64, wide: f64, top: f64, base: f64, below: f64) {
+    pt = fromBits(l[20])
+    gone = clock.ramp(t, on, clock.ms(200))
+    floor = base + below * clock.smoother(num.clamp01((gone - 0.36) / 0.44))
+    white = color.Rgb(1.0, 1.0, 1.0)
+    silver = color.Rgb(color.decode(150.0 / 255.0), color.decode(152.0 / 255.0), color.decode(166.0 / 255.0))
+    lit = color.mix(silver, white, clock.smoother(clock.ramp(t, on, clock.ms(70))))
+    tone = color.mix(lit, ink, clock.smoother(clock.ramp(t, on + clock.ms(80), clock.ms(190))))
+    shown = alpha * clock.ramp(t, on, clock.ms(36))
+    through(mut c, l, 0, l[0], x, y, tone, shown, left, top, wide, num.max(floor - top - 0.5, 0.5))
+    veil = alpha * (1.0 - clock.smoother(num.clamp01((gone - 0.66) / 0.32)))
+    if gone >= 0.99 || veil <= 0.008 || wide <= 0.2 { return }
+    high = 0.23 * pt + 2.0
+    paint = draw.linear(0.0, floor - high, 0.0, floor, draw.Spread.Pad)
+    draw.stop(mut paint, 0.0, background, 0.0)
+    draw.stop(mut paint, 1.0, background, 1.0)
+    path = shape.rectangle(left + wide * 0.5, floor - high * 0.5, wide + 1.0, high, 0.0)
+    draw.fillPaint(mut c, path, paint, veil)
+}

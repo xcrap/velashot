@@ -68,9 +68,14 @@ fn inside(halfW: f64, halfH: f64, r: f64, left: f64, top: f64) -> f64 {
     return num.clamp01(area)
 }
 
-// Pixels first..stop of one row, all with the same opacity.
+// Pixels first..stop of a canvas or a plate, counted from its top left, all with the
+// same opacity.
 fn span(mut c: u64[], first: u64, stop: u64, ink: color.Rgb, a: f64) {
     if first >= stop { return }
+    if c[4] == 4 {
+        spanPlate(mut c, first, stop, ink, num.min(a, 1.0))
+        return
+    }
     if a >= 1.0 {
         r = floatBits(ink.r)
         g = floatBits(ink.g)
@@ -92,6 +97,22 @@ fn span(mut c: u64[], first: u64, stop: u64, ink: color.Rgb, a: f64) {
         c[at] = floatBits(fromBits(c[at]) * keep + r)
         c[at + 1] = floatBits(fromBits(c[at + 1]) * keep + g)
         c[at + 2] = floatBits(fromBits(c[at + 2]) * keep + b)
+    }
+}
+
+// Colors on a plate are multiplied by its alpha, which grows with the paint.
+fn spanPlate(mut c: u64[], first: u64, stop: u64, ink: color.Rgb, a: f64) {
+    r = ink.r * a
+    g = ink.g * a
+    b = ink.b * a
+    keep = 1.0 - a
+    at = 8 + first * 4
+    for i in first..stop {
+        c[at] = floatBits(fromBits(c[at]) * keep + r)
+        c[at + 1] = floatBits(fromBits(c[at + 1]) * keep + g)
+        c[at + 2] = floatBits(fromBits(c[at + 2]) * keep + b)
+        c[at + 3] = floatBits(fromBits(c[at + 3]) * keep + a)
+        at = at + 4
     }
 }
 
@@ -150,4 +171,984 @@ fn panel(mut c: u64[], x: f64, y: f64, w: f64, h: f64, radius: f64, ink: color.R
 
 fn disc(mut c: u64[], x: f64, y: f64, r: f64, ink: color.Rgb, alpha: f64) {
     panel(mut c, x - r, y - r, r * 2.0, r * 2.0, r, ink, alpha)
+}
+
+// ---------------------------------------------------------------------------
+// Paths. Everything below works on a Path (ARCHITECTURE.md) in stage points and
+// paints on a Canvas or a Plate. Coverage is the exact area inside each pixel:
+// every row is cut into bands in which no two edges cross, so overlaps, both
+// fill rules and strokes made of many pieces all give the area of their union.
+
+enum Cap { Butt, Round, Square }
+enum Join { Miter, Round, Bevel }
+enum Spread { Pad, Repeat, Reflect }
+
+// Width in stage points. A miter longer than `limit` widths becomes a bevel.
+struct Stroke {
+    width: f64
+    cap: Cap
+    join: Join
+    limit: f64
+}
+
+fn line(width: f64) -> Stroke {
+    return Stroke(width, Cap.Butt, Join.Miter, 4.0)
+}
+
+fn roundLine(width: f64) -> Stroke {
+    return Stroke(width, Cap.Round, Join.Round, 4.0)
+}
+
+// How far a chord may leave its curve, in pixels.
+const CHORD = 0.01
+
+// A Paint is a u64[]. Word 0 says what the pixels receive.
+const FLAT = 0
+const LINEAR = 1
+const RADIAL = 2
+const SWEEP = 3
+const KEEP = 4
+const CUT = 5
+const STOPS = 16
+const STOP_MAX = 16
+const TABLE = 96
+const STEPS = 1024
+
+// One color for the whole shape.
+fn solid(ink: color.Rgb, alpha: f64) -> u64[] {
+    p = array(TABLE)
+    p[9] = floatBits(ink.r)
+    p[10] = floatBits(ink.g)
+    p[11] = floatBits(ink.b)
+    p[12] = floatBits(num.clamp01(alpha))
+    return move p
+}
+
+fn gradient(kind: u64, spread: Spread, a: f64, b: f64, c: f64, d: f64) -> u64[] {
+    p = array(TABLE)
+    p[0] = kind
+    p[2] = u64(spread)
+    p[3] = floatBits(a)
+    p[4] = floatBits(b)
+    p[5] = floatBits(c)
+    p[6] = floatBits(d)
+    p[12] = floatBits(1.0)
+    return move p
+}
+
+// Color runs from x0, y0 to x1, y1 in stage points.
+fn linear(x0: f64, y0: f64, x1: f64, y1: f64, spread: Spread) -> u64[] {
+    return gradient(LINEAR, spread, x0, y0, x1, y1)
+}
+
+// Color runs from radius r0 to radius r1 around x, y.
+fn radial(x: f64, y: f64, r0: f64, r1: f64, spread: Spread) -> u64[] {
+    return gradient(RADIAL, spread, x, y, r0, r1)
+}
+
+// Color runs clockwise once around x, y from the angle `start`, in radians.
+fn sweep(x: f64, y: f64, start: f64) -> u64[] {
+    return gradient(SWEEP, Spread.Repeat, x, y, start, 0.0)
+}
+
+// Adds a color stop. Offsets go from 0 to 1 in increasing order. Colors mix
+// premultiplied and in linear light.
+fn stop(mut p: u64[], offset: f64, ink: color.Rgb, alpha: f64) {
+    n = p[1]
+    if n == STOP_MAX { fail("a gradient holds at most 16 stops") }
+    at = STOPS + n * 5
+    low = 0.0
+    if n > 0 { low = fromBits(p[at - 5]) }
+    a = num.clamp01(alpha)
+    p[at] = floatBits(num.clamp(offset, low, 1.0))
+    p[at + 1] = floatBits(ink.r * a)
+    p[at + 2] = floatBits(ink.g * a)
+    p[at + 3] = floatBits(ink.b * a)
+    p[at + 4] = floatBits(a)
+    p[1] = n + 1
+}
+
+// The paint with its geometry in pixels and its color table filled in.
+fn bake(paint: u64[], scale: f64, alpha: f64) -> u64[] {
+    size = TABLE
+    if paint[0] >= LINEAR && paint[0] <= SWEEP { size = TABLE + (STEPS + 2) * 4 }
+    p = array(size)
+    for i in 0..TABLE { p[i] = paint[i] }
+    p[12] = floatBits(num.clamp01(alpha) * fromBits(paint[12]))
+    if size == TABLE { return move p }
+    a = fromBits(paint[3]) * scale
+    b = fromBits(paint[4]) * scale
+    c = fromBits(paint[5]) * scale
+    d = fromBits(paint[6]) * scale
+    if paint[0] == LINEAR {
+        dx = c - a
+        dy = d - b
+        span2 = dx * dx + dy * dy
+        inv = 0.0
+        if span2 > 0.0 { inv = 1.0 / span2 }
+        p[3] = floatBits(dx * inv)
+        p[4] = floatBits(dy * inv)
+        p[5] = floatBits(0.0 - (a * dx + b * dy) * inv)
+    } else if paint[0] == RADIAL {
+        inv = 0.0
+        if d != c { inv = 1.0 / (d - c) }
+        p[3] = floatBits(a)
+        p[4] = floatBits(b)
+        p[5] = floatBits(inv)
+        p[6] = floatBits(0.0 - c * inv)
+    } else {
+        p[3] = floatBits(a)
+        p[4] = floatBits(b)
+        p[5] = paint[5]
+    }
+    n = paint[1]
+    if n == 0 { return move p }
+    k = 0
+    for i in 0..STEPS + 2 {
+        t = num.min(f64(i) / f64(STEPS), 1.0)
+        while k + 1 < n && fromBits(p[STOPS + (k + 1) * 5]) <= t { k = k + 1 }
+        left = STOPS + k * 5
+        u = 0.0
+        right = left
+        if k + 1 < n && t > fromBits(p[left]) {
+            right = left + 5
+            u = (t - fromBits(p[left])) / (fromBits(p[right]) - fromBits(p[left]))
+        }
+        for j in 1..5 {
+            p[TABLE + i * 4 + j - 1] = floatBits(num.mix(fromBits(p[left + j]), fromBits(p[right + j]), u))
+        }
+    }
+    return move p
+}
+
+// The place in the color table for a pixel center, from 0 to STEPS.
+fn shade(p: u64[], x: f64, y: f64) -> f64 {
+    t = 0.0
+    if p[0] == LINEAR {
+        t = x * fromBits(p[3]) + y * fromBits(p[4]) + fromBits(p[5])
+    } else {
+        dx = x - fromBits(p[3])
+        dy = y - fromBits(p[4])
+        if p[0] == RADIAL {
+            t = sqrt(dx * dx + dy * dy) * fromBits(p[5]) + fromBits(p[6])
+        } else {
+            t = (num.atan2(dy, dx) - fromBits(p[5])) * 0.15915494309189535
+        }
+    }
+    if p[2] == 1 {
+        t = t - num.floor(t)
+    } else if p[2] == 2 {
+        t = t - 2.0 * num.floor(t * 0.5)
+        if t > 1.0 { t = 2.0 - t }
+    }
+    if !(t > 0.0) { return 0.0 }
+    if t > 1.0 { return f64(STEPS) }
+    return t * f64(STEPS)
+}
+
+// Pixels first..stop of a row with coverage `cover`, on a Canvas or a Plate.
+fn run(mut c: u64[], p: u64[], row: u64, first: u64, stop: u64, cover: f64) {
+    base = row * c[0]
+    a = cover * fromBits(p[12])
+    if p[0] == FLAT {
+        span(mut c, base + first, base + stop, color.Rgb(fromBits(p[9]), fromBits(p[10]), fromBits(p[11])), a)
+        return
+    }
+    wide = 3
+    if c[4] == 4 { wide = 4 }
+    if p[0] >= KEEP {
+        gain = cover
+        if p[0] == CUT { gain = 1.0 - cover }
+        for i in 8 + (base + first) * wide..8 + (base + stop) * wide {
+            c[i] = floatBits(fromBits(c[i]) * gain)
+        }
+        return
+    }
+    y = f64(row) + 0.5
+    for i in first..stop {
+        t = shade(p, f64(i) + 0.5, y)
+        k = u64(t)
+        u = t - f64(k)
+        from = TABLE + k * 4
+        alpha = (fromBits(p[from + 3]) + (fromBits(p[from + 7]) - fromBits(p[from + 3])) * u) * a
+        at = 8 + (base + i) * wide
+        for j in 0..3 {
+            low = fromBits(p[from + j])
+            c[at + j] = floatBits(fromBits(c[at + j]) * (1.0 - alpha) + (low + (fromBits(p[from + j + 4]) - low) * u) * a)
+        }
+        if wide == 4 { c[at + 3] = floatBits(fromBits(c[at + 3]) * (1.0 - alpha) + alpha) }
+    }
+}
+
+// Adds the area to the right of one edge piece to a row of differences: pixel i
+// is covered by the sum of words 0..i. The piece goes from xa to xb over the
+// height h, which is negative where the edge leaves the shape.
+fn trail(mut acc: u64[], xa: f64, xb: f64, h: f64, wide: f64) {
+    lo = xa
+    hi = xb
+    if xb < xa {
+        lo = xb
+        hi = xa
+    }
+    if lo >= wide { return }
+    if hi <= 0.0 {
+        acc[0] = floatBits(fromBits(acc[0]) + h)
+        return
+    }
+    left = u64(lo)
+    base = f64(left)
+    if lo >= 0.0 && hi <= base + 1.0 {
+        part = h * ((lo + hi) * 0.5 - base)
+        acc[left] = floatBits(fromBits(acc[left]) + h - part)
+        acc[left + 1] = floatBits(fromBits(acc[left + 1]) + part)
+        return
+    }
+    rise = h / (hi - lo)
+    if lo < 0.0 {
+        // The part outside the canvas covers the row from its first pixel.
+        acc[0] = floatBits(fromBits(acc[0]) - lo * rise)
+        lo = 0.0
+        left = 0
+        base = 0.0
+    }
+    if hi > wide { hi = wide }
+    right = u64(hi)
+    if right == left {
+        full = rise * (hi - lo)
+        part = full * ((lo + hi) * 0.5 - base)
+        acc[left] = floatBits(fromBits(acc[left]) + full - part)
+        acc[left + 1] = floatBits(fromBits(acc[left + 1]) + part)
+        return
+    }
+    a = base + 1.0 - lo
+    before = 0.5 * rise * a * a
+    acc[left] = floatBits(fromBits(acc[left]) + before)
+    // `before` is the coverage of the previous pixel.
+    i = left + 1
+    while i < right {
+        here = rise * (f64(i) + 0.5 - lo)
+        acc[i] = floatBits(fromBits(acc[i]) + here - before)
+        before = here
+        i = i + 1
+    }
+    b = hi - f64(right)
+    full = rise * (hi - lo)
+    rest = 0.5 * rise * b * b
+    acc[right] = floatBits(fromBits(acc[right]) + full - rest - before)
+    acc[right + 1] = floatBits(fromBits(acc[right + 1]) + rest)
+}
+
+fn edge(mut e: vector, x0: f64, y0: f64, x1: f64, y1: f64) {
+    if y0 == y1 && x0 == x1 { return }
+    push(mut e, floatBits(x0))
+    push(mut e, floatBits(y0))
+    push(mut e, floatBits(x1))
+    push(mut e, floatBits(y1))
+}
+
+// Paints the area enclosed by loose edges, four words each. The order of the
+// edges does not matter, only that they close.
+fn enclose(mut c: u64[], e: vector, evenOdd: bool, p: u64[]) {
+    wide = c[0]
+    tall = f64(c[1])
+    width = f64(wide)
+    n = e.len / 4
+    // Sort the edges by their first row.
+    heads = array(c[1] + 2)
+    kept = 0
+    for i in 0..n {
+        y0 = fromBits(e[i * 4 + 1])
+        y1 = fromBits(e[i * 4 + 3])
+        top = y0
+        low = y1
+        if y1 < y0 {
+            top = y1
+            low = y0
+        }
+        // Also false for NaN and infinity.
+        if !(num.abs(fromBits(e[i * 4])) + num.abs(fromBits(e[i * 4 + 2])) + low - top + num.abs(top) < 1.0e12) { return }
+        if low > 0.0 && top < tall && low > top {
+            heads[u64(top) + 1] = heads[u64(top) + 1] + 1
+            kept = kept + 1
+        }
+    }
+    if kept == 0 && p[0] != KEEP { return }
+    for i in 0..c[1] { heads[i + 1] = heads[i + 1] + heads[i] }
+    // Five words per edge: top, bottom, x at the top, x per row, and direction.
+    s = array(kept * 5 + 1)
+    next = array(c[1] + 1)
+    for i in 0..next.len { next[i] = heads[i] }
+    for i in 0..n {
+        x0 = fromBits(e[i * 4])
+        y0 = fromBits(e[i * 4 + 1])
+        x1 = fromBits(e[i * 4 + 2])
+        y1 = fromBits(e[i * 4 + 3])
+        top = y0
+        low = y1
+        if y1 < y0 {
+            top = y1
+            low = y0
+        }
+        if low > 0.0 && top < tall && low > top {
+            row = u64(top)
+            at = next[row] * 5
+            next[row] = next[row] + 1
+            s[at] = floatBits(top)
+            s[at + 1] = floatBits(low)
+            s[at + 2] = floatBits(x0)
+            if y1 < y0 { s[at + 2] = floatBits(x1) }
+            s[at + 3] = floatBits((x1 - x0) / (y1 - y0))
+            s[at + 4] = 1
+            if y1 < y0 { s[at + 4] = 0 - 1 }
+        }
+    }
+    acc = array(wide + 2)
+    // Edges crossing the current row, from left to right.
+    active = array(kept + 1)
+    count = 0
+    // The edges of the current band and where they enter and leave it.
+    band = array(kept + 1)
+    xa = array(kept + 1)
+    xb = array(kept + 1)
+    cuts = vector()
+    row = 0
+    while row < c[1] {
+        up = f64(row)
+        down = up + 1.0
+        left = 0
+        for k in 0..count {
+            if fromBits(s[active[k] * 5 + 1]) > up {
+                active[left] = active[k]
+                left = left + 1
+            }
+        }
+        count = left
+        for k in heads[row]..heads[row + 1] {
+            active[count] = k
+            count = count + 1
+        }
+        if count == 0 && p[0] != KEEP {
+            // Nothing here. Go on at the next row where an edge starts.
+            row = row + 1
+            while row < c[1] && heads[row + 1] == heads[row] { row = row + 1 }
+        } else {
+            clear(mut cuts)
+            for k in 0..count {
+                at = active[k] * 5
+                if fromBits(s[at]) > up { push(mut cuts, s[at]) }
+                if fromBits(s[at + 1]) < down { push(mut cuts, s[at + 1]) }
+            }
+            if cuts.len > 1 { sort(mut cuts) }
+            push(mut cuts, floatBits(down))
+            // The columns this row writes to.
+            begin = wide
+            until = 0
+            top = up
+            for cut in 0..cuts.len {
+                floor = fromBits(cuts[cut])
+                while top < floor {
+                    low = floor
+                    m = 0
+                    for k in 0..count {
+                        id = active[k]
+                        at = id * 5
+                        if fromBits(s[at]) <= top && fromBits(s[at + 1]) >= low {
+                            x = fromBits(s[at + 2]) + (top - fromBits(s[at])) * fromBits(s[at + 3])
+                            z = fromBits(s[at + 2]) + (low - fromBits(s[at])) * fromBits(s[at + 3])
+                            // Insert by entry, then by exit.
+                            j = m
+                            while j > 0 && (fromBits(xa[j - 1]) > x || (fromBits(xa[j - 1]) == x && fromBits(xb[j - 1]) > z)) {
+                                band[j] = band[j - 1]
+                                xa[j] = xa[j - 1]
+                                xb[j] = xb[j - 1]
+                                j = j - 1
+                            }
+                            band[j] = id
+                            xa[j] = floatBits(x)
+                            xb[j] = floatBits(z)
+                            m = m + 1
+                        }
+                    }
+                    // The first crossing is between neighbors. Stop the band there.
+                    first = 1.0
+                    for k in 1..m {
+                        gap = fromBits(xb[k - 1]) - fromBits(xb[k])
+                        if gap > 1.0e-7 {
+                            u = (fromBits(xa[k]) - fromBits(xa[k - 1])) / (fromBits(xa[k]) - fromBits(xa[k - 1]) + gap)
+                            if u < first { first = u }
+                        }
+                    }
+                    if first < 1.0 {
+                        low = top + (floor - top) * num.max(first, 1.0e-4)
+                        if !(low > top) { low = floor }
+                        if low < floor {
+                            for k in 0..m {
+                                at = band[k] * 5
+                                xb[k] = floatBits(fromBits(s[at + 2]) + (low - fromBits(s[at])) * fromBits(s[at + 3]))
+                            }
+                        }
+                    }
+                    wind = 0
+                    for k in 0..m {
+                        was = wind
+                        wind = wind + s[band[k] * 5 + 4]
+                        h = 0.0
+                        if evenOdd {
+                            if wind & 1 != was & 1 {
+                                h = low - top
+                                if wind & 1 == 0 { h = 0.0 - h }
+                            }
+                        } else if (wind == 0) != (was == 0) {
+                            h = low - top
+                            if wind == 0 { h = 0.0 - h }
+                        }
+                        if h != 0.0 {
+                            x = fromBits(xa[k])
+                            z = fromBits(xb[k])
+                            trail(mut acc, x, z, h, width)
+                            if z < x {
+                                x = z
+                                z = fromBits(xa[k])
+                            }
+                            if x < width {
+                                if x < 0.0 { x = 0.0 }
+                                if z < 0.0 { z = 0.0 }
+                                if z > width { z = width }
+                                if u64(x) < begin { begin = u64(x) }
+                                if u64(z) + 2 > until { until = u64(z) + 2 }
+                            }
+                        }
+                    }
+                    // Keep the sorted order for the next band.
+                    if m == count {
+                        for k in 0..m { active[k] = band[k] }
+                    }
+                    top = low
+                }
+            }
+            // Runs of pixels with one coverage. The last one goes on to the edge.
+            if until > wide { until = wide }
+            if p[0] == KEEP && begin > 0 { run(mut c, p, row, 0, begin, 0.0) }
+            sum = 0.0
+            i = begin
+            while i < wide {
+                begin = i
+                sum = sum + fromBits(acc[i])
+                acc[i] = 0
+                i = i + 1
+                while i < until && acc[i] == 0 { i = i + 1 }
+                if i >= until { i = wide }
+                if sum > 0.999999999 {
+                    run(mut c, p, row, begin, i, 1.0)
+                } else if sum > 1.0e-9 {
+                    run(mut c, p, row, begin, i, sum)
+                } else if p[0] == KEEP {
+                    run(mut c, p, row, begin, i, 0.0)
+                }
+            }
+            acc[wide] = 0
+            acc[wide + 1] = 0
+            row = row + 1
+        }
+    }
+}
+
+// Pieces for a curve whose second differences reach `bend` pixels. The error of
+// n equal steps is at most bend * degree * (degree - 1) / (8 n^2).
+fn pieces(bend: f64, degree: f64) -> u64 {
+    n = sqrt(bend * degree * (degree - 1.0) / (8.0 * CHORD))
+    if !(n < 512.0) { return 512 }
+    return u64(n) + 1
+}
+
+// One flattened contour: x, y and a flag that is 1 inside a curve.
+fn dot(mut out: vector, x: f64, y: f64, smooth: u64) {
+    push(mut out, floatBits(x))
+    push(mut out, floatBits(y))
+    push(mut out, smooth)
+}
+
+fn quad(mut out: vector, x0: f64, y0: f64, x1: f64, y1: f64, x2: f64, y2: f64) {
+    dx = x0 - 2.0 * x1 + x2
+    dy = y0 - 2.0 * y1 + y2
+    n = pieces(sqrt(dx * dx + dy * dy), 2.0)
+    for i in 1..n {
+        t = f64(i) / f64(n)
+        s = 1.0 - t
+        dot(mut out, s * s * x0 + 2.0 * s * t * x1 + t * t * x2, s * s * y0 + 2.0 * s * t * y1 + t * t * y2, 1)
+    }
+    dot(mut out, x2, y2, 0)
+}
+
+fn cubic(mut out: vector, x0: f64, y0: f64, x1: f64, y1: f64, x2: f64, y2: f64, x3: f64, y3: f64) {
+    ax = x0 - 2.0 * x1 + x2
+    ay = y0 - 2.0 * y1 + y2
+    bx = x1 - 2.0 * x2 + x3
+    by = y1 - 2.0 * y2 + y3
+    n = pieces(sqrt(num.max(ax * ax + ay * ay, bx * bx + by * by)), 3.0)
+    for i in 1..n {
+        t = f64(i) / f64(n)
+        s = 1.0 - t
+        a = s * s * s
+        b = 3.0 * s * s * t
+        c = 3.0 * s * t * t
+        d = t * t * t
+        dot(mut out, a * x0 + b * x1 + c * x2 + d * x3, a * y0 + b * y1 + c * y2 + d * y3, 1)
+    }
+    dot(mut out, x3, y3, 0)
+}
+
+// Flattens one command into `out`. Points are scaled to pixels.
+fn follow(mut out: vector, path: u64[], kind: u64, at: u64, scale: f64) {
+    n = out.len
+    x0 = fromBits(out[n - 3])
+    y0 = fromBits(out[n - 2])
+    x1 = fromBits(path[at]) * scale
+    y1 = fromBits(path[at + 1]) * scale
+    if kind == 1 {
+        dot(mut out, x1, y1, 0)
+        return
+    }
+    x2 = fromBits(path[at + 2]) * scale
+    y2 = fromBits(path[at + 3]) * scale
+    if kind == 2 {
+        quad(mut out, x0, y0, x1, y1, x2, y2)
+        return
+    }
+    cubic(mut out, x0, y0, x1, y1, x2, y2, fromBits(path[at + 4]) * scale, fromBits(path[at + 5]) * scale)
+}
+
+// Points taken by a command.
+fn arity(kind: u64) -> u64 {
+    if kind == 2 { return 2 }
+    if kind == 3 { return 3 }
+    if kind == 4 { return 0 }
+    return 1
+}
+
+fn closeEdges(mut e: vector, contour: vector) {
+    n = contour.len / 3
+    for i in 0..n {
+        j = 0
+        if i + 1 < n { j = i + 1 }
+        edge(mut e, fromBits(contour[i * 3]), fromBits(contour[i * 3 + 1]), fromBits(contour[j * 3]), fromBits(contour[j * 3 + 1]))
+    }
+}
+
+// False for a path with NaN, infinity or a point absurdly far away.
+fn sound(path: u64[]) -> bool {
+    for i in 8 + path[0]..path.len {
+        if !(num.abs(fromBits(path[i])) < 1.0e9) { return false }
+    }
+    return true
+}
+
+fn fillEdges(mut e: vector, path: u64[], scale: f64) {
+    contour = vector()
+    at = 8 + path[0]
+    for i in 0..path[0] {
+        kind = path[8 + i]
+        if kind == 0 {
+            closeEdges(mut e, contour)
+            clear(mut contour)
+            dot(mut contour, fromBits(path[at]) * scale, fromBits(path[at + 1]) * scale, 0)
+        } else if kind == 4 {
+            // A line after a close starts where the contour did.
+            x = 0.0
+            y = 0.0
+            if contour.len > 0 {
+                x = fromBits(contour[0])
+                y = fromBits(contour[1])
+            }
+            closeEdges(mut e, contour)
+            clear(mut contour)
+            dot(mut contour, x, y, 0)
+        } else {
+            follow(mut contour, path, kind, at, scale)
+        }
+        at = at + arity(kind) * 2
+    }
+    closeEdges(mut e, contour)
+}
+
+// Fills a path with a gradient or a solid paint. Alpha goes from 0 to 1.
+fn fillPaint(mut c: u64[], path: u64[], paint: u64[], alpha: f64) {
+    if !(alpha > 0.0) || path[0] == 0 || !sound(path) { return }
+    scale = f64(c[0]) / fromBits(c[2])
+    e = vector()
+    fillEdges(mut e, path, scale)
+    p = bake(paint, scale, alpha)
+    enclose(mut c, e, path[2] == 1, p)
+}
+
+fn fill(mut c: u64[], path: u64[], ink: color.Rgb, alpha: f64) {
+    p = solid(ink, 1.0)
+    fillPaint(mut c, path, p, alpha)
+}
+
+// Multiplies a Plate or Canvas by the coverage of a path, or by the coverage
+// outside it.
+fn clip(mut c: u64[], path: u64[], outside: bool) {
+    scale = f64(c[0]) / fromBits(c[2])
+    e = vector()
+    fillEdges(mut e, path, scale)
+    p = array(TABLE)
+    p[0] = KEEP
+    if outside { p[0] = CUT }
+    enclose(mut c, e, path[2] == 1, p)
+}
+
+// Arc points around x, y from the offset ux, uy turning by `angle`. The first
+// and last points are not included. Edges go from the offset to the end vx, vy.
+fn arcEdges(mut e: vector, x: f64, y: f64, ux: f64, uy: f64, vx: f64, vy: f64, angle: f64) {
+    r = sqrt(ux * ux + uy * uy)
+    n = u64(num.min(num.abs(angle) / sqrt(8.0 * num.min(CHORD / num.max(r, 1.0e-9), 0.1)), 512.0)) + 1
+    px = x + ux
+    py = y + uy
+    for i in 1..n {
+        t = angle * f64(i) / f64(n)
+        co = num.cos(t)
+        si = num.sin(t)
+        qx = x + ux * co - uy * si
+        qy = y + ux * si + uy * co
+        edge(mut e, px, py, qx, qy)
+        px = qx
+        py = qy
+    }
+    edge(mut e, px, py, x + vx, y + vy)
+}
+
+// The end of a stroke whose left offset at x, y is nx, ny. The edges go from
+// the left side to the right side past the end.
+fn capEdges(mut e: vector, x: f64, y: f64, nx: f64, ny: f64, cap: Cap) {
+    match cap {
+        Butt { edge(mut e, x + nx, y + ny, x - nx, y - ny) }
+        Round { arcEdges(mut e, x, y, nx, ny, 0.0 - nx, 0.0 - ny, -3.141592653589793) }
+        Square {
+            // The direction of travel is the left offset turned back by 90 degrees.
+            edge(mut e, x + nx, y + ny, x + nx + ny, y + ny - nx)
+            edge(mut e, x + nx + ny, y + ny - nx, x - nx + ny, y - ny - nx)
+            edge(mut e, x - nx + ny, y - ny - nx, x - nx, y - ny)
+        }
+    }
+}
+
+// Edges around one polyline. Each segment is a box, corners add a wedge on
+// their outer side, and boxes inside a curve share their sides. All pieces turn
+// the same way, so a nonzero fill gives their union.
+fn ribbon(mut e: vector, line: vector, closed: bool, half: f64, style: Stroke) {
+    // Points that differ, five words each: x, y, flag, and the unit direction to
+    // the next point.
+    v = vector()
+    for i in 0..line.len / 3 {
+        x = fromBits(line[i * 3])
+        y = fromBits(line[i * 3 + 1])
+        far = true
+        if v.len > 0 { far = num.abs(x - fromBits(v[v.len - 6])) + num.abs(y - fromBits(v[v.len - 5])) > 1.0e-7 }
+        if far {
+            push(mut v, line[i * 3])
+            push(mut v, line[i * 3 + 1])
+            push(mut v, line[i * 3 + 2])
+            push(mut v, 0)
+            push(mut v, 0)
+            push(mut v, 0)
+        }
+    }
+    n = v.len / 6
+    if closed && n > 1 && num.abs(fromBits(v[0]) - fromBits(v[n * 6 - 6])) + num.abs(fromBits(v[1]) - fromBits(v[n * 6 - 5])) <= 1.0e-7 { n = n - 1 }
+    if n == 0 { return }
+    if n == 1 {
+        // A point has no direction. Round and square caps still show it.
+        x = fromBits(v[0])
+        y = fromBits(v[1])
+        if style.cap != Cap.Butt {
+            capEdges(mut e, x, y, 0.0, half, style.cap)
+            capEdges(mut e, x, y, 0.0, 0.0 - half, style.cap)
+        }
+        return
+    }
+    links = n
+    if !closed || n == 2 { links = n - 1 }
+    loop = links == n
+    for i in 0..links {
+        j = (i + 1) % n
+        dx = fromBits(v[j * 6]) - fromBits(v[i * 6])
+        dy = fromBits(v[j * 6 + 1]) - fromBits(v[i * 6 + 1])
+        long = sqrt(dx * dx + dy * dy)
+        v[i * 6 + 3] = floatBits(dx / long)
+        v[i * 6 + 4] = floatBits(dy / long)
+        v[i * 6 + 5] = floatBits(long)
+    }
+    // The left offset of every point where two boxes can share a side.
+    shared = array(n * 3)
+    for i in 0..n {
+        if loop || (i > 0 && i + 1 < n) {
+            h = (i + n - 1) % n
+            ux = fromBits(v[h * 6 + 3])
+            uy = fromBits(v[h * 6 + 4])
+            wx = fromBits(v[i * 6 + 3])
+            wy = fromBits(v[i * 6 + 4])
+            co = ux * wx + uy * wy
+            si = ux * wy - uy * wx
+            smooth = false
+            if co > 0.5 {
+                // The offset at the shared side is longer than half the width by
+                // `over`, and shortens each box by `slide` on the inner side.
+                slide = half * num.abs(si) / (1.0 + co)
+                over = half * (sqrt(2.0 / (1.0 + co)) - 1.0)
+                shortest = num.min(fromBits(v[h * 6 + 5]), fromBits(v[i * 6 + 5]))
+                smooth = slide <= shortest * 0.45 && ((v[i * 6 + 2] == 1 && over <= CHORD) || over < 1.0e-9)
+            }
+            if smooth {
+                shared[i * 3] = 1
+                shared[i * 3 + 1] = floatBits(0.0 - (uy + wy) * half / (1.0 + co))
+                shared[i * 3 + 2] = floatBits((ux + wx) * half / (1.0 + co))
+            } else {
+                x = fromBits(v[i * 6])
+                y = fromBits(v[i * 6 + 1])
+                // Offsets on the outer side, before and after the corner.
+                sign = half
+                if si > 0.0 { sign = 0.0 - half }
+                ax = 0.0 - uy * sign
+                ay = ux * sign
+                bx = 0.0 - wy * sign
+                by = wx * sign
+                turn = num.atan2(si, co)
+                if si > 0.0 {
+                    edge(mut e, x, y, x + bx, y + by)
+                    edge(mut e, x + ax, y + ay, x, y)
+                } else {
+                    edge(mut e, x, y, x + ax, y + ay)
+                    edge(mut e, x + bx, y + by, x, y)
+                }
+                join = style.join
+                if v[i * 6 + 2] == 1 { join = Join.Round }
+                if join == Join.Miter && !(2.0 / num.max(1.0 + co, 1.0e-12) <= style.limit * style.limit) { join = Join.Bevel }
+                match join {
+                    Bevel {
+                        if si > 0.0 { edge(mut e, x + bx, y + by, x + ax, y + ay) } else { edge(mut e, x + ax, y + ay, x + bx, y + by) }
+                    }
+                    Miter {
+                        tx = x + (ax + bx) / (1.0 + co)
+                        ty = y + (ay + by) / (1.0 + co)
+                        if si > 0.0 {
+                            edge(mut e, x + bx, y + by, tx, ty)
+                            edge(mut e, tx, ty, x + ax, y + ay)
+                        } else {
+                            edge(mut e, x + ax, y + ay, tx, ty)
+                            edge(mut e, tx, ty, x + bx, y + by)
+                        }
+                    }
+                    Round {
+                        if si > 0.0 {
+                            arcEdges(mut e, x, y, bx, by, ax, ay, 0.0 - turn)
+                        } else {
+                            arcEdges(mut e, x, y, ax, ay, bx, by, turn)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for i in 0..links {
+        j = (i + 1) % n
+        x = fromBits(v[i * 6])
+        y = fromBits(v[i * 6 + 1])
+        z = fromBits(v[j * 6])
+        w = fromBits(v[j * 6 + 1])
+        nx = 0.0 - fromBits(v[i * 6 + 4]) * half
+        ny = fromBits(v[i * 6 + 3]) * half
+        ax = nx
+        ay = ny
+        if shared[i * 3] == 1 {
+            ax = fromBits(shared[i * 3 + 1])
+            ay = fromBits(shared[i * 3 + 2])
+        }
+        bx = nx
+        by = ny
+        if shared[j * 3] == 1 {
+            bx = fromBits(shared[j * 3 + 1])
+            by = fromBits(shared[j * 3 + 2])
+        }
+        edge(mut e, x + ax, y + ay, z + bx, w + by)
+        edge(mut e, z - bx, w - by, x - ax, y - ay)
+        if shared[j * 3] == 0 {
+            if loop || j + 1 < n {
+                edge(mut e, z + nx, w + ny, z - nx, w - ny)
+            } else {
+                capEdges(mut e, z, w, nx, ny, style.cap)
+            }
+        }
+        if shared[i * 3] == 0 {
+            if loop || i > 0 {
+                edge(mut e, x - nx, y - ny, x + nx, y + ny)
+            } else {
+                capEdges(mut e, x, y, 0.0 - nx, 0.0 - ny, style.cap)
+            }
+        }
+    }
+}
+
+// Cuts one contour into dashes. Lengths are in pixels and alternate between ink
+// and gap. A dash that runs through the start of a closed contour stays whole.
+fn dashEdges(mut e: vector, line: vector, closed: bool, half: f64, style: Stroke, dashes: u64[], phase: f64, scale: f64) {
+    n = line.len / 3
+    period = 0.0
+    for i in 0..dashes.len {
+        d = fromBits(dashes[i]) * scale
+        if !(d >= 0.0) { return }
+        period = period + d
+    }
+    links = n
+    if !closed { links = n - 1 }
+    total = 0.0
+    for i in 0..links {
+        j = (i + 1) % n
+        dx = fromBits(line[j * 3]) - fromBits(line[i * 3])
+        dy = fromBits(line[j * 3 + 1]) - fromBits(line[i * 3 + 1])
+        total = total + sqrt(dx * dx + dy * dy)
+    }
+    if !(period > 1.0e-6) || !(total / period < 100000.0) || n < 2 {
+        ribbon(mut e, line, closed, half, style)
+        return
+    }
+    // An odd list repeats twice, so ink and gap swap places.
+    parts = dashes.len
+    if parts % 2 == 1 {
+        parts = parts * 2
+        period = period * 2.0
+    }
+    left = phase * scale
+    left = left - num.floor(left / period) * period
+    k = 0
+    while left >= fromBits(dashes[k % dashes.len]) * scale && left > 0.0 {
+        left = left - fromBits(dashes[k % dashes.len]) * scale
+        k = (k + 1) % parts
+    }
+    left = fromBits(dashes[k % dashes.len]) * scale - left
+    whole = closed && k % 2 == 0
+    // The dash under the start waits here until the end is known.
+    head = vector()
+    now = vector()
+    inHead = whole
+    if k % 2 == 0 { dot(mut now, fromBits(line[0]), fromBits(line[1]), 0) }
+    for i in 0..links {
+        j = (i + 1) % n
+        x = fromBits(line[i * 3])
+        y = fromBits(line[i * 3 + 1])
+        dx = fromBits(line[j * 3]) - x
+        dy = fromBits(line[j * 3 + 1]) - y
+        long = sqrt(dx * dx + dy * dy)
+        at = 0.0
+        while long > 0.0 && at + left < long {
+            at = at + left
+            px = x + dx * at / long
+            py = y + dy * at / long
+            if k % 2 == 0 {
+                dot(mut now, px, py, 0)
+                if inHead {
+                    for q in now { push(mut head, q) }
+                    inHead = false
+                } else {
+                    ribbon(mut e, now, false, half, style)
+                }
+                clear(mut now)
+            } else {
+                clear(mut now)
+                dot(mut now, px, py, 0)
+            }
+            k = (k + 1) % parts
+            left = fromBits(dashes[k % dashes.len]) * scale
+        }
+        left = left - (long - at)
+        if k % 2 == 0 && long > 0.0 { dot(mut now, fromBits(line[j * 3]), fromBits(line[j * 3 + 1]), line[j * 3 + 2]) }
+    }
+    if inHead {
+        // The first dash never ended.
+        ribbon(mut e, line, closed, half, style)
+        return
+    }
+    if k % 2 == 0 {
+        for i in 1..head.len / 3 { dot(mut now, fromBits(head[i * 3]), fromBits(head[i * 3 + 1]), head[i * 3 + 2]) }
+        ribbon(mut e, now, false, half, style)
+    } else if whole {
+        ribbon(mut e, head, false, half, style)
+    }
+}
+
+fn strokeEdges(mut e: vector, path: u64[], style: Stroke, dashes: u64[], phase: f64, scale: f64) {
+    half = style.width * scale * 0.5
+    contour = vector()
+    at = 8 + path[0]
+    drawn = false
+    for i in 0..path[0] {
+        kind = path[8 + i]
+        if kind == 0 || kind == 4 {
+            x = 0.0
+            y = 0.0
+            if kind == 0 {
+                x = fromBits(path[at]) * scale
+                y = fromBits(path[at + 1]) * scale
+            } else if contour.len > 0 {
+                x = fromBits(contour[0])
+                y = fromBits(contour[1])
+            }
+            // A move alone leaves no mark.
+            if drawn || (kind == 4 && contour.len > 0) { dashEdges(mut e, contour, kind == 4, half, style, dashes, phase, scale) }
+            clear(mut contour)
+            dot(mut contour, x, y, 0)
+            drawn = false
+        } else {
+            follow(mut contour, path, kind, at, scale)
+            drawn = true
+        }
+        at = at + arity(kind) * 2
+    }
+    if drawn { dashEdges(mut e, contour, false, half, style, dashes, phase, scale) }
+}
+
+// Strokes a path. `dashes` holds doubles in stage points: ink, gap, ink, gap.
+// An empty array gives a solid line. A positive phase starts inside the pattern.
+fn strokePaint(mut c: u64[], path: u64[], style: Stroke, dashes: u64[], phase: f64, paint: u64[], alpha: f64) {
+    if !(alpha > 0.0) || path[0] == 0 || !(style.width > 0.0) || !sound(path) { return }
+    scale = f64(c[0]) / fromBits(c[2])
+    e = vector()
+    strokeEdges(mut e, path, style, dashes, phase, scale)
+    p = bake(paint, scale, alpha)
+    enclose(mut c, e, false, p)
+}
+
+// Strokes a path in its own coordinates, then maps the result to the stage by
+// x' = a x + c y + e and y' = b x + d y + f. An uneven map squeezes the line as
+// well, as in SVG. A gradient paint is in stage points.
+fn strokeThrough(mut canvas: u64[], path: u64[], style: Stroke, dashes: u64[], phase: f64, a: f64, b: f64, c: f64, d: f64, e: f64, f: f64, paint: u64[], alpha: f64) {
+    if !(alpha > 0.0) || path[0] == 0 || !(style.width > 0.0) || !sound(path) { return }
+    // The largest stretch of the map keeps curves smooth in every direction.
+    p = a * a + b * b
+    q = c * c + d * d
+    r = a * c + b * d
+    most = sqrt(0.5 * (p + q + sqrt((p - q) * (p - q) + 4.0 * r * r)))
+    if !(most > 1.0e-9) || !(most < 1.0e9) { return }
+    scale = f64(canvas[0]) / fromBits(canvas[2])
+    edges = vector()
+    strokeEdges(mut edges, path, style, dashes, phase, scale * most)
+    for i in 0..edges.len / 2 {
+        x = fromBits(edges[i * 2])
+        y = fromBits(edges[i * 2 + 1])
+        edges[i * 2] = floatBits((a * x + c * y) / most + e * scale)
+        edges[i * 2 + 1] = floatBits((b * x + d * y) / most + f * scale)
+    }
+    baked = bake(paint, scale, alpha)
+    enclose(mut canvas, edges, false, baked)
+}
+
+fn dashed(mut c: u64[], path: u64[], style: Stroke, dashes: u64[], phase: f64, ink: color.Rgb, alpha: f64) {
+    p = solid(ink, 1.0)
+    strokePaint(mut c, path, style, dashes, phase, p, alpha)
+}
+
+fn stroke(mut c: u64[], path: u64[], style: Stroke, ink: color.Rgb, alpha: f64) {
+    p = solid(ink, 1.0)
+    none = array(0)
+    strokePaint(mut c, path, style, none, 0.0, p, alpha)
 }
