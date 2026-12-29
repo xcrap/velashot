@@ -1,0 +1,336 @@
+// `shot` plans a shot in numbers, without a film: the exact times and samples of a frame,
+// how early a spring has to start, how large a detail is in the picture, and how long a
+// render takes in pieces. It reads no files and prints JSON. Ported from Bloodshot's
+// tools/shot/main.blood.
+import commands
+import decimal
+import num
+
+const second = 1000000000
+
+const ROOT = "usage: velashot shot {cue,spring,lens,roll} [options]\n\nPlan a shot in numbers, without building a film.\n\ncommands:\n  cue     frame, fixed stage taps, audio offset and smear\n  spring  critical spring from rest to a position tolerance\n  lens    project a detail onto the gate, all lengths in mm\n  roll    budget a constant-rate serial render from a timed slice\n"
+
+const CUE = "usage: velashot shot cue frame [--fps N] [--hz N] [--deg N] [--taps N] [--step PX]\n\n  frame      zero-based frame number, e.g. f90\n  --fps N    output frames/s, 1-240 (default: 60)\n  --hz N     audio sample rate (default: 48000)\n  --deg N    shutter angle, 0-360 (default: 180)\n  --taps N   fixed outer samples, 1-16 (default: 1)\n  --step PX  distance per frame, pixels (default: 0.0)\n"
+
+const SPRING = "usage: velashot shot spring distance [--duration S] [--tolerance PX] [--fps N]\n\n  distance        travel in output pixels\n  --duration S    spring duration in seconds (default: 0.56)\n  --tolerance PX  remaining pixels (default: 0.5)\n  --fps N         output frames/s, 1-240 (default: 60)\n"
+
+const LENS = "usage: velashot shot lens --focal MM --depth MM --detail MM [--sensor MM] [--stop F] [--height PX]\n\n  --sensor MM  active sensor height (default: 24.0)\n  --focal MM   focal length (required)\n  --stop F     f-number (default: 5.6)\n  --depth MM   depth along optical axis (required)\n  --detail MM  size of detail in plane (required)\n  --height PX  output raster height in pixels (default: 1080)\n"
+
+const ROLL = "usage: velashot shot roll frames --window N --per-frame S [--setup S] [--width PX] [--height PX] [--bytes-px N]\n\n  frames         total output frames\n  --window N     maximum frames per roll (required)\n  --per-frame S  seconds per warm frame (required)\n  --setup S      seconds of overhead per roll (default: 0.0)\n  --width PX     output width in pixels (default: 1920)\n  --height PX    output height in pixels (default: 1080)\n  --bytes-px N   bytes per raw pixel across all plates (default: 4)\n"
+
+// The start of an error that is no error but the help that was asked for.
+const HELP = "help:"
+
+// ---- The numbers ----
+
+struct Cue {
+    ns: u64
+    exposureMs: f64
+    // The first sample of the frame, and how many the frame has.
+    sample: u64
+    samples: u64
+    smear: f64
+}
+
+fn sampleAt(frame: u64, hz: u64, fps: u64) -> u64 {
+    return (2 * frame * hz + fps) / (2 * fps)
+}
+
+// The times of the stage for a shutter go to `taps`, in whole nanoseconds as
+// packages/clock has them.
+fn cue(frame: u64, fps: u64, hz: u64, degrees: u64, count: u64, step: f64, mut taps: vector) -> Cue {
+    base = frame * second / fps
+    width = second / fps * degrees / 360
+    n = count
+    if width == 0 { n = 1 }
+    for k in 0..n {
+        // Twice the distance from the middle, in taps.
+        late = 2 * k + 1 >= n
+        off = n - 2 * k - 1
+        if late { off = 2 * k + 1 - n }
+        ns = (width * off + n) / (2 * n)
+        t = 0
+        if late { t = base + ns } else if base > ns { t = base - ns }
+        push(mut taps, t)
+    }
+    first = sampleAt(frame, hz, fps)
+    return Cue(base, 1000.0 * f64(degrees) / (360.0 * f64(fps)), first, sampleAt(frame + 1, hz, fps) - first, step * f64(degrees) / 360.0)
+}
+
+struct Spring {
+    frames: u64
+    leadS: f64
+    leftAtLead: f64
+    leftAtDuration: f64
+    speed: f64
+}
+
+fn remaining(distance: f64, w: f64, fps: u64, frame: u64) -> f64 {
+    q = w * f64(frame) / f64(fps)
+    return distance * (1.0 + q) * num.exp(0.0 - q)
+}
+
+// From rest to rest with critical damping. The tolerance is one of place, not of speed.
+fn spring(distance: f64, duration: f64, tolerance: f64, fps: u64) -> Spring {
+    tau = 2.0 * num.pi()
+    w = tau / duration
+    lead = 0
+    if distance > tolerance {
+        low = 0
+        lead = 1
+        while remaining(distance, w, fps, lead) > tolerance { lead = lead * 2 }
+        while lead > low + 1 {
+            mid = (low + lead) / 2
+            if remaining(distance, w, fps, mid) <= tolerance { lead = mid } else { low = mid }
+        }
+    }
+    return Spring(lead, f64(lead) / f64(fps), remaining(distance, w, fps, lead), distance * (1.0 + tau) * num.exp(0.0 - tau), distance * w / num.exp(1.0))
+}
+
+struct Lens {
+    fov: f64
+    pupil: f64
+    framed: f64
+    perPixel: f64
+    detail: f64
+}
+
+// A flat thing that faces the camera, on the axis. Depth is measured along the axis.
+fn lens(sensor: f64, focal: f64, stop: f64, depth: f64, detail: f64, height: u64) -> Lens {
+    per = depth * sensor / (focal * f64(height))
+    return Lens(2.0 * num.atan2(sensor, 2.0 * focal) * 180.0 / num.pi(), focal / (2.0 * stop), per * f64(height), per, detail / per)
+}
+
+struct Roll {
+    rolls: u64
+    lastStart: u64
+    lastStop: u64
+    serialS: f64
+    largestS: f64
+    gib: f64
+}
+
+fn roll(frames: u64, window: u64, perFrame: f64, setup: f64, width: u64, height: u64, bytes: u64) -> Roll {
+    rolls = (frames - 1) / window + 1
+    largest = window
+    if frames < window { largest = frames }
+    raw = f64(width) * f64(height) * f64(bytes) * f64(frames)
+    return Roll(rolls, (rolls - 1) * window, frames, f64(frames) * perFrame + f64(rolls) * setup, f64(largest) * perFrame + setup, raw / 1073741824.0)
+}
+
+// ---- JSON ----
+
+fn put(mut lines: stringVector, name: string, value: string) {
+    push(mut lines, "  \"" + name + "\": " + value)
+}
+
+fn real(mut lines: stringVector, name: string, x: f64) -> Result<bool> {
+    if x - x != 0.0 { return failure("out of range float value is not JSON compliant") }
+    put(mut lines, name, decimal.write(x + 0.0))
+    return success(true)
+}
+
+fn object(lines: stringVector) -> string {
+    return "{\n" + joinText(lines, ",\n") + "\n}\n"
+}
+
+// ---- Arguments ----
+
+fn realOf(raw: string, label: string) -> Result<f64> {
+    v = commands.number(commands.trim(raw))
+    if !v.ok { return failure("argument " + label + ": invalid float value: '" + raw + "'") }
+    return v
+}
+
+fn positive(raw: string, label: string) -> Result<f64> {
+    v = realOf(raw, label)?
+    if v <= 0.0 { return failure("argument " + label + ": expected a positive finite number") }
+    return success(v)
+}
+
+fn whole(raw: string, label: string) -> Result<i64> {
+    v = commands.signed(commands.trim(raw))
+    if !v.ok { return failure("argument " + label + ": invalid int value: '" + raw + "'") }
+    return v
+}
+
+// Numbers above a billion would not fit into the sums.
+fn counted(raw: string, label: string) -> Result<u64> {
+    v = whole(raw, label)?
+    if v < 1 { return failure("argument " + label + ": expected a positive integer") }
+    if v > 1000000000 { return failure("argument " + label + ": expected at most 1000000000") }
+    return success(u64(v))
+}
+
+// Sort the words behind the command. Each option of `known` lands in `found` with the
+// place of its text in `texts`.
+fn sorted(args: stringVector, known: string, help: string, mut found: dict, mut texts: stringVector, mut free: stringVector) -> Result<bool> {
+    i = 1
+    while i < args.len {
+        a = args[i]
+        i = i + 1
+        if a == "-h" || a == "--help" { return failure(HELP + help) }
+        if commands.starts(a, "--") {
+            eq = commands.find(a, "=", 0)
+            key = commands.cut(a, 0, eq)
+            if !commands.listed(known, key) { return failure("unrecognized arguments: " + a) }
+            if eq < a.len { push(mut texts, commands.after(a, eq + 1)) } else {
+                if i >= args.len { return failure("argument " + key + ": expected one argument") }
+                push(mut texts, args[i])
+                i = i + 1
+            }
+            found[key] = texts.len
+        } else if a.len > 1 && a[0] == '-' && !(a[1] == '.' || (a[1] >= '0' && a[1] <= '9')) {
+            return failure("unrecognized arguments: " + a)
+        } else { push(mut free, a) }
+    }
+    return success(true)
+}
+
+fn single(free: stringVector, name: string) -> Result {
+    if free.len == 0 { return failure("the following arguments are required: " + name) }
+    if free.len > 1 { return failure("unrecognized arguments: " + free[1]) }
+    return success(free[0])
+}
+
+fn rateOf(found: dict, texts: stringVector) -> Result<u64> {
+    fps = counted(commands.option(found, texts, "--fps", "60"), "--fps")?
+    if fps > 240 { return failure("use the film's integer frame rate in 1-240") }
+    return success(fps)
+}
+
+fn needed(found: dict, texts: stringVector, name: string) -> Result {
+    if found[name] == 0 { return failure("the following arguments are required: " + name) }
+    return success(commands.option(found, texts, name, ""))
+}
+
+fn runCue(args: stringVector) -> Result {
+    found = dict()
+    texts = stringVector()
+    free = stringVector()
+    sorted(args, "--fps --hz --deg --taps --step", CUE, mut found, mut texts, mut free)?
+    raw = single(free, "frame")?
+    if commands.starts(raw, "f") { raw = commands.after(raw, 1) }
+    frame = whole(raw, "frame")?
+    if frame < 0 { return failure("argument frame: use a zero-based frame") }
+    if frame > 1000000000 { return failure("argument frame: expected at most 1000000000") }
+    hz = counted(commands.option(found, texts, "--hz", "48000"), "--hz")?
+    degrees = whole(commands.option(found, texts, "--deg", "180"), "--deg")?
+    count = counted(commands.option(found, texts, "--taps", "1"), "--taps")?
+    step = realOf(commands.option(found, texts, "--step", "0"), "--step")?
+    fps = rateOf(found, texts)?
+    if count > 16 || degrees < 0 || degrees > 360 || step < 0.0 {
+        return failure("use 1-16 taps, 0-360 degrees and a finite nonnegative pixel distance")
+    }
+    if hz > 1000000 { return failure("argument --hz: expected at most 1000000") }
+    taps = vector()
+    c = cue(u64(frame), fps, hz, u64(degrees), count, step, mut taps)
+    times = stringVector()
+    for t in taps { push(mut times, "    " + text(t)) }
+    lines = stringVector()
+    put(mut lines, "frame", text(frame))
+    put(mut lines, "time_ns", text(c.ns))
+    put(mut lines, "stage_taps_ns", "[\n" + joinText(times, ",\n") + "\n  ]")
+    real(mut lines, "exposure_ms", c.exposureMs)?
+    put(mut lines, "first_audio_sample_per_channel", text(c.sample))
+    put(mut lines, "samples_per_channel_this_frame", text(c.samples))
+    real(mut lines, "smear_px_at_constant_speed", c.smear)?
+    return success(object(lines))
+}
+
+fn runSpring(args: stringVector) -> Result {
+    found = dict()
+    texts = stringVector()
+    free = stringVector()
+    sorted(args, "--duration --tolerance --fps", SPRING, mut found, mut texts, mut free)?
+    distance = positive(single(free, "distance")?, "distance")?
+    duration = positive(commands.option(found, texts, "--duration", "0.56"), "--duration")?
+    if duration > 1.0e6 { return failure("argument --duration: expected at most 1000000 seconds") }
+    tolerance = positive(commands.option(found, texts, "--tolerance", "0.5"), "--tolerance")?
+    fps = rateOf(found, texts)?
+    s = spring(distance, duration, tolerance, fps)
+    lines = stringVector()
+    put(mut lines, "lead_frames", text(s.frames))
+    real(mut lines, "lead_seconds", s.leadS)?
+    real(mut lines, "remaining_px_at_lead", s.leftAtLead)?
+    real(mut lines, "remaining_px_at_duration", s.leftAtDuration)?
+    real(mut lines, "peak_speed_px_per_second", s.speed)?
+    return success(object(lines))
+}
+
+fn runLens(args: stringVector) -> Result {
+    found = dict()
+    texts = stringVector()
+    free = stringVector()
+    sorted(args, "--sensor --focal --stop --depth --detail --height", LENS, mut found, mut texts, mut free)?
+    if free.len > 0 { return failure("unrecognized arguments: " + free[0]) }
+    needed(found, texts, "--focal")?
+    needed(found, texts, "--depth")?
+    needed(found, texts, "--detail")?
+    sensor = positive(commands.option(found, texts, "--sensor", "24"), "--sensor")?
+    focal = positive(needed(found, texts, "--focal")?, "--focal")?
+    stop = positive(commands.option(found, texts, "--stop", "5.6"), "--stop")?
+    depth = positive(needed(found, texts, "--depth")?, "--depth")?
+    detail = positive(needed(found, texts, "--detail")?, "--detail")?
+    height = counted(commands.option(found, texts, "--height", "1080"), "--height")?
+    l = lens(sensor, focal, stop, depth, detail, height)
+    lines = stringVector()
+    real(mut lines, "vertical_fov_deg", l.fov)?
+    real(mut lines, "pupil_radius_mm", l.pupil)?
+    real(mut lines, "framed_height_mm", l.framed)?
+    real(mut lines, "mm_per_pixel", l.perPixel)?
+    real(mut lines, "detail_px", l.detail)?
+    return success(object(lines))
+}
+
+fn runRoll(args: stringVector) -> Result {
+    found = dict()
+    texts = stringVector()
+    free = stringVector()
+    sorted(args, "--window --per-frame --setup --width --height --bytes-px", ROLL, mut found, mut texts, mut free)?
+    all = single(free, "frames")?
+    needed(found, texts, "--window")?
+    needed(found, texts, "--per-frame")?
+    frames = counted(all, "frames")?
+    window = counted(needed(found, texts, "--window")?, "--window")?
+    perFrame = positive(needed(found, texts, "--per-frame")?, "--per-frame")?
+    setup = realOf(commands.option(found, texts, "--setup", "0"), "--setup")?
+    width = counted(commands.option(found, texts, "--width", "1920"), "--width")?
+    height = counted(commands.option(found, texts, "--height", "1080"), "--height")?
+    bytes = counted(commands.option(found, texts, "--bytes-px", "4"), "--bytes-px")?
+    if setup < 0.0 { return failure("setup time must be finite and nonnegative") }
+    r = roll(frames, window, perFrame, setup, width, height, bytes)
+    lines = stringVector()
+    put(mut lines, "rolls", text(r.rolls))
+    put(mut lines, "last_roll_start", text(r.lastStart))
+    put(mut lines, "last_roll_stop_exclusive", text(r.lastStop))
+    real(mut lines, "estimated_serial_seconds", r.serialS)?
+    real(mut lines, "largest_roll_seconds", r.largestS)?
+    real(mut lines, "raw_gib", r.gib)?
+    return success(object(lines))
+}
+
+fn chosen(args: stringVector) -> Result {
+    if args.len == 0 { return failure("the following arguments are required: command") }
+    name = args[0]
+    if name == "-h" || name == "--help" { return failure(HELP + ROOT) }
+    if name == "cue" { return runCue(args) }
+    if name == "spring" { return runSpring(args) }
+    if name == "lens" { return runLens(args) }
+    if name == "roll" { return runRoll(args) }
+    return failure("argument command: invalid choice: '" + name + "' (choose from 'cue', 'spring', 'lens', 'roll')")
+}
+
+fn run(args: stringVector, mut out: stringVector, mut err: stringVector) -> u64 {
+    r = chosen(args)
+    if r.ok {
+        push(mut out, r.value)
+        return 0
+    }
+    if commands.starts(r.error, HELP) {
+        push(mut out, commands.after(r.error, HELP.len))
+        return 0
+    }
+    push(mut err, "velashot shot: error: " + r.error + "\n")
+    return 2
+}

@@ -1,0 +1,356 @@
+// `frames` takes pictures out of a finished movie: one at full size, or a sheet of
+// several with their times and the loudest sample of each. It needs no project, no film and
+// no ffmpeg. Ported from Bloodshot's tools/frames: main.blood, decode.blood, sheet.blood.
+//
+// packages/videoin decodes, so every movie that macOS plays will do, also one with a
+// changing rate. Upstream takes H.264 with an even rate only.
+import canvas
+import capturepng
+import commands
+import commandsmedia
+import commandsreview
+import commandssheet
+import decimal
+import font
+import host
+import mediafolder
+import num
+import videoin
+
+const GAP = 4
+const BAR = 40
+const MOST = 40000000
+
+struct Options {
+    input: string
+    at: string
+    around: string
+    // -1 without the option.
+    span: i64
+    step: i64
+    mute: bool
+    out: string
+    json: bool
+}
+
+// Which frames a sheet shows. `center` is -1 for a plain list.
+struct Plan {
+    center: i64
+    span: u64
+    step: u64
+    stepped: bool
+}
+
+struct Grid {
+    width: u64
+    height: u64
+    columns: u64
+    w: u64
+    h: u64
+    gap: u64
+    bar: u64
+}
+
+// One picture: its times in seconds, and its sound as samples first to stop.
+struct Window {
+    begins: f64
+    ends: f64
+    first: u64
+    stop: u64
+}
+
+fn usage() -> string {
+    return "usage: velashot frames MOVIE (--at LIST | --around fN [--span N] [--step N]) --out FILE.png\n                       [--no-audio] [--json]\n\nTake pictures out of a finished movie. One frame gives a picture at full size, and several\ngive a sheet with their times and the loudest sample of each.\n\n  --at LIST     a frame such as f180, or several: 0,180,359. The first is 0\n  --around fN   a sheet with this frame in the middle of its neighbours\n  --span N      frames on each side of it (default: 4, at most 3600)\n  --step N      only every Nth frame from the middle outwards (default: 1)\n  --no-audio    leave the sound alone, which is faster for a long movie\n  --out FILE    the PNG to write\n  --json        tell frames, times and peaks as JSON\n\n  velashot frames film.mp4 --at f180 --out still.png\n  velashot frames film.mp4 --around f180 --span 8 --out sheet.png --json\n\nThe peak is the loudest sample while the picture shows, from 0 to 1. A sound with more than\ntwo channels is mixed to two first.\n"
+}
+
+// ---- Which frames ----
+
+fn frameNumber(s: string) -> Result<u64> {
+    n = commands.trim(s)
+    if commands.starts(n, "f") || commands.starts(n, "F") { n = commands.after(n, 1) }
+    r = commands.whole(n)
+    if !r.ok || n.len > 9 { return failure("expected a zero-based frame number such as f180 or 180") }
+    return r
+}
+
+fn inside(n: u64, count: u64) -> Result<bool> {
+    if n >= count { return failure("f" + text(n) + " is outside the movie (" + text(count) + " frames)") }
+    return success(true)
+}
+
+// The frames in the order that was asked for, in `list`.
+fn select(o: Options, count: u64, mut list: vector) -> Result<Plan> {
+    if o.at != "" {
+        items = stringVector()
+        commands.split(o.at, ",", mut items)
+        if items.len > 121 { return failure("at most 121 frames per sheet") }
+        for item in items {
+            n = frameNumber(item)?
+            inside(n, count)?
+            push(mut list, n)
+        }
+        return success(Plan(-1, 0, 1, false))
+    }
+    if o.around == "" { return failure("choose --at or --around") }
+    center = frameNumber(o.around)?
+    inside(center, count)?
+    p = Plan(i64(center), 4, 1, o.step >= 0)
+    if o.span >= 0 { p.span = u64(o.span) }
+    if o.step >= 0 { p.step = u64(o.step) }
+    wrong = p.step == 0 || p.step > 3600 || p.span > 3600
+    if !wrong { wrong = p.span / p.step > 60 }
+    if wrong { return failure("use --span 0..3600, --step 1..3600 and at most 60 samples per side") }
+    // Each side is cut at the ends of the movie, and the middle keeps its place.
+    lead = p.span
+    if center < lead { lead = center }
+    n = center - lead / p.step * p.step
+    while n < count && n <= center + p.span {
+        push(mut list, n)
+        n = n + p.step
+    }
+    return success(p)
+}
+
+// ---- Times and sound ----
+
+// When a frame shows, and its samples at `rate` a second: from the first one at or after its
+// start to the last one before its end. `late` is when the first picture shows.
+fn window(s: videoin.Source, starts: u64[], late: u64, index: u64, varies: bool, rate: u64) -> Window {
+    if !varies && late == 0 {
+        // Whole numbers all the way, because a frame can start exactly on a sample.
+        a = index * s.fpsDen
+        b = a + s.fpsDen
+        return Window(f64(a) / f64(s.fpsNum), f64(b) / f64(s.fpsNum), (a * rate + s.fpsNum - 1) / s.fpsNum, (b * rate + s.fpsNum - 1) / s.fpsNum)
+    }
+    a = f64(late + starts[index]) / 1.0e9
+    b = f64(late + s.durationNs) / 1.0e9
+    if index + 1 < starts.len { b = f64(late + starts[index + 1]) / 1.0e9 }
+    if !varies {
+        a = f64(late) / 1.0e9 + f64(index * s.fpsDen) / f64(s.fpsNum)
+        b = f64(late) / 1.0e9 + f64((index + 1) * s.fpsDen) / f64(s.fpsNum)
+    }
+    return Window(a, b, u64(num.ceil(a * f64(rate) - 1.0e-5)), u64(num.ceil(b * f64(rate) - 1.0e-5)))
+}
+
+// The loudest sample of a stereo track between two places. What lies outside is silent.
+fn loudest(track: u64[], first: u64, stop: u64) -> Result<f64> {
+    end = stop
+    if end > track[0] { end = track[0] }
+    most = 0.0
+    for i in first * 2..end * 2 {
+        x = num.abs(fromBits(track[8 + i]))
+        if x - x != 0.0 { return failure("a sample of the sound is not a number") }
+        if x > most { most = x }
+    }
+    return success(most)
+}
+
+// ---- The sheet ----
+
+fn grid(width: u64, height: u64, count: u64, p: Plan) -> Result<Grid> {
+    if p.center < 0 && count == 1 { return success(Grid(width, height, 1, width, height, 0, 0)) }
+    w = 512
+    h = 288
+    cells = count
+    if height > width {
+        large = count > 49
+        if p.center >= 0 { large = p.span / p.step > 24 }
+        w = 432
+        h = 768
+        if large {
+            w = 288
+            h = 512
+        }
+        cells = 2 * count
+    }
+    cols = 1
+    while cols < count && cols * cols < cells { cols = cols + 1 }
+    rows = (count + cols - 1) / cols
+    wide = GAP + cols * (w + GAP)
+    tall = GAP + rows * (h + BAR + GAP)
+    if wide * tall > MOST { return failure("contact sheet exceeds 40 MP") }
+    return success(Grid(wide, tall, cols, w, h, GAP, BAR))
+}
+
+fn left(g: Grid, slot: u64) -> u64 { return g.gap + slot % g.columns * (g.w + g.gap) }
+
+fn top(g: Grid, slot: u64) -> u64 { return g.gap + slot / g.columns * (g.h + g.bar + g.gap) }
+
+// Four places. Only an odd number of 32nds lies in the middle of two of them, and then the
+// even one counts.
+fn value(x: f64) -> string {
+    part = (x - num.floor(x)) * 16.0
+    if part - num.floor(part) != 0.5 { return commands.fixed(x, 4) }
+    return commands.fixed(commands.even(x * 10000.0) / 10000.0, 4)
+}
+
+fn caption(index: u64, seconds: f64, peak: f64, heard: bool, center: i64) -> string {
+    s = "f" + text(index) + " " + value(seconds) + "s"
+    if heard { s = s + " peak " + value(peak) }
+    if center == i64(index) { return "> " + s + " <" }
+    return s
+}
+
+fn upright(movie: u64, ns: u64) -> Result<Blob> {
+    s = videoin.source(movie)
+    c = canvas.make(s.width, s.height, f64(s.width), f64(s.height))
+    videoin.read(movie, ns, true, mut c)?
+    rgb = canvas.toRgb8(c)
+    return success(freeze(rgb))
+}
+
+fn page(movie: u64, starts: u64[], g: Grid, list: vector, captions: stringVector, fontPath: string) -> Result<Blob> {
+    s = videoin.source(movie)
+    if g.bar == 0 { return upright(movie, starts[list[0]]) }
+    if g.h * s.width / s.height < 2 || g.w * s.height / s.width < 2 { return failure("movie is too narrow for the selected sheet") }
+    out = commandssheet.page(g.width, g.height, 0)
+    // Each picture is decoded once and in the order of the movie, whatever order was asked for.
+    order = vector()
+    for n in list { push(mut order, n) }
+    sort(mut order)
+    for i in 0..order.len {
+        fresh = i == 0
+        if !fresh { fresh = order[i - 1] != order[i] }
+        if fresh {
+            rgb = upright(movie, starts[order[i]])?
+            tile = commandssheet.fitted(rgb, s.width, s.height, g.w, g.h, 2, 0)
+            for slot in 0..list.len { if list[slot] == order[i] { commandssheet.paste(mut out, g.width, left(g, slot), top(g, slot), tile, g.w) } }
+        }
+    }
+    points = 18
+    for c in captions {
+        fits = (g.w - 32) * 100 / (61 * c.len)
+        if fits < points { points = fits }
+    }
+    face = font.open(fontPath)
+    for slot in 0..captions.len {
+        strip = commandssheet.label(face, captions[slot], g.w, g.bar, points)
+        commandssheet.paste(mut out, g.width, left(g, slot), top(g, slot) + g.h, strip, g.w)
+    }
+    return success(freeze(out))
+}
+
+// ---- The command ----
+
+// Read the arguments. An error here is a mistake in them, with status 2.
+fn options(args: stringVector) -> Result<Options> {
+    found = dict()
+    texts = stringVector()
+    free = stringVector()
+    commands.parse(args, "--at --around --span --step --out", "--no-audio --json", mut found, mut texts, mut free)?
+    o = Options("", commands.option(found, texts, "--at", ""), commands.option(found, texts, "--around", ""), -1, -1, found["--no-audio"] > 0, commands.option(found, texts, "--out", ""), found["--json"] > 0)
+    if free.len == 0 { return failure("which movie?") }
+    if free.len > 1 { return failure("unexpected argument '" + free[1] + "'") }
+    o.input = free[0]
+    if found["--at"] > 0 && found["--around"] > 0 { return failure("--at and --around exclude each other") }
+    if found["--span"] > 0 {
+        if found["--around"] == 0 { return failure("--span needs --around") }
+        n = commands.whole(commands.option(found, texts, "--span", ""))?
+        if n > 1000000 { n = 1000000 }
+        o.span = i64(n)
+    }
+    if found["--step"] > 0 {
+        if found["--around"] == 0 { return failure("--step needs --around") }
+        n = commands.whole(commands.option(found, texts, "--step", ""))?
+        if n > 1000000 { n = 1000000 }
+        o.step = i64(n)
+    }
+    if o.out == "" { return failure("--out FILE.png is missing") }
+    return success(o)
+}
+
+fn check(o: Options) -> Result {
+    path = host.realPath(o.input)
+    if !path.ok { return failure(o.input + ": no such file") }
+    about = mediafolder.infoOf(path.value)?
+    if about.kind != mediafolder.Kind.File { return failure("expected a local movie file") }
+    if commandsreview.endingOf(o.out) != ".png" { return failure("expected a .png output path") }
+    there = mediafolder.infoOf(o.out)
+    if there.ok {
+        k = there.value
+        if k.kind != mediafolder.Kind.File { return failure("expected a regular PNG output, not a symlink or directory") }
+        if commandsreview.sameFile(path.value, o.out) { return failure("output must differ from input") }
+    }
+    return path
+}
+
+fn json(o: Options, p: Plan, g: Grid, list: vector, times: vector, heard: bool) -> string {
+    s = "{\"out\":" + jsonQuote(o.out)
+    if p.center >= 0 { s = s + ",\"around\":" + text(p.center) + ",\"span\":" + text(p.span) }
+    rows = stringVector()
+    for i in 0..list.len {
+        r = "{\"index\":" + text(list[i]) + ",\"time_s\":" + number(times[i * 3]) + ",\"end_s\":" + number(times[i * 3 + 1])
+        if heard { r = r + ",\"peak\":" + number(times[i * 3 + 2]) }
+        if p.center < 0 { r = r + ",\"tile\":[" + text(left(g, i)) + "," + text(top(g, i)) + "," + text(g.w) + "," + text(g.h) + "]" }
+        push(mut rows, r + "}")
+    }
+    s = s + ",\"frames\":[" + joinText(rows, ",") + "]"
+    if p.stepped { s = s + ",\"step\":" + text(p.step) }
+    return s + "}\n"
+}
+
+// The shortest number that reads back the same: 3 and not 3.0.
+fn number(bits: u64) -> string {
+    s = decimal.write(fromBits(bits))
+    if commands.ends(s, ".0") { return commands.cut(s, 0, s.len - 2) }
+    return s
+}
+
+fn extract(root: string, o: Options) -> Result {
+    path = check(o)?
+    s = videoin.open(path)?
+    list = vector()
+    p = select(o, s.frames, mut list)?
+    g = grid(s.width, s.height, list.len, p)?
+    about = array(2)
+    if !o.mute {
+        heard = host.hostSoundOpen(path, mut about)
+        if !heard.ok { return failure(heard.error + "; use --no-audio to leave the sound alone") }
+    }
+    rate = about[1]
+    track = array(8 + about[0] * 2)
+    if rate > 0 { host.hostSoundTake(mut track) }
+    facts = videoin.words(s.movie)
+    starts = videoin.starts(s.movie)
+    // The start and the end in seconds and the peak of every frame.
+    times = vector()
+    captions = stringVector()
+    said = ""
+    for n in list {
+        w = window(s, starts, facts[18], n, facts[8] == 1, rate)
+        peak = 0.0
+        if rate > 0 { peak = loudest(track, w.first, w.stop)? }
+        push(mut times, floatBits(w.begins))
+        push(mut times, floatBits(w.ends))
+        push(mut times, floatBits(peak))
+        push(mut captions, caption(n, w.begins, peak, rate > 0, p.center))
+        said = said + "f" + text(n) + "  " + commands.fixed(w.begins, 6) + "s"
+        if rate > 0 { said = said + "  peak=" + commands.fixed(peak, 6) }
+        said = said + "\n"
+    }
+    pixels = page(s.movie, starts, g, list, captions, root + "/fonts/IBMPlexMono-Regular.ttf")?
+    videoin.close(s.movie)
+    file = capturepng.encode(pixels, g.width, g.height, 3, false)
+    commands.publish(o.out, file)?
+    if o.json { return success(json(o, p, g, list, times, rate > 0)) }
+    return success(said + "frames: wrote " + o.out + "\n")
+}
+
+fn run(root: string, args: stringVector, mut out: stringVector, mut err: stringVector) -> u64 {
+    if commands.has(args, "--help") || commands.has(args, "-h") {
+        push(mut out, usage())
+        return 0
+    }
+    o = options(args)
+    if !o.ok {
+        push(mut err, "velashot frames: " + o.error + ". Try --help\n")
+        return 2
+    }
+    r = extract(root, o.value)
+    if !r.ok {
+        push(mut err, "velashot frames: " + r.error + "\n")
+        return 1
+    }
+    push(mut out, r.value)
+    return 0
+}
