@@ -1,0 +1,58 @@
+# 2D drawing, effects and the look on the GPU
+
+With `--gpu` a film should also draw, blur, mix its shutter samples and get its look on the Mac's GPU, as Bloodshot does. This page is the plan and the rules for the four parts. It becomes the overview when they are done.
+
+## Where the time goes
+
+One 1920 x 1080 frame with 8 shutter samples, one core of an M4 Pro:
+
+| Film | Time | Most of it |
+| --- | --- | --- |
+| Write It Plain | 0.4 s | Adding the samples up 34 to 41%, clearing the canvas 12 to 22%, text 11%, fills and spans 20%, bytes for the movie 7 to 9% |
+| Release Day | 0.4 s | |
+| Copper Relay | 1.3 s | The look, about 90% |
+
+With ten processes the first two render at about 25 frames a second and Copper Relay at 8. The goals with `--gpu` are 100 and 60. The times of single effects and looks are in [vector2d.md](vector2d.md) and [look.md](look.md).
+
+## Parts
+
+| Part | Packages | Library | Buffers |
+| --- | --- | --- | --- |
+| paint | `gpucanvas`, `gpupaint`, and the calls in `film`, `canvas`, `draw`, `font` | `solve_paint` | 64 to 95 |
+| look | `gpulook`, and the calls in `grade*`, `stagegrade`, `stagelens` | `solve_look` | 96 to 127 |
+| effect | `gpueffect`, and the calls in `layer`, `effect`, `transition`, `stagepaint` | `solve_effect` | 128 to 159 |
+| stamp | `gpustamp`, and the calls in `stamp*`, the cloths and lens cards of `effect` | `solve_stamp` | 160 to 191 |
+
+Each part owns `native/mac/shaders/solve_NAME_core.metal` (kernels by hand), `solve_NAME_loops.py` (loops that `solve.py` takes from the packages) and the generated `solve_NAME.metal`. Only `paint` changes `solve.py`, `solve_core.metal`, `gpusolve` and `native/mac/*.m`. The others ask it.
+
+## Rules
+
+1. **The CPU stays the default and the reference.** Without `--gpu` every byte is as before. A kernel does what our package does, with its formulas, seeds and order. Prefer a loop that `solve.py` translates over one by hand. Read Bloodshot's shader for the way it splits the work.
+2. **The same picture.** After encoding, no channel of a test picture is off by more than 1 of 255, and the mean is below 0.02. Grain and noise come from whole numbers, so they have the same pattern. Write down every exception with its reason.
+3. **One switch.** `gpusolve.wanted()` says whether to try. If anything fails, the CPU does the work and `gpusolve.leave` says why, once.
+4. **No stale pixels.** While the GPU has the newest pixels of a canvas, code that does not know about it must not see old ones. See below.
+5. **Measure first and last.** A part goes to the GPU only where it is faster, including the way there and back, also for small areas. Give times for one picture, and for a movie with all processes.
+6. **Apple's compiler** gets some calls wrong. Run `python3 native/mac/shaders/farcalls.py`, which must find none.
+7. **Tests.** `tests/gpuNAME.vel` compares both processors on every kernel and says so if the Mac has no GPU. The existing tests keep passing without `--gpu`.
+
+## Who has the newest pixels
+
+`gpucanvas` keeps a twin of a canvas or a plate in a buffer. It has the same words as the array, header included, each with 32 bits: word i of the buffer is word i of the array. So a loop with `c[8 + i * 3]` translates as it is. Word 7, the look of a stage, is always 0 there.
+
+| Function | Meaning |
+| --- | --- |
+| `bring(c) -> Result<u64>` | The number of a buffer with the newest pixels. It does not wait for the GPU |
+| `touched(mut c)` | A kernel wrote to that buffer |
+| `there(c) -> bool` | The GPU has the newest pixels, or the canvas is new and black. If not, the way there may cost more than a small job |
+| `settle(c)` | Bring the pixels back now. This is only for speed |
+| `erase(mut c) -> bool` | Black, or clear on a plate, without looking at the pixels. False if the CPU has to do it |
+
+While the GPU has the newest pixels, the memory pages of the array are locked. Code that reads or writes a pixel, in a package or in a film, stops there, the pixels come back, and it goes on. So nobody has to call `settle`. [gpupaint.md](gpupaint.md) explains it.
+
+- Make canvases with `canvas.make` and plates with `canvas.plate(width, height, stageW, stageH)`, not with `array()`. Other arrays work too, but their pixels go there and back each time.
+- The buffer goes back by itself when the array ends.
+- `gpusolve.run` does not wait for the GPU. `take`, `held`, and a `load` or `room` for a buffer that is still in use do. An error of the GPU itself comes from the next call that waits.
+- `gpusolve.fresh(slot, words)` gives an empty buffer without waiting. Call it before `load` for a list or a table that belongs to one step.
+- Put all steps of one effect into one `run`. Either all of them go to the GPU or none, so the CPU can still do the work when it fails.
+
+Until this is in the shared tree, the other parts copy the whole canvas in and out with `gpusolve.load` and `take`, in one place of their package.

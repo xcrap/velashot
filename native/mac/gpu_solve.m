@@ -6,8 +6,8 @@
 #include <math.h>
 #include <stdlib.h>
 
-// The last buffer holds the registers: numbers that one kernel leaves for the next.
-enum { SLOTS = 64, HELD = SLOTS - 1, HELD_WORDS = 4096, WORDS_AT = 29, HELD_AT = 30, WORDS = 64, GUARD = WORDS - 1, GROUP = 256 };
+// Buffer 63 holds the registers: numbers that one kernel leaves for the next.
+enum { SLOTS = 256, HELD = 63, HELD_WORDS = 4096, WORDS_AT = 29, HELD_AT = 30, WORDS = 64, GUARD = WORDS - 1, GROUP = 256 };
 
 static const char liquid_source[] = {
 #embed "shaders/solve_liquid.metal"
@@ -30,6 +30,18 @@ static const char sprite_source[] = {
 static const char river_source[] = {
 #embed "shaders/solve_river.metal"
     , 0};
+static const char paint_source[] = {
+#embed "shaders/solve_paint.metal"
+    , 0};
+static const char look_source[] = {
+#embed "shaders/solve_look.metal"
+    , 0};
+static const char effect_source[] = {
+#embed "shaders/solve_effect.metal"
+    , 0};
+static const char stamp_source[] = {
+#embed "shaders/solve_stamp.metal"
+    , 0};
 
 static const char *source_of(const char *library) {
     if (!strcmp(library, "liquid")) return liquid_source;
@@ -39,6 +51,10 @@ static const char *source_of(const char *library) {
     if (!strcmp(library, "steam")) return steam_source;
     if (!strcmp(library, "sprite")) return sprite_source;
     if (!strcmp(library, "river")) return river_source;
+    if (!strcmp(library, "paint")) return paint_source;
+    if (!strcmp(library, "look")) return look_source;
+    if (!strcmp(library, "effect")) return effect_source;
+    if (!strcmp(library, "stamp")) return stamp_source;
     return NULL;
 }
 

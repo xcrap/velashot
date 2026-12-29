@@ -1,6 +1,6 @@
 // Made by solve.py from solve_core.metal, solve_river_core.metal and the
 // packages below. Do not edit: change those and run it again.
-// from c510c7f472ee1cb23368f3ac3af208c126a39727: fluid num river riverair riverflood riverlight riveroptics riverrapids riverrock riverstone riverview solve vec
+// from bd81055a05918cd464207db75d2e904c3a4873ed: fluid num river riverair riverflood riverlight riveroptics riverrapids riverrock riverstone riverview solve vec
 // What every solver on the GPU shares: numbers, vectors, sums over all cells and
 // prefix sums. solve.py puts the kernels that it makes from the packages behind it.
 #include <metal_stdlib>

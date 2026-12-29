@@ -2,7 +2,8 @@
 
 The Vela packages are the reference. A loop over cells or particles becomes a
 kernel with one thread for each pass, and every formula in it comes from the same
-lines. LIBRARIES below names the loops. What needs another method on the GPU, such
+lines. LIBRARIES below names the loops, and so does LOOPS in solve_NAME_loops.py for a
+library that has such a file. What needs another method on the GPU, such
 as sums over all cells, sorting and the pressure solver, is written by hand in
 solve_core.metal and solve_NAME_core.metal.
 
@@ -456,15 +457,30 @@ def build(library, loops, root, here):
 
 
 def sources(here, library):
-    out = [__file__, translate.__file__, f'{here}/solve_core.metal', f'{here}/solve_{library}_core.metal']
+    out = [__file__, translate.__file__, f'{here}/solve_core.metal', f'{here}/solve_{library}_core.metal', f'{here}/solve_{library}_loops.py']
     return [p for p in out if os.path.exists(p)]
+
+
+def separate(here):
+    """The libraries that list their loops in a file of their own, solve_NAME_loops.py."""
+    out = {}
+    for file in sorted(os.listdir(here)):
+        m = re.fullmatch(r'solve_(\w+)_loops\.py', file)
+        if m:
+            space = {'Loop': Loop}
+            exec(compile(open(f'{here}/{file}').read(), file, 'exec'), space)
+            out[m[1]] = space['LOOPS']
+    return out
 
 
 def main(check=False):
     here = os.path.dirname(os.path.abspath(__file__))
     root = os.path.join(here, '..', '..', '..', 'packages')
     bad = 0
-    for library, loops in LIBRARIES.items():
+    # Some tests have the shaders without the packages.
+    if not os.path.isdir(root):
+        return 0
+    for library, loops in {**LIBRARIES, **separate(here)}.items():
         needs = {s.module for s in loops.values()}
         if not all(os.path.exists(f'{root}/{m}/{m}.vel') for m in needs):
             continue
