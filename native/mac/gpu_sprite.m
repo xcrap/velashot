@@ -172,6 +172,7 @@ vx_result vx_ext_hostSprites(uint64_t *canvas, uint64_t canvasLen, const uint64_
         free(boxes);
         mac_solved++;
 
+        mac_wake_mut(canvas, canvasLen);
         const float *over = layer.contents;
         dispatch_apply((size_t)down, DISPATCH_APPLY_AUTO, ^(size_t row) {
             const float *l = over + row * across * 4;

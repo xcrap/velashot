@@ -51,6 +51,41 @@ id<MTLComputePipelineState> mac_pipeline(NSString *source, NSString *name, NSStr
 id<MTLComputePipelineState> mac_pipeline_with(NSString *source, NSString *name, NSArray<NSString *> *tests, NSString **why);
 // Wait for a command buffer and turn a failure into text.
 bool mac_wait(id<MTLCommandBuffer> work, NSString *what, NSString **why);
+// ---- gpu_queue.m: work that nobody waits for yet ----
+// The open command buffer, with no encoder in it, and the encoder for kernels. The number of
+// the open one is `mac_serial`. Call `mac_step` after each step: it sends the work off when
+// the GPU has nothing to do or many steps have come together.
+id<MTLCommandBuffer> mac_work(void);
+id<MTLComputeCommandEncoder> mac_compute(void);
+uint64_t mac_serial(void);
+void mac_step(int kernels);
+void mac_send(void);
+// Whether the GPU is done with that command buffer. The others wait for it, or for all work.
+bool mac_passed(uint64_t serial);
+bool mac_until(uint64_t serial, NSString **why);
+bool mac_finish(NSString **why);
+void mac_break(void);
+// Buffers that go around. Who gives one back says which command buffer used it last.
+id<MTLBuffer> mac_get(uint64_t bytes, bool idle, NSString **why);
+void mac_give(id<MTLBuffer> buffer, uint64_t serial);
+void mac_forget(void);
+
+// ---- gpu_canvas.m: canvases with their pixels on the GPU ----
+// Numbers of buffers from here on belong to canvases.
+enum { MAC_CANVASES = 256, MAC_CANVAS_MOST = 1040 };
+id<MTLBuffer> mac_canvas(uint64_t slot);
+void mac_canvas_used(uint64_t slot);
+void mac_canvas_home(void);
+// Pixels that the GPU has come back at the first touch, but only one thread may touch them.
+// So call this before threads or the system get a canvas or anything else from Vela.
+static inline void mac_wake(const uint64_t *words, uint64_t len) {
+    if (len > 8) (void)*(volatile const uint64_t *)(words + 8);
+}
+// The same for one that they write to.
+static inline void mac_wake_mut(uint64_t *words, uint64_t len) {
+    if (len > 8) *(volatile uint64_t *)(words + 8) = *(volatile uint64_t *)(words + 8);
+}
+
 // The Metal source of a solver, from gpu_solve.m.
 NSString *mac_solver(const char *library, NSString **why);
 // How often this process solved or painted something on the GPU, apart from path tracing.

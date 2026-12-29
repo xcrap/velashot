@@ -1,7 +1,8 @@
 // Runs the kernels of shaders/solve_*.metal for packages/gpusolve. The arrays of a
 // solver live in numbered buffers, with a word of 32 bits for each of the 64 on the
 // CPU: whole numbers stay whole and doubles become floats. One call runs a list of
-// kernels in order, and the next one starts when all have written their words.
+// kernels in order, and the next one starts when all have written their words. The call does
+// not wait for them. Whoever wants to read or replace words that a kernel may still use does.
 #import "mac.h"
 #include <math.h>
 #include <stdlib.h>
@@ -59,6 +60,16 @@ static const char *source_of(const char *library) {
 }
 
 static id<MTLBuffer> buffers[SLOTS];
+// The command buffer that used each of them last.
+static uint64_t serials[SLOTS];
+
+// Numbers from MAC_CANVASES on are the twins of canvases, in gpu_canvas.m.
+static id<MTLBuffer> buffer_of(uint64_t slot) { return slot < SLOTS ? buffers[slot] : mac_canvas(slot); }
+
+static void used_now(uint64_t slot) {
+    if (slot < SLOTS) serials[slot] = mac_serial();
+    else mac_canvas_used(slot);
+}
 
 // ---- Words ----
 
@@ -97,6 +108,8 @@ static bool room(uint64_t slot, uint64_t words, NSString **why) {
     uint64_t bytes = MAX(words, 1ull) * 4;
     id<MTLBuffer> old = buffers[slot];
     if (old && old.length >= bytes) return true;
+    // The old words move, so the GPU has to be done with them.
+    if (old && !mac_until(serials[slot], why)) return false;
     id<MTLBuffer> new = bytes <= device.maxBufferLength ? [device newBufferWithLength:bytes options:MTLResourceStorageModeShared] : nil;
     if (!new) {
         *why = [NSString stringWithFormat:@"%llu MB for a solver do not fit in GPU memory", bytes >> 20];
@@ -104,7 +117,26 @@ static bool room(uint64_t slot, uint64_t words, NSString **why) {
     }
     if (old) memcpy(new.contents, old.contents, old.length);
     buffers[slot] = new;
+    serials[slot] = 0;
     return true;
+}
+
+// A buffer of at least this many words, whose old words do not matter. The kernels that still
+// use the last one keep it, so this never waits.
+vx_result vx_ext_hostSolveFresh(uint64_t slot, uint64_t words) {
+    @autoreleasepool {
+        NSString *why = nil;
+        if (!mac_device(&why)) return mac_fail(@"%@", why);
+        if (slot >= SLOTS || slot == HELD) return mac_fail(@"there is no buffer %llu", slot);
+        uint64_t bytes = MAX(words, 1ull) * 4;
+        if (buffers[slot] && buffers[slot].length >= bytes && mac_passed(serials[slot])) return mac_ok();
+        id<MTLBuffer> new = mac_get(bytes, true, &why);
+        if (!new) return mac_fail(@"%@", why);
+        mac_give(buffers[slot], serials[slot]);
+        buffers[slot] = new;
+        serials[slot] = 0;
+        return mac_ok();
+    }
 }
 
 // A buffer of at least this many words. It keeps its words when it grows.
@@ -116,14 +148,21 @@ vx_result vx_ext_hostSolveRoom(uint64_t slot, uint64_t words) {
 }
 
 // Whether the solvers of this process have left the GPU. 1 makes them leave it and frees
-// the buffers.
+// the buffers. 2 is for tests: from now on it looks as if the GPU had failed.
 uint64_t vx_ext_hostSolveOff(uint64_t leave) {
     static bool off;
-    if (leave) {
-        off = true;
-        // A forked process leaves the buffers of its parent alone.
-        for (int i = 0; mac_device(NULL) && i < SLOTS; i++) buffers[i] = nil;
+    if (leave == 2) {
+        mac_break();
+        return off;
     }
+    // A forked process leaves the buffers of its parent alone.
+    if (leave && !off && mac_device(NULL)) @autoreleasepool {
+        mac_canvas_home();
+        mac_finish(NULL);
+        for (int i = 0; i < SLOTS; i++) buffers[i] = nil;
+        mac_forget();
+    }
+    if (leave) off = true;
     return off;
 }
 
@@ -135,7 +174,10 @@ static bool inside(uint64_t from, uint64_t count, uint64_t size) { return from <
 
 vx_result vx_ext_hostSolveLoad(uint64_t slot, const uint64_t *words, uint64_t len, const uint64_t *ranges, uint64_t rangesLen) {
     @autoreleasepool {
+        NSString *why = nil;
         if (slot >= SLOTS || !buffers[slot]) return mac_fail(@"buffer %llu is empty", slot);
+        if (!mac_until(serials[slot], &why)) return mac_fail(@"%@", why);
+        mac_wake(words, len);
         uint32_t *held = buffers[slot].contents;
         for (uint64_t r = 0; r + 3 < rangesLen; r += 4) {
             uint64_t count = ranges[r + 2], kind = ranges[r + 3], size = kind == LONG ? 2 : 1;
@@ -153,7 +195,10 @@ vx_result vx_ext_hostSolveLoad(uint64_t slot, const uint64_t *words, uint64_t le
 
 vx_result vx_ext_hostSolveTake(uint64_t slot, uint64_t *words, uint64_t len, const uint64_t *ranges, uint64_t rangesLen) {
     @autoreleasepool {
+        NSString *why = nil;
         if (slot >= SLOTS || !buffers[slot]) return mac_fail(@"buffer %llu is empty", slot);
+        if (!mac_until(serials[slot], &why)) return mac_fail(@"%@", why);
+        mac_wake_mut(words, len);
         const uint32_t *held = buffers[slot].contents;
         for (uint64_t r = 0; r + 3 < rangesLen; r += 4) {
             uint64_t count = ranges[r + 2], kind = ranges[r + 3], size = kind == LONG ? 2 : 1;
@@ -276,6 +321,7 @@ static const Bound *bound(const Bounds *in, const char *name) {
     return NULL;
 }
 
+// Without an encoder this only checks the step.
 static bool encode(id<MTLComputeCommandEncoder> work, VelashotSolver *solver, NSString *name, uint64_t threads, const Bounds *own, const Bounds *common, uint32_t guard, NSString **why) {
     VelashotKernel *k = solver->kernels[name];
     if (!k) *why = [NSString stringWithFormat:@"there is no kernel %@", name];
@@ -296,70 +342,81 @@ static bool encode(id<MTLComputeCommandEncoder> work, VelashotSolver *solver, NS
             return false;
         }
         if (k->kinds[i] == BUFFER) {
-            if (b->value >= SLOTS || !buffers[b->value]) {
+            if (!buffer_of(b->value)) {
                 *why = [NSString stringWithFormat:@"%s of the kernel %@ is in the empty buffer %llu", k->names[i], name, b->value];
                 return false;
             }
-            [work setBuffer:buffers[b->value] offset:0 atIndex:slot++];
+            if (work) {
+                [work setBuffer:buffer_of(b->value) offset:0 atIndex:slot++];
+                used_now(b->value);
+            }
         } else words[count++] = k->kinds[i] == REAL ? shorter(b->value) : (uint32_t)b->value;
     }
     if (used != own->count) {
         *why = [NSString stringWithFormat:@"the kernel %@ got an argument that it does not take", name];
         return false;
     }
+    if (!work) return true;
     words[GUARD] = guard;
     [work setBytes:words length:sizeof words atIndex:WORDS_AT];
     [work setBuffer:buffers[HELD] offset:0 atIndex:HELD_AT];
+    used_now(HELD);
     NSUInteger group = MIN(MIN((NSUInteger)GROUP, k->pipeline.maxTotalThreadsPerThreadgroup), (NSUInteger)threads);
     [work dispatchThreads:MTLSizeMake((NSUInteger)threads, 1, 1) threadsPerThreadgroup:MTLSizeMake(group, 1, 1)];
     return true;
 }
 
+// Read a list of steps. Without an encoder this only checks them.
+static bool walk(const char *library, VelashotSolver *solver, const char *steps, id<MTLComputeCommandEncoder> encoder, int *kernels, NSString **why) {
+    static Bounds own, common;
+    common.count = 0;
+    uint32_t guard = 0;
+    bool good = true;
+    for (const char *p = steps; good && *p;) {
+        const char *line = p, *end = NULL;
+        if (*p == ':') end = arguments(p + 1, &common);
+        else if (*p == '?') {
+            char *after = (char *)p + 1;
+            guard = p[1] == ' ' ? (uint32_t)strtoul(p + 1, &after, 10) + 1 : 0;
+            end = guard <= HELD_WORDS ? after : NULL;
+        } else {
+            size_t n = strcspn(p, " \n");
+            char *after = NULL;
+            uint64_t threads = p[n] == ' ' ? strtoull(p + n, &after, 10) : 0;
+            own.count = 0;
+            ++*kernels;
+            if (after && after != p + n && (end = arguments(after, &own)))
+                good = encode(encoder, solver, [[NSString alloc] initWithBytes:p length:n encoding:NSUTF8StringEncoding], threads, &own, &common, guard, why);
+        }
+        if (good && (!end || (*end && *end != '\n'))) {
+            *why = [NSString stringWithFormat:@"a step of the solver %s makes no sense: %.*s", library, (int)strcspn(line, "\n"), line];
+            good = false;
+        }
+        if (good) p = *end ? end + 1 : end;
+    }
+    return good;
+}
+
 uint64_t mac_solved;
 
-// Run kernels in order and wait for the last one. Each line of `steps` is one of
+// Run kernels in order. Each line of `steps` is one of
 //
 //     NAME THREADS argument=number ...    a kernel, with a double as its bits
 //     : argument=number ...               arguments for all kernels below
 //     ? register                          skip the kernels below while it is not zero
 //     ?                                   no longer
+//
+// Either all of them go to the GPU or, with a reason, none. This does not wait for them.
 vx_result vx_ext_hostSolveRun(const char *library, const char *steps) {
     @autoreleasepool {
         NSString *why = nil;
         if (!mac_device(&why)) return mac_fail(@"%@", why);
         VelashotSolver *solver = solver_of(library, &why);
         if (!solver || !room(HELD, HELD_WORDS, &why)) return mac_fail(@"%@", why);
-        id<MTLCommandBuffer> work = [mac_queue() commandBuffer];
-        id<MTLComputeCommandEncoder> encoder = [work computeCommandEncoder];
-        static Bounds own, common;
-        common.count = 0;
-        uint32_t guard = 0;
-        bool good = true;
-        for (const char *p = steps; good && *p;) {
-            const char *line = p, *end = NULL;
-            if (*p == ':') end = arguments(p + 1, &common);
-            else if (*p == '?') {
-                char *after = (char *)p + 1;
-                guard = p[1] == ' ' ? (uint32_t)strtoul(p + 1, &after, 10) + 1 : 0;
-                end = guard <= HELD_WORDS ? after : NULL;
-            } else {
-                size_t n = strcspn(p, " \n");
-                char *after = NULL;
-                uint64_t threads = p[n] == ' ' ? strtoull(p + n, &after, 10) : 0;
-                own.count = 0;
-                if (after && after != p + n && (end = arguments(after, &own)))
-                    good = encode(encoder, solver, [[NSString alloc] initWithBytes:p length:n encoding:NSUTF8StringEncoding], threads, &own, &common, guard, &why);
-            }
-            if (good && (!end || (*end && *end != '\n'))) {
-                why = [NSString stringWithFormat:@"a step of the solver %s makes no sense: %.*s", library, (int)strcspn(line, "\n"), line];
-                good = false;
-            }
-            if (good) p = *end ? end + 1 : end;
-        }
-        [encoder endEncoding];
-        if (!good) return mac_fail(@"%@", why);
-        [work commit];
-        if (!mac_wait(work, [NSString stringWithFormat:@"the solver %s", library], &why)) return mac_fail(@"%@", why);
+        int kernels = 0, again = 0;
+        if (!walk(library, solver, steps, nil, &kernels, &why)) return mac_fail(@"%@", why);
+        if (!walk(library, solver, steps, mac_compute(), &again, &why)) return mac_fail(@"%@", why);
+        mac_step(kernels);
         mac_solved++;
         return mac_ok();
     }
