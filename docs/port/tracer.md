@@ -214,36 +214,15 @@ The layers follow in this order. `tracewide.layerAt(layers, layer)` gives the fi
 
 `traceplan.plain()` returns 192 words with upstream's defaults. `packages/traceplan/traceplan.vel` names and explains each word: sampling, sky, lens, reservoirs, history, fog, air and probes. The first 64 words have the layout of `trace.render`.
 
-## What the GPU renderer has to refuse
+## Wide scenes on the GPU
 
-With `--gpu`, `packages/gpuwide` draws scenes of `worldwide` with a translation of `tracewide.pixel` and all it calls. After a change there, run `python3 native/mac/shaders/translate.py` from the repository root. The rest of this section is for a renderer that knows plain scenes only.
+With `--gpu`, `packages/gpuwide` draws scenes of `worldwide` with a translation of `tracewide.pixel` and all it calls. After a change there, run `python3 native/mac/shaders/translate.py` from the repository root and commit `wide.metal` with it. [gpuwide.md](gpuwide.md) has the details.
 
-A scene of `worldwide` shows itself in three ways. Each one alone is enough:
+A renderer that knows plain scenes only can tell a scene of `worldwide` in three ways. Each one alone is enough:
 
 - World word 13 is not 0. This covers all lights, objects, masks, domes, mists, panes, fires and materials.
 - Plan word 11 is 1.
 - The plan is 192 words long. A plain plan has the same length with 64 lights, so do not rely on this one alone.
-
-A GPU renderer that learns some of these features should read the bits of word 13 first. These features have no bit of their own and show elsewhere:
-
-| Feature | Where it shows |
-| --- | --- |
-| maps, grain, wear, fuzz, films, coat color, anisotropy | the material words above 11 that are not neutral, or `derived` without `isPlain` |
-| dome | word 24 |
-| mists, panes, fire, balls, boxes without mist | words 26, 28, 29, 21 and 31 |
-| instances | word 19 |
-| scrims, bounce cards, optical shells | bits 4096 and 16 of word 13, and words 13 to 15 of an object |
-| a star | a light of kind 7, and plan word 166 |
-| lights that need more than a panel | the kind, map, cone and doors in the light record |
-| lens | plan words 80 to 87 |
-| fog, air, shafts | plan words 96 and 112 |
-| photons, reservoirs, probes, history | plan words 70, 88, 143 and 90 |
-| fewer or more samples for some pixels | plan words 91 and 92 |
-| rough reflections of rough reflections kept soft, `filterGlossy` | plan word 68 |
-| reflections and what lies behind glass traced one by one, `splitGlass` | plan word 71 |
-| more than one fire, or a fire of `tracesmoke` | the head words 4 to 7 of the fire at word 29 |
-
-Two new meanings hide in words that a plain reader already knows. `rock` changes how the albedo works, and `derived` replaces tests of single words. Both sit in the copy that `worldwide.build` makes.
 
 ## Functions
 

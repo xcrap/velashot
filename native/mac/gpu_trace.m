@@ -181,8 +181,36 @@ static void dispatch(id<MTLComputeCommandEncoder> encoder, id<MTLComputePipeline
 static uint64_t pictures;
 uint64_t vx_ext_hostGpuPictures(void) { return pictures; }
 
+// The film that the denoiser starts from, in the 18 words of trace.pixel: both
+// lobes with their variances, normal, tint, depth, roughness, second hit, id.
+enum { FILM_WORDS = 18 };
+static bool raw_film(uint64_t *film, const float *lobes, const struct TraceGuide *guides, uint64_t pixels) {
+    for (uint64_t i = 0; i < pixels; i++) {
+        const struct TraceGuide *g = guides + i;
+        const float *from = lobes + i * 8;
+        const float rest[9] = {g->normal[0], g->normal[1], g->normal[2], g->tint[0], g->tint[1], g->tint[2], g->depth, g->rough, g->second};
+        for (int k = 0; k < 8; k++) if (!isfinite(from[k])) return false;
+        for (int k = 0; k < 9; k++) if (!isfinite(rest[k])) return false;
+    }
+    for (uint64_t i = 0; i < pixels; i++) {
+        const struct TraceGuide *g = guides + i;
+        uint64_t *to = film + i * FILM_WORDS;
+        for (int k = 0; k < 8; k++) to[k] = mac_bits(lobes[i * 8 + k]);
+        for (int k = 0; k < 3; k++) {
+            to[8 + k] = mac_bits(g->normal[k]);
+            to[11 + k] = mac_bits(g->tint[k]);
+        }
+        to[14] = mac_bits(g->depth);
+        to[15] = mac_bits(g->rough);
+        to[16] = mac_bits(g->second);
+        to[17] = g->id;
+    }
+    return true;
+}
+
 // Trace a plan of packages/trace into a canvas. `tune` holds the firefly limit
-// and the three spreads of the denoiser, as doubles.
+// and the three spreads of the denoiser, as doubles. A fifth word that is not
+// zero asks for the film before the denoiser instead, without a header.
 vx_result vx_ext_hostGpuTrace(uint64_t *canvas, uint64_t canvasLen, const uint64_t *world, uint64_t worldLen,
                               const uint64_t *plan, uint64_t planLen, const uint64_t *lut, uint64_t lutLen,
                               const uint64_t *digits, uint64_t digitsLen, const uint64_t *tune, uint64_t tuneLen) {
@@ -197,10 +225,13 @@ vx_result vx_ext_hostGpuTrace(uint64_t *canvas, uint64_t canvasLen, const uint64
             return mac_wide(canvas, canvasLen, world, worldLen, plan, planLen, lut, lutLen, digits, digitsLen, tune, tuneLen, &pictures);
         }
         if (planLen < 64 || tuneLen < 4 || lutLen < 28 * 28 * 2) return mac_fail(@"the render plan is cut short");
-        const uint64_t width = plan[0], height = plan[1], samples = plan[2], passes = plan[6];
+        const uint64_t width = plan[0], height = plan[1], samples = plan[2];
+        const bool raw = tuneLen > 4 && tune[4];
+        const uint64_t passes = raw ? 1 : plan[6];
         if (!width || !height || width > 16384 || height > 16384) return mac_fail(@"the picture must be from 1 to 16384 pixels wide and high");
         const uint64_t pixels = width * height;
-        if (canvasLen < 8 + pixels * 3 || canvas[0] != width || canvas[1] != height) return mac_fail(@"the canvas does not match the plan");
+        if (raw && canvasLen != pixels * FILM_WORDS) return mac_fail(@"the film does not match the plan");
+        if (!raw && (canvasLen < 8 + pixels * 3 || canvas[0] != width || canvas[1] != height)) return mac_fail(@"the canvas does not match the plan");
         if (!samples || samples > UINT32_MAX || plan[3] > 1024 || passes > 8) return mac_fail(@"the plan asks for too many samples, bounces or passes");
         const uint64_t net = MIN(samples, (uint64_t)TRACE_NET);
         if (digitsLen < net * TRACE_AXES) return mac_fail(@"the sample table is cut short");
@@ -213,7 +244,7 @@ vx_result vx_ext_hostGpuTrace(uint64_t *canvas, uint64_t canvasLen, const uint64
         static id<MTLBuffer> last;
         static uint64_t lastKey;
         const uint64_t key = digest(plan, planLen) ^ digest(tune, tuneLen) * 3 ^ scene->key * 5;
-        if (last && lastKey == key && last.length == pixels * 12) {
+        if (!raw && last && lastKey == key && last.length == pixels * 12) {
             const float *from = last.contents;
             for (uint64_t i = 0; i < pixels * 3; i++) canvas[8 + i] = mac_bits(from[i]);
             pictures++;
@@ -239,9 +270,9 @@ vx_result vx_ext_hostGpuTrace(uint64_t *canvas, uint64_t canvasLen, const uint64
         id<MTLBuffer> table = [device newBufferWithLength:28 * 28 * 8 options:shared];
         id<MTLBuffer> points = [device newBufferWithLength:net * TRACE_AXES * 2 options:shared];
         id<MTLBuffer> states = [device newBufferWithLength:tileW * tileH * sizeof(struct TraceState) options:own];
-        id<MTLBuffer> lobes = [device newBufferWithLength:passes ? pixels * 32 : 32 options:own];
+        id<MTLBuffer> lobes = [device newBufferWithLength:passes ? pixels * 32 : 32 options:raw ? shared : own];
         id<MTLBuffer> next = [device newBufferWithLength:passes > 1 ? pixels * 32 : 32 options:own];
-        id<MTLBuffer> guides = [device newBufferWithLength:passes ? pixels * sizeof(struct TraceGuide) : 64 options:own];
+        id<MTLBuffer> guides = [device newBufferWithLength:passes ? pixels * sizeof(struct TraceGuide) : 64 options:raw ? shared : own];
         id<MTLBuffer> out = [device newBufferWithLength:pixels * 12 options:shared];
         if (!lamps || !table || !points || !states || !lobes || !next || !guides || !out) return mac_fail(@"a %llu x %llu picture does not fit in GPU memory", width, height);
         for (uint64_t i = 0; i < lights; i++) {
@@ -299,7 +330,7 @@ vx_result vx_ext_hostGpuTrace(uint64_t *canvas, uint64_t canvasLen, const uint64
                     }
                 }
             }
-        for (uint64_t pass = 0; pass < passes; pass++) {
+        for (uint64_t pass = 0; pass < passes && !raw; pass++) {
             struct TraceTile tile = {.width = (uint32_t)width, .height = (uint32_t)height, .pass = (uint32_t)pass, .last = pass + 1 == passes};
             id<MTLCommandBuffer> work = [queue commandBuffer];
             id<MTLComputeCommandEncoder> encoder = [work computeCommandEncoder];
@@ -319,6 +350,11 @@ vx_result vx_ext_hostGpuTrace(uint64_t *canvas, uint64_t canvasLen, const uint64
         }
         for (id<MTLCommandBuffer> work in flight)
             if (!mac_wait(work, @"tracing", &why)) return mac_fail(@"%@", why);
+        if (raw) {
+            if (!raw_film(canvas, lobes.contents, guides.contents, pixels)) return mac_fail(@"the GPU returned a pixel that is not a number");
+            pictures++;
+            return mac_ok();
+        }
         const float *from = out.contents;
         for (uint64_t i = 0; i < pixels * 3; i++) {
             if (!isfinite(from[i])) return mac_fail(@"the GPU returned a pixel that is not a number");

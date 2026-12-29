@@ -92,7 +92,7 @@ Later packages document their functions in `docs/port/`:
 | [finish](docs/port/finish.md) | `projecttext*`, `projecttrack*`, `cleanup*` |
 | [verify](docs/port/verify.md) | `verify*`, `measure*`, `qa*` |
 | [commands](docs/port/commands.md) | `commands*`, `worker*`, and the programs in `tools/` |
-| [native](docs/port/native.md) | `film`, `host`, `gpu*`, `encode`, `exr`, `picture`, `preview*`, `capture*`, `videoin*`, `viewer*`, `media*` |
+| [native](docs/port/native.md), [gpuwide](docs/port/gpuwide.md) | `film`, `host`, `gpu*`, `encode`, `exr`, `picture`, `preview*`, `capture*`, `videoin*`, `viewer*`, `media*` |
 
 ## Rules for every package
 

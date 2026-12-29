@@ -1,0 +1,99 @@
+# Wide scenes on the GPU
+
+`packages/gpuwide` draws the scenes of `packages/worldwide` with Metal when a film runs with `--gpu`. The CPU stays the default and the reference. `docs/port/native.md` describes the tracer for plain scenes.
+
+## How it works
+
+1. `tracewide.exposeBy` prepares the plan, the tables of lights, probes and reservoirs, and the sample points. Then it asks `gpuwide.expose` for the film.
+2. `native/mac/gpu_wide.m` copies the arrays to the GPU with 32-bit words, builds Metal's ray tracing structures from the meshes and objects of the World, and runs the shader in tiles of 512 by 512 pixels.
+3. The film comes back in the layout of `tracewide.spread`. Everything after that is the same code as without a GPU.
+
+The shader `native/mac/shaders/wide.metal` is made by a program. `translate.py` reads the Vela source of `tracewide.pixel` and of every function that it calls, and writes the same code in Metal. So a feature of the CPU tracer cannot be missing on the GPU, and both follow the same random numbers. `wide_core.metal` holds what is written by hand: numbers and vectors, ray casts through Metal's structures, holes and balls, and the kernel.
+
+### After a change in a traced package
+
+`native/build.sh` runs the translator before each native build. By hand:
+
+```
+python3 native/mac/shaders/translate.py          # write wide.metal if a package changed
+python3 native/mac/shaders/translate.py --check  # only compare
+```
+
+Commit `wide.metal` together with the package. `tests/gpuwide.py` fails if it does not match.
+
+The translator knows the part of Vela that these packages use. When it meets something else, it names the function and the line on standard error and marks `wide.metal` as stale. The GPU then leaves wide scenes to the CPU and says why. These need a change in `translate.py`:
+
+- A new 64-bit number in the path state, the plan or the light table (`WIDE_SLOTS`). Its upper half goes behind the words that the package counts, so that count has to be a constant like `tracepath.size`.
+- A function that returns an array (`ROOM`).
+- Another place that stores the surface point (`TOUCH`).
+- Another shape of the loop over the samples in `tracewide.pixel` (`CUT`).
+
+## Coverage
+
+| Step | State |
+| --- | --- |
+| Textures, weathering, coat, films, fuzz, thin surfaces, all lights, domes, sky | done |
+| Glass, dispersion, nested solids, instances, balls, the lens, motion blur | done |
+| Hair, fur, cloth, skin and flesh | done |
+| Fog, air, volumes, fire, smoke, mist, panes, stars | done |
+| Probes, reservoirs, history frames, sample counts for each pixel, refined edges, guides and layers | done for the paths. The CPU fills the tables of probes and reservoirs |
+| Photons and shafts of light | the picture is complete. The CPU traces the caustics and shafts that go on top |
+| Denoiser | on the CPU |
+| Picking and reveals | the picture is complete. `tracepick` casts its rays on the CPU, and `tracereveal` works on the finished film |
+
+Nothing of a wide scene is refused today. `leave` in `packages/gpu` prints the reason when that changes.
+
+Upstream's Metal files were read for reference. No code comes from them, because `tracewide` already ports the same formulas.
+
+## Functions
+
+| Function | Does |
+| --- | --- |
+| `gpuwide.expose(mut film, w, t, lut, o, digits, plate, words)` | The hook. False means that the CPU has to trace |
+| `gpuwide.trace(...)` | The same without looking at `--gpu`. Returns a `Result` |
+| `gpuwide.traceBy(..., tailored)` | `trace` with a choice of the shader |
+| `gpu.settled(done)` | What a result means for the caller: a picture, the CPU, or an error that stops the film |
+
+`trace` tailors the shader to pictures of at least 40 million paths (width × height × samples). Such a shader has no code for words that are zero in the whole scene. That is about a fifth faster and takes Metal up to two seconds to make, once for each set of features. The choice depends on the size alone, so a picture never depends on what was drawn before it.
+
+## Differences
+
+The 26 test programs of the renderer packages make 635 small films, up to 1024 samples per pixel. This is how far the GPU's are from the CPU's, as the mean difference over the mean brightness:
+
+| Mean difference | Films as shipped | Films with rounded hashes |
+| --- | --- | --- |
+| below 0.001% | 576 | 579 |
+| below 0.05% | 606 | 628 |
+| more | 29 | 7 |
+| more, and to one side | 1 | 1 |
+
+- **Hashes of doubles.** Five places turn the bits of a double into a random number: holes in see-through maps (`worldcast.chance`), the walk under a skin (`traceskin`), shadow rays through volumes (`tracevolume.salt`), and smoke (`tracesmokemany.hash` and its seed in `tracefire`). The GPU has 32-bit numbers and draws others there. Such pictures have another noise with the same mean. The largest difference is 93%, in a test of skin that is almost black (mean 0.009, 1024 samples). The last column shows the same films from a private copy in which both renderers hash rounded numbers. It proves that nothing else is behind those differences.
+- **Single precision.** A ray that passes an edge very closely may take the other side. That happens to about 4 of 100,000 paths through rough glass towards a narrow light, and it leans to neither side.
+- **Texture coordinates of millions.** A test with coordinates of 5,000,000 and a lens of 0.000002 degrees is 5.3% darker, because single precision cannot tell its texels apart. This is the only known picture that is wrong and not only noisy.
+- **Margin of rays.** A ray that leaves a surface starts at 2⁻²⁰ of the size of the numbers around it, so that it does not hit the same surface again. The CPU needs less.
+
+## Times
+
+M4 Pro, 1920 by 1080, 48 samples per pixel, the scenes of `tests/gpuwide.vel`. The CPU column is the time of all cores together, measured at 480 by 270 and multiplied by 16. Ten processes finish about ten times sooner. Both columns are path tracing only: tables, denoiser and overlays are CPU time in either case.
+
+| Scene | GPU, seconds | CPU, seconds of one core |
+| --- | --- | --- |
+| Surfaces: textures, weathering, coat, fuzz | 4.6 | 411 |
+| All kinds of light, dome and sky | 3.1 | 235 |
+| Glass, instances, lens, motion blur | 5.4 | 394 |
+| Hair, cloth and skin | 5.3 | 370 |
+| Fog, air, volumes, fire and smoke | 5.2 | 567 |
+| Probes, reservoirs and layers | 5.3 | 451 |
+| A large room | 10.7 | 724 |
+| Celadon, a plain scene | 0.44 | 208 |
+
+The first wide picture after a change of the shader or of macOS takes about 2 seconds more, because Metal compiles 14,000 lines. macOS keeps the result.
+
+## Tests
+
+`tests/gpuwide.vel` renders seven scenes on both, at 8 samples with the tailored shader and at 128 with the common one. The difference at 128 samples has to be below 6% and less than half of that at 8, and lean to no side. Guides and layers have to agree within 2%. `tests/gpuwide.py` checks that the shader matches the packages, that code which cannot be translated is named, that the native part builds without the packages, and that a machine without a GPU gets a reason. `run ROOT time` prints seconds per 1080p frame, and `run ROOT time cpu` does the same for the CPU.
+
+## Language gaps
+
+- Vela has no 32-bit words, so every array is copied and narrowed before a render.
+- A module cannot be compiled for the GPU. The translator parses Vela by itself and has to follow the language.

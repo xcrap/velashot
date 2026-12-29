@@ -48,7 +48,7 @@ The first command that needs a film builds it, which takes a few seconds. `f92` 
 - `--preview-shot FILE.png` in place of `--preview` saves a picture of the window without opening it.
 - `./velashot help` lists all commands, and `./velashot run FILM --help` all flags of a film.
 
-`--gpu` traces 3D scenes on the Mac's GPU, such as Celadon and Fur Detail. A scene with something that the GPU does not draw yet goes to the CPU, and a line says why. [tracer.md](docs/port/tracer.md) and [native.md](docs/port/native.md) have the details.
+`--gpu` traces 3D scenes on the Mac's GPU, such as Celadon and Fur Detail. It draws everything that the CPU tracer draws. The denoiser and a few other steps stay on the CPU. [gpuwide.md](docs/port/gpuwide.md) has the times and the differences.
 
 ## Write a film
 
@@ -160,6 +160,7 @@ Bloodshot has about 293,000 lines of Blood outside its tests. Most of that has a
 | Instruments, voices, effects, mixing, loudness | [audio](docs/port/audio.md) |
 | Checks for layout, pictures, sound and 3D scenes | [verify](docs/port/verify.md) |
 | Movie formats, EXR, preview window, GPU | [native](docs/port/native.md) |
+| 3D scenes on the GPU | [gpuwide](docs/port/gpuwide.md) |
 | Timeline and project files | [edit](docs/port/edit.md) |
 | Media files in projects, plates from Blender | [media](docs/port/media.md) |
 | Project titles, tracking, stabilizing, cleanup | [finish](docs/port/finish.md) |
