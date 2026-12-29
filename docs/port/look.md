@@ -11,7 +11,7 @@ Film looks, lenses, and stamps. Run `VELASHOT_TEST_JOBS=2 ./velashot test grade 
 | shading/grade/cinema_math.blood | done | In `gradetone`, forward and inverse |
 | shading/grade/cinema_agx_ocio.blood | done | In `gradetone` |
 | shading/grade/cinema_math_tests.blood | done | |
-| shading/grade/pass_reveal3d.blood | not started | It composites passes from the tracer's surface data, so it belongs with the tracer |
+| shading/grade/pass_reveal3d.blood | done elsewhere | `tracereveal`, see [tracer.md](tracer.md) |
 | host/capture/cinema_packet.blood | done | In `gradelook.params` |
 | linux/bloom.c, bloom.h | done | In `gradebloom`, with the Gaussians and the pyramid |
 | linux/negative.c, negative.h | done | In `gradefilm` |
@@ -217,7 +217,7 @@ With 10 workers the frosted wave and the clouds are still too slow for eight sam
 
 ## Requests
 
-- **tracer:** the surface data for `pass_reveal3d.blood`, or its port next to the tracer.
+None is open. `pass_reveal3d.blood` is ported in `tracereveal`.
 
 ## Language gaps
 

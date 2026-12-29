@@ -25,7 +25,7 @@ Primitives, curves, modeling tools and mesh files, in five packages: `mesh`, `sp
 | geometry/mesh/kdtree3d.blood | done | |
 | geometry/mesh/surface_pin.blood | done | |
 | geometry/mesh/sphere_cloud3d.blood | done | `worldwide.cloud` draws them |
-| geometry/mesh/point3d.blood | not started | Only packs a point light for the Metal tracer. It belongs to `tracer` |
+| geometry/mesh/point3d.blood | done elsewhere | `light.point`, see [tracer.md](tracer.md) |
 | geometry/io/obj3d.blood | done | |
 | geometry/io/mesh3d_io.blood | done | |
 | geometry/io/glb_export.blood | done | Its test for hair guides does not apply |

@@ -32,7 +32,7 @@ All 19 pass. The slowest are `fracturespall` with 3.4 s and `deformsplash` with 
 | sim/drape3d.blood | done | `deformdrape` |
 | sim/surface_marks.blood | done | `rigidmarks` |
 | sim/film_window.blood | done | In `fluidplate` by the fluids port. The part for a landing is in `deformlanding` |
-| sim/terrain_light.blood | not started | Metal shader text and a record of three numbers. The text calls functions of `sim/river` |
+| sim/terrain_light.blood | done elsewhere | `riverlight`, see [fluids.md](fluids.md) |
 | sim/deform/cage.blood, mesh.blood | done | `deform` |
 | sim/fracture/voronoi_solid, voronoi_solid_poly | done | `fracture`, with the clipper in `rigidpoly` |
 | sim/fracture/voronoi_shell, voronoi_shell_seeds | done | `fractureshell` |
@@ -44,7 +44,7 @@ All 19 pass. The slowest are `fracturespall` with 3.4 s and `deformsplash` with 
 | sim/fracture/tumble3d, fracture3d | done | `fractureflight` |
 | sim/fracture/hemispheres.blood | done | `fracturehalves` |
 | sim/fracture/ceramic, cleave | done | `fractureceramic`. It returns parts and leaves drawing to the film |
-| sim/fracture/talus.blood | not started | Metal shader text that calls `lattice` and other functions of `sim/river` |
+| sim/fracture/talus.blood | done elsewhere | `riverstone`, its color in `riveroptics.stone`, see [fluids.md](fluids.md) |
 | sim/impact/impact_grid, impact_pressure, impact_rim | done | `deformsplash` |
 | sim/impact/impact_film, impact_skin, impact_checkpoint | done | `deformlanding` |
 
@@ -206,7 +206,6 @@ Read the bundle with `fluidsurface.surface` and `fluidsurface.velocities`.
 
 ## Requests
 
-- **river.** `terrain_light.blood` and `talus.blood` are shaders for its terrain. They belong with that port.
 - **velashot.** `test` could run two tests at a time, as PORT.md asks. It now starts all of them at once.
 
 ## Language gaps

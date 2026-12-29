@@ -4,6 +4,10 @@ Velashot makes films from code. A film is a program that turns a time into a pic
 
 It is a port of [Bloodshot](https://github.com/anomalyco/bloodshot) (MIT, © 2026 Anomaly), a film studio written in the Blood language. Here the films and the studio are written in [Vela](https://github.com/xcrap/vela). A thin layer in C, Objective-C and Metal calls Apple's frameworks.
 
+**New here?** This page shows the main things once. The [guides](docs/guide/README.md) go step by step: [set it up](docs/guide/setup.md), [make a film](docs/guide/films.md), [cut movies together](docs/guide/editing.md), [animate a character](docs/guide/performance.md).
+
+**Working with a coding agent?** [skills/velashot](skills/velashot/SKILL.md) teaches it to write and check films, with a short reference for each craft and 17 example films.
+
 ## What you need
 
 - A Mac with Apple Silicon. Velashot has only run on an M4 Pro with macOS 27.2.
@@ -11,6 +15,7 @@ It is a port of [Bloodshot](https://github.com/anomalyco/bloodshot) (MIT, © 202
 - The Vela compiler, version 0.8.0-dev, in a folder named `vela` beside this one. `VELA=/path/to/vela` names another place. Vela builds itself the first time and needs Rust for that.
 - `ffmpeg` and `ffprobe` for `velashot project`, for tools that read movies, and for GIF, WebM and AV1. Films render to H.264, HEVC and ProRes without them.
 - `python3` for the tests. It comes with the command line tools.
+- Blender is optional. Velashot can use the denoiser that comes with it, and a project can show pictures from a scene that is open in it.
 
 ## Render a film
 
@@ -29,26 +34,45 @@ The first command that needs a film builds it, which takes a few seconds. `f92` 
 | [celadon.vel](celadon.vel) | 2 s of path-traced 3D without sound. A camera rises over a glazed cup. |
 | [fur_detail.vel](fur_detail.vel) | 1 s, a test picture of 12,288 hairs on a ball. Made for `--size 320x240`. |
 | [release_day.vel](release_day.vel) | 7 s made from ready parts: a code window, a terminal, a dialog and a chart. `verify` runs the layout checks on it. |
-| [write_it_plain.vel](write_it_plain.vel) | 40 s about the Vela language, with sound. An original film. The other three are ports. |
+| [write_it_plain.vel](write_it_plain.vel) | 40 s about the Vela language, with sound. An original film, like the one above. The first three are ports. |
 
 ## Look at it and check it
 
-```sh
-./velashot strip copper_relay target/strip.png    # a contact sheet
-./velashot verify copper_relay                    # every frame, then the sound
-./velashot scout celadon                          # where the subject is and how fast it moves
-./velashot params celadon                         # what can be changed with --set
-./velashot frame celadon f57 target/wide.png --size 640x360 --spp 16 --set key_width=4.8
-./velashot run copper_relay --preview             # a window to play, scrub and change the film
-./velashot view                                   # all films, and pictures, movies and 3D files
-```
+| Command | What it does |
+| --- | --- |
+| `./velashot view` | Opens all films, and pictures, movies and 3D files, in one window |
+| `./velashot run copper_relay --preview` | A window to play, scrub and change one film |
+| `./velashot strip copper_relay target/strip.png` | A contact sheet |
+| `./velashot params celadon` | Lists what `--set` can change |
+| `./velashot frame celadon f57 target/wide.png --size 640x360 --spp 16 --set key_width=4.8` | One frame with a change |
+| `./velashot frames target/copper_relay.mp4 --around f92 --out target/around.png` | Frames out of a finished movie |
+| `./velashot verify copper_relay` | Checks every frame, then the sound |
+| `./velashot scout celadon` | Where the subject is and how fast it moves |
+| `./velashot viewer open celadon` | Steers the window of `view` from a script or another terminal |
 
-- `verify` finds broken pixels, one-frame pops and sound that clips. In films that draw with `packages/stage` it also finds text that is cut off, overlaps or is hard to read. The four films here do not use a stage. It ends with status 1 when it finds something.
+- `verify` finds broken pixels, one-frame pops and sound that clips. In films that draw with `packages/stage` it also finds text that is cut off, overlaps or is hard to read. Of the films here, only `release_day` does. It ends with status 1 when it finds something.
 - `scout` needs a film that marks its subject with `film.subject`. Of these films, only Celadon does.
 - `--preview-shot FILE.png` in place of `--preview` saves a picture of the window without opening it.
-- `./velashot help` lists all commands, and `./velashot run FILM --help` all flags of a film.
+- `viewer` can also play, jump, set parameters, take a picture and tell what is selected. It answers in JSON.
+- `render` runs the same checks first, without the pictures, and stops when they find something. `--no-verify` renders anyway.
+- `./velashot help` groups all commands by task, and `./velashot help COMMAND` explains one. `./velashot run FILM --help` lists the flags of a film.
 
-`--gpu` traces 3D scenes on the Mac's GPU, such as Celadon and Fur Detail. It draws everything that the CPU tracer draws. The denoiser and a few other steps stay on the CPU. [gpuwide.md](docs/port/gpuwide.md) has the times and the differences.
+## Render a heavy film
+
+```sh
+./velashot frame celadon f57 target/gpu.png --gpu
+BLOODSHOT_DENOISE=oidn ./velashot frame celadon f57 target/clean.png --size 640x360 --spp 16
+./velashot render copper_relay target/copper_relay.mp4 --timeout 600
+./velashot farm --binary .build/copper_relay --frames 0..149 --worker local \
+  --out target/frames --mux target/farm.mp4 --fps 60
+```
+
+- `--gpu` traces 3D scenes on the Mac's GPU and draws everything that the CPU tracer draws. Our own denoiser and a few other steps stay on the CPU. [gpuwide.md](docs/port/gpuwide.md) has the times and the differences.
+- `BLOODSHOT_DENOISE=oidn` cleans 3D pictures with Intel's denoiser, which comes with Blender. It was better than our own in every scene that we measured, see [oidn.md](docs/port/oidn.md).
+- `--timeout` ends a render that takes longer than so many seconds.
+- `--aov-dir DIR` writes layers of 3D frames as EXR files for compositing: color, depth, normals, mattes and light groups. `--aov albedo,depth` picks some.
+- `BLOODSHOT_SPP`, `BLOODSHOT_BOUNCES` and `BLOODSHOT_ADAPTIVE_ERROR` change the quality of 3D scenes from outside the film. [native.md](docs/port/native.md) lists all of these settings.
+- `farm` shares the frames between Macs over SSH. Add `--worker USER@HOST` for each other Mac. The movie has no sound, unless `--audio` names a WAV file. [farm.md](docs/port/farm.md) says what the other Macs need.
 
 ## Write a film
 
@@ -100,12 +124,11 @@ fn main() {
 
 `setup` runs once and returns numbers that every frame reads. `paint` draws the picture at `shot.ns` on a stage of 960 by 540 points, whatever the size of the movie. `finish` grades the frame, and `sound` returns the mix, or nothing as here. The `4` is the number of moments mixed into each frame for motion blur.
 
-To find a function, search for it. The answer has the signature, the comment above it and an example:
+`reach` is a number. A parameter can also be a whole number, a time, a switch, a color, a text, a choice or a point. `film.tint(mut knobs, mut notes, "card", "#ff974c", "Color of the card")` in `controls` declares a color, `film.ink(knobs, "card")` reads it in `setup`, and `--set card=#4c9cff` changes it.
 
-```sh
-./velashot catalog soft shadow
-./velashot catalog draw.panel
-```
+To find a function, search for it with `./velashot catalog soft shadow` or `./velashot catalog draw.panel`. The answer has the signature, the comment above it and an example.
+
+`./velashot shot spring 300 --duration 0.8` says when a spring over 300 pixels stands still. `shot` also has numbers for cues, lenses and the time that a long render takes.
 
 [ARCHITECTURE.md](ARCHITECTURE.md) explains how the packages fit together and how pictures, meshes and sound lie in memory.
 
@@ -143,39 +166,41 @@ Bloodshot has about 293,000 lines of Blood outside its tests. Most of that has a
 
 | Area | Report |
 | --- | --- |
-| Time, easing, springs, keyframes, sequences | [motion](docs/port/motion.md) |
-| Color, noise, linear algebra | [fields](docs/port/fields.md) |
+| Time, easing, springs, color, noise | [motion](docs/port/motion.md), [fields](docs/port/fields.md) |
 | Shapes, SVG, layers, masks, effects, transitions | [vector2d](docs/port/vector2d.md) |
 | Fonts, type styles, animated text, captions | [text](docs/port/text.md) |
-| The 2D stage, its camera, interface parts, compositions | [stage](docs/port/stage.md) |
+| The 2D stage, its camera, interface parts, automatic layout | [stage](docs/port/stage.md) |
 | Film looks, lenses, grain, stamps | [look](docs/port/look.md) |
-| Meshes, curves, modeling, OBJ and glTF | [mesh](docs/port/mesh.md) |
-| Sculpting, textures, skies, materials | [surface](docs/port/surface.md) |
-| Path tracing: hair, skin, glass, fog, many kinds of light | [tracer](docs/port/tracer.md) |
-| Rigid bodies, crumpling, breaking | [bodies](docs/port/bodies.md) |
-| Cloth, soft bodies, rods | [cloth](docs/port/cloth.md) |
-| Seas, splashes, liquids, rivers | [fluids](docs/port/fluids.md) |
-| Particles, smoke, fire, frost, trees, sand, snow | [matter](docs/port/matter.md) |
+| Modeling, sculpting, textures, skies, materials, OBJ and glTF | [mesh](docs/port/mesh.md), [surface](docs/port/surface.md) |
+| Path tracing on the CPU and the GPU, Intel's denoiser | [tracer](docs/port/tracer.md), [gpuwide](docs/port/gpuwide.md), [oidn](docs/port/oidn.md) |
+| Rigid bodies, breaking, cloth, soft bodies, rods | [bodies](docs/port/bodies.md), [cloth](docs/port/cloth.md) |
+| Seas, liquids, particles, smoke, fire, trees, sand, snow | [fluids](docs/port/fluids.md), [matter](docs/port/matter.md), [gpusolve](docs/port/gpusolve.md) |
 | Rigs, walking, skinning | [character](docs/port/character.md) |
 | Instruments, voices, effects, mixing, loudness | [audio](docs/port/audio.md) |
 | Checks for layout, pictures, sound and 3D scenes | [verify](docs/port/verify.md) |
-| Movie formats, EXR, preview window, GPU | [native](docs/port/native.md) |
-| 3D scenes on the GPU | [gpuwide](docs/port/gpuwide.md) |
-| Timeline and project files | [edit](docs/port/edit.md) |
-| Media files in projects, plates from Blender | [media](docs/port/media.md) |
-| Project titles, tracking, stabilizing, cleanup | [finish](docs/port/finish.md) |
-| The project renderer and the `project` command | [project](docs/port/project.md) |
+| Movie formats, EXR, windows, the bridge to macOS | [native](docs/port/native.md) |
+| Projects: timeline, media, titles, tracking, cleanup | [edit](docs/port/edit.md), [media](docs/port/media.md), [finish](docs/port/finish.md), [project](docs/port/project.md) |
 | Projects in linear light: glow, scopes, preview | [linearview](docs/port/linearview.md) |
-| Command-line tools, background worker, motion capture | [commands](docs/port/commands.md) |
+| Command-line tools, steering the viewer, motion capture | [commands](docs/port/commands.md) |
+| Rendering on several Macs | [farm](docs/port/farm.md) |
 
 ## What is missing
 
-- **Refused with a message:** `velashot performance verify`, which needs Node with Three.js.
-- **Left out:** Bloodshot for Linux and Windows, its installer, `lexicon` (rules for the Blood language), Intel's denoiser and the benchmark for liquids on the GPU.
+[COVERAGE.md](docs/COVERAGE.md) has the whole list. Being built now:
+
+- **Part of a picture.** The renderer can trace one object or rectangle again, but sessions and the viewer do not ask for it yet.
+- **Stopping a frame.** With a slow 3D scene, the preview finishes its frame before it shows a change. It also gets finer in three steps, and not sample by sample.
+- **More simulations on the GPU.** Water and honey run there with `--gpu`. The others run on the CPU, and `--gpu` only draws the result.
+
+Other gaps:
+
+- **Refused with a message:** `velashot performance verify` and `--viewer`, so `performance studio` has no page to show. They need Three.js and other packages for Node, which Velashot does not download.
+- **Left out:** Bloodshot for Linux and Windows, its installer, `lexicon` (rules for the Blood language) and the benchmark for liquids on the GPU.
 
 These parts have tests, but have never been used for real:
 
-- **Blender.** Live plates talk to a stand-in that the tests run. No real Blender has answered.
+- **The farm.** It ran with workers on one Mac and with a stand-in for SSH, never between two Macs.
+- **Blender with a window.** Live pictures work with a real Blender that runs in the background. Nobody has tried them with one that is open on the screen.
 - **Godot.** `velashot performance godot-check` has only met scripts that play Godot.
 - **Sound.** It is measured for loudness, spectrum and clicks. Nobody has listened to it.
 - **The windows.** Tests feed them events and compare pictures of them. Nobody has worked with `--preview` or `view` by hand.
@@ -184,11 +209,10 @@ These parts have tests, but have never been used for real:
 ## Tests
 
 ```sh
-./velashot test clock published    # some
-./velashot test                    # all, which takes long: there are hundreds
+./velashot test clock published
 ```
 
-Each test is a small program that gets built first. Six run at the same time, and `VELASHOT_TEST_JOBS=2` makes it two.
+Without names it runs all tests, which takes long: there are hundreds. Each test is a small program that gets built first. Six run at the same time, and `VELASHOT_TEST_JOBS=2` makes it two.
 
 [docs/PORT.md](docs/PORT.md) has the rules of the port, and [docs/LANGUAGE_GAPS.md](docs/LANGUAGE_GAPS.md) what Vela lacked for it.
 

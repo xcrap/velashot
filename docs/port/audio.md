@@ -41,7 +41,7 @@ Paths start at `blood/pkg/audio`, then at `bloodshot/src`.
 | audio/clip_mix.blood, mix, mix_duck, mix_reverb, sampler | done | `mix` |
 | audio/ensemble.blood | done | `audioensemble` |
 | audio/meter.blood | done | `wav`, `loudness`, `audioqa`. The test tone is `audio.tone` |
-| host/io/audio_files.blood | partial | `mix`. `mix_delivery` is a loop over `load` and `addClip`. `verify_audio_clips` is that loop, then `audioqa.check` |
+| host/io/audio_files.blood | done | `mix`, and compressed files load with `videoin.sound`. `mix_delivery` is a loop over `load` and `addClip`. `verify_audio_clips` is that loop, then `audioqa.check` |
 | host/io/sfz_loader.blood | done | `audiosfz.open` and `load` |
 
 Upstream's test files. None of the checks on heap allocations, denormal numbers or counters at the largest integer are ported, except those of the beat grid.

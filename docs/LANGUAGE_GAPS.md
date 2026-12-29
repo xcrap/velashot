@@ -8,7 +8,29 @@ No gap stopped the port. The first five sections cost by far the most.
 
 ## Errors in the compiler
 
-**No crash and no wrong code found.** 20,000 randomly damaged programs all got a normal diagnostic, without a crash or a hang. 5,463 random valid programs printed exactly what Python worked out for them. They cover whole and floating-point arithmetic, loops with `break` and `continue`, buffers, small functions and records in records. They do not cover text, closures, `view`, `Result` or jobs.
+### A function of the program can replace one of the system
+
+A function in the main file of a program is linked under its plain name. If C code in the same program calls a system function of that name, it gets the Vela function instead. There is no message. With this C function in a `--native` file, `pipe` fails, while the same program with `tube` in place of `pipe` works:
+
+```c
+uint64_t vx_ext_tryPipe(void) { int p[2]; return pipe(p) == 0; }
+```
+
+```vela
+extern fn tryPipe() -> u64
+fn pipe(n: u64) -> u64 { return n + 1 }
+fn main() { print(text(tryPipe()) + " " + text(pipe(1))) }     // 0 2, and 1 2 with `tube`
+```
+
+In a film, a function named `pipe` stopped every worker with "cannot start a worker process". `vela asm` shows the cause: `.globl _pipe`, but `.globl _vx_user.getpid`. So Vela renames some names, and refuses others such as `malloc` and `write`, but not all of them. Of 83 names tried, these stay plain and exist in macOS:
+
+`abs access alarm ceil chdir clock cos div dup environ err exp floor index j0 j1 jn labs link log mkdir mmap munmap nice pause pipe pow raise rand random remove rename rmdir round select setenv shutdown signal sin sleep stat sync system tan time times truncate unlink wait warn y0 y1 yn`
+
+The prefix `vx_user.` for every function of the main file would solve it. Vela's own test scripts expect that prefix on Linux. Functions in packages are not affected: `pk.pipe` leaves the system's `pipe` alone.
+
+### Random programs
+
+**No crash and no wrong result found.** 20,000 randomly damaged programs all got a normal diagnostic, without a crash or a hang. 5,463 random valid programs printed exactly what Python worked out for them. They cover whole and floating-point arithmetic, loops with `break` and `continue`, buffers, small functions and records in records. They do not cover text, closures, `view`, `Result` or jobs.
 
 ### Messages that mislead
 

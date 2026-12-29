@@ -13,20 +13,20 @@ The timeline, the project file and the operations on it. A project written by Bl
 | project/doc/save.blood | done | `projectdocsave` |
 | project/doc/folders, package_write, package_write_seal .blood | done | `projectdocpack` |
 | project/doc/verify_package, verify_package_links .blood | done | `projectdocverify` |
-| project/doc/os_bridge.blood | partial | What saving and packing need of files and folders, in `mediafolder` and `host`. Fonts, the colour profile, JPEG, child processes and sockets belong to the packages that use them |
+| project/doc/os_bridge.blood | done | `mediafolder` with its locks, and `host`. Fonts, the colour profile, JPEG, child processes and sockets are in the packages that use them |
 | project/doc/manifest, manifest_exr, manifest_scene .blood | done | `projectdocscene`. The placement of pictures is in `projectdocpose`. Surfaces, live plates and movie timestamps come from the caller |
 | project/doc, the five test files | partial | Tests of the parts above. The tests of commands that belong to other packages are not here |
 | project/schema/effects, transform, transition, transition_curves, curve_diff .blood | done | `projectdocfx`, `projectopscut`, `projectopsdiff` |
 | project/schema/generators, particles .blood | done | `projectdocgen` |
 | project/schema/ramp.blood | done | `projectdocramp` |
-| project/schema/varispeed.blood | partial | Decoding the sound and the worker belong to media |
+| project/schema/varispeed.blood | done | `projectrendervary`, on the ramps of `projectdocramp` |
 | project/schema/contract, schema_core, schema_effects, schema_planners .blood | done | `projectdocschema` |
 | project/schema/pose, pose_curves .blood | done | `projectdocpose` |
 | project/schema/sample, sample_events .blood | done | `projectdocsample`, `projectdocevents` |
 | project/schema/camera.blood | done | `projectdoccamera`. The caller reads the track file |
 | project/schema/place.blood | done | `projectopsplace` |
 | project/schema/overlay.blood | done | `projectdocoverlay`. The caller runs the film |
-| project/ops/ops_apply_cli.blood | partial | `projectopsfile`. `--preflight` waits for the renderer |
+| project/ops/ops_apply_cli.blood | done | `projectopsfile`, and `--preflight` in `projectcli` |
 | project/ops, the other twelve files | done | `projectops`, `projectopscore`, `projectopsprops`, `projectopscut`, `projectopsdiff`, `projectopsundo` |
 | project/cli/help.blood | done | `projectdochelp`, with the verb table of cli/dispatch.blood |
 | project/render/pack*.blood, five files | done | `projectpack`, `projectpackkeys`, `projectpackparticles`, `projectpackfx`, `projectpacklayers` |
@@ -317,7 +317,7 @@ Measured on a Mac that was also busy with other builds, so these are upper bound
 - The edge distance of `sample` can differ from upstream in the last digit. Upstream uses the `hypot` of the system.
 - `sample` and `place` name only the first unknown argument.
 - Upstream's tests of sequences and speed ramps also check that a lookup allocates no memory. Those checks have no counterpart here.
-- `apply --preflight` and the layout check of text are left to the packages that render and lay out text.
+- `apply --preflight` is in `projectcli`, and the layout check of text in the packages that lay it out.
 
 ## Requests
 

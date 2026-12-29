@@ -1,8 +1,8 @@
 # What of Bloodshot is here, and what is not
 
-Checked on 29 December 2026 at commit 863f75d, against Bloodshot c3226e3. Work that was finished after that is marked. The reports in `docs/port/` say how each part was ported. This file says what a user of Bloodshot will not find.
+Checked on 29 December 2026 at commit 863f75d, against Bloodshot c3226e3. Work that was finished up to commit 57e6115, and what goes in with this change, is taken out of the list of missing parts and named [at the end](#finished-since). The totals are those of 863f75d. The reports in `docs/port/` say how each part was ported. This file says what a user of Bloodshot will not find.
 
-**In short:** the engine is here. I took 67 files from the rows marked done, and found a counterpart for every public function in them. What is missing lies around the engine: render layers from the command line, Intel's denoiser, guides, rendering on several Macs, control of an open viewer, and a few small tools.
+**In short:** the engine is here. I took 67 files from the rows marked done, and found a counterpart for every public function in them. What is missing lies around the engine: most simulations on the GPU, renders of a part of the picture, and stopping a frame in work.
 
 ## How this was checked
 
@@ -53,33 +53,11 @@ Everything here could work on this Mac. "Work" is a guess: small changes one pac
 
 | What | State | Why | What a user notices | Work |
 | --- | --- | --- | --- | --- |
-| Render layers of any film: `BLOODSHOT_AOV_DIR`, `BLOODSHOT_AOV` | partial | `traceaov` writes all 19 passes and more, but only a film that calls it gets them. No flag does | No depth, normals, mattes or light groups for compositing without changing the film. `measure aov-sheet` has nothing to read | small |
-| Intel's denoiser: `BLOODSHOT_DENOISE=oidn` with its quality and guides | missing | It counts as left out because it is a library to download. But Blender is installed on this Mac and brings it, with the part for Metal, and upstream looks there too | `trace` has only its own filter. Upstream's guide uses Intel's for fine strands, for glass and for merged frames | medium |
-| Guides: `docs/editing`, `cloth`, `films`, `setup`, `style`, `GLOSSARY`, the README of `performance` | missing | Never assigned to anybody | The README is the only introduction. Nothing explains editing, cloth or motion capture from start to end | medium |
-| The skill for agents: `skills/bloodshot`, SKILL.md and 18 references | missing | Never assigned | An agent has to learn light, cameras, materials, simulation and checks from the source | large |
-| Typed film parameters: colors, texts, choices, switches, whole numbers, points | partial | `commandsparams` has them with tests, but `film.control` takes only a number, and a film has no other way to declare one | `--set INK=#ff5500` or `--set TITLE=Hello` cannot be offered by a film. A color takes three numbers | medium |
-| Render farm: `tools/farm`, `scripts/farm` | missing | No report names it | No rendering over several Macs. On one Mac, `--jobs`, `--chunk` and `rolls` split the work | large |
-| Render switches: `BLOODSHOT_BOUNCES`, `DENOISE`, `ADAPTIVE_ERROR`, `FILTER_GLOSSY`, `LIGHT_TREE`, `GPU_INFO` | missing | Only `--spp` and `--gpu` exist | Finding out why a picture is noisy or slow means editing the film. No times for each stage | small |
-| Merging neighbor frames: `--temporal-merge 1` and `2` | missing | In progress: `tracemerge`, `tracewindow` | The flag is refused. Moving 3D shots need more samples for the same noise | medium |
-| Steering an open viewer: `scripts/view`, `tools/viewer` | partial | `workercontrol` and `workerchild` are tested, but nothing calls them | A script or an agent cannot make the open window play, pause, jump or report what is selected | medium |
-| Boxes that lay themselves out: `ui.View` with rows, columns, grids, `Fill` and `Hug` | missing | The stage takes only fixed places. `native.md` mentions it in passing | Panels and lists need their coordinates worked out by hand. A longer text does not push its neighbor | large |
-| Part of a picture in a session or viewer: `rect`, `object` | partial | The tracer renders whole frames. The answer says so | Trying a material on one object costs a full frame | medium |
-| Stopping a frame in work, and light that builds up sample by sample | partial | A worker looks for commands between renders only. The preview gets finer in three steps | With a slow scene on the CPU, a change waits until the frame is done | medium |
-| Simulations on the GPU: liquids, their surfaces, particles, fire and smoke solvers | replaced | The solvers run on the CPU. The GPU only traces | Same kind of result, longer waits for large liquids and explosions. Nobody has measured how much | large |
-| `bloodshot frames`: stills and sheets from a movie at given frames | missing | No report names it | `sheet` reads movies and `review --around` shows a cut, but no command writes one frame of a movie as a file | small |
-| `shot`: exact numbers for cues, springs, lenses and camera rolls as JSON | missing | No report names it | The functions exist in packages. Asking them takes a small program | small |
+| `verify` and `--lint` on a 3D film | partial | Both path trace every frame at 480 by 270 to look for broken and popping pixels. Upstream checks the numbers of the 3D scene and paints nothing | One frame of the example `still_life` took 20 seconds with 2 jobs, and the film has 120. With `--gpu --spp 8` all of them took 95 seconds | small |
+| Part of a picture in a session or viewer: `rect`, `object` | partial | `tracecontrol.rect` and `.object` trace only that part. Sessions and the viewer do not call them yet, and answer that they cannot | Trying a material on one object costs a full frame | medium |
+| Stopping a frame in work, and light that builds up sample by sample | partial | `tracecontrol.steps` shows 1, 2, 4 and more samples and ends with the normal picture, and a waiting command stops a painting. Workers and the preview do not use it yet: the preview gets finer in three steps | With a slow scene on the CPU, a change waits until the frame is done | medium |
+| Simulations on the GPU: surfaces of liquids, impacts, sand, snow, particles, fire and smoke | replaced | These solvers run on the CPU. Only the liquid solver uses the GPU with `--gpu`, see [gpusolve.md](port/gpusolve.md) | Same kind of result, longer waits for large explosions | large |
 | `performance --viewer`, `performance verify`, the page of `performance studio` | missing | They need Three.js, esbuild and gltf-validator. Node and Bun are here, those three packages are not, and somebody has to agree to download them | A captured performance cannot be looked at in the browser. The commands refuse and say why | medium |
-| Two 3D pictures of the picture check: `cli/picture_host`, `picture_check` | partial | In progress: `picturesolids` | A change in the tracer can pass `velashot pictures` unseen | small |
-| The four examples for `performance benchmark` | missing | The command is here, its JSON files are not | Nothing to try the command with | small |
-| `render --timeout` | missing | Listed in `commands.md` | A render that hangs has to be stopped by hand | small |
-| Letters that join, on the stage | partial | `stage` and `font.write` set letters one at a time | No ligatures such as "fi" in stage text. `font.render` has them | small |
-| Groups of layers with one shared pose, in a film: `stage/layer/transform` | partial | Only project files have groups | A film moves each layer, or draws the group on a plate first | small |
-| Scout runs `setup` in full | partial | Upstream's scout skips simulations | `scout` is slow for films with a simulation | small |
-| Levels of music as tracks of a timeline: `audio_analysis_levels` | partial | `audioscope.pictureLevels` returns the keys, nothing adds them | One loop in the film | small |
-| `meter.blood`: a stereo test tone | partial | Only the tone is missing | None | small |
-| `patch3d`: records and paint for each frame | partial | `spline.pose` gives the surface and its motion | A moving patch cannot carry its own paint | medium |
-| `gltf3d`: the place that paint came from (`_GENERATED`) | partial | A mesh has no room for it | Such a file loads without it | small |
-| Rules without a counterpart: `verify/visual`, `scene3d_material`, `scene3d_mat_ext`, `project_capacity` | partial | Most are limits of Metal's buffers, which do not exist here. Limits on how many a scene may hold are missing | A scene that is far too large is slow instead of refused | small |
 | `scene3d_plume_lint` warnings | left out | They warn about upstream's other GPU backends | None | |
 | Live takes in projects: `live_take`, `take_player` | partial | Upstream's list of producers is empty, so nobody can use it there either | None | |
 | An installer and updates: `bloodshot_install`, `bloodshot_release`, Homebrew, AUR | left out | They publish Bloodshot's own programs | Velashot needs a checkout with the Vela compiler and Rust. There is no single program to install | medium |
@@ -94,7 +72,13 @@ Everything here could work on this Mac. "Work" is a guess: small changes one pac
 | `tools/lexicon` | 2 / 911 | Rules about the syntax of Blood |
 | `--mannequin` with an FBX, `--motionbert` and `--motionagformer` | none | Upstream refuses all three too: its code ends with "not yet implemented in Blood" |
 
-Two programs could be tried and have not been. **Blender** is installed here, but the live plates have only met a stand-in. **Godot** is not installed, and `performance godot-check` has only met scripts in its place.
+**Never tried for real.** Each of these has tests, but only with a stand-in:
+
+- The farm between two Macs. It ran with several workers on one Mac, and a script played SSH.
+- Live pictures from a Blender with a window. They work with a Blender 5.3.1 that runs without one.
+- The windows with a real mouse and keyboard. Tests feed them events.
+- Films on a macOS older than 27.
+- `performance godot-check` with Godot, which is not installed here.
 
 ## Left out on purpose
 
@@ -104,8 +88,8 @@ Bloodshot's releases, continuous integration and package scripts, `tools/transpo
 
 | List | Upstream | Result |
 | --- | --- | --- |
-| Flags | 497 | 141 are not named here. Nearly all belong to the farm, `transport`, `shot`, `frames` and scripts. `track`, `qa`, `image`, `measure`, `sheet`, `contact`, `flow`, `score_sync` and `state_diff` have all of theirs |
-| Film flags | 61 | All there. `--temporal-merge` refuses 1 and 2 |
+| Flags | 497 | 141 are not named here. Nearly all belong to the farm, `shot` and `frames`, which came later, or to scripts. `track`, `qa`, `image`, `measure`, `sheet`, `contact`, `flow`, `score_sync` and `state_diff` have all of theirs |
+| Film flags | 61 | All but one are here under their name. `--shutter-samples` is called `--samples` |
 | Project verbs | 35 | All there |
 | JSON keys and values of a project | 1,493 | 33 are absent, all internal labels or built from parts |
 | Choices: eases, events, noise, blend modes, text reveals, stamps, minerals, trees, joints, liquids, debris, colliders, lint rules | all | All there, some under other names |
@@ -124,7 +108,7 @@ Bloodshot's releases, continuous integration and package scripts, `tools/transpo
 
 - **42 files with public functions:** 362 functions. 55 had no similar name here. All of those turned up when I read our code, or are benchmarks and helpers of the test suite.
 - **25 files with private functions only:** 591 functions, compared by name. 179 had no similar name in the package that the script guessed. I compared them with the function lists of the right packages and saw no feature missing. That is weaker evidence than reading the code.
-- **One of the 67 is not reachable:** `viewer_ipc` is ported as `workercontrol`, which nothing calls.
+- **One of the 67 was not reachable:** `viewer_ipc` is ported as `workercontrol`, which nothing called. `velashot viewer` does since.
 
 | Report | Files |
 | --- | --- |
@@ -155,33 +139,48 @@ Bloodshot's releases, continuous integration and package scripts, `tools/transpo
 
 | File | The tables say | True |
 | --- | --- | --- |
-| `host/commands/params`, `params_json` | commands: done | partial: a film can only declare numbers |
-| `host/worker/viewer_ipc` | commands: done | partial: nothing calls `workercontrol` |
-| `mac/pathtrace_aov` | native: names `traceaov` | partial: no flag or command writes layers |
-| `shading/grade/pass_reveal3d` | look: not started, tracer: done | done |
-| `sim/fracture/talus`, `sim/terrain_light` | bodies: not started, fluids: done | done |
-| `geometry/mesh/point3d`, `sphere_cloud3d` | mesh: not started and partial, tracer: done | done, and clouds are drawn |
-| `geometry/svg`, the five parsing files | vector2d: partial without `strict_project` | done: `projecttextsvg` has it |
 | `mac/pathtrace_sparse*`, `_impact*`, `_aether_r5` | native: not ported, matter: done | done: `tracesmoke*` |
 | `mac/linear_render`, `linear_stack` | native: not here | done: `projecthostlinear`, `projectrenderlinear` |
 | `stage/draw`, `effects/glow`, `turbulent_displace` | text: partial, stage and vector2d: done | done |
-| `host/io/audio_files` | audio: partial, native: done | done |
-| `project/doc/os_bridge`, `schema/varispeed`, `ops_apply_cli` | edit: partial | done since: locks, the sound of ramps and `--preflight` work |
 | `host/tests`: `pathtrace_transport`, `plume`, `sparse`, `multi_plume`, `cryo`, `pyro`, `pyro_stier` | tracer: not here, matter: done or partial | matter is right |
-| `host/tests/gpu_optics_tests` | linearview: not started, tracer: partly | partly |
 
-58 files stand in two tables with different answers. The rest differ only in wording: one table names the package, the other says done.
+Six more rows were wrong, in look, bodies, mesh, vector2d, audio and edit. They are corrected. In all, 58 files stand in two tables with different answers. The rest differ only in wording: one table names the package, the other says done.
 
 **Files that no table names**
 
-- **Programs a user can miss:** `tools/farm`, `tools/frames`, `tools/shot`, `tools/viewer`, `scripts/view`, `scripts/farm`, `docs/`, `skills/`, `scripts/performance/benchmarks`.
-- **Tests:** 128 files with 38,524 lines, among them `avbd_tests`, `xpbd_tests`, `rigid_tests`, `ccd_tests`, `take_tests`, `encode_tests` and `render_resume_tests`. We have tests of our own for many of these subjects, such as cloth and rigid bodies, but nobody has compared them case by case. 11 of them belong to tools that are missing or left out.
+- **Programs a user can miss:** none is left. `tools/farm`, `tools/viewer`, `tools/frames`, `tools/shot`, `docs/`, `skills/` and `scripts/performance/benchmarks` are here since.
+- **Tests:** at 863f75d, 128 files with 38,524 lines had no row. [tests-host.md](port/tests-host.md) and [tests-sim.md](port/tests-sim.md) now go through them case by case.
 - **Internal:** 54 shaders and headers of `src/mac`, the records in `src/gpu` and `src/*.h`.
 
-**README.md, "What is missing",** names only Linux and Windows, the installer, `lexicon`, Intel's denoiser, the liquid benchmark and `performance verify`. It should also name the first dozen rows of "Not done yet".
+## Finished since
 
-## Finished or in progress since
-
-- **Finished:** AAC decodes to the same bits (e483ad7), camera light below black and above white is kept (e483ad7, 526ead4).
-- **Probably finished:** `--stills --json` counts objects, corners and triangles (e483ad7). `proof_slice --trace` copies that report, so its counts should no longer be 0, as `commands.md` still says. I did not run it.
-- **In progress:** `--temporal-merge`, the two 3D check pictures, the GPU report.
+| What | Where | Commit |
+| --- | --- | --- |
+| AAC decodes to the same bits. Camera light below black and above white is kept | `videoin`, `linear*` | e483ad7, 526ead4 |
+| `--stills --json` counts objects, corners and triangles | `film` | e483ad7 |
+| The two path traced pictures of the picture check. All 15 are compared now | `picturesolids` | 6b840cf |
+| `--temporal-merge 1` and `2`, on the CPU and with `--gpu`. More samples are the better cure in most scenes, see the [guide](guide/films.md#render) | `tracewindow`, `tracemerge`, `tracemergewide` | 7dfefaa |
+| Bloodshot's own colors in code windows | `kitcode` | de19066 |
+| `velashot frames` and `velashot shot` | `commandsframes`, `commandsshot` | 625ad8d |
+| The four marked clips for `performance benchmark` | `tests/performance/` | 625ad8d |
+| Boxes that lay themselves out in rows, columns, stacks, grids and lists | `stagelayout` | 0c9fffb |
+| EXR files with several layers, as Blender 5 writes them | `exr` | 3096908 |
+| Scenes, meshes and materials that cannot be right are refused, and so is a scene that would fill the memory | `scenelimit`, `mesh`, `material`, `light` | 76de257 |
+| Moving patches with their own paint, the place of paint in glTF files, levels of music as tracks, a test tone | `patch`, `meshio`, `audioscope`, `audio` | 76de257 |
+| Intel's denoiser with `BLOODSHOT_DENOISE=oidn`, taken from Blender | `oidn` | ed7182b |
+| Layers that move, fade and are cut together | `stage` | c3120e9 |
+| Parameters that are a color, a text, a choice, a switch, a whole number, a time or a point | `film`, `filmparams` | d7a9352 |
+| Rendering on several Macs with `velashot farm` | `farm*` | 449b271 |
+| Steering an open window with `velashot viewer` | `commandsviewer`, `workersteer` | 449b271 |
+| `render --timeout`, and a scout that skips solvers | `velashot`, `film` | 449b271, b6a48ce |
+| Live pictures from a real Blender | `tools/blender/plates.py` | fdb4222 |
+| Letters that join. The stage does it by itself, and `font.write` with a font from `font.joined` | `font`, `stage` | 7cae3f8, 109c85a |
+| `verify` looks at the 3D scene of every frame. Edges behind clear glass stay sharp | `film`, `trace` | bb1c76d |
+| `help` by task and for one command. Films and tools are built for macOS 13 or later | `velashot`, `native/build.sh` | fb3ff42 |
+| The farm for macOS 13, with Intel's denoiser and layers | `farm*` | d3bc115 |
+| The check before a render, with "pre-render verify failed" and `--no-verify` | `film`, `tools/lint.vel` | 57e6115 |
+| Water, honey and other liquids solved on the GPU | `gpuliquid`, `gpusolve` | 1941ce1 |
+| Render layers of any film with `--aov-dir` and `--aov`, or `BLOODSHOT_AOV_DIR` and `BLOODSHOT_AOV` | `tracecontrol`, `tracelayers`, `tracelayerswide`, `filmswitch` | d9eb1a9 |
+| Render switches: `BLOODSHOT_BOUNCES`, `ADAPTIVE_ERROR`, `FILTER_GLOSSY`, `LIGHT_TREE`, `DENOISE`, and the time of each stage with `GPU_INFO` | `tracecontrol`, `filmswitch` | d9eb1a9 |
+| No holes in bent layers. The test cases inside upstream's source files, and tests with damaged files | `docs/port/tests-host.md`, `docs/port/tests-sim.md` | f1f72a5 |
+| The guides, and the skill for agents with 18 references and 17 films | [docs/guide](guide/README.md), [skills/velashot](../skills/velashot/SKILL.md) | with this change |

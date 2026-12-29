@@ -6,7 +6,7 @@ Paths, shapes, SVG, layers, effects and transitions, all on the CPU in linear li
 
 | Upstream file | State | Notes |
 | --- | --- | --- |
-| geometry/svg: types, xml, scan, parse, path | partial | Everything `SvgDocument.parse` accepts by default. The `strict_project` profile is missing: it serves `project/text/svg_xml.blood` |
+| geometry/svg: types, xml, scan, parse, path | done | Everything `SvgDocument.parse` accepts by default. `projecttextsvg` puts the `strict_project` profile in front of it |
 | geometry/svg: geometry | done | `svg.triangulate`, `svg.addMesh` |
 | geometry/svg: svg_tests, svg_external_tests | done | |
 | stage/shape: path, geometry | done | |
@@ -174,7 +174,7 @@ picture(mut c, plate, box, alpha)
 
 - **font:** `cast` can go, as `draw.span` writes plates.
 - **ARCHITECTURE.md:** say that words 5 and 6 of a plate are its place, in pixels, in the frame it is a window of. `reveal`, `effect.noiseFx`, `displaceFx`, `grainFx` and `soften` use them. Add `shape`, `svg`, `layer`, `effect` and `transition` to the package tables.
-- **project files:** the port of `project/text/svg_xml.blood` needs the strict SVG profile. It can go in front of `svg.parse`.
+- **project files:** done. The strict SVG profile is in `projecttextsvg`, in front of `svg.parse`.
 
 ## Language gaps
 
