@@ -23,9 +23,14 @@ static vx_result words(NSData *data) {
     return vx_ok(data.length ? data.bytes : "", data.length);
 }
 
-// Run a program with one argument per line and give what it prints, or the end
-// of what it says about its failure.
-vx_result vx_ext_hostAsk(const char *command) {
+// The same file: the time, a wait with a limit, and the end of a process with its children.
+uint64_t host_now(void);
+uint64_t vx_ext_hostWaitWithin(int64_t pid, uint64_t limit);
+void host_end(int64_t pid);
+
+// Run a program with one argument per line and give what it prints, or the last `keep`
+// bytes of what it says about its failure. After `limit` milliseconds it is ended.
+vx_result vx_ext_hostAskWithin(const char *command, uint64_t limit, uint64_t keep) {
     @autoreleasepool {
         int ends[2][2];
         if (pipe(ends[0])) return vx_error("no pipe is left");
@@ -50,8 +55,13 @@ vx_result vx_ext_hostAsk(const char *command) {
         free(copy);
         NSMutableData *said[2] = {[NSMutableData data], [NSMutableData data]};
         struct pollfd wait[2] = {{ends[0][0], POLLIN, 0}, {ends[1][0], POLLIN, 0}};
+        bool timed = limit < INT32_MAX, late = false;
+        uint64_t end = host_now() + (timed ? limit * 1000000 : 0);
         for (int open = failed ? 0 : 2; open;) {
-            if (poll(wait, 2, -1) < 0) { if (errno == EINTR) continue; break; }
+            uint64_t now = host_now();
+            if (timed && now >= end) { late = true; break; }
+            // Up to the next whole millisecond, or the last one would spin.
+            if (poll(wait, 2, timed ? (int)((end - now + 999999) / 1000000) : -1) < 0) { if (errno == EINTR) continue; break; }
             for (int k = 0; k < 2; k++) {
                 if (wait[k].fd < 0 || !wait[k].revents) continue;
                 char part[65536];
@@ -65,15 +75,23 @@ vx_result vx_ext_hostAsk(const char *command) {
         close(ends[1][0]);
         if (failed == ENOENT) return vx_error([name stringByAppendingString:@" is not installed"].UTF8String);
         if (failed) return vx_error([NSString stringWithFormat:@"cannot start %@: %s", name, strerror(failed)].UTF8String);
-        int status = 0;
-        while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
-        if (WIFEXITED(status) && !WEXITSTATUS(status)) return words(said[0]);
-        NSUInteger keep = MIN(said[1].length, 600u);
+        // A program can close its output and go on.
+        uint64_t now = host_now(), left = !timed ? UINT64_MAX : now < end ? (end - now) / 1000000 : 0;
+        uint64_t status = late ? 256 : vx_ext_hostWaitWithin(pid, left);
+        if (status == 256) {
+            host_end(pid);
+            vx_ext_hostWaitWithin(pid, UINT64_MAX);
+            return vx_error([NSString stringWithFormat:@"%@ did not end within %g s", name, (double)limit / 1000].UTF8String);
+        }
+        if (!status) return words(said[0]);
+        if (keep > said[1].length) keep = said[1].length;
         NSString *why = [[NSString alloc] initWithData:[said[1] subdataWithRange:NSMakeRange(said[1].length - keep, keep)] encoding:NSISOLatin1StringEncoding];
         why = [why stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
         return vx_error((why.length ? why : [name stringByAppendingString:@" failed"]).UTF8String);
     }
 }
+
+vx_result vx_ext_hostAsk(const char *command) { return vx_ext_hostAskWithin(command, UINT64_MAX, 600); }
 
 static bool lineCut;
 

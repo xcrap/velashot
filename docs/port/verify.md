@@ -29,7 +29,7 @@ On this Mac while other work ran on it. Pictures are 1920x1080 unless a size is 
 | Statistics of a box, bytes and linear | 113 and 240 |
 | Auxiliary outputs: audit, AgX on pure noise | 74 and 1573 |
 | `verifyaudio`, `verifysections`, `verifysync`, `qavoice`, `qasync` | 375 to 897, 152, 21, 32, 8 |
-| A picture of `trace_benchmark`, 160x90 with 8 samples | 152 to 549 |
+| A picture of `trace_benchmark`, 160x90 with 8 samples | 48 to 361 |
 | A 3D scene of 2,000 objects | 5 |
 | Two meshes of 20,480 triangles that touch | 556 |
 
@@ -199,12 +199,11 @@ if verify.status(t) != 0 { print(joinText(notes, "\n")) }
 - `image --cuts` has one message for malformed and for out-of-range numbers.
 - `sheet` loads one tile at a time, so it reports a page that is too large before a later file that is missing. Its frames go to TMPDIR. A movie without frames "yielded 0 of N requested frames".
 - `measure` prints `measure (velashot)` as its version.
-- `trace_benchmark` always runs on the CPU, because the GPU renderer refuses these scenes. The clock counts whole milliseconds, so pictures that take less than 20 are drawn several times. Times include building the scene. Noise differs from upstream's, because the random numbers do.
+- `trace_benchmark` always runs on the CPU. The clock counts whole milliseconds, so pictures that take less than 20 are drawn several times. Times include building the scene, but not the energy table of its materials, which is made once for each scene (5 ms, and 111 ms with brushed metal). Noise differs from upstream's, because the random numbers do.
 - An EXR whose window does not start at 0, 0 is refused. Upstream reads it. Compressed and tiled files are read here directly.
 
 ## Requests
 
-- **tracer:** `tracewide.shades` builds its table again for every picture. That takes about 55 ms, more than the light of a 16x12 picture. A film could build it once.
 - **exr (optional):** `exr.decode` accepts a file whose rows overlap in the file, as long as each row comes once. Upstream refuses it as damaged. No memory is at risk.
 
 ## Language gaps

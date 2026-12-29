@@ -1,0 +1,588 @@
+// The impact of a rocket's exhaust on a plate under water: hot gas, spray, steam
+// and dust on two nested sparse grids. Ports src/mac/pathtrace_impact_mac.m,
+// pathtrace_impact_exec_mac.m and shaders/pathtrace_impact.metal.inc and
+// _solve.metal.inc. Upstream has this solver only on the GPU; here is the same
+// scheme in doubles, on the bricks and the pressure solver of `tracesmokebrick`.
+//
+//   a = tracesmokespray.fine(0.35, vec.V3(240.0, 120.0, 192.0), 6200)
+//   b = tracesmokespray.coarse(0.35, 1700)
+//   c = tracesmokespray.seam(a)
+//   tracesmokespray.tube(mut a, low, high, 9.5, 0.0)    the same for b
+//   i = tracesmokespray.inlet()
+//
+// This package has the grids, the solids, the inlet and the state of the air.
+// `tracesmokeburst` moves them on in time and records them.
+//
+// Meters, seconds, kilograms and kelvin, with y up and the plate at y = 0. A scene
+// has 10 meters to a unit.
+//
+// Each cell holds the dry gas, all water, the moist enthalpy in kJ and the dust of
+// a cubic meter. Water turns to vapor until the air is full of it, so the
+// temperature follows from the enthalpy. The fine grid takes up to three steps for
+// one of the coarse grid. What crosses the seam between them is added up in `c`
+// and given to the coarse grid as it is, so nothing is lost there.
+import num
+import tracesmokebrick
+import vec
+
+const BRICK = 512
+const PRESSURE = 101325.0
+const BOIL = 373.15
+const LATENT = 2260.0
+const SETTLE = 0.22
+const COURANT = 0.64
+
+// ---- The state of the inlet ----
+
+const ORIGIN = 0
+const AXIS = 3
+// The radius of each of the 33 bells.
+const BELL = 6
+const THROTTLE = 7
+// Sprayed water, a second.
+const DELUGE = 8
+// Gas of all bells together: its mass a second, speed and temperature.
+const FLOW = 9
+const SPEED = 10
+const KELVIN = 11
+const WATER_KELVIN = 12
+const AIR_KELVIN = 13
+const HUMID = 14
+const WIND = 15
+const INTERVAL = 18
+const TIME = 19
+const SEED = 20
+// With SPLIT, the outer ring of 20 bells has its own throttle.
+const SPLIT = 21
+const OUTER = 22
+const SPRAY = 23
+const DUST = 24
+// How much the solver strengthens the vortices that it sees.
+const CONFINE = 25
+// A thin plate behind the bells: its radius and how far behind.
+const BACK = 26
+const BACK_AT = 27
+// With EXITS, the middle of each bell stands from word 32 on.
+const EXITS = 28
+const PLACES = 32
+const INLET = 131
+
+fn inlet() -> u64[] {
+    i = array(INLET)
+    vec.store(mut i, ORIGIN, vec.V3(0.0, 17.8, 0.0))
+    vec.store(mut i, AXIS, vec.V3(0.0, -1.0, 0.0))
+    i[BELL] = floatBits(0.46)
+    i[FLOW] = floatBits(980.0)
+    i[SPEED] = floatBits(180.0)
+    i[KELVIN] = floatBits(1200.0)
+    i[WATER_KELVIN] = floatBits(293.0)
+    i[AIR_KELVIN] = floatBits(299.0)
+    i[HUMID] = floatBits(0.84)
+    i[INTERVAL] = floatBits(1.0 / 60.0)
+    return move i
+}
+
+fn real(v: u64[], at: u64) -> f64 {
+    return fromBits(v[at])
+}
+
+fn share(x: f64, most: f64) -> bool {
+    return x >= 0.0 && x <= most
+}
+
+fn problem(i: u64[]) -> string {
+    bad = "Impact: invalid state, subcycle budget or command buffer"
+    if i.len != INLET { return bad }
+    if !(vec.length(vec.load(i, AXIS)) > 0.0 && vec.length(vec.load(i, AXIS)) < 1.0e18) { return bad }
+    if !(vec.length(vec.load(i, ORIGIN)) < 1.0e18) || !(vec.length(vec.load(i, WIND)) < 1.0e18) { return bad }
+    if !(real(i, BELL) > 0.0 && real(i, BELL) <= 2.0) { return bad }
+    if !share(real(i, BACK), 1.0e30) || !(num.abs(real(i, BACK_AT)) < 1.0e30) || (real(i, BACK) > 0.0 && real(i, BACK_AT) < 1.54) { return bad }
+    if !share(real(i, SPEED), 1.0e30) || !(real(i, KELVIN) >= 273.0 && real(i, KELVIN) < 1.0e30) { return bad }
+    if !(real(i, WATER_KELVIN) >= 273.0 && real(i, WATER_KELVIN) <= 373.15) { return bad }
+    if !(real(i, AIR_KELVIN) >= 200.0 && real(i, AIR_KELVIN) <= 340.0) || !share(real(i, HUMID), 1.0) { return bad }
+    if !share(real(i, THROTTLE), 1.0) || !share(real(i, OUTER), 1.0) || !(real(i, INTERVAL) > 0.0 && real(i, INTERVAL) <= 1.0) { return bad }
+    if !share(real(i, FLOW), 1.0e30) || !share(real(i, DELUGE), 1.0e30) || !share(real(i, SPRAY), 1.0e30) { return bad }
+    if !share(real(i, DUST), 1.0e30) || !share(real(i, CONFINE), 1.0e30) || !(num.abs(real(i, TIME)) < 1.0e30) { return bad }
+    return ""
+}
+
+// ---- The grids ----
+
+// Words behind the fields of a grid, from v[EXTRA] on: where its parts start.
+const GAS = 0
+const NEXT = 1
+const WALLS = 2
+const RIM = 3
+const RIM_OLD = 4
+const SOLID = 5
+const SOLID_PAGE = 6
+const GHOST = 7
+const CROSS = 8
+const CURL = 9
+const PITCH = 10
+// Coarse cells for one fine cell along a side, and 1 on the coarse grid.
+const RATIO = 11
+const FAR = 12
+const STARTED = 13
+// Water and heat that came in and that left, then what new bricks brought along.
+const IN = 16
+const OUT = 18
+const FIRST = 20
+// Air at rest, then room for what lies outside the grid.
+const AIR = 24
+const OUTSIDE = 28
+const EXTRAS = 48
+
+fn part(v: u64[], k: u64) -> u64 {
+    return v[v[tracesmokebrick.EXTRA] + k]
+}
+
+fn make(extent: vec.V3, h: f64, multiple: u64, slots: u64, ratio: u64, far: u64) -> u64[] {
+    wide = h * f64(multiple)
+    // Upstream divides single floats; the small number keeps a whole count whole.
+    nx = u64(num.ceil(extent.x / wide - 0.000001)) * multiple
+    ny = u64(num.ceil(extent.y / wide - 0.000001)) * multiple
+    nz = u64(num.ceil(extent.z / wide - 0.000001)) * multiple
+    pages = nx * ny * nz / BRICK
+    cap = slots
+    if cap > pages { cap = pages }
+    n = cap * BRICK
+    v = tracesmokebrick.startWith(nx, ny, nz, cap, EXTRAS + n * 19 + cap * 384 + pages * 13)
+    e = v[tracesmokebrick.EXTRA]
+    at = e + EXTRAS
+    v[e + GAS] = at
+    at = at + n * 4
+    v[e + NEXT] = at
+    at = at + n * 4
+    v[e + WALLS] = at
+    at = at + n
+    v[e + CROSS] = at
+    at = at + n * 6
+    v[e + CURL] = at
+    at = at + n * 4
+    v[e + RIM] = at
+    at = at + cap * 192
+    v[e + RIM_OLD] = at
+    at = at + cap * 192
+    v[e + SOLID] = at
+    at = at + pages * 8
+    v[e + SOLID_PAGE] = at
+    at = at + pages
+    v[e + GHOST] = at
+    v[e + PITCH] = floatBits(h)
+    v[e + RATIO] = ratio
+    v[e + FAR] = far
+    // All faces are open but the ground.
+    v[tracesmokebrick.OPEN] = 0x3B
+    return move v
+}
+
+fn ratioOf(pitch: f64) -> u64 {
+    if num.abs(pitch - 0.35) < 0.0000001 { return 3 }
+    if num.abs(pitch - 0.3) < 0.0000001 { return 4 }
+    fail("Impact pitch must be .30 or .35 m")
+    return 0
+}
+
+// The grid around the plate, `extent` meters wide, high and deep. No slots mean
+// the 60,000 of a film.
+fn fine(pitch: f64, extent: vec.V3, slots: u64) -> u64[] {
+    ratio = ratioOf(pitch)
+    if !(extent.x >= 32.0 && extent.y >= 32.0 && extent.z >= 32.0 && extent.x <= 240.0 && extent.y <= 120.0 && extent.z <= 192.0) { fail("Impact: invalid nested region") }
+    many = slots
+    if many == 0 { many = 60000 }
+    return make(extent, pitch, 16 * ratio, many, ratio, 0)
+}
+
+// The grid of the surroundings, 540 meters wide. No slots mean 20,000.
+fn coarse(pitch: f64, slots: u64) -> u64[] {
+    ratio = ratioOf(pitch)
+    h = pitch * f64(ratio)
+    many = slots
+    if many == 0 { many = 20000 }
+    return make(vec.V3(540.0, 280.0 + 16.0 * h, 540.0), h, 16, many, ratio, 1)
+}
+
+// ---- Solids ----
+
+// The bit of a cell. The ground lies under everything.
+fn blocked(v: u64[], x: i64, y: i64, z: i64) -> bool {
+    if y < i64(0) { return true }
+    if x < i64(0) || z < i64(0) || x >= i64(v[tracesmokebrick.NX]) || y >= i64(v[tracesmokebrick.NY]) || z >= i64(v[tracesmokebrick.NZ]) { return false }
+    k = (u64(z) * v[tracesmokebrick.NY] + u64(y)) * v[tracesmokebrick.NX] + u64(x)
+    return v[part(v, SOLID) + k / 64] >> (k % 64) & 1 == 1
+}
+
+fn low(v: u64[], axis: u64) -> f64 {
+    if axis == 0 { return -0.5 * fromBits(part(v, PITCH)) * f64(v[tracesmokebrick.NX]) }
+    if axis == 1 { return 0.0 }
+    return -0.5 * fromBits(part(v, PITCH)) * f64(v[tracesmokebrick.NZ])
+}
+
+fn clamped(x: f64, most: u64) -> u64 {
+    return u64(num.clamp(x, 0.0, f64(most)))
+}
+
+fn meets(a: vec.V3, b: vec.V3, c: vec.V3, n: vec.V3, half: f64) -> bool {
+    r = half * (num.abs(n.x) + num.abs(n.y) + num.abs(n.z))
+    x = vec.dot(a, n)
+    y = vec.dot(b, n)
+    z = vec.dot(c, n)
+    return num.min(x, num.min(y, z)) <= r && num.max(x, num.max(y, z)) >= 0.0 - r
+}
+
+// Whether a cell around p touches a solid: 0 a box, 1 a tube, 2 a triangle. Cells
+// that it only grazes count, so thin sheets stay closed.
+fn touches(shape: u64, aIn: vec.V3, bIn: vec.V3, cIn: vec.V3, radius: f64, inner: f64, p: vec.V3, half: f64) -> bool {
+    if shape == 0 { return true }
+    a = vec.sub(aIn, p)
+    b = vec.sub(bIn, p)
+    if shape == 1 {
+        axis = vec.sub(b, a)
+        long = vec.length(axis)
+        along = 0.0 - vec.dot(a, axis) / long
+        r = vec.length(vec.add(a, vec.mul(axis, along / long)))
+        return along >= 0.0 - half && along <= long + half && r <= radius + half && r >= inner - half
+    }
+    c = vec.sub(cIn, p)
+    ab = vec.sub(b, a)
+    bc = vec.sub(c, b)
+    ca = vec.sub(a, c)
+    if !meets(a, b, c, vec.cross(ab, vec.sub(c, a)), half) { return false }
+    for k in 0..3 {
+        e = vec.V3(1.0, 0.0, 0.0)
+        if k == 1 { e = vec.V3(0.0, 1.0, 0.0) }
+        if k == 2 { e = vec.V3(0.0, 0.0, 1.0) }
+        if !meets(a, b, c, vec.cross(e, ab), half) || !meets(a, b, c, vec.cross(e, bc), half) || !meets(a, b, c, vec.cross(e, ca), half) { return false }
+    }
+    return true
+}
+
+fn stamp(mut v: u64[], shape: u64, a: vec.V3, b: vec.V3, c: vec.V3, radius: f64, inner: f64) {
+    if part(v, STARTED) != 0 { fail("Impact: solids come before the first step") }
+    h = fromBits(part(v, PITCH))
+    x0 = num.min(a.x, b.x) - radius
+    y0 = num.min(a.y, b.y) - radius
+    z0 = num.min(a.z, b.z) - radius
+    x1 = num.max(a.x, b.x) + radius
+    y1 = num.max(a.y, b.y) + radius
+    z1 = num.max(a.z, b.z) + radius
+    if shape == 2 {
+        x0 = num.min(x0, c.x)
+        y0 = num.min(y0, c.y)
+        z0 = num.min(z0, c.z)
+        x1 = num.max(x1, c.x)
+        y1 = num.max(y1, c.y)
+        z1 = num.max(z1, c.z)
+    }
+    nx = v[tracesmokebrick.NX]
+    ny = v[tracesmokebrick.NY]
+    nz = v[tracesmokebrick.NZ]
+    bits = part(v, SOLID)
+    for z in clamped(num.floor((z0 - low(v, 2)) / h - 0.00001), nz)..clamped(num.ceil((z1 - low(v, 2)) / h + 0.00001), nz) {
+        for y in clamped(num.floor(y0 / h - 0.00001), ny)..clamped(num.ceil(y1 / h + 0.00001), ny) {
+            for x in clamped(num.floor((x0 - low(v, 0)) / h - 0.00001), nx)..clamped(num.ceil((x1 - low(v, 0)) / h + 0.00001), nx) {
+                p = vec.V3(low(v, 0) + (f64(x) + 0.5) * h, (f64(y) + 0.5) * h, low(v, 2) + (f64(z) + 0.5) * h)
+                if touches(shape, a, b, c, radius, inner, p, 0.50001 * h) {
+                    k = (z * ny + y) * nx + x
+                    v[bits + k / 64] = v[bits + k / 64] | 1 << (k % 64)
+                    v[part(v, SOLID_PAGE) + (z / 8 * v[tracesmokebrick.BY] + y / 8) * v[tracesmokebrick.BX] + x / 8] = 1
+                }
+            }
+        }
+    }
+}
+
+// Solids of one grid. Both grids need the same ones.
+fn box(mut v: u64[], a: vec.V3, b: vec.V3) {
+    stamp(mut v, 0, a, b, b, 0.0, 0.0)
+}
+
+// A cylinder between two points, hollow inside `inner`.
+fn tube(mut v: u64[], a: vec.V3, b: vec.V3, radius: f64, inner: f64) {
+    if !(radius > inner && inner >= 0.0 && radius < 1.0e30) || !(vec.length(vec.sub(b, a)) > 0.0) { fail("Impact: a tube needs a length and a radius beyond its hole") }
+    stamp(mut v, 1, a, b, b, radius, inner)
+}
+
+fn triangle(mut v: u64[], a: vec.V3, b: vec.V3, c: vec.V3) {
+    if !(vec.length(vec.cross(vec.sub(b, a), vec.sub(c, a))) > 0.0) { fail("Impact: a triangle needs an area") }
+    stamp(mut v, 2, a, b, c, 0.0, 0.0)
+}
+
+// ---- The seam ----
+
+// Words of the clock in front of the seam.
+const DT = 0
+const PASSED = 1
+const GROUP = 2
+const LAST_FAR = 3
+const RATE = 4
+const STEPS = 6
+const CFL = 8
+const TOP = 9
+const FAILED = 10
+const PENDING = 11
+// The seam's box in coarse cells, and its corner on the coarse grid.
+const SEAM = 12
+const SEAM_LOW = 15
+const CLOCK = 20
+
+// A row for each coarse face of the seam: what crossed it (4), how much of it has
+// fine bricks, the volume that crossed, the speed of the air outside, and what is
+// outside (4).
+const CROSSED = 0
+const COVERED = 4
+const VOLUME = 5
+const NORMAL = 6
+const BEYOND = 7
+const FACE = 12
+
+fn seam(a: u64[]) -> u64[] {
+    r = part(a, RATIO)
+    x = a[tracesmokebrick.NX] / r
+    y = a[tracesmokebrick.NY] / r
+    z = a[tracesmokebrick.NZ] / r
+    c = array(CLOCK + 2 * (x * y + y * z + x * z) * FACE)
+    c[SEAM] = x
+    c[SEAM + 1] = y
+    c[SEAM + 2] = z
+    h = fromBits(part(a, PITCH)) * f64(r)
+    c[SEAM_LOW] = (u64(num.ceil(540.0 / (16.0 * h) - 0.000001)) * 16 - x) / 2
+    c[SEAM_LOW + 2] = (u64(num.ceil(540.0 / (16.0 * h) - 0.000001)) * 16 - z) / 2
+    return move c
+}
+
+// Where the faces of side d start: -x, +x, -y, +y, -z, +z.
+fn side(c: u64[], d: u64) -> u64 {
+    x = c[SEAM + 1] * c[SEAM + 2]
+    y = c[SEAM + 2] * c[SEAM]
+    z = c[SEAM] * c[SEAM + 1]
+    if d < 2 { return d * x }
+    if d < 4 { return 2 * x + (d - 2) * y }
+    return 2 * (x + y) + (d - 4) * z
+}
+
+// The row of the face towards smaller x, y or z of a coarse cell of the seam's
+// box, or 0 when it is not on the seam.
+fn faceOf(c: u64[], x: i64, y: i64, z: i64, axis: u64) -> u64 {
+    p = x
+    q = y
+    r = z
+    if axis == 1 {
+        p = y
+        q = z
+        r = x
+    }
+    if axis == 2 {
+        p = z
+        q = x
+        r = y
+    }
+    wide = c[SEAM + (axis + 1) % 3]
+    if q < i64(0) || r < i64(0) || q >= i64(wide) || r >= i64(c[SEAM + (axis + 2) % 3]) { return 0 }
+    d = axis * 2
+    if p == i64(c[SEAM + axis]) { d = d + 1 } else if p != i64(0) { return 0 }
+    return CLOCK + (side(c, d) + u64(r) * wide + u64(q)) * FACE
+}
+
+// ---- Constants of an interval ----
+
+const K_INTERVAL = 0
+const K_INLET = 1
+const K_RELEASE = 2
+const K_AIR = 3
+const K_AXIS = 7
+const K_PLATE = 10
+const K_HEADER = 11
+const K_DUST = 12
+const K_SPRAY = 13
+const K_PORT = 14
+const K_BELLS = 16
+const K_SIZE = 148
+
+// The air at rest: dry gas, vapor, enthalpy, no dust.
+fn air(i: u64[], mut k: u64[]) {
+    t = real(i, AIR_KELVIN)
+    c = t - 273.15
+    e = real(i, HUMID) * 610.94 * num.exp(17.625 * c / (243.04 + c))
+    v = e / (461.5 * t)
+    d = (PRESSURE - e) / (287.05 * t)
+    k[K_AIR] = floatBits(d)
+    k[K_AIR + 1] = floatBits(v)
+    k[K_AIR + 2] = floatBits((1.005 * d + 1.86 * v) * (t - BOIL) + LATENT * v)
+    k[K_AIR + 3] = 0
+}
+
+// The volume of the cells that a bell fills, each by its share.
+fn filled(v: u64[], center: vec.V3, axis: vec.V3, r: f64, a: u64[]) -> f64 {
+    h = fromBits(part(v, PITCH))
+    ux = (center.x - low(v, 0)) / h
+    uy = center.y / h
+    uz = (center.z - low(v, 2)) / h
+    if num.abs(ux) > 1000000.0 || num.abs(uy) > 1000000.0 || num.abs(uz) > 1000000.0 { return 0.0 }
+    range = u64(num.ceil(r / h)) + 2
+    sum = 0.0
+    for l in 0..2 * range + 1 { for j in 0..2 * range + 1 { for i in 0..2 * range + 1 {
+        x = i64(num.floor(ux)) + i64(i) - i64(range)
+        y = i64(num.floor(uy)) + i64(j) - i64(range)
+        z = i64(num.floor(uz)) + i64(l) - i64(range)
+        inside = x >= i64(0) && y >= i64(0) && z >= i64(0) && x < i64(v[tracesmokebrick.NX]) && y < i64(v[tracesmokebrick.NY]) && z < i64(v[tracesmokebrick.NZ])
+        if inside {
+            p = vec.V3(low(v, 0) + (f64(x) + 0.5) * h, (f64(y) + 0.5) * h, low(v, 2) + (f64(z) + 0.5) * h)
+            hidden = blocked(v, x, y, z)
+            if part(v, FAR) == 1 && num.abs(p.x) < 0.0 - low(a, 0) && num.abs(p.y) < fromBits(part(a, PITCH)) * f64(a[tracesmokebrick.NY]) && num.abs(p.z) < 0.0 - low(a, 2) { hidden = true }
+            if !hidden { sum = sum + bell(vec.sub(p, center), axis, r, h) }
+        }
+    } } }
+    return sum * h * h * h
+}
+
+// How much of a cell at d from the middle of a bell belongs to its exit.
+fn bell(d: vec.V3, axis: vec.V3, r: f64, h: f64) -> f64 {
+    z = vec.dot(d, axis)
+    return num.max(0.0, 1.0 - num.abs(z) / h) * num.clamp01(0.5 + (r - vec.length(vec.sub(d, vec.mul(axis, z)))) / h)
+}
+
+// Place the bells: rings of 3, 10 and 20. False when one is outside or blocked.
+fn sources(a: u64[], b: u64[], i: u64[], mut k: u64[]) -> bool {
+    axis = vec.load(k, K_AXIS)
+    x = vec.V3(0.58778525, 0.0, -0.80901699)
+    if num.abs(vec.dot(x, axis)) > 0.99 { x = vec.V3(0.0, 1.0, 0.0) }
+    x = vec.unit(vec.sub(x, vec.mul(axis, vec.dot(x, axis))))
+    z = vec.cross(axis, x)
+    origin = vec.load(i, ORIGIN)
+    id = 0
+    for ring in 0..3 {
+        count = 3
+        radius = 0.92
+        height = -0.02
+        turn = 0.0
+        if ring == 1 {
+            count = 10
+            radius = 2.38
+            height = 0.08
+        }
+        if ring == 2 {
+            count = 20
+            radius = 4.31
+            height = 0.34
+            turn = 0.5
+        }
+        for j in 0..count {
+            angle = num.tau() * (f64(j) + turn) / f64(count)
+            c = vec.add(vec.sub(origin, vec.mul(axis, height)), vec.add(vec.mul(x, radius * num.cos(angle)), vec.mul(z, radius * num.sin(angle))))
+            if i[EXITS] != 0 { c = vec.load(i, PLACES + id * 3) }
+            if !(vec.length(vec.sub(c, origin)) <= 5.0) { return false }
+            throttle = real(i, THROTTLE)
+            if ring == 2 && i[SPLIT] != 0 { throttle = real(i, OUTER) }
+            flow = real(i, FLOW) * throttle / 33.0
+            if flow > 0.0 {
+                volume = filled(a, c, axis, real(i, BELL), a) + filled(b, c, axis, real(i, BELL), a)
+                if !(volume > 0.0) { return false }
+                vec.store(mut k, K_BELLS + id * 4, c)
+                k[K_BELLS + id * 4 + 3] = floatBits(flow / volume)
+            }
+            id = id + 1
+        }
+    }
+    if real(i, DELUGE) == 0.0 && real(i, DUST) == 0.0 { return true }
+    // Count the cells of the plate, of the ring above it and of the soil.
+    h = fromBits(part(a, PITCH))
+    plate = 0
+    header = 0
+    soil = 0
+    reach = u64(num.ceil(12.0 / h))
+    for j in 0..2 * reach { for l in 0..2 * reach {
+        px = i64(l) - i64(reach)
+        pz = i64(j) - i64(reach)
+        r = h * sqrt((f64(px) + 0.5) * (f64(px) + 0.5) + (f64(pz) + 0.5) * (f64(pz) + 0.5))
+        gx = i64(a[tracesmokebrick.NX] / 2) + px
+        gz = i64(a[tracesmokebrick.NZ] / 2) + pz
+        if r > 8.0 && r < 12.0 && !blocked(a, gx, i64(0), gz) { soil = soil + 1 }
+        if num.abs(r - 7.5) <= h && !blocked(a, gx, i64(num.floor(11.3 / h)), gz) { header = header + 1 }
+        if r <= 7.0 {
+            y = 0
+            while (f64(y) + 0.5) * h < 2.0 {
+                if !blocked(a, gx, i64(y), gz) && blocked(a, gx, i64(y) - i64(1), gz) { plate = plate + 1 }
+                y = y + 1
+            }
+        }
+    } }
+    if real(i, DELUGE) > 0.0 && (plate == 0 || header == 0) { return false }
+    if real(i, DUST) > 0.0 && soil == 0 { return false }
+    // Of 45 parts of water, 44 come from below and one from the ring.
+    cube = h * h * h
+    if plate > 0 { k[K_PLATE] = floatBits(44.0 / 45.0 * real(i, DELUGE) / (cube * f64(plate))) }
+    if header > 0 { k[K_HEADER] = floatBits(1.0 / 45.0 * real(i, DELUGE) / (cube * f64(header))) }
+    if soil > 0 { k[K_DUST] = floatBits(real(i, DUST) / (cube * f64(soil))) }
+    return true
+}
+
+fn constants(i: u64[]) -> u64[] {
+    k = array(K_SIZE)
+    axis = vec.unit(vec.load(i, AXIS))
+    vec.store(mut k, K_AXIS, axis)
+    air(i, mut k)
+    speed = 0.0
+    if real(i, FLOW) > 0.0 && (real(i, THROTTLE) > 0.0 || (i[SPLIT] != 0 && real(i, OUTER) > 0.0)) { speed = (num.abs(axis.x) + num.abs(axis.y) + num.abs(axis.z)) * real(i, SPEED) }
+    spray = real(i, SPRAY)
+    if spray == 0.0 { spray = 20.0 }
+    k[K_SPRAY] = floatBits(spray)
+    k[K_INTERVAL] = i[INTERVAL]
+    first = speed
+    if real(i, DELUGE) > 0.0 { first = num.max(speed, spray) }
+    k[K_INLET] = floatBits(first)
+    // The bore that carries the flow at the pressure of the air, and how long
+    // sound takes to cross it.
+    rt = real(i, KELVIN) * (0.55 * 287.05 + 0.45 * 461.5)
+    area = 0.0
+    if speed > 0.0 { area = real(i, FLOW) * rt / (33.0 * PRESSURE * real(i, SPEED)) }
+    k[K_RELEASE] = floatBits(2.0 * sqrt(area / num.pi()) / sqrt(rt * 1389.75 / (1389.75 - 365.5525)))
+    k[K_PORT] = floatBits(f64(i[SEED] % 65536) * 0.0000958738)
+    return move k
+}
+
+// ---- Water and heat ----
+
+// The most vapor for a unit of dry gas.
+fn full(t: f64) -> f64 {
+    if t >= BOIL { return 100000000.0 }
+    c = num.max(t - 273.15, -100.0)
+    e = num.min(PRESSURE - 1.0, 610.94 * num.exp(17.625 * c / (243.04 + c)))
+    return 287.05 / 461.5 * e / (PRESSURE - e)
+}
+
+fn capacity(dry: f64, water: f64, dust: f64, vapor: f64) -> f64 {
+    return 1.005 * dry + 4.184 * (water - vapor) + 1.86 * vapor + 0.8 * dust
+}
+
+fn warmth(dry: f64, water: f64, heat: f64, dust: f64, vapor: f64) -> f64 {
+    return BOIL + (heat - LATENT * vapor) / num.max(capacity(dry, water, dust, vapor), 0.00000001)
+}
+
+struct State {
+    kelvin: f64
+    liquid: f64
+    mass: f64
+    // The volume that a cubic meter of this would like to have.
+    volume: f64
+}
+
+// The temperature at which the enthalpy and the vapor agree.
+fn settle(dry: f64, water: f64, heat: f64, dust: f64) -> State {
+    vapor = water
+    t = warmth(dry, water, heat, dust, vapor)
+    if t < BOIL { if water > dry * full(t) {
+        cold = num.max(t, 150.0)
+        warm = num.min(BOIL, warmth(dry, water, heat, dust, 0.0))
+        for k in 0..17 {
+            mid = (cold + warm) * 0.5
+            if warmth(dry, water, heat, dust, num.min(water, dry * full(mid))) > mid { cold = mid } else { warm = mid }
+        }
+        d = 0.5 * (cold + warm) - BOIL
+        vapor = num.clamp((heat - capacity(dry, water, dust, 0.0) * d) / (LATENT - 2.324 * d), 0.0, water)
+        t = warmth(dry, water, heat, dust, vapor)
+    } }
+    liquid = water - vapor
+    return State(t, liquid, dry + water + dust, (287.05 * dry + 461.5 * vapor) * t / PRESSURE + liquid / 1000.0 + dust / 2600.0)
+}

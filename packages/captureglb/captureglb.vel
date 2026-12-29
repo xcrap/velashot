@@ -1,0 +1,383 @@
+// The 3D scene of one frame as a GLB file, for `./velashot run FILM --export-glb FILE.glb`.
+// The film leaves its scene in a file (`gpu.keep`), and `main` reads it in a process of its
+// own, so films do not carry this. packages/meshio writes the file. Here is the way from a
+// scene of packages/world or packages/worldwide to the stores of meshio, and the report of
+// src/geometry/io/glb_export.blood and src/host/commands/cli.blood.
+//
+// Every solid object becomes a node with its place at the time of the frame. Triangles that
+// were put into the scene without an object become one node for each material. As upstream,
+// lamps, clouds of balls, panes, shells, reflection cards and smoke stay out.
+import capture
+import color
+import commands
+import gpu
+import host
+import material
+import mesh
+import meshio
+import num
+import scan
+import texture
+import vec
+import worldwide
+
+// The numbers of the report, as `counts` gives them.
+enum Count { Nodes, Meshes, Triangles, Materials, Textures, Bytes }
+
+// The use of a map, because a picture with colors is coded and one with numbers is not.
+enum Role { Color, Data, Normal }
+
+// ---- Meshes ----
+
+// Words of a corner: position, normal, uv and color.
+const cornerWords = 11
+
+// The number of a corner, which is new when no corner before it was the same.
+fn weld(mut seen: wordMap, mut verts: vector, mut next: vector, c: u64[]) -> u64 {
+    h = 0x9E3779B97F4A7C15
+    for x in c { h = (h ^ x) * 0xFF51AFD7ED558CCD ^ h >> 29 }
+    slot = seen[h]
+    while slot > 0 {
+        at = (slot - 1) * cornerWords
+        same = true
+        for k in 0..cornerWords { if verts[at + k] != c[k] { same = false } }
+        if same { return slot - 1 }
+        slot = next[slot - 1]
+    }
+    id = next.len
+    push(mut next, seen[h])
+    seen[h] = id + 1
+    for x in c { push(mut verts, x) }
+    return id
+}
+
+// Some triangles of a scene as a mesh. `list` has their numbers and `home` the place that
+// they are turned back from, or nothing for triangles that are in it already.
+fn gather(w: u64[], list: vector, home: u64[], uvScale: f64) -> u64[] {
+    seen = wordMap()
+    next = vector()
+    verts = vector()
+    corners = vector()
+    bits = 0
+    c = array(cornerWords)
+    for t in list {
+        from = w[0] + t * 20
+        more = 0
+        own = 0
+        if w[13] != 0 && w[9] != 0 {
+            more = w[9] + t * w[16]
+            own = w[more + worldwide.extraBits]
+        }
+        bits = bits | own
+        for k in 0..3 {
+            for i in 0..3 {
+                c[i] = w[from + k * 3 + i]
+                c[3 + i] = w[from + 9 + k * 3 + i]
+                c[8 + i] = floatBits(1.0)
+                if own & worldwide.hasColor != 0 { c[8 + i] = w[more + worldwide.extraColor + k * 3 + i] }
+            }
+            for i in 0..2 {
+                c[6 + i] = 0
+                if own & worldwide.hasUv != 0 { c[6 + i] = floatBits(fromBits(w[more + worldwide.extraUv + k * 2 + i]) * uvScale) }
+            }
+            push(mut corners, weld(mut seen, mut verts, mut next, c))
+        }
+    }
+    n = next.len
+    m = mesh.blank(n, list.len, bits & worldwide.hasUv != 0, bits & worldwide.hasColor != 0, false)
+    for i in 0..n {
+        at = i * cornerWords
+        p = vec.V3(fromBits(verts[at]), fromBits(verts[at + 1]), fromBits(verts[at + 2]))
+        q = vec.V3(fromBits(verts[at + 3]), fromBits(verts[at + 4]), fromBits(verts[at + 5]))
+        if home.len > 0 {
+            p = back(home, p)
+            q = mesh.unitOr(vec.V3(vec.dot(vec.load(home, 0), q), vec.dot(vec.load(home, 3), q), vec.dot(vec.load(home, 6), q)), q)
+        }
+        vec.store(mut m, 8 + i * 3, p)
+        vec.store(mut m, 8 + n * 3 + i * 3, q)
+        if m[2] > 0 { for k in 0..2 { m[m[2] + i * 2 + k] = verts[at + 6 + k] } }
+        if m[3] > 0 { for k in 0..3 { m[m[3] + i * 3 + k] = verts[at + 8 + k] } }
+    }
+    for i in 0..corners.len { m[8 + n * 6 + i] = corners[i] }
+    return move m
+}
+
+// A point in the space of a pose.
+fn back(xf: u64[], p: vec.V3) -> vec.V3 {
+    d = vec.sub(p, vec.load(xf, 9))
+    x = vec.load(xf, 0)
+    y = vec.load(xf, 3)
+    z = vec.load(xf, 6)
+    k = 1.0 / mesh.determinant(xf)
+    return vec.V3(vec.dot(vec.cross(y, z), d) * k, vec.dot(vec.cross(z, x), d) * k, vec.dot(vec.cross(x, y), d) * k)
+}
+
+// ---- Materials ----
+
+// A map of the scene as a picture of eight bits a channel. Gives its binding.
+fn drawn(w: u64[], word: u64, role: Role, mut pictures: vector, mut made: dict) -> Result<u64> {
+    if word == 0 { return success(0) }
+    index = word & material.indexBits
+    bank = w[11]
+    if index == 0 || index > w[bank] || w[bank + index] >= material.volumeFlag { return failure("there is no map " + text(index)) }
+    key = text(index) + "/" + text(u64(role))
+    if !hasKey(made, key) {
+        t = bank + w[bank + index]
+        wide = w[t + texture.width]
+        high = w[t + texture.height]
+        n = w[t + texture.channels]
+        data = heap(wide * high * 4)
+        for i in 0..wide * high {
+            at = t + texture.head + i * n
+            r = fromBits(w[at])
+            g = r
+            b = r
+            a = 1.0
+            if n > 1 { g = fromBits(w[at + 1]) }
+            if n == 2 { b = 0.0 }
+            if n > 2 { b = fromBits(w[at + 2]) }
+            if n > 3 { a = fromBits(w[at + 3]) }
+            if role == Role.Color {
+                r = color.encode(num.clamp01(r))
+                g = color.encode(num.clamp01(g))
+                b = color.encode(num.clamp01(b))
+            }
+            if role == Role.Normal {
+                if n == 2 { b = sqrt(num.max(0.0, 1.0 - r * r - g * g)) }
+                r = r * 0.5 + 0.5
+                g = g * 0.5 + 0.5
+                b = b * 0.5 + 0.5
+            }
+            data[i * 4] = meshio.unitByte(r)
+            data[i * 4 + 1] = meshio.unitByte(g)
+            data[i * 4 + 2] = meshio.unitByte(b)
+            data[i * 4 + 3] = meshio.unitByte(a)
+        }
+        made[key] = meshio.addPicture(mut pictures, meshio.rgba8, wide, high, data)?
+    }
+    wrap = word >> 12 & 15
+    return success(meshio.bind(made[key], wrap % 3, wrap / 3))
+}
+
+// The words of material `look`, also of a plain scene, whose materials have only twelve.
+fn words(w: u64[], look: u64) -> u64[] {
+    m = material.spec()
+    size = 16
+    n = 12
+    if w[13] != 0 {
+        size = w[10]
+        n = material.size
+    }
+    for k in 0..n { m[k] = w[w[4] + look * size + k] }
+    return move m
+}
+
+fn finished(w: u64[], look: u64, mut pictures: vector, mut made: dict, mut finishes: vector) -> Result<u64> {
+    m = words(w, look)
+    f = meshio.finish()
+    for k in 0..3 {
+        f[meshio.albedoAt + k] = m[material.albedo + k]
+        f[meshio.emissionAt + k] = m[material.emission + k]
+        f[meshio.sigmaAt + k] = m[material.sigmaA + k]
+        f[meshio.specularTintAt + k] = m[material.specularTint + k]
+        f[meshio.fuzzColorAt + k] = m[material.fuzzColor + k]
+    }
+    f[meshio.metallicAt] = m[material.metallic]
+    f[meshio.roughnessAt] = m[material.roughness]
+    f[meshio.clearcoatAt] = m[material.clearcoat]
+    f[meshio.coatRoughnessAt] = m[material.coatRoughness]
+    f[meshio.baseIorAt] = m[material.baseIor]
+    f[meshio.iorAt] = m[material.ior]
+    f[meshio.transmissionAt] = m[material.transmission]
+    f[meshio.thinAt] = m[material.thinThickness]
+    f[meshio.normalStrengthAt] = m[material.normalStrength]
+    f[meshio.coatNormalStrengthAt] = m[material.coatNormalStrength]
+    f[meshio.specularAt] = m[material.specularWeight]
+    f[meshio.fuzzAt] = m[material.fuzzWeight]
+    f[meshio.fuzzRoughnessAt] = m[material.fuzzRoughness]
+    f[meshio.flipNormalAt] = m[material.flipNormalY]
+    if w[13] != 0 {
+        f[meshio.albedoMap] = drawn(w, m[material.albedoMap], Role.Color, mut pictures, mut made)?
+        f[meshio.emissiveMap] = drawn(w, m[material.emissiveMap], Role.Color, mut pictures, mut made)?
+        f[meshio.normalMap] = drawn(w, m[material.normalMap], Role.Normal, mut pictures, mut made)?
+        f[meshio.coatNormalMap] = drawn(w, m[material.coatNormalMap], Role.Normal, mut pictures, mut made)?
+        f[meshio.roughnessMap] = drawn(w, m[material.roughnessMap], Role.Data, mut pictures, mut made)?
+        f[meshio.metallicMap] = drawn(w, m[material.metallicMap], Role.Data, mut pictures, mut made)?
+        f[meshio.metalRoughMap] = drawn(w, m[material.metallicRoughnessMap], Role.Data, mut pictures, mut made)?
+    }
+    return success(meshio.addFinish(mut finishes, f))
+}
+
+// ---- Scenes ----
+
+fn poseOf(w: u64[], o: u64) -> u64[] {
+    xf = array(12)
+    for i in 0..12 { xf[i] = w[w[22] + w[o + worldwide.objectPoses] * 12 + i] }
+    return move xf
+}
+
+// Whether an object is a thing of the scene and no helper of the light.
+fn solid(w: u64[], o: u64) -> bool {
+    if w[o + worldwide.objectKind] == 2 { return false }
+    return w[o + worldwide.objectDuty] & (worldwide.isCard | worldwide.isShell) == 0
+}
+
+// Fill the stores of packages/meshio with a scene.
+fn scene(w: u64[], mut meshes: vector, mut pictures: vector, mut finishes: vector, mut nodes: vector, mut names: stringVector) -> Result<u64> {
+    objects = 0
+    if w[13] != 0 { objects = w[15] }
+    // The placed triangles of each object, and then those of each material.
+    groups = vectors(objects + w[5])
+    for t in 0..w[1] {
+        look = w[w[0] + t * 20 + 18]
+        slot = objects + look
+        if objects > 0 {
+            id = w[w[0] + t * 20 + 19]
+            if w[w[14] + id * worldwide.objectSize + worldwide.objectMaterial] != worldwide.perTriangle { slot = id }
+        }
+        worldwide.put(mut groups[slot], t)
+    }
+    looks = array(w[5])
+    made = dict()
+    stored = dict()
+    none = array(0)
+    still = mesh.identity()
+    for g in 0..objects + w[5] {
+        look = g - objects
+        if g < objects { look = w[w[14] + g * worldwide.objectSize + worldwide.objectMaterial] }
+        o = 0
+        shown = worldwide.count(groups[g]) > 0
+        if g < objects {
+            o = w[14] + g * worldwide.objectSize
+            shown = solid(w, o) && (shown || w[o + worldwide.objectKind] == 1)
+        }
+        if shown {
+            if o > 0 && w[o + worldwide.objectGroom] == 1 { return failure("object " + text(g) + " is hair, which a GLB cannot hold") }
+            m = words(w, look)
+            scale = 1.0
+            if w[13] != 0 { scale = fromBits(m[material.uvScale]) }
+            if looks[look] == 0 { looks[look] = finished(w, look, mut pictures, mut made, mut finishes)? + 1 }
+            id = 0
+            if o > 0 && w[o + worldwide.objectKind] == 1 {
+                // Instances of one mesh share it, unless their materials stretch it.
+                key = text(w[o + worldwide.objectFirst]) + "/" + text(floatBits(scale))
+                if !hasKey(stored, key) {
+                    list = vector()
+                    for t in 0..w[o + worldwide.objectCount] { push(mut list, w[o + worldwide.objectFirst] + t) }
+                    one = gather(w, list, none, scale)
+                    stored[key] = meshio.addMesh(mut meshes, one)
+                }
+                id = stored[key]
+            } else if o > 0 {
+                home = poseOf(w, o)
+                one = gather(w, groups[g], home, scale)
+                id = meshio.addMesh(mut meshes, one)
+            } else {
+                one = gather(w, groups[g], none, scale)
+                id = meshio.addMesh(mut meshes, one)
+            }
+            if o > 0 {
+                xf = poseOf(w, o)
+                meshio.addNode(mut nodes, mut names, id, looks[look] - 1, xf, "")
+            } else { meshio.addNode(mut nodes, mut names, id, looks[look] - 1, still, "") }
+        }
+    }
+    return success(nodes.len / meshio.nodeWords)
+}
+
+// The scene as a file.
+fn file(w: u64[]) -> Result<Blob> {
+    meshes = vector()
+    pictures = vector()
+    finishes = vector()
+    nodes = vector()
+    names = stringVector()
+    scene(w, mut meshes, mut pictures, mut finishes, mut nodes, mut names)?
+    return meshio.glb(meshes, pictures, finishes, nodes, names)
+}
+
+// ---- The report ----
+
+fn many(doc: string, name: string) -> u64 {
+    list = vector()
+    k = commands.field(doc, 0, name)
+    if k > 0 { commands.items(doc, k, mut list) }
+    return list.len
+}
+
+// What stands in a file that `file` made, in the order of Count.
+fn counts(data: Blob) -> u64[] {
+    size = u64(data[12]) | u64(data[13]) << 8 | u64(data[14]) << 16 | u64(data[15]) << 24
+    raw = heap(size)
+    for i in 0..size { raw[i] = data[20 + i] }
+    said = scan.asText(raw)
+    doc = said.value
+    out = array(Count.len)
+    out[u64(Count.Nodes)] = many(doc, "nodes")
+    out[u64(Count.Meshes)] = many(doc, "meshes")
+    out[u64(Count.Materials)] = many(doc, "materials")
+    out[u64(Count.Textures)] = many(doc, "textures")
+    out[u64(Count.Bytes)] = data.len
+    // The corners of each mesh, and then of each node that shows one.
+    meshes = vector()
+    accessors = vector()
+    nodes = vector()
+    if out[0] > 0 {
+        commands.items(doc, commands.field(doc, 0, "meshes"), mut meshes)
+        commands.items(doc, commands.field(doc, 0, "accessors"), mut accessors)
+        commands.items(doc, commands.field(doc, 0, "nodes"), mut nodes)
+    }
+    corners = array(meshes.len)
+    for i in 0..meshes.len {
+        parts = vector()
+        commands.items(doc, commands.field(doc, meshes[i], "primitives"), mut parts)
+        corners[i] = commands.wholeOf(doc, accessors[commands.wholeOf(doc, parts[0], "indices", 0)], "count", 0)
+    }
+    for k in nodes { out[u64(Count.Triangles)] = out[u64(Count.Triangles)] + corners[commands.wholeOf(doc, k, "mesh", 0)] / 3 }
+    return move out
+}
+
+fn report(path: string, ns: u64, n: u64[]) -> string {
+    return "export-glb: wrote " + path + " at " + capture.timecode(ns) + " (" + text(n[0]) + " nodes, " + text(n[1]) + " meshes, " + text(n[2]) + " tris, " + text(n[3]) + " materials, " + text(n[4]) + " textures, " + text(n[5]) + " bytes)"
+}
+
+fn json(path: string, ns: u64, n: u64[]) -> string {
+    return "{\"path\":" + jsonQuote(path) + ",\"t_ns\":" + text(ns) + ",\"nodes\":" + text(n[0]) + ",\"meshes\":" + text(n[1]) + ",\"tris\":" + text(n[2]) + ",\"materials\":" + text(n[3]) + ",\"textures\":" + text(n[4]) + ",\"bytes\":" + text(n[5]) + "}"
+}
+
+const usage = "usage: velashot glb <scene> --export-glb <file.glb> [--json]   The second half of velashot run <film> --export-glb <file.glb>"
+
+// Read what `gpu.keep` wrote and write the file. tools/run.sh gives the folder of Velashot,
+// and then come the file with the scene and the arguments of the film.
+fn main() {
+    word = arg(2)
+    if word == "--help" || word == "-h" {
+        print(usage)
+        return
+    }
+    args = stringVector()
+    commands.given(3, mut args)
+    path = ""
+    bare = false
+    for i in 0..args.len {
+        if args[i] == "--json" { bare = true }
+        if args[i] == "--export-glb" && i + 1 < args.len { path = args[i + 1] }
+    }
+    if word == "" || word[0] == '-' || path == "" { commands.stop("glb", usage, 2) }
+    data = host.read(word)
+    if data.len < gpu.keptHead * 8 || scan.little64(data, 0) != gpu.keptMark { commands.stop("export-glb", word + " holds no scene", 1) }
+    size = scan.little64(data, 8)
+    ns = scan.little64(data, 24)
+    if data.len < (gpu.keptHead + size) * 8 { commands.stop("export-glb", "the scene in " + word + " is cut off", 1) }
+    w = array(size)
+    for i in 0..size { w[i] = scan.little64(data, (gpu.keptHead + i) * 8) }
+    made = file(w)
+    if !made.ok { commands.stop("export-glb", made.error, 1) }
+    bytes = made.value
+    out = heap(bytes.len)
+    if !copyBytes(mut out, 0, bytes, 0, bytes.len) { fail("copy failed") }
+    done = commands.publish(path, out)
+    if !done.ok { commands.stop("export-glb", done.error, 1) }
+    n = counts(bytes)
+    if bare { print(json(path, ns, n)) } else { print(report(path, ns, n)) }
+}

@@ -44,6 +44,10 @@ static bool section(uint64_t base, uint64_t count, uint64_t stride, uint64_t len
 // Set when the last scene was refused for a feature that only the CPU draws.
 static bool refused;
 uint64_t vx_ext_hostGpuRefused(void) { return refused; }
+vx_result mac_refuse(NSString *why) {
+    refused = true;
+    return mac_fail(@"%@", why);
+}
 
 // Words of a material. Header word 10 names it, and 0 stands for the first
 // layout of 16.
@@ -188,6 +192,10 @@ vx_result vx_ext_hostGpuTrace(uint64_t *canvas, uint64_t canvasLen, const uint64
         id<MTLDevice> device = mac_device(&why);
         if (!device) return mac_fail(@"%@", why);
         if (!device.supportsRaytracing) return mac_fail(@"%@ cannot trace rays", device.name);
+        // packages/gpuwide sends a longer plan than packages/gpu.
+        if (worldLen >= 64 && world[13] && planLen >= 192 && tuneLen >= 5 + 24) {
+            return mac_wide(canvas, canvasLen, world, worldLen, plan, planLen, lut, lutLen, digits, digitsLen, tune, tuneLen, &pictures);
+        }
         if (planLen < 64 || tuneLen < 4 || lutLen < 28 * 28 * 2) return mac_fail(@"the render plan is cut short");
         const uint64_t width = plan[0], height = plan[1], samples = plan[2], passes = plan[6];
         if (!width || !height || width > 16384 || height > 16384) return mac_fail(@"the picture must be from 1 to 16384 pixels wide and high");

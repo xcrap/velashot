@@ -1,6 +1,6 @@
 # Native: GPU, export, preview, media and capture
 
-Everything here runs on macOS. `native/build.sh` compiles `native/mac/*.m` into `native/mac.a`, and the launcher calls it when a source has changed. Film programs link the archive through `host.link`.
+Everything here runs on macOS. `native/build.sh` compiles `native/mac/*.m` into `native/mac.a`, and the launcher calls it when a source has changed. It also translates the shader for wide scenes again with `native/mac/shaders/translate.py`, when Python is there and a package that the shader comes from has changed. Film programs link the archive through `host.link`.
 
 ## Coverage
 
@@ -27,7 +27,7 @@ Paths are below `src/`.
 | scout.blood | done: `--scout`, `film.subject` and `capturescout` |
 | golden.blood | done: `./velashot golden` and `capturegolden`, on the arithmetic of `verifygolden` |
 | view_sheet.blood | done: `--views` |
-| scene_reader.blood | done: `--take-source` answers one request after another from a film that stays open. With `--negative` it does not write EXR files; `--stills` does |
+| scene_reader.blood | done: `--session`, `--view-worker` and `--stills` with `--json` for its times. `--take-source` answers one request after another from a film that stays open. With `--negative` it does not write EXR files; `--stills` does |
 | capture_post.blood, capture_post_bounds.blood, capture_mesh.blood | replaced: a painter draws straight into the canvas and calls the passes of `layer`, `effect`, `stamp` and `gradefilm` itself |
 | seq_render.blood | replaced: `seq` holds the sounds, and the `sound` function of a film plays them with `sfx` and `mix.addVoice` |
 | cinema_packet.blood | done by the `look` agent in `gradelook.params` |
@@ -70,7 +70,7 @@ Paths are below `src/`.
 | service.blood | replaced by `native/*.c`, `native/mac` and the packages above |
 | pick.blood | done: `--pick` and `capturepick`. The light comes from `tracepick` of the `tracer` agent |
 | gpu_host.blood | GPU copy of `stamp`, `layer`, `gradelens`, `gradefilm` |
-| history3d.blood, temporal_merge.blood | GPU packets. `tracetime` does the work on the CPU |
+| history3d.blood, temporal_merge.blood | GPU packets. `tracetime` does the work on the CPU for a film that calls it. `--temporal-merge 1` and `2` are not done, see Requests |
 | liquid_gpu.blood, liquid_surface.blood | GPU copies of `liquidsolver` and `fluidsurface` |
 | particle_gpu.blood, particle_draw.blood | GPU copies of `particle` |
 | puppet.blood | GPU copy of `rigpuppet` and `stagepuppet` |
@@ -130,9 +130,15 @@ Not ported anywhere, so far as the code shows:
 | `--params-json FILE` or `{...}` | Parameters as a JSON object. The order is `BLOODSHOT_PARAMS`, this, `--set` |
 | `--pick X,Y`, `--pick-dist LIST` | What a pixel of the 3D scene shows and which light reaches it. With `--at`, `--size`, `--json`. Needs `./velashot run` |
 | `--dump-layout TIME[,TIME...]` | Where the text and boxes of a stage are at these times. With `--size`, `--set` and `--json`. Needs `./velashot run`, because `capturelayout` prints the report in a program of its own |
+| `--export-glb FILE.glb` | The 3D scene at `--at` for other programs, with `--set` and `--json`. Needs `./velashot run`, because `captureglb` writes the file in a program of its own |
+| `--stills DIR --json` | One line of JSON instead of text: the time to open the film, and for each picture its frame, the time to paint and the time to write it in nanoseconds. `proof_slice --trace` prints them |
 | `--lint` | Check every frame and the mix. Status 0 when clean, 1 with findings. With `--json`, `--fail-fast`, `--no-audio`, `--loop`, `--from`, `--to`, `--beat`, `--chunk`. The same as `./velashot verify FILM` |
 | `--scout` | Where the marks of `film.subject` are, with `--from` and `--to`, as JSON |
 | `--around NAME`, `--pad TIME` | With `--render` or `--strip`: the action of `film.action`, and a margin |
+| `--trace-detail 1` or `2` | 2 paints the picture at twice the size and averages four pixels to one in linear light, before `finish`. It takes about four times as long. Not in the preview, a session or a viewer |
+| `--no-dither` | Movies without the noise that hides steps in smooth colors. Stills never have it |
+| `--match-render` | Stills with the shutter of the movie, at the exact time of the frame. They always are, so this changes nothing |
+| `--temporal-merge 0` | 1 and 2 end with a line that says they are not done |
 | `--samples auto`, `--shutter-range A..B:N`, `--shutter-deg`, `--shutter-kernel` | The shutter |
 | `--preset`, `--draft`, `--previs`, `--format`, `--backend`, `--crf`, `--kbps`, `--keyframes`, `--film-grain` | Movies |
 | `--resume`, `--negative`, `--crop` with `--out` and `--scale`, `--fps` | Frames |
@@ -144,6 +150,8 @@ Not ported anywhere, so far as the code shows:
 | `--frame-hashes` | SHA-256 of every frame that the encoder gets, on standard error |
 | `--audio-copy FILE` | This sound without encoding it again |
 | `--take-source WxH FILE` | For another program: one frame for every line of JSON on standard input |
+| `--session` | Stay open: a line of JSON in and one out, for `params`, `set`, `undo`, `render` and `quit`, as `commandssession` describes. The scene is built again only when a picture needs other parameters |
+| `--view-worker WxH FILE` | Stay open for a viewer, as `worker` describes: `info`, `render` with a turned camera, `select`, `pick`, `export_glb` and `quit`. `workerchild` starts it |
 
 | Launcher | Meaning |
 | --- | --- |
@@ -169,6 +177,9 @@ fn crewRow(crew: u64) -> u64
 fn crewJoin(crew: u64, mut data: u64[], base: u64, stride: u64)
 fn args() -> u64
 fn ask(command: string) -> Result
+fn askWithin(command: string, ms: u64, keep: u64) -> Result
+fn waitWithin(pid: i64, ms: u64) -> Waited
+fn now() -> u64
 fn line(limit: u64) -> Result
 fn cut() -> bool
 fn reply(words: string)
@@ -328,7 +339,15 @@ A film says where it means a hard cut with `film.hardCut(mut notes, ms)` or `fil
 
 What a stage leaves for the rules is described in `capturerecord`. `stage.base` and `stagelens.showBy` call it, so films that call `stage.base` and `stage.top` themselves are recorded too. Every worker writes a file of its own below `.build/pick`, and the launcher removes them. When a frame shows several stages, each one is checked as a film of its own, in the order in which they are drawn.
 
+A film that traces paths takes as long to check as to render, because `--lint` paints every frame with all its samples. `--spp 1` is enough for the rules and for the search for broken values: Celadon takes 77 s with it and Fur Detail 57 s.
+
 `host.size`, `host.readPart` and `host.hostReadWords` read a part of a file.
+
+`host.askWithin` is `host.ask` with a limit in milliseconds and with the number of bytes of an error text to keep, 600 in `ask`. A program that takes longer is stopped with everything that it started. `host.waitWithin` waits for a worker in the same way and says `Good`, `Failed` or `Late`. A late one still runs and may be waited for again. `waitWithin` with 0 only looks.
+
+`host.now` counts nanoseconds, for measuring. `net.now` has milliseconds.
+
+`film` makes the folder of any file that it writes.
 
 `film.jobs()` tells the `finish` function of a film how many processes it may use on this frame, for passes such as `gradefilm.finishBy`. The painter has the same number in `shot.jobs`. It is 1 when every processor already has a frame of its own.
 
@@ -351,6 +370,10 @@ A film that draws a live stream opens it without asking anybody. Drawing asks th
 - **Velvet score.** The quality check is `mediavelvet.report` and not an environment variable. The tail of the track itself is silent too.
 - **Resume.** It keeps converted frames beside the movie, with a stamp of the program, the parameters and the settings.
 - **Dither** is white PCG noise, one value for each pixel and channel.
+- **Finer pictures.** `--trace-detail 2` of upstream traces only the 3D scene at twice the size, on Metal, and ignores the flag elsewhere. Here text and shapes are painted at twice the size too, and it works with and without `--gpu`.
+- **Sessions.** Every picture is the one that `--still` gives, with the shutter of the film. Upstream takes one tap. `--samples 1` does the same here. A request for a part of the picture gets the whole one, and the answer says so.
+- **Times of stills.** Several processes paint at once, so the times of the pictures add up to more than `elapsed_ns`. `--jobs 1` gives one after another. `meshes`, `vertices` and `triangles` are zero until `packages/gpu` leaves the counts, see Requests.
+- **Export of a scene.** An object that was placed is one node, and instances of one mesh share it. A plain scene has no objects, so its nodes are the materials. Lamps, light cards, balls, panes and smoke stay out, and hair is refused, as upstream.
 - **Pick.** The report names no `draw_index` and no mesh. A lamp has a `light_index` of its own, because lamps are not objects here.
 - **Scout.** It paints small pictures without tracing them, and `setup` runs in full. Upstream's scout skips the simulations.
 - **Lint.** The report has upstream's names and limits, plus `groups`, `pixels` and, for several stages in a frame, `stages`. The contrast rule knows a look from `stagegrade.set` and of it only the pool of light, as upstream. It does not know which of `display` and `develop` the film calls in `finish`, and sees nothing of a film that calls `gradefilm` itself. What a film paints under its stage is unknown to it too, so a film says it with `stage.ground`.
@@ -366,7 +389,7 @@ A film that draws a live stream opens it without asking anybody. Drawing asks th
 
 ## Tests
 
-`./velashot test host film published`, then `capture capturescout capturegolden capturepick videoin videoincolor mediacopy`, then `launcher capturelayout capturelint filmfinish medialive mediastream`, then `mediaexr mediafolder mediacache mediamaterial mediaplane mediasurface mediacylinder mediarecovery`, then `encode exr picture preview previewcamera viewer`. The launcher runs 6 tests at the same time. `VELASHOT_TEST_JOBS` changes that.
+`./velashot test host film published`, then `capture capturescout capturegolden capturepick videoin videoincolor mediacopy`, then `launcher capturelayout capturelint captureflags captureglb filmfinish medialive mediastream`, then `mediaexr mediafolder mediacache mediamaterial mediaplane mediasurface mediacylinder mediarecovery`, then `encode exr picture preview previewcamera viewer`. The launcher runs 6 tests at the same time. `VELASHOT_TEST_JOBS` changes that.
 
 ## Checked
 
@@ -401,7 +424,9 @@ A feature that shows in none of them, such as a new meaning for the first 12 mat
 
 ### Others
 
-- `ARCHITECTURE.md`: add these to the package table: `viewer`, `viewerfile`, `viewerglb`, `videoin`, `capture`, `capturepng`, `capturescout`, `capturegolden`, `capturepick`, `mediacopy`, `mediavelvet`, `mediaexr`, `mediafile`, `mediafolder`, `mediacache`, `mediamaterial`, `mediaplane`, `mediasurface`, `mediacylinder`, `mediarecovery`, `medialive`, `mediastream`, `capturelayout`, `capturerecord`, `capturelint`.
+- `packages/gpu`: leave the objects, corners and triangles of a scene in notes 77 to 79 of `packages/host`, for `--stills --json`. A line that `gpu.render` prints goes to standard output, where it stands in the way of JSON. `host.say` would put it on standard error.
+- `packages/tracewide` and `packages/trace`: a way to render the raw samples of a frame without the denoiser, and to denoise a sum of them. `--temporal-merge` needs it: upstream adds the samples of one or two frames on each side, moved to where their surfaces are now, before it denoises. `film` can then hand over the neighboring frames. Upstream does this on Metal only.
+- `ARCHITECTURE.md`: add these to the package table: `viewer`, `viewerfile`, `viewerglb`, `videoin`, `capture`, `capturepng`, `capturescout`, `capturegolden`, `capturepick`, `mediacopy`, `mediavelvet`, `mediaexr`, `mediafile`, `mediafolder`, `mediacache`, `mediamaterial`, `mediaplane`, `mediasurface`, `mediacylinder`, `mediarecovery`, `medialive`, `mediastream`, `capturelayout`, `capturerecord`, `capturelint`, `captureglb`.
 - For the agents of `project` and its documents: `mediafolder`, `picture.jpeg`, `picture.profile709` and `encode.piece` are the parts of `project_os_mac.m` and `avwriter_piece_mac.m` that they need.
 
 ## Language gaps

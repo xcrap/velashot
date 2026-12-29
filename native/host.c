@@ -3,15 +3,18 @@
 #include <CommonCrypto/CommonDigest.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <libproc.h>
 #include <limits.h>
 #include <poll.h>
 #include <signal.h>
 #include <spawn.h>
+#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/event.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
@@ -131,6 +134,45 @@ uint64_t vx_ext_hostWait(int64_t pid) {
     return WIFEXITED(status) ? (uint64_t)WEXITSTATUS(status) : 1;
 }
 
+// Nanoseconds that this Mac was awake, for limits.
+uint64_t host_now(void) { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW); }
+
+// The same with a limit in milliseconds. Gives the exit status, 1 for a process that a
+// signal ended, or 256 while it still runs, which may be asked again.
+uint64_t vx_ext_hostWaitWithin(int64_t pid, uint64_t limit) {
+    uint64_t end = host_now(), span = limit > INT64_MAX / 1000000 ? INT64_MAX : limit * 1000000;
+    end = end > UINT64_MAX - span ? UINT64_MAX : end + span;
+    int status, events = kqueue();
+    struct kevent e;
+    EV_SET(&e, pid, EVFILT_PROC, EV_ADD | EV_ONESHOT, NOTE_EXIT, 0, NULL);
+    // A process that has ended already cannot be watched any more.
+    bool ended = events < 0 || kevent(events, &e, 1, NULL, 0, NULL);
+    while (!ended) {
+        uint64_t now = host_now(), left = now < end ? end - now : 0;
+        struct timespec time = {(time_t)(left / 1000000000), (long)(left % 1000000000)};
+        int n = kevent(events, NULL, 0, &e, 1, &time);
+        if (n > 0 || (n < 0 && errno != EINTR)) ended = true;
+        else if (!left) break;
+    }
+    if (events >= 0) close(events);
+    pid_t got;
+    // The mark comes a moment before there is a status to collect.
+    while ((got = waitpid((pid_t)pid, &status, ended ? 0 : WNOHANG)) < 0)
+        if (errno != EINTR) return 1;
+    if (!got) return 256;
+    return WIFEXITED(status) ? (uint64_t)WEXITSTATUS(status) : 1;
+}
+
+// End a process and all that it started. The children first, so that none of them loses
+// its parent before it is found.
+void host_end(int64_t pid) {
+    pid_t below[256];
+    kill((pid_t)pid, SIGSTOP);
+    int n = proc_listchildpids((pid_t)pid, below, sizeof below);
+    for (int i = 0; i < n && i < 256; i++) host_end(below[i]);
+    kill((pid_t)pid, SIGKILL);
+}
+
 void vx_ext_hostExit(uint64_t code) {
     fflush(NULL);
     _exit((int)code);
@@ -230,6 +272,8 @@ vx_buffer vx_ext_hostEnv(const char *name) {
 }
 
 uint64_t vx_ext_hostProcess(void) { return (uint64_t)getpid(); }
+
+uint64_t vx_ext_hostNow(void) { return host_now(); }
 
 // One line on standard error, where progress does not mix with results.
 void vx_ext_hostSay(const char *line) { fprintf(stderr, "%s\n", line); }

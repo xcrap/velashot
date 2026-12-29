@@ -1,0 +1,318 @@
+// The part of the wide path tracer that is written by hand: numbers, random
+// keys, ray casts through Metal's structures. wide_paths.metal follows it, made
+// by translate.py from the CPU packages, which are the reference.
+#include <metal_stdlib>
+using namespace metal;
+using namespace raytracing;
+
+#ifndef WIDE_MOVES
+#define WIDE_MOVES 0    // Objects or vertices move while the shutter is open.
+#endif
+#ifndef WIDE_TESTS
+#define WIDE_TESTS 0    // Alpha maps that cut holes, or balls.
+#endif
+
+#pragma METAL fp math_mode(safe)
+
+#define far_call __attribute__((noinline))
+
+// ---- Words ----
+
+// Every array of the CPU keeps its layout. A whole number stays one and a double
+// becomes the bits of a float.
+static float real_of(uint b) { return as_type<float>(b); }
+static uint word_of(float x) { return as_type<uint>(x); }
+
+template <typename A> static ulong word64(A a, uint low, uint high) { return ulong(a[low]) | ulong(a[high]) << 32; }
+template <typename A> static void set_word64(A a, uint low, uint high, ulong x) {
+    a[low] = uint(x);
+    a[high] = uint(x >> 32);
+}
+
+// Words of the scene's header, of a material, a light and the plan. The host sets
+// the bit of each word that is not zero in all of them. The compiler then drops
+// the code behind the others.
+#ifndef WIDE_HEADER
+#define WIDE_HEADER ~0ul, ~0ul, ~0ul
+#define WIDE_LOOKS ~0ul, ~0ul, ~0ul
+#define WIDE_LAMPS ~0ul, ~0ul, ~0ul
+#define WIDE_PLAN ~0ul, ~0ul, ~0ul
+#endif
+template <ulong A, ulong B, ulong C> static bool wide_has(uint i) {
+    return i >= 192u || ((i < 64u ? A >> i : i < 128u ? B >> (i - 64u) : C >> (i - 128u)) & 1ul);
+}
+template <typename W_> static uint scene_word(W_ w, uint i) { return wide_has<WIDE_HEADER>(i) ? w[i] : 0u; }
+template <typename W_> static uint look_word(W_ w, uint m, uint i) { return wide_has<WIDE_LOOKS>(i) ? w[m + i] : 0u; }
+template <typename W_> static uint lamp_word(W_ w, uint m, uint i) { return wide_has<WIDE_LAMPS>(i) ? w[m + i] : 0u; }
+template <typename O_> static uint plan_word(O_ o, uint i) { return wide_has<WIDE_PLAN>(i) ? o[i] : 0u; }
+
+// ---- Numbers, for packages/num ----
+
+static float num_pi() { return M_PI_F; }
+static float num_tau() { return 2.f * M_PI_F; }
+static float num_abs(float x) { return abs(x); }
+static float num_min(float a, float b) { return a < b ? a : b; }
+static float num_max(float a, float b) { return a > b ? a : b; }
+static float num_clamp(float x, float low, float high) { return min(max(x, low), high); }
+static float num_clamp01(float x) { return saturate(x); }
+static float num_mix(float a, float b, float u) { return a + (b - a) * u; }
+static float num_floor(float x) { return floor(x); }
+static float num_ceil(float x) { return ceil(x); }
+static float num_round(float x) { return floor(x + 0.5f); }
+static float num_exp(float x) { return exp(x); }
+static float num_log(float x) { return log(x); }
+static float num_log2(float x) { return log2(x); }
+static float num_log10(float x) { return log10(x); }
+static float num_pow(float a, float y) { return y == 0.f ? 1.f : a <= 0.f ? 0.f : pow(a, y); }
+static float num_sin(float x) { return sin(x); }
+static float num_cos(float x) { return cos(x); }
+static float num_tan(float x) { return tan(x); }
+static float num_atan(float x) { return atan(x); }
+static float num_atan2(float y, float x) { return x == 0.f && y == 0.f ? 0.f : atan2(y, x); }
+static float num_asin(float x) { return asin(clamp(x, -1.f, 1.f)); }
+static float num_acos(float x) { return acos(clamp(x, -1.f, 1.f)); }
+static bool texture_finite(float x) { return (word_of(x) & 0x7F800000u) != 0x7F800000u; }
+// Below 1 in single precision too.
+static float num_unit(ulong x) { return float(uint(x >> 40)) * 0x1p-24f; }
+
+// ---- Vectors, for packages/vec ----
+
+static float3 vec_add(float3 a, float3 b) { return a + b; }
+static float3 vec_sub(float3 a, float3 b) { return a - b; }
+static float3 vec_mul(float3 a, float k) { return a * k; }
+static float3 vec_scale(float3 a, float3 b) { return a * b; }
+static float vec_dot(float3 a, float3 b) { return dot(a, b); }
+static float3 vec_cross(float3 a, float3 b) { return cross(a, b); }
+static float3 vec_mix(float3 a, float3 b, float u) { return a + (b - a) * u; }
+template <typename A> static float3 vec_load(A a, uint at) { return as_type<float3>(uint3(a[at], a[at + 1], a[at + 2])); }
+template <typename A> static void vec_store(A a, uint at, float3 v) {
+    a[at] = word_of(v.x);
+    a[at + 1] = word_of(v.y);
+    a[at + 2] = word_of(v.z);
+}
+
+// ---- Rays, for packages/worldcast ----
+
+struct worldcast_Hit {
+    float t, u, v;
+    uint triangle, object;
+    bool found;
+};
+
+
+#if WIDE_MOVES
+#define WIDE_TAGS triangle_data, instancing, world_space_data, primitive_motion, instance_motion
+typedef acceleration_structure<instancing, primitive_motion, instance_motion> WideTree;
+#else
+#define WIDE_TAGS triangle_data, instancing, world_space_data
+typedef acceleration_structure<instancing> WideTree;
+#endif
+
+struct Rays {
+    WideTree tree;
+    intersection_function_table<WIDE_TAGS> tests;
+    device const WidePlaced *placed;
+    device const uint *order;
+};
+
+// How far the numbers behind the last surfaces reach. A ray leaves a surface by
+// a margin that grows with them, because single precision knows no smaller step.
+struct Reach {
+    float3 at[4];
+    float far[4];
+    uint next;
+    uint failed;    // The first `fail` of the packages that this pixel ran into, or 0
+};
+
+// The scene as the array of words that the CPU has.
+struct Scene {
+    device const uint *words;
+    constant Rays *rays;
+    thread Reach *reach;
+    uint operator[](uint i) const { return words[i]; }
+    void fail(uint n) const { if (reach && !reach->failed) reach->failed = n; }
+    void touch(float3 p, float far) const {
+        uint i = reach->next++ & 3;
+        reach->at[i] = p;
+        reach->far[i] = far;
+    }
+};
+
+// The plan and the picture behind the scene, which the CPU asks for their length.
+struct Plan {
+    constant uint *words;
+    uint len;
+    uint operator[](uint i) const { return words[i]; }
+};
+struct Empty {
+    static constant uint len = 0;
+    uint operator[](uint) const { return 0; }
+};
+struct Plate {
+    device const uint *words;
+    uint len;
+    uint operator[](uint i) const { return words[i]; }
+};
+
+static float peak(float3 v) { return max3(v.x, v.y, v.z); }
+
+// For traceskin.off. Its step of 1e-6 is below what a float can hold.
+static float margin(Scene w, float3 p) {
+    float most = 0.f, near = peak(abs(p));
+    for (uint i = 0; i < 4; i++) {
+        if (all(w.reach->at[i] == p)) return 0x1p-20f * max(near, w.reach->far[i]) + 1.0e-6f;
+        most = max(most, w.reach->far[i]);
+    }
+    return 0x1p-20f * max(near, most) + 1.0e-6f;
+}
+static float3 traceskin_off(Scene w, float3 p, float3 g) { return p + g * margin(w, p); }
+static float3 tracelamp_offHair(Scene w, float3 q, float3 g, float3 d) {
+    float e = 0x1p-20f * max(0.01f, peak(abs(q)));
+    return q + g * (dot(g, d) < 0.f ? -e : e);
+}
+
+// Written by hand below the translation, which calls them.
+template <typename W_> static uint tracemap_head(W_ w, uint map);
+template <typename W_> static uint tracevolume_grid(W_ w, uint look);
+static worldcast_Hit worldcast_nearest(Scene w, float3 o, float3 d, float limit, uint mask, float time);
+static bool worldcast_blocked(Scene w, float3 o, float3 d, float limit, uint mask, float time);
+static float worldcast_chance(float3 o, float3 d, uint triangle);
+
+// @translated
+
+// The first word of a texture or a volume. The host leaves out the mark that tells
+// them apart, and refuses a scene that mixes them up.
+template <typename W_> static uint tracemap_head(W_ w, uint map) {
+    uint base = w[11];
+    return base + w[base + (map & 4095u)];
+}
+template <typename W_> static uint tracevolume_grid(W_ w, uint look) {
+    uint base = w[11];
+    return base + w[base + w[look + material_volume]];
+}
+
+static uint triangle_of(WidePlaced at, device const uint *order, uint primitive) {
+    return at.order == WIDE_NONE ? at.first + primitive : order[at.order + primitive];
+}
+
+// Whether a ray meets a triangle and not a hole in it.
+[[intersection(triangle, WIDE_TAGS)]] bool wide_hole(
+    float3 o [[world_space_origin]], float3 d [[world_space_direction]], float2 uv [[barycentric_coord]], uint instance [[instance_id]],
+    uint primitive [[primitive_id]], device const uint *words [[buffer(0)]], device const WidePlaced *placed [[buffer(1)]], device const uint *order [[buffer(2)]]) {
+    Scene w = {words, nullptr, nullptr};
+    WidePlaced at = placed[instance];
+    uint triangle = triangle_of(at, order, primitive);
+    uint object = at.object == WIDE_NONE ? w[64u + triangle * 20u + 19u] : at.object;
+    uint look = w[w[14] + object * worldwide_objectSize + worldwide_objectMaterial];
+    if (look == worldwide_perTriangle) look = w[64u + triangle * 20u + 18u];
+    return worldcast_covered(w, look, triangle, uv.x, uv.y, o, d);
+}
+
+struct WideBox {
+    bool accept [[accept_intersection]];
+    bool go [[continue_search]];
+    float distance [[distance]];
+};
+
+[[intersection(bounding_box, WIDE_TAGS)]] WideBox wide_ball(
+    float3 o [[origin]], float3 d [[direction]], float limit [[max_distance]], uint instance [[instance_id]], uint primitive [[primitive_id]],
+#if WIDE_MOVES
+    float time [[time]],
+#endif
+    device const uint *words [[buffer(0)]], device const WidePlaced *placed [[buffer(1)]]) {
+#if !WIDE_MOVES
+    const float time = 0.5f;    // Balls that drift make a scene one that moves.
+#endif
+    Scene w = {words, nullptr, nullptr};
+    float t = worldcast_ballHit(w, placed[instance].first + primitive * 20u, o, d, limit, time);
+    return {t > 0.f, true, t};
+}
+
+static worldcast_Hit cast(Scene w, float3 o, float3 d, float limit, bool any, uint mask, float time) {
+    worldcast_Hit hit = {limit, 0.f, 0.f, 0u, WIDE_NONE, false};
+    ray r(o, d, 1.0e-6f, limit);
+    intersector<WIDE_TAGS> trace;
+    trace.accept_any_intersection(any);
+#if WIDE_TESTS
+    trace.assume_geometry_type(geometry_type::triangle | geometry_type::bounding_box);
+#else
+    trace.assume_geometry_type(geometry_type::triangle);
+#endif
+#if !WIDE_TESTS
+    trace.force_opacity(forced_opacity::opaque);
+#endif
+#if WIDE_MOVES && WIDE_TESTS
+    auto q = trace.intersect(r, w.rays->tree, mask, time, w.rays->tests);
+#elif WIDE_MOVES
+    auto q = trace.intersect(r, w.rays->tree, mask, time);
+#elif WIDE_TESTS
+    auto q = trace.intersect(r, w.rays->tree, mask, w.rays->tests);
+#else
+    auto q = trace.intersect(r, w.rays->tree, mask);
+#endif
+    if (q.type == intersection_type::none) return hit;
+    WidePlaced at = w.rays->placed[q.instance_id];
+    hit.t = q.distance;
+    hit.found = true;
+    if (q.type == intersection_type::bounding_box) {
+        hit.triangle = (at.first + q.primitive_id * 20u - w[20]) / 20u;
+        hit.object = at.object;
+        return hit;
+    }
+    hit.u = q.triangle_barycentric_coord.x;
+    hit.v = q.triangle_barycentric_coord.y;
+    hit.triangle = triangle_of(at, w.rays->order, q.primitive_id);
+    hit.object = at.object == WIDE_NONE ? w[64u + hit.triangle * 20u + 19u] : at.object;
+    return hit;
+}
+
+far_call static worldcast_Hit worldcast_nearest(Scene w, float3 o, float3 d, float limit, uint mask, float time) {
+    return cast(w, o, d, limit, false, mask, time);
+}
+far_call static bool worldcast_blocked(Scene w, float3 o, float3 d, float limit, uint mask, float time) {
+    return cast(w, o, d, limit, true, mask, time).found;
+}
+
+// A number from 0 to 1 that belongs to a ray and a triangle. The CPU hashes the
+// bits of doubles, so its number is another one.
+static float worldcast_chance(float3 o, float3 d, uint triangle) {
+    return num_unit(num_hash2(ulong(word_of(o.x + d.x)) << 32 ^ word_of(o.y + d.y), (ulong(word_of(o.z + d.z)) << 32) + triangle));
+}
+
+// ---- The picture: `pixel` of packages/tracewide in batches ----
+
+// What a pixel keeps between two batches: the sums, then what else its loop knows.
+struct Kept {
+    uint sums[WIDE_SUMS];
+    tracewide_Pixel rest;
+};
+static_assert(sizeof(Kept) <= WIDE_STATE * 4, "wide_abi.h: a pixel needs more room between batches");
+static_assert(tracewide_arena == WIDE_SUMS, "wide_abi.h: the sums of a pixel have another size");
+
+kernel void WIDE_NAME(constant WideParams &e [[buffer(0)]], device const uint *words [[buffer(1)]], constant Rays &rays [[buffer(2)]],
+                      device const uint *t [[buffer(3)]], device const uint *lut [[buffer(4)]], constant uint *plan [[buffer(5)]],
+                      device const ushort *digits [[buffer(6)]], device const uint *behind [[buffer(7)]], device uint *states [[buffer(8)]],
+                      device uint *film [[buffer(9)]], device uint &failed [[buffer(10)]], uint2 here [[thread_position_in_grid]]) {
+    device Kept &kept = *(device Kept *)(states + (here.y * e.tile + here.x) * WIDE_STATE);
+    const uint x = here.x + e.x, y = here.y + e.y, to = (y * e.width + x) * e.words;
+    Plan o = {plan, traceplan_size};
+    Plate plate = {behind, e.plate};
+    Reach reach = {};
+    Scene w = {words, &rays, &reach};
+    uint b[WIDE_SUMS] = {}, p[tracepath_size] = {}, s[bsdfwide_size] = {}, r[bsdfwide_size] = {}, q[tracestack_size * 2] = {}, v[16] = {}, l[tracelamp_lampSize] = {}, k[64] = {};
+    tracewide_Pixel z = {};
+#define ALL w, t, lut, o, digits, plate, (thread uint *)p, (thread uint *)s, (thread uint *)r, (thread uint *)q, (thread uint *)v, (thread uint *)l, (thread uint *)k, (thread uint *)b, film, to, x, y, z
+    bool on;
+    if (e.first) {
+        z = kept.rest;
+        on = z.count != 0;
+        for (uint i = 0; i < WIDE_SUMS; i++) b[i] = kept.sums[i];
+    } else on = tracewide_pixel_start(ALL);
+    if (on) tracewide_pixel_step(ALL, e.first + e.count);
+    if (reach.failed) failed = reach.failed;
+    if (!e.last) {
+        for (uint i = 0; i < WIDE_SUMS; i++) kept.sums[i] = b[i];
+        kept.rest = z;
+    } else if (on) tracewide_pixel_finish(ALL);
+}
+

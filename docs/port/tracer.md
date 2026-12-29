@@ -1,6 +1,6 @@
 # tracer
 
-The path tracer for scenes with every feature of upstream's CPU renderer. Run `./velashot test world trace bsdf camera light published worldcast worldwide bsdfwide lightdome tracesolid tracesurface tracelens tracewide worldgroom worldrod tracemist tracepane tracefire tracephoton tracereservoir traceprobe tracetime tracestellar traceaov tracereveal tracepick scene scenemodel scenerig camerasupport cameraframe cameracrane tracemap traceweather bsdfcloth tracethin traceball traceskin traceair tracevolume tracelamp tracemask tracefuzz tracefilter tracematte tracescene tracesample tracemirror scenepane`.
+The path tracer for scenes with every feature of upstream's CPU renderer. Run `./velashot test world trace bsdf camera light published worldcast worldwide bsdfwide lightdome tracesolid tracesurface tracelens tracewide worldgroom worldrod tracemist tracepane tracefire tracephoton tracereservoir traceprobe tracetime tracestellar traceaov tracereveal tracepick scene scenemodel scenerig camerasupport cameraframe cameracrane tracemap traceweather bsdfcloth tracethin traceball traceskin traceair tracevolume tracelamp tracemask tracefuzz tracefilter tracematte tracescene tracesample tracemirror scenepane scenesurvey tracesteam`.
 
 Two renderers live side by side:
 
@@ -75,13 +75,13 @@ Numbers from upstream's tests in `host/tests/`:
 | pathtrace_denoise_albedo, atrous, adaptive, kernel, gpu_pathtrace, gpu_pathtrace_lighting | ported |
 | pathtrace_photon | ported, without its five tests of MetalRT. Caustics of the sun, a cache of caustics in space and bumped receivers exist only in Metal |
 | pathtrace_sampling | ported, without the four that switch Metal's kernels or samplers, and without its orbital lanes |
-| pathtrace_footprint | ported, without the surveyed slopes. The moving bars behind glass have a scene and limits of their own |
+| pathtrace_footprint | ported. The moving bars behind glass have a scene and limits of their own |
 | pathtrace_pyro | the three about rays. The others test the solver and belong to the pyro packages |
 | pathtrace_groom | the comb and its limits. The others test Metal's caches |
 | pathtrace_crop_pick | crops and picks. The options are in `capturepick` |
 | pathtrace_color | the colors of vertices in `tracescene`. `meshio` tests the file |
 | pathtrace_linux_aov, linux_aov_media | the passes, mattes and `specularAa`. The others test wgpu and messages |
-| pathtrace_optics | ported, without the albedo pass of stripes behind clear glass |
+| pathtrace_optics | ported, without the faint sheets in the albedo pass. Only Metal lets the color behind them through |
 | gpu_optics | the printed holdout and the seam of a dome. The rest tests grading and film writing, which other packages own |
 | shot (`scene/assembly`), shot_install | ported, without the files that shot_install reads |
 | pathtrace_blood_card | not ported. It compares gates of the fluid packages. Here, `published` and `tracescene` check that a plain wall returns its albedo |
@@ -132,6 +132,7 @@ Words 0 to 12 follow ARCHITECTURE.md. A material takes `w[10]` = 192 words. A sc
 | 25, 26 | mists: first word and number |
 | 27, 28 | faces of panes: first word and number |
 | 29 | fire, or 0 |
+| 30, 31 | boxes that keep mists clear: first word or 0, and number. 16 words each, described in `tracemist` |
 
 `packages/worldwide/worldwide.vel` names the words of objects (`object...`) and triangle attributes (`extra...`). `light.vel` names those of a light (48 words, `...At`) and of the table that picks lights (`table...`). Domes, mists, panes, fires and grooms are described at the top of `lightdome`, `tracemist`, `tracepane`, `tracefire` and `worldgroom`.
 
@@ -215,6 +216,8 @@ The layers follow in this order. `tracewide.layerAt(layers, layer)` gives the fi
 
 ## What the GPU renderer has to refuse
 
+With `--gpu`, `packages/gpuwide` draws scenes of `worldwide` with a translation of `tracewide.pixel` and all it calls. After a change there, run `python3 native/mac/shaders/translate.py` from the repository root. The rest of this section is for a renderer that knows plain scenes only.
+
 A scene of `worldwide` shows itself in three ways. Each one alone is enough:
 
 - World word 13 is not 0. This covers all lights, objects, masks, domes, mists, panes, fires and materials.
@@ -227,7 +230,7 @@ A GPU renderer that learns some of these features should read the bits of word 1
 | --- | --- |
 | maps, grain, wear, fuzz, films, coat color, anisotropy | the material words above 11 that are not neutral, or `derived` without `isPlain` |
 | dome | word 24 |
-| mists, panes, fire, balls | words 26, 28, 29 and 21 |
+| mists, panes, fire, balls, boxes without mist | words 26, 28, 29, 21 and 31 |
 | instances | word 19 |
 | scrims, bounce cards, optical shells | bits 4096 and 16 of word 13, and words 13 to 15 of an object |
 | a star | a light of kind 7, and plan word 166 |
@@ -262,6 +265,7 @@ A scene is a draft, `d = vectors(worldwide.rows)`, that the functions below fill
 | `lightdome.add(mut d, picture, sky)`, `studio()`, `day()` | a panorama around the scene |
 | `lightday.load(path)`, `split(mut t)`, `shine(mut d, sun, strength)`, `exposure` | .hdr files and their sun |
 | `lighties.load(path)`, `map(profile, w, h)` | profiles of real lamps |
+| `tracemist.exclude(mut d, pose, half, feather)` | no mist in a turned box, up to 16 in one scene. `pyrofield.exclude` does it for smoke |
 | `tracemist.add`, `tracepane.pane`, `tracepane.add`, `tracefire.add` | mists, panes, one fire |
 | `tracewide.render(mut c, w, open, close, plan, jobs)` | draw a finished picture |
 | `tracewide.over(..., plan, plate, jobs)` | the same over a picture behind the scene |
@@ -284,7 +288,7 @@ A scene is a draft, `d = vectors(worldwide.rows)`, that the functions below fill
 | `camerasupport.handheld`, `tripod`, `impulse`, `moved` | movements of a camera in a hand or on a tripod, and shocks |
 | `cameraframe.reframe`, `pin`, `zoomTo`, `zoomed`, `bank`, `withUp`, `fromPose`, `include` | framing |
 | `cameracrane.prime`, `over`, `ride`, `travel`, `spring` | a camera on a crane |
-| `tracefire.append(mut d, fire)` | a ready fire or smoke of `tracesmoke`, up to 16 in one scene. Coupled ones (head word 7) are refused for now |
+| `tracefire.append(mut d, fire)` | a ready fire or smoke of `tracesmoke`, up to 16 in one scene. A coupled one (head word 7) stands alone |
 | `traceplan.problem(plan)`, `worldwide.volumeProblem(m)` | what is wrong with settings or smoke, or "" |
 | `tracepick` | what one pixel shows and which light reaches it |
 
@@ -303,6 +307,19 @@ A scene is a draft, `d = vectors(worldwide.rows)`, that the functions below fill
 - An imported or painted map also colors the ink on a holdout.
 - With depth of field the denoiser gains less at the default coverage filter: noise falls 7 times instead of 10.
 - Walks through volumes draw other random numbers at null crossings. The means agree.
+- Coupled smoke takes light only from the lamps and columns that `tracesmoke` got, not from the lights of the scene. Surfaces get its light only from bounced rays that cross it.
+- The renders of coupled smoke differ in how exact they are. This is the mean of a picture of an evenly filled box of steam in the sun, from `tests/tracesteam.vel`:
+
+  | Render | Mean | Against a random walk (0.0952) |
+  | --- | --- | --- |
+  | NullScatter | 0.0934 | 2 % darker, within its noise |
+  | Hybrid | 0.1017 | 7 % brighter |
+  | NeumannP1 | 0.1011 | 6 % brighter |
+
+  In the middle of a thinner cube, Hybrid and NeumannP1 miss the walk by up to 17 %, depending on where the sun stands. Under an even white sky the steam of the impact should send back 0.43 of the light. NullScatter gives 0.43, Hybrid and NeumannP1 give 0.30. Take NullScatter where the light must be right.
+- MipSH works only for recorded impacts and is about 3.5 times too bright there: 0.3235, where NullScatter gives 0.0908. An even sky (`tracesmoke.sky` with a horizon and no zenith) gives it no light at all. Only the zenith part of a sky lights it. Upstream marks its kernel `ae_impact_mip` as a diagnostic. `pyro.dust` and `pyro.fire` set MipSH, so a film with an impact should choose another render.
+- Boxes without mist act on what the camera sees. Shafts of light still lose light in the whole mist, as in upstream. A box that moves ends the light that frames share. Upstream has these boxes only in Metal.
+- A map of two channels in `material.normalMap` or `scene.detail` holds x and y of the normal over its z. `texture.toSlope` gives slopes, whose x has the other sign: use `texture.slopeToNormal` or `toNormal` for `normalMap`, and turn the sign for `detail`.
 - `light.point` takes a softening of 0. Upstream asks for more than 0.
 - Between two poses the lamps of a rig stand still, as upstream's do.
 - Stars are exact balls, not meshes. They light no fog and no shafts, and the tree of lights stays off with a star in the scene. A sample cap for matte surfaces does not apply then either.
@@ -313,7 +330,7 @@ A scene is a draft, `d = vectors(worldwide.rows)`, that the functions below fill
 
 ## Requests
 
-None yet.
+- None open. A film that renders with `tracewide` can keep its table of reflected light: see `overWith`.
 
 ## Language gaps
 

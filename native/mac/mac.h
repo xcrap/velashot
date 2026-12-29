@@ -46,7 +46,17 @@ static inline uint64_t mac_bits(double x) {
 // The GPU every pass shares. Nil with a reason when there is none to use.
 id<MTLDevice> mac_device(NSString **why);
 id<MTLCommandQueue> mac_queue(void);
+id<MTLFunction> mac_function(NSString *source, NSString *name, NSString **why);
 id<MTLComputePipelineState> mac_pipeline(NSString *source, NSString *name, NSString **why);
+id<MTLComputePipelineState> mac_pipeline_with(NSString *source, NSString *name, NSArray<NSString *> *tests, NSString **why);
 // Wait for a command buffer and turn a failure into text.
 bool mac_wait(id<MTLCommandBuffer> work, NSString *what, NSString **why);
+// A failure that leaves the scene to the CPU.
+vx_result mac_refuse(NSString *why);
+// Scenes of packages/worldwide, in gpu_wide.m. `film` takes the words of
+// tracewide.exposeBy, and `extra` packs what the plain tracer has no place for.
+// Counts a finished film in `pictures`.
+vx_result mac_wide(uint64_t *film, uint64_t filmLen, const uint64_t *world, uint64_t worldLen, const uint64_t *plan, uint64_t planLen,
+                   const uint64_t *lut, uint64_t lutLen, const uint64_t *digits, uint64_t digitsLen, const uint64_t *extra, uint64_t extraLen,
+                   uint64_t *pictures);
 #endif

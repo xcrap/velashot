@@ -27,44 +27,104 @@ id<MTLCommandQueue> mac_queue(void) {
     return queue;
 }
 
-id<MTLComputePipelineState> mac_pipeline(NSString *source, NSString *name, NSString **why) {
-    static NSMutableDictionary<NSString *, id<MTLComputePipelineState>> *made;
-    static NSMutableDictionary<NSString *, id<MTLLibrary>> *libraries;
+// A function of a library that is compiled at first use.
+// What Metal made of one source. A film that tailors its shader to each scene could
+// fill the memory with them, so only the last few stay.
+@interface VelashotMade : NSObject {
+@public
+    id<MTLLibrary> library;
+    NSMutableDictionary<NSString *, id<MTLFunction>> *functions;
+    NSMutableDictionary<NSString *, id<MTLComputePipelineState>> *pipelines;
+}
+@end
+@implementation VelashotMade
+@end
+enum { SOURCES = 8 };
+
+static VelashotMade *made_of(NSString *source, NSString *name, NSString **why) {
+    static NSMutableDictionary<NSString *, VelashotMade *> *all;
+    static NSMutableArray<NSString *> *order;
     static dispatch_once_t once;
     dispatch_once(&once, ^{
-        made = [NSMutableDictionary new];
-        libraries = [NSMutableDictionary new];
+        all = [NSMutableDictionary new];
+        order = [NSMutableArray new];
     });
     id<MTLDevice> device = mac_device(why);
     if (!device) return nil;
-    @synchronized (made) {
-        id<MTLComputePipelineState> pipeline = made[name];
-        if (pipeline) return pipeline;
-        NSError *error = nil;
-        id<MTLLibrary> library = libraries[source];
-        if (!library) {
-            library = [device newLibraryWithSource:source options:nil error:&error];
-            if (!library) {
-                // Metal puts the first real error after every warning.
-                NSString *all = mac_reason(error);
-                NSRange at = [all rangeOfString:@"error:"];
-                if (at.location != NSNotFound) all = [all substringFromIndex:[all lineRangeForRange:at].location];
-                *why = [NSString stringWithFormat:@"the Metal library of %@ did not compile: %@", name, all];
-                return nil;
-            }
-            libraries[source] = library;
+    @synchronized (all) {
+        VelashotMade *made = all[source];
+        if (made) {
+            [order removeObject:source];
+            [order addObject:source];
+            return made;
         }
-        id<MTLFunction> function = [library newFunctionWithName:name];
-        if (!function) {
-            *why = [NSString stringWithFormat:@"the Metal library has no function %@", name];
+        NSError *error = nil;
+        made = [VelashotMade new];
+        made->library = [device newLibraryWithSource:source options:nil error:&error];
+        if (!made->library) {
+            // Metal puts the first real error after every warning.
+            NSString *text = mac_reason(error);
+            NSRange at = [text rangeOfString:@"error:"];
+            if (at.location != NSNotFound) text = [text substringFromIndex:[text lineRangeForRange:at].location];
+            *why = [NSString stringWithFormat:@"the Metal library of %@ did not compile: %@", name, text];
             return nil;
         }
-        pipeline = [device newComputePipelineStateWithFunction:function error:&error];
+        made->functions = [NSMutableDictionary new];
+        made->pipelines = [NSMutableDictionary new];
+        if (order.count == SOURCES) {
+            [all removeObjectForKey:order[0]];
+            [order removeObjectAtIndex:0];
+        }
+        all[source] = made;
+        [order addObject:source];
+        return made;
+    }
+}
+
+static id<MTLFunction> function_of(VelashotMade *made, NSString *name, NSString **why) {
+    @synchronized (made) {
+        id<MTLFunction> function = made->functions[name];
+        if (!function) function = [made->library newFunctionWithName:name];
+        if (function) made->functions[name] = function;
+        else *why = [NSString stringWithFormat:@"the Metal library has no function %@", name];
+        return function;
+    }
+}
+
+id<MTLFunction> mac_function(NSString *source, NSString *name, NSString **why) {
+    VelashotMade *made = made_of(source, name, why);
+    return made ? function_of(made, name, why) : nil;
+}
+
+id<MTLComputePipelineState> mac_pipeline(NSString *source, NSString *name, NSString **why) { return mac_pipeline_with(source, name, nil, why); }
+
+// `tests` names intersection functions that the rays of this function may call.
+id<MTLComputePipelineState> mac_pipeline_with(NSString *source, NSString *name, NSArray<NSString *> *tests, NSString **why) {
+    VelashotMade *made = made_of(source, name, why);
+    if (!made) return nil;
+    @synchronized (made) {
+        id<MTLComputePipelineState> pipeline = made->pipelines[name];
+        if (pipeline) return pipeline;
+        MTLComputePipelineDescriptor *shape = [MTLComputePipelineDescriptor new];
+        shape.computeFunction = function_of(made, name, why);
+        if (!shape.computeFunction) return nil;
+        if (tests.count) {
+            NSMutableArray<id<MTLFunction>> *links = [NSMutableArray new];
+            for (NSString *test in tests) {
+                id<MTLFunction> link = function_of(made, test, why);
+                if (!link) return nil;
+                [links addObject:link];
+            }
+            shape.linkedFunctions = [MTLLinkedFunctions linkedFunctions];
+            shape.linkedFunctions.functions = links;
+        }
+        NSError *error = nil;
+        pipeline = [made->library.device newComputePipelineStateWithDescriptor:shape options:0 reflection:nil error:&error];
         if (!pipeline) {
             *why = [NSString stringWithFormat:@"no Metal pipeline for %@: %@", name, mac_reason(error)];
             return nil;
         }
-        made[name] = pipeline;
+        made->pipelines[name] = pipeline;
         return pipeline;
     }
 }

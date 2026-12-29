@@ -1,0 +1,1264 @@
+// The steps of an impact: the exhaust of a rocket, spray, steam and dust on the two
+// grids of `tracesmokespray`. Ports src/mac/pathtrace_impact_exec_mac.m, the
+// balance of pathtrace_impact_mac.m, and shaders/pathtrace_impact.metal.inc and
+// _solve.metal.inc. Upstream has this only on the GPU; here is the same scheme in
+// doubles.
+//
+//   issue = tracesmokeburst.advance(mut a, mut b, mut c, i)
+//   open = tracesmokeburst.capture(a, b)
+//   ...the same for `close` after the next `advance`...
+//   data = tracesmokeburst.shutter(a, b, open, close, frame, false, i)
+//   m = tracesmokeburst.measure(a, c, i)
+//
+// `advance` moves everything on by the interval of the inlet. It first finds the
+// bricks that are needed: around the inlet, the plate and the solids, and next to
+// everything that is not plain air. Then groups of steps follow, three of the fine
+// grid and one of the coarse one, each as long as the fastest flow allows:
+//
+//   gas, water, heat and dust cross the faces of cells, and all of it arrives
+//   momentum moves with the mass that crosses
+//   the inlet adds gas and water, and water and vapor settle
+//   vortices, gravity and the inlet push
+//   pressure makes the volume that the new temperature wants
+//
+// `shutter` makes the file that `tracesmokeshot` reads.
+import exr
+import num
+import tracesmokebrick
+import tracesmokeshot
+import tracesmokespray
+import vec
+
+const NONE = 0xFFFFFFFF
+const BRICK = 512
+const GRAVITY = 9.80665
+const ITERATIONS = 6
+const GROUPS = 64
+
+fn part(v: u64[], k: u64) -> u64 {
+    return v[v[tracesmokebrick.EXTRA] + k]
+}
+
+fn far(v: u64[]) -> bool {
+    return part(v, tracesmokespray.FAR) == 1
+}
+
+// The first cell of slot s along an axis.
+fn first(v: u64[], s: u64, axis: u64) -> u64 {
+    page = v[v[tracesmokebrick.HOME] + s]
+    if axis == 0 { return page % v[tracesmokebrick.BX] * 8 }
+    if axis == 1 { return page / v[tracesmokebrick.BX] % v[tracesmokebrick.BY] * 8 }
+    return page / (v[tracesmokebrick.BX] * v[tracesmokebrick.BY]) * 8
+}
+
+// Whether a cell counts: the coarse grid has nothing of its own under the fine one.
+fn owned(v: u64[], c: u64[], x: u64, y: u64, z: u64) -> bool {
+    if !far(v) { return true }
+    lx = c[tracesmokespray.SEAM_LOW]
+    lz = c[tracesmokespray.SEAM_LOW + 2]
+    return x < lx || z < lz || x >= lx + c[tracesmokespray.SEAM] || y >= c[tracesmokespray.SEAM + 1] || z >= lz + c[tracesmokespray.SEAM + 2]
+}
+
+// The place of the speed behind the last cell of a brick towards +x, +y or +z.
+fn rim(v: u64[], i: u64, axis: u64) -> u64 {
+    spot = v[tracesmokebrick.SPOT] + i % BRICK * 3
+    return part(v, tracesmokespray.RIM) + i / BRICK * 192 + 64 * axis + 8 * v[spot + (axis + 2) % 3] + v[spot + (axis + 1) % 3]
+}
+
+// The speed through the face of a cell towards +x, +y or +z.
+fn positive(v: u64[], i: u64, axis: u64) -> f64 {
+    last = v[tracesmokebrick.CAP] * BRICK
+    n = v[v[tracesmokebrick.NEAR] + i * 6 + axis * 2 + 1]
+    if n < last { return fromBits(v[tracesmokebrick.field(v, axis) + n]) }
+    if n == last + 1 { return 0.0 }
+    return fromBits(v[rim(v, i, axis)])
+}
+
+// ---- Bricks ----
+
+// Pages that must exist: those that did, the solids, the plate, the inlet, and the
+// edge where something comes in from the coarse grid.
+fn seed(v: u64[], k: u64[], i: u64[]) -> u64[] {
+    h = fromBits(part(v, tracesmokespray.PITCH))
+    guard = 12.0 * h
+    origin = vec.load(i, tracesmokespray.ORIGIN)
+    fires = k[tracesmokespray.K_BELLS + 3] != 0 || k[tracesmokespray.K_BELLS + 13 * 4 + 3] != 0
+    reach = 5.0 + fromBits(i[tracesmokespray.BELL]) + guard
+    back = fromBits(i[tracesmokespray.BACK])
+    behind = back + fromBits(i[tracesmokespray.BACK_AT]) + guard
+    wet = fromBits(k[tracesmokespray.K_AIR + 1]) / fromBits(k[tracesmokespray.K_AIR])
+    bx = v[tracesmokebrick.BX]
+    by = v[tracesmokebrick.BY]
+    bz = v[tracesmokebrick.BZ]
+    flags = array(v[tracesmokebrick.PAGES])
+    for j in 0..flags.len {
+        x = j % bx
+        y = j / bx % by
+        z = j / (bx * by)
+        p = vec.V3(tracesmokespray.low(v, 0) + f64(x * 8 + 4) * h, f64(y * 8 + 4) * h, tracesmokespray.low(v, 2) + f64(z * 8 + 4) * h)
+        want = v[v[tracesmokebrick.PAGE] + j] != NONE || v[part(v, tracesmokespray.SOLID_PAGE) + j] != 0
+        if sqrt(p.x * p.x + p.z * p.z) <= 10.0 + guard && p.y <= 13.0 + guard { want = true }
+        d = num.max(num.abs(p.x - origin.x), num.max(num.abs(p.y - origin.y), num.abs(p.z - origin.z)))
+        if (fires && d <= reach) || (back > 0.0 && d <= behind) { want = true }
+        if !far(v) && (x == 0 || z == 0 || x + 1 == bx || y + 1 == by || z + 1 == bz) {
+            g = part(v, tracesmokespray.GHOST) + j * 4
+            dry = fromBits(v[g])
+            if dry > 0.0 && num.abs(fromBits(v[g + 1]) - dry * wet) > 0.00002 { want = true }
+        }
+        if want { flags[j] = 1 }
+    }
+    return move flags
+}
+
+// Pages around all bricks with a solid or with something that air has not: water,
+// heat or dust for its amount of dry gas.
+fn grow(v: u64[], k: u64[], mut flags: u64[]) {
+    dry = fromBits(k[tracesmokespray.K_AIR])
+    q = part(v, tracesmokespray.GAS)
+    walls = part(v, tracesmokespray.WALLS)
+    for s in 0..v[tracesmokebrick.LIVE] {
+        live = false
+        for i in s * BRICK..(s + 1) * BRICK {
+            m = fromBits(v[q + i * 4]) / dry
+            if v[walls + i] & 64 != 0 { live = true }
+            if num.abs(fromBits(v[q + i * 4 + 1]) - m * fromBits(k[tracesmokespray.K_AIR + 1])) > 0.00002 { live = true }
+            if num.abs(fromBits(v[q + i * 4 + 2]) - m * fromBits(k[tracesmokespray.K_AIR + 2])) > 0.2 { live = true }
+            if num.abs(fromBits(v[q + i * 4 + 3])) > 0.000001 { live = true }
+        }
+        if live { tracesmokebrick.spread(v, v[v[tracesmokebrick.HOME] + s], mut flags) }
+    }
+}
+
+// Coarse pages under all fine bricks, with one coarse cell more around them.
+fn cover(a: u64[], b: u64[], c: u64[], mut flags: u64[]) {
+    r = part(a, tracesmokespray.RATIO)
+    for s in 0..a[tracesmokebrick.LIVE] {
+        for n in 0..8 {
+            x = (first(a, s, 0) + (7 + 2 * r) * (n & 1)) / r + c[tracesmokespray.SEAM_LOW] - 1
+            y = 0
+            if n & 2 == 2 { y = (first(a, s, 1) + 7 + r) / r } else if first(a, s, 1) > r { y = (first(a, s, 1) - r) / r }
+            z = (first(a, s, 2) + (7 + 2 * r) * (n >> 2)) / r + c[tracesmokespray.SEAM_LOW + 2] - 1
+            flags[(z / 8 * b[tracesmokebrick.BY] + y / 8) * b[tracesmokebrick.BX] + x / 8] = 1
+        }
+    }
+}
+
+// The faces of a cell that the plate behind the bells closes.
+fn shut(v: u64[], k: u64[], i: u64[], x: u64, y: u64, z: u64) -> u64 {
+    radius = fromBits(i[tracesmokespray.BACK])
+    if radius <= 0.0 { return 0 }
+    back = fromBits(i[tracesmokespray.BACK_AT])
+    h = fromBits(part(v, tracesmokespray.PITCH))
+    m = vec.sub(vec.V3(tracesmokespray.low(v, 0) + (f64(x) + 0.5) * h, (f64(y) + 0.5) * h, tracesmokespray.low(v, 2) + (f64(z) + 0.5) * h), vec.load(i, tracesmokespray.ORIGIN))
+    most = radius + back + h
+    if num.abs(m.x) > most || num.abs(m.y) > most || num.abs(m.z) > most { return 0 }
+    axis = vec.load(k, tracesmokespray.K_AXIS)
+    mask = 0
+    for d in 0..6 {
+        e = vec.V3(h, 0.0, 0.0)
+        if d / 2 == 1 { e = vec.V3(0.0, h, 0.0) }
+        if d / 2 == 2 { e = vec.V3(0.0, 0.0, h) }
+        // Both cells of a face ask about the same line between their middles.
+        p = m
+        if d & 1 == 0 { p = vec.sub(m, e) }
+        rise = vec.dot(e, axis)
+        at = vec.dot(p, axis) + back
+        if rise != 0.0 && (at >= 0.0) != (at + rise >= 0.0) {
+            hit = vec.add(vec.sub(p, vec.mul(e, at / rise)), vec.mul(axis, back))
+            if vec.length(hit) <= radius { mask = mask | 1 << d }
+        }
+    }
+    return mask
+}
+
+// Fill new bricks, with what the coarse grid `b` has there or with air, and find
+// the walls. `old` has the slots of before. For the coarse grid itself `b` does not
+// count.
+fn settleIn(mut v: u64[], old: u64[], b: u64[], c: u64[], k: u64[], i: u64[]) {
+    e = v[tracesmokebrick.EXTRA]
+    n = v[tracesmokebrick.LIVE]
+    distant = far(v)
+    r = part(v, tracesmokespray.RATIO)
+    q = part(v, tracesmokespray.GAS)
+    next = part(v, tracesmokespray.NEXT)
+    walls = part(v, tracesmokespray.WALLS)
+    before = part(v, tracesmokespray.RIM)
+    after = part(v, tracesmokespray.RIM_OLD)
+    v[e + tracesmokespray.RIM] = after
+    v[e + tracesmokespray.RIM_OLD] = before
+    bq = part(b, tracesmokespray.GAS)
+    water = 0.0
+    heat = 0.0
+    for s in 0..n {
+        o = old[v[v[tracesmokebrick.HOME] + s]]
+        for j in 0..BRICK {
+            m = s * BRICK + j
+            spot = v[tracesmokebrick.SPOT] + j * 3
+            x = first(v, s, 0) + v[spot]
+            y = first(v, s, 1) + v[spot + 1]
+            z = first(v, s, 2) + v[spot + 2]
+            mask = 127
+            if !tracesmokespray.blocked(v, i64(x), i64(y), i64(z)) {
+                mask = 0
+                if tracesmokespray.blocked(v, i64(x) - i64(1), i64(y), i64(z)) { mask = mask | 1 }
+                if tracesmokespray.blocked(v, i64(x) + i64(1), i64(y), i64(z)) { mask = mask | 2 }
+                if tracesmokespray.blocked(v, i64(x), i64(y) - i64(1), i64(z)) { mask = mask | 4 }
+                if tracesmokespray.blocked(v, i64(x), i64(y) + i64(1), i64(z)) { mask = mask | 8 }
+                if tracesmokespray.blocked(v, i64(x), i64(y), i64(z) - i64(1)) { mask = mask | 16 }
+                if tracesmokespray.blocked(v, i64(x), i64(y), i64(z) + i64(1)) { mask = mask | 32 }
+            }
+            mask = mask | shut(v, k, i, x, y, z)
+            v[walls + m] = mask
+            peer = NONE
+            if o == NONE && !distant { peer = tracesmokebrick.index(b, x / r + c[tracesmokespray.SEAM_LOW], y / r, z / r + c[tracesmokespray.SEAM_LOW + 2]) }
+            for w in 0..4 {
+                if o != NONE { v[next + m * 4 + w] = v[q + (o * BRICK + j) * 4 + w] } else if peer != NONE { v[next + m * 4 + w] = b[bq + peer * 4 + w] } else { v[next + m * 4 + w] = k[tracesmokespray.K_AIR + w] }
+            }
+            if o == NONE && mask & 64 == 0 { if owned(v, c, x, y, z) {
+                water = water + fromBits(v[next + m * 4 + 1])
+                heat = heat + fromBits(v[next + m * 4 + 2])
+            } }
+            for axis in 0..3 {
+                f = tracesmokebrick.field(v, axis) + m
+                if o == NONE { if peer != NONE { v[f] = b[tracesmokebrick.field(b, axis) + peer] } else { v[f] = i[tracesmokespray.WIND + axis] } }
+                if mask >> (2 * axis) & 1 == 1 { v[f] = 0 }
+                if v[spot + axis] == 7 {
+                    at = 64 * axis + 8 * v[spot + (axis + 2) % 3] + v[spot + (axis + 1) % 3]
+                    speed = i[tracesmokespray.WIND + axis]
+                    if o != NONE { speed = v[before + o * 192 + at] }
+                    if mask >> (2 * axis + 1) & 1 == 1 { speed = 0 }
+                    v[after + s * 192 + at] = speed
+                }
+            }
+        }
+    }
+    v[e + tracesmokespray.GAS] = next
+    v[e + tracesmokespray.NEXT] = q
+    v[e + tracesmokespray.FIRST] = floatBits(fromBits(v[e + tracesmokespray.FIRST]) + water)
+    v[e + tracesmokespray.FIRST + 1] = floatBits(fromBits(v[e + tracesmokespray.FIRST + 1]) + heat)
+}
+
+// Give both grids the bricks that they need now. False when a pool is too small.
+fn activate(mut a: u64[], mut b: u64[], mut c: u64[], k: u64[], i: u64[]) -> bool {
+    if c[tracesmokespray.PENDING] != 0 { c[tracesmokespray.FAILED] = c[tracesmokespray.FAILED] | 1 }
+    for w in 0..11 { if w != tracesmokespray.LAST_FAR && w != tracesmokespray.FAILED { c[w] = 0 } }
+    c[tracesmokespray.PENDING] = 1
+    for w in 0..4 {
+        a[a[tracesmokebrick.EXTRA] + tracesmokespray.AIR + w] = k[tracesmokespray.K_AIR + w]
+        b[b[tracesmokebrick.EXTRA] + tracesmokespray.AIR + w] = k[tracesmokespray.K_AIR + w]
+    }
+    flags = seed(a, k, i)
+    grow(a, k, mut flags)
+    old = pagesOf(a)
+    if !tracesmokebrick.activate(mut a, flags) { return false }
+    settleIn(mut a, old, b, c, k, i)
+    wide = seed(b, k, i)
+    grow(b, k, mut wide)
+    cover(a, b, c, mut wide)
+    was = pagesOf(b)
+    if !tracesmokebrick.activate(mut b, wide) { return false }
+    settleIn(mut b, was, a, c, k, i)
+    a[a[tracesmokebrick.EXTRA] + tracesmokespray.STARTED] = 1
+    b[b[tracesmokebrick.EXTRA] + tracesmokespray.STARTED] = 1
+    return true
+}
+
+fn pagesOf(v: u64[]) -> u64[] {
+    out = array(v[tracesmokebrick.PAGES])
+    for j in 0..out.len { out[j] = v[v[tracesmokebrick.PAGE] + j] }
+    return move out
+}
+
+// ---- Time ----
+
+// The most cells that anything crosses in a second, over all axes.
+fn rush(v: u64[]) -> f64 {
+    most = 0.0
+    for i in 0..v[tracesmokebrick.LIVE] * BRICK {
+        rate = tracesmokespray.SETTLE
+        for axis in 0..3 {
+            m = fromBits(v[tracesmokebrick.field(v, axis) + i])
+            p = positive(v, i, axis)
+            rate = rate + num.max(num.max(num.abs(p), num.abs(m)), num.max(p, 0.0) + num.max(0.0 - m, 0.0))
+        }
+        if rate > most { most = rate }
+    }
+    return most
+}
+
+// Choose the next step.
+fn tick(v: u64[], k: u64[], mut c: u64[]) {
+    h = fromBits(part(v, tracesmokespray.PITCH))
+    n = part(v, tracesmokespray.FAR)
+    rate = fromBits(c[tracesmokespray.RATE + n])
+    c[tracesmokespray.TOP] = floatBits(num.max(rate, fromBits(c[tracesmokespray.TOP])))
+    if n == 1 {
+        c[tracesmokespray.DT] = c[tracesmokespray.GROUP]
+        if c[tracesmokespray.DT] != 0 { c[tracesmokespray.LAST_FAR] = c[tracesmokespray.DT] }
+        c[tracesmokespray.GROUP] = 0
+    } else {
+        speed = num.max(num.max(rate, fromBits(k[tracesmokespray.K_INLET])), fromBits(c[tracesmokespray.RATE + 1]) * 3.0 / f64(part(v, tracesmokespray.RATIO)))
+        whole = fromBits(k[tracesmokespray.K_INTERVAL])
+        passed = fromBits(c[tracesmokespray.PASSED])
+        left = num.max(whole - passed, 0.0)
+        dt = left / num.max(1.0, num.ceil(left * speed / (tracesmokespray.COURANT * h)))
+        if left > 0.0 && !(passed + dt > passed) { c[tracesmokespray.FAILED] = c[tracesmokespray.FAILED] | 1 }
+        c[tracesmokespray.DT] = floatBits(dt)
+        c[tracesmokespray.GROUP] = floatBits(fromBits(c[tracesmokespray.GROUP]) + dt)
+        if dt == left { passed = whole } else { passed = passed + dt }
+        c[tracesmokespray.PASSED] = floatBits(passed)
+        c[tracesmokespray.PENDING] = 0
+        if passed < whole { c[tracesmokespray.PENDING] = 1 }
+    }
+    c[tracesmokespray.RATE + n] = 0
+    if c[tracesmokespray.DT] != 0 {
+        c[tracesmokespray.STEPS + n] = c[tracesmokespray.STEPS + n] + 1
+        most = num.max(fromBits(c[tracesmokespray.CFL]), rate * fromBits(c[tracesmokespray.DT]) / h)
+        c[tracesmokespray.CFL] = floatBits(most)
+        if most > tracesmokespray.COURANT + 0.0001 { c[tracesmokespray.FAILED] = c[tracesmokespray.FAILED] | 2 }
+    }
+}
+
+// ---- What crosses faces ----
+
+// What crosses a face in a step of `k` seconds per meter, from the four numbers at
+// l to those at r. ll and rr lie behind them. Dust sinks through level faces.
+fn cross(v: u64[], speed: f64, k: f64, ll: u64, l: u64, r: u64, rr: u64, level: bool, mut o: f64[], at: u64) {
+    for n in 0..4 {
+        c = speed * k
+        if level && n == 3 { c = c - tracesmokespray.SETTLE * k }
+        up = 0.0
+        a = 0.0
+        b = 0.0
+        if c >= 0.0 {
+            up = fromBits(v[l + n])
+            a = up - fromBits(v[ll + n])
+            b = fromBits(v[r + n]) - up
+        } else {
+            up = fromBits(v[r + n])
+            a = up - fromBits(v[rr + n])
+            b = fromBits(v[l + n]) - up
+        }
+        slope = 0.0
+        if a * b > 0.0 {
+            slope = a
+            if num.abs(b) < num.abs(a) { slope = b }
+        }
+        o[at + n] = c * (up + 0.5 * (1.0 - num.abs(c)) * slope)
+    }
+}
+
+// The place of the four numbers of neighbor n of cell i, across face d. A page
+// without a slot has those of the coarse grid, and `spare` lies outside the domain.
+fn place(v: u64[], i: u64, n: u64, d: u64, spare: u64) -> u64 {
+    last = v[tracesmokebrick.CAP] * BRICK
+    if n < last { return part(v, tracesmokespray.GAS) + n * 4 }
+    if n > last { return spare }
+    if far(v) { return v[tracesmokebrick.EXTRA] + tracesmokespray.AIR }
+    return part(v, tracesmokespray.GHOST) + tracesmokebrick.across(v, v[v[tracesmokebrick.HOME] + i / BRICK], d) * 4
+}
+
+// Give the fine grid's edge what lies behind it on the coarse grid.
+fn feed(mut a: u64[], b: u64[], c: u64[], k: u64[]) {
+    r = part(a, tracesmokespray.RATIO)
+    bx = a[tracesmokebrick.BX]
+    by = a[tracesmokebrick.BY]
+    bz = a[tracesmokebrick.BZ]
+    scale = 0.0
+    if c[tracesmokespray.LAST_FAR] != 0 { scale = f64(r) * fromBits(c[tracesmokespray.DT]) / fromBits(c[tracesmokespray.LAST_FAR]) }
+    for j in 0..a[tracesmokebrick.PAGES] {
+        // A page at the edge asks for the cell outside. One more keeps this from
+        // going below zero.
+        x = j % bx * 8 + 4 + r
+        y = j / bx % by * 8 + 4 + r
+        z = j / (bx * by) * 8 + 4 + r
+        if j % bx == 0 { x = r - 1 }
+        if j / (bx * by) == 0 { z = r - 1 }
+        if j % bx + 1 == bx { x = bx * 8 + r }
+        if j / bx % by + 1 == by { y = by * 8 + r }
+        if j / (bx * by) + 1 == bz { z = bz * 8 + r }
+        n = tracesmokebrick.index(b, x / r + c[tracesmokespray.SEAM_LOW] - 1, y / r - 1, z / r + c[tracesmokespray.SEAM_LOW + 2] - 1)
+        g = part(a, tracesmokespray.GHOST) + j * 4
+        back = a[tracesmokebrick.BACK] + j
+        for w in 0..4 { if n == NONE { a[g + w] = k[tracesmokespray.K_AIR + w] } else { a[g + w] = b[part(b, tracesmokespray.GAS) + n * 4 + w] } }
+        a[back] = 0
+        if n != NONE { a[back] = floatBits(fromBits(b[tracesmokebrick.field(b, tracesmokebrick.PHI) + n]) * scale) }
+    }
+}
+
+// Add up what crosses the seam in this step of the fine grid.
+fn note(mut a: u64[], b: u64[], mut c: u64[], k: u64[], i: u64[]) {
+    r = part(a, tracesmokespray.RATIO)
+    fresh = c[tracesmokespray.GROUP] == c[tracesmokespray.DT]
+    dt = fromBits(c[tracesmokespray.DT])
+    rate = dt / fromBits(part(a, tracesmokespray.PITCH))
+    share = 1.0 / f64(r * r)
+    spare = a[tracesmokebrick.EXTRA] + tracesmokespray.OUTSIDE
+    o = floats(4)
+    for d in 0..6 {
+        axis = d / 2
+        u = (axis + 1) % 3
+        w = (axis + 2) % 3
+        high = d & 1
+        wide = c[tracesmokespray.SEAM + u]
+        for n in 0..wide * c[tracesmokespray.SEAM + w] {
+            at = tracesmokespray.CLOCK + (tracesmokespray.side(c, d) + n) * tracesmokespray.FACE
+            if fresh { for q in 0..tracesmokespray.FACE { c[at + q] = 0 } }
+            // The coarse cell outside, and the coarse face one cell further out.
+            cell = array(3)
+            cell[axis] = 0
+            if high == 1 { cell[axis] = c[tracesmokespray.SEAM + axis] - 1 }
+            cell[u] = n % wide
+            cell[w] = n / wide
+            out = array(3)
+            for q in 0..3 { out[q] = cell[q] + c[tracesmokespray.SEAM_LOW + q] }
+            outer = NONE
+            next = NONE
+            if d != 2 {
+                if high == 1 { out[axis] = out[axis] + 1 } else { out[axis] = out[axis] - 1 }
+                outer = tracesmokebrick.index(b, out[0], out[1], out[2])
+                next = outer
+                if high == 1 {
+                    out[axis] = out[axis] + 1
+                    next = tracesmokebrick.index(b, out[0], out[1], out[2])
+                }
+            }
+            for q in 0..4 {
+                value = k[tracesmokespray.K_AIR + q]
+                if outer != NONE { value = b[part(b, tracesmokespray.GAS) + outer * 4 + q] }
+                c[at + tracesmokespray.BEYOND + q] = value
+                a[spare + q] = value
+            }
+            c[at + tracesmokespray.NORMAL] = i[tracesmokespray.WIND + axis]
+            if next != NONE { c[at + tracesmokespray.NORMAL] = b[tracesmokebrick.field(b, axis) + next] }
+            for l in 0..r * r {
+                near = array(3)
+                near[axis] = 0
+                if high == 1 { near[axis] = cell[axis] * r + r - 1 }
+                near[u] = cell[u] * r + l % r
+                near[w] = cell[w] * r + l / r
+                m = tracesmokebrick.index(a, near[0], near[1], near[2])
+                if m != NONE {
+                    if fresh { c[at + tracesmokespray.COVERED] = floatBits(fromBits(c[at + tracesmokespray.COVERED]) + share) }
+                    if a[part(a, tracesmokespray.WALLS) + m] >> d & 1 == 0 {
+                        speed = fromBits(a[tracesmokebrick.field(a, axis) + m])
+                        if high == 1 { speed = positive(a, m, axis) }
+                        here = part(a, tracesmokespray.GAS) + m * 4
+                        inside = place(a, m, a[a[tracesmokebrick.NEAR] + m * 6 + (d ^ 1)], d ^ 1, spare)
+                        if high == 1 { cross(a, speed, rate, inside, here, spare, spare, axis == 1, mut o, 0) } else { cross(a, speed, rate, spare, spare, here, inside, axis == 1, mut o, 0) }
+                        for q in 0..4 { c[at + q] = floatBits(fromBits(c[at + q]) + o[q] * share / f64(r)) }
+                        c[at + tracesmokespray.VOLUME] = floatBits(fromBits(c[at + tracesmokespray.VOLUME]) + share * speed * dt)
+                    }
+                }
+            }
+        }
+    }
+}
+
+// Move gas, water, heat and dust from GAS to NEXT, and keep the mass that crossed
+// each face of each cell.
+fn transport(mut v: u64[], c: u64[]) {
+    e = v[tracesmokebrick.EXTRA]
+    last = v[tracesmokebrick.CAP] * BRICK
+    k = fromBits(c[tracesmokespray.DT]) / fromBits(part(v, tracesmokespray.PITCH))
+    distant = far(v)
+    r = part(v, tracesmokespray.RATIO)
+    q = part(v, tracesmokespray.GAS)
+    next = part(v, tracesmokespray.NEXT)
+    mass = part(v, tracesmokespray.CROSS)
+    walls = part(v, tracesmokespray.WALLS)
+    spare = e + tracesmokespray.AIR
+    if !distant { spare = e + tracesmokespray.OUTSIDE }
+    water = 0.0
+    heat = 0.0
+    o = floats(8)
+    sum = floats(4)
+    for s in 0..v[tracesmokebrick.LIVE] { for j in 0..BRICK {
+        i = s * BRICK + j
+        spot = v[tracesmokebrick.SPOT] + j * 3
+        x = first(v, s, 0) + v[spot]
+        y = first(v, s, 1) + v[spot + 1]
+        z = first(v, s, 2) + v[spot + 2]
+        // Where the cell is on the seam's box, which starts at 0.
+        rx = i64(x) - i64(c[tracesmokespray.SEAM_LOW])
+        ry = i64(y)
+        rz = i64(z) - i64(c[tracesmokespray.SEAM_LOW + 2])
+        seam = distant && rx >= i64(0) - i64(1) && rz >= i64(0) - i64(1) && rx <= i64(c[tracesmokespray.SEAM]) && ry <= i64(c[tracesmokespray.SEAM + 1]) && rz <= i64(c[tracesmokespray.SEAM + 2])
+        mine = owned(v, c, x, y, z)
+        self = q + i * 4
+        for n in 0..4 { sum[n] = fromBits(v[self + n]) }
+        wall = v[walls + i]
+        for axis in 0..3 {
+            one = v[v[tracesmokebrick.NEAR] + i * 6 + axis * 2]
+            two = v[v[tracesmokebrick.NEAR] + i * 6 + axis * 2 + 1]
+            low = spare
+            high = spare
+            if !distant {
+                high = spare + 4
+                g = x
+                if axis == 1 { g = y }
+                if axis == 2 { g = z }
+                if g < 2 || g + 2 >= v[axis] { edge(mut v, c, x / r, y / r, z / r, axis) }
+            }
+            m = place(v, i, one, axis * 2, low)
+            p = place(v, i, two, axis * 2 + 1, high)
+            mm = m
+            pp = p
+            if one < last { mm = place(v, one, v[v[tracesmokebrick.NEAR] + one * 6 + axis * 2], axis * 2, low) }
+            if two < last { pp = place(v, two, v[v[tracesmokebrick.NEAR] + two * 6 + axis * 2 + 1], axis * 2 + 1, high) }
+            cross(v, fromBits(v[tracesmokebrick.field(v, axis) + i]), k, mm, m, self, p, axis == 1, mut o, 0)
+            cross(v, positive(v, i, axis), k, m, self, p, pp, axis == 1, mut o, 4)
+            rowA = 0
+            rowB = 0
+            if seam {
+                rowA = tracesmokespray.faceOf(c, rx, ry, rz, axis)
+                if axis == 0 { rowB = tracesmokespray.faceOf(c, rx + i64(1), ry, rz, axis) }
+                if axis == 1 { rowB = tracesmokespray.faceOf(c, rx, ry + i64(1), rz, axis) }
+                if axis == 2 { rowB = tracesmokespray.faceOf(c, rx, ry, rz + i64(1), axis) }
+                if rowA != 0 { blend(c, rowA, mut o, 0) }
+                if rowB != 0 { blend(c, rowB, mut o, 4) }
+            }
+            if wall >> (2 * axis) & 1 == 1 { for n in 0..4 { o[n] = 0.0 } }
+            if wall >> (2 * axis + 1) & 1 == 1 { for n in 4..8 { o[n] = 0.0 } }
+            v[mass + i * 6 + axis * 2] = floatBits(o[0] + o[1] + o[3])
+            v[mass + i * 6 + axis * 2 + 1] = floatBits(o[4] + o[5] + o[7])
+            for n in 0..4 { sum[n] = sum[n] + o[n] - o[n + 4] }
+            if mine {
+                if one >= last || rowA != 0 {
+                    water = water - o[1]
+                    heat = heat - o[2]
+                }
+                if two >= last || rowB != 0 {
+                    water = water + o[5]
+                    heat = heat + o[6]
+                }
+            }
+        }
+        for n in 0..4 { v[next + i * 4 + n] = floatBits(sum[n]) }
+    } }
+    v[e + tracesmokespray.OUT] = floatBits(fromBits(v[e + tracesmokespray.OUT]) + water)
+    v[e + tracesmokespray.OUT + 1] = floatBits(fromBits(v[e + tracesmokespray.OUT + 1]) + heat)
+}
+
+// Put what lies outside the fine grid along an axis into OUTSIDE.
+fn edge(mut v: u64[], c: u64[], x: u64, y: u64, z: u64, axis: u64) {
+    at = v[tracesmokebrick.EXTRA] + tracesmokespray.OUTSIDE
+    for high in 0..2 {
+        p = i64(x)
+        q = i64(y)
+        r = i64(z)
+        stop = i64(c[tracesmokespray.SEAM + axis] * high)
+        if axis == 0 { p = stop }
+        if axis == 1 { q = stop }
+        if axis == 2 { r = stop }
+        row = tracesmokespray.faceOf(c, p, q, r, axis)
+        for n in 0..4 { v[at + high * 4 + n] = c[row + tracesmokespray.BEYOND + n] }
+    }
+}
+
+// The part of a coarse face with fine bricks takes what crossed those.
+fn blend(c: u64[], row: u64, mut o: f64[], at: u64) {
+    rest = 1.0 - num.clamp01(fromBits(c[row + tracesmokespray.COVERED]))
+    for n in 0..4 { o[at + n] = o[at + n] * rest + fromBits(c[row + n]) }
+}
+
+// ---- Momentum ----
+
+fn heavy(v: u64[], at: u64) -> f64 {
+    return fromBits(v[at]) + fromBits(v[at + 1]) + fromBits(v[at + 3])
+}
+
+// The speed that `flux` carries across face d between a cell and its neighbor. Both
+// cells find the same.
+fn carried(v: u64[], f: u64, i: u64, d: u64, value: f64, flux: f64, wind: f64) -> f64 {
+    last = v[tracesmokebrick.CAP] * BRICK
+    near = v[tracesmokebrick.NEAR]
+    j = v[near + i * 6 + d]
+    if j >= last {
+        if flux > 0.0 { return value }
+        return wind
+    }
+    donor = i
+    back = v[near + i * 6 + (d ^ 1)]
+    b = fromBits(v[f + j])
+    if flux < 0.0 {
+        donor = j
+        back = v[near + j * 6 + d]
+        b = value
+    }
+    a = fromBits(v[f + donor])
+    if back >= last { return a }
+    dl = a - fromBits(v[f + back])
+    dr = b - a
+    if dl * dr <= 0.0 { return a }
+    if num.abs(dl) < num.abs(dr) { return a + 0.5 * dl }
+    return a + 0.5 * dr
+}
+
+// The speed at an open edge of the fine grid: it follows what comes from within or,
+// more slowly, from the coarse grid.
+fn open(v: u64[], c: u64[], x: u64, y: u64, z: u64, d: u64, face: f64, inside: f64) -> f64 {
+    r = part(v, tracesmokespray.RATIO)
+    axis = d / 2
+    stop = i64(c[tracesmokespray.SEAM + axis] * (d & 1))
+    p = i64(x / r)
+    q = i64(y / r)
+    w = i64(z / r)
+    if axis == 0 { p = stop }
+    if axis == 1 { q = stop }
+    if axis == 2 { w = stop }
+    outside = fromBits(c[tracesmokespray.faceOf(c, p, q, w, axis) + tracesmokespray.NORMAL])
+    sign = -1.0
+    if d & 1 == 1 { sign = 1.0 }
+    h = fromBits(part(v, tracesmokespray.PITCH))
+    leaves = num.max(0.0, sign * (face + inside) * 0.5)
+    enters = num.max(0.0, 0.0 - sign * (face + outside) * 0.5)
+    return face + fromBits(c[tracesmokespray.DT]) * (leaves * (inside - face) / h + enters * (outside - face) / (h * f64(r)))
+}
+
+// The speeds before pressure, in U1, V1 and W1. The cells of a speed reach half
+// into both cells of its face, and so do the masses that cross their sides.
+fn momentum(mut v: u64[], c: u64[], i: u64[]) {
+    last = v[tracesmokebrick.CAP] * BRICK
+    near = v[tracesmokebrick.NEAR]
+    next = part(v, tracesmokespray.NEXT)
+    mass = part(v, tracesmokespray.CROSS)
+    walls = part(v, tracesmokespray.WALLS)
+    distant = far(v)
+    for s in 0..v[tracesmokebrick.LIVE] { for j in 0..BRICK {
+        m = s * BRICK + j
+        spot = v[tracesmokebrick.SPOT] + j * 3
+        for axis in 0..3 {
+            f = tracesmokebrick.field(v, axis)
+            to = tracesmokebrick.field(v, tracesmokebrick.U1 + axis) + m
+            wind = fromBits(i[tracesmokespray.WIND + axis])
+            face = fromBits(v[f + m])
+            n = v[near + m * 6 + axis * 2]
+            if !distant && v[spot + axis] == 7 { if v[near + m * 6 + axis * 2 + 1] == last + 2 {
+                at = rim(v, m, axis)
+                v[at] = floatBits(open(v, c, first(v, s, 0) + v[spot], first(v, s, 1) + v[spot + 1], first(v, s, 2) + v[spot + 2], axis * 2 + 1, fromBits(v[at]), face))
+            } }
+            if v[walls + m] >> (axis * 2) & 1 == 1 { v[to] = 0 } else if n >= last {
+                v[to] = floatBits(wind)
+                if n == last + 2 && !distant { v[to] = floatBits(open(v, c, first(v, s, 0) + v[spot], first(v, s, 1) + v[spot + 1], first(v, s, 2) + v[spot + 2], axis * 2, face, fromBits(v[f + v[near + m * 6 + axis * 2 + 1]]))) }
+            } else {
+                change = 0.0
+                for d in 0..6 {
+                    flux = fromBits(v[mass + m * 6 + d]) + fromBits(v[mass + n * 6 + d])
+                    if d & 1 == 0 { flux = 0.0 - flux }
+                    if flux != 0.0 { change = change + flux * (face - carried(v, f, m, d, face, flux, wind)) }
+                }
+                v[to] = floatBits(face + change / num.max(heavy(v, next + m * 4) + heavy(v, next + n * 4), 0.00000001))
+            }
+        }
+    } }
+}
+
+// ---- The inlet, and water and vapor ----
+
+// Add what the inlet, the spray and the soil give, and settle water and vapor.
+// NEXT becomes the push of what came in and its mass.
+fn feedIn(mut v: u64[], mut c: u64[], k: u64[], i: u64[]) {
+    e = v[tracesmokebrick.EXTRA]
+    dt = fromBits(c[tracesmokespray.DT])
+    h = fromBits(part(v, tracesmokespray.PITCH))
+    q = part(v, tracesmokespray.GAS)
+    next = part(v, tracesmokespray.NEXT)
+    walls = part(v, tracesmokespray.WALLS)
+    axis = vec.load(k, tracesmokespray.K_AXIS)
+    origin = vec.load(i, tracesmokespray.ORIGIN)
+    radius = fromBits(i[tracesmokespray.BELL])
+    fires = k[tracesmokespray.K_BELLS + 3] != 0 || k[tracesmokespray.K_BELLS + 13 * 4 + 3] != 0
+    reach = 5.0 + radius + 2.0 * h
+    hot = fromBits(i[tracesmokespray.KELVIN]) - tracesmokespray.BOIL
+    cold = fromBits(i[tracesmokespray.WATER_KELVIN]) - tracesmokespray.BOIL
+    mild = fromBits(i[tracesmokespray.AIR_KELVIN]) - tracesmokespray.BOIL
+    release = fromBits(k[tracesmokespray.K_RELEASE])
+    temp = tracesmokebrick.field(v, tracesmokebrick.SMOKE)
+    liquid = tracesmokebrick.field(v, tracesmokebrick.WARM)
+    rho = tracesmokebrick.field(v, tracesmokebrick.SMOKE1)
+    expand = tracesmokebrick.field(v, tracesmokebrick.WARM1)
+    water = 0.0
+    heat = 0.0
+    for s in 0..v[tracesmokebrick.LIVE] { for j in 0..BRICK {
+        m = s * BRICK + j
+        spot = v[tracesmokebrick.SPOT] + j * 3
+        x = first(v, s, 0) + v[spot]
+        y = first(v, s, 1) + v[spot + 1]
+        z = first(v, s, 2) + v[spot + 2]
+        p = vec.V3(tracesmokespray.low(v, 0) + (f64(x) + 0.5) * h, (f64(y) + 0.5) * h, tracesmokespray.low(v, 2) + (f64(z) + 0.5) * h)
+        wall = v[walls + m]
+        solid = wall & 64 != 0
+        jet = 0.0
+        spray = 0.0
+        dust = 0.0
+        push = vec.V3(0.0, 0.0, 0.0)
+        if fires && !solid && num.abs(p.x - origin.x) < reach && num.abs(p.y - origin.y) < reach && num.abs(p.z - origin.z) < reach { if owned(v, c, x, y, z) {
+            for n in 0..33 {
+                b = tracesmokespray.K_BELLS + n * 4
+                if k[b + 3] != 0 { jet = jet + fromBits(k[b + 3]) * tracesmokespray.bell(vec.sub(p, vec.load(k, b)), axis, radius, h) }
+            }
+        } }
+        if !solid && !far(v) && p.y < 13.0 {
+            r = sqrt(p.x * p.x + p.z * p.z)
+            ux = p.x / num.max(r, 0.001)
+            uz = p.z / num.max(r, 0.001)
+            if r <= 7.0 && wall & 4 != 0 && p.y < 2.0 {
+                // The ports of the plate lean inwards and, in turns, to the sides.
+                spray = fromBits(k[tracesmokespray.K_PLATE])
+                spin = 0.08 * num.sin(12.0 * num.atan2(p.z, p.x) + fromBits(k[tracesmokespray.K_PORT]))
+                push = vec.V3(-0.2 * ux - spin * uz, 1.0, -0.2 * uz + spin * ux)
+            } else if num.abs(r - 7.5) <= h && num.abs(p.y - 11.3) < 0.5 * h {
+                spray = fromBits(k[tracesmokespray.K_HEADER])
+                push = vec.V3(0.0 - ux, -1.0, 0.0 - uz)
+            }
+            if r > 8.0 && r < 12.0 && p.y < h { dust = fromBits(k[tracesmokespray.K_DUST]) }
+            if spray > 0.0 { push = vec.mul(vec.unit(push), fromBits(k[tracesmokespray.K_SPRAY]) * spray) }
+        }
+        // Burnt methane is 0.45 water, all of it vapor. Drops arrive as liquid.
+        a = q + m * 4
+        g = next + m * 4
+        gas = fromBits(v[g])
+        wet = fromBits(v[g + 1])
+        warm = fromBits(v[g + 2])
+        soil = fromBits(v[g + 3])
+        for n in 0..4 { v[g + n] = 0 }
+        if jet + spray + dust > 0.0 {
+            vapor = dt * 0.45 * jet
+            more = (1.005 * dt * 0.55 * jet + 1.86 * vapor) * hot + vapor * tracesmokespray.LATENT + spray * dt * 4.184 * cold + dust * dt * 0.8 * mild
+            gas = gas + dt * 0.55 * jet
+            wet = wet + vapor + dt * spray
+            warm = warm + more
+            soil = soil + dt * dust
+            water = water + vapor + dt * spray
+            heat = heat + more
+            vec.store(mut v, g, vec.mul(vec.add(vec.mul(axis, jet * fromBits(i[tracesmokespray.SPEED])), push), dt))
+            v[g + 3] = floatBits((jet + spray + dust) * dt)
+        }
+        v[a] = floatBits(gas)
+        v[a + 1] = floatBits(wet)
+        v[a + 2] = floatBits(warm)
+        v[a + 3] = floatBits(soil)
+        t = tracesmokespray.settle(gas, wet, warm, soil)
+        if !(t.kelvin < 20000.0 && t.kelvin >= 100.0) || wet < -0.000001 || !(gas > 0.0) { c[tracesmokespray.FAILED] = c[tracesmokespray.FAILED] | 4 }
+        v[temp + m] = floatBits(t.kelvin)
+        v[liquid + m] = floatBits(t.liquid)
+        v[rho + m] = floatBits(t.mass)
+        // The volume grows as fast as sound crosses the cell, or the jet that has
+        // spread, and not at once.
+        v[expand + m] = floatBits(h * (t.volume - 1.0) / (dt * t.volume + num.max(h / 343.0, release * t.volume)))
+        if solid {
+            v[liquid + m] = 0
+            v[rho + m] = floatBits(-1.0)
+            v[expand + m] = 0
+        }
+    } }
+    v[e + tracesmokespray.IN] = floatBits(fromBits(v[e + tracesmokespray.IN]) + water)
+    v[e + tracesmokespray.IN + 1] = floatBits(fromBits(v[e + tracesmokespray.IN + 1]) + heat)
+}
+
+// ---- Forces ----
+
+fn lower(v: u64[], f: u64, i: u64, axis: u64) -> f64 {
+    n = v[v[tracesmokebrick.NEAR] + i * 6 + axis * 2]
+    if n >= v[tracesmokebrick.CAP] * BRICK { return fromBits(v[f + i]) }
+    return fromBits(v[f + n])
+}
+
+// The turning of the flow around a cell.
+fn curl(v: u64[], i: u64, h: f64) -> vec.V3 {
+    a = tracesmokebrick.field(v, 0)
+    b = tracesmokebrick.field(v, 1)
+    c = tracesmokebrick.field(v, 2)
+    x = fromBits(v[a + i])
+    y = fromBits(v[b + i])
+    z = fromBits(v[c + i])
+    return vec.V3((z - lower(v, c, i, 1) - y + lower(v, b, i, 2)) / h, (x - lower(v, a, i, 2) - z + lower(v, c, i, 0)) / h, (y - lower(v, b, i, 0) - x + lower(v, a, i, 1)) / h)
+}
+
+// Turn the vortices of the flow into a push that keeps them, in CROSS.
+fn vortices(mut v: u64[]) {
+    n = v[tracesmokebrick.LIVE] * BRICK
+    last = v[tracesmokebrick.CAP] * BRICK
+    w = part(v, tracesmokespray.CURL)
+    h = fromBits(part(v, tracesmokespray.PITCH))
+    // Four numbers a cell in fours: the size first.
+    for i in 0..n {
+        o = curl(v, i, h)
+        v[w + i] = floatBits(vec.length(o))
+        vec.store(mut v, w + last + i * 3, o)
+    }
+    for i in 0..n {
+        g = floats(3)
+        for axis in 0..3 {
+            up = v[v[tracesmokebrick.NEAR] + i * 6 + axis * 2 + 1]
+            if up >= last { up = i }
+            g[axis] = fromBits(v[w + up]) - lower(v, w, i, axis)
+        }
+        d = vec.V3(g[0], g[1], g[2])
+        vec.store(mut v, part(v, tracesmokespray.CROSS) + i * 6, vec.cross(vec.mul(d, 1.0 / num.max(0.00001, vec.length(d))), vec.load(v, w + last + i * 3)))
+    }
+}
+
+fn force(mut v: u64[], c: u64[], k: u64[], i: u64[]) {
+    last = v[tracesmokebrick.CAP] * BRICK
+    dt = fromBits(c[tracesmokespray.DT])
+    h = fromBits(part(v, tracesmokespray.PITCH))
+    q = part(v, tracesmokespray.GAS)
+    next = part(v, tracesmokespray.NEXT)
+    walls = part(v, tracesmokespray.WALLS)
+    turn = part(v, tracesmokespray.CROSS)
+    rho = tracesmokebrick.field(v, tracesmokebrick.SMOKE1)
+    calm = fromBits(k[tracesmokespray.K_AIR]) + fromBits(k[tracesmokespray.K_AIR + 1])
+    keep = fromBits(i[tracesmokespray.CONFINE])
+    if keep > 0.0 { vortices(mut v) }
+    for m in 0..v[tracesmokebrick.LIVE] * BRICK { for axis in 0..3 {
+        f = tracesmokebrick.field(v, tracesmokebrick.U1 + axis) + m
+        if v[walls + m] >> (2 * axis) & 1 == 1 { v[f] = 0 } else {
+            j = v[v[tracesmokebrick.NEAR] + m * 6 + axis * 2]
+            if j >= last { j = m }
+            speed = fromBits(v[f])
+            if axis == 1 { speed = speed + dt * GRAVITY * (2.0 * calm / (fromBits(v[rho + m]) + fromBits(v[rho + j])) - 1.0) }
+            came = fromBits(v[next + m * 4 + 3]) + fromBits(v[next + j * 4 + 3])
+            if came > 0.0 {
+                all = num.max(0.00000001, heavy(v, q + m * 4) + heavy(v, q + j * 4))
+                speed = speed + (fromBits(v[next + m * 4 + axis]) + fromBits(v[next + j * 4 + axis])) / all - came / all * speed
+            }
+            if keep > 0.0 { speed = speed + 0.5 * keep * h * dt * (fromBits(v[turn + m * 6 + axis]) + fromBits(v[turn + j * 6 + axis])) }
+            v[f] = floatBits(speed)
+        }
+    } }
+}
+
+// ---- The fine grid counts ----
+
+// Give the coarse grid the mean of the fine one where that has bricks, and mark
+// the cells that it covers.
+fn gather(mut b: u64[], a: u64[], c: u64[]) {
+    r = part(a, tracesmokespray.RATIO)
+    walls = part(b, tracesmokespray.WALLS)
+    q = part(b, tracesmokespray.GAS)
+    aq = part(a, tracesmokespray.GAS)
+    aw = part(a, tracesmokespray.WALLS)
+    dt = fromBits(c[tracesmokespray.DT])
+    last = a[tracesmokebrick.CAP] * BRICK
+    sum = floats(3)
+    count = array(3)
+    got = floats(4)
+    cell = array(3)
+    for s in 0..b[tracesmokebrick.LIVE] { for j in 0..BRICK {
+        m = s * BRICK + j
+        spot = b[tracesmokebrick.SPOT] + j * 3
+        x = first(b, s, 0) + b[spot]
+        y = first(b, s, 1) + b[spot + 1]
+        z = first(b, s, 2) + b[spot + 2]
+        lx = c[tracesmokespray.SEAM_LOW]
+        lz = c[tracesmokespray.SEAM_LOW + 2]
+        reached = x >= lx && z >= lz && x <= lx + c[tracesmokespray.SEAM] && y <= c[tracesmokespray.SEAM + 1] && z <= lz + c[tracesmokespray.SEAM + 2]
+        if reached && b[walls + m] & 64 == 0 {
+            cell[0] = x - lx
+            cell[1] = y
+            cell[2] = z - lz
+            inner = cell[0] < c[tracesmokespray.SEAM] && cell[1] < c[tracesmokespray.SEAM + 1] && cell[2] < c[tracesmokespray.SEAM + 2]
+            for n in 0..3 {
+                sum[n] = 0.0
+                count[n] = 0
+            }
+            covered = 0
+            if inner {
+                n4 = 0
+                for n in 0..4 { got[n] = 0.0 }
+                for l in 0..r * r * r {
+                    ox = l % r
+                    oy = l / r % r
+                    oz = l / (r * r)
+                    n1 = tracesmokebrick.index(a, cell[0] * r + ox, cell[1] * r + oy, cell[2] * r + oz)
+                    if n1 != NONE {
+                        covered = covered + 1
+                        if a[aw + n1] & 64 == 0 {
+                            for n in 0..4 { got[n] = got[n] + fromBits(a[aq + n1 * 4 + n]) }
+                            n4 = n4 + 1
+                        }
+                        if ox == 0 { sum[0] = sum[0] + fromBits(a[tracesmokebrick.field(a, 0) + n1])
+                            count[0] = count[0] + 1 }
+                        if oy == 0 { sum[1] = sum[1] + fromBits(a[tracesmokebrick.field(a, 1) + n1])
+                            count[1] = count[1] + 1 }
+                        if oz == 0 { sum[2] = sum[2] + fromBits(a[tracesmokebrick.field(a, 2) + n1])
+                            count[2] = count[2] + 1 }
+                    }
+                }
+                if n4 > 0 {
+                    for n in 0..4 { got[n] = (got[n] + f64(r * r * r - n4) * fromBits(b[q + m * 4 + n])) / f64(r * r * r) }
+                    for n in 0..4 { b[q + m * 4 + n] = floatBits(got[n]) }
+                    t = tracesmokespray.settle(got[0], got[1], got[2], got[3])
+                    b[tracesmokebrick.field(b, tracesmokebrick.SMOKE) + m] = floatBits(t.kelvin)
+                    b[tracesmokebrick.field(b, tracesmokebrick.WARM) + m] = floatBits(t.liquid)
+                    b[tracesmokebrick.field(b, tracesmokebrick.SMOKE1) + m] = floatBits(t.mass)
+                }
+            }
+            // The fine grid has grown there already, so pressure must not let it
+            // grow again.
+            if covered == r * r * r { b[walls + m] = b[walls + m] | 128 }
+            for axis in 0..3 {
+                f = tracesmokebrick.field(b, tracesmokebrick.U1 + axis) + m
+                if count[axis] != r * r && cell[axis] > 0 && inner {
+                    // Fine bricks may end at this face, with its speed behind them.
+                    for l in 0..r * r {
+                        at = array(3)
+                        for n in 0..3 { at[n] = cell[n] * r }
+                        at[(axis + 1) % 3] = at[(axis + 1) % 3] + l % r
+                        at[(axis + 2) % 3] = at[(axis + 2) % 3] + l / r
+                        if tracesmokebrick.index(a, at[0], at[1], at[2]) == NONE {
+                            at[axis] = at[axis] - 1
+                            n1 = tracesmokebrick.index(a, at[0], at[1], at[2])
+                            if n1 != NONE {
+                                sum[axis] = sum[axis] + positive(a, n1, axis)
+                                count[axis] = count[axis] + 1
+                            }
+                        }
+                    }
+                }
+                row = tracesmokespray.faceOf(c, i64(cell[0]), i64(cell[1]), i64(cell[2]), axis)
+                speed = fromBits(b[f])
+                if row != 0 { speed = fromBits(c[row + tracesmokespray.VOLUME]) / dt + speed * (1.0 - num.clamp01(fromBits(c[row + tracesmokespray.COVERED]))) } else if count[axis] > 0 { speed = (sum[axis] + f64(r * r - count[axis]) * speed) / f64(r * r) }
+                b[f] = floatBits(speed)
+                if b[walls + m] >> (2 * axis) & 1 == 1 { b[f] = 0 }
+            }
+        }
+    } }
+}
+
+// ---- Pressure ----
+
+// The pressure outside face d of a cell, n being the number behind it.
+fn beyond(v: u64[], i: u64, d: u64, n: u64) -> f64 {
+    page = v[v[tracesmokebrick.HOME] + i / BRICK]
+    if n == v[tracesmokebrick.CAP] * BRICK { return fromBits(v[v[tracesmokebrick.BACK] + tracesmokebrick.across(v, page, d)]) }
+    return fromBits(v[v[tracesmokebrick.BACK] + page])
+}
+
+// The speed before pressure through a face without a cell behind it.
+fn loose(v: u64[], i: u64[], m: u64, axis: u64, n: u64) -> f64 {
+    if n == v[tracesmokebrick.CAP] * BRICK + 2 && !far(v) { return fromBits(v[rim(v, m, axis)]) }
+    return fromBits(i[tracesmokespray.WIND + axis])
+}
+
+// The pressure of the coarse grid stands one of its own cells outside.
+fn reachOut(v: u64[]) -> f64 {
+    if far(v) { return 1.0 }
+    return 1.0 / f64(part(v, tracesmokespray.RATIO))
+}
+
+fn project(mut v: u64[], i: u64[]) {
+    last = v[tracesmokebrick.CAP] * BRICK
+    near = v[tracesmokebrick.NEAR]
+    walls = part(v, tracesmokespray.WALLS)
+    rho = tracesmokebrick.field(v, tracesmokebrick.SMOKE1)
+    phi = tracesmokebrick.field(v, tracesmokebrick.PHI)
+    grown = tracesmokebrick.field(v, tracesmokebrick.WARM1)
+    faces = v[tracesmokebrick.FACES]
+    ghost = reachOut(v)
+    distant = far(v)
+    n = v[tracesmokebrick.LIVE] * BRICK
+    for m in 0..n {
+        for w in 0..4 { v[faces + m * 4 + w] = 0 }
+        mine = fromBits(v[rho + m])
+        mask = v[walls + m]
+        right = 0.0
+        if mine > 0.0 {
+            sum = 0.0
+            flow = 0.0
+            outside = 0.0
+            for d in 0..6 {
+                f = tracesmokebrick.field(v, tracesmokebrick.U1 + d / 2)
+                j = v[near + m * 6 + d]
+                shutFace = j == last + 1 || mask >> d & 1 == 1
+                if d & 1 == 0 { flow = flow - fromBits(v[f + m]) } else if !shutFace {
+                    if j < last { flow = flow + fromBits(v[f + j]) } else { flow = flow + loose(v, i, m, d / 2, j) }
+                }
+                if !shutFace {
+                    if j < last {
+                        b = 2.0 / (mine + fromBits(v[rho + j]))
+                        sum = sum + b
+                        if d & 1 == 0 { v[faces + m * 4 + d / 2] = floatBits(b) }
+                    } else {
+                        sum = sum + ghost / mine
+                        outside = outside + beyond(v, m, d, j) * ghost / mine
+                    }
+                }
+            }
+            v[faces + m * 4 + 3] = floatBits(sum)
+            right = fromBits(v[grown + m]) - flow + outside
+            if distant && mask & 128 != 0 { right = 0.0 }
+        }
+        v[tracesmokebrick.field(v, tracesmokebrick.RHS) + m] = floatBits(right)
+    }
+    tracesmokebrick.solve(mut v, ITERATIONS, 1, 1.0)
+    for m in 0..n {
+        mine = fromBits(v[rho + m])
+        here = fromBits(v[phi + m])
+        mask = v[walls + m]
+        for axis in 0..3 {
+            j = v[near + m * 6 + axis * 2]
+            up = v[near + m * 6 + axis * 2 + 1]
+            if up >= last {
+                at = rim(v, m, axis)
+                if up == last + 1 || mask >> (axis * 2 + 1) & 1 == 1 { v[at] = 0 } else { v[at] = floatBits(loose(v, i, m, axis, up) - (beyond(v, m, axis * 2 + 1, up) - here) * ghost / mine) }
+            }
+            value = 0.0
+            if mask >> (axis * 2) & 1 == 0 && j != last + 1 {
+                b = ghost / mine
+                other = 0.0
+                if j < last {
+                    b = 2.0 / (mine + fromBits(v[rho + j]))
+                    other = fromBits(v[phi + j])
+                } else { other = beyond(v, m, axis * 2, j) }
+                value = fromBits(v[tracesmokebrick.field(v, tracesmokebrick.U1 + axis) + m]) - b * (here - other)
+            }
+            v[tracesmokebrick.field(v, axis) + m] = floatBits(value)
+        }
+    }
+}
+
+// ---- One interval ----
+
+// One step of a grid, `a` the fine and `b` the coarse one.
+fn stepFine(mut a: u64[], b: u64[], mut c: u64[], k: u64[], i: u64[]) {
+    c[tracesmokespray.RATE] = floatBits(rush(a))
+    tick(a, k, mut c)
+    if c[tracesmokespray.DT] == 0 { return }
+    feed(mut a, b, c, k)
+    note(mut a, b, mut c, k, i)
+    transport(mut a, c)
+    momentum(mut a, c, i)
+    feedIn(mut a, mut c, k, i)
+    force(mut a, c, k, i)
+    project(mut a, i)
+}
+
+fn stepCoarse(a: u64[], mut b: u64[], mut c: u64[], k: u64[], i: u64[]) {
+    tick(b, k, mut c)
+    if c[tracesmokespray.DT] == 0 { return }
+    transport(mut b, c)
+    momentum(mut b, c, i)
+    feedIn(mut b, mut c, k, i)
+    force(mut b, c, k, i)
+    gather(mut b, a, c)
+    project(mut b, i)
+}
+
+// Move both grids on by the interval of the inlet. Says what went wrong, or "".
+fn advance(mut a: u64[], mut b: u64[], mut c: u64[], i: u64[]) -> string {
+    issue = tracesmokespray.problem(i)
+    if issue != "" { return issue }
+    k = tracesmokespray.constants(i)
+    if !tracesmokespray.sources(a, b, i, mut k) { return "Impact: inlet outside grids or blocked by solids" }
+    if !activate(mut a, mut b, mut c, k, i) {
+        if tracesmokebrick.problem(a) != "" { return tracesmokebrick.problem(a) }
+        return tracesmokebrick.problem(b)
+    }
+    group = 0
+    while group < GROUPS && c[tracesmokespray.PENDING] != 0 {
+        c[tracesmokespray.RATE + 1] = floatBits(rush(b))
+        for n in 0..3 { stepFine(mut a, b, mut c, k, i) }
+        stepCoarse(a, mut b, mut c, k, i)
+        group = group + 1
+    }
+    if c[tracesmokespray.PENDING] != 0 { return "Impact: invalid state, subcycle budget or command buffer" }
+    if c[tracesmokespray.FAILED] != 0 { return "Impact: status " + text(c[tracesmokespray.FAILED]) + " (1 time, 2 CFL, 4 EOS)" }
+    return ""
+}
+
+// ---- Recordings ----
+
+// The extinction of a cell in 1/m. Drops of 10 micrometers take 300 square meters
+// of light a kilogram.
+fn sigma(v: u64[], i: u64) -> f64 {
+    if v[part(v, tracesmokespray.WALLS) + i] & 64 != 0 { return 0.0 }
+    return 300.0 * fromBits(v[tracesmokebrick.field(v, tracesmokebrick.WARM) + i]) + 34.61538 * fromBits(v[part(v, tracesmokespray.GAS) + i * 4 + 3])
+}
+
+// One end of a shutter: for each grid the number of bricks, the slot of each page,
+// the largest extinction of each page, then the extinction of all cells as halves
+// in 1/cm. Word 0 says where the coarse grid starts.
+fn capture(a: u64[], b: u64[]) -> u64[] {
+    middle = 2 + a[tracesmokebrick.PAGES] * 2 + a[tracesmokebrick.LIVE] * BRICK
+    out = array(middle + 1 + b[tracesmokebrick.PAGES] * 2 + b[tracesmokebrick.LIVE] * BRICK)
+    out[0] = middle
+    write(a, mut out, 1)
+    write(b, mut out, middle)
+    return move out
+}
+
+fn write(v: u64[], mut out: u64[], at: u64) {
+    pages = v[tracesmokebrick.PAGES]
+    out[at] = v[tracesmokebrick.LIVE]
+    for j in 0..pages { out[at + 1 + j] = v[v[tracesmokebrick.PAGE] + j] }
+    for s in 0..v[tracesmokebrick.LIVE] {
+        most = 0.0
+        for j in s * BRICK..(s + 1) * BRICK {
+            half = 0.01 * sigma(v, j)
+            if !(half <= 65504.0) { fail("Impact: status 8 (8 half range)") }
+            w = exr.half(half)
+            out[at + 1 + pages * 2 + j] = w
+            most = num.max(most, 100.0 * exr.fromHalf(w))
+        }
+        out[at + 1 + pages + v[v[tracesmokebrick.HOME] + s]] = floatBits(most)
+    }
+}
+
+// The file of a recording, from both ends of its shutter. It needs a pitch of 0.35.
+fn shutter(a: u64[], b: u64[], open: u64[], close: u64[], frame: u64, control: bool, i: u64[]) -> u8[] {
+    if part(a, tracesmokespray.RATIO) != 3 { fail("Impact: a recording needs a pitch of 0.35 m") }
+    size = 16 + tracesmokeshot.room(a[0], a[1], a[2], open[1], close[1]) + tracesmokeshot.room(b[0], b[1], b[2], open[open[0]], close[close[0]])
+    out = heap(size)
+    p = tracesmokeshot.header(mut out, frame, control)
+    fine = exr.fromSingle(exr.single(0.35))
+    p = record(a, open, close, 1, 1, fine, i, mut out, p)
+    p = record(b, open, close, open[0], close[0], fine * 3.0, i, mut out, p)
+    if p != size { fail("tracesmokeburst: a recording has the wrong size") }
+    return move out
+}
+
+fn record(v: u64[], open: u64[], close: u64[], atOpen: u64, atClose: u64, pitch: f64, i: u64[], mut out: u8[], from: u64) -> u64 {
+    pages = v[tracesmokebrick.PAGES]
+    p = tracesmokeshot.gridHeader(mut out, from, v[0], v[1], v[2], pitch, vec.load(i, tracesmokespray.WIND), fromBits(i[tracesmokespray.AIR_KELVIN]))
+    p = side(open, atOpen, pages, mut out, p)
+    p = side(close, atClose, pages, mut out, p)
+    bx = v[tracesmokebrick.BX]
+    by = v[tracesmokebrick.BY]
+    bz = v[tracesmokebrick.BZ]
+    for j in 0..pages {
+        most = 0.0
+        x = j % bx
+        y = j / bx % by
+        z = j / (bx * by)
+        for n in 0..27 {
+            q = x + n % 3
+            r = y + n / 3 % 3
+            s = z + n / 9
+            if q > 0 && r > 0 && s > 0 && q <= bx && r <= by && s <= bz {
+                g = ((s - 1) * by + r - 1) * bx + q - 1
+                most = num.max(most, num.max(fromBits(open[atOpen + 1 + pages + g]), fromBits(close[atClose + 1 + pages + g])))
+            }
+        }
+        tracesmokeshot.put(mut out, p + j * 4, exr.single(most * 1.002))
+    }
+    return p + pages * 4
+}
+
+fn side(end: u64[], at: u64, pages: u64, mut out: u8[], from: u64) -> u64 {
+    tracesmokeshot.put(mut out, from, end[at])
+    for j in 0..pages { tracesmokeshot.put(mut out, from + 4 + j * 4, end[at + 1 + j]) }
+    p = from + 4 + pages * 4
+    for j in 0..end[at] * BRICK {
+        w = end[at + 1 + pages * 2 + j]
+        out[p + j * 2] = w & 255
+        out[p + j * 2 + 1] = w >> 8
+    }
+    return p + end[at] * 1024
+}
+
+// ---- Measuring ----
+
+const WATER = 0
+const WATER_FIRST = 1
+const WATER_IN = 2
+const WATER_OUT = 3
+// Moist enthalpy in kJ.
+const HEAT = 4
+const HEAT_FIRST = 5
+const HEAT_IN = 6
+const HEAT_OUT = 7
+// The sum of mass times speed, and the part that runs outwards over the ground.
+const MOMENTUM = 8
+const WALL_JET = 9
+const UPWARD = 10
+const CORE = 11
+const HOT_LIQUID = 12
+const MIXING = 13
+const WALL_SPEED = 14
+const WALL_FACES = 15
+// How far the flow is from the volume that it should have.
+const RESIDUAL = 16
+const ROLL_LEFT = 17
+const ROLL_RIGHT = 18
+const CREST = 19
+const MEASURES = 20
+
+// What a grid holds, and for the fine one how it moves. Everything that is there
+// has come in: WATER - WATER_FIRST - WATER_IN + WATER_OUT is 0. For the coarse grid
+// only the part outside the fine one counts.
+fn measure(v: u64[], c: u64[], i: u64[]) -> f64[] {
+    o = floats(MEASURES)
+    e = v[tracesmokebrick.EXTRA]
+    h = fromBits(part(v, tracesmokespray.PITCH))
+    volume = h * h * h
+    q = part(v, tracesmokespray.GAS)
+    walls = part(v, tracesmokespray.WALLS)
+    last = v[tracesmokebrick.CAP] * BRICK
+    axis = vec.unit(vec.load(i, tracesmokespray.AXIS))
+    origin = vec.load(i, tracesmokespray.ORIGIN)
+    for n in 0..2 {
+        o[n * 4 + 1] = fromBits(v[e + tracesmokespray.FIRST + n]) * volume
+        o[n * 4 + 2] = fromBits(v[e + tracesmokespray.IN + n]) * volume
+        o[n * 4 + 3] = fromBits(v[e + tracesmokespray.OUT + n]) * volume
+    }
+    wrong = 0.0
+    right = 0.0
+    for s in 0..v[tracesmokebrick.LIVE] { for j in 0..BRICK {
+        m = s * BRICK + j
+        spot = v[tracesmokebrick.SPOT] + j * 3
+        x = first(v, s, 0) + v[spot]
+        y = first(v, s, 1) + v[spot + 1]
+        z = first(v, s, 2) + v[spot + 2]
+        mask = v[walls + m]
+        if mask & 64 == 0 { if owned(v, c, x, y, z) {
+            o[WATER] = o[WATER] + fromBits(v[q + m * 4 + 1]) * volume
+            o[HEAT] = o[HEAT] + fromBits(v[q + m * 4 + 2]) * volume
+        } }
+        if mask & 64 == 0 && !far(v) {
+            a = vec.V3(fromBits(v[tracesmokebrick.field(v, 0) + m]), fromBits(v[tracesmokebrick.field(v, 1) + m]), fromBits(v[tracesmokebrick.field(v, 2) + m]))
+            b = vec.V3(positive(v, m, 0), positive(v, m, 1), positive(v, m, 2))
+            for d in 0..6 { if mask >> d & 1 == 1 {
+                speed = a.x
+                if d == 1 { speed = b.x }
+                if d == 2 { speed = a.y }
+                if d == 3 { speed = b.y }
+                if d == 4 { speed = a.z }
+                if d == 5 { speed = b.z }
+                o[WALL_FACES] = o[WALL_FACES] + 1.0
+                o[WALL_SPEED] = num.max(o[WALL_SPEED], num.abs(speed))
+            } }
+            gap = b.x - a.x + b.y - a.y + b.z - a.z - fromBits(v[tracesmokebrick.field(v, tracesmokebrick.WARM1) + m])
+            rhs = fromBits(v[tracesmokebrick.field(v, tracesmokebrick.RHS) + m])
+            wrong = wrong + gap * gap
+            right = right + rhs * rhs
+            speed3 = vec.mul(vec.add(a, b), 0.5)
+            mass = heavy(v, q + m * 4)
+            p = vec.V3(tracesmokespray.low(v, 0) + (f64(x) + 0.5) * h, (f64(y) + 0.5) * h, tracesmokespray.low(v, 2) + (f64(z) + 0.5) * h)
+            o[MOMENTUM] = o[MOMENTUM] + mass * vec.length(speed3) * volume
+            r = sqrt(p.x * p.x + p.z * p.z)
+            kelvin = fromBits(v[tracesmokebrick.field(v, tracesmokebrick.SMOKE) + m])
+            liquid = fromBits(v[tracesmokebrick.field(v, tracesmokebrick.WARM) + m])
+            if r > 4.0 && r < 10.0 && p.y < 4.0 { o[WALL_JET] = o[WALL_JET] + mass * num.max(0.0, (speed3.x * p.x + speed3.z * p.z) / r) * volume }
+            if r > 9.0 && p.y > 2.0 {
+                o[MIXING] = num.max(o[MIXING], 300.0 * liquid)
+                o[UPWARD] = num.max(o[UPWARD], speed3.y)
+                if v[spot] > 0 && v[spot + 1] > 0 && v[spot + 2] > 0 {
+                    turn = curl(v, m, h)
+                    roll = (p.x * turn.z - p.z * turn.x) / r
+                    if p.x < -9.0 { o[ROLL_LEFT] = num.max(o[ROLL_LEFT], roll) }
+                    if p.x > 9.0 { o[ROLL_RIGHT] = num.max(o[ROLL_RIGHT], roll) }
+                }
+            }
+            from = vec.sub(p, origin)
+            below = vec.dot(from, axis)
+            if below > 0.0 && below < 2.0 && vec.length(vec.sub(from, vec.mul(axis, below))) < 5.3 { o[CORE] = num.max(o[CORE], kelvin) }
+            if kelvin > tracesmokespray.BOIL { o[HOT_LIQUID] = num.max(o[HOT_LIQUID], liquid) }
+            if 300.0 * liquid > 0.3 { o[CREST] = num.max(o[CREST], p.y) }
+        }
+    } }
+    if right > 0.0 { o[RESIDUAL] = sqrt(wrong / right) }
+    return move o
+}

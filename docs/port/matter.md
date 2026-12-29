@@ -1,12 +1,15 @@
 # matter
 
-Particles, dust, smoke, fire, frost, lightning, trees, and a solver for sand, snow, mud and jelly. Run `./velashot test` with these names, one or two at a time. Together they take about two minutes; the slowest, `pyrofire`, `pyroflame`, `pyroair` and `pyroflare`, took 16 to 19 seconds each on a busy machine:
+Particles, dust, smoke, fire, frost, lightning, trees, the light inside dense smoke, and a solver for sand, snow, mud and jelly. Run `./velashot test` with these names, and with `VELASHOT_TEST_JOBS=2` on a busy machine, since it starts six at once. The slowest took 16 to 19 seconds each:
 
 ```
 particle particlebillow particleemit particlevolume particledebris
 organic organicgrowth organicbark organicleaf organicwind organicfuzz
 pyro pyrobed pyrofire pyroflame pyrofield pyrotile pyroair pyroflare pyroarc pyrodust pyrofrost
 mpm mpmmatter mpmsvd mpmshape sand sandsheet sandripple
+tracesmokeball tracesmokeplume tracesmokedust tracesmokeseek tracesmokefire tracesmokerim tracesmokemany
+tracesmokewet tracesmokesolve tracesmokewall tracesmokecoal tracesmokewhole tracesmokejet
+tracesmokeimpact tracesmokebrick tracesmokespray tracesmokeburst
 ```
 
 `particlework` (runs a job on several processes), `pyronoise` and `pyrogauge` (looks at a Grid of fire, for tests) have no test of their own.
@@ -21,7 +24,7 @@ mpm mpmmatter mpmsvd mpmshape sand sandsheet sandripple
 | sim/particles/debris3d.blood, debris3d_step.blood, debris3d_shapes.blood | done | `particledebris` |
 | sim/particles/volume.blood, volume_bake.blood | done | `particlevolume`. The two bridges to dust are in `pyrodust` |
 | sim/particles/*_tests.blood (5 files) | done | Tests of the same packages, without the tests that count allocations |
-| sim/pyro/plume3d.blood | partial | Data in `pyro`, exhaust, steam box and exclusion box in `pyrofield`. The flags `coupled`, `vapor` and `impact` and the five renders with multiple scattering are light transport and are missing |
+| sim/pyro/plume3d.blood | done | Data in `pyro`, exclusion boxes in `pyrofield`, exhaust in `tracesmokejet`, steam boxes, the five renders and the flags `coupled`, `vapor` and `impact` in `tracesmoke` |
 | sim/pyro/ember3d.blood, discharge3d.blood | done | `pyro` |
 | sim/pyro/cryo3d.blood | done | `pyrofield` |
 | sim/pyro/dbm_arc.blood, dbm_arc_solver.blood, dbm_arc_mesh.blood | done | `pyroarc` |
@@ -34,7 +37,15 @@ mpm mpmmatter mpmsvd mpmshape sand sandsheet sandripple
 | linux/trace/fire/leaf.c | done | Spread in `pyrobed`, blades in `pyroflame`, charring in `tracefire` |
 | linux/trace/fire/rays.c | done elsewhere | `tracefire` |
 | mac/shaders/pathtrace_aether_sim, aether_sim_flow and aether_pyro | done | `pyroair`, `pyroflare`, `pyrotile` |
-| mac/shaders/pathtrace_aether_light, packets, r5 and trace_* | left out | Light transport of the dense plume. See Requests |
+| mac/shaders/pathtrace_aether_light | done | `tracesmokecone`, creases in `pyroflare.steam`, droplets in `pyroflare.droplets` |
+| mac/shaders/pathtrace_aether_trace_phase, track, segment and multi | done | `tracesmokebox`, `tracesmokelobe`, `tracesmokewalk`, `tracesmokefine`, `tracesmokemany` |
+| mac/shaders/pathtrace_aether_r5, mac/pathtrace_aether_r5_mac.m | done | `tracesmokeorder`, the coupled half in `tracesmokesolve` |
+| mac/shaders/pathtrace_exhaust, aether_packets, mac/pathtrace_aether_coupled.h | done | `tracesmokesolve`, lamps in `tracesmokelamp` |
+| mac/shaders/pathtrace_aether_trace_coupled | done | `tracesmokewet` |
+| mac/pathtrace_aether_mac.m, aether_trace_mac.m, plume_mac.m, plume_distill_mac.m, plume_emit.h | done | `tracesmoke`, without buffers and caches of the GPU |
+| mac/pathtrace_sparse_mac.m, shaders sparse_bricks, sparse_mac, sparse_mgpcg | done | `tracesmokebrick`, the gas. The liquid part (`BS_D3_LIQUID`) belongs to the fluids agent |
+| mac/pathtrace_impact_mac.m, impact_exec_mac.m, shaders impact, impact_solve | done | `tracesmokespray` and `tracesmokeburst` |
+| mac/pathtrace_impact_bridge_mac.m, shaders impact_bridge, sparse_sample | done | `tracesmokeshot`. Only extinction is recorded, the one part that the renderer reads |
 | sim/organic/tree_species.blood | done | `organic` |
 | sim/organic/growth3d.blood | done | `organicgrowth` |
 | sim/organic/tree_pipe.blood | done | `organicbark` |
@@ -53,9 +64,13 @@ mpm mpmmatter mpmsvd mpmshape sand sandsheet sandripple
 | sim/sand/ripples.blood | done | `sandripple` |
 | sim/sand/*_tests.blood (2 files) | done | Tests of the same packages |
 | host/tests/particle_forces_tests.blood | done | `particle` |
-| host/tests/pathtrace_pyro_stier_tests.blood | partial | Solver, detail and blackbody in `pyroair` and `pyroflare`. The test of albedo needs multiple scattering |
+| host/tests/pathtrace_pyro_stier_tests.blood | partial | Solver, detail and blackbody in `pyroair` and `pyroflare`, the light of a fire in its smoke in `tracesmokefire`. Its wet floor and drawn embers need a scene and are left out |
 | host/tests/pathtrace_pyro_tests.blood, pathtrace_cryo_tests.blood | partial | The numeric parts. The rest compares pictures of the Metal renderer |
-| host/tests/pathtrace_plume, multi_plume and mist tests | not started | They test the renderer, not the data |
+| host/tests/pathtrace_plume_tests.blood | done | `tracesmokeplume`, `tracesmokedust`, `tracesmokeseek`, `tracesmokefire`, `tracesmokerim`, `pyrofield`. The box of 320 cells has 192 here |
+| host/tests/pathtrace_multi_plume_tests.blood | done | `tracesmokemany` with lumps of a known shape, `tracesmokerim` with the solver |
+| host/tests/pathtrace_mist_tests.blood | done | `tracemist`, by the tracer agent |
+| host/tests/pathtrace_transport_tests.blood | partial | 10 of 12 in `tracesmokewet`, `tracesmokesolve` and `tracesmokewall`. The metal plate and the standing water need a scene and are left out |
+| host/tests/pathtrace_sparse_tests.blood | done | `tracesmokebrick`, `tracesmokespray`, `tracesmokeburst`, on smaller grids. The full sizes are measured below |
 
 ## Functions
 
@@ -80,6 +95,19 @@ The top of every package shows how to call it. These are the calls that other pa
 | `pyroair.start(p, jets, bed, movers)`, `mover(...)`, `drag(...)`, `advance(mut f, age)` | the state of a plume with `pyro.SOLVER` flags |
 | `pyrotile.bake()`, `pyroflare.refine(f, tiles, age, workers)` | flames of such a plume, with detail |
 | `pyrofield.cold`, `jet`, `shell`, `exhaust`, `bake`, `mount`, `exclude` | cold vapor and plasma without a simulation |
+| `pyrofield.box(mut boxes, pose, half, feather)`, `excludeAll(mut g, boxes, first)` | up to 16 boxes cut out of a Grid at once |
+| `pyrobed.startEven(p, low, high)` | the same as `start`, with sides of a multiple of 8 cells. Nothing uses it unless you call it |
+| `tracesmoke.look(p)`, then `sun`, `sky`, `dome`, `feather`, `point`, `lamp`, `profile`, `exhaust` | the settings and lights of dense smoke |
+| `tracesmoke.plume(mut f, tiles, look, workers)` | a block from the state of `pyroair` |
+| `tracesmoke.bake(look, open, close, burnt, hearths, coals, blocked, workers)` | a block from any two Grids of smoke |
+| `tracesmoke.air(...)`, `steamBox(mut g, center, half, extinction, absorption)` | Grids of steam without a solver |
+| `tracesmoke.impact(look, folder, control, low, span, nx, ny, nz, workers)` | a block from a recorded impact |
+| `tracefire.append(mut d, block)` | the block in a scene, up to 16 of them |
+| `tracesmokemany.look(...)`, `cross(...)` | the light along one ray, with and without the finest detail |
+| `tracesmokewalk.truth(w, block, p, d, far, time, mut r)` | the same by a slow random walk, to check the others |
+| `tracesmokebrick.start`, `activate`, `step` | gas on a sparse grid |
+| `tracesmokespray.fine`, `coarse`, `seam`, `box`, `tube`, `inlet`, then `tracesmokeburst.advance` | an exhaust that hits water on a pad |
+| `tracesmokeburst.capture`, `shutter`, `measure` | a recording for `tracesmoke.impact`, and its measures |
 | `pyroarc.solve(o, grounds, solids)`, `tubes(...)`, `lights(...)` | an arc, its Mesh, its lights |
 | `pyrodust.start(c)`, `events`, `track`, `step`, `bake` | dust of a demolition |
 | `pyrofrost.bake(o, seeds)`, `veils`, `bubbles`, `cloud` | frost, cracks and bubbles in ice |
@@ -94,7 +122,49 @@ The top of every package shows how to call it. These are the calls that other pa
 
 **Burnt leaves.** Every vertex of `pyroflame.blades` carries its burnt share in V of its UV.
 
+**Dense smoke.** Set `pyro.RENDER` and run `pyroair` as before. Then
+
+```vela
+s = tracesmoke.look(p)
+tracesmoke.sun(mut s, toSun, irradiance)
+w = tracesmoke.plume(mut f, tiles, s, 4)
+tracefire.append(mut d, w)
+```
+
+`vapor` and `coupled` need NullScatter, Hybrid or NeumannP1. Use NullScatter where light must be right, since the others are approximations (see below).
+
+**Impacts.** Upstream reads recordings that a script outside `src` makes, and neither program comes with any. `tracesmoke.impact` stops with "Missing or invalid D3 shutter" and the name of the file when one is missing. `tracesmokeburst` makes recordings in the same format:
+
+```vela
+open = tracesmokeburst.capture(a, b)
+issue = tracesmokeburst.advance(mut a, mut b, mut c, i)
+close = tracesmokeburst.capture(a, b)
+host.write(folder + "/f18.d3", tracesmokeburst.shutter(a, b, open, close, 18, false, i))
+```
+
 **Mist.** `pyro.mist` gives 12 words that `tracemist` evaluates. It is not baked.
+
+## Layout of dense smoke, for the GPU
+
+The scene holds a chain of blocks. World word 29 is the first word of the first one. All offsets below count from the first word of a block, all numbers are 64-bit words, and doubles are stored by their bits.
+
+| Head word | Meaning |
+| --- | --- |
+| 0, 1 | Grids of the flames at the opening and the close of the shutter: red, green, blue, extinction |
+| 2 | the light grid, a Grid of half the size: red, green, blue, burnt share |
+| 3 | coals: a count, the number 8, then rows of 8 from word 8 |
+| 4 | the kind: 0 a fire of `pyroflame`, 1 MipCone, 2 MipSH, 3 NullScatter, 4 Hybrid, 5 NeumannP1 |
+| 5 | the distance to the next block, 0 for the last |
+| 6 | the settings, 176 words (`tracesmokebox`, from `FLAGS` to `ROWS`) |
+| 7 | the coupled part, or 0 |
+
+- **Settings.** `tracesmokebox.vel` names every word. Words 4 to 7 of the settings are offsets as well: the bricks, the second light grid with the direction of light, the first collisions and the phase table of NeumannP1. Word 71 is the finest detail.
+- **Bricks.** A Grid with two channels: the most and the least extinction of 8 x 8 x 8 cells and the two cells around them. Free flights skip empty bricks with it.
+- **Coupled part.** 24 words, described at the top of `tracesmokewet.vel`, then columns, lamps, profiles of 32 x 32 gains, and the light after one to four flights. The Grids of the block hold the extinction of droplets in channel 0 and that of everything in channel 3. Channels 1 and 2 are empty.
+- **Plain steam.** With `steamOnly` and without `coupled`, channel 0 holds the brightness of creases, from 0.62 to 1, and not light.
+- **Finest detail.** 16 words, described at the top of `tracesmokefine.vel`, then four maps of the flow, the light again but smoother, and the tile of noise. Only a lone plume of steam or dust with MipSH has it, and only rays from the camera with a pixel width see it.
+- **Recordings.** `tracesmokeshot.vel` describes the bytes of a D3 file.
+- **Sparse gas.** `tracesmokebrick.vel` describes the pool. A brick has 512 cells, the 256 even ones first. Each field is one run of `CAP * 512` doubles.
 
 ## Speed
 
@@ -109,6 +179,8 @@ One core, on a machine that other agents were using. Upstream has benchmarks for
 | `pyrofire.advance`, 101,000 cells | 84 ms a tick of 1/60 s |
 | `pyroair.advance`, `pyro.fire` or `pyro.dust`, 147,000 cells | 310 ms a tick, at a load of 20 |
 | `pyroflare.refine`, the same plume | 1.8 s, or 0.6 s with 4 processes |
+| `tracesmokebrick.step`, lock exchange of 128 x 32 x 32, 24 iterations | 160 ms |
+| `tracesmokeburst.advance` for 1/60 s, 14 steps, 2200 fine and 275 coarse bricks | 16 to 64 s at a load of 25 to 55, 21 s of processor time |
 | `pyrodust.step`, 32³ and 64³ | 70 and 483 ms |
 | `pyroarc.solve`, lightning and tesla | 2 and 16 ms |
 | `pyrofrost.bake`, 512² | 0.31 s |
@@ -133,7 +205,54 @@ The hooks for `pyroair` made `pyrofire` about 6 % slower. Its results did not ch
 | A moving box brings at least 1.1 times the smoke to its side | 17 times with upstream's 40 cells |
 | Ten times the power of a fire gives 8.5 to 11.5 times the light | holds |
 
+| Gas on a sparse grid, lock exchange of 128 x 32 x 32: fronts of 0.45 to 0.55, residual below 0.01 | 0.5045 and 0.5027, residual 7e-6, mass lost 3e-14 |
+| Spin from a slanted density, at least 100 times that of even gas | 0.024, and exactly 0 in even gas |
+| Impact, 24 frames in upstream's region of 240 x 120 x 192 m: CFL up to 0.641, residual below 0.01, balances below 1e-4 | 0.606, 0.0015, 3e-12 |
+| Water that enters in 24 frames, 896.39 to 896.41 kg | 896.40 |
+| Moist parcel, 302.401 to 302.405 K | 302.4034 |
+
+## The light of dense smoke against the truth
+
+`tests/tracesmokeball.vel` puts a lump of 32³ cells with a depth of up to 8 under a light, and compares the mean red with a plain random walk that shares no code with the packages. The albedo is 0.95. The slow walk of the package, `truth`, agrees with it within 0.4 %.
+
+| Render | Sun | Sun, scattering forwards (0.6) | Even sky | Bake | One ray |
+| --- | --- | --- | --- | --- | --- |
+| MipCone | −70 % | −66 % | −47 % | 7 ms | 8 µs |
+| MipSH | −26 % | −36 % | −25 % | 8 ms | 24 µs |
+| NullScatter | −4 % | −2 % | −1 % | 1 ms | 4 µs, with noise |
+| Hybrid | −45 % | −58 % | −17 % | 15 ms | 1.5 µs, with noise |
+| NeumannP1 | +9 % | −23 % | −38 % | 19 ms | 35 µs |
+
+The errors are those of upstream's approximations as ported. I could not run upstream to compare. NullScatter takes two shortcuts that the truth does not: it blunts late collisions and caps their light.
+
+Steam with `vapor`, against walks:
+
+| Scene | NullScatter | Hybrid | NeumannP1 |
+| --- | --- | --- | --- |
+| Recorded impact in the sun, walk 0.0913 | 0.0913 to 0.0916 | 0.0977 | 0.0970 |
+| The same under an even sky, right is 0.436 | 0.435 | 0.302 | 0.302 |
+| A sheet of soot that should take exp(6) | +0.2 % | +0.1 % | +0.1 % |
+| An even sky through depths of 3, 6 and 12, right is 1 | 1.002, 0.986, 0.971 | 0.995, 0.990, 0.981 | the same |
+
+- **Hybrid and NeumannP1 depend on the cells.** They gather light on a grid of half the size, and lose it where one such cell is as deep as light gets. A box with an extinction of 31 gave −15 % and −23 % with 48 cells, and −7 % and −10 % with 96. At an extinction of 125 they lose most of the light. Keep a cell of the light grid thinner than about 0.3 in depth, or use NullScatter.
+- **MipSH in an impact** is 3.5 times too bright in the sun and black under an even sky. Upstream calls that kernel a diagnostic. Choose another render.
+- **Rays through coupled steam** take 6 to 14 µs, and up to 300 µs in a dense curtain. The bake takes 140 to 670 ms for 64³ to 96³ cells.
+- **A plume of `pyro.dust` with 64 cells** takes 13.7 s to simulate and 0.5 to 0.8 s to bake, and a ray takes 0.3 µs (NullScatter, Hybrid) to 25 µs (NeumannP1).
+
 ## Differences
+
+**Dense smoke (`tracesmoke*`)**
+
+- Upstream has this in Metal only. There is no CPU reference, so it is the same scheme in Vela, checked with upstream's thresholds and with random walks.
+- Doubles make three things of upstream unneeded: the clamps of half floats, the scale of very bright fires, and light that packets add in whole numbers.
+- Packets of light from a column number 131,072 and not 2²⁶. `tracesmoke.camera` changes that.
+- Coupled smoke stands alone in its scene, takes light only from the lamps that `tracesmoke` got, and is shaded only by the cells in `blocked`. As upstream, its sky covers the whole sphere. For other smoke the ground below shines with the light that sun and sky give it.
+- A picture of the sky counts with its mean light. Profiles of lamps become tables of 32 x 32.
+- A plain fire in a chain has no feather. Upstream stops after 96 steps in a brick, which is left out.
+- Boxes that stay free of smoke are cut out of the Grids. With several boxes use `pyrofield.box` and `excludeAll`: the smallest share counts, as upstream. One `exclude` after the other multiplies the shares where feathers meet.
+- `tracesmokeburst.advance` runs a whole interval in one call. Upstream splits it over command buffers.
+- The recordings folder is an argument and not the variable `BLOODSHOT_IMPACT_DIR`.
+- Upstream's probe runs 24 frames four times: at rest, without water, and twice with both. The test here has air at rest, water at the bells, and two short runs that must match bit for bit. The 24 frames with exhaust and water ran once, by hand.
 
 **Numbers**
 
@@ -147,9 +266,10 @@ The hooks for `pyroair` made `pyrofire` about 6 % slower. Its results did not ch
 - **Use sides that are multiples of 8 cells with `multigrid`.** Upstream rounds sides to multiples of 4. With 28 or 36 cells a coarser grid gets an odd side, the pressure is about 1.5 % uneven, and the test plume drifted 3.5 and 8.7 cells to one side. With 24, 32 and 40 cells, or without `multigrid`, it stayed within 0.6. Upstream's formulas do the same, so I kept them.
 - **`pyro.dust` shows flat stripes where its cap spreads**, strongest around tick 72 of the 144-tick cycle. Upstream's slow maps stretch the noise sideways there. With the maps set to zero the stripes are gone. The wide scattering of upstream's renderer probably hides some of it.
 - Air at the top row of an open box reaches about 7 m/s for `pyro.dust` and stays there. Upstream only stops it for `advectReflect` and `combustion`. Leave room above the smoke.
-- The box is limited to 176 cells a side. Upstream allows 485 for these plumes.
+- **Keep walls away from the open sides of a `multigrid` plume, or make them thick.** The coarser grids lose a wall of one or two cells unless it lines up with theirs, and then steam is drawn to it. With 48 cells, a wall 1.2 from the middle took 64 % of the steam out of the air, and the same wall at 1.0 took 10 %. Without `multigrid` the loss is 0. Upstream's formulas do the same.
+- The box may have up to 485 cells a side, as upstream, or 176 for SingleScatter. The state of 320 x 107 x 107 cells takes about 3.6 GB.
 - A plume with `flowMap` has no checkpoints, so a jump back runs from the beginning. The state takes 968 bytes a cell.
-- `steamOnly` gives no light. Upstream also darkens its creases inside the multiple-scattering integrator, which is left out.
+- `steamOnly` gives no light. Its creases are darkened by `tracesmoke`.
 - Tests use smaller grids than upstream to stay under 20 seconds. They also passed at upstream's sizes.
 
 **Other**
@@ -161,10 +281,8 @@ The hooks for `pyroair` made `pyrofire` about 6 % slower. Its results did not ch
 
 ## Requests
 
-- **tracer.** Multiple scattering for dense smoke (`MipCone`, `MipSH`, `NullScatter`, `Hybrid`, `NeumannP1`), `coupled`, `vapor` and `impact`, and more than one fire in a scene. Until then these plumes are lit by `pyroflame.scatter`, which scatters once.
-- **fluids.** `docs/port/fluids.md` line 57 says that the MPM half of `sim/collider.blood` still waits. It is done in `mpmshape`.
-- **bodies.** The same in `docs/port/bodies.md`, lines 31, 54 and 210.
-- **Your decision.** Rounding the sides of a `multigrid` plume up to multiples of 8 would remove the drift but no longer match upstream. It is one line in `pyrobed`.
+- **native.** `docs/port/native.md`, lines 109, 118 and 119, still say that the impact and NeumannP1 are missing. They are in `tracesmoke`.
+- **Your decision.** `pyrobed.startEven` rounds the sides of a plume up to multiples of 8 and removes the drift of `multigrid`. It is off: `start` rounds to 4 as upstream. To make it the rule, call it in place of `start`.
 
 ## Language gaps
 

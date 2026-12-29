@@ -45,8 +45,13 @@ static inline uint32_t pcg(uint32_t v) {
     return (w >> 22) ^ w;
 }
 
+// Without noise every value goes to the nearest code.
+static bool plain;
+void vx_ext_hostPlain(uint64_t on) { plain = on != 0; }
+
 // Fixed to the screen and uniform in [0, 1).
 static inline float noise(uint32_t x, uint32_t y, uint32_t channel) {
+    if (plain) return 0.5f;
     return (float)(pcg(pcg(pcg(x) + y) + channel) >> 8) * (1.0f / 16777216.0f);
 }
 
