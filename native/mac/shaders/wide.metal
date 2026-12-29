@@ -1,6 +1,6 @@
 // Made by translate.py from wide_core.metal and the packages below. Do not edit:
 // change those and run it again.
-// from 0e534f421252ffa8b5e1f6c0e166435076d66256: bsdf bsdfcloth bsdffiber bsdffuzz bsdfwide light lightdome lightstar lighttree material materialvolume num oidn pyronoise pyrotile scene texture trace traceair tracefire tracegrain tracelamp tracelens tracemap tracemist tracepane tracepath traceplan traceprobe tracereservoir traceskin tracesmokebox tracesmokefine tracesmokejet tracesmokelamp tracesmokelobe tracesmokemany tracesmokewalk tracesmokewet tracestack tracestellar tracesurface traceveil tracevolume traceweather tracewide vec world worldcast worldwide
+// from 10e9d310dbb2ed29aa55f29ecb75620df77eb2b0: bsdf bsdfcloth bsdffiber bsdffuzz bsdfwide light lightdome lightstar lighttree material materialvolume num oidn pyronoise pyrotile scene texture trace traceair tracefire tracegrain tracelamp tracelens tracemap tracemist tracepane tracepath traceplan traceprobe tracereservoir traceskin tracesmokebox tracesmokefine tracesmokejet tracesmokelamp tracesmokelobe tracesmokemany tracesmokewalk tracesmokewet tracestack tracestellar tracesurface traceveil tracevolume traceweather tracewide vec world worldcast worldwide
 
 // The part of the wide path tracer that is written by hand: numbers, random
 // keys, ray casts through Metal's structures. wide_paths.metal follows it, made
@@ -713,6 +713,7 @@ constant uint traceplan_starLayer = 16u;
 constant uint traceplan_starry = 166u;
 constant uint traceplan_tiltX = 84u;
 constant uint traceplan_tiltY = 85u;
+constant uint traceplan_until = 48u;
 constant uint traceplan_width = 0u;
 constant uint traceplan_within = 170u;
 constant uint traceplan_zenith = 64u;
@@ -1295,6 +1296,55 @@ static ulong num_hash2(ulong a, ulong b) {
 
 static uint trace_missed() {
     return 0xFFFFFFFFu;
+}
+
+static uint tracewide_layerAt(uint layers, uint layer) {
+    uint at = 18u;
+    if (layer == traceplan_airLayer) {
+        return at;
+    }
+    if ((layers & traceplan_airLayer) != 0u) {
+        at = at + 9u;
+    }
+    if (layer == traceplan_matteLayer) {
+        return at;
+    }
+    if ((layers & traceplan_matteLayer) != 0u) {
+        at = at + 3u;
+    }
+    if (layer == traceplan_groupLayer) {
+        return at;
+    }
+    if ((layers & traceplan_groupLayer) != 0u) {
+        at = at + 24u;
+    }
+    if (layer == traceplan_placeLayer) {
+        return at;
+    }
+    if ((layers & traceplan_placeLayer) != 0u) {
+        at = at + 3u;
+    }
+    if (layer == traceplan_starLayer) {
+        return at;
+    }
+    if ((layers & traceplan_starLayer) != 0u) {
+        at = at + 1u;
+    }
+    if (layer == traceplan_guideLayer) {
+        return at;
+    }
+    if ((layers & traceplan_guideLayer) != 0u) {
+        at = at + oidn_guides + oidn_front;
+    }
+    return at;
+}
+
+template <typename O_>
+static uint tracewide_wordsOf(O_ o) {
+    if ((plan_word(o, traceplan_denoise) == 0u) && (plan_word(o, traceplan_layers) == 0u)) {
+        return 3u;
+    }
+    return tracewide_layerAt(plan_word(o, traceplan_layers), 0u);
 }
 
 static uint trace_axes() {
@@ -13747,47 +13797,6 @@ static uint tracewide_budget(O_ o, B_ b, uint id, uint seen, uint far, bool rim,
     return some;
 }
 
-static uint tracewide_layerAt(uint layers, uint layer) {
-    uint at = 18u;
-    if (layer == traceplan_airLayer) {
-        return at;
-    }
-    if ((layers & traceplan_airLayer) != 0u) {
-        at = at + 9u;
-    }
-    if (layer == traceplan_matteLayer) {
-        return at;
-    }
-    if ((layers & traceplan_matteLayer) != 0u) {
-        at = at + 3u;
-    }
-    if (layer == traceplan_groupLayer) {
-        return at;
-    }
-    if ((layers & traceplan_groupLayer) != 0u) {
-        at = at + 24u;
-    }
-    if (layer == traceplan_placeLayer) {
-        return at;
-    }
-    if ((layers & traceplan_placeLayer) != 0u) {
-        at = at + 3u;
-    }
-    if (layer == traceplan_starLayer) {
-        return at;
-    }
-    if ((layers & traceplan_starLayer) != 0u) {
-        at = at + 1u;
-    }
-    if (layer == traceplan_guideLayer) {
-        return at;
-    }
-    if ((layers & traceplan_guideLayer) != 0u) {
-        at = at + oidn_guides + oidn_front;
-    }
-    return at;
-}
-
 struct tracewide_Pixel {
     uint count;
     ulong seed;
@@ -13842,6 +13851,31 @@ static bool tracewide_pixel_start(W_ w, T_ t, LUT_ lut, O_ o, DIGITS_ digits, PL
     z_.images = 0u;
     z_.leaning = float3(0.0f, 0.0f, 0.0f);
     z_.n = 0u;
+    if (plan_word(o, traceplan_until) > 0u) {
+        z_.n = film[to + tracewide_wordsOf(o)];
+    }
+    if (z_.n > 0u) {
+        uint at = to + tracewide_wordsOf(o);
+        z_.count = film[at + 1u];
+        z_.refine = film[at + 2u] != 0u;
+        z_.id = film[at + 3u];
+        z_.seen = film[at + 4u];
+        z_.far = film[at + 5u];
+        z_.lids = film[at + 6u];
+        z_.images = film[at + 7u];
+        z_.third = real_of(film[at + 8u]);
+        z_.mean = real_of(film[at + 9u]);
+        z_.square = real_of(film[at + 10u]);
+        z_.leaning = vec_load(film, at + 11u);
+        for (uint i = 0u, i_end = tracewide_guide + 12u; i < i_end; i++) {
+            b[i] = film[at + 14u + i];
+        }
+        if (z_.layers != 0u) {
+            for (uint i = 0u; i < 40u; i++) {
+                b[tracewide_extra + i] = film[at + 46u + i];
+            }
+        }
+    }
     return true;
 }
 
@@ -13954,12 +13988,42 @@ static void tracewide_pixel_step(W_ w, T_ t, LUT_ lut, O_ o, DIGITS_ digits, PLA
                 }
             }
         }
+        if (z_.n == plan_word(o, traceplan_until)) {
+            break;
+        }
     }
 }
 
 template <typename W_, typename T_, typename LUT_, typename O_, typename DIGITS_, typename PLATE_, typename P_, typename S_, typename R_, typename Q_, typename V_, typename L_, typename K_, typename B_, typename FILM_>
 static void tracewide_pixel_finish(W_ w, T_ t, LUT_ lut, O_ o, DIGITS_ digits, PLATE_ plate, P_ p, S_ s, R_ r, Q_ q, V_ v, L_ l, K_ k, B_ b, FILM_ film, uint to, uint x, uint y, thread tracewide_Pixel &z_) {
     uint one[6u] = {};
+    if (plan_word(o, traceplan_until) > 0u) {
+        uint at = to + tracewide_wordsOf(o);
+        film[at] = z_.n;
+        film[at + 1u] = z_.count;
+        film[at + 2u] = 0u;
+        if (z_.refine) {
+            film[at + 2u] = 1u;
+        }
+        film[at + 3u] = z_.id;
+        film[at + 4u] = z_.seen;
+        film[at + 5u] = z_.far;
+        film[at + 6u] = z_.lids;
+        film[at + 7u] = z_.images;
+        film[at + 8u] = word_of(z_.third);
+        film[at + 9u] = word_of(z_.mean);
+        film[at + 10u] = word_of(z_.square);
+        vec_store(film, at + 11u, z_.leaning);
+        for (uint i = 0u, i_end = tracewide_guide + 12u; i < i_end; i++) {
+            film[at + 14u + i] = b[i];
+        }
+        if (z_.layers != 0u) {
+            for (uint i = 0u; i < 40u; i++) {
+                film[at + 46u + i] = b[tracewide_extra + i];
+            }
+        }
+        z_.count = z_.n;
+    }
     if (z_.knee > 0.0f && z_.count >= 4u) {
         z_.knee = num_max(z_.knee, 4.0f * z_.third);
         for (uint i = 0u; i < 2u; i++) {

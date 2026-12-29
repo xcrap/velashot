@@ -72,9 +72,9 @@ Later packages document their functions in `docs/port/`:
 | Report | Packages |
 | --- | --- |
 | [motion](docs/port/motion.md) | `clock`, `motion*`, `seq*` |
-| [fields](docs/port/fields.md) | `color`, `linalg`, `noise`, `space` |
+| [fields](docs/port/fields.md) | `color`, `linalg`, `noise`, `space`, `decimal` |
 | [surface](docs/port/surface.md) | `sdf`, `texture*`, `material*` |
-| [mesh](docs/port/mesh.md) | `mesh`, `meshops`, `spline`, `meshio` |
+| [mesh](docs/port/mesh.md) | `mesh`, `meshops`, `spline`, `meshio`, `patch` |
 | [audio](docs/port/audio.md) | `sfx`, `loudness`, `wav`, `mix`, `music`, `audio*` |
 | [stage](docs/port/stage.md) | `stage*`, `kit*`, `comp`, `track2d` |
 | [vector2d](docs/port/vector2d.md) | `draw`, `shape`, `svg`, `layer`, `effect`, `transition` |
@@ -91,8 +91,11 @@ Later packages document their functions in `docs/port/`:
 | [project](docs/port/project.md), [linearview](docs/port/linearview.md) | `projectrender*`, `projecthost*`, `projectcli*`, `projectclipreview`, `projectlinear*` |
 | [finish](docs/port/finish.md) | `projecttext*`, `projecttrack*`, `cleanup*` |
 | [verify](docs/port/verify.md) | `verify*`, `measure*`, `qa*` |
-| [commands](docs/port/commands.md) | `commands*`, `worker*`, and the programs in `tools/` |
-| [native](docs/port/native.md), [gpuwide](docs/port/gpuwide.md) | `film`, `host`, `gpu*`, `encode`, `exr`, `picture`, `preview*`, `capture*`, `videoin*`, `viewer*`, `media*` |
+| [commands](docs/port/commands.md) | `commands*`, `worker*`, and the programs in `tools/`. `workercontrol` and `workersteer` steer an open viewer |
+| [farm](docs/port/farm.md) | `farm*`: the frames of a film on several Macs |
+| [oidn](docs/port/oidn.md) | `oidn`: Intel's denoiser, loaded when a film starts |
+| [gpusolve](docs/port/gpusolve.md) | `gpusolve` runs the steps of a simulation on the GPU, and `gpuliquid` does water and honey with it |
+| [native](docs/port/native.md), [gpuwide](docs/port/gpuwide.md) | `film`, `filmparams`, `host`, `gpu`, `gpuwide`, `encode`, `exr`, `picture`, `preview*`, `capture*`, `videoin*`, `viewer*`, `media*` |
 
 ## Rules for every package
 

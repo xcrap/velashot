@@ -1,0 +1,949 @@
+// The liquid of packages/liquidsolver on the Mac's GPU, in single precision. Most kernels
+// are the loops of the CPU packages, which native/mac/shaders/solve.py translates. These
+// parts work in another way and give the same up to rounding:
+//
+// - Faces and cells collect from the particles around them, in the order of the particles.
+//   A run therefore gives the same words every time.
+// - The pressure takes conjugate gradients with multigrid in place of an incomplete
+//   factorization, and distances take sweeps over cells of two colors.
+// - The springs of the viscosity and of the implicit tension lie in one place for each
+//   cell and edge.
+// - The GPU finds the pairs of particles that thin sheets may split or join. The CPU goes
+//   through them in order, as liquidsheet.preserve does.
+import gpusolve
+import liquid
+import liquidpressure
+import liquidsystem
+import liquidtension
+import liquidviscosity
+import num
+import vec
+
+// The buffers.
+const W = 0   // The world.
+const LIST = 1   // Particles by cell, as liquidsheet.buckets has them.
+const CELLS = 2
+const NEXT = 3
+const SORTED = 4
+const CARRIED = 5   // And the next three: the level and the velocities.
+const D = 9
+const FROZEN = 10
+const TODO = 11
+const CHANGE = 12
+const SUMS = 13   // Up to three numbers for each thread.
+const FLAGS = 14
+const COUNTS = 15
+const TEMP = 16
+const S1 = 17
+const S2 = 18
+const THREE = 19   // A vector for each cell or face.
+const KAPPA = 20
+const A = 21   // The pressure system and its coarse ones.
+const FILL = 22
+const MU = 23
+const SYS = 24
+const CODES = 25   // And the next two.
+const PLANES = 28   // And the next two.
+const SPRINGS = 31
+const PULL = 32
+const SPIKE = 33
+const PAIRS = 34
+const JOINS = 35
+const JOINED = 36
+const MADE = 37
+const FRESH = 38
+const SEEDS = 39
+
+// The registers. The first nine belong to the conjugate gradients.
+const done = 0
+const product = 2
+const beta = 4
+const worst = 5
+const following = 6
+const goal = 7
+const rounds = 8
+const mean = 9
+const total = 10
+const openAir = 11
+const sum = 12
+const kept = 13
+const added = 14
+const left = 15
+const heldWords = 16
+
+// What a run keeps in a list of words.
+const count = 0   // Particles.
+const state = 1   // The random numbers.
+const pressureUsed = 2
+const viscosityUsed = 3
+const divergence = 4
+const splits = 5
+const merges = 6
+const seeded = 7
+const pruned = 8
+const nx = 9
+const ny = 10
+const nz = 11
+const cellCount = 12
+const faceSum = 13
+const particlesAt = 14
+const cups = 15
+const lastPressure = 16   // Rounds.
+const lastViscosity = 17
+const memory = 18
+
+const stiffer = 1.8
+
+fn real(x: f64) -> string { return text(floatBits(x)) }
+
+fn at(w: vector, i: u64) -> f64 { return fromBits(w[i]) }
+
+// Advance a world by n substeps of dt seconds and measure it. False when the CPU has to do
+// it, with the world as it was.
+fn steps(mut w: vector, dt: f64, n: u64) -> bool {
+    if gpusolve.gone() { return false }
+    ok = attempt(mut w, dt, n)
+    if ok.ok { return true }
+    return gpusolve.leave("the liquid", ok.error)
+}
+
+fn attempt(mut w: vector, dt: f64, n: u64) -> Result {
+    m = array(memory)
+    s = stringVector()
+    begin(mut m, w)?
+    for i in 0..n {
+        ready = i > 0 || w[liquid.gridReady] != 0
+        substep(mut m, mut s, w, dt, i == 0, ready)?
+    }
+    return finish(mut m, mut s, mut w, dt, n)
+}
+
+fn need(slot: u64, words: u64) -> Result { return gpusolve.room(slot, words) }
+
+fn begin(mut m: u64[], w: vector) -> Result {
+    for a in 0..3 { m[nx + a] = w[liquid.cells + a] }
+    n = m[nx] * m[ny] * m[nz]
+    faces = 0
+    for a in 0..3 { faces = faces + w[liquid.faceCount + a] }
+    if w.len >= 0x80000000 { return failure("the world has too many words") }
+    m[cellCount] = n
+    m[faceSum] = faces
+    m[count] = w[liquid.count]
+    m[state] = w[liquid.state]
+    m[particlesAt] = w[liquid.particlesAt]
+    m[lastPressure] = liquid.most(w[liquid.pressureUsed], 8)
+    m[lastViscosity] = liquid.most(w[liquid.viscosityUsed], 1)
+    for s in 0..w[liquid.solids] {
+        if w[liquid.solidWord(s, w) + liquid.solidShape] == u64(liquid.Shape.Cup) { m[cups] = 1 }
+    }
+    particles(m, m[count])?
+    need(CELLS, 1)?
+    for i in 0..4 { need(CARRIED + i, faces)? }
+    need(NEXT, n + 1)?
+    need(D, n)?
+    need(FROZEN, n)?
+    need(TODO, 2 * faces)?
+    need(CHANGE, 2 * faces)?
+    need(COUNTS, n + 2)?
+    need(SEEDS, n + 2)?
+    need(S1, n)?
+    need(S2, n)?
+    need(THREE, 3 * faces)?
+    need(KAPPA, n)?
+    // What the last step left, and what the caller may have changed.
+    gpusolve.loadAll(W, w, 0, 0, liquid.gridHead)?
+    if w[liquid.gridReady] != 0 {
+        gpusolve.loadAll(W, w, w[liquid.levelAt], w[liquid.levelAt], n)?
+        for a in 0..3 { gpusolve.loadAll(W, w, w[liquid.faceAt + a], w[liquid.faceAt + a], w[liquid.faceCount + a])? }
+    }
+    return gpusolve.loadAll(W, w, w[liquid.solidsAt], w[liquid.solidsAt], m[particlesAt] - w[liquid.solidsAt] + m[count] * liquid.particleWords)
+}
+
+// Buffers for this many particles.
+fn particles(m: u64[], many: u64) -> Result {
+    n = m[cellCount]
+    // Some more, so that a few new ones do not move everything.
+    room = many + many / 4 + 4096
+    need(W, m[particlesAt] + room * liquid.particleWords)?
+    need(LIST, n + 2 + 4 * room)?
+    need(CELLS, room)?
+    need(SORTED, room * liquid.particleWords)?
+    need(TEMP, room * liquid.particleWords)?
+    need(FLAGS, room + 1)?
+    need(PAIRS, room + 1)?
+    need(JOINS, room + 1)?
+    sums = liquid.most(m[faceSum], room)
+    need(SUMS, 3 * sums)?
+    return need(gpusolve.scratch, gpusolve.scratchFor(sums))
+}
+
+fn bound() -> string {
+    return ": w=0 list=1 cells=2 next=3 sorted=4 d=9 frozen=10 todo=11 change=12 sums_=13 flags=14 kappa=20 a=21 sys=24 springs=31 pull=32"
+}
+
+fn begins(mut s: stringVector) {
+    if s.len == 0 { push(mut s, bound()) }
+}
+
+fn run(mut s: stringVector) -> Result { return gpusolve.run("liquid", mut s) }
+
+// A kernel with one thread for each cell.
+fn cells(m: u64[], kernel: string) -> string { return kernel + " " + text(m[cellCount]) }
+
+fn faces(w: vector, axis: u64, kernel: string) -> string {
+    return kernel + " " + text(w[liquid.faceCount + axis]) + " axis=" + text(axis)
+}
+
+// ---- One substep ----
+
+fn substep(mut m: u64[], mut s: stringVector, w: vector, dt: f64, first: bool, ready: bool) -> Result {
+    begins(mut s)
+    if first { solids(mut s, m, w) }
+    carried = ready && at(w, liquid.band) > 0.0
+    toGrid(mut s, m, w, dt, carried)
+    surface(mut s, m, w, carried)
+    forces(mut s, m, w, dt)
+    if liquidviscosity.active(w) && dt > 0.0 { viscosity(mut m, mut s, w, dt)? }
+    if w[liquid.implicitTension] != 0 && at(w, liquid.surfaceTension) > 0.0 && dt > 0.0 { tension(m, mut s, w, dt)? }
+    pressure(mut m, mut s, w, dt)?
+    if w[liquid.solids] > 0 { impulses(mut s, w, dt) }
+    extend(mut s, w)
+    carry(mut m, mut s, w, dt)?
+    if w[liquid.sheets] != 0 { preserve(mut m, mut s, w)? }
+    maintain(mut m, mut s, w)?
+    return success("")
+}
+
+// The solids stay where they are for the whole step, so once is enough.
+fn solids(mut s: stringVector, m: u64[], w: vector) {
+    nodes = (m[nx] + 1) * (m[ny] + 1) * (m[nz] + 1)
+    if w[liquid.solids] == 0 {
+        for i in 0..2 {
+            many = m[cellCount]
+            to = w[liquid.solidAt]
+            if i == 0 {
+                many = nodes
+                to = w[liquid.nodeAt]
+            }
+            push(mut s, "fillReal " + text(many) + " to=0 at=" + text(to) + " value=" + text(w[liquid.farValue]))
+        }
+    } else {
+        push(mut s, "solidNodes " + text(nodes))
+        push(mut s, cells(m, "solidCells"))
+    }
+    for axis in 0..3 { push(mut s, faces(w, axis, "solidFaces")) }
+}
+
+// Sort the particles into their cells.
+fn bins(mut s: stringVector, m: u64[]) {
+    n = m[cellCount]
+    gpusolve.fill(mut s, LIST, 0, n + 2, 0)
+    push(mut s, "binCount " + text(m[count]))
+    gpusolve.scan(mut s, LIST, 0, n)
+    gpusolve.copy(mut s, LIST, 0, NEXT, 0, n)
+    push(mut s, "binPlace " + text(m[count]) + " n=" + text(n))
+    push(mut s, cells(m, "binSort") + " n=" + text(n))
+    push(mut s, "binCopy " + text(m[count]) + " n=" + text(n) + " many=" + text(m[count]))
+}
+
+fn toGrid(mut s: stringVector, m: u64[], w: vector, dt: f64, carried: bool) {
+    if carried {
+        push(mut s, cells(m, "advect") + " out=" + text(CARRIED) + " from=" + text(w[liquid.levelAt]) + " axis=3 dt=" + real(dt))
+        for axis in 0..3 { push(mut s, faces(w, axis, "advect") + " out=" + text(CARRIED + 1 + axis) + " from=" + text(w[liquid.faceAt + axis]) + " dt=" + real(dt)) }
+    }
+    bins(mut s, m)
+    carries = 0
+    if carried { carries = 1 }
+    for axis in 0..3 {
+        push(mut s, faces(w, axis, "spread"))
+        push(mut s, faces(w, axis, "average") + " carried=" + text(CARRIED + 1 + axis) + " carries=" + text(carries))
+    }
+}
+
+fn surface(mut s: stringVector, m: u64[], w: vector, carried: bool) {
+    push(mut s, cells(m, "surface") + " cups=" + text(m[cups]))
+    if carried { push(mut s, cells(m, "levelCarried") + " carried=" + text(CARRIED)) }
+    if w[liquid.solids] > 0 {
+        gpusolve.copy(mut s, W, w[liquid.levelAt], S1, 0, m[cellCount])
+        push(mut s, cells(m, "soak") + " before=" + text(S1))
+    }
+    push(mut s, "fill " + text(m[cellCount]) + " to=" + text(FROZEN) + " at=0 value=0")
+    push(mut s, cells(m, "distanceEdge"))
+    // A sweep of one color reaches one cell further. The distances end at `farValue`, and
+    // three times as many cells lie on the longest way there along the axes.
+    far = u64(num.ceil(at(w, liquid.farValue) * at(w, liquid.inverseCell)))
+    for i in 0..2 * far + 4 { push(mut s, cells(m, "sweep") + " color=" + text(i & 1)) }
+    push(mut s, cells(m, "distanceEnd"))
+}
+
+fn forces(mut s: stringVector, m: u64[], w: vector, dt: f64) {
+    for axis in 0..3 { push(mut s, faces(w, axis, "remember")) }
+    for axis in 0..3 {
+        if at(w, liquid.gravity + axis) * dt != 0.0 { push(mut s, faces(w, axis, "pull") + " dt=" + real(dt)) }
+    }
+    if at(w, liquid.adhesion) > 0.0 && dt > 0.0 {
+        gpusolve.fill(mut s, THREE, 0, 3 * m[cellCount], 0)
+        push(mut s, cells(m, "adhereField") + " push3=" + text(THREE))
+        for axis in 0..3 { push(mut s, faces(w, axis, "adhereFaces") + " push3=" + text(THREE) + " dt=" + real(dt)) }
+    }
+}
+
+// ---- Conjugate gradients ----
+
+fn cgBegin(mut s: stringVector) {
+    gpusolve.hold(mut s, done, 0)
+    gpusolve.hold(mut s, rounds, 0)
+    gpusolve.hold(mut s, beta, 0)
+}
+
+// Run rounds until the goal is reached. `one` holds the steps of a round, and the steps
+// in `s` before it stand for the start. Return how many there were. The CPU first looks
+// after `guess` rounds, which are as many as the last time.
+fn cgRun(mut s: stringVector, one: string, guess: u64, most: u64) -> Result<u64> {
+    h = array(heldWords)
+    ran = 0
+    now = gpusolve.least(liquid.most(guess, 1), most)
+    while true {
+        push(mut s, "? " + text(done))
+        for i in 0..now { push(mut s, one) }
+        push(mut s, "?")
+        run(mut s)?
+        gpusolve.held(mut h)?
+        ran = ran + now
+        if h[done] == 2 { return failure("the solver for a system of equations broke down") }
+        if h[done] == 1 || ran >= most { return success(h[rounds]) }
+        now = gpusolve.least(3, most - ran)
+        begins(mut s)
+    }
+    return success(ran)
+}
+
+// ---- Viscosity ----
+
+fn viscosity(mut m: u64[], mut s: stringVector, w: vector, dt: f64) -> Result {
+    n = m[cellCount]
+    grip = at(w, liquid.wallGrip)
+    unknowns = m[faceSum]
+    need(FILL, n)?
+    need(MU, n)?
+    need(SYS, liquidsystem.head + liquidsystem.blocks * (unknowns + 1))?
+    for a in 0..3 { need(CODES + a, 2 * w[liquid.faceCount + a])? }
+    springs = 3 * n + (m[nx] + 1) * (m[ny] + 1) * m[nz] + (m[nx] + 1) * (m[nz] + 1) * m[ny] + (m[ny] + 1) * (m[nz] + 1) * m[nx]
+    need(SPRINGS, 4 * springs)?
+    need(PULL, springs)?
+    push(mut s, cells(m, "wetShare") + " fill=" + text(FILL))
+    if w[liquid.flowModel] == u64(liquid.Flow.Newtonian) {
+        push(mut s, cells(m, "viscosityEven") + " o=0 out=" + text(MU))
+    } else {
+        gpusolve.fill(mut s, MU, 0, n, 0)
+        push(mut s, cells(m, "viscosityCells") + " o=0 fill=" + text(FILL) + " out=" + text(MU) + " grip=" + real(grip))
+    }
+    systemOf(mut s, unknowns)
+    base = 0
+    for a in 0..3 {
+        gpusolve.fill(mut s, CODES + a, 0, 2 * w[liquid.faceCount + a], 0)
+        push(mut s, faces(w, a, "faceKinds") + " fill=" + text(FILL) + " out=" + text(CODES + a) + " base=" + text(base))
+        base = base + w[liquid.faceCount + a]
+    }
+    gpusolve.fill(mut s, SPRINGS, 0, 4 * springs, 0)
+    three = " fill=" + text(FILL) + " mu=" + text(MU)
+    push(mut s, cells(m, "cellSprings") + three + " u=" + text(CODES) + " v=" + text(CODES + 1) + " s=" + text(CODES + 2) + " pairs=" + text(SPRINGS) + " dt=" + real(dt))
+    h = at(w, liquid.cellSize)
+    o = array(liquid.optionWords)
+    for i in 0..liquid.optionWords { o[i] = w[i] }
+    numbers = " alpha=" + real(dt / (at(w, liquid.density) * h * h)) + " grip=" + real(grip) + " other=" + real(liquidviscosity.viscosityOf(o, 0.0))
+    from = 3 * n
+    for i in 0..3 {
+        a = i / 2
+        b = 1 + (i + 1) / 2
+        p = liquidviscosity.planeOf(w, a, b)
+        need(PLANES + i, p.len)?
+        gpusolve.load(PLANES + i, p, 0, 0, p.len)?
+        edges = (p[liquidviscosity.sizeA] + 1) * (p[liquidviscosity.sizeB] + 1) * p[liquidviscosity.sizeS]
+        push(mut s, "edgeSprings " + text(edges) + " p=" + text(PLANES + i) + " first=" + text(CODES + a) + " second=" + text(CODES + b) + three + numbers + " from=" + text(from))
+        from = from + edges
+    }
+    push(mut s, "springRows " + text(unknowns))
+    pulls = "springPull " + text(springs) + " x="
+    sums = "springSum " + text(unknowns) + " x="
+    push(mut s, pulls + text(liquidsystem.answer))
+    push(mut s, sums + text(liquidsystem.answer))
+    springStart(mut s, unknowns, at(w, liquid.viscosityTolerance))
+    one = stringVector()
+    push(mut one, pulls + text(liquidsystem.search))
+    push(mut one, sums + text(liquidsystem.search))
+    springRound(mut one, unknowns)
+    used = cgRun(mut s, joinText(one, "\n"), m[lastViscosity], w[liquid.viscosityRounds])?
+    m[lastViscosity] = used
+    m[viscosityUsed] = liquid.most(m[viscosityUsed], used)
+    begins(mut s)
+    for a in 0..3 { push(mut s, faces(w, a, "faceSpeeds") + " codes=" + text(CODES + a)) }
+    return success("")
+}
+
+fn systemOf(mut s: stringVector, unknowns: u64) {
+    gpusolve.fill(mut s, SYS, 0, liquidsystem.head + liquidsystem.blocks * (unknowns + 1), 0)
+    gpusolve.fill(mut s, SYS, liquidsystem.room, 1, unknowns)
+}
+
+fn springStart(mut s: stringVector, unknowns: u64, tolerance: f64) {
+    cgBegin(mut s)
+    push(mut s, "springFirst " + text(unknowns) + " lane=" + text(unknowns))
+    gpusolve.fold(mut s, "foldMax", SUMS, 0, unknowns, product)
+    gpusolve.fold(mut s, "foldMax", SUMS, unknowns, unknowns, worst)
+    gpusolve.fold(mut s, "foldSum", SUMS, 2 * unknowns, unknowns, following)
+    push(mut s, "springGoal 1 tolerance=" + real(tolerance))
+    push(mut s, "cgFirst 1")
+}
+
+// The end of a round, once the product of the matrix lies in the block `image`.
+fn springRound(mut s: stringVector, unknowns: u64) {
+    place = array(liquidsystem.blocks)
+    for b in 0..liquidsystem.blocks { place[b] = liquidsystem.head + b * (unknowns + 1) }
+    gpusolve.fold(mut s, "foldSum", SUMS, 0, unknowns, product)
+    push(mut s, "cgLength 1")
+    push(mut s, "cgStep " + text(unknowns) + " a=" + text(SYS) + " x=" + text(place[liquidsystem.answer]) + " r=" + text(place[liquidsystem.residual]) + " p=" + text(place[liquidsystem.search]) + " q=" + text(place[liquidsystem.image]))
+    gpusolve.fold(mut s, "foldMax", SUMS, 0, unknowns, worst)
+    push(mut s, "cgCheck 1")
+    push(mut s, "springNext " + text(unknowns))
+    gpusolve.fold(mut s, "foldSum", SUMS, 0, unknowns, following)
+    push(mut s, "cgBeta 1")
+    push(mut s, "cgTurn " + text(unknowns) + " a=" + text(SYS) + " p=" + text(place[liquidsystem.search]) + " z=" + text(place[liquidsystem.inverse]))
+}
+
+// ---- Surface tension ----
+
+// The curvature with the contact angle at walls, as liquidtension.curvature has it. It
+// needs S1, S2 and THREE, and leaves the smooth level in S1.
+fn angled(mut s: stringVector, m: u64[], w: vector) {
+    n = m[cellCount]
+    shift = liquidtension.shiftOf(w)
+    gpusolve.copy(mut s, W, w[liquid.levelAt], S1, 0, n)
+    if shift != 0.0 && w[liquid.solids] > 0 { push(mut s, cells(m, "tensionDry") + " s=" + text(S1) + " shift=" + real(shift)) }
+    push(mut s, cells(m, "tensionSmooth") + " s=" + text(S1) + " t=" + text(S2) + " shift=" + real(shift))
+    push(mut s, cells(m, "tensionSmooth") + " s=" + text(S2) + " t=" + text(S1) + " shift=" + real(shift))
+    gpusolve.fill(mut s, THREE, 0, 3 * n, 0)
+    push(mut s, cells(m, "tensionNormals") + " s=" + text(S1) + " out=" + text(THREE))
+    gpusolve.fill(mut s, KAPPA, 0, n, 0)
+    push(mut s, cells(m, "tensionCurve") + " m=" + text(THREE) + " out=" + text(KAPPA))
+}
+
+// liquidtension.apply.
+fn tension(m: u64[], mut s: stringVector, w: vector, dt: f64) -> Result {
+    angled(mut s, m, w)
+    for axis in 0..3 {
+        n = w[liquid.faceCount + axis]
+        need(CODES, n)?
+        need(SPIKE, n)?
+        need(FRESH, 3 * n)?
+        need(SYS, liquidsystem.head + liquidsystem.blocks * (n + 1))?
+        need(SPRINGS, 12 * n)?
+        systemOf(mut s, n)
+        gpusolve.fill(mut s, CODES, 0, n, 0)
+        gpusolve.fill(mut s, SPIKE, 0, n, 0)
+        gpusolve.fill(mut s, SPRINGS, 0, 12 * n, 0)
+        lists = " codes=" + text(CODES) + " spike=" + text(SPIKE) + " norm=" + text(FRESH) + " dt=" + real(dt)
+        push(mut s, faces(w, axis, "linkFaces") + lists + " s=" + text(S1) + " m=" + text(THREE))
+        push(mut s, faces(w, axis, "linkSprings") + lists + " pairs=" + text(SPRINGS))
+        sx = m[nx]
+        sy = m[ny]
+        if axis == 0 { sx = sx + 1 }
+        if axis == 1 { sy = sy + 1 }
+        box = " sx=" + text(sx) + " sy=" + text(sy)
+        push(mut s, "linkRows " + text(n) + box)
+        push(mut s, "linkSum " + text(n) + box + " x=" + text(liquidsystem.answer))
+        springStart(mut s, n, num.max(at(w, liquid.viscosityTolerance), 1.0e-7))
+        one = stringVector()
+        push(mut one, "linkSum " + text(n) + box + " x=" + text(liquidsystem.search))
+        springRound(mut one, n)
+        used = cgRun(mut s, joinText(one, "\n"), 6, liquid.most(w[liquid.viscosityRounds], 100))?
+        begins(mut s)
+        push(mut s, faces(w, axis, "linkSpeeds") + " codes=" + text(CODES))
+    }
+    return success("")
+}
+
+// ---- Pressure ----
+
+// A box of the multigrid: where its first diagonal is, the words of a block, its cells.
+const levelWords = 5
+
+fn hierarchy(m: u64[]) -> u64[] {
+    out = array(levelWords * 24)
+    x = m[nx]
+    y = m[ny]
+    z = m[nz]
+    from = liquidpressure.systemHead
+    n = 0
+    while true {
+        o = 1 + n * levelWords
+        out[o] = from + x * y
+        out[o + 1] = x * y * (z + 2)
+        out[o + 2] = x
+        out[o + 3] = y
+        out[o + 4] = z
+        blocks = 6
+        if n == 0 { blocks = liquidpressure.forwardQ + 1 }
+        from = from + blocks * out[o + 1]
+        n = n + 1
+        if x <= 4 && y <= 4 && z <= 4 {
+            out[0] = n
+            out[levelWords * 24 - 1] = from
+            return move out
+        }
+        x = (x + 1) / 2
+        y = (y + 1) / 2
+        z = (z + 1) / 2
+    }
+    return move out
+}
+
+fn boxOf(l: u64[], i: u64) -> string {
+    o = 1 + i * levelWords
+    return " at=" + text(l[o]) + " size=" + text(l[o + 1]) + " nx=" + text(l[o + 2]) + " ny=" + text(l[o + 3])
+}
+
+fn deepOf(l: u64[], i: u64) -> string {
+    return boxOf(l, i) + " nz=" + text(l[1 + i * levelWords + 4])
+}
+
+fn below(l: u64[], i: u64) -> string {
+    o = 1 + (i + 1) * levelWords
+    return " coarse=" + text(l[o]) + " coarseSize=" + text(l[o + 1])
+}
+
+fn sizeOf(l: u64[], i: u64) -> u64 {
+    o = 1 + i * levelWords
+    return l[o + 2] * l[o + 3] * l[o + 4]
+}
+
+fn half(l: u64[], i: u64, r: u64, x: u64, color: u64) -> string {
+    o = 1 + i * levelWords
+    return "mgSweep " + text((l[o + 2] + 1) / 2 * l[o + 3] * l[o + 4]) + deepOf(l, i) + " r=" + text(r) + " x=" + text(x) + " color=" + text(color)
+}
+
+// Improve an answer of zero for the right side in block r with one V-cycle.
+fn cycle(mut s: stringVector, l: u64[], i: u64, r: u64, x: u64) {
+    if i + 1 == l[0] && i > 0 {
+        push(mut s, "mgBottom 1" + deepOf(l, i) + " sweeps=6")
+    } else {
+        ends = " r=" + text(r) + " x=" + text(x)
+        push(mut s, "mgStart " + text(sizeOf(l, i)) + boxOf(l, i) + ends)
+        for n in 0..3 { push(mut s, half(l, i, r, x, 1 - n % 2)) }
+        if i + 1 < l[0] {
+            push(mut s, "mgDown " + text(sizeOf(l, i + 1)) + deepOf(l, i) + ends + below(l, i))
+            cycle(mut s, l, i + 1, 4, 5)
+            push(mut s, "mgUp " + text(sizeOf(l, i)) + boxOf(l, i) + " x=" + text(x) + below(l, i) + " more=" + real(stiffer))
+        }
+        for n in 0..4 { push(mut s, half(l, i, r, x, 1 - n % 2)) }
+    }
+}
+
+fn pressure(mut m: u64[], mut s: stringVector, w: vector, dt: f64) -> Result {
+    n = m[cellCount]
+    h = at(w, liquid.cellSize)
+    rho = at(w, liquid.density)
+    pull = 0.0
+    if at(w, liquid.surfaceTension) > 0.0 && w[liquid.implicitTension] == 0 {
+        pull = dt / (rho * h) * num.min(at(w, liquid.surfaceTension), 0.5 * rho * h * h * h / (num.tau() * dt * dt))
+        if liquidtension.angled(w) {
+            angled(mut s, m, w)
+        } else {
+            gpusolve.copy(mut s, W, w[liquid.levelAt], S1, 0, n)
+            push(mut s, cells(m, "curveSmooth") + " s=" + text(S1) + " t=" + text(S2))
+            push(mut s, cells(m, "curveSmooth") + " s=" + text(S2) + " t=" + text(S1))
+            gpusolve.fill(mut s, KAPPA, 0, n, 0)
+            push(mut s, cells(m, "curve") + " s=" + text(S1) + " out=" + text(KAPPA))
+        }
+    }
+    l = hierarchy(m)
+    words = l[levelWords * 24 - 1]
+    need(A, words)?
+    size = l[2]
+    gpusolve.fill(mut s, A, 0, words, 0)
+    for a in 0..3 { gpusolve.fill(mut s, A, a, 1, m[nx + a]) }
+    gpusolve.fill(mut s, A, liquidpressure.blockSize, 1, size)
+    push(mut s, cells(m, "pressureSystem") + " dt=" + real(dt))
+    gpusolve.fold(mut s, "foldCount", SUMS, 0, n, openAir)
+    gpusolve.fold(mut s, "foldCount", SUMS, n, n, total)
+    gpusolve.fold(mut s, "foldSum", SUMS, 2 * n, n, sum)
+    cgBegin(mut s)
+    push(mut s, "flowMean 1 total=" + text(total) + " openAir=" + text(openAir) + " sum=" + text(sum) + " mean=" + text(mean))
+    push(mut s, cells(m, "pressureMean") + " mean=" + text(mean))
+    for i in 1..l[0] { push(mut s, "mgCoarsen " + text(sizeOf(l, i)) + deepOf(l, i - 1) + below(l, i - 1)) }
+    gpusolve.holdReal(mut s, goal, num.max(at(w, liquid.pressureTolerance) * h, 1.0e-14))
+    push(mut s, cells(m, "flowFirst") + " at=" + text(l[1]) + " size=" + text(size))
+    gpusolve.fold(mut s, "foldMax", SUMS, 0, n, worst)
+    push(mut s, "? " + text(done))
+    push(mut s, "cgCheck 1")
+    // The first direction, then the rounds.
+    place = array(liquidpressure.forwardQ + 1)
+    for b in 0..place.len { place[b] = l[1] + b * size }
+    better = stringVector()
+    cycle(mut better, l, 0, liquidpressure.residual, liquidpressure.helped)
+    push(mut better, cells(m, "cgProduct") + " x=" + text(place[liquidpressure.residual]) + " y=" + text(place[liquidpressure.helped]))
+    gpusolve.fold(mut better, "foldSum", SUMS, 0, n, following)
+    turn = cells(m, "cgTurn") + " p=" + text(place[liquidpressure.search]) + " z=" + text(place[liquidpressure.helped])
+    improve = joinText(better, "\n")
+    push(mut s, improve)
+    push(mut s, "cgFirst 1")
+    push(mut s, turn)
+    one = stringVector()
+    push(mut one, cells(m, "mgProduct") + deepOf(l, 0) + " p=" + text(liquidpressure.search) + " q=" + text(liquidpressure.forwardQ))
+    gpusolve.fold(mut one, "foldSum", SUMS, 0, n, product)
+    push(mut one, "cgLength 1")
+    push(mut one, cells(m, "cgStep") + " x=" + text(place[liquidpressure.answer]) + " r=" + text(place[liquidpressure.residual]) + " p=" + text(place[liquidpressure.search]) + " q=" + text(place[liquidpressure.forwardQ]))
+    gpusolve.fold(mut one, "foldMax", SUMS, 0, n, worst)
+    push(mut one, "cgCheck 1")
+    push(mut one, improve)
+    push(mut one, "cgBeta 1")
+    push(mut one, turn)
+    used = cgRun(mut s, joinText(one, "\n"), m[lastPressure], w[liquid.pressureRounds])?
+    m[lastPressure] = used
+    m[pressureUsed] = liquid.most(m[pressureUsed], used)
+    begins(mut s)
+    gpusolve.fill(mut s, W, w[liquid.pressureAt], n, 0)
+    push(mut s, cells(m, "pressureWrite") + " dt=" + real(dt))
+    g = array(heldWords)
+    gpusolve.held(mut g)?
+    if g[total] > 0 {
+        for axis in 0..3 { push(mut s, faces(w, axis, "pressurePush") + " pull=" + real(pull)) }
+        push(mut s, cells(m, "divergence"))
+        gpusolve.fold(mut s, "foldMax", SUMS, 0, n, left)
+    } else {
+        gpusolve.hold(mut s, left, 0)
+    }
+    return success("")
+}
+
+// ---- After the pressure ----
+
+fn impulses(mut s: stringVector, w: vector, dt: f64) {
+    for axis in 0..3 {
+        blocks = gpusolve.blocksOf(w[liquid.faceCount + axis])
+        push(mut s, "impulseParts " + text(blocks * w[liquid.solids]) + " axis=" + text(axis) + " blocks=" + text(blocks) + " dt=" + real(dt))
+        push(mut s, "impulseSum " + text(6 * w[liquid.solids]) + " blocks=" + text(blocks))
+    }
+}
+
+fn extend(mut s: stringVector, w: vector) {
+    for axis in 0..3 {
+        n = w[liquid.faceCount + axis]
+        valid = w[liquid.faceAt + axis] + n * liquid.faceValid
+        size = array(3)
+        for a in 0..3 { size[a] = w[liquid.cells + a] }
+        size[axis] = size[axis] + 1
+        box = " sx=" + text(size[0]) + " sy=" + text(size[1]) + " sz=" + text(size[2])
+        if w[liquid.affine] != 0 {
+            push(mut s, faces(w, axis, "extendChange"))
+            gpusolve.copy(mut s, W, valid, CHANGE, n, n)
+            reach(mut s, CHANGE, 0, n, n, box, 2)
+            push(mut s, faces(w, axis, "extendKeep"))
+        }
+        reach(mut s, W, w[liquid.faceAt + axis], valid, n, box, w[liquid.layers])
+        push(mut s, faces(w, axis, "extendSolid"))
+    }
+}
+
+fn reach(mut s: stringVector, slot: u64, from: u64, mark: u64, n: u64, box: string, times: u64) {
+    where = " w=" + text(slot) + " at=" + text(from) + " mark=" + text(mark)
+    for i in 0..times {
+        push(mut s, "reachFind " + text(n) + where + box)
+        push(mut s, "reachWrite " + text(n) + where + " many=" + text(n))
+    }
+}
+
+// Move together the particles from number `first` on that FLAGS keeps. `many` are there now
+// and `stay` of them remain.
+fn pack(mut s: stringVector, m: u64[], first: u64, many: u64, stay: u64) {
+    gpusolve.scan(mut s, FLAGS, 0, many)
+    push(mut s, "compact " + text(many) + " to=" + text(TEMP) + " first=" + text(first))
+    gpusolve.copy(mut s, TEMP, 0, W, m[particlesAt] + first * liquid.particleWords, stay * liquid.particleWords)
+}
+
+fn recount(mut m: u64[], mut s: stringVector, many: u64) {
+    m[count] = many
+    gpusolve.fill(mut s, W, liquid.count, 1, many)
+}
+
+fn carry(mut m: u64[], mut s: stringVector, w: vector, dt: f64) -> Result {
+    push(mut s, "carry " + text(m[count]) + " sums_=" + text(FLAGS) + " dt=" + real(dt))
+    gpusolve.fold(mut s, "foldCount", FLAGS, 0, m[count], kept)
+    run(mut s)?
+    h = array(heldWords)
+    gpusolve.held(mut h)?
+    m[divergence] = floatBits(num.max(fromBits(m[divergence]), gpusolve.single(h[left])))
+    begins(mut s)
+    if h[kept] < m[count] {
+        pack(mut s, m, 0, m[count], h[kept])
+        recount(mut m, mut s, h[kept])
+    }
+    return success("")
+}
+
+// ---- Thin sheets ----
+
+const pairWords = 7
+
+fn near2(a: u64[], i: u64, b: u64[], j: u64) -> f64 {
+    x = fromBits(a[i]) - fromBits(b[j])
+    y = fromBits(a[i + 1]) - fromBits(b[j + 1])
+    z = fromBits(a[i + 2]) - fromBits(b[j + 2])
+    return x * x + y * y + z * z
+}
+
+// The mass of a particle: what the pairs before this one left, or what the GPU had.
+fn massOf(changed: wordMap, q: u64, word: u64) -> f64 {
+    now = changed[q + 1]
+    if now != 0 { return fromBits(now) }
+    return fromBits(word)
+}
+
+fn preserve(mut m: u64[], mut s: stringVector, w: vector) -> Result {
+    n = m[count]
+    if n < 2 { return success("") }
+    h = at(w, liquid.cellSize)
+    most = w[liquid.mostParticles]
+    split = num.max(at(w, liquid.splitAt), 0.3) * h
+    close = at(w, liquid.mergeAt) * h
+    bins(mut s, m)
+    gpusolve.fill(mut s, PAIRS, 0, n + 1, 0)
+    gpusolve.fill(mut s, JOINS, 0, n + 1, 0)
+    bridging = "bridgePairs " + text(n) + " counts=" + text(PAIRS) + " pairs=" + text(MADE) + " split=" + real(split)
+    joining = "joinPairs " + text(n) + " counts=" + text(JOINS) + " pairs=" + text(JOINED) + " close=" + real(close)
+    need(MADE, 1)?
+    need(JOINED, 1)?
+    if n < most { push(mut s, bridging + " fill=0") }
+    if close > 0.0 { push(mut s, joining + " fill=0") }
+    gpusolve.scan(mut s, PAIRS, 0, n)
+    gpusolve.scan(mut s, JOINS, 0, n)
+    run(mut s)?
+    one = array(1)
+    gpusolve.take(PAIRS, mut one, 0, n, 1, gpusolve.whole)?
+    bridges = one[0]
+    gpusolve.take(JOINS, mut one, 0, n, 1, gpusolve.whole)?
+    joins = one[0]
+    begins(mut s)
+    if bridges + joins == 0 { return success("") }
+    need(MADE, bridges * pairWords + 1)?
+    need(JOINED, joins * pairWords + 1)?
+    if bridges > 0 { push(mut s, bridging + " fill=1") }
+    if joins > 0 { push(mut s, joining + " fill=1") }
+    run(mut s)?
+    begins(mut s)
+    // What the CPU does pair by pair: a new particle keeps its distance to the others, no
+    // particle gets more than two, and each one joins another once at most.
+    changed = wordMap()
+    touched = vector()
+    fresh = vector()
+    if bridges > 0 {
+        b = pairsOf(MADE, bridges)
+        if b.len == 0 { return failure("the pairs of a sheet got lost") }
+        apart = 0.42 * split * 0.42 * split
+        last = n
+        own = 0
+        for i in 0..bridges {
+            e = i * pairWords
+            q = b[e]
+            other = b[e + 1]
+            if q != last {
+                last = q
+                own = 0
+            }
+            x = massOf(changed, q, b[e + 5])
+            y = massOf(changed, other, b[e + 6])
+            // liquidsheet.bridge looks at the first mass once, before its two bridges.
+            ok = own < 2 && n + fresh.len / 6 < most && y >= 0.25 && (own > 0 || x >= 0.25)
+            k = 0
+            while ok && k < fresh.len {
+                dx = fromBits(b[e + 2]) - fromBits(fresh[k + 3])
+                dy = fromBits(b[e + 3]) - fromBits(fresh[k + 4])
+                dz = fromBits(b[e + 4]) - fromBits(fresh[k + 5])
+                if dx * dx + dy * dy + dz * dz < apart { ok = false }
+                k = k + 6
+            }
+            if ok {
+                own = own + 1
+                push(mut fresh, q)
+                push(mut fresh, other)
+                push(mut fresh, floatBits(0.25 * (x + y)))
+                for a in 0..3 { push(mut fresh, b[e + 2 + a]) }
+                if changed[q + 1] == 0 { push(mut touched, q) }
+                if changed[other + 1] == 0 { push(mut touched, other) }
+                changed[q + 1] = floatBits(0.75 * x)
+                changed[other + 1] = floatBits(0.75 * y)
+            }
+        }
+    }
+    joined = vector()
+    if joins > 0 {
+        b = pairsOf(JOINED, joins)
+        if b.len == 0 { return failure("the pairs of a crowd got lost") }
+        gone = wordMap()
+        for i in 0..joins {
+            e = i * pairWords
+            q = b[e]
+            other = b[e + 1]
+            if gone[q + 1] == 0 && gone[other + 1] == 0 && massOf(changed, q, b[e + 5]) + massOf(changed, other, b[e + 6]) <= 2.5 {
+                push(mut joined, q)
+                push(mut joined, other)
+                // 1 is gone, 2 has taken one in.
+                gone[q + 1] = 2
+                gone[other + 1] = 1
+            }
+        }
+    }
+    many = fresh.len / 6
+    pairs = joined.len / 2
+    if many + pairs == 0 { return success("") }
+    // The orders for the GPU: new particles, new masses, pairs that become one.
+    orders = array(3 * many + 2 * touched.len + joined.len + 1)
+    for i in 0..many {
+        for a in 0..3 { orders[3 * i + a] = fresh[6 * i + a] }
+    }
+    for i in 0..touched.len {
+        orders[3 * many + 2 * i] = touched[i]
+        orders[3 * many + 2 * i + 1] = changed[touched[i] + 1]
+    }
+    for i in 0..joined.len { orders[3 * many + 2 * touched.len + i] = joined[i] }
+    particles(m, n + many)?
+    need(MADE, orders.len)?
+    need(FRESH, many * liquid.particleWords + 1)?
+    gpusolve.load(MADE, orders, 0, 0, orders.len)?
+    made = " made=" + text(MADE)
+    push(mut s, "bridgeMake " + text(many) + made + " fresh=" + text(FRESH))
+    push(mut s, "setMass " + text(touched.len) + made + " at=" + text(3 * many))
+    if pairs > 0 {
+        gpusolve.fill(mut s, FLAGS, 0, n, 1)
+        push(mut s, "joinMake " + text(pairs) + made + " at=" + text(3 * many + 2 * touched.len))
+        pack(mut s, m, 0, n, n - pairs)
+    }
+    gpusolve.copy(mut s, FRESH, 0, W, m[particlesAt] + (n - pairs) * liquid.particleWords, many * liquid.particleWords)
+    recount(mut m, mut s, n - pairs + many)
+    m[splits] = m[splits] + many
+    m[merges] = m[merges] + pairs
+    return success("")
+}
+
+// The list of pairs that a kernel left, or an empty one after a failure.
+fn pairsOf(slot: u64, many: u64) -> u64[] {
+    b = array(many * pairWords)
+    ok = gpusolve.take(slot, mut b, 0, 0, b.len, gpusolve.real)
+    if !ok.ok { return array(0) }
+    // The first two words of each are whole numbers.
+    n = array(many * pairWords)
+    ok = gpusolve.take(slot, mut n, 0, 0, n.len, gpusolve.whole)
+    if !ok.ok { return array(0) }
+    for i in 0..many {
+        b[i * pairWords] = n[i * pairWords]
+        b[i * pairWords + 1] = n[i * pairWords + 1]
+    }
+    return move b
+}
+
+// ---- The band of particles ----
+
+fn maintain(mut m: u64[], mut s: stringVector, w: vector) -> Result {
+    if !(at(w, liquid.band) * at(w, liquid.cellSize) > 0.0) && w[liquid.reseed] == 0 { return run(mut s) }
+    n = m[cellCount]
+    gpusolve.fill(mut s, COUNTS, 0, n, 0)
+    push(mut s, "keepCount " + text(m[count]) + " counts=" + text(COUNTS))
+    gpusolve.fold(mut s, "foldCount", FLAGS, 0, m[count], kept)
+    push(mut s, "release 1 to=0 at=" + text(liquid.count) + " place=" + text(kept))
+    push(mut s, cells(m, "seedsWanted") + " counts=" + text(COUNTS) + " sums_=" + text(SEEDS))
+    gpusolve.fold(mut s, "foldCount", SEEDS, 0, n, added)
+    gpusolve.scan(mut s, SEEDS, 0, n)
+    run(mut s)?
+    h = array(heldWords)
+    gpusolve.held(mut h)?
+    begins(mut s)
+    stay = h[kept]
+    if m[count] == 0 { stay = 0 }
+    m[pruned] = m[pruned] + m[count] - stay
+    if stay < m[count] { pack(mut s, m, 0, m[count], stay) }
+    many = h[added]
+    recount(mut m, mut s, stay)
+    if many > 0 {
+        particles(m, stay + many)?
+        seeds = "seed " + text(many) + " starts=" + text(SEEDS) + " first=" + text(stay)
+        push(mut s, seeds + " stateLow=" + text(m[state] & 0xFFFFFFFF) + " stateHigh=" + text(m[state] >> 32))
+        gpusolve.fold(mut s, "foldCount", FLAGS, 0, many, added)
+        run(mut s)?
+        gpusolve.held(mut h)?
+        begins(mut s)
+        room = w[liquid.mostParticles] - stay
+        good = h[added]
+        tries = many
+        if good >= room {
+            // The world is full, and the numbers end with the last particle that fits.
+            flags = array(many)
+            gpusolve.take(FLAGS, mut flags, 0, 0, many, gpusolve.whole)?
+            good = 0
+            tries = 0
+            while good < room {
+                good = good + flags[tries]
+                tries = tries + 1
+            }
+        }
+        if good < many { pack(mut s, m, stay, many, good) }
+        recount(mut m, mut s, stay + good)
+        m[seeded] = m[seeded] + good
+        m[state] = m[state] + 3 * tries * 0x9E3779B97F4A7C15
+    }
+    return success("")
+}
+
+// ---- The end of a step ----
+
+// Measure the world and bring everything back.
+fn finish(mut m: u64[], mut s: stringVector, mut w: vector, dt: f64, steps: u64) -> Result {
+    n = m[cellCount]
+    begins(mut s)
+    push(mut s, cells(m, "measure"))
+    gpusolve.fold(mut s, "foldCount", SUMS, 0, n, total)
+    gpusolve.fold(mut s, "foldSum", SUMS, n, n, sum)
+    push(mut s, "fastest " + text(m[count]))
+    gpusolve.fold(mut s, "foldMax", SUMS, 0, m[count], left)
+    run(mut s)?
+    h = array(heldWords)
+    gpusolve.held(mut h)?
+    // A failure from here on would leave half a world, so everything comes first.
+    grids = gpusolve.takeAll(W, mut w, w[liquid.pressureAt], w[liquid.pressureAt], w[liquid.solidsAt] - w[liquid.pressureAt], gpusolve.real)
+    if !grids.ok { fail("--gpu: the liquid got lost: " + grids.error) }
+    for a in 0..3 {
+        f = w[liquid.faceCount + a]
+        p = w[liquid.faceAt + a]
+        some = gpusolve.takeAll(W, mut w, p, p, liquid.faceValid * f, gpusolve.real)
+        rest = gpusolve.takeAll(W, mut w, p + liquid.faceValid * f, p + liquid.faceValid * f, (liquid.faceBlocks - liquid.faceValid) * f, gpusolve.whole)
+        if !some.ok || !rest.ok { fail("--gpu: the liquid got lost") }
+    }
+    top = gpusolve.single(h[left])
+    for i in 0..w[liquid.solids] {
+        p = liquid.solidWord(i, w) + liquid.push3
+        some = gpusolve.takeAll(W, mut w, p, p, 6, gpusolve.real)
+        if !some.ok { fail("--gpu: the liquid got lost") }
+        v = liquid.read(w, liquid.solidWord(i, w) + liquid.solidMoving)
+        x = v.x * v.x + v.y * v.y + v.z * v.z
+        if x > top && x - x == 0.0 { top = x }
+    }
+    end = m[particlesAt] + m[count] * liquid.particleWords
+    while w.len < end { push(mut w, 0) }
+    all = gpusolve.takeAll(W, mut w, m[particlesAt], m[particlesAt], end - m[particlesAt], gpusolve.real)
+    if !all.ok { fail("--gpu: the liquid got lost: " + all.error) }
+    w[liquid.count] = m[count]
+    w[liquid.state] = m[state]
+    w[liquid.pressureUsed] = m[pressureUsed]
+    w[liquid.viscosityUsed] = m[viscosityUsed]
+    w[liquid.divergence] = m[divergence]
+    w[liquid.splits] = m[splits]
+    w[liquid.merges] = m[merges]
+    w[liquid.seeded] = m[seeded]
+    w[liquid.pruned] = m[pruned]
+    w[liquid.gridReady] = 1
+    for i in 0..steps { w[liquid.time] = floatBits(at(w, liquid.time) + dt) }
+    size = at(w, liquid.cellSize)
+    w[liquid.wetCells] = h[total]
+    w[liquid.volume] = floatBits(gpusolve.single(h[sum]) * size * size * size)
+    w[liquid.topSpeed] = floatBits(sqrt(top))
+    return success("")
+}

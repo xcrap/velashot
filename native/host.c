@@ -271,6 +271,15 @@ vx_buffer vx_ext_hostEnv(const char *name) {
     return (vx_buffer){data, n};
 }
 
+uint64_t vx_ext_hostPutEnv(const char *name, const char *value) { return setenv(name, value, 1) == 0; }
+
+// 0 for nothing, 1 for a folder and 2 for anything else.
+uint64_t vx_ext_hostKind(const char *path) {
+    struct stat s;
+    if (stat(path, &s)) return 0;
+    return S_ISDIR(s.st_mode) ? 1 : 2;
+}
+
 uint64_t vx_ext_hostProcess(void) { return (uint64_t)getpid(); }
 
 uint64_t vx_ext_hostNow(void) { return host_now(); }

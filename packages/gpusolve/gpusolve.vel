@@ -1,0 +1,205 @@
+// Runs the solvers of simulations on the Mac's GPU. native/mac/gpu_solve.m does it with
+// the kernels of native/mac/shaders/solve_*.metal, most of which solve.py makes from the
+// loops of the packages.
+//
+// The arrays of a solver live in numbered buffers, with a word of 32 bits for each of 64
+// here. A list of steps then runs on them in order:
+//
+//     s = stringVector()
+//     push(mut s, ": w=0 list=5")                  // Buffers for all kernels below.
+//     push(mut s, "spread 4096 axis=1")            // A kernel, its threads, its numbers.
+//     gpusolve.fold(mut s, "foldSum", 6, 0, 4096, 9)
+//     gpusolve.run("liquid", mut s)?
+//
+// A double goes into a step as its bits: "dt=" + text(floatBits(dt)). Registers are the
+// words of the last buffer. A kernel leaves a number there for the next one.
+//
+// `--gpu` chooses the GPU for simulations too, and the CPU stays the default. The packages
+// gpuliquid and so on drive one solver each, and their CPU packages call them.
+import gpu
+import host
+
+const registers = 63
+const scratch = 62   // For sums.
+
+// What words are that come back.
+const whole = 0
+const real = 1
+const signed = 2
+
+const block = 262144
+
+// Whether solvers should try the GPU. The pass of --render that only checks the frames
+// runs in forked processes, where there is no Metal.
+fn wanted() -> bool {
+    return gpu.chosen() && !host.recording() && !gone()
+}
+
+// Once a solver had to leave the GPU, none tries it again.
+fn gone() -> bool {
+    return host.hostSolveOff(0) != 0
+}
+
+// The CPU takes over for the rest of this run, with a line that says why.
+fn leave(what: string, why: string) -> bool {
+    host.hostSolveOff(1)
+    if gpu.first() { host.say("--gpu: " + what + " stays on the CPU: " + why) }
+    return false
+}
+
+// ---- Buffers ----
+
+fn room(slot: u64, words: u64) -> Result {
+    return host.hostSolveRoom(slot, words)
+}
+
+// Bring `count` words of a list into a buffer.
+fn load(slot: u64, words: u64[], from: u64, to: u64, count: u64) -> Result {
+    r = array(4)
+    r[0] = from
+    r[1] = to
+    r[2] = count
+    return host.hostSolveLoad(slot, words, r)
+}
+
+fn take(slot: u64, mut words: u64[], to: u64, from: u64, count: u64, kind: u64) -> Result {
+    r = array(4)
+    r[0] = to
+    r[1] = from
+    r[2] = count
+    r[3] = kind
+    return host.hostSolveTake(slot, mut words, r)
+}
+
+// The same for a vector, a block at a time.
+fn loadAll(slot: u64, words: vector, from: u64, to: u64, count: u64) -> Result {
+    part = array(least(block, count) + 1)
+    done = 0
+    while done < count {
+        n = least(block, count - done)
+        for i in 0..n { part[i] = words[from + done + i] }
+        load(slot, part, 0, to + done, n)?
+        done = done + n
+    }
+    return success("")
+}
+
+fn takeAll(slot: u64, mut words: vector, to: u64, from: u64, count: u64, kind: u64) -> Result {
+    part = array(least(block, count) + 1)
+    done = 0
+    while done < count {
+        n = least(block, count - done)
+        take(slot, mut part, 0, from + done, n, kind)?
+        for i in 0..n { words[to + done + i] = part[i] }
+        done = done + n
+    }
+    return success("")
+}
+
+// The first registers as whole numbers. `single` reads one as a float.
+fn held(mut words: u64[]) -> Result {
+    return take(registers, mut words, 0, 0, words.len, whole)
+}
+
+// The double of a float's 32 bits.
+fn single(word: u64) -> f64 {
+    e = (word >> 23) & 255
+    m = word & 0x7FFFFF
+    x = 0.0
+    if e == 255 {
+        x = fromBits(0x7FF0000000000000 | m << 29)
+    } else if e > 0 {
+        x = fromBits((e + 896) << 52 | m << 29)
+    }
+    if word >> 31 != 0 { return 0.0 - x }
+    return x
+}
+
+fn least(a: u64, b: u64) -> u64 {
+    if a < b { return a }
+    return b
+}
+
+// ---- Steps ----
+
+// Run the steps, wait for them and empty the list.
+fn run(library: string, mut s: stringVector) -> Result {
+    if s.len == 0 { return success("") }
+    all = joinText(s, "\n")
+    clear(mut s)
+    return host.hostSolveRun(library, all)
+}
+
+fn fill(mut s: stringVector, slot: u64, at: u64, many: u64, word: u64) {
+    push(mut s, "fill " + text(many) + " to=" + text(slot) + " at=" + text(at) + " value=" + text(word))
+}
+
+fn copy(mut s: stringVector, from: u64, fromAt: u64, to: u64, toAt: u64, many: u64) {
+    push(mut s, "copy " + text(many) + " from=" + text(from) + " fromAt=" + text(fromAt) + joinTo(to, toAt))
+}
+
+fn joinTo(to: u64, at: u64) -> string {
+    return " to=" + text(to) + " toAt=" + text(at)
+}
+
+fn hold(mut s: stringVector, place: u64, word: u64) {
+    push(mut s, "hold 1 place=" + text(place) + " value=" + text(word))
+}
+
+fn holdReal(mut s: stringVector, place: u64, x: f64) {
+    push(mut s, "holdReal 1 place=" + text(place) + " value=" + text(floatBits(x)))
+}
+
+fn blocksOf(n: u64) -> u64 {
+    return (n + 255) / 256
+}
+
+// How many words `fold` and `scan` need in the buffer `scratch`.
+fn scratchFor(many: u64) -> u64 {
+    return blocksOf(many) + blocksOf(blocksOf(many)) + 2 * 256
+}
+
+fn pass(kernel: string, slot: u64, at: u64, toAt: u64, many: u64) -> string {
+    return kernel + " " + text(blocksOf(many)) + " words=" + text(slot) + " at=" + text(at) + " many=" + text(many) + " sums=" + text(scratch) + " toAt=" + text(toAt)
+}
+
+// Bring `many` words down to one register. The kernel is foldSum, foldMax or foldCount.
+fn fold(mut s: stringVector, kernel: string, slot: u64, at: u64, many: u64, place: u64) {
+    if many == 0 { hold(mut s, place, 0) }
+    from = at
+    source = slot
+    to = 0
+    n = many
+    while n > 0 {
+        push(mut s, pass(kernel, source, from, to, n) + " place=" + text(place))
+        source = scratch
+        from = to
+        next = blocksOf(n)
+        to = to + next
+        if n <= 256 { next = 0 }
+        n = next
+    }
+}
+
+// Replace `many` words with the sums of those before them. The word behind them takes
+// the whole sum.
+fn scan(mut s: stringVector, slot: u64, at: u64, many: u64) {
+    if many == 0 {
+        fill(mut s, slot, at, 1, 0)
+    } else if many <= 256 {
+        push(mut s, "scanTop 1 words=" + text(slot) + " at=" + text(at) + " many=" + text(many))
+    } else {
+        // The block that every thread sums up, and one more word for the whole sum.
+        n = blocksOf(many)
+        push(mut s, pass("scanUp", slot, at, 0, many))
+        if n <= 256 {
+            push(mut s, "scanTop 1 words=" + text(scratch) + " at=0 many=" + text(n))
+        } else {
+            top = blocksOf(n)
+            push(mut s, pass("scanUp", scratch, 0, n + 1, n))
+            push(mut s, "scanTop 1 words=" + text(scratch) + " at=" + text(n + 1) + " many=" + text(top))
+            push(mut s, pass("scanDown", scratch, 0, n + 1, n))
+        }
+        push(mut s, pass("scanDown", slot, at, 0, many))
+    }
+}

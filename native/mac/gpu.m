@@ -2,8 +2,17 @@
 // bloodshot src/mac/metal_shared.m.
 #import "mac.h"
 #include <stdlib.h>
+#include <unistd.h>
+
+// Metal does not survive a fork: its compiler is gone and its queues hang or crash.
+static pid_t started;
+__attribute__((constructor)) static void remember(void) { started = getpid(); }
 
 id<MTLDevice> mac_device(NSString **why) {
+    if (getpid() != started) {
+        if (why) *why = @"a forked process cannot use the GPU";
+        return nil;
+    }
     static id<MTLDevice> device;
     static NSString *reason;
     static dispatch_once_t once;

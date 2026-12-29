@@ -521,7 +521,8 @@ class Translator:
         if kind == 'paren':
             return f'({self.text(key, env, e[1])})'
         if kind == 'un':
-            return f'{e[1]}{self.text(key, env, e[2], 10)}'
+            inner = self.text(key, env, e[2], 10)
+            return e[1] + (inner.rstrip('u') if e[1] == '-' and e[2][0] == 'num' else inner)
         if kind == 'bin':
             n = LEVEL[e[1]]
             a, b = self.text(key, env, e[2], n), self.text(key, env, e[3], n + 1)
@@ -912,13 +913,25 @@ HEAD = '// Made by translate.py from wide_core.metal and the packages below. Do 
 
 # What the shader comes from: this file, the hand-written part and these packages
 # without their comment lines.
-def stamp(root, here, names):
+def stamp(root, here, names, own=None):
     h = hashlib.sha256()
-    for path in [__file__, f'{here}/wide_core.metal'] + [f'{root}/{n}/{n}.vel' for n in names]:
+    for path in (own or [__file__, f'{here}/wide_core.metal']) + [f'{root}/{n}/{n}.vel' for n in names]:
         text = open(path, 'rb').read() if os.path.exists(path) else b'-'
         h.update(re.sub(rb'(?m)^\s*(//.*)?\n', b'', text) if path.endswith('.vel') else text)
         h.update(b'\0')
     return h.hexdigest()[:40]
+
+
+# Other builds may be reading: they see the old file or the new one. The half-written
+# one stays out of this folder, which they list.
+def replace(root, out, text):
+    build = os.path.join(root, '..', '.build')
+    os.makedirs(build, exist_ok=True)
+    half, name = tempfile.mkstemp(dir=build)
+    with open(half, 'w') as f:
+        f.write(text)
+    os.chmod(name, 0o644)
+    os.replace(name, out)
 
 
 def main():
@@ -949,17 +962,12 @@ def main():
         if line:
             text = text.replace(line[0], f'// from {stamp(root, here, line[2].split())}: {line[2]}', 1)
     if text != old:
-        # Other builds may be reading: they see the old file or the new one. The
-        # half-written one stays out of this folder, which they list.
-        build = os.path.join(root, '..', '.build')
-        os.makedirs(build, exist_ok=True)
-        half, name = tempfile.mkstemp(dir=build)
-        with open(half, 'w') as f:
-            f.write(text)
-        os.chmod(name, 0o644)
-        os.replace(name, out)
+        replace(root, out, text)
     return 0
 
 
 if __name__ == '__main__':
-    sys.exit(main())
+    # The solvers on the GPU come from packages in the same way.
+    import solve
+    first = main()
+    sys.exit(solve.main('--check' in sys.argv) or first)
