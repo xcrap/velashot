@@ -1,5 +1,6 @@
 """Plays the stream-plate add-on on a local socket of this test and checks what
 packages/medialive sends and what it makes of every answer. No other socket is opened."""
+import atexit
 import json
 import os
 import shutil
@@ -7,6 +8,7 @@ import socket
 import struct
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 
@@ -17,6 +19,11 @@ records = os.path.join(folder, "sessions")
 shutil.rmtree(folder, ignore_errors=True)
 os.makedirs(records)
 where = os.path.join(stage, "s")
+if len(os.fsencode(where)) > 103:
+    # No socket can have a longer path. This stage is in a deep folder.
+    own = tempfile.mkdtemp(prefix="plates-", dir="/tmp")
+    atexit.register(shutil.rmtree, own, True)
+    where = os.path.join(own, "s")
 
 
 def text(s):

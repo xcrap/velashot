@@ -1,5 +1,6 @@
 """Plays the stream-plate add-on for films that draw a live stream. The only socket is the
 one that this test makes."""
+import atexit
 import json
 import os
 import shutil
@@ -7,12 +8,18 @@ import socket
 import struct
 import subprocess
 import sys
+import tempfile
 import threading
 
 stage = os.path.abspath(sys.argv[1])
 run = os.path.join(stage, "run")
 folder = os.path.join(stage, "rt")
 where = os.path.join(stage, "s")
+if len(os.fsencode(where)) > 103:
+    # No socket can have a longer path. This stage is in a deep folder.
+    own = tempfile.mkdtemp(prefix="plates-", dir="/tmp")
+    atexit.register(shutil.rmtree, own, True)
+    where = os.path.join(own, "s")
 shutil.rmtree(folder, ignore_errors=True)
 os.makedirs(os.path.join(folder, "sessions"))
 if os.path.exists(where):
