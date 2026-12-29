@@ -19,6 +19,8 @@
 //
 // Doubles replace the half floats of upstream, so its scale for bright light
 // and its clamps are not here.
+import gpusolve
+import gpusteam
 import num
 import particlework
 import tracesmokebox
@@ -78,6 +80,14 @@ const HEAD = 224
 
 const DEEP = 6
 const CYCLES = 20
+// Bloodshot keeps the medium in floats of 16 bits, where up to 2^-25 becomes 0. So wisps that
+// are thinner are open air, and the light of the sky enters behind them. Its unit is the
+// meter's hundredth in an impact, and a thousand of them make one of ours.
+const LEAST = 0.0000000298023223876953125
+const IMPACT = 1000.0
+// How far light spreads at most, as in Bloodshot's ae_coupled_setup. Thin steam would have it
+// spread without end, and then rounding errors grow with every cycle.
+const FARTHEST = 65000.0
 const STRATA = 64
 const SKIES = 12
 const TURNS = 40
@@ -251,13 +261,19 @@ fn mix(mut p: u64[], open: u64[], close: u64[]) {
             sum = 0.0
             for k in 0..p[JETS] { if tracesmokejet.inside(e, k * tracesmokejet.POSE, q) { sum = sum + e[k * tracesmokejet.POSE + tracesmokejet.P_ABSORBS] } }
             at = p[MEDIUM_AT] + (t * n + i) * 4
-            p[at] = floatBits(all)
-            p[at + 1] = floatBits(wet)
+            p[at] = floatBits(kept(all, impact))
+            p[at + 1] = floatBits(kept(wet, impact))
             p[at + 2] = 0
             if solid { p[at + 2] = floatBits(1.0) }
-            p[at + 3] = floatBits(sum)
+            p[at + 3] = floatBits(kept(sum, impact))
         }
     }
+}
+
+// One number of the medium as Bloodshot has it: nothing if it is too small to be stored.
+fn kept(x: f64, impact: bool) -> f64 {
+    if impact && x <= LEAST * IMPACT || !impact && x <= LEAST { return 0.0 }
+    return x
 }
 
 fn wallAt(p: u64[], i: u64, k: u64) -> bool {
@@ -588,17 +604,34 @@ fn gather(p: u64[], at: u64[], iz: u64, mut out: u64[], to: u64) {
 // The part of the packets that have the number `lane` modulo BATCHES. Every
 // batch has its own sums, so that the result does not depend on the workers.
 fn batch(p: u64[], at: u64[], lane: u64, mut out: u64[], to: u64) {
-    n = p[CELLS]
+    e = tracesmokejet.poses(p, p[JETS_AT], p[JETS], f64(at[0]))
+    r = array(tracesmokebox.SCRATCH)
+    for i in 0..p[CELLS] * LANES { out[to + i] = 0 }
+    for i in 0..(p[PACKETS] + BATCHES - 1 - lane) / BATCHES { packet(p, e, at[0], lane + i * BATCHES, mut r, mut out, to) }
+}
+
+// How many packets the column of a packet gets.
+fn shareOf(p: u64[], id: u64) -> u64 {
+    return (p[PACKETS] + p[JETS] - 1 - id % p[JETS]) / p[JETS]
+}
+
+// Where a packet starts, and the light there.
+fn born(p: u64[], e: f64[], layer: u64, id: u64, mut r: u64[]) -> tracesmokejet.Spot {
+    tracesmokebox.begin(mut r, num.hash2(id, layer), 0x9ac)
+    u = num.min((f64(id / p[JETS]) + tracesmokebox.draw(mut r)) / f64(shareOf(p, id)), 1.0 - 1.0e-12)
+    v = tracesmokebox.draw(mut r)
+    return tracesmokejet.launch(e, id % p[JETS] * tracesmokejet.POSE, u, v, tracesmokebox.draw(mut r))
+}
+
+// One packet from its column until it leaves the steam.
+fn packet(p: u64[], e: f64[], layer: u64, id: u64, mut r: u64[], mut out: u64[], to: u64) {
     nx = p[NX]
     ny = p[NY]
     nz = p[NZ]
     fx = nx * 4
     fy = ny * 4
     fz = nz * 4
-    layer = at[0]
-    count = p[PACKETS]
     jets = p[JETS]
-    e = tracesmokejet.poses(p, p[JETS_AT], jets, f64(layer))
     low = vec.load(p, LOW)
     span = vec.load(p, SPAN)
     step = vec.load(p, STEP)
@@ -609,94 +642,83 @@ fn batch(p: u64[], at: u64[], lane: u64, mut out: u64[], to: u64) {
     walls = p[BLOCKED_AT]
     fine = p[FINE_AT] + layer * fx * fy * fz
     busy = p[BUSY_AT]
-    r = array(tracesmokebox.SCRATCH)
-    for i in 0..n * LANES { out[to + i] = 0 }
-    id = lane
-    while id < count {
-        tracesmokebox.begin(mut r, num.hash2(id, layer), 0x9ac)
-        jet = id % jets
-        share = (count + jets - 1 - jet) / jets
-        u = num.min((f64(id / jets) + tracesmokebox.draw(mut r)) / f64(share), 1.0 - 1.0e-12)
-        v = tracesmokebox.draw(mut r)
-        s = tracesmokejet.launch(e, jet * tracesmokejet.POSE, u, v, tracesmokebox.draw(mut r))
-        c = vec.mul(vec.V3(s.r, s.g, s.b), 4.0 * num.pi() / f64(share))
-        q = vec.V3(s.x, s.y, s.z)
-        mu = 2.0 * tracesmokebox.draw(mut r) - 1.0
-        d = tracesmokebox.bend(vec.V3(0.0, 1.0, 0.0), mu, num.tau() * tracesmokebox.draw(mut r))
-        enter = tracesmokebox.chord(q, d, low, vec.add(low, span), 1.0e300)
-        alive = enter.end > enter.start && c.x + c.y + c.z > 0.0
-        if alive && enter.start > 0.0 {
-            c = vec.mul(c, num.exp(0.0 - tracesmokejet.depth(e, jets, q, d, enter.start)))
-            q = tracesmokebox.along(q, d, enter.start)
-        }
-        order = 1
-        while alive && order <= p[LOOK + tracesmokebox.BOUNCES] {
-            u = num.clamp01((q.x - low.x) / span.x)
-            v = num.clamp01((q.y - low.y) / span.y)
-            w = num.clamp01((q.z - low.z) / span.z)
-            dx = d.x / span.x
-            dy = d.y / span.y
-            dz = d.z / span.z
-            end = leaves(u, v, w, dx, dy, dz)
-            if !(end > 0.0) { break }
-            cell = 0
-            chance = 0.0
-            moment = 0.0
-            flight = 0.0 - num.log(tracesmokebox.draw(mut r) + 0.00000002980232238769531)
-            t = 0.0
-            struck = false
-            while t < end && !struck {
-                h = num.min(end - t, ds)
-                x = num.clamp01(u + (t + 0.5 * h) * dx)
-                y = num.clamp01(v + (t + 0.5 * h) * dy)
-                z = num.clamp01(w + (t + 0.5 * h) * dz)
-                k = (small(u64(z * f64(nz)), nz) * ny + small(u64(y * f64(ny)), ny)) * nx + small(u64(x * f64(nx)), nx)
-                if walls != 0 { if fromBits(p[walls + (small(u64(z * f64(nz * 2)), nz * 2) * ny * 2 + small(u64(y * f64(ny * 2)), ny * 2)) * nx * 2 + small(u64(x * f64(nx * 2)), nx * 2)]) > 0.99 {
-                    end = t
-                    break
-                } }
-                if p[busy + k] == 0 { t = t + h } else {
-                    tau = h * tap(p, fine, fx, fy, fz, x * f64(fx) - 0.5, y * f64(fy) - 0.5, z * f64(fz) - 0.5)
-                    if order >= 2 && tau > 0.0 {
-                        if k != cell {
-                            score(p, e, jets, l, c, q, d, eye, chance, moment, mut out, to + cell * LANES)
-                            cell = k
-                            chance = 0.0
-                            moment = 0.0
-                        }
-                        pass = num.exp(0.0 - tau)
-                        part = 1.0 - pass
-                        middleOf = 0.5 - tau / 12.0
-                        if tau >= 0.05 { middleOf = 1.0 / tau - pass / part }
-                        // A sure share everywhere, and the rest where the packet
-                        // stops. Both have the same mean.
-                        blend = 1.0 / (1.0 + 4.0 * tau)
-                        chance = chance + blend * part
-                        moment = moment + blend * part * (t + h * middleOf)
-                        if flight < tau {
-                            chance = chance + 1.0 - blend
-                            moment = moment + (1.0 - blend) * (t + h * flight / tau)
-                        }
+    s = born(p, e, layer, id, mut r)
+    c = vec.mul(vec.V3(s.r, s.g, s.b), 4.0 * num.pi() / f64(shareOf(p, id)))
+    q = vec.V3(s.x, s.y, s.z)
+    mu = 2.0 * tracesmokebox.draw(mut r) - 1.0
+    d = tracesmokebox.bend(vec.V3(0.0, 1.0, 0.0), mu, num.tau() * tracesmokebox.draw(mut r))
+    enter = tracesmokebox.chord(q, d, low, vec.add(low, span), 1.0e300)
+    alive = enter.end > enter.start && c.x + c.y + c.z > 0.0
+    if alive && enter.start > 0.0 {
+        c = vec.mul(c, num.exp(0.0 - tracesmokejet.depth(e, jets, q, d, enter.start)))
+        q = tracesmokebox.along(q, d, enter.start)
+    }
+    order = 1
+    while alive && order <= p[LOOK + tracesmokebox.BOUNCES] {
+        u = num.clamp01((q.x - low.x) / span.x)
+        v = num.clamp01((q.y - low.y) / span.y)
+        w = num.clamp01((q.z - low.z) / span.z)
+        dx = d.x / span.x
+        dy = d.y / span.y
+        dz = d.z / span.z
+        end = leaves(u, v, w, dx, dy, dz)
+        if !(end > 0.0) { break }
+        cell = 0
+        chance = 0.0
+        moment = 0.0
+        flight = 0.0 - num.log(tracesmokebox.draw(mut r) + 0.00000002980232238769531)
+        t = 0.0
+        struck = false
+        while t < end && !struck {
+            h = num.min(end - t, ds)
+            x = num.clamp01(u + (t + 0.5 * h) * dx)
+            y = num.clamp01(v + (t + 0.5 * h) * dy)
+            z = num.clamp01(w + (t + 0.5 * h) * dz)
+            k = (small(u64(z * f64(nz)), nz) * ny + small(u64(y * f64(ny)), ny)) * nx + small(u64(x * f64(nx)), nx)
+            if walls != 0 { if fromBits(p[walls + (small(u64(z * f64(nz * 2)), nz * 2) * ny * 2 + small(u64(y * f64(ny * 2)), ny * 2)) * nx * 2 + small(u64(x * f64(nx * 2)), nx * 2)]) > 0.99 {
+                end = t
+                break
+            } }
+            if p[busy + k] == 0 { t = t + h } else {
+                tau = h * tap(p, fine, fx, fy, fz, x * f64(fx) - 0.5, y * f64(fy) - 0.5, z * f64(fz) - 0.5)
+                if order >= 2 && tau > 0.0 {
+                    if k != cell {
+                        score(p, e, jets, l, c, q, d, eye, chance, moment, mut out, to + cell * LANES)
+                        cell = k
+                        chance = 0.0
+                        moment = 0.0
                     }
+                    pass = num.exp(0.0 - tau)
+                    part = 1.0 - pass
+                    middleOf = 0.5 - tau / 12.0
+                    if tau >= 0.05 { middleOf = 1.0 / tau - pass / part }
+                    // A sure share everywhere, and the rest where the packet
+                    // stops. Both have the same mean.
+                    blend = 1.0 / (1.0 + 4.0 * tau)
+                    chance = chance + blend * part
+                    moment = moment + blend * part * (t + h * middleOf)
                     if flight < tau {
-                        t = t + h * flight / tau
-                        struck = true
-                    } else {
-                        t = t + h
-                        flight = flight - tau
+                        chance = chance + 1.0 - blend
+                        moment = moment + (1.0 - blend) * (t + h * flight / tau)
                     }
                 }
+                if flight < tau {
+                    t = t + h * flight / tau
+                    struck = true
+                } else {
+                    t = t + h
+                    flight = flight - tau
+                }
             }
-            score(p, e, jets, l, c, q, d, eye, chance, moment, mut out, to + cell * LANES)
-            if struck {
-                c = vec.mul(vec.scale(c, white), num.exp(0.0 - tracesmokejet.depth(e, jets, q, d, t)))
-                q = tracesmokebox.along(q, d, t)
-                d = tracesmokelobe.scatter(l, d, mut r)
-                alive = c.x + c.y + c.z > 0.0
-            } else { alive = false }
-            order = order + 1
         }
-        id = id + BATCHES
+        score(p, e, jets, l, c, q, d, eye, chance, moment, mut out, to + cell * LANES)
+        if struck {
+            c = vec.mul(vec.scale(c, white), num.exp(0.0 - tracesmokejet.depth(e, jets, q, d, t)))
+            q = tracesmokebox.along(q, d, t)
+            d = tracesmokelobe.scatter(l, d, mut r)
+            alive = c.x + c.y + c.z > 0.0
+        } else { alive = false }
+        order = order + 1
     }
 }
 
@@ -743,8 +765,15 @@ fn plus(mut out: u64[], at: u64, v: vec.V3) {
     out[at + 2] = floatBits(fromBits(out[at + 2]) + v.z)
 }
 
-fn walk(mut p: u64[], layer: u64, workers: u64) {
+fn walk(mut p: u64[], layer: u64, workers: u64, gpu: bool) {
     words = p[CELLS] * LANES
+    if gpu {
+        sums = array(words)
+        if gpusteam.walk(p, layer, mut sums) {
+            for i in 0..words { p[p[PACKETS_AT] + layer * words + i] = sums[i] }
+            return
+        }
+    }
     at = array(1)
     at[0] = layer
     all = array(words * BATCHES)
@@ -759,7 +788,8 @@ fn walk(mut p: u64[], layer: u64, workers: u64) {
 // What packets left around each cell, as light after flight `order`. The second
 // plane has all collisions from the second on, and the third the same as the
 // camera sees it. The others stay dark.
-fn collect(p: u64[], layer: u64, order: u64, mut out: u64[]) {
+fn collect(p: u64[], layer: u64, order: u64, mut out: u64[], gpu: bool) {
+    if gpu && gpusteam.collect(p, layer, order, mut out) { return }
     nx = p[NX]
     ny = p[NY]
     nz = p[NZ]
@@ -1052,11 +1082,19 @@ fn screen(p: u64[], medium: u64, c: u64, axis: u64, up: bool, h: f64, white: vec
 }
 
 // The light from all sides after the fourth flight, for one layer.
-fn diffuse(mut p: u64[], layer: u64) {
+fn diffuse(mut p: u64[], layer: u64, gpu: bool) {
     n = p[CELLS]
     nx = p[NX]
     ny = p[NY]
     s = sizes(p)
+    size = steps(p, s)
+    if gpu {
+        flow = floats(n * 3)
+        if gpusteam.diffuse(p, s, size, CYCLES, layer, mut flow) {
+            flowed(mut p, layer, flow)
+            return
+        }
+    }
     all = s[DEEP * 4 + 1]
     levels = s[DEEP * 4]
     tag = array(all)
@@ -1082,7 +1120,7 @@ fn diffuse(mut p: u64[], layer: u64) {
         if real(p, medium + i * 4 + 2) > 0.5 || wet == 0.0 && total * least >= 1.0 { tag[i] = WALL } else if total > 0.0 {
             tag[i] = FOG
             turns = wet * tracesmokebox.peak(white)
-            far[i] = 1.0 / (3.0 * (total - turns + turns * (1.0 - g)))
+            far[i] = num.min(1.0 / (3.0 * (total - turns + turns * (1.0 - g))), FARTHEST)
             f = vec.load(p, last + i * 4)
             if p[GROUPS] > 1 { f = vec.add(f, vec.load(p, last + (n + i) * 4)) }
             dark[i * 3] = num.max(0.0, total - wet * white.x)
@@ -1117,13 +1155,6 @@ fn diffuse(mut p: u64[], layer: u64) {
         }
     }
     coarsen(s, mut tag, mut dark, mut far)
-    span = vec.load(p, SPAN)
-    size = floats(DEEP * 3)
-    for k in 0..levels {
-        size[k * 3] = span.x / f64(s[k * 4])
-        size[k * 3 + 1] = span.y / f64(s[k * 4 + 1])
-        size[k * 3 + 2] = span.z / f64(s[k * 4 + 2])
-    }
     top = levels - 1
     for cycle in 0..CYCLES {
         for k in 0..top {
@@ -1138,6 +1169,25 @@ fn diffuse(mut p: u64[], layer: u64) {
             smooth(s, k, vec.V3(size[k * 3], size[k * 3 + 1], size[k * 3 + 2]), tag, dark, far, rhs, mut phi, mut next, 3)
         }
     }
+    flowed(mut p, layer, phi)
+}
+
+// How large the cells of each level are.
+fn steps(p: u64[], s: u64[]) -> f64[] {
+    span = vec.load(p, SPAN)
+    size = floats(DEEP * 3)
+    for k in 0..s[DEEP * 4] {
+        size[k * 3] = span.x / f64(s[k * 4])
+        size[k * 3 + 1] = span.y / f64(s[k * 4 + 1])
+        size[k * 3 + 2] = span.z / f64(s[k * 4 + 2])
+    }
+    return move size
+}
+
+// Keep the light from all sides together with that of the fourth flight.
+fn flowed(mut p: u64[], layer: u64, phi: f64[]) {
+    n = p[CELLS]
+    last = p[LAST_AT] + layer * p[GROUPS] * n * 4
     to = p[FLOW_AT] + layer * n * 4
     for i in 0..n {
         f = vec.load(p, last + i * 4)
@@ -1194,8 +1244,14 @@ fn between(p: u64[], at: u64, u: f64, v: f64, t: f64) -> tracesmokebox.Four {
 // The first light for `tracesmokecone.given`, cold from lamps and hot from
 // columns. `grid` only gives the size.
 fn given(p: u64[], grid: u64[]) -> u64[] {
+    return givenOn(p, grid, gpusolve.wanted())
+}
+
+// The same with the choice between the GPU and the CPU.
+fn givenOn(p: u64[], grid: u64[], gpu: bool) -> u64[] {
     n = grid[0] * grid[1] * grid[2]
     out = array(n * 8)
+    if gpu && gpusteam.given(p, grid, mut out) { return move out }
     high = tracesmokebox.pitch(grid, 0, 1)
     for i in 0..n {
         sigma = 0.0
@@ -1222,6 +1278,12 @@ fn given(p: u64[], grid: u64[]) -> u64[] {
 // The light from all sides goes into `light`, and that of the four flights with
 // the weight of a cell into `turn`.
 fn pack(p: u64[], kind: u64, mut light: u64[], mut turn: u64[]) {
+    packOn(p, mut light, mut turn, gpusolve.wanted())
+}
+
+// The same with the choice between the GPU and the CPU.
+fn packOn(p: u64[], mut light: u64[], mut turn: u64[], gpu: bool) {
+    if gpu && gpusteam.pack(p, mut light, mut turn) { return }
     n = light[0] * light[1] * light[2]
     for i in 0..n {
         u = (f64(i % light[0]) + 0.5) / f64(light[0])
@@ -1395,6 +1457,11 @@ fn keep(mut p: u64[], out: u64[], from: u64, light: u64, turn: u64) {
 }
 
 fn solve(mut p: u64[], kind: u64, workers: u64) {
+    solveOn(mut p, kind, workers, gpusolve.wanted())
+}
+
+// The same with the choice between the GPU and the CPU.
+fn solveOn(mut p: u64[], kind: u64, workers: u64, gpu: bool) {
     nx = p[NX]
     ny = p[NY]
     nz = p[NZ]
@@ -1406,7 +1473,7 @@ fn solve(mut p: u64[], kind: u64, workers: u64) {
     one = array(n * 8)
     for t in 0..p[LAYERS] {
         at[0] = t
-        particlework.spread(p, at, nz, nx * ny * groups * 8, workers, first, mut all, 0)
+        gpusteam.spread("first", gpu, p, at, nz, nx * ny, nx * ny * groups * 8, workers, first, mut all)
         // Items hold their groups one after the other.
         for i in 0..n { for g in 0..groups { for k in 0..8 { sorted[(g * n + i) * 8 + k] = all[((i / (nx * ny) * groups + g) * nx * ny + i % (nx * ny)) * 8 + k] } } }
         for g in 0..groups {
@@ -1415,11 +1482,11 @@ fn solve(mut p: u64[], kind: u64, workers: u64) {
             keep(mut p, sorted, g * n * 8, a, b)
         }
         if kind != u64(tracesmokebox.Kind.MipSH) {
-            if p[PACKETS_AT] != 0 { walk(mut p, t, workers) }
+            if p[PACKETS_AT] != 0 { walk(mut p, t, workers, gpu) }
             for k in 1..5 { for g in 0..groups {
                 at[1] = g
                 at[2] = k
-                if p[PACKETS_AT] != 0 && g == 0 { collect(p, t, k, mut one) } else { particlework.spread(p, at, nz, nx * ny * 8, workers, gather, mut one, 0) }
+                if p[PACKETS_AT] != 0 && g == 0 { collect(p, t, k, mut one, gpu) } else { gpusteam.spread("gather", gpu, p, at, nz, nx * ny, nx * ny * 8, workers, gather, mut one) }
                 if k == 4 {
                     a = p[LAST_AT] + (t * groups + g) * n * 4
                     keep(mut p, one, 0, a, 0)
@@ -1429,7 +1496,7 @@ fn solve(mut p: u64[], kind: u64, workers: u64) {
                     keep(mut p, one, 0, a, b)
                 }
             } }
-            diffuse(mut p, t)
+            diffuse(mut p, t, gpu)
         }
     }
 }

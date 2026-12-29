@@ -1,8 +1,8 @@
 # Simulations on the GPU
 
-With `--gpu` a film solves its simulations on the Mac's GPU. The CPU solvers stay the default, and without `--gpu` their results are the same to the last bit as before. So far the liquid of `packages/liquidsolver`, the surface of `packages/fluidsurface`, the impact of `packages/tracesmokeburst` the air of fire, smoke and dust in `packages/pyrofire` and `packages/pyroair`, and their detail and light in `packages/pyroflame` and `packages/pyroflare` run there. The light grids of dense smoke, the light in coupled steam and sprites still run on the CPU.
+With `--gpu` a film solves its simulations on the Mac's GPU. The CPU solvers stay the default, and without `--gpu` their results are the same to the last bit as before. So far the liquid of `packages/liquidsolver`, the surface of `packages/fluidsurface`, the impact of `packages/tracesmokeburst`, the air of fire, smoke and dust in `packages/pyrofire` and `packages/pyroair`, their detail and light in `packages/pyroflame` and `packages/pyroflare`, and the light in dense smoke and coupled steam of `packages/tracesmoke` run there. Sprites still run on the CPU.
 
-A film needs no change. `liquidsolver.step`, `fluidsurface.build`, `tracesmokeburst.advance`, `pyrofire.advance`, `pyroair.advance`, `pyroflame.refine` and `scatter`, and `pyroflare.refine`, `steam` and `droplets` look for `--gpu` themselves.
+A film needs no change. `liquidsolver.step`, `fluidsurface.build`, `tracesmokeburst.advance`, `pyrofire.advance`, `pyroair.advance`, `pyroflame.refine` and `scatter`, `pyroflare.refine`, `steam` and `droplets`, and `tracesmoke.bake` look for `--gpu` themselves.
 
 ## Coverage
 
@@ -14,7 +14,9 @@ A film needs no change. `liquidsolver.step`, `fluidsurface.build`, `tracesmokebu
 | Air of fire, smoke and dust plumes (`pyroair.advance`): flow maps, multigrid, reflection, settling dust, solids that move | GPU |
 | Air of a plain fire (`pyrofire.advance`): streams, blasts, fuel, ash, checkpoints | GPU |
 | Detail and light of fire and smoke (`pyroflame.refine` and `scatter`; `pyroflare.refine`, `steam` and `droplets`) | GPU |
-| Light grids of dense smoke (`tracesmokecone`, `tracesmokeorder`), light in coupled steam (`tracesmokesolve`), sprites | CPU. Bloodshot has them on the GPU |
+| Light grids of dense smoke (`tracesmokecone`, `tracesmokeorder`): cones, orders, sky | GPU. The last step of the orders, a small multigrid, stays on the CPU, where Bloodshot has it on the GPU. It takes 6 ms of the 0.2 s below |
+| Light in coupled steam (`tracesmokesolve`): flights, packets of columns, light from all sides | GPU. The CPU sorts the steam into cells |
+| Sprites | CPU. Bloodshot has them on the GPU |
 | Sand, snow, mud and jelly (`mpm`) | CPU, as in Bloodshot |
 | Dust of a demolition (`pyrodust`) | CPU, as in Bloodshot |
 
@@ -70,6 +72,18 @@ The CPU solver has no version for several cores.
 | Droplets of coupled steam | 0.31 s | 0.09 s | 0.025 s |
 
 The GPU column was measured while other work kept the machine busy. The CPU columns come from a quiet machine.
+
+**The light in dense smoke and steam** for one picture with motion blur, on the same fine grid of 128 x 192 x 128 cells, on a quiet machine:
+
+| Light in | CPU, one core | CPU, 10 processes | GPU |
+| --- | --- | --- | --- |
+| Dense smoke, `MipSH` | 0.64 s | 0.25 s | 0.17 s |
+| Dense smoke, `NeumannP1` | 0.62 s | 0.28 s | 0.19 s |
+| Coupled steam, `Hybrid` | 6.2 s | 1.5 s | 0.26 s |
+| Coupled steam with two glowing columns | 14.4 s | 2.7 s | 0.33 s |
+| An impact with a cluster of engines | 8.7 s | 2.1 s | 0.40 s |
+
+Most of the GPU's time in dense smoke goes into copying grids. The first bake of a run can take 0.4 s longer.
 
 The first run after a change of the kernels takes about a second longer, for Metal's compiler.
 
@@ -129,7 +143,9 @@ A fire is chaotic, so a second of film differs from run to run as soon as the st
 
 **The detail and the light** follow the CPU within single precision: over a whole grid the two are 0.0002 to 0.002% apart. Again a few cells near a rule with a limit can fall on either side of it. Of the steam's creases, 9 of 393,216 differed by more than 0.0005, all in cells without steam. `tests/gpuflare.vel` compares all channels of nine scenes at three ages each, among them jets, torn sheets, both kinds of trails, wood that burns, and steam. Of 39 numbers in the kernels that were changed by 5%, one at a time, it noticed 37. The other two are safeguards that no picture shows.
 
-The programs of `tests/pyrofire`, `pyroair`, `pyroflare` and `pyroflame` pass unchanged with `--gpu`.
+**The light in dense smoke** is within 0.0001% of the CPU's over a whole grid, and the orders within 0.002%. **In coupled steam** a ray takes the cell that a point falls into, and rounding moves a few points into the next one. Light is up to 0.04% apart over a grid, light from all sides up to 0.12%, and the directions of single flights up to 1%. The sums are within 0.05%. `tests/gpusteam.vel` compares 23 scenes. Of 77 numbers in the kernels that were changed by 5%, one at a time, it noticed 61. The others are limits that no scene reaches, the coarsest level of the cones, and the start of the multigrid.
+
+The programs of `tests/pyrofire`, `pyroair`, `pyroflare`, `pyroflame` and all `tracesmoke*` tests pass unchanged with `--gpu`.
 
 The programs of `tests/liquidsolver`, `liquidsheet`, `liquidviscosity`, `liquidtension`, `liquidsolid` and `casesliquid` also pass unchanged with `--gpu`.
 
@@ -137,10 +153,10 @@ The programs of `tests/liquidsolver`, `liquidsheet`, `liquidviscosity`, `liquidt
 
 - `packages/gpusolve` keeps the buffers and the list of kernels to run. `gpusolve.wanted()` says whether solvers should use the GPU, and `gpusolve.gone()` whether one of them had to leave it.
 - `packages/gpuliquid` drives a step of the liquid: `gpuliquid.steps(mut w, dt, n)` returns false when the CPU has to do it.
-- `packages/gpusurface` does the same for `fluidsurface.build`, `packages/gpuburst` for `tracesmokeburst.advance`, `packages/gpufire` for `pyrofire.advance` and `pyroair.advance`, and `packages/gpuflare` for the detail and light of both.
-- `liquidsolver.stepOn(mut w, dt, gpu)`, `fluidsurface.buildOn(c, o, workers, gpu)`, `tracesmokeburst.advanceOn(mut a, mut b, mut c, i, gpu)`, `pyrofire.advanceOn(mut f, age, gpu)` `pyroair.advanceOn(mut f, age, gpu)`, `pyroflame.refineOn` and `scatterOn`, and `pyroflare.refineOn`, `steamOn` and `dropletsOn` take the choice as an argument, for tests and tools.
+- `packages/gpusurface` does the same for `fluidsurface.build`, `packages/gpuburst` for `tracesmokeburst.advance`, `packages/gpufire` for `pyrofire.advance` and `pyroair.advance`, `packages/gpuflare` for the detail and light of both, and `packages/gpusteam` for the light in dense smoke and coupled steam.
+- `liquidsolver.stepOn(mut w, dt, gpu)`, `fluidsurface.buildOn(c, o, workers, gpu)`, `tracesmokeburst.advanceOn(mut a, mut b, mut c, i, gpu)`, `pyrofire.advanceOn(mut f, age, gpu)`, `pyroair.advanceOn(mut f, age, gpu)`, `pyroflame.refineOn` and `scatterOn`, `pyroflare.refineOn`, `steamOn` and `dropletsOn`, `tracesmoke.bakeOn`, `tracesmokecone.fillOn` and `spreadOn`, `tracesmokeorder.fillOn`, and `tracesmokesolve.solveOn`, `givenOn` and `packOn` take the choice as an argument, for tests and tools.
 - `native/mac/gpu_solve.m` runs the kernels.
-- `native/mac/shaders/solve.py` makes kernels from the loops of the Vela packages. 44 of the liquid's 97 kernels come from there. Sums, sorting, springs in parallel and the pressure solver are written by hand in `solve_core.metal` and `solve_liquid_core.metal`. The surface has its own part in `solve_surface_core.metal`: the index of the particles, sums in fixed point that do not depend on the order of the threads, and the numbers of vertices. For the impact, 16 loops come from the packages, and `solve_burst_core.metal` has the multigrid solver on bricks. All 24 kernels of the fire and its light come from the packages. By hand is only how a kernel finds the two ticks around an age, in `solve_fire_core.metal`.
+- `native/mac/shaders/solve.py` makes kernels from the loops of the Vela packages. 44 of the liquid's 97 kernels come from there. Sums, sorting, springs in parallel and the pressure solver are written by hand in `solve_core.metal` and `solve_liquid_core.metal`. The surface has its own part in `solve_surface_core.metal`: the index of the particles, sums in fixed point that do not depend on the order of the threads, and the numbers of vertices. For the impact, 16 loops come from the packages, and `solve_burst_core.metal` has the multigrid solver on bricks. All 24 kernels of the fire and its light come from the packages. By hand is only how a kernel finds the two ticks around an age, in `solve_fire_core.metal`. The light in smoke and steam has 15 loops from the packages. `solve_steam_core.metal` adds the way down of the multigrid and the sums of the packets.
 
 **When a package behind these kernels changes:** commit the `solve_*.metal` files in `native/mac/shaders` with it. The build writes them anew, and `tests/gpuliquid.py` fails if one of them is out of date. If the generator cannot follow the new code, the CPU does that part and a line says which loop is the reason.
 
@@ -151,6 +167,7 @@ The programs of `tests/liquidsolver`, `liquidsheet`, `liquidviscosity`, `liquidt
 - **Distances to the surface:** sweeps by color in place of sweeps in order. They differ by up to 5% of a cell, and in the test with a cup by 28% at one place.
 - **Impact:** the GPU has a pool with just the bricks in use, because a film's pool of 60,000 bricks would take gigabytes. The air of new bricks is rounded to single precision, so that no water gets lost on the way to the GPU. After an interval on the GPU, words that a step only needs for itself keep what they had before.
 - **Fire:** fields that a tick only needs for itself (`SCRATCH`, `EARLY` and `HALFWAY`) stay on the GPU, and the arrays of `pyrofire` and `pyroair` keep what they had there. Air higher than 512 cells stays on the CPU.
+- **Light in steam:** packets add up in fixed point, so that the sums do not depend on the order of the threads.
 - **Upstream** has its own Metal kernels for these solvers. They are not used here, so that the CPU and the GPU follow the same Vela lines.
 
 ## Fine water: set `liquid.calm`
@@ -160,6 +177,31 @@ In a box of 64 x 64 x 64 cells a falling dam of water gains energy after about 0
 With the setting on the GPU, a dam of 69.9 l that starts with 141 J has 85 J left after 1.5 s of film, and between 67 and 71 l. That dam needs 559,000 particles at the start, so `o[liquid.mostParticles]` has to go above its 500,000.
 
 `tests/gpuliquid.vel` compares a step with the setting on both processors.
+
+## Thin steam, and a known fault under a sky
+
+This is about coupled steam, `pyro.vapor` and `pyro.impact`, on both processors. Real plumes thin out to 1e-40 and less. `tracesmokesolve` once took that as steam, and its light from all sides became infinite, with and without a sky, or an impact became a million times too bright. It now has two limits that Bloodshot has:
+
+- **What counts as steam:** Bloodshot stores the medium in floats of 16 bits, where up to 2^-25 (0.00000003) becomes 0. Such cells are open air here too. Each number of the medium is rounded on its own, in Bloodshot's unit. Across the plume below that drops at most 0.00000015 of optical depth for each number.
+- **How far light spreads:** at most 65,000, from `ae_coupled_setup`. The length is one over the density, and with very long ones rounding errors grow with every cycle of the solver.
+
+The limits changed the picture of one test, `tracesmokewhole`, by at most 0.009%. `tests/tracesmokewisps.vel` fails without either of them.
+
+**Known fault:** steam under a sky is too dark. The solver ends after 20 cycles, as in Bloodshot, and by then hardly any light of the sky has spread through thin steam. White steam under an even sky has to reach 2.513 in every cell:
+
+| After 20 cycles | Smallest cell | Median | Largest |
+| --- | --- | --- | --- |
+| The 65,000 only | 0.0045 | 0.0046 | 0.028 |
+| The 2^-25 only | 0.00005 | 0.00014 | 0.024 |
+| Both, as it is now | 0.0053 | 0.0055 | 0.029 |
+| Both, with 16-bit floats all through the solver | 0.0053 | 0.0055 | 0.029 |
+| Both, with grids down to one cell | 1.70 | 1.78 | 1.84 |
+
+A test plume under a sky, with a sun, is 5.4% too dark on average, and single rows of its picture are off by up to 31% of the mean. The same plume without a sky is within 0.02%. Denser steam is 0 to 3% off.
+
+The solver's coarsest grid has up to four cells on a side, and an even light hardly moves there. Grids down to one cell would fix most of it, but the result would then differ from Bloodshot's.
+
+Bloodshot itself was not run for this. The fourth row imitates its 16-bit floats in our solver, and from that and its source it should have the same fault.
 
 ## Requests
 

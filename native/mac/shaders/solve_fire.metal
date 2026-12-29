@@ -1,6 +1,6 @@
 // Made by solve.py from solve_core.metal, solve_fire_core.metal and the
 // packages below. Do not edit: change those and run it again.
-// from 20ae548e3b77106e060bb6b158690b0504eddf84: fluid light num pyro pyroair pyrofire pyroflame pyroflare pyronoise pyrotile solve vec
+// from 6d841a19fc0f21d570a934ecf2dabb51144fc433: fluid gpuflare light num pyro pyroair pyrofire pyroflame pyroflare pyronoise pyrotile solve vec
 // What every solver on the GPU shares: numbers, vectors, sums over all cells and
 // prefix sums. solve.py puts the kernels that it makes from the packages behind it.
 #include <metal_stdlib>

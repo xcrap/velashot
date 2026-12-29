@@ -32,7 +32,7 @@ class Loop:
     source   'module.function'
     loop     which `for` of the function, counted from 0 in the order of the text
     deep     how many loops inside each other become one range of threads
-    temps    local arrays that the caller gives as buffers
+    temps    local arrays that the caller gives as buffers, with `name=real` for doubles
     given    local numbers that another kernel left in a register, with their kind
     reduce   numbers that the loop adds up: 'sum', 'count', 'max', 'min' or 'any'
     pushes   for a local vector: the place of the pushed word, in Metal
@@ -41,15 +41,20 @@ class Loop:
     drop     local numbers that the kernel has no use for: nothing sets them
     own      temps that every thread has for itself, as 'name=words'
     inside   replacements in functions that the loop calls: {'module.function': [...]}
+    layer    for a function that fills one layer: its arguments with the number of the
+             layer and with the first word. The kernel then does many layers at once and
+             takes their first number, the threads and words of each, and the first word
     """
-    def __init__(self, source, loop=0, deep=1, temps='', given=None, reduce=None, pushes=None, change=(), more='', drop='', own='', inside=None):
+    def __init__(self, source, loop=0, deep=1, temps='', given=None, reduce=None, pushes=None, change=(), more='', drop='', own='', inside=None, layer=''):
         self.module, self.function = source.split('.')
-        self.loop, self.deep, self.temps = loop, deep, temps.split()
+        self.loop, self.deep, self.temps = loop, deep, [n.split('=')[0] for n in temps.split()]
+        self.real = {n.split('=')[0] for n in temps.split() if n.endswith('=real')}
         self.given, self.reduce, self.pushes = given or {}, reduce or {}, pushes or {}
         self.change, self.more, self.drop = change, more.split(), set(drop.split())
         self.own = dict(o.split('=') for o in own.split())
         self.temps += self.own
         self.inside = inside or {}
+        self.layer = layer.split()
 
 
 def name(n):
@@ -130,9 +135,27 @@ class Solve(Translator):
             return None
         return find(body)
 
+    def handed(self, stmts, mod):
+        """Names that these statements hand to functions which change them."""
+        out = set()
+        for s in statements(stmts):
+            for e in walk([s]):
+                r = self.resolve(mod, e[1]) if e[0] == 'call' else None
+                if r and r[0] == 'fn':
+                    for p, a in zip(self.module(r[1])['fns'][r[2]]['params'], e[2]):
+                        if p[2]:
+                            out |= names_in(a)
+        return out
+
+    def changed(self, stmts, mod):
+        return assigned(stmts) | self.handed(stmts, mod)
+
     def local(self, s, arrays, mod):
         """Whether a statement only changes local numbers and small arrays."""
-        if s[0] == 'do' or s[0] in ('return', 'break', 'continue', 'while'):
+        if s[0] == 'do':
+            r = self.resolve(mod, s[1][1]) if s[1][0] == 'call' else None
+            return bool(r) and r[0] == 'fn' and not self.handed([s], mod) & arrays
+        if s[0] in ('return', 'break', 'continue', 'while'):
             return False
         if s[0] == 'set':
             t = s[1]
@@ -178,7 +201,7 @@ class Solve(Translator):
                 elif plain:
                     lost |= {s[1][1]} - arrays
                 else:
-                    lost |= assigned([s]) & defined - arrays
+                    lost |= self.changed([s], spec.module) & defined - arrays
                 if plain:
                     defined.add(s[1][1])
             if block[at][0] == 'for' and (block, at) != chain[-1]:
@@ -264,7 +287,7 @@ class Solve(Translator):
         for s in reversed(before):
             if s[0] == 'set' and s[1][0] == 'name' and s[1][1] in arrays:
                 continue
-            if assigned([s]) & need and not assigned([s]) <= set(spec.given):
+            if self.changed([s], spec.module) & need and not self.changed([s], spec.module) <= set(spec.given):
                 keep.insert(0, s)
                 need |= names_in([s])
         missing = (lost & need) - set(spec.given) - set(spec.reduce)
@@ -294,7 +317,7 @@ class Solve(Translator):
         text = keep + [('set', name('at_'), name('index_'), 0)] + head + start + inside + end
         used = names_in(text)
         params = [(p, t, m) for p, t, m in f['params'] if p in used and types[p].endswith('[]')]
-        params += [(t, 'u64[]', True) for t in spec.temps]
+        params += [(t, 'f64[]' if t in spec.real else 'u64[]', True) for t in spec.temps]
         if spec.reduce:
             params.append(('sums_', 'u64[]', True))
         given = [(n, {'real': 'f64', 'whole': 'u64'}[k], False) for n, k in spec.given.items()]
@@ -314,9 +337,11 @@ class Solve(Translator):
         return listed, [p for p, _, _ in params]
 
 
-def wrapper(kernel, call, listed, order, extra, own={}):
+def wrapper(kernel, call, listed, order, extra, own={}, layer=()):
     """The kernel around a function. `order` names its parameters."""
     binds, args, buffers, words = [], {}, 0, 0
+    if layer:
+        listed = [x for x in listed if x[0] not in layer] + [(n, 'whole') for n in ('first', 'per', 'size', 'base')]
     for p, kind in listed:
         if kind in ('buffer', 'floats'):
             binds.append(f'device uint *buffer{buffers} [[buffer({buffers})]]')
@@ -333,6 +358,9 @@ def wrapper(kernel, call, listed, order, extra, own={}):
             w = f'held_[{w}]'
         args[p] = f'real_of({w})' if kind.endswith('real') else f'{w} != 0u' if kind.endswith('flag') else w
     args |= {'index_': 'index_', 'total_': 'total_', 'held_': 'held_', **extra, **{n: f'own_{n}' for n in own}}
+    if layer:
+        at = f'({args["first"]} + index_ / {args["per"]})'
+        args |= {'index_': f'index_ % {args["per"]}', layer[0]: at, layer[1]: f'{args["base"]} + {at} * {args["size"]}'}
     out = [f'// kernel {kernel}: ' + ' '.join(f'{p}X=real {p}Y=real {p}Z=real' if k == 'vector' else f'{p}={"buffer" if k == "floats" else k}' for p, k in listed)]
     top = binds + ['constant uint *words_ [[buffer(29)]]', 'device uint *held_ [[buffer(30)]]', 'uint index_ [[thread_position_in_grid]]', 'uint total_ [[threads_per_grid]]']
     out.append(f'kernel void {kernel}({", ".join(top)}) {{')
@@ -390,7 +418,7 @@ def build(library, loops, root, here):
                 order.remove(p)
         texts[key] = head + '{' + body
         extra = {f'push_{n}': p for n, p in spec.pushes.items()}
-        kernels.append(wrapper(kernel, f'{spec.module}_k_{kernel}', listed, order, extra, spec.own))
+        kernels.append(wrapper(kernel, f'{spec.module}_k_{kernel}', listed, order, extra, spec.own, spec.layer))
     # The kernels written by hand get the same wrapper.
     for m in HAND.finditer(core + '\n' + hand):
         kernel, args, fn = m[1], m[2].split(), m[4]
@@ -600,6 +628,25 @@ LIBRARIES = {
         'scatter': Loop('pyroflame.scatterOn', 1, 1, 'g keys fires', change=[('fires.len / pyroflame_ROW', 'keys[9u]')]),
         'smoke': Loop('pyroflare.layer', 0, 2),
         'droplets': Loop('pyroflare.wetLayer', 0, 2),
+    },
+    'steam': {
+        # Light in dense smoke: cones, then orders.
+        'direct': Loop('tracesmokecone.direct', 0, layer='iz to'),
+        'cascade': Loop('tracesmokecone.cascade', 1, change=[('extra.len', 'many')], more='many=whole', layer='iz to'),
+        'orderFirst': Loop('tracesmokeorder.first', 0, change=[('blocked.len', 'many')], more='many=whole', layer='iz to'),
+        'orderGather': Loop('tracesmokeorder.gather', 0, layer='iz to'),
+        'orderSky': Loop('tracesmokeorder.sky', 0, layer='iz to'),
+        # Light in coupled steam.
+        'first': Loop('tracesmokesolve.first', 0, layer='iz to'),
+        'gather': Loop('tracesmokesolve.gather', 0, layer='iz to'),
+        'packet': Loop('tracesmokesolve.batch', 1, inside={'tracesmokesolve.born': [('1.0f - 1e-12f', '0.99999994f')]}),
+        'collect': Loop('tracesmokesolve.collect', 0),
+        'spreadStart': Loop('tracesmokesolve.diffuse', 0, temps='tag dark=real far=real rhs=real phi=real'),
+        'spreadCoarsen': Loop('tracesmokesolve.coarsen', 1),
+        'spreadSmooth': Loop('tracesmokesolve.smooth', 1),
+        'spreadProlong': Loop('tracesmokesolve.prolong', 0),
+        'pack': Loop('tracesmokesolve.packOn', 0),
+        'given': Loop('tracesmokesolve.givenOn', 0, temps='out'),
     },
 }
 

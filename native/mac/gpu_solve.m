@@ -21,12 +21,16 @@ static const char burst_source[] = {
 static const char fire_source[] = {
 #embed "shaders/solve_fire.metal"
     , 0};
+static const char steam_source[] = {
+#embed "shaders/solve_steam.metal"
+    , 0};
 
 static const char *source_of(const char *library) {
     if (!strcmp(library, "liquid")) return liquid_source;
     if (!strcmp(library, "surface")) return surface_source;
     if (!strcmp(library, "burst")) return burst_source;
     if (!strcmp(library, "fire")) return fire_source;
+    if (!strcmp(library, "steam")) return steam_source;
     return NULL;
 }
 
