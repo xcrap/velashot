@@ -2,7 +2,8 @@
 glyph outlines and positions filled here by plain scanlines."""
 import struct, sys
 from math import ceil
-from ctypes import CDLL, CFUNCTYPE, POINTER, Structure, byref, c_bool, c_char_p, c_double, c_int32, c_long, c_size_t, c_uint8, c_uint16, c_uint32, c_void_p
+from unicodedata import bidirectional
+from ctypes import CDLL, CFUNCTYPE, POINTER, Structure, byref, c_bool, c_char_p, c_double, c_int8, c_int32, c_long, c_size_t, c_uint8, c_uint16, c_uint32, c_void_p, pointer
 
 FW = "/System/Library/Frameworks/%s.framework/%s"
 cf, ct, cg = (CDLL(FW % (n, n)) for n in ("CoreFoundation", "CoreText", "CoreGraphics"))
@@ -15,6 +16,11 @@ class Point(Structure):
 
 class Range(Structure):
     _fields_ = [("at", L), ("n", L)]
+
+
+class DirectionSetting(Structure):
+    # CTParagraphStyleSetting with a CTWritingDirection value.
+    _fields_ = [("spec", c_uint32), ("size", c_size_t), ("value", POINTER(c_int8))]
 
 
 class Element(Structure):
@@ -44,6 +50,7 @@ from_file = fn(ct, "CTFontCreateWithGraphicsFont", P, P, D, P, P)
 ascent = fn(ct, "CTFontGetAscent", D, P)
 descent = fn(ct, "CTFontGetDescent", D, P)
 make_line = fn(ct, "CTLineCreateWithAttributedString", P, P)
+paragraph = fn(ct, "CTParagraphStyleCreate", P, POINTER(DirectionSetting), c_size_t)
 line_width = fn(ct, "CTLineGetTypographicBounds", D, P, P, P, P)
 line_runs = fn(ct, "CTLineGetGlyphRuns", P, P)
 run_count = fn(ct, "CTRunGetGlyphCount", L, P)
@@ -133,8 +140,34 @@ def slot(n, pt):
     return with_traits(f, pt, None, 1, 1) if n in (7, 8) else f
 
 
+# Embeddings, overrides and isolates. They have no place of their own on a line.
+CONTROLS = {chr(c) for c in (*range(0x202A, 0x202F), *range(0x2066, 0x206A))}
+
+
+def base_direction(s):
+    # UAX #9 P2 and P3 use the first strong letter outside isolates, before
+    # overrides take effect. For example, the 'a' in RLO abc PDF is still L.
+    depth = 0
+    for c in s:
+        kind = bidirectional(c)
+        if kind in ("LRI", "RLI", "FSI"):
+            depth += 1
+        elif kind == "PDI":
+            depth = max(0, depth - 1)
+        elif not depth and kind in ("L", "R", "AL"):
+            return 0 if kind == "L" else 1
+    return 0
+
+
 def line(f, s):
-    return make_line(attributed(None, string(None, s.encode(), 0x08000100), attributes(kCTFontAttributeName=f)))
+    attrs = dict(kCTFontAttributeName=f)
+    if not CONTROLS.isdisjoint(s):
+        # Core Text versions disagree on automatic direction for a leading
+        # override. Pin just the paragraph base, leaving the controls intact.
+        side = c_int8(base_direction(s))
+        setting = DirectionSetting(13, 1, pointer(side))  # kCTParagraphStyleSpecifierBaseWritingDirection
+        attrs["kCTParagraphStyleAttributeName"] = paragraph(byref(setting), 1)
+    return make_line(attributed(None, string(None, s.encode(), 0x08000100), attributes(**attrs)))
 
 
 def outline(f, glyph, chords=24):
@@ -229,10 +262,6 @@ def placed(l, s=""):
         run_indices(run, Range(0, 0), spots)
         out += [(g, p.x, -p.y) for g, p, k in zip(glyphs, points, spots) if g != 0xFFFF and k not in tabs]
     return sorted(out, key=lambda g: (round(g[1], 2), g[0]))
-
-
-# Embeddings, overrides and isolates. They have no place of their own on a line.
-CONTROLS = {chr(c) for c in (*range(0x202A, 0x202F), *range(0x2066, 0x206A))}
 
 
 def compare_shape(face, pt, s, width, glyphs, carets, ink, heights):
