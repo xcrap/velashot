@@ -1,6 +1,6 @@
 # look
 
-Film looks, lenses, and stamps. Run `VELASHOT_TEST_JOBS=2 ./velashot test grade gradelook gradetone gradebloom gradegrain gradeaperture gradeprint gradelens gradefilm stamp stampink stampgfx stampstorm stampwave stampglitch stampcloud published`, which takes about 30 seconds. No single test takes more than 10.
+Film looks, lenses, and stamps. Run `VELASHOT_TEST_JOBS=2 ./velashot test grade gradelook gradetone gradebloom gradegrain gradeaperture gradeprint gradelens gradefilm stamp stampink stampgfx stampstorm stampwave stampglitch stampcloud published`, which takes about 40 seconds. No single test takes more than 10. Each test also compares 1, 4 and 10 workers bit by bit, on canvases and, for stamps, on plates.
 
 ## Coverage
 
@@ -40,7 +40,7 @@ Film looks, lenses, and stamps. Run `VELASHOT_TEST_JOBS=2 ./velashot test grade 
 
 Upstream's numbers in the tests of these files and in `host/tests/gpu_ink_tests`, `gpu_custom_tests`, `gpu_gfx_tests`, `gpu_wave_tests`, `gpu_stamp_pass_tests` and `gpu_shader_tests` are ported, except the checks of packing, compiling, registering and lost GPU encoders, and those of the shutter's sums, which belong to `film`.
 
-`packages/grade/grade.vel` is unchanged.
+In `packages/grade/grade.vel` every function keeps its signature and its result. `cinemaBy`, `appleDarkBy` and `workers` are new.
 
 ## Functions
 
@@ -92,6 +92,33 @@ A look is a `u64[]` of 64 words named in `gradelook`, one for every field of Cin
 | `stampglitch.codec(mut c, r, p, seed, alpha)` | a broken video stream. Start with `clean()`, `hit(k)` or `off(k)` |
 | `stampcloud.bank(sky, time, detail)`, `clouds(mut c, r, bank, eye, shown, alpha)` | cumulus. Keep a bank for as long as the wind can stand still. `detail` 2, 4 or 8 divides the grid for a draft |
 
+### Several workers
+
+Every slow function has a second form with `By` at the end of its name, which takes the number of workers first and gives the same bits for any number:
+
+```vela
+gradefilm.developBy(shot.jobs, mut c, look, titles, stars)
+stampink.waterBy(shot.jobs, mut c, r, w, ground, pulses, time, alpha, phase)
+```
+
+| Package | Functions |
+| --- | --- |
+| `grade` | `cinemaBy`, `appleDarkBy` |
+| `gradefilm` | `developBy` (takes titles and stars, `array(1)` for none), `displayBy`, `curveBy`, `lutBy` |
+| `gradetone`, `gradegrain`, `gradeprint` | `toneBy`, `finishBy`, `exposeBy` |
+| `gradebloom`, `gradeaperture` | `glowBy`, `veilBy`; `stopBy`, `flareBy` |
+| `gradelens` | `filmBy`, `scatterBy` |
+| `stamp` | `surfaceBy`, `beamBy`, `dropBy`, `pixelsBy`, `rowsBy`, `rowsFromBy` |
+| `stampink`, `stampstorm` | `waterBy`, `trailBy`; `rainBy`, `lightningBy` |
+| `stampgfx` | `orbBy`, `cometBy`, `aimedBy`, `shockwaveBy`, `flareBy` |
+| `stampwave`, `stampglitch`, `stampcloud` | `frostedBy`, `bendBy`; `codecBy`; `bankBy`, `cloudsBy` |
+
+- The short names call these with one worker. Bar, hatch and the ink window take 3 to 11 ms and have no second form.
+- `pixelsBy`, `rowsBy` and `rowsFromBy` take one more number at the end: about how many nanoseconds a pixel of your function takes. Your function may only write its own row, and what it adds up elsewhere is lost.
+- Work of less than ten milliseconds stays in one process, whatever `jobs` says. `grade.workers(jobs, w, h, cost)` decides that for a loop over a picture, and `stamp.crew(jobs, c, box, cost)` with `stamp.join(crew, mut c, box)` runs one over a rectangle.
+- A look makes its glow, iris and scatter first. Lens, ambient key, flare, tone curve, titles and grain then share one loop over the rows.
+- Diffraction keeps one plane per worker in memory, 17 MB each at 1080p.
+
 ### Stamps of your own
 
 ```vela
@@ -100,48 +127,76 @@ stamp.rows(mut c, r, params, shader: fn(mut u64[], Strip, u64[]))
 stamp.rowsFrom(mut c, r, params, shader: fn(mut u64[], u64[], Strip, u64[]))
 ```
 
-`pixels` calls back for each pixel with its place and its color. `rows` calls back for each row and lets the function write it. `rowsFrom` adds a copy of the frame from before the stamp, like upstream's `buffer(2)`. `params` holds any number of words instead of 16 floats. Upstream compiles Metal text at run time and runs it on the GPU. Vela cannot, so these are ordinary functions, compiled with the film, on one CPU thread and in linear doubles.
+`pixels` calls back for each pixel with its place and its color. `rows` calls back for each row and lets the function write it. `rowsFrom` adds a copy of the frame from before the stamp, like upstream's `buffer(2)`. `params` holds any number of words instead of 16 floats. Upstream compiles Metal text at run time and runs it on the GPU. Vela cannot, so these are ordinary functions, compiled with the film, on the CPU and in linear doubles.
 
 ## Time
 
-Milliseconds for one 1920 by 1080 frame, on one thread of a machine that was also busy with other work.
+Milliseconds for one 1920 by 1080 frame with 1 / 4 / 10 workers, the best of several runs. The machine has 14 cores and was busy with other work (load 8 to 25), so the times for 10 workers are likely too high.
 
-| Look | `develop` | `display` | Look | `develop` | `display` |
-| --- | --- | --- | --- | --- | --- |
-| none | 52 | 0 | kodak_5219_35mm | 545 | 175 |
-| apple_dark | 206 | 115 | kodak_5247_1980 | 559 | 169 |
-| studio_neutral | 95 | 55 | kodak_2383_warm | 651 | 236 |
-| crimson_halation | 205 | 112 | kodak_2383_cool | 665 | 213 |
-| neon_dark | 237 | 133 | super16_grain | 776 | 194 |
-| crimson_cinema | 234 | 135 | film_35mm | 436 | 111 |
-| editorial_print | 177 | 83 | clean_digital | 91 | 0 |
+`grade.cinemaBy` takes 543 / 162 / 116 and `grade.appleDarkBy` 796 / 237 / 164.
 
-| Pass | ms | Pass | ms |
-| --- | --- | --- | --- |
-| Tone curve | 47 | Grain: silver, dye clouds | 33, 100 |
-| Tone curve, exact OCIO | 115 | Printed sheet | 89 |
-| Bloom: pyramid, Gaussians | 38, 32 | Iris spikes and ghosts: one lamp, 5,184 glints | 197, 56 |
-| Veil of a lens | 210 | Prism | 124 |
-| Optical glow | 61 | Halation at three depths | 140 |
-| Macro lens: flat, with bokeh | 35, 293 | Diffraction: one lamp, 5,184 glints | 25, 1149 |
+| Look | `developBy` | `displayBy` |
+| --- | --- | --- |
+| none | 52 / 30 / 26 | 0 |
+| apple_dark | 219 / 106 / 90 | 114 / 56 / 51 |
+| studio_neutral | 97 / 38 / 29 | 62 / 34 / 31 |
+| crimson_halation | 228 / 111 / 103 | 122 / 64 / 59 |
+| neon_dark | 260 / 133 / 119 | 144 / 86 / 80 |
+| crimson_cinema | 259 / 132 / 121 | 138 / 82 / 77 |
+| editorial_print | 192 / 92 / 84 | 89 / 47 / 42 |
+| film_35mm | 442 / 162 / 115 | 124 / 74 / 71 |
+| kodak_5219_35mm | 560 / 197 / 138 | 175 / 97 / 84 |
+| kodak_5247_1980 | 562 / 199 / 136 | 170 / 89 / 82 |
+| kodak_2383_warm | 569 / 203 / 146 | 186 / 103 / 106 |
+| kodak_2383_cool | 579 / 210 / 145 | 174 / 100 / 98 |
+| super16_grain | 626 / 219 / 146 | 162 / 84 / 73 |
+| clean_digital | 95 / 39 / 32 | 0 |
+| kodak_5219_35mm with `veilingFraction` | 668 / 243 / 169 | |
+
+| Pass | ms |
+| --- | --- |
+| Tone curve | 46 / 21 / 16 |
+| Tone curve, exact OCIO | 82 / 32 / 21 |
+| Silver grain | 35 / 18 / 15 |
+| Dye clouds | 94 / 44 / 38 |
+| Printed sheet | 89 / 34 / 23 |
+| Veil of a lens | 182 / 83 / 71 |
+| Iris, spikes and ghosts: one lamp | 218 / 75 / 53 |
+| Iris, spikes and ghosts: 5,184 glints | 128 / 59 / 58 |
+| Prism | 76 / 30 / 27 |
+| Halation at three depths | 102 / 59 / 56 |
+| Diffraction: one lamp | 24 / 24 / 24 |
+| Diffraction: 5,184 glints | 424 / 229 / 131 |
+| Optical glow | 62 / 42 / 39 |
+| Macro lens, flat | 32 / 30 / 27 |
+| Macro lens, with bokeh | 305 / 102 / 64 |
+| Curve on sRGB values | 583 / 162 / 80 |
 
 | Stamp | Size in points of 960 by 540 | ms |
 | --- | --- | --- |
-| Bar, hatch | 700 by 14, 400 by 46 | 11, 6 |
-| Drop: classic, solid | 230 by 300 | 91, 21 |
-| Card: graphite, brushed | 500 by 300 | 81, 91 |
-| Beam | 812 by 240 | 89 |
-| Ink water: still, with a pulse | full | 633, 783 |
-| Ink trail, window | full, 60 by 120 | 25, 3 |
-| Orb, comet | 300 by 300, 760 by 120 | 32, 51 |
-| Shock wave, flare | 500 by 500, full | 125, 294 |
-| Rain, lightning | full | 36, 212 |
-| Bending wave, frosted wave | full | 193, 1747 |
-| Codec at full strength, tube | full | 492, 135 |
-| Cumulus: grid, then view | full | 1481, 8651 |
-| Your own: `pixels`, `rows` | full, a trivial function | 14, 1 |
+| Drop, classic | 230 by 300 | 83 / 25 / 13 |
+| Drop, solid | 230 by 300 | 20 / 9 / 7 |
+| Card, graphite | 500 by 300 | 78 / 28 / 15 |
+| Card, brushed | 500 by 300 | 87 / 31 / 16 |
+| Beam | 812 by 240 | 86 / 27 / 15 |
+| Ink water, still | full | 532 / 155 / 69 |
+| Ink water, with a pulse | full | 719 / 205 / 90 |
+| Ink trail | full | 27 / 11 / 8 |
+| Orb | 300 by 300 | 31 / 12 / 9 |
+| Comet | 760 by 120 | 47 / 16 / 9 |
+| Shock wave | 500 by 500 | 104 / 33 / 19 |
+| Flare | full | 268 / 80 / 38 |
+| Rain | full | 38 / 19 / 15 |
+| Lightning | full | 211 / 63 / 33 |
+| Bending wave | full | 184 / 61 / 33 |
+| Frosted wave | full | 1674 / 479 / 219 |
+| Codec at full strength | full | 424 / 133 / 74 |
+| Codec, tube | full | 132 / 50 / 37 |
+| Cumulus grid |  | 1680 / 503 / 270 |
+| Cumulus view | full | 8731 / 2468 / 1300 |
+| `pixels`, a trivial function | full | 13 / 13 / 14 |
 
-Ink water, the frosted wave and the clouds are too slow for eight samples a frame. Draw them once, on a smaller canvas, or keep the result.
+With 10 workers the frosted wave and the clouds are still too slow for eight samples a frame. Draw them once, on a smaller canvas, or keep the result. Forking and copying a full frame back costs about 15 ms, so a full-frame pass of less than about 30 ms gains little.
 
 ## Differences
 
@@ -155,13 +210,12 @@ Ink water, the frosted wave and the clouds are too slow for eight samples a fram
 - **Stamps run in the order you call them**, without upstream's limit of 256.
 - **Ink water goes under a plate's content.** A canvas is opaque, so draw the water first there.
 - **The noise of the ink trail** comes from a sine whose last digits differ between GPUs. Its pattern is as random as upstream's, not the same.
-- **Rain is printed needle by needle**, not asked pixel by pixel. The picture is the same.
+- **Rain lists its needles first**, and each row prints those that cross it, instead of asking every pixel. The picture is the same.
 - **The linear wave bends coverage too** on a plate. Upstream writes an opaque pixel.
 - **The cloud skips empty blocks** and keeps doubles where upstream rounds to half floats.
 
 ## Requests
 
-- **film or layer:** a way to run a stamp or a look over rows in several workers. Every kernel here writes rows on its own, so the split is safe apart from the blurs.
 - **tracer:** the surface data for `pass_reveal3d.blood`, or its port next to the tracer.
 
 ## Language gaps

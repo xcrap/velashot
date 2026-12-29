@@ -182,7 +182,7 @@ look(mut d: vector, what: projectdocvalid.Ask, v: u64, id: string, base: string,
 | `Plate` | the source object | a media record |
 | `Plate` with an empty `id` | `{media}`, once after all sources | anything. Fail when the plates do not fit together |
 | `Face` | a text source with a font file | `{font, sha256}` |
-| `Pin` | the `pin` of a clip | the pin, packed |
+| `Pin` | the `pin` of a clip | the pin, packed. For a pin with `clone` also `track_size`, `[width, height]` of the track. The check compares it with the canvas and takes it out |
 | `Bind` | `{doc, media, pins}` | the pins, bound to the pictures they follow |
 | `Pictures` | a media record | how many pictures the movie has, an integer |
 | `Tail` | `{clip, media, rate}`, without `clip` for a new project | the project frames a last picture still covers, or `NONE` |
@@ -262,6 +262,21 @@ The scene calls these. A curve becomes a list of `{at, value, ease}`, and an eff
 
 `projectdocpose.Need` asks for picture times (`Starts`, `Select`) and tracking (`Mesh`, `Surface`, `Points`). The enum documents `v` and the answers. `projectdocpose.alone` refuses all of them.
 
+These functions of other packages answer the questions, of the form `fn(mut d, v, field) -> Result<u64>`, except `look`, which has the form of `Ask`:
+
+| Question | Answered by |
+| --- | --- |
+| `projectdocvalid.Ask` | `projectmedia.look` (live plates are missing) |
+| `projectdocscene.Need.Bias` | `projectmedia.bias` |
+| `projectdocscene.Need.Surface` | `projecttracksurface.bound` |
+| `projectdocscene.Need.Plates` | nothing yet |
+| `projectdocpose.Need.Starts`, `Select` | `projectmedia.starts`, `projectmedia.select` |
+| `projectdocpose.Need.Mesh` | `projecttracksurface.mesh` |
+| `projectdocpose.Need.Surface` | `projecttrackpin.surface` |
+| `projectdocpose.Need.Points` | `projecttrackfollow.points` |
+
+`projecttrackpin.read(mut d, path)` reads the track for `projectdoccamera.camera`.
+
 ### Commands
 
 `options` reads the words after the verb and gives a map. The other function does the work. `sample` and `camera` give the whole reply, with `ok` first. `place` gives its plan without `ok`.
@@ -304,9 +319,8 @@ Measured on a Mac that was also busy with other builds, so these are upper bound
 ## Requests
 
 - **mediafolder:** a shared and an exclusive lock on a folder.
-- **projectmedia:** `bias`, `starts` and `select` exist and fit `Need`. The live plates are missing.
-- **Tracking:** `projecttracksurface.bound` and `mesh` exist and fit `projectdocscene.Need.Surface` and `projectdocpose.Need.Mesh`. Still missing are answers for `projectdocpose.Need.Surface` and `Points`, and a reader for track files, for `camera`.
-- **Cleanup:** the check of a plan of `place` (upstream's `proj_cr_check_artwork`), before it is printed.
+- **projectmedia:** live plates, for `Ask.Plate` and `projectdocscene.Need.Plates`.
+- **The project command:** call `projecttextsvg.checked` on the plan of `place` before printing it, as upstream does with `proj_cr_check_artwork`.
 - **host:** `realpath`, `readlink` and `fchmod`, which now run small programs, and SHA-256 of a file in parts.
 
 ## Language gaps
