@@ -1,4 +1,4 @@
-"""The boarding card is clean under --lint, and the document's joined font is the film's."""
+"""The boarding card is clean under --lint, and the document's font is the film's."""
 import os
 import shutil
 import subprocess
@@ -18,7 +18,7 @@ for more in ([], ["--samples", "1"]):
 # The document names the same font by a path from the project's own folder.
 text = open(os.path.join(home, "..", "docs", "port", "stage.md")).read()
 code = [part.split("```")[0] for part in text.split("```vela\n")[1:]]
-mine = [part for part in code if part.startswith("plain = font.openWeight(")]
+mine = [part for part in code if part.startswith("face = font.openWeight(")]
 assert len(mine) == 1, "docs/port/stage.md has no example of joined letters"
 film = open(os.path.join(home, "stageflight.vel")).read().replace("../../../fonts/", "fonts/").replace('face, "å")', 'face, "")')
 assert "".join("    " + line + "\n" for line in mine[0].splitlines()) in film, "docs/port/stage.md and tests/stageflight.vel have different examples"

@@ -120,20 +120,27 @@ sizeOf(trunk, slot) -> Size   list(trunk, slot, mut out)   find(trunk, slot, kin
 
 #### Letters that join
 
-In many fonts "fi" and "fl" are one glyph. Core Text sets them so, and with it Bloodshot on a Mac, always. Here a film asks for it, so that films made before keep their pixels:
+In many fonts "fi" and "fl" are one glyph. The stage sets them so in every font of the film's own, as Core Text does and with it Bloodshot on a Mac:
 
 ```vela
-plain = font.openWeight("fonts/WakaSans.ttf", 540.0)
-face = font.joined(plain)
+face = font.openWeight("fonts/WakaSans.ttf", 540.0)
 letters = stagetrunk.addFont(mut b, face, "")
 ```
 
-- `font.write` and `font.advance` join letters with such a font too, and then do the same as `font.render` and `font.measure`.
+`font.plain` keeps every letter single:
+
+```vela
+single = font.plain(face)
+letters = stagetrunk.addFont(mut b, single, "")
+```
+
+- `font.write` and `font.advance`, outside the stage, keep letters single. With a font from `font.joined` they join them too, and then do the same as `font.render` and `font.measure`.
 - The system faces have nothing to join. Anton has ff, fi, fl, ffi and ffl, WakaSans has fi and fl, and IBM Plex Mono has none.
 - A style with tracking keeps its letters apart, as in Core Text. Three letters are found if two of them join as well.
 - `stagerise` and `stagetrunk.lineUp` give every character its share of a joined letter.
-- Such a face also has the kerning of older fonts, such as Helvetica, which a plain face leaves out. "AVATAR To" is 8 % narrower with it.
-- `addFont` takes 20 to 80 ms longer, once in `setup`.
+- The film's own font also has the kerning of older fonts, such as Helvetica, unless it is plain. "AVATAR To" is 8 % narrower with it.
+- `addFont` takes 20 to 80 ms longer than with a plain font, once in `setup`.
+- The colon in "10:42" stands higher than the one in "at: 10", as in Core Text, also with tracking. Each face says itself between which characters: SF between figures and capitals, Serif between figures only, Mono nowhere. In the tabular face all signs stand at the height of capitals.
 
 `stagetrunk.width(rig, letters, words, points, track)` is the true width of a line. `stage.width`, and with it `writeCentered` and `writeRight`, count with upstream's table of the system faces. For a film's own font that is a guess, so center its lines with `stagetrunk.width`.
 
@@ -359,7 +366,7 @@ pyramid   point   points   detector   detect   estimate   mask, polygon, key, co
 ## Differences
 
 - **Order.** Shapes, text and pictures land in the order they were declared. Upstream draws all quads and then all text in each layer.
-- **Text** stands at its exact place unless `stage.loosen` pulls it to whole pixels, as the camera does at rest. Letters join only in a font from `font.joined`, where upstream on a Mac always joins them. Core Text also raises the colon between two digits in the system faces, as in 10:42, and `font.render` does, but the stage does not. Widths are within 0.0007 em per letter of the system's. ROUNDED is up to 0.80 pixels off, and SERIF up to 0.46.
+- **Text** stands at its exact place unless `stage.loosen` pulls it to whole pixels, as the camera does at rest. Fonts that change the shape of signs by their neighbours without joining them, such as the arrow "->" of programming fonts, keep the single signs. Beside a colon, a figure followed by a capital of another script counts as Latin. Widths are within 0.0007 em per letter of the system's. ROUNDED is up to 0.80 pixels off, and SERIF up to 0.46.
 - **Edges.** Straight sides cover pixels by area, and SVG and animated text are filled exactly. There is no tolerance and no budget of triangles for them. Shadows are within 0.0006 of the exact Gaussian.
 - **Clips** cut by every clip around them, including the round corners of the outer ones.
 - **Layers.** Upstream flattens a layer to a texture as large as the frame, so what stands outside is lost. Here it slides in whole. A layer with effects or a puppet is still cut at the frame. Layers do not nest, as upstream, but groups of them do.
@@ -402,8 +409,6 @@ The tests write pictures of every kit component, of nine moments of a camera mov
 ## Requests
 
 - docs/COVERAGE.md: the rows for `ui.View`, for groups of layers and for letters that join are done.
-- commandscatalog: the recipe "Layer effect" ends with "Layers do not nest." It could go on with "Use stage.groupBegin to move several together."
-- docs/port/text.md: `font.write` and `font.advance` join letters with a font from `font.joined`.
 
 ## Language gaps
 

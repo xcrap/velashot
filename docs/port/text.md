@@ -21,8 +21,8 @@ Files are in `src/stage/text` unless a folder is given.
 | type_passes.blood | done | With its own glow and ripple, see Differences |
 | reveal.blood, reveal_painters.blood | done | |
 | captions.blood | done | Upstream writes SRT and WebVTT and does not read them. A plate is a color, not a `Surface` |
-| stage/draw.blood | partial | Only `draw_masked_rise` and `draw_slot_roll` |
-| stage/effects/glow.blood, turbulent_displace.blood | partial | What the type passes use: the ripple has one octave and a clear edge |
+| stage/draw.blood | done | `draw_masked_rise` and `draw_slot_roll` here. The rest is in `stage`, see [stage.md](stage.md) |
+| stage/effects/glow.blood, turbulent_displace.blood | done | In `effect`, see [vector2d.md](vector2d.md). The type passes keep their own short versions: their ripple has one octave and a clear edge |
 | captions_tests, captions_ext_tests, display_tests, font_collection_tests, metrics_tests, raster_tests, reveal_tests, settle_tests, type_style_tests | done | Checks of view nodes, draw bands and packed effect words became checks of pixels and geometry |
 | host/tests/exact_advance_mono_tests.blood, masked_rise_band_tests.blood | done | |
 | mac text files | done | `font` shapes most scripts. `native/mac/text.m` asks Core Text for the rest, see below |
@@ -71,7 +71,7 @@ font.render(mut c, d, s, x, y, pt, ink, alpha)   // x, y is the top left of the 
 font.path(d, s, x, y, pt) -> u64[]               // a Path to fill, stroke or warp
 ```
 
-`font.write` and `font.advance` keep their old results, without ligatures or fallback.
+`font.write` and `font.advance` keep their old results, without ligatures or fallback. With a font from `font.joined(d)` they join letters such as "fi" and do as `font.render` and `font.measure`. The stage joins them in every font of the film's own but one from `font.plain(d)`.
 
 ### lettering
 
