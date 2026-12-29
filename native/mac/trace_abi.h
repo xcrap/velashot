@@ -21,7 +21,7 @@ struct TraceCamera {
 
 struct TraceParams {
     abi_uint width, height, samples, bounces;
-    abi_uint seedLow, seedHigh, lights, passes;
+    abi_uint seedLow, seedHigh, lights, passes, means;
     float exposure, env[3];
     float firefly, normalSpread, depthSpread, coverage;
     struct TraceCamera open, close;

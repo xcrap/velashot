@@ -1,6 +1,6 @@
 // Made by translate.py from wide_core.metal and the packages below. Do not edit:
 // change those and run it again.
-// from aeae80954d18e3d3742b390d2bce5d8fed7c9bfa: bsdf bsdfcloth bsdffiber bsdffuzz bsdfwide light lightdome lightstar lighttree material materialvolume num pyronoise pyrotile scene texture trace traceair tracefire tracegrain tracelamp tracelens tracemap tracemist tracepane tracepath traceplan traceprobe tracereservoir traceskin tracesmokebox tracesmokefine tracesmokejet tracesmokelamp tracesmokelobe tracesmokemany tracesmokewalk tracesmokewet tracestack tracestellar tracesurface traceveil tracevolume traceweather tracewide vec world worldcast worldwide
+// from 1a4654bbd34383bdedde80ef8baa421b6a2beef8: bsdf bsdfcloth bsdffiber bsdffuzz bsdfwide light lightdome lightstar lighttree material materialvolume num oidn pyronoise pyrotile scene texture trace traceair tracefire tracegrain tracelamp tracelens tracemap tracemist tracepane tracepath traceplan traceprobe tracereservoir traceskin tracesmokebox tracesmokefine tracesmokejet tracesmokelamp tracesmokelobe tracesmokemany tracesmokewalk tracesmokewet tracestack tracestellar tracesurface traceveil tracevolume traceweather tracewide vec world worldcast worldwide
 
 // The part of the wide path tracer that is written by hand: numbers, random
 // keys, ray casts through Metal's structures. wide_paths.metal follows it, made
@@ -505,6 +505,8 @@ constant uint material_wetness = 64u;
 constant uint material_wetnessMap = 97u;
 constant uint material_wetnessMeshUv = 84u;
 constant uint materialvolume_head = 16u;
+constant uint oidn_front = 3u;
+constant uint oidn_guides = 8u;
 constant uint pyronoise_LOW32 = 0xFFFFFFFFu;
 constant uint pyrotile_LOW32 = 0xFFFFFFFFu;
 constant uint texture_channels = 2u;
@@ -611,6 +613,7 @@ constant uint tracepath_maskAt = 15u;
 constant uint tracepath_matte = 82u;
 constant uint tracepath_meter = 150u;
 constant uint tracepath_minAlpha = 20u;
+constant uint tracepath_mirrored = 155u;
 constant uint tracepath_normal = 60u;
 constant uint tracepath_passes = 0u;
 constant uint tracepath_pdf = 16u;
@@ -620,7 +623,7 @@ constant uint tracepath_rough = 67u;
 constant uint tracepath_sample = 55u;
 constant uint tracepath_scatters = 52u;
 constant uint tracepath_second = 68u;
-constant uint tracepath_size = 155u + 1u;
+constant uint tracepath_size = 158u + 1u;
 constant uint tracepath_skip = 39u;
 constant uint tracepath_skyLight = 76u;
 constant uint tracepath_spotAt = 83u;
@@ -662,6 +665,7 @@ constant uint traceplan_contactRange = 72u;
 constant uint traceplan_denoise = 6u;
 constant uint traceplan_edgeSamples = 92u;
 constant uint traceplan_exposure = 5u;
+constant uint traceplan_filter = 167u;
 constant uint traceplan_filterGlossy = 68u;
 constant uint traceplan_firefly = 69u;
 constant uint traceplan_fogBase = 98u;
@@ -679,6 +683,7 @@ constant uint traceplan_fogSun = 104u;
 constant uint traceplan_fogTime = 110u;
 constant uint traceplan_fogVariation = 108u;
 constant uint traceplan_groupLayer = 4u;
+constant uint traceplan_guideLayer = 32u;
 constant uint traceplan_height = 1u;
 constant uint traceplan_layers = 77u;
 constant uint traceplan_least = 75u;
@@ -2375,7 +2380,7 @@ static float3 tracestellar_corona(W_ w, uint r, float3 o, float3 d, float far, u
 
 template <typename P_>
 static ulong tracepath_saltOf(P_ p, uint event) {
-    return num_hash2(word64(p, tracepath_key, 155u) + p[tracepath_sample] * 0x9E3779B97F4A7C15ul, event);
+    return num_hash2(word64(p, tracepath_key, 158u) + p[tracepath_sample] * 0x9E3779B97F4A7C15ul, event);
 }
 
 template <typename P_>
@@ -9646,8 +9651,8 @@ static float tracevolume_phase(W_ w, uint look, float mu, bool simple) {
 
 template <typename W_, typename T_, typename O_, typename DIGITS_, typename P_, typename R_, typename Q_, typename V_, typename L_>
 far_call static void tracepath_directSmoke(W_ w, T_ t, O_ o, DIGITS_ digits, P_ p, R_ r, Q_ q, V_ v, L_ l, uint look, float3 x, float3 gain, bool simple, traceveil_Event e, uint axis) {
-    trace_Pair place = trace_draw(digits, word64(p, tracepath_key, 155u), p[tracepath_sample], axis);
-    trace_Pair select = trace_draw(digits, word64(p, tracepath_key, 155u), p[tracepath_sample], axis + 2u);
+    trace_Pair place = trace_draw(digits, word64(p, tracepath_key, 158u), p[tracepath_sample], axis);
+    trace_Pair select = trace_draw(digits, word64(p, tracepath_key, 158u), p[tracepath_sample], axis + 2u);
     tracelamp_propose(w, t, x, x, tracepath_gray(0.0f), place.a, place.b, select.a, l);
     float dense = real_of(l[light_densityAt]);
     float3 c = vec_load(l, light_lightAt);
@@ -9909,8 +9914,8 @@ static uint tracepath_smoke(W_ w, T_ t, O_ o, DIGITS_ digits, P_ p, R_ r, Q_ q, 
         tracepath_veil(w, o, p, stop, true);
     }
     float3 x = tracepath_along(from0, way0, stop);
-    trace_Pair u = trace_draw(digits, word64(p, tracepath_key, 155u), p[tracepath_sample], axis + 3u);
-    trace_Pair c = trace_draw(digits, word64(p, tracepath_key, 155u), p[tracepath_sample], axis + 5u);
+    trace_Pair u = trace_draw(digits, word64(p, tracepath_key, 158u), p[tracepath_sample], axis + 3u);
+    trace_Pair c = trace_draw(digits, word64(p, tracepath_key, 158u), p[tracepath_sample], axis + 5u);
     float3 d1 = tracevolume_sampleTurn(w, look, way0, scale < 1.0f, u.a, u.b, c.a);
     tracepath_ray(p, x, d1);
     tracepath_cloud(p, o, x, stop);
@@ -9979,7 +9984,7 @@ static bool tracepath_haze(W_ w, O_ o, DIGITS_ digits, P_ p, uint look, float di
             } else if (u < c.x + c.y || c.z <= 0.0f) {
                 rate = total.y;
             }
-            trace_Pair z = trace_draw(digits, word64(p, tracepath_key, 155u), p[tracepath_sample], axis - 1u);
+            trace_Pair z = trace_draw(digits, word64(p, tracepath_key, 158u), p[tracepath_sample], axis - 1u);
             u = num_clamp(z.a, 1e-12f, 1.0f);
             float t = dist;
             if (rate > 0.0f) {
@@ -9995,7 +10000,7 @@ static bool tracepath_haze(W_ w, O_ o, DIGITS_ digits, P_ p, uint look, float di
         }
     } else {
         if (b.x > 0.0f) {
-            trace_Pair z = trace_draw(digits, word64(p, tracepath_key, 155u), p[tracepath_sample], axis - 1u);
+            trace_Pair z = trace_draw(digits, word64(p, tracepath_key, 158u), p[tracepath_sample], axis - 1u);
             float u = num_clamp(z.a, 1e-12f, 1.0f);
             flight = num_min(flight, 0.0f - num_log(u) / b.x);
         }
@@ -10008,7 +10013,7 @@ static bool tracepath_haze(W_ w, O_ o, DIGITS_ digits, P_ p, uint look, float di
     if (flight >= dist) {
         return false;
     }
-    trace_Pair u = trace_draw(digits, word64(p, tracepath_key, 155u), p[tracepath_sample], axis + 3u);
+    trace_Pair u = trace_draw(digits, word64(p, tracepath_key, 158u), p[tracepath_sample], axis + 3u);
     float3 d = vec_load(p, tracepath_way);
     float3 q = tracepath_along(vec_load(p, tracepath_from), d, flight);
     tracepath_ray(p, q, tracevolume_turn(d, real_of(look_word(w, look, material_phaseG)), u.a, u.b));
@@ -10301,6 +10306,41 @@ static bool tracepath_smoothCover(W_ w, S_ s, uint look) {
     return num_clamp01(bsdfwide_masked(w, s, look, material_transmissionRoughness, material_transmissionRoughnessMask)) <= 0.06f;
 }
 
+template <typename W_>
+static float worldcast_mapRed(W_ w, uint map, float u, float v) {
+    uint base = scene_word(w, 11u);
+    uint head = base + w[base + (map & material_indexBits)];
+    texture_Rgba c = material_lookLevel(w, map, head, u, 1.0f - v, 0u);
+    return c.r;
+}
+
+template <typename W_>
+static bool tracepath_faint(W_ w, uint look, worldcast_Hit h) {
+    uint map = look_word(w, look, material_alphaMap);
+    if ((map == 0u) || (scene_word(w, 9u) == 0u) || real_of(look_word(w, look, material_alphaCutoff)) > 0.0f || (w[scene_word(w, 14u) + h.object * worldwide_objectSize] == 2u)) {
+        return false;
+    }
+    uint e = scene_word(w, 9u) + h.triangle * scene_word(w, 16u);
+    float a = 1.0f - h.u - h.v;
+    float x = real_of(w[e]) * a + real_of(w[e + 2u]) * h.u + real_of(w[e + 4u]) * h.v;
+    float y = real_of(w[e + 1u]) * a + real_of(w[e + 3u]) * h.u + real_of(w[e + 5u]) * h.v;
+    float k = real_of(look_word(w, look, material_uvScale));
+    return worldcast_mapRed(w, map, x * k, y * k) < 0.35f;
+}
+
+template <typename S_>
+static float3 tracepath_lacquered(S_ s) {
+    float3 n = vec_load(s, bsdfwide_frame + 6u);
+    float a = real_of(s[bsdfwide_coat]);
+    float b = real_of(s[bsdfwide_coatRough]);
+    if (!(a > 0.5f) || !(b < 0.25f)) {
+        return n;
+    }
+    a = num_clamp01(a * 2.0f - 1.0f);
+    b = num_clamp01(b * 4.0f);
+    return vec_unit(vec_mix(n, vec_load(s, bsdfwide_coatFrame + 6u), a * a * (3.0f - 2.0f * a) * (1.0f - b * b * (3.0f - 2.0f * b)) * 0.5f));
+}
+
 static float tracepath_slab(float r, float t) {
     return r + (1.0f - r) * (1.0f - r) * r * t * t / num_max(1.0f - r * r * t * t, 1e-06f);
 }
@@ -10487,7 +10527,7 @@ static bool tracepath_glass(W_ w, T_ t, O_ o, DIGITS_ digits, PLATE_ plate, P_ p
     float3 n = vec_load(s, bsdfwide_frame + 6u);
     float3 k = vec_load(p, tracepath_weight);
     bool inside = q[tracestack_size] > 0u;
-    trace_Pair choice = trace_draw(digits, word64(p, tracepath_key, 155u), p[tracepath_sample], axis + 2u);
+    trace_Pair choice = trace_draw(digits, word64(p, tracepath_key, 158u), p[tracepath_sample], axis + 2u);
     float3 outer = traceskin_off(w, x, g);
     bool probes = (!inside && event + 1u < p[tracepath_limit]) && event < 4u;
     bool films = real_of(look_word(w, look, material_filmThickness)) > 0.0f;
@@ -10554,9 +10594,9 @@ static bool tracepath_glass(W_ w, T_ t, O_ o, DIGITS_ digits, PLATE_ plate, P_ p
         return true;
     }
     bool spectral = real_of(look_word(w, look, material_dispersion)) > 0.0f && (real_of(p[tracepath_lambda]) == 0.0f);
-    uint band = (p[tracepath_sample] + uint(num_hash(word64(p, tracepath_key, 155u) + 31u) % 3u)) % 3u;
+    uint band = (p[tracepath_sample] + uint(num_hash(word64(p, tracepath_key, 158u) + 31u) % 3u)) % 3u;
     if (spectral) {
-        float u = num_unit(num_hash2(word64(p, tracepath_key, 155u), p[tracepath_sample] / 3u + 47u));
+        float u = num_unit(num_hash2(word64(p, tracepath_key, 158u), p[tracepath_sample] / 3u + 47u));
         float nm = 0.425f + 0.085f * u;
         if (band == 0u) {
             nm = 0.6f + 0.07f * u;
@@ -10577,7 +10617,7 @@ static bool tracepath_glass(W_ w, T_ t, O_ o, DIGITS_ digits, PLATE_ plate, P_ p
     bool total = false;
     float3 to = d;
     if (frost > 0.0f) {
-        trace_Pair u = trace_draw(digits, word64(p, tracepath_key, 155u), p[tracepath_sample], axis + 3u);
+        trace_Pair u = trace_draw(digits, word64(p, tracepath_key, 158u), p[tracepath_sample], axis + 3u);
         bsdfwide_Bend b = bsdfwide_bend(s, w, d, eta, frost, event, u.a, u.b, choice.a);
         if (b.kind == 0u) {
             return false;
@@ -12634,13 +12674,13 @@ static bool tracelamp_connect(W_ w, T_ t, O_ o, S_ s, R_ r, Q_ q, V_ v, L_ l, ui
 
 template <typename W_, typename T_, typename O_, typename DIGITS_, typename P_, typename S_, typename R_, typename Q_, typename V_, typename L_>
 static void tracepath_direct(W_ w, T_ t, O_ o, DIGITS_ digits, P_ p, S_ s, R_ r, Q_ q, V_ v, L_ l, uint axis, bool last, bool split, float keep) {
-    trace_Pair u = trace_draw(digits, word64(p, tracepath_key, 155u), p[tracepath_sample], axis);
-    trace_Pair select = trace_draw(digits, word64(p, tracepath_key, 155u), p[tracepath_sample], axis + 2u);
+    trace_Pair u = trace_draw(digits, word64(p, tracepath_key, 158u), p[tracepath_sample], axis);
+    trace_Pair select = trace_draw(digits, word64(p, tracepath_key, 158u), p[tracepath_sample], axis + 2u);
     float scale = 1.0f;
     ulong seed = tracepath_saltOf(p, axis);
     uint at = tracelamp_room;
     if (((axis == 5u) && (t[light_tableSeeds] != 0u)) && ((plan_word(o, traceplan_past) == 0u) || real_of(s[bsdfwide_metal]) < 0.75f)) {
-        scale = tracereservoir_reuse(w, t, o, s, l, u.a, u.b, select.a, p[tracepath_spotAt], vec_length(vec_sub(vec_load(s, bsdfwide_point), vec_load(p, tracepath_camera))), word64(p, tracepath_key, 155u), p[tracepath_sample], last);
+        scale = tracereservoir_reuse(w, t, o, s, l, u.a, u.b, select.a, p[tracepath_spotAt], vec_length(vec_sub(vec_load(s, bsdfwide_point), vec_load(p, tracepath_camera))), word64(p, tracepath_key, 158u), p[tracepath_sample], last);
         at = l[tracereservoir_chosenAt];
         if (!(scale > 0.0f)) {
             return;
@@ -12761,8 +12801,8 @@ static float tracepath_slopeOf(S_ s) {
 
 template <typename W_, typename T_, typename O_, typename DIGITS_, typename P_, typename S_, typename R_, typename Q_, typename V_>
 static void tracepath_embers(W_ w, T_ t, O_ o, DIGITS_ digits, P_ p, S_ s, R_ r, Q_ q, V_ v, uint axis, bool last, bool split, float keep) {
-    trace_Pair u = trace_draw(digits, word64(p, tracepath_key, 155u), p[tracepath_sample], axis + 7u);
-    trace_Pair z = trace_draw(digits, word64(p, tracepath_key, 155u), p[tracepath_sample], axis + 9u);
+    trace_Pair u = trace_draw(digits, word64(p, tracepath_key, 158u), p[tracepath_sample], axis + 7u);
+    trace_Pair z = trace_draw(digits, word64(p, tracepath_key, 158u), p[tracepath_sample], axis + 9u);
     uint at = tracefire_pick(w, u.a);
     if (at == 0u) {
         return;
@@ -13041,7 +13081,7 @@ far_call static bool tracepath_step(W_ w, T_ t, LUT_ lut, O_ o, DIGITS_ digits, 
         pane = tracepane_nearest(w, a, d, far);
     }
     if (!inside && (scene_word(w, 29u) != 0u)) {
-        tracepath_burn(w, digits, p, pane.t, trace_draw(digits, word64(p, tracepath_key, 155u), p[tracepath_sample], axis + 10u));
+        tracepath_burn(w, digits, p, pane.t, trace_draw(digits, word64(p, tracepath_key, 158u), p[tracepath_sample], axis + 10u));
     }
     if (!inside && traceair_hazy(o)) {
         vec_store(p, tracepath_weight, vec_mul(vec_load(p, tracepath_weight), traceair_left(o, a, d, pane.t, tracepath_saltOf(p, axis + 0x53u))));
@@ -13288,7 +13328,7 @@ far_call static bool tracepath_step(W_ w, T_ t, LUT_ lut, O_ o, DIGITS_ digits, 
     if (mapped || ((scene_word(w, 29u) != 0u) && !solid)) {
         tracepath_shine(p, look_word(w, look, material_lightGroup), vec_scale(vec_load(p, tracepath_weight), vec_load(s, bsdfwide_emission)));
     }
-    trace_Pair fate = trace_draw(digits, word64(p, tracepath_key, 155u), p[tracepath_sample], axis + 5u);
+    trace_Pair fate = trace_draw(digits, word64(p, tracepath_key, 158u), p[tracepath_sample], axis + 5u);
     float rest = fate.b;
     float clear = 0.0f;
     float index = real_of(look_word(w, look, material_ior));
@@ -13318,8 +13358,21 @@ far_call static bool tracepath_step(W_ w, T_ t, LUT_ lut, O_ o, DIGITS_ digits, 
         cover = cover && (p[tracepath_chain] != 0u);
     }
     bool guides = first || ((p[tracepath_chain] != 0u) && !cover);
+    if (((((guides && (event == 0u)) && (plan_word(o, traceplan_filter) != 0u)) && (plan_word(o, traceplan_denoise) == 0u)) && (mask == worldwide_primary)) && !solid) {
+        if (tracepath_faint(w, look, h)) {
+            p[tracepath_id] = tracepath_image;
+            p[tracepath_chain] = 0u;
+            guides = false;
+        }
+    }
     if (guides) {
         vec_store(p, tracepath_normal, vec_load(s, bsdfwide_frame + 6u));
+        if ((plan_word(o, traceplan_filter) != 0u) && !glassy) {
+            vec_store(p, tracepath_normal, tracepath_lacquered(s));
+        }
+        if ((((plan_word(o, traceplan_filter) != 0u) && plan_word(o, traceplan_denoise) > 0u) && (event == 0u)) && hairy) {
+            vec_store(p, tracepath_normal, float3(0.0f, 0.0f, -2.0f));
+        }
         p[tracepath_matte] = 0u;
         if (p[tracepath_maskAt] == worldwide_primary) {
             p[tracepath_matte] = look_word(w, look, material_matteGroup);
@@ -13459,7 +13512,7 @@ far_call static bool tracepath_step(W_ w, T_ t, LUT_ lut, O_ o, DIGITS_ digits, 
     p[tracepath_caustic] = 0u;
     bool fibrous = s[bsdfwide_hair] != 0u;
     bool leaves = real_of(s[bsdfwide_through]) > 0.0f;
-    trace_Pair turn = trace_draw(digits, word64(p, tracepath_key, 155u), p[tracepath_sample], axis + 3u);
+    trace_Pair turn = trace_draw(digits, word64(p, tracepath_key, 158u), p[tracepath_sample], axis + 3u);
     c = bsdfwide_sample(s, turn.a, turn.b, fate.a);
     if (known >= 1.0f && (real_of(s[bsdfwide_glossPick]) == 0.0f)) {
         return false;
@@ -13547,7 +13600,7 @@ static void tracepath_follow(W_ w, T_ t, LUT_ lut, O_ o, DIGITS_ digits, PLATE_ 
     trace_Pair film = trace_draw(digits, seed, n, 0u);
     trace_Pair lens = trace_draw(digits, seed, n, 2u);
     trace_Pair when = trace_draw(digits, seed, n, 4u);
-    set_word64(p, tracepath_key, 155u, seed);
+    set_word64(p, tracepath_key, 158u, seed);
     p[tracepath_spotAt] = y * plan_word(o, traceplan_width) + x;
     p[tracepath_sample] = n;
     p[tracepath_time] = word_of(when.a);
@@ -13593,6 +13646,9 @@ static void tracepath_follow(W_ w, T_ t, LUT_ lut, O_ o, DIGITS_ digits, PLATE_ 
         return;
     }
     for (uint i = 0u; i < 3u; i++) {
+        p[tracepath_mirrored + i] = p[tracepath_sum + i];
+    }
+    for (uint i = 0u; i < 3u; i++) {
         p[tracepath_from + i] = p[tracepath_forkFrom + i];
         p[tracepath_way + i] = p[tracepath_forkWay + i];
         p[tracepath_weight + i] = p[tracepath_forkWeight + i];
@@ -13611,12 +13667,13 @@ static void tracepath_follow(W_ w, T_ t, LUT_ lut, O_ o, DIGITS_ digits, PLATE_ 
         p[i] = 0u;
     }
     p[tracepath_scatters] = 0u;
-    set_word64(p, tracepath_key, 155u, word64(p, tracepath_key, 155u) ^ 0x5bd1e995u);
+    set_word64(p, tracepath_key, 158u, word64(p, tracepath_key, 158u) ^ 0x5bd1e995u);
     tracestack_wipe(q, tracestack_size);
     event = 1u;
     while (tracepath_step(w, t, lut, o, digits, plate, p, s, r, q, v, l, k, event, pixel, true)) {
         event = event + 1u;
     }
+    vec_store(p, tracepath_mirrored, vec_sub(vec_load(p, tracepath_sum), vec_load(p, tracepath_mirrored)));
 }
 
 static bool tracewide_finite(float x) {
@@ -13649,13 +13706,13 @@ static void trace_add(SUM_ sum, ONE_ one, uint at, float scale) {
     sum[7u] = word_of(real_of(sum[7u]) + b * sign / 3.0f);
 }
 
-static uint trace_mixed() {
-    return 0xFFFFFFFEu;
-}
-
 template <typename B_>
 static void tracewide_plus(B_ b, uint at, float x) {
     b[at] = word_of(real_of(b[at]) + x);
+}
+
+static uint trace_mixed() {
+    return 0xFFFFFFFEu;
 }
 
 template <typename O_, typename B_>
@@ -13721,6 +13778,12 @@ static uint tracewide_layerAt(uint layers, uint layer) {
     }
     if ((layers & traceplan_starLayer) != 0u) {
         at = at + 1u;
+    }
+    if (layer == traceplan_guideLayer) {
+        return at;
+    }
+    if ((layers & traceplan_guideLayer) != 0u) {
+        at = at + oidn_guides + oidn_front;
     }
     return at;
 }
@@ -13815,6 +13878,11 @@ static void tracewide_pixel_step(W_ w, T_ t, LUT_ lut, O_ o, DIGITS_ digits, PLA
             }
         }
         trace_add(b, one, 0u, 1.0f);
+        if ((z_.layers & traceplan_guideLayer) != 0u) {
+            for (uint i = 0u; i < 3u; i++) {
+                tracewide_plus(b, tracewide_extra + 37u + i, real_of(p[tracepath_mirrored + i]));
+            }
+        }
         if (z_.keeps || z_.refine) {
             uint here = p[tracepath_id];
             if ((z_.n == 0u) || ((z_.id == tracepath_image) && (here != z_.id))) {
@@ -13939,6 +14007,42 @@ static void tracewide_pixel_finish(W_ w, T_ t, LUT_ lut, O_ o, DIGITS_ digits, P
     }
     film[to + 16u] = b[tracewide_guide + 8u];
     film[to + 17u] = z_.id;
+    if ((z_.layers & traceplan_guideLayer) != 0u) {
+        uint at = to + tracewide_layerAt(z_.layers, traceplan_guideLayer);
+        uint shown = z_.n;
+        if (z_.id != tracepath_image) {
+            shown = z_.n - z_.images;
+        }
+        float share = float(z_.seen) / float(shown);
+        float darkest = 0.002f;
+        if (plan_word(o, traceplan_denoise) > 0u) {
+            darkest = 0.015f;
+        }
+        for (uint i = 0u; i < 3u; i++) {
+            film[at + i] = word_of(num_max(darkest, real_of(b[tracewide_guide + 3u + i]) * share + 1.0f - share));
+            film[at + 4u + i] = word_of(real_of(b[tracewide_guide + i]) * share);
+            film[at + 8u + i] = word_of(real_of(b[tracewide_extra + 37u + i]) * c);
+        }
+        film[at + 3u] = word_of(real_of(b[tracewide_guide + 7u]) * share - 1.0f + share);
+        film[at + 7u] = word_of(real_of(b[tracewide_guide + 6u]) * share + 60000.0f * (1.0f - share));
+        if (z_.id == tracepath_image) {
+            for (uint i = 0u; i < 3u; i++) {
+                film[at + i] = word_of(1.0f);
+                film[at + 4u + i] = 0u;
+            }
+            film[at + 3u] = word_of(-0.5f);
+            film[at + 7u] = word_of(60000.0f);
+        } else if (plan_word(o, traceplan_denoise) > 0u && z_.lids > 0u) {
+            float a = float(z_.n);
+            if (z_.lids < z_.n || a * a - vec_dot(z_.leaning, z_.leaning) > 0.0004f * a * a || float(z_.images) > 0.2f * a) {
+                for (uint i = 0u; i < 3u; i++) {
+                    film[at + i] = word_of(1.0f);
+                }
+                film[at + 3u] = word_of(-0.5f);
+                vec_store(film, at + 4u, vec_mul(z_.leaning, 1.0f / float(z_.lids)));
+            }
+        }
+    }
     if ((z_.layers & traceplan_airLayer) != 0u) {
         uint at = to + tracewide_layerAt(z_.layers, traceplan_airLayer);
         for (uint i = 0u; i < 6u; i++) {
@@ -14023,14 +14127,6 @@ static float worldcast_ballHit(W_ w, uint p, float3 o, float3 d, float limit, fl
     float3 axis = vec_load(w, p + 9u);
     float s = 1.0f / stretch - 1.0f;
     return worldcast_roots(vec_add(f, vec_mul(axis, s * vec_dot(f, axis))), vec_add(d, vec_mul(axis, s * vec_dot(d, axis))), radius, limit);
-}
-
-template <typename W_>
-static float worldcast_mapRed(W_ w, uint map, float u, float v) {
-    uint base = scene_word(w, 11u);
-    uint head = base + w[base + (map & material_indexBits)];
-    texture_Rgba c = material_lookLevel(w, map, head, u, 1.0f - v, 0u);
-    return c.r;
 }
 
 template <typename W_>

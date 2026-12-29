@@ -53,6 +53,10 @@ id<MTLComputePipelineState> mac_pipeline_with(NSString *source, NSString *name, 
 bool mac_wait(id<MTLCommandBuffer> work, NSString *what, NSString **why);
 // A failure that leaves the scene to the CPU.
 vx_result mac_refuse(NSString *why);
+// Whether a new command waits, and the failure that says so. See hostCalled in native/pool.c.
+uint64_t vx_ext_hostCalled(void);
+static inline bool mac_called(void) { return vx_ext_hostCalled() != 0; }
+vx_result mac_stop(void);
 // Scenes of packages/worldwide, in gpu_wide.m. `film` takes the words of
 // tracewide.exposeBy, and `extra` packs what the plain tracer has no place for.
 // Counts a finished film in `pictures`.

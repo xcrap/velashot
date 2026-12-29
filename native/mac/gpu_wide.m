@@ -411,6 +411,7 @@ vx_result mac_wide(uint64_t *film, uint64_t filmLen, const uint64_t *world, uint
             const uint64_t w = MIN(width - x, side), h = MIN(height - y, side);
             uint64_t from = 0;
             while (from < samples) {
+                if (mac_called()) return mac_stop();
                 const uint64_t batch = MIN(samples - from, (uint64_t)MAX(1.0, pace * aim / (double)(w * h)));
                 struct WideParams p = {
                     .width = (uint32_t)width, .height = (uint32_t)height, .words = (uint32_t)words, .plate = (uint32_t)plateLen,

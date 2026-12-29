@@ -22,7 +22,7 @@ def source(*patterns):
 
 # Every variable that the code reads is in the list, and the list holds no other.
 code = source("packages/**/*.vel", "tools/*.vel", "native/*.c", "native/mac/*.m")
-read = set(re.findall(r'(?:setting|getenv)\("([A-Z_]+)"', code))
+read = set(re.findall(r'(?:setting|getenv)\("([A-Z0-9_]+)"', code))
 shell = source("velashot")
 told = {e["name"] for e in probe["env"]}
 assert read <= told, "packages/measureprobecli does not list " + ", ".join(sorted(read - told))

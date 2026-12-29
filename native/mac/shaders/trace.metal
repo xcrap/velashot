@@ -583,6 +583,12 @@ kernel void trace_resolve(constant TraceParams &p [[buffer(0)]],
     g.rough = s.seen == 0 ? -1.f : s.guide[7];
     g.second = s.guide[8];
     g.id = s.id;
+    if (p.means == 0) return;
+    // For another denoiser: the albedo over all samples, where a miss is white, and the
+    // share of the samples that hit something.
+    float share = float(s.seen) / count;
+    device float4 *means = (device float4 *)out;
+    means[to] = float4(float3(s.guide[3], s.guide[4], s.guide[5]) * share + 1.f - share, share);
 }
 
 // ---- Denoiser ----

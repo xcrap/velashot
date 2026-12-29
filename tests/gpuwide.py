@@ -36,3 +36,7 @@ with tempfile.TemporaryDirectory(dir=stage) as copy:
 run = subprocess.run([stage + "/run"], env={**os.environ, "VELASHOT_NO_GPU": "1"}, capture_output=True, text=True)
 assert run.returncode == 0, run.stderr
 assert run.stdout.startswith("skipped: VELASHOT_NO_GPU"), run.stdout
+
+if not open(stage + "/out.txt").read().startswith("skipped"):
+    run = subprocess.run([stage + "/run", stage, "stop", "--gpu"], input="next\n", capture_output=True, text=True)
+    assert run.returncode == 0 and run.stdout.endswith("stop ok\n"), run.stdout + run.stderr
