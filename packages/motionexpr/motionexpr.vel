@@ -1,0 +1,199 @@
+import clock
+import motionkey
+import motionpath
+
+// Shifts, steps and loops for keyframe tracks (core/anim/expressions.blood).
+// Shifts and posterization apply in call order. Loops apply to the time that
+// comes out, strictly outside the keys. One When can drive many tracks.
+
+// Continue goes on along the tangent at that end.
+enum Loop { None, Cycle, PingPong, Offset, Continue }
+
+// A signed time that keeps the whole range of the clock. `held` marks a sample
+// and hold, which has no speed.
+struct When {
+    ns: u64
+    negative: bool
+    held: bool
+    before: Loop
+    beforeSpans: u64
+    after: Loop
+    afterSpans: u64
+}
+
+fn when(t: u64) -> When {
+    return When(t, false, false, Loop.None, 0, Loop.None, 0)
+}
+
+fn moved(t: When, ns: u64, negative: bool, held: bool) -> When {
+    return When(ns, negative, held, t.before, t.beforeSpans, t.after, t.afterSpans)
+}
+
+// A shift past either limit rests there. Before zero, a track without a loop
+// holds its first value.
+fn offset(t: When, by: i64) -> When {
+    d = u64(by)
+    if by < 0 { d = u64(i64(0) - by) }
+    if t.negative == (by < 0) {
+        if d > clock.forever() - t.ns { return moved(t, clock.forever(), t.negative, true) }
+        return moved(t, t.ns + d, t.negative, t.held)
+    }
+    if d >= t.ns { return moved(t, d - t.ns, d > t.ns && by < 0, t.held) }
+    return moved(t, t.ns - d, t.negative, t.held)
+}
+
+// Steps to the last frame of num / den frames per second, before zero too. Both
+// numbers are below 2^32. A zero stops time at zero.
+fn posterize(t: When, num: u64, den: u64) -> When {
+    if num == 0 || den == 0 { return moved(t, 0, false, true) }
+    if num >> 32 != 0 || den >> 32 != 0 { fail("a frame rate needs two numbers below 2^32") }
+    period = den * clock.perSecond()
+    // Whole seconds are reduced first, so every product fits at any time.
+    second = t.ns / clock.perSecond() % den * num % den
+    phase = (second * clock.perSecond() + t.ns % clock.perSecond() * num) % period
+    if t.negative && phase != 0 { phase = period - phase }
+    back = (phase + num - 1) % period / num
+    if !t.negative { return moved(t, t.ns - back, false, true) }
+    return moved(t, clock.addSat(t.ns, back), true, true)
+}
+
+// Repeats the first `spans` intervals before the first key. Zero is all of them.
+fn loopIn(t: When, loop: Loop, spans: u64) -> When {
+    return When(t.ns, t.negative, t.held, loop, spans, t.after, t.afterSpans)
+}
+
+// Repeats the last `spans` intervals after the last key.
+fn loopOut(t: When, loop: Loop, spans: u64) -> When {
+    return When(t.ns, t.negative, t.held, t.before, t.beforeSpans, loop, spans)
+}
+
+struct Phase {
+    rest: u64
+    odd: bool
+    cycles: f64
+}
+
+// Divides the time since `start`, rounding down. The gap before zero can take 65
+// bits, so quotients and remainders are combined without the sum.
+fn phase(t: When, start: u64, period: u64) -> Phase {
+    if !t.negative && t.ns >= start {
+        n = (t.ns - start) / period
+        return Phase((t.ns - start) % period, (n & 1) == 1, f64(n))
+    }
+    a = start
+    b = t.ns
+    if !t.negative {
+        a = start - t.ns
+        b = 0
+    }
+    ra = a % period
+    rb = b % period
+    rest = ra + rb
+    extra = 0
+    if ra >= period - rb {
+        rest = ra - (period - rb)
+        extra = 1
+    }
+    if rest != 0 { extra = extra + 1 }
+    odd = (((a / period) ^ (b / period) ^ extra) & 1) != 0
+    cycles = 0.0 - (f64(a / period) + f64(b / period) + f64(extra))
+    if rest == 0 { return Phase(0, odd, cycles) }
+    return Phase(period - rest, odd, cycles)
+}
+
+// Where to read a track, and what to add. `extend` is the seconds past an end,
+// `cycles` the repeats of the change from key `first` to key `last`.
+struct Lookup {
+    at: u64
+    reverse: bool
+    rest: bool
+    extend: f64
+    cycles: f64
+    first: u64
+    last: u64
+}
+
+fn plain(at: u64, rest: bool) -> Lookup {
+    return Lookup(at, false, rest, 0.0, 0.0, 0, 0)
+}
+
+// The times of a track are `stride` words apart from `base` on.
+fn lookup(t: When, track: vector, base: u64, stride: u64, n: u64) -> Lookup {
+    if n < 2 { return plain(0, true) }
+    end = n - 1
+    open = track[base]
+    close = track[base + end * stride]
+    early = t.negative || t.ns < open
+    if !early && t.ns <= close { return plain(t.ns, false) }
+    loop = t.after
+    spans = t.afterSpans
+    edge = close
+    if early {
+        loop = t.before
+        spans = t.beforeSpans
+        edge = open
+    }
+    if loop == Loop.None { return plain(edge, true) }
+    if loop == Loop.Continue {
+        s = f64(t.ns) - f64(edge)
+        if t.negative {
+            s = 0.0 - (f64(t.ns) + f64(edge))
+        } else if early {
+            s = 0.0 - f64(edge - t.ns)
+        } else {
+            s = f64(t.ns - edge)
+        }
+        return Lookup(edge, false, false, s / 1.0e9, 0.0, 0, 0)
+    }
+    if spans == 0 || spans > end { spans = end }
+    first = end - spans
+    last = end
+    if early {
+        first = 0
+        last = spans
+    }
+    start = track[base + first * stride]
+    finish = track[base + last * stride]
+    p = phase(t, start, finish - start)
+    if loop == Loop.PingPong && p.odd { return Lookup(finish - p.rest, true, false, 0.0, 0.0, 0, 0) }
+    cycles = 0.0
+    if loop == Loop.Offset { cycles = p.cycles }
+    return Lookup(start + p.rest, false, false, 0.0, cycles, first, last)
+}
+
+fn velocity(v: f64, l: Lookup, held: bool) -> f64 {
+    if held || l.rest { return 0.0 }
+    if l.reverse { return 0.0 - v }
+    return v
+}
+
+// The value and speed of a motionkey track.
+fn scalar(track: vector, t: When) -> clock.Pose {
+    l = lookup(t, track, 0, motionkey.ROW, motionkey.count(track))
+    p = motionkey.poseSide(track, l.at, l.reverse || l.extend > 0.0)
+    x = p.x
+    if l.cycles != 0.0 {
+        x = motionkey.bounded(x + l.cycles * (motionkey.value(track, l.last) - motionkey.value(track, l.first)))
+    } else if l.extend != 0.0 {
+        x = motionkey.bounded(x + l.extend * p.v)
+    }
+    return clock.Pose(x, velocity(p.v, l, t.held))
+}
+
+// The position and velocity of a motionpath track.
+fn point(track: vector, t: When) -> motionpath.PointPose {
+    l = lookup(t, track, motionpath.BASE, motionpath.ROW, motionpath.count(track))
+    p = motionpath.poseSide(track, l.at, l.reverse || l.extend > 0.0)
+    x = p.x
+    y = p.y
+    if l.cycles != 0.0 {
+        a = motionpath.point(track, l.first)
+        b = motionpath.point(track, l.last)
+        x = motionkey.bounded(x + l.cycles * (b.x - a.x))
+        y = motionkey.bounded(y + l.cycles * (b.y - a.y))
+    } else if l.extend != 0.0 {
+        x = motionkey.bounded(x + l.extend * p.vx)
+        y = motionkey.bounded(y + l.extend * p.vy)
+    }
+    return motionpath.PointPose(x, y, velocity(p.vx, l, t.held), velocity(p.vy, l, t.held))
+}

@@ -1,0 +1,982 @@
+import clock
+import color
+import motionbounds
+import noise
+import num
+import seqevent
+import seqhash
+import vec
+
+// Functions of place and time as data (core/field.blood and core/vec_field.blood).
+// Every node lives in one vector and is named by where it starts. A node only
+// refers to earlier ones, so the same node can be used many times. Lengths are
+// meters and times are signed nanoseconds. A result that is not finite is zero.
+//
+//     f = vector()
+//     ball = motionfield.sphere(mut f, vec.V3(0.0, 1.0, 0.0), 0.5)
+//     rough = motionfield.fbm(mut f, motionfield.perlin(4, 1))
+//     both = motionfield.add(mut f, ball, rough)
+//     d = motionfield.at(f, both, p, t)
+
+const MIN_NORM = 1.0e-9
+const MAX_OCTAVES = 16
+const CURL_SEED_B = 0x68BC21EB
+const CURL_SEED_C = 0x02E5BE93
+
+// In upstream's order: 24 scalar nodes, eight vector nodes and four color nodes.
+enum Node {
+    Const, Time, X, Y, Z, Curve, Sphere, Box, Plane, Fbm, Stamps, Custom, Add, Sub, Mul, Min, Max,
+    Clamp, Smoothstep, Remap, Scaled, Offset, Warp, Frozen,
+    VecConst, Xyz, Curl, Vortex, Radial, Grid, VecAdd, VecScale,
+    ColorConst, ColorRgb, Ramp, ColorMix
+}
+
+const VECTORS = 24
+const COLORS = 32
+
+// ---- Clean numbers
+
+fn clean(x: f64) -> f64 {
+    if clock.finite(x) { return x }
+    return 0.0
+}
+
+fn cleanVec(v: vec.V3) -> vec.V3 {
+    return vec.V3(clean(v.x), clean(v.y), clean(v.z))
+}
+
+fn cleanRgb(c: color.Rgb) -> color.Rgb {
+    return color.Rgb(clean(c.r), clean(c.g), clean(c.b))
+}
+
+fn positive(x: f64) -> f64 {
+    return num.max(clean(x), 0.0)
+}
+
+fn unitOr(v: vec.V3, fallback: vec.V3) -> vec.V3 {
+    c = cleanVec(v)
+    d = vec.length(c)
+    if clock.finite(d) && d > MIN_NORM { return vec.mul(c, 1.0 / d) }
+    return fallback
+}
+
+// Accepts the limits in either order.
+fn limit(x: f64, a: f64, b: f64) -> f64 {
+    low = num.min(clean(a), clean(b))
+    high = num.max(clean(a), clean(b))
+    if !clock.finite(x) { return low }
+    return num.clamp(x, low, high)
+}
+
+fn seconds(t: i64) -> f64 {
+    return f64(t) * 1.0e-9
+}
+
+// ---- Curves: a number that eases from key to key
+
+// A key takes seven words. The ease leads from it to the next key.
+const CURVE_KEY = 7
+
+fn curveKey(mut keys: vector, at: i64, value: f64, e: clock.Ease) {
+    push(mut keys, u64(at))
+    push(mut keys, floatBits(clean(value)))
+    push(mut keys, u64(e.curve))
+    push(mut keys, floatBits(e.x1))
+    push(mut keys, floatBits(e.y1))
+    push(mut keys, floatBits(e.x2))
+    push(mut keys, floatBits(e.y2))
+}
+
+fn easeOf(v: vector, at: u64) -> clock.Ease {
+    return clock.Ease(clock.Curve(v[at]), fromBits(v[at + 1]), fromBits(v[at + 2]), fromBits(v[at + 3]), fromBits(v[at + 4]))
+}
+
+fn sortedKeys(keys: vector, stride: u64, signed: bool, mut out: vector) {
+    times = vector()
+    for i in 0..keys.len / stride {
+        k = keys[i * stride]
+        // Both forms compare as plain words after this.
+        if signed { k = k ^ (1 << 63) } else { k = sortable(fromBits(k)) }
+        push(mut times, k)
+    }
+    order = vector()
+    clock.order(times, mut order)
+    for i in order { for k in 0..stride { push(mut out, keys[i * stride + k]) } }
+}
+
+fn sortable(x: f64) -> u64 {
+    bits = floatBits(x + 0.0)
+    if bits >> 63 == 1 { return bits ^ 0xFFFFFFFFFFFFFFFF }
+    return bits | 1 << 63
+}
+
+// The value of the sorted keys at `at` in `v`. It holds outside them, and without
+// keys it is zero.
+fn curveAt(v: vector, at: u64, n: u64, t: i64) -> f64 {
+    if n == 0 { return 0.0 }
+    last = at + (n - 1) * CURVE_KEY
+    if t <= i64(v[at]) { return fromBits(v[at + 1]) }
+    if t >= i64(v[last]) { return fromBits(v[last + 1]) }
+    low = 0
+    high = n - 1
+    while low + 1 < high {
+        mid = low + (high - low) / 2
+        if i64(v[at + mid * CURVE_KEY]) <= t { low = mid } else { high = mid }
+    }
+    a = at + low * CURVE_KEY
+    b = a + CURVE_KEY
+    // The difference of signed times is right as a word, even over 2^63.
+    u = f64(u64(t) - v[a]) / f64(v[b] - v[a])
+    from = fromBits(v[a + 1])
+    return from + (fromBits(v[b + 1]) - from) * clock.easeAt(easeOf(v, a + 2), u)
+}
+
+// ---- Noise
+
+enum Look { Perlin, Simplex, Worley, Ridged, Billow }
+
+// `scale` is per meter and `rate` per second. With a `period` above zero, in
+// nanoseconds, moving noise repeats without a seam.
+struct Noise {
+    scale: f64
+    octaves: u64
+    lacunarity: f64
+    gain: f64
+    seed: u64
+    look: Look
+    rate: f64
+    period: i64
+}
+
+// Upstream's defaults for one look.
+fn still(look: Look, scale: f64, octaves: u64, seed: u64) -> Noise {
+    return Noise(scale, octaves, 2.0, 0.5, seed, look, 0.0, 0)
+}
+
+fn perlin(octaves: u64, seed: u64) -> Noise {
+    return still(Look.Perlin, 1.0, octaves, seed)
+}
+
+fn moving(n: Noise, rate: f64, period: i64) -> Noise {
+    return Noise(n.scale, n.octaves, n.lacunarity, n.gain, n.seed, n.look, rate, period)
+}
+
+fn putNoise(mut f: vector, n: Noise) {
+    push(mut f, floatBits(n.scale))
+    push(mut f, n.octaves)
+    push(mut f, floatBits(n.lacunarity))
+    push(mut f, floatBits(n.gain))
+    push(mut f, n.seed)
+    push(mut f, u64(n.look))
+    push(mut f, floatBits(n.rate))
+    push(mut f, u64(n.period))
+}
+
+fn getNoise(f: vector, at: u64) -> Noise {
+    return Noise(fromBits(f[at]), f[at + 1], fromBits(f[at + 2]), fromBits(f[at + 3]), f[at + 4], Look(f[at + 5]),
+        fromBits(f[at + 6]), i64(f[at + 7]))
+}
+
+fn foldSeed(seed: u64) -> u64 {
+    m = num.mix64(seed)
+    return (m ^ (m >> 32)) & 0xFFFFFFFF
+}
+
+fn octavesOf(n: Noise) -> u64 {
+    if n.octaves > MAX_OCTAVES { return MAX_OCTAVES }
+    return n.octaves
+}
+
+// One moment of the noise. `flat` leaves out the fourth axis.
+fn slice3(n: Noise, p: vec.V3, w: f64, flat: bool) -> f64 {
+    octaves = octavesOf(n)
+    if octaves == 0 { return 0.0 }
+    lacunarity = limit(n.lacunarity, 0.0, 8.0)
+    gain = limit(n.gain, 0.0, 2.0)
+    seed = foldSeed(n.seed)
+    if n.look == Look.Worley {
+        sum = 0.0
+        norm = 0.0
+        amp = 1.0
+        freq = 1.0
+        for i in 0..octaves {
+            s = seed ^ foldSeed(i + 1)
+            near = noise.Pair(0.0, 0.0)
+            if flat {
+                near = noise.worley3V(s, p.x * freq, p.y * freq, p.z * freq)
+            } else {
+                near = noise.worley4V(s, p.x * freq, p.y * freq, p.z * freq, w * freq)
+            }
+            sum = sum + amp * near.a
+            norm = norm + amp
+            freq = freq * lacunarity
+            amp = amp * gain
+        }
+        return sum / norm
+    }
+    basis = noise.Basis.Perlin
+    kind = noise.Sum.Fbm
+    if n.look == Look.Simplex { basis = noise.Basis.Simplex }
+    if n.look == Look.Ridged { kind = noise.Sum.Ridged }
+    if n.look == Look.Billow { kind = noise.Sum.Turbulence }
+    spec = noise.Fractal(basis, kind, octaves, lacunarity, gain)
+    x = 0.0
+    if flat {
+        x = noise.fractal3V(seed, p.x, p.y, p.z, spec)
+    } else {
+        s = noise.fractal4(seed, p.x, p.y, p.z, w, spec)
+        x = s.value
+    }
+    if n.look == Look.Billow { return 2.0 * x - 1.0 }
+    return x
+}
+
+// Where moving noise is on its fourth axis. A loop fades between two moments one
+// period apart.
+struct Moment {
+    a: f64
+    b: f64
+    blend: f64
+}
+
+fn moment(n: Noise, t: i64) -> Moment {
+    rate = clean(n.rate)
+    if n.period <= 0 { return Moment(seconds(t) * rate, 0.0, 0.0) }
+    r = t % n.period
+    if r < 0 { r = r + n.period }
+    phase = f64(r) / f64(n.period)
+    span = seconds(n.period) * rate
+    return Moment(phase * span, (phase - 1.0) * span, phase * phase * (3.0 - 2.0 * phase))
+}
+
+fn cleanScale(n: Noise) -> f64 {
+    if clock.finite(n.scale) { return n.scale }
+    return 1.0
+}
+
+fn noiseAt(n: Noise, p: vec.V3, t: i64) -> f64 {
+    q = vec.mul(p, cleanScale(n))
+    if clean(n.rate) == 0.0 { return slice3(n, q, 0.0, true) }
+    m = moment(n, t)
+    a = slice3(n, q, m.a, false)
+    if n.period <= 0 { return a }
+    return a + (slice3(n, q, m.b, false) - a) * m.blend
+}
+
+fn potential(seed: u64, p: vec.V3, w: f64) -> noise.Sample {
+    return noise.simplex4(seed, p.x, p.y, p.z, w)
+}
+
+fn curlSlice(n: Noise, p: vec.V3, w: f64, flat: bool) -> vec.V3 {
+    sum = vec.V3(0.0, 0.0, 0.0)
+    octaves = octavesOf(n)
+    if octaves == 0 { return sum }
+    lacunarity = limit(n.lacunarity, 0.0, 8.0)
+    gain = limit(n.gain, 0.0, 2.0)
+    seed = foldSeed(n.seed)
+    norm = 0.0
+    amp = 1.0
+    freq = 1.0
+    for i in 0..octaves {
+        s = seed ^ foldSeed(i + 17)
+        q = vec.mul(p, freq)
+        turn = vec.V3(0.0, 0.0, 0.0)
+        if flat {
+            c = noise.curl3(s, q.x, q.y, q.z)
+            turn = vec.V3(c.x, c.y, c.z)
+        } else {
+            a = potential(s, q, w * freq)
+            b = potential(s ^ CURL_SEED_B, q, w * freq)
+            c = potential(s ^ CURL_SEED_C, q, w * freq)
+            turn = vec.V3(c.y - b.z, a.z - c.x, b.x - a.y)
+        }
+        sum = vec.add(sum, vec.mul(turn, amp))
+        norm = norm + amp
+        freq = freq * lacunarity
+        amp = amp * gain
+    }
+    return vec.mul(sum, 1.0 / norm)
+}
+
+fn curlAt(n: Noise, amp: f64, p: vec.V3, t: i64) -> vec.V3 {
+    if amp == 0.0 { return vec.V3(0.0, 0.0, 0.0) }
+    q = vec.mul(p, cleanScale(n))
+    if clean(n.rate) == 0.0 { return vec.mul(curlSlice(n, q, 0.0, true), amp) }
+    m = moment(n, t)
+    a = curlSlice(n, q, m.a, false)
+    if n.period <= 0 { return vec.mul(a, amp) }
+    return vec.mul(lerp(a, curlSlice(n, q, m.b, false), m.blend), amp)
+}
+
+fn lerp(a: vec.V3, b: vec.V3, u: f64) -> vec.V3 {
+    return vec.add(a, vec.mul(vec.sub(b, a), u))
+}
+
+// ---- Stamps: marks that events leave, such as wet spots, scorches and craters
+
+enum Mode { Add, Max, Replace }
+
+// A mark fades from `strength` in the middle to zero at `radius`, grows for `growth`
+// seconds, and dies away with the time constant `decay` if `fades` is set. Each
+// joule adds `energy` times its strength.
+struct Stamp {
+    radius: f64
+    strength: f64
+    falloff: f64
+    growth: f64
+    fades: bool
+    decay: f64
+    energy: f64
+    mode: Mode
+}
+
+// Upstream's defaults.
+fn stamp(radius: f64, strength: f64) -> Stamp {
+    return Stamp(radius, strength, 2.0, 0.05, false, 0.0, 0.0, Mode.Max)
+}
+
+fn stampsAt(f: vector, at: u64, p: vec.V3, t: i64) -> f64 {
+    r = clean(fromBits(f[at]))
+    if !(r > 0.0) { return 0.0 }
+    strength = clean(fromBits(f[at + 1]))
+    falloff = positive(fromBits(f[at + 2]))
+    growth = clean(fromBits(f[at + 3]))
+    fades = f[at + 4] == 1
+    tau = fromBits(f[at + 5])
+    perJoule = positive(fromBits(f[at + 6]))
+    mode = Mode(f[at + 7])
+    n = f[at + 8]
+    sum = 0.0
+    e = at + 9
+    // Rows of seqevent: time, energy in word four, position from word six.
+    end = e + n * seqevent.ROW
+    while e < end {
+        ns = i64(f[e] ^ seqevent.SIGN)
+        if ns > t { return sum }
+        d = vec.sub(p, vec.V3(fromBits(f[e + 6]), fromBits(f[e + 7]), fromBits(f[e + 8])))
+        square = vec.dot(d, d)
+        if square < r * r {
+            age = f64(u64(t) - u64(ns)) * 1.0e-9
+            grow = 1.0
+            if growth > 0.0 { grow = num.clamp01(age / growth) }
+            decay = 1.0
+            if fades {
+                decay = 0.0
+                if clock.finite(tau) && tau > 0.0 { decay = num.exp(0.0 - age / tau) }
+            }
+            radial = 1.0
+            if falloff != 0.0 { radial = num.pow(1.0 - sqrt(square) / r, falloff) }
+            x = clean(strength * (1.0 + perJoule * positive(fromBits(f[e + 4]))) * radial * grow * decay)
+            if mode == Mode.Add { sum = sum + x }
+            if mode == Mode.Max { sum = num.max(sum, x) }
+            if mode == Mode.Replace { sum = x }
+        }
+        e = e + seqevent.ROW
+    }
+    return sum
+}
+
+// ---- Scalar nodes
+
+fn node(mut f: vector, kind: Node) -> u64 {
+    push(mut f, u64(kind))
+    return f.len - 1
+}
+
+fn putVec(mut f: vector, v: vec.V3) {
+    push(mut f, floatBits(v.x))
+    push(mut f, floatBits(v.y))
+    push(mut f, floatBits(v.z))
+}
+
+fn getVec(f: vector, at: u64) -> vec.V3 {
+    return vec.V3(fromBits(f[at]), fromBits(f[at + 1]), fromBits(f[at + 2]))
+}
+
+fn constant(mut f: vector, x: f64) -> u64 {
+    id = node(mut f, Node.Const)
+    push(mut f, floatBits(clean(x)))
+    return id
+}
+
+// The time in seconds.
+fn time(mut f: vector) -> u64 {
+    return node(mut f, Node.Time)
+}
+
+fn x(mut f: vector) -> u64 {
+    return node(mut f, Node.X)
+}
+
+fn y(mut f: vector) -> u64 {
+    return node(mut f, Node.Y)
+}
+
+fn z(mut f: vector) -> u64 {
+    return node(mut f, Node.Z)
+}
+
+// The same value everywhere, from keys that `curveKey` listed in any order.
+fn curve(mut f: vector, keys: vector) -> u64 {
+    id = node(mut f, Node.Curve)
+    push(mut f, keys.len / CURVE_KEY)
+    sortedKeys(keys, CURVE_KEY, true, mut f)
+    return id
+}
+
+// Signed distances, negative inside.
+fn sphere(mut f: vector, center: vec.V3, radius: f64) -> u64 {
+    id = node(mut f, Node.Sphere)
+    putVec(mut f, cleanVec(center))
+    push(mut f, floatBits(positive(radius)))
+    return id
+}
+
+// `half` is half the size on each axis.
+fn box(mut f: vector, center: vec.V3, half: vec.V3) -> u64 {
+    id = node(mut f, Node.Box)
+    putVec(mut f, cleanVec(center))
+    putVec(mut f, cleanVec(half))
+    return id
+}
+
+fn plane(mut f: vector, normal: vec.V3, offset: f64) -> u64 {
+    id = node(mut f, Node.Plane)
+    putVec(mut f, unitOr(normal, vec.V3(0.0, 1.0, 0.0)))
+    push(mut f, floatBits(clean(offset)))
+    return id
+}
+
+fn fbm(mut f: vector, n: Noise) -> u64 {
+    id = node(mut f, Node.Fbm)
+    putNoise(mut f, n)
+    return id
+}
+
+// Copies a sorted list of seqevent into the node.
+fn stamps(mut f: vector, events: vector, s: Stamp) -> u64 {
+    id = node(mut f, Node.Stamps)
+    push(mut f, floatBits(s.radius))
+    push(mut f, floatBits(s.strength))
+    push(mut f, floatBits(s.falloff))
+    push(mut f, floatBits(s.growth))
+    if s.fades { push(mut f, 1) } else { push(mut f, 0) }
+    push(mut f, floatBits(s.decay))
+    push(mut f, floatBits(s.energy))
+    push(mut f, u64(s.mode))
+    push(mut f, seqevent.count(events))
+    for word in events { push(mut f, word) }
+    return id
+}
+
+// Your own function, told apart by `tag`. Read a field that has one with
+// `customAt`, which takes the function.
+fn custom(mut f: vector, tag: u64) -> u64 {
+    id = node(mut f, Node.Custom)
+    push(mut f, tag)
+    return id
+}
+
+fn pair(mut f: vector, kind: Node, a: u64, b: u64) -> u64 {
+    id = node(mut f, kind)
+    push(mut f, a)
+    push(mut f, b)
+    return id
+}
+
+fn add(mut f: vector, a: u64, b: u64) -> u64 {
+    return pair(mut f, Node.Add, a, b)
+}
+
+fn sub(mut f: vector, a: u64, b: u64) -> u64 {
+    return pair(mut f, Node.Sub, a, b)
+}
+
+fn mul(mut f: vector, a: u64, b: u64) -> u64 {
+    return pair(mut f, Node.Mul, a, b)
+}
+
+// The union of two distances.
+fn min(mut f: vector, a: u64, b: u64) -> u64 {
+    return pair(mut f, Node.Min, a, b)
+}
+
+// Their intersection.
+fn max(mut f: vector, a: u64, b: u64) -> u64 {
+    return pair(mut f, Node.Max, a, b)
+}
+
+fn clamp(mut f: vector, a: u64, low: f64, high: f64) -> u64 {
+    return pair3(mut f, Node.Clamp, a, low, high)
+}
+
+fn pair3(mut f: vector, kind: Node, a: u64, p: f64, q: f64) -> u64 {
+    id = node(mut f, kind)
+    push(mut f, a)
+    push(mut f, floatBits(p))
+    push(mut f, floatBits(q))
+    return id
+}
+
+// A smooth step from zero to one. Equal edges give a hard step.
+fn smoothstep(mut f: vector, a: u64, edge0: f64, edge1: f64) -> u64 {
+    return pair3(mut f, Node.Smoothstep, a, edge0, edge1)
+}
+
+fn remap(mut f: vector, a: u64, fromLow: f64, fromHigh: f64, toLow: f64, toHigh: f64) -> u64 {
+    id = pair3(mut f, Node.Remap, a, fromLow, fromHigh)
+    push(mut f, floatBits(toLow))
+    push(mut f, floatBits(toHigh))
+    return id
+}
+
+fn scaled(mut f: vector, a: u64, k: f64) -> u64 {
+    return pair(mut f, Node.Scaled, a, floatBits(clean(k)))
+}
+
+fn offset(mut f: vector, a: u64, k: f64) -> u64 {
+    return pair(mut f, Node.Offset, a, floatBits(clean(k)))
+}
+
+// Reads `a` at a place moved by the vector field `by`.
+fn warp(mut f: vector, a: u64, by: u64) -> u64 {
+    return pair(mut f, Node.Warp, a, by)
+}
+
+// Reads `a` at one time forever.
+fn frozen(mut f: vector, a: u64, t: i64) -> u64 {
+    return pair(mut f, Node.Frozen, a, u64(t))
+}
+
+// ---- Vector nodes
+
+fn vecConst(mut f: vector, v: vec.V3) -> u64 {
+    id = node(mut f, Node.VecConst)
+    putVec(mut f, cleanVec(v))
+    return id
+}
+
+fn xyz(mut f: vector, x: u64, y: u64, z: u64) -> u64 {
+    id = pair(mut f, Node.Xyz, x, y)
+    push(mut f, z)
+    return id
+}
+
+// Straight down. Earth has 9.81 meters per second squared.
+fn gravity(mut f: vector, g: f64) -> u64 {
+    return vecConst(mut f, vec.V3(0.0, 0.0 - clean(g), 0.0))
+}
+
+// Noise that swirls without sources or sinks.
+fn curl(mut f: vector, n: Noise, amp: f64) -> u64 {
+    id = node(mut f, Node.Curl)
+    putNoise(mut f, n)
+    push(mut f, floatBits(clean(amp)))
+    return id
+}
+
+// A steady wind with gusts: their strength, their detail per meter and how fast they
+// change per second.
+fn wind(mut f: vector, velocity: vec.V3, gust: f64, scale: f64, speed: f64, seed: u64) -> u64 {
+    steady = vecConst(mut f, velocity)
+    if clean(gust) == 0.0 { return steady }
+    turbulence = curl(mut f, moving(still(Look.Simplex, scale, 2, seed), speed, 0), gust)
+    return vecAdd(mut f, steady, turbulence)
+}
+
+// Turns around a line. A radius of zero does not fade.
+fn vortex(mut f: vector, origin: vec.V3, axis: vec.V3, strength: f64, radius: f64) -> u64 {
+    id = node(mut f, Node.Vortex)
+    putVec(mut f, cleanVec(origin))
+    putVec(mut f, unitOr(axis, vec.V3(0.0, 1.0, 0.0)))
+    push(mut f, floatBits(clean(strength)))
+    push(mut f, floatBits(positive(radius)))
+    return id
+}
+
+// Away from a point, or toward it if `strength` is negative.
+fn radial(mut f: vector, origin: vec.V3, strength: f64, falloff: f64) -> u64 {
+    id = node(mut f, Node.Radial)
+    putVec(mut f, cleanVec(origin))
+    push(mut f, floatBits(clean(strength)))
+    push(mut f, floatBits(positive(falloff)))
+    return id
+}
+
+// Samples on a grid, three words each, x first and z last. It is zero outside
+// `b`, and everywhere if the count is wrong.
+fn grid(mut f: vector, b: motionbounds.Bounds, nx: u64, ny: u64, nz: u64, data: vector) -> u64 {
+    id = node(mut f, Node.Grid)
+    n = data.len / 3
+    fits = b.full && nx > 0 && ny > 0 && nz > 0 && nx <= n && ny <= n && nz <= n
+    if fits { fits = nx * ny <= n && nx * ny * nz == n && data.len % 3 == 0 }
+    if !fits {
+        motionbounds.put(mut f, motionbounds.empty())
+        for i in 0..3 { push(mut f, 0) }
+        return id
+    }
+    motionbounds.put(mut f, b)
+    push(mut f, nx)
+    push(mut f, ny)
+    push(mut f, nz)
+    for word in data { push(mut f, floatBits(clean(fromBits(word)))) }
+    return id
+}
+
+fn vecAdd(mut f: vector, a: u64, b: u64) -> u64 {
+    return pair(mut f, Node.VecAdd, a, b)
+}
+
+// A vector field times a scalar one.
+fn vecScale(mut f: vector, a: u64, by: u64) -> u64 {
+    return pair(mut f, Node.VecScale, a, by)
+}
+
+// ---- Color nodes, in linear light
+
+fn colorConst(mut f: vector, c: color.Rgb) -> u64 {
+    id = node(mut f, Node.ColorConst)
+    k = cleanRgb(c)
+    putVec(mut f, vec.V3(k.r, k.g, k.b))
+    return id
+}
+
+fn colorRgb(mut f: vector, r: u64, g: u64, b: u64) -> u64 {
+    id = pair(mut f, Node.ColorRgb, r, g)
+    push(mut f, b)
+    return id
+}
+
+const STOP = 4
+
+fn stop(mut stops: vector, at: f64, c: color.Rgb) {
+    if clock.finite(at) {
+        push(mut stops, floatBits(at + 0.0))
+        k = cleanRgb(c)
+        putVec(mut stops, vec.V3(k.r, k.g, k.b))
+    }
+}
+
+// Colors along the value of a scalar field, from stops in any order. Without stops
+// it is black.
+fn ramp(mut f: vector, driver: u64, stops: vector) -> u64 {
+    id = node(mut f, Node.Ramp)
+    push(mut f, driver)
+    push(mut f, stops.len / STOP)
+    sortedKeys(stops, STOP, false, mut f)
+    return id
+}
+
+fn colorMix(mut f: vector, a: u64, b: u64, t: u64) -> u64 {
+    id = pair(mut f, Node.ColorMix, a, b)
+    push(mut f, t)
+    return id
+}
+
+// ---- Reading
+
+fn noCustom(p: vec.V3, t: f64, tag: u64) -> f64 {
+    fail("this field has a custom node. Read it with customAt.")
+    return 0.0
+}
+
+fn at(f: vector, id: u64, p: vec.V3, t: i64) -> f64 {
+    return customAt(f, id, p, t, noCustom)
+}
+
+// `own` gets the place, the time in seconds and the tag of a custom node.
+fn customAt(f: vector, id: u64, p: vec.V3, t: i64, own: fn(vec.V3, f64, u64) -> f64) -> f64 {
+    return clean(scalar(f, id, cleanVec(p), t, own))
+}
+
+fn boxAt(p: vec.V3, center: vec.V3, half: vec.V3) -> f64 {
+    x = num.abs(p.x - center.x) - num.max(half.x, 0.0)
+    y = num.abs(p.y - center.y) - num.max(half.y, 0.0)
+    z = num.abs(p.z - center.z) - num.max(half.z, 0.0)
+    outside = vec.length(vec.V3(num.max(x, 0.0), num.max(y, 0.0), num.max(z, 0.0)))
+    return outside + num.min(num.max(x, num.max(y, z)), 0.0)
+}
+
+fn scalar(f: vector, id: u64, p: vec.V3, t: i64, own: fn(vec.V3, f64, u64) -> f64) -> f64 {
+    kind = Node(f[id])
+    match kind {
+        Const { return fromBits(f[id + 1]) }
+        Time { return seconds(t) }
+        X { return p.x }
+        Y { return p.y }
+        Z { return p.z }
+        Curve { return curveAt(f, id + 2, f[id + 1], t) }
+        Sphere { return vec.length(vec.sub(p, getVec(f, id + 1))) - fromBits(f[id + 4]) }
+        Box { return boxAt(p, getVec(f, id + 1), getVec(f, id + 4)) }
+        Plane { return vec.dot(getVec(f, id + 1), p) - fromBits(f[id + 4]) }
+        Fbm { return noiseAt(getNoise(f, id + 1), p, t) }
+        Stamps { return stampsAt(f, id + 1, p, t) }
+        Custom { return own(p, seconds(t), f[id + 1]) }
+        Add { return customAt(f, f[id + 1], p, t, own) + customAt(f, f[id + 2], p, t, own) }
+        Sub { return customAt(f, f[id + 1], p, t, own) - customAt(f, f[id + 2], p, t, own) }
+        Mul { return customAt(f, f[id + 1], p, t, own) * customAt(f, f[id + 2], p, t, own) }
+        Min { return num.min(customAt(f, f[id + 1], p, t, own), customAt(f, f[id + 2], p, t, own)) }
+        Max { return num.max(customAt(f, f[id + 1], p, t, own), customAt(f, f[id + 2], p, t, own)) }
+        Clamp { return limit(customAt(f, f[id + 1], p, t, own), fromBits(f[id + 2]), fromBits(f[id + 3])) }
+        Smoothstep {
+            x = customAt(f, f[id + 1], p, t, own)
+            a = clean(fromBits(f[id + 2]))
+            b = clean(fromBits(f[id + 3]))
+            if num.abs(b - a) <= MIN_NORM {
+                if x >= b { return 1.0 }
+                return 0.0
+            }
+            u = limit((x - a) / (b - a), 0.0, 1.0)
+            return u * u * (3.0 - 2.0 * u)
+        }
+        Remap {
+            a = fromBits(f[id + 2])
+            d = fromBits(f[id + 3]) - a
+            low = fromBits(f[id + 4])
+            if !clock.finite(d) || num.abs(d) <= MIN_NORM { return low }
+            return low + (fromBits(f[id + 5]) - low) * ((customAt(f, f[id + 1], p, t, own) - a) / d)
+        }
+        Scaled { return customAt(f, f[id + 1], p, t, own) * fromBits(f[id + 2]) }
+        Offset { return customAt(f, f[id + 1], p, t, own) + fromBits(f[id + 2]) }
+        Warp { return customAt(f, f[id + 1], vec.add(p, customVecAt(f, f[id + 2], p, t, own)), t, own) }
+        Frozen { return customAt(f, f[id + 1], p, i64(f[id + 2]), own) }
+        VecConst, Xyz, Curl, Vortex, Radial, Grid, VecAdd, VecScale, ColorConst, ColorRgb, Ramp, ColorMix {
+            fail("node " + text(id) + " is not a scalar field")
+        }
+    }
+    return 0.0
+}
+
+fn vecAt(f: vector, id: u64, p: vec.V3, t: i64) -> vec.V3 {
+    return customVecAt(f, id, p, t, noCustom)
+}
+
+fn customVecAt(f: vector, id: u64, p: vec.V3, t: i64, own: fn(vec.V3, f64, u64) -> f64) -> vec.V3 {
+    // A grid is zero at a place that is not finite, not the value at the origin.
+    if Node(f[id]) == Node.Grid { return gridAt(f, id + 1, p) }
+    return cleanVec(three(f, id, cleanVec(p), t, own))
+}
+
+struct Place {
+    low: u64
+    high: u64
+    u: f64
+}
+
+fn along(x: f64, low: f64, high: f64, n: u64) -> Place {
+    if n <= 1 { return Place(0, 0, 0.0) }
+    u = (x - low) / (high - low) * f64(n - 1)
+    if u <= 0.0 { return Place(0, 0, 0.0) }
+    if u >= f64(n - 1) { return Place(n - 1, n - 1, 0.0) }
+    i = u64(u)
+    return Place(i, i + 1, u - f64(i))
+}
+
+fn gridAt(f: vector, at: u64, p: vec.V3) -> vec.V3 {
+    zero = vec.V3(0.0, 0.0, 0.0)
+    nx = f[at + 7]
+    if nx == 0 { return zero }
+    low = getVec(f, at + 1)
+    high = getVec(f, at + 4)
+    b = motionbounds.Bounds(low.x, low.y, low.z, high.x, high.y, high.z, true)
+    if !motionbounds.inside(b, p) { return zero }
+    ny = f[at + 8]
+    data = at + 10
+    x = along(p.x, low.x, high.x, nx)
+    y = along(p.y, low.y, high.y, ny)
+    z = along(p.z, low.z, high.z, f[at + 9])
+    near = lerp(gridRow(f, data + (z.low * ny + y.low) * nx * 3, x), gridRow(f, data + (z.low * ny + y.high) * nx * 3, x), y.u)
+    far = lerp(gridRow(f, data + (z.high * ny + y.low) * nx * 3, x), gridRow(f, data + (z.high * ny + y.high) * nx * 3, x), y.u)
+    return cleanVec(lerp(near, far, z.u))
+}
+
+fn gridRow(f: vector, row: u64, x: Place) -> vec.V3 {
+    return lerp(getVec(f, row + x.low * 3), getVec(f, row + x.high * 3), x.u)
+}
+
+fn three(f: vector, id: u64, p: vec.V3, t: i64, own: fn(vec.V3, f64, u64) -> f64) -> vec.V3 {
+    zero = vec.V3(0.0, 0.0, 0.0)
+    kind = Node(f[id])
+    if kind == Node.VecConst { return getVec(f, id + 1) }
+    if kind == Node.Xyz {
+        return vec.V3(customAt(f, f[id + 1], p, t, own), customAt(f, f[id + 2], p, t, own), customAt(f, f[id + 3], p, t, own))
+    }
+    if kind == Node.Curl { return curlAt(getNoise(f, id + 1), fromBits(f[id + 9]), p, t) }
+    if kind == Node.Vortex {
+        axis = getVec(f, id + 4)
+        rel = vec.sub(p, getVec(f, id + 1))
+        out = vec.sub(rel, vec.mul(axis, vec.dot(rel, axis)))
+        r = vec.length(out)
+        if !(r > MIN_NORM) { return zero }
+        speed = fromBits(f[id + 7])
+        radius = fromBits(f[id + 8])
+        if radius > 0.0 { speed = speed * num.exp(0.0 - r / radius * (r / radius)) }
+        return vec.mul(vec.cross(axis, out), speed / r)
+    }
+    if kind == Node.Radial {
+        rel = vec.sub(p, getVec(f, id + 1))
+        square = vec.dot(rel, rel)
+        if !(square > MIN_NORM * MIN_NORM) { return zero }
+        return vec.mul(rel, fromBits(f[id + 4]) / (1.0 + fromBits(f[id + 5]) * square) / sqrt(square))
+    }
+    if kind == Node.VecAdd { return vec.add(customVecAt(f, f[id + 1], p, t, own), customVecAt(f, f[id + 2], p, t, own)) }
+    if kind == Node.VecScale { return vec.mul(customVecAt(f, f[id + 1], p, t, own), customAt(f, f[id + 2], p, t, own)) }
+    fail("node " + text(id) + " is not a vector field")
+    return zero
+}
+
+fn colorAt(f: vector, id: u64, p: vec.V3, t: i64) -> color.Rgb {
+    return customColorAt(f, id, p, t, noCustom)
+}
+
+fn blend(a: color.Rgb, b: color.Rgb, u: f64) -> color.Rgb {
+    return cleanRgb(color.Rgb(a.r + (b.r - a.r) * u, a.g + (b.g - a.g) * u, a.b + (b.b - a.b) * u))
+}
+
+fn rgbOf(f: vector, at: u64) -> color.Rgb {
+    return color.Rgb(fromBits(f[at]), fromBits(f[at + 1]), fromBits(f[at + 2]))
+}
+
+fn customColorAt(f: vector, id: u64, place: vec.V3, t: i64, own: fn(vec.V3, f64, u64) -> f64) -> color.Rgb {
+    p = cleanVec(place)
+    kind = Node(f[id])
+    if kind == Node.ColorConst { return rgbOf(f, id + 1) }
+    if kind == Node.ColorRgb {
+        return color.Rgb(customAt(f, f[id + 1], p, t, own), customAt(f, f[id + 2], p, t, own), customAt(f, f[id + 3], p, t, own))
+    }
+    if kind == Node.Ramp {
+        n = f[id + 2]
+        if n == 0 { return color.Rgb(0.0, 0.0, 0.0) }
+        x = customAt(f, f[id + 1], p, t, own)
+        s = id + 3
+        last = s + (n - 1) * STOP
+        if x <= fromBits(f[s]) { return rgbOf(f, s + 1) }
+        if x >= fromBits(f[last]) { return rgbOf(f, last + 1) }
+        low = 0
+        high = n - 1
+        while low + 1 < high {
+            mid = low + (high - low) / 2
+            if fromBits(f[s + mid * STOP]) <= x { low = mid } else { high = mid }
+        }
+        a = s + low * STOP
+        b = a + STOP
+        d = fromBits(f[b]) - fromBits(f[a])
+        if !(d > MIN_NORM) { return rgbOf(f, b + 1) }
+        return blend(rgbOf(f, a + 1), rgbOf(f, b + 1), num.clamp01((x - fromBits(f[a])) / d))
+    }
+    if kind == Node.ColorMix {
+        u = num.clamp01(customAt(f, f[id + 3], p, t, own))
+        return blend(customColorAt(f, f[id + 1], p, t, own), customColorAt(f, f[id + 2], p, t, own), u)
+    }
+    fail("node " + text(id) + " is not a color field")
+    return color.Rgb(0.0, 0.0, 0.0)
+}
+
+// ---- Fingerprints
+
+fn putReal(mut h: byteVector, f: vector, from: u64, n: u64) {
+    for i in from..from + n { seqhash.putF64(mut h, fromBits(f[i])) }
+}
+
+fn putWords(mut h: byteVector, f: vector, from: u64, n: u64) {
+    for i in from..from + n { seqhash.putU64(mut h, f[i]) }
+}
+
+fn putSpec(mut h: byteVector, f: vector, at: u64) {
+    putReal(mut h, f, at, 1)
+    putWords(mut h, f, at + 1, 1)
+    putReal(mut h, f, at + 2, 2)
+    putWords(mut h, f, at + 4, 2)
+    putReal(mut h, f, at + 6, 1)
+    putWords(mut h, f, at + 7, 1)
+}
+
+// Adds everything that a node depends on, so that two fields with the same digest
+// give the same values. A custom node counts by its tag.
+fn put(mut h: byteVector, f: vector, id: u64) {
+    kind = Node(f[id])
+    n = f[id]
+    if n >= COLORS {
+        seqhash.putText(mut h, "ColorField")
+        n = n - COLORS
+    } else if n >= VECTORS {
+        seqhash.putText(mut h, "VecField")
+        n = n - VECTORS
+    } else {
+        seqhash.putText(mut h, "Field")
+    }
+    seqhash.putU64(mut h, n)
+    match kind {
+        Time, X, Y, Z { }
+        Const { putReal(mut h, f, id + 1, 1) }
+        Curve {
+            putWords(mut h, f, id + 1, 1)
+            for i in 0..f[id + 1] {
+                at = id + 2 + i * CURVE_KEY
+                putWords(mut h, f, at, 1)
+                putReal(mut h, f, at + 1, 1)
+                putWords(mut h, f, at + 2, 1)
+                if clock.Curve(f[at + 2]) == clock.Curve.Bezier { putReal(mut h, f, at + 3, 4) }
+            }
+        }
+        Sphere, Plane { putReal(mut h, f, id + 1, 4) }
+        Box { putReal(mut h, f, id + 1, 6) }
+        Fbm { putSpec(mut h, f, id + 1) }
+        Stamps {
+            putReal(mut h, f, id + 1, 4)
+            putWords(mut h, f, id + 5, 1)
+            putReal(mut h, f, id + 6, 2)
+            putWords(mut h, f, id + 8, 2 + f[id + 9] * seqevent.ROW)
+        }
+        Custom { putWords(mut h, f, id + 1, 1) }
+        Add, Sub, Mul, Min, Max, Warp, VecAdd, VecScale {
+            put(mut h, f, f[id + 1])
+            put(mut h, f, f[id + 2])
+        }
+        Clamp, Smoothstep {
+            put(mut h, f, f[id + 1])
+            putReal(mut h, f, id + 2, 2)
+        }
+        Remap {
+            put(mut h, f, f[id + 1])
+            putReal(mut h, f, id + 2, 4)
+        }
+        Scaled, Offset {
+            put(mut h, f, f[id + 1])
+            putReal(mut h, f, id + 2, 1)
+        }
+        Frozen {
+            put(mut h, f, f[id + 1])
+            putWords(mut h, f, id + 2, 1)
+        }
+        VecConst, ColorConst { putReal(mut h, f, id + 1, 3) }
+        Xyz, ColorRgb, ColorMix {
+            put(mut h, f, f[id + 1])
+            put(mut h, f, f[id + 2])
+            put(mut h, f, f[id + 3])
+        }
+        Curl {
+            putSpec(mut h, f, id + 1)
+            putReal(mut h, f, id + 9, 1)
+        }
+        Vortex { putReal(mut h, f, id + 1, 8) }
+        Radial { putReal(mut h, f, id + 1, 5) }
+        Grid {
+            putWords(mut h, f, id + 1, 1)
+            putReal(mut h, f, id + 2, 6)
+            putWords(mut h, f, id + 8, 3)
+            putReal(mut h, f, id + 11, f[id + 8] * f[id + 9] * f[id + 10] * 3)
+        }
+        Ramp {
+            put(mut h, f, f[id + 1])
+            putWords(mut h, f, id + 2, 1)
+            putReal(mut h, f, id + 3, f[id + 2] * STOP)
+        }
+    }
+}
+
+fn digest(f: vector, id: u64) -> seqhash.Digest {
+    h = byteVector()
+    put(mut h, f, id)
+    return seqhash.finish(h)
+}

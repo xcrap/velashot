@@ -1,0 +1,449 @@
+import host
+import seqevent
+import seqhash
+
+// Recordings of simulations (core/take.blood and core/solver.blood). A solver is a
+// vector of words and a function that moves it one step. Each frame is the first
+// words of that vector, so put what a film shows there, and the rest after it.
+//
+//     state = vector()
+//     push(mut state, floatBits(0.0))
+//     take = vector()
+//     seqtake.recordCached("cache", solver, spec, 1, mut state, step, mut take)?
+//     seqtake.number(take, seqtake.indexAt(take, t), 0)
+
+const VERSION = 1
+const HEADER_BYTES = 64
+const SEAL_BYTES = 32
+const MAX_BYTES = 1073741824
+const MAX_FRAMES = 1000000
+const MAX_HZ = 1000000
+
+// ---- Solvers
+
+// The time at the start of a step, its length and its number.
+struct Step {
+    ns: i64
+    dt: i64
+    index: u64
+}
+
+// Names a solver and its inputs. The four words are the digest of the inputs.
+struct Solver {
+    name: string
+    version: u64
+    a: u64
+    b: u64
+    c: u64
+    d: u64
+}
+
+// Fill `inputs` with the `put` functions of seqhash. Leave out what changes only
+// the look, so that such an edit keeps the recording.
+fn solver(name: string, version: u64, inputs: byteVector) -> Solver {
+    d = seqhash.finish(inputs)
+    return Solver(name, version, d.a, d.b, d.c, d.d)
+}
+
+fn digest(s: Solver) -> seqhash.Digest {
+    h = byteVector()
+    seqhash.putText(mut h, s.name)
+    seqhash.putU64(mut h, s.version)
+    seqhash.putDigest(mut h, seqhash.Digest(s.a, s.b, s.c, s.d))
+    return seqhash.finish(h)
+}
+
+// Two solvers in lockstep. Keep both in one vector, and let the step function
+// exchange first, then move one and then the other. `link` is what the exchange
+// depends on.
+fn coupled(x: Solver, y: Solver, link: byteVector) -> Solver {
+    h = byteVector()
+    seqhash.putDigest(mut h, digest(x))
+    seqhash.putDigest(mut h, digest(y))
+    seqhash.putDigest(mut h, seqhash.finish(link))
+    return solver("coupled(" + x.name + "," + y.name + ")", 1, h)
+}
+
+// A solver with a reaction that runs after each of its steps.
+fn hooked(x: Solver, hook: byteVector) -> Solver {
+    h = byteVector()
+    seqhash.putDigest(mut h, digest(x))
+    seqhash.putDigest(mut h, seqhash.finish(hook))
+    return solver("hooked(" + x.name + ")", 1, h)
+}
+
+// ---- The schedule
+
+enum Cache { Auto, Memory, Disk, Rebuild }
+
+// Records from `preroll` before zero to `tail` after the duration. Without a tail of
+// its own it adds one step, which covers the shutter of the last frame.
+struct Spec {
+    duration: i64
+    hz: u64
+    preroll: i64
+    ownTail: bool
+    tail: i64
+    seed: u64
+    cache: Cache
+}
+
+fn spec(duration: i64, hz: u64) -> Spec {
+    return Spec(duration, hz, 0, false, 0, 0, Cache.Auto)
+}
+
+fn withPreroll(s: Spec, ns: i64) -> Spec {
+    return Spec(s.duration, s.hz, ns, s.ownTail, s.tail, s.seed, s.cache)
+}
+
+fn withTail(s: Spec, ns: i64) -> Spec {
+    return Spec(s.duration, s.hz, s.preroll, true, ns, s.seed, s.cache)
+}
+
+fn withSeed(s: Spec, seed: u64) -> Spec {
+    return Spec(s.duration, s.hz, s.preroll, s.ownTail, s.tail, seed, s.cache)
+}
+
+fn withCache(s: Spec, cache: Cache) -> Spec {
+    return Spec(s.duration, s.hz, s.preroll, s.ownTail, s.tail, s.seed, cache)
+}
+
+struct Schedule {
+    start: i64
+    end: i64
+    dt: i64
+    tail: i64
+    hz: u64
+    steps: u64
+}
+
+fn schedule(s: Spec) -> Result<Schedule> {
+    if s.hz == 0 || s.hz > MAX_HZ {
+        return failure("take: " + text(s.hz) + " samples per second is outside 1 to " + text(MAX_HZ))
+    }
+    if s.duration < 0 { return failure("take: the duration must not be negative") }
+    if s.preroll < 0 { return failure("take: the preroll must not be negative") }
+    dt = 1_000_000_000 / s.hz
+    tail = i64(dt)
+    if s.ownTail { tail = s.tail }
+    if tail < 0 { return failure("take: the tail must not be negative") }
+    end = u64(s.duration) + u64(tail)
+    if end >> 63 != 0 { return failure("take: the duration and tail are too long") }
+    // Both parts are below 2^63, so the sum fits.
+    steps = (end + u64(s.preroll) + dt - 1) / dt
+    if end + u64(s.preroll) > 0xFFFFFFFFFFFFFFFF - dt { steps = MAX_FRAMES }
+    if steps >= MAX_FRAMES {
+        return failure("take: more than " + text(MAX_FRAMES) + " frames")
+    }
+    return success(Schedule(i64(0) - s.preroll, i64(end), i64(dt), tail, s.hz, steps))
+}
+
+// The digest that names a recording: the solver, its inputs, the schedule and the
+// seed.
+fn key(x: Solver, s: Spec) -> Result<seqhash.Digest> {
+    plan = schedule(s)?
+    h = byteVector()
+    seqhash.putText(mut h, "BSTK-KEY-V1")
+    seqhash.putU64(mut h, VERSION)
+    seqhash.putText(mut h, x.name)
+    seqhash.putU64(mut h, x.version)
+    seqhash.putDigest(mut h, seqhash.Digest(x.a, x.b, x.c, x.d))
+    seqhash.putI64(mut h, s.duration)
+    seqhash.putU64(mut h, s.hz)
+    seqhash.putI64(mut h, s.preroll)
+    seqhash.putI64(mut h, plan.tail)
+    seqhash.putU64(mut h, s.seed)
+    return success(seqhash.finish(h))
+}
+
+// ---- A take: twelve words, the frames, then the events
+
+const TIME = 0
+const FINISH = 1
+const STEP = 2
+const HZ = 3
+const FRAMES = 4
+const WIDTH = 5
+// Not zero if the take repeats after this time.
+const PERIOD = 6
+const DIGEST = 7
+const HEAD = 12
+
+fn head(mut take: vector, start: u64, end: u64, dt: u64, hz: u64, frames: u64, width: u64, period: u64, d: seqhash.Digest) {
+    clear(mut take)
+    push(mut take, start)
+    push(mut take, end)
+    push(mut take, dt)
+    push(mut take, hz)
+    push(mut take, frames)
+    push(mut take, width)
+    push(mut take, period)
+    push(mut take, d.a)
+    push(mut take, d.b)
+    push(mut take, d.c)
+    push(mut take, d.d)
+    push(mut take, 0)
+}
+
+fn hash(take: vector) -> seqhash.Digest {
+    return seqhash.Digest(take[DIGEST], take[DIGEST + 1], take[DIGEST + 2], take[DIGEST + 3])
+}
+
+// At least one.
+fn count(take: vector) -> u64 {
+    return take[FRAMES]
+}
+
+fn width(take: vector) -> u64 {
+    return take[WIDTH]
+}
+
+fn start(take: vector) -> i64 {
+    return i64(take[TIME])
+}
+
+fn end(take: vector) -> i64 {
+    return i64(take[FINISH])
+}
+
+// The frame at a time. It holds the first and the last frame outside the take.
+fn indexAt(take: vector, t: i64) -> u64 {
+    at = t
+    period = i64(take[PERIOD])
+    if period > 0 {
+        at = t % period
+        if at < 0 { at = at + period }
+    }
+    if at <= i64(take[TIME]) { return 0 }
+    i = (u64(at) - take[TIME]) / take[STEP]
+    if i >= take[FRAMES] { return take[FRAMES] - 1 }
+    return i
+}
+
+// Where frame i starts in the take.
+fn frame(take: vector, i: u64) -> u64 {
+    if i >= take[FRAMES] { fail("the take has no frame " + text(i)) }
+    return HEAD + i * take[WIDTH]
+}
+
+fn word(take: vector, i: u64, k: u64) -> u64 {
+    if k >= take[WIDTH] { fail("the frames have no word " + text(k)) }
+    return take[frame(take, i) + k]
+}
+
+fn number(take: vector, i: u64, k: u64) -> f64 {
+    return fromBits(word(take, i, k))
+}
+
+fn copyFrame(take: vector, i: u64, mut out: vector) {
+    clear(mut out)
+    at = frame(take, i)
+    for k in at..at + take[WIDTH] { push(mut out, take[k]) }
+}
+
+// Fills `out` with the events, for seqevent.
+fn events(take: vector, mut out: vector) {
+    clear(mut out)
+    for k in HEAD + take[FRAMES] * take[WIDTH]..take.len { push(mut out, take[k]) }
+}
+
+fn copyEvents(take: vector, mut out: vector) {
+    for k in HEAD + take[FRAMES] * take[WIDTH]..take.len { push(mut out, take[k]) }
+}
+
+// ---- Recording
+
+fn run(d: seqhash.Digest, plan: Schedule, width: u64, mut state: vector, step: scoped fn(Step, mut vector, mut vector) -> Result<bool>, mut take: vector) -> Result<bool> {
+    if state.len < width { return failure("take: the solver has fewer words than a frame") }
+    seen = vector()
+    head(mut take, u64(plan.start), u64(plan.end), u64(plan.dt), plan.hz, plan.steps + 1, width, 0, d)
+    for k in 0..width { push(mut take, state[k]) }
+    ns = u64(plan.start)
+    for i in 0..plan.steps {
+        step(Step(i64(ns), plan.dt, i), mut state, mut seen)?
+        for k in 0..width { push(mut take, state[k]) }
+        ns = ns + u64(plan.dt)
+    }
+    for x in seen { push(mut take, x) }
+    return success(true)
+}
+
+// Records in memory.
+fn record(x: Solver, s: Spec, width: u64, mut state: vector, step: scoped fn(Step, mut vector, mut vector) -> Result<bool>, mut take: vector) -> Result<bool> {
+    plan = schedule(s)?
+    d = key(x, s)?
+    return run(d, plan, width, mut state, step, mut take)
+}
+
+fn path(dir: string, d: seqhash.Digest) -> string {
+    return dir + "/" + seqhash.hex(d) + ".vtake"
+}
+
+// Loads the recording if `dir` has it, and records and stores it otherwise. A solver
+// that fails stores nothing, and a damaged file is recorded again. `state` stays as
+// it was when the recording is loaded.
+fn recordCached(dir: string, x: Solver, s: Spec, width: u64, mut state: vector, step: scoped fn(Step, mut vector, mut vector) -> Result<bool>, mut take: vector) -> Result<bool> {
+    plan = schedule(s)?
+    d = key(x, s)?
+    if s.cache != Cache.Memory && s.cache != Cache.Rebuild {
+        if load(dir, d, mut take)? {
+            same = take[TIME] == u64(plan.start) && take[FINISH] == u64(plan.end) && take[STEP] == u64(plan.dt)
+            if same && take[HZ] == plan.hz && take[FRAMES] == plan.steps + 1 && take[WIDTH] == width {
+                host.remove(path(dir, d) + ".tmp")
+                return success(true)
+            }
+        }
+    }
+    run(d, plan, width, mut state, step, mut take)?
+    if s.cache == Cache.Memory { return success(true) }
+    return save(dir, take)
+}
+
+// ---- Files: 64 bytes, the words of the take, then the digest of all before it
+//
+//     0   "VSTAKE01"         48  number of frames
+//     8   version, 4 bytes   56  length of the words in bytes
+//     12  zero, 4 bytes      64  start, end, step, rate, width, frames, events
+//     16  digest
+
+fn store(mut out: u8[], at: u64, x: u64) {
+    for i in 0..8 { out[at + i] = (x >> (i * 8)) & 255 }
+}
+
+fn fetch(data: u8[], at: u64) -> u64 {
+    x = 0
+    for i in 0..8 { x = x | data[at + i] << (i * 8) }
+    return x
+}
+
+fn magic() -> string {
+    return "VSTAKE01"
+}
+
+fn save(dir: string, take: vector) -> Result<bool> {
+    body = take.len - HEAD
+    n = HEADER_BYTES + (5 + body) * 8 + SEAL_BYTES
+    if n > MAX_BYTES { return failure("take: the recording is over 1 GiB") }
+    name = path(dir, hash(take))
+    for c in name { if c == 10 { return failure("take: a cache path cannot have a line feed") } }
+    out = heap(n)
+    label = magic()
+    for i in 0..8 { out[i] = label[i] }
+    out[8] = VERSION
+    for i in 0..4 { store(mut out, 16 + i * 8, take[DIGEST + i]) }
+    store(mut out, 48, take[FRAMES])
+    store(mut out, 56, (5 + body) * 8)
+    for i in 0..4 { store(mut out, 64 + i * 8, take[i]) }
+    store(mut out, 96, take[WIDTH])
+    for i in 0..body { store(mut out, 104 + i * 8, take[HEAD + i]) }
+    seal = seqhash.blake3(out, n - SEAL_BYTES)
+    store(mut out, n - 32, seal.a)
+    store(mut out, n - 24, seal.b)
+    store(mut out, n - 16, seal.c)
+    store(mut out, n - 8, seal.d)
+    host.makeDir(dir)
+    // The rename puts the whole file in place at once.
+    host.write(name + ".tmp", out)
+    if host.run("mv\n-f\n" + name + ".tmp\n" + name) != 0 { return failure("take: cannot write " + name) }
+    return success(true)
+}
+
+// Fills `take` from a file. The answer is false if it is missing or damaged, or
+// from another version.
+fn load(dir: string, d: seqhash.Digest, mut take: vector) -> Result<bool> {
+    name = path(dir, d)
+    if !host.exists(name) { return success(false) }
+    data = host.read(name)
+    return success(decode(data, d, mut take))
+}
+
+fn decode(data: u8[], d: seqhash.Digest, mut take: vector) -> bool {
+    clear(mut take)
+    n = data.len
+    if n < HEADER_BYTES + 40 + SEAL_BYTES || n > MAX_BYTES || n % 8 != 0 { return false }
+    label = magic()
+    for i in 0..8 { if data[i] != label[i] { return false } }
+    if fetch(data, 8) != VERSION { return false }
+    if !seqhash.equal(d, seqhash.Digest(fetch(data, 16), fetch(data, 24), fetch(data, 32), fetch(data, 40))) { return false }
+    if fetch(data, 56) != n - HEADER_BYTES - SEAL_BYTES { return false }
+    seal = seqhash.Digest(fetch(data, n - 32), fetch(data, n - 24), fetch(data, n - 16), fetch(data, n - 8))
+    if !seqhash.equal(seal, seqhash.blake3(data, n - SEAL_BYTES)) { return false }
+    frames = fetch(data, 48)
+    dt = fetch(data, 80)
+    hz = fetch(data, 88)
+    wide = fetch(data, 96)
+    words = (n - 104 - SEAL_BYTES) / 8
+    if frames == 0 || frames > MAX_FRAMES || dt == 0 || dt >> 63 != 0 || hz == 0 || hz > MAX_HZ { return false }
+    if i64(fetch(data, 72)) < i64(fetch(data, 64)) || wide > words / frames { return false }
+    head(mut take, fetch(data, 64), fetch(data, 72), dt, hz, frames, wide, 0, d)
+    for i in 0..words { push(mut take, fetch(data, 104 + i * 8)) }
+    seen = vector()
+    events(take, mut seen)
+    if seqevent.valid(seen) { return true }
+    clear(mut take)
+    return false
+}
+
+// ---- Views. To retime a take, read it at the time that a motiontime map gives.
+
+// Fills `out` with a take that repeats after `period`. The last `blend` of it fades
+// into what comes before the start, so record a preroll as long as the blend. The
+// words must be doubles if there is a blend.
+fn looped(take: vector, period: i64, blend: i64, mut out: vector) {
+    if period <= 0 || blend <= 0 {
+        clear(mut out)
+        for x in take { push(mut out, x) }
+        if period > 0 { out[PERIOD] = u64(period) }
+        return
+    }
+    dt = take[STEP]
+    fade = blend
+    if fade > period { fade = period }
+    n = u64(period) / dt + 1
+    if u64(period) % dt != 0 { n = n + 1 }
+    if n > MAX_FRAMES { n = MAX_FRAMES }
+    head(mut out, 0, u64(period), dt, take[HZ], n, take[WIDTH], u64(period), hash(take))
+    for i in 0..n {
+        t = i64(i * dt)
+        a = frame(take, indexAt(take, t))
+        if t >= period - fade {
+            w = f64(t - (period - fade)) / f64(fade)
+            if w > 1.0 { w = 1.0 }
+            b = frame(take, indexAt(take, t - period))
+            for k in 0..take[WIDTH] {
+                x = fromBits(take[a + k])
+                push(mut out, floatBits(x + (fromBits(take[b + k]) - x) * w))
+            }
+        } else {
+            for k in 0..take[WIDTH] { push(mut out, take[a + k]) }
+        }
+    }
+    copyEvents(take, mut out)
+}
+
+// Fills `out` with the same take after `change` turned each frame into `width` words.
+fn mapped(take: vector, width: u64, change: scoped fn(vector, mut vector), mut out: vector) {
+    head(mut out, take[TIME], take[FINISH], take[STEP], take[HZ], take[FRAMES], width, take[PERIOD], hash(take))
+    one = vector()
+    fresh = vector()
+    for i in 0..take[FRAMES] {
+        copyFrame(take, i, mut one)
+        clear(mut fresh)
+        change(one, mut fresh)
+        if fresh.len != width { fail("a mapped frame has " + text(fresh.len) + " words instead of " + text(width)) }
+        for x in fresh { push(mut out, x) }
+    }
+    copyEvents(take, mut out)
+}
+
+// Keeps `width` words from `first` on in every frame, such as one of two coupled
+// solvers.
+fn columns(take: vector, first: u64, width: u64, mut out: vector) {
+    if first + width > take[WIDTH] { fail("the frames have fewer words") }
+    head(mut out, take[TIME], take[FINISH], take[STEP], take[HZ], take[FRAMES], width, take[PERIOD], hash(take))
+    for i in 0..take[FRAMES] {
+        at = frame(take, i) + first
+        for k in at..at + width { push(mut out, take[k]) }
+    }
+    copyEvents(take, mut out)
+}
