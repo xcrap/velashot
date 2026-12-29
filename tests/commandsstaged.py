@@ -20,7 +20,7 @@ with tempfile.TemporaryDirectory() as home:
         shutil.copy2(os.path.join(root, name), home)
     # The tools as this checkout has them. tools/run.sh builds one again if it is too old.
     os.makedirs(os.path.join(home, '.build/tools'))
-    for name in ('layout', 'state_diff', 'proof_slice', 'rolls'):
+    for name in ('layout', 'lint', 'state_diff', 'proof_slice', 'rolls'):
         subprocess.run([os.path.join(root, 'tools/run.sh'), name, '--help'], capture_output=True, timeout=300, env=env)
         for end in ('', '.sources'):
             shutil.copy2(os.path.join(root, '.build/tools', name + end), os.path.join(home, '.build/tools'))

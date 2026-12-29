@@ -17,7 +17,7 @@ film = write(f.path('repo/ball'), read(f.run), 0o755)
 root = f.path('repo')
 write(os.path.join(root, 'fonts/Anton.ttf'), read(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'fonts/Anton.ttf')))
 write(os.path.join(root, 'ball.vel'), read(os.path.join(f.stage, 'check_farmfilm.vel')))
-# The tool `pick`, which the farm starts on this Mac.
+# The tools `pick` and `lint`, which the farm and the film start on this Mac.
 write(os.path.join(f.stage, 'tools/run.sh'), '#!/bin/sh\nexec "%s" "$@"\n' % f.run, 0o755)
 
 
@@ -62,6 +62,7 @@ def whole():
     movie = f.path('ball.mp4')
     done, err = f.go(*base, *frames, '--out', f.path('three'), '--mux', movie, '--fps', '24')
     assert done['ok'] and [w['frames'] for w in done['workers']] == [4, 4, 4] and done['retries'] == 0
+    assert len(re.findall(r'verify: CLEAN \(12 frames, 0 findings, \d+ ms\)', err)) == 1, err
     same(f.path('three'))
     assert b'ftypisom' in read(movie)[:16] or b'ftyp' in read(movie)[:12]
     if shutil.which('ffprobe'):
@@ -105,6 +106,10 @@ def elsewhere():
     w = done['workers'][0]
     assert (w['cas_uploaded_blobs'], w['staged']) == (2, True), done
     assert len(os.listdir(os.path.join(f.hosts, 'mac-01.example/home/.cache/velashot/cas'))) == 2
+
+    # ---- the check before the start stops the farm: the film has only 24 frames ----
+    out, err = f.go(*base, '--frames', '20..24', '--worker', 'local', '--out', f.path('late'), code=1)
+    assert out == '' and 'farm: error: pre-render verify failed: ' in err and os.listdir(f.path('late')) == [], err
 
     # ---- without its font the film fails, and says why ----
     done, err = f.go(*base[:4], *base[5:], '--frames', '0', '--worker', 'local', '--retries', '0', '--out', f.path('nofont'), code=1)

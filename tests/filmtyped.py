@@ -10,6 +10,8 @@ import zlib
 stage = sys.argv[1]
 run = os.path.join(stage, 'run')
 plain = {k: v for k, v in os.environ.items() if not k.startswith(('BLOODSHOT_', 'VELASHOT_'))}
+# --render has its check in the tools of the checkout.
+plain['VELASHOT_ROOT'] = os.environ['VELASHOT_ROOT']
 SIZE = ['--size', '64x8', '--jobs', '2']
 
 

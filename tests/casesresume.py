@@ -9,7 +9,8 @@ import sys
 
 stage = sys.argv[1]
 os.chdir(stage)
-small = ['--size', '64x64', '--jobs', '1', '--no-dither']
+# The check before a render would call the painter too. tests/filmverify.py has it with --resume.
+small = ['--size', '64x64', '--jobs', '1', '--no-dither', '--no-verify']
 wrong = []
 
 

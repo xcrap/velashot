@@ -67,6 +67,8 @@ if ! fresh; then
     exec 9>"$build/.$name.lock"
     [ ! -x /usr/bin/lockf ] || /usr/bin/lockf -s -t 300 9 || { echo "velashot: another build of $name does not end" >&2; exit 1; }
     if ! fresh; then
+        # A program that waits for the tool can say why it takes longer this time.
+        [ -z "${VELASHOT_BUILD_NOTE-}" ] || echo "$VELASHOT_BUILD_NOTE" >&2
         [ -x "$vela" ] || { echo "velashot: no Vela compiler at $vela (set VELA)" >&2; exit 1; }
         home=$(cd "$(dirname "$vela")" && pwd)
         header=$home/packages/vela/src/vela.h

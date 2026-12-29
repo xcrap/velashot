@@ -12,6 +12,8 @@ run = os.path.join(stage, 'run')
 out = os.path.join(stage, 'flags')
 small = ['--size', '96x54', '--jobs', '4']
 plain = {k: v for k, v in os.environ.items() if not k.startswith(('BLOODSHOT_', 'VELASHOT_'))}
+# --render has its check in the tools of the checkout.
+plain['VELASHOT_ROOT'] = os.environ['VELASHOT_ROOT']
 
 
 def film(*args, text=None, code=0, env=None):

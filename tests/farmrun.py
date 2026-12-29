@@ -1,6 +1,7 @@
 """The render farm with workers on this Mac and a film that is a short script."""
 import os
 import re
+import shutil
 import signal
 import sys
 import time
@@ -168,6 +169,40 @@ os.remove(os.path.join(where, 'frame_000001_albedo.exr'))
 write(os.path.join(where, 'frame_000002_depth.exr'), 'cut off')
 done, _ = f.go(*base, '--aov', 'depth,albedo', '--aov', 'group3', '--resume')
 assert (done['skipped_frames'], done['rendered_frames']) == (1, 2) and sorted(x for x in os.listdir(where) if x.endswith(('.png', '.exr'))) == names
+
+# ---- the check before the start: once, for all frames between the first and the last ----
+lints = f.path('lints')
+where = f.path('checked')
+three = f.fleet(local('one', PAUSE='0'), local('two', PAUSE='0'), local('three', PAUSE='0'))
+base = ['--binary', f.film, '--root', root, '--fleet', three, '--out', where, '--env', 'LINTS=' + lints]
+done, err = f.go(*base, '--frames', '8,2..4,3', '--extra-args', '--quality draft', '--set', "T=it's", '--aov', 'depth', '--env', 'WHAT=1')
+assert done['rendered_frames'] == 4 and 'verify: CLEAN (4 frames, 0 findings, 1 ms)' in err, err
+line, = f.log(lints)
+assert line['args'] == ['--lint', '--no-pixels', '--from', 'f2', '--to', 'f9', '--quality', 'draft', '--no-audio', '--set', "T=it's"], line
+assert os.path.realpath(line['cwd']) == os.path.realpath(root) and line['root'] == f.stage and line['temp'].startswith(f.temp + '/'), line
+os.remove(lints)
+bad = [*base, '--env', 'BAD=frame 3 [contrast_low]']
+f.go(*base, '--frames', '8,2..4,3', '--extra-args', '--quality draft', '--set', "T=it's", '--aov', 'depth', '--env', 'WHAT=1', '--resume')
+f.go(*bad, '--frames', '0', '--dry-run')
+f.go(*bad, '--still', 'f1')
+f.go(*bad, '--frames', '0', '--no-verify')
+for flags in ('--no-verify', '--previs', '--preset previs', '--preset=previs'):
+    f.go(*bad, '--frames', '0', '--extra-args=' + flags)
+assert f.log(lints) == []
+shutil.rmtree(where)
+out, err = f.go(*bad, '--frames', '0..3', code=1)
+assert out == '' and 'farm: error: pre-render verify failed: FAILED (4 frames)\nfirst: frame 3 [contrast_low]\n./velashot verify film with the same flags' in err and '--no-verify' in err, err
+assert os.listdir(where) == [], os.listdir(where)
+out, err = f.go(*base, '--frames', '0..3', '--env', "BROKEN=unknown option '--no-pixels'. Try --help", code=1)
+assert 'the film is older than this check. Build it again, or use --no-verify' in err and os.listdir(where) == [], err
+out, err = f.go(*base, '--frames', '0..3', '--timeout-s', '1', '--env', 'LINT_DELAY=30', code=1)
+assert 'pre-render verify timed out after 1s' in err and processes(f.box) == [], err
+os.remove(lints)
+job = f.start(*base, '--frames', '0..3', '--env', 'LINT_DELAY=30')
+until(lambda: f.log(lints))
+os.kill(job.pid, signal.SIGTERM)
+done, err = f.finish(job, 1)
+assert done['errors'] == [{'phase': 'coordinator', 'error': 'interrupted by signal 15'}] and processes(f.box) == [], done
 
 # ---- names that a shell would like ----
 fresh()

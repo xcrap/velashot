@@ -24,6 +24,19 @@ The farm sends the built film, and the fonts and assets that `--asset`, `--manif
 
 No real second Mac took part in the tests. A stand-in for `ssh` played it.
 
+## The check before the start
+
+`--render` of a film checks the layout and the 3D scenes before the first frame, and stops on a finding. The workers use `--stills`, which never checks. So the farm lets the film check itself once, on this Mac and in the folder of `--root`, before it sends anything:
+
+```sh
+FILM --lint --no-pixels --from f0 --to f240 ...   # with the flags of --extra-args, --set and --params-json
+```
+
+- **The frames** are all from the first to the last one asked for, also with `0..239:2`, because the rules compare neighbors.
+- **A finding** ends the farm with status 1 and "pre-render verify failed". No worker has started, and the output folder stays as it was.
+- **`--no-verify`** goes without the check, and so do `--previs` and `--preset previs` in `--extra-args`, as in a film. `--still`, `--crop`, `--pick`, `--dry-run`, and `--resume` with nothing left to do never check.
+- **The sound** is not checked, because the farm passes `--no-audio`. The environment is that of `--env`, without the one of a single Mac in a fleet file.
+
 ## The oldest macOS
 
 Vela names no version when it links (`packages/vela/src/main.rs`, the call of `/usr/bin/clang -arch arm64`), so clang takes the one of this Mac. `velashot` and `tools/run.sh` therefore set `MACOSX_DEPLOYMENT_TARGET` to 13.0. Another value in the environment wins:
@@ -121,6 +134,7 @@ The exit status is 0 when all is done, 1 when frames or the movie failed, and 2 
 - **Workers** are processes, not threads, at most 60. Several entries of a fleet file may be `local` when they have different names. Upstream refuses that.
 - **A stop** ends running batches at once. Upstream waits for them. A film on another Mac that passes `--timeout-s` is ended there too.
 - **The store** checks the sum of a stored file before each use, and sends a damaged one again.
+- **The check before the start** is new, with `--no-verify`. Upstream's farm sends a film unchecked.
 - **The preflight** also checks the lowest macOS for the film.
 - **The movie** goes through `encode`, so the file name chooses the format, and `ffmpeg` is not called by the farm. All frames need the same size. Transparency in a PNG is ignored.
 - **`--mux`** refuses to replace the film, the sound or an asset.
@@ -136,10 +150,9 @@ The exit status is 0 when all is done, 1 when frames or the movie failed, and 2 
 
 ## Requests
 
-To `packages/film`, both agreed with its agent and not there yet:
+To `packages/film`, agreed with its agent and not there yet:
 
 - **`--stills DIR --aov LIST`**, which writes `DIR/f12_albedo.exr`. Until then a film refuses the flag, and the farm reports that. Only the film of `tests/farmkit.py` writes layers so far.
-- **`--lint --no-pixels`**, so that the farm can check a film once before it starts, with a `--no-verify` that skips it.
 
 ## Language gaps
 

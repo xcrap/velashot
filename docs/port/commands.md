@@ -32,6 +32,7 @@ The command-line tools, the worker that keeps a film open, tracking from a movie
 | cli/measure, sheet, probe .blood | done | `tools/measure.vel`, `tools/sheet.vel`, `tools/probe.vel` on `measurecli`, `measuresheetcli`, `measureprobecli` |
 | cli/bloodshot, bloodshot_tests .blood | done | Replaced by the launcher `velashot` and `tools/run.sh` |
 | scripts/lib/render.sh, the short film commands | done | `tools/film.sh`: `velashot list`, `params`, `inspect`, `frame`, `strip`, `beats`, `verify`, `scout`, `proof`, and `render --timeout` in the launcher |
+| host/commands/cli.blood `--no-verify`, the check before a render | done | `packages/film`, see [native.md](native.md). `velashot render` stops with "pre-render verify failed" at a mistake in the layout, a 3D scene or the sound. `--no-verify` and the preset `previs` go without the check, and `velashot verify FILM` shows every finding. `velashot run FILM --lint --no-pixels` is the same check alone |
 | cli/bloodshot_install, bloodshot_release .blood | not started | They install and publish Bloodshot's own binaries, over the network |
 | cli/performance.blood | done | `tools/performance.vel` |
 | cli/sky_meter.blood | done | `commandssky`, `velashot daylight` |

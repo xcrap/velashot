@@ -6,7 +6,7 @@ import subprocess
 import sys
 
 os.chdir(sys.argv[1])
-SIZE = ['--size', '32x32', '--jobs', '2', '--no-dither', '--shutter-deg', '360']
+SIZE = ['--size', '32x32', '--jobs', '2', '--no-dither', '--shutter-deg', '360', '--no-verify']
 os.makedirs('cuts', exist_ok=True)
 
 

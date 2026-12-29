@@ -84,7 +84,7 @@ def about(name, stream, what):
 
 
 def film(name, sound, *more):
-    done = subprocess.run(['./run', '--render', name, '--size', '64x64', '--audio-copy', sound] + list(more), capture_output=True, text=True, timeout=20)
+    done = subprocess.run(['./run', '--render', name, '--size', '64x64', '--no-verify', '--audio-copy', sound] + list(more), capture_output=True, text=True, timeout=20)
     assert not [f for f in os.listdir('.') if '.velashot-' in f], os.listdir('.')
     return done.returncode, done.stderr
 

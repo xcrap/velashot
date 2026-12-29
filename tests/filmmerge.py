@@ -8,6 +8,8 @@ stage = sys.argv[1]
 run = os.path.join(stage, 'run')
 out = os.path.join(stage, 'merge')
 plain = {k: v for k, v in os.environ.items() if not k.startswith(('BLOODSHOT_', 'VELASHOT_'))}
+# --render has its check in the tools of the checkout.
+plain['VELASHOT_ROOT'] = os.environ['VELASHOT_ROOT']
 FRAME = 100_000_000
 
 
@@ -54,7 +56,7 @@ calls, _ = film('--stills', out + '3', '--at', 'f0,f9', '--temporal-merge', '1',
 assert windows(calls) == {0: [9, 0, 1], 9: [9, 0]}, windows(calls)
 calls, _ = film('--stills', out + '4', '--at', 'f0', '--set', 'cut=0', '--loop', env={'BLOODSHOT_TEMPORAL_MERGE': '1'})
 assert windows(calls) == {0: [0, 1]}, windows(calls)
-calls, _ = film('--render', out + '.mov', '--format', 'prores422', '--from', 'f5', '--temporal-merge', '1', '--loop', '--no-audio')
+calls, _ = film('--render', out + '.mov', '--format', 'prores422', '--from', 'f5', '--temporal-merge', '1', '--loop', '--no-audio', '--no-verify')
 assert windows(calls) == {5: [5, 6], 6: [5, 6, 7], 7: [6, 7, 8], 8: [7, 8, 9], 9: [8, 9, 0]}, windows(calls)
 assert len({c['pid'] for c in calls}) == 1
 

@@ -37,6 +37,15 @@ while i < len(args):
     i += 1
 assert '--no-audio' in given
 env = os.environ
+if '--lint' in given:
+    # The check before the start. BAD is what it finds, and BROKEN why it cannot start.
+    assert '--no-pixels' in given and not layers, args
+    if env.get('LINTS'):
+        with open(env['LINTS'], 'a') as f: f.write(repr({'cwd': os.getcwd(), 'args': args, 'root': env['VELASHOT_ROOT'], 'temp': env['TMPDIR'], 'group': os.getpgid(0)}) + '\n')
+    time.sleep(float(env.get('LINT_DELAY', '0')))
+    if env.get('BROKEN'): sys.exit(env['BROKEN'])
+    print('FAILED (4 frames)\nfirst: ' + env['BAD'] if env.get('BAD') else 'CLEAN (4 frames, 0 findings, 1 ms)')
+    sys.exit(1 if env.get('BAD') else 0)
 if env.get('LOG'):
     with open(env['LOG'], 'a') as f: f.write(repr({'cwd': os.getcwd(), 'args': args, 'who': env.get('WHO', ''), 'value': env.get('VALUE', ''), 'group': os.getpgid(0)}) + '\n')
 if env.get('ASSET') and not os.path.isfile(env['ASSET']):

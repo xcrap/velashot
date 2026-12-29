@@ -62,7 +62,7 @@ assert not ink(at(100, 100), (20, 200, 40)), at(100, 100)
 assert min(at(320, 60)) > 200, at(320, 60)
 
 # The film's own movie shows the same picture at the same time.
-run("--render", "own.mov", "--size", "320x180", "--format", "prores4444", "--jobs", "2")
+run("--render", "own.mov", "--no-verify", "--size", "320x180", "--format", "prores4444", "--jobs", "2")
 run("--preview-shot", "own.png", "--at", "f12", "--size", "320x180", "--compare", "own.mov", "--jobs", "2")
 at = pixels("own.png")
 for x in (340, 420, 600):

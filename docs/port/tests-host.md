@@ -45,7 +45,7 @@ These came from the error texts:
 | `--preset print --crf 0` | An error from inside x264 | `casesoptions` | an error of ours now |
 | A font that is cut short | It stopped with "byte index out of bounds at font.vel:18", without the name of the file | `casesdamaged` | an error with the name now |
 | A damaged .hdr or .ies file | The error did not name the file | `casesdamaged` | fixed |
-| A film with clipped or overlapping text | `--render` painted it, where Bloodshot stops with "pre-render verify failed" | none yet | open, `packages/film` |
+| A film with clipped, overlapping or unreadable text, a faulty 3D scene or sound that is too loud or too quiet | `--render` painted it, where Bloodshot stops with "pre-render verify failed" | `filmverify` | the same check now. `--no-verify` and the preset `previs` skip it |
 
 ## Differences
 
