@@ -1,0 +1,273 @@
+// Still pictures through ImageIO: PNG, JPEG, HEIC and WebP bytes to a Texture
+// of ARCHITECTURE.md. The limits, the checks for damaged files and the rules
+// for profiles and orientation follow bloodshot src/mac/image_mac.m. Upstream
+// decodes to eight bits. This keeps the depth of the file, and the color under
+// transparent pixels.
+#import "mac.h"
+@import Accelerate;
+@import AppKit;
+@import CoreGraphics;
+@import ImageIO;
+#include <math.h>
+#include <stdlib.h>
+
+enum { FILE_BYTES = 128 << 20, PIXELS = 64 << 20, SIDE = 16384 };
+// Matches picture.Use in packages/picture.
+enum { PHOTO, COLOR, DATA };
+
+// Whether this process has used Apple's picture frameworks. A fork of it must
+// not use them again.
+static bool used;
+uint64_t vx_ext_hostPictureUsed(void) { return used; }
+
+// PNG allows eXIf after the pixels, where ImageIO does not look. Move it.
+static NSData *metadata_first(NSData *data) {
+    const uint8_t *bytes = data.bytes;
+    if (data.length < 8 || memcmp(bytes, "\x89PNG\r\n\x1a\n", 8)) return data;
+    size_t first = 0;
+    for (size_t at = 8; at + 12 <= data.length;) {
+        uint32_t length;
+        memcpy(&length, bytes + at, 4);
+        const size_t next = at + 12 + CFSwapInt32BigToHost(length);
+        if (next > data.length) return data;
+        if (!first && !memcmp(bytes + at + 4, "IDAT", 4)) first = at;
+        if (first && !memcmp(bytes + at + 4, "eXIf", 4)) {
+            NSMutableData *ordered = [NSMutableData dataWithCapacity:data.length];
+            [ordered appendBytes:bytes length:first];
+            [ordered appendBytes:bytes + at length:next - at];
+            [ordered appendBytes:bytes + first length:at - first];
+            [ordered appendBytes:bytes + next length:data.length - next];
+            return ordered;
+        }
+        at = next;
+    }
+    return data;
+}
+
+typedef struct {
+    CGImageSourceRef source;
+    size_t index, width, height;
+    uint32_t orientation;
+    bool plain;   // The file says nothing about its color, which means sRGB.
+} Still;
+
+// Open a file and check it. On success the caller releases the source.
+static bool open_still(const uint8_t *bytes, uint64_t len, uint64_t use, Still *s, NSString **why) {
+    *s = (Still){0};
+    used = true;
+    if (!len || len > FILE_BYTES) {
+        *why = @"a picture file has 1 byte to 128 MB";
+        return false;
+    }
+    NSData *data = metadata_first([NSData dataWithBytes:bytes length:len]);
+    s->source = CGImageSourceCreateWithData((__bridge CFDataRef)data, NULL);
+    NSString *type = s->source ? (__bridge NSString *)CGImageSourceGetType(s->source) : nil;
+    const bool png = [type isEqual:@"public.png"], jpeg = [type isEqual:@"public.jpeg"];
+    if (!png && !jpeg && ![@[@"public.heic", @"public.heif", @"org.webmproject.webp"] containsObject:type ?: @""]) {
+        *why = type ? [NSString stringWithFormat:@"expected a PNG, JPEG, HEIC or WebP picture, got %@", type] : @"expected a PNG, JPEG, HEIC or WebP picture";
+        return false;
+    }
+    // ImageIO makes up the missing part of a file that was cut short.
+    if (CGImageSourceGetStatus(s->source) != kCGImageStatusComplete ||
+        (png && (len < 12 || memcmp(bytes + len - 12, "\0\0\0\0IEND\xae\x42\x60\x82", 12))) ||
+        (jpeg && memcmp(bytes + len - 2, "\xff\xd9", 2))) {
+        *why = @"the picture is damaged or cut short";
+        return false;
+    }
+    s->index = CGImageSourceGetPrimaryImageIndex(s->source);
+    NSDictionary *props = CFBridgingRelease(CGImageSourceCopyPropertiesAtIndex(s->source, s->index, NULL));
+    NSDictionary *own = props[(NSString *)kCGImagePropertyPNGDictionary];
+    if (((png || jpeg) && CGImageSourceGetCount(s->source) != 1) || own[(NSString *)kCGImagePropertyAPNGDelayTime]) {
+        *why = @"expected one still picture, not an animation";
+        return false;
+    }
+    s->width = [props[(NSString *)kCGImagePropertyPixelWidth] unsignedLongValue];
+    s->height = [props[(NSString *)kCGImagePropertyPixelHeight] unsignedLongValue];
+    if (!s->width || !s->height || s->width > SIDE || s->height > SIDE || s->width * s->height > PIXELS) {
+        *why = @"a picture has 1 to 16384 pixels on each side and at most 67108864 in all";
+        return false;
+    }
+    // A texture of a model keeps the grid of the file, as glTF asks.
+    s->orientation = use == PHOTO ? [props[(NSString *)kCGImagePropertyOrientation] unsignedIntValue] : 1;
+    if (s->orientation < 1 || s->orientation > 8) s->orientation = 1;
+    s->plain = (png || jpeg) && !props[(NSString *)kCGImagePropertyProfileName] && !own[(NSString *)kCGImagePropertyPNGGamma];
+    return true;
+}
+
+static CGImageRef decode_still(const Still *s, NSString **why) {
+    NSDictionary *options = @{(NSString *)kCGImageSourceShouldCacheImmediately: @YES, (NSString *)kCGImageSourceShouldAllowFloat: @NO};
+    CGImageRef image = CGImageSourceCreateImageAtIndex(s->source, s->index, (__bridge CFDictionaryRef)options);
+    // Damaged pixels can still give an image, but one without data.
+    NSData *pixels = image ? CFBridgingRelease(CGDataProviderCopyData(CGImageGetDataProvider(image))) : nil;
+    if (image && pixels.length && CGImageGetWidth(image) == s->width && CGImageGetHeight(image) == s->height &&
+        CGImageSourceGetStatusAtIndex(s->source, s->index) == kCGImageStatusComplete) return image;
+    CGImageRelease(image);
+    *why = @"the pixels of the picture are damaged";
+    return NULL;
+}
+
+static CGColorSpaceRef base_space(CGImageRef image) {
+    CGColorSpaceRef space = CGImageGetColorSpace(image);
+    return space && CGColorSpaceGetModel(space) == kCGColorSpaceModelIndexed ? CGColorSpaceGetBaseColorSpace(space) : space;
+}
+
+static bool has_alpha(CGImageRef image) {
+    const CGImageAlphaInfo a = CGImageGetAlphaInfo(image);
+    return a != kCGImageAlphaNone && a != kCGImageAlphaNoneSkipFirst && a != kCGImageAlphaNoneSkipLast;
+}
+
+// Fill `info` with width, height, channels and bits per channel of a picture as
+// `use` reads it.
+vx_result vx_ext_hostPictureProbe(const uint8_t *data, uint64_t len, uint64_t use, uint64_t *info, uint64_t n) {
+    @autoreleasepool {
+        NSString *why = nil;
+        Still s;
+        CGImageRef image = NULL;
+        if (n >= 4 && open_still(data, len, use, &s, &why)) image = CGImageSourceCreateImageAtIndex(s.source, s.index, NULL);
+        if (image) {
+            const bool turned = s.orientation >= 5;
+            info[0] = turned ? s.height : s.width;
+            info[1] = turned ? s.width : s.height;
+            const bool gray = use == DATA && CGColorSpaceGetModel(base_space(image)) == kCGColorSpaceModelMonochrome;
+            info[2] = (gray ? 1 : 3) + has_alpha(image);
+            info[3] = CGImageGetBitsPerComponent(image);
+        } else if (!why) why = @"the pixels of the picture are damaged";
+        CGImageRelease(image);
+        if (s.source) CFRelease(s.source);
+        return why ? mac_fail(@"%@", why) : mac_ok();
+    }
+}
+
+// Fill a texture whose header has the size and the number of channels: 1 gray
+// or red, 2 with alpha, 3 rgb, 4 with alpha.
+vx_result vx_ext_hostPictureDecode(const uint8_t *data, uint64_t len, uint64_t use, uint64_t *texture, uint64_t n) {
+    @autoreleasepool {
+        NSString *why = nil;
+        Still s;
+        CGImageRef image = NULL;
+        vImage_Buffer raw = {0};
+        CGColorSpaceRef srgb = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+        if (open_still(data, len, use, &s, &why)) image = decode_still(&s, &why);
+        if (image) {
+            const bool turned = s.orientation >= 5;
+            const size_t w = turned ? s.height : s.width, h = turned ? s.width : s.height;
+            const uint64_t channels = n >= 8 ? texture[2] : 0;
+            if (n < 8 || texture[0] != w || texture[1] != h || channels < 1 || channels > 4 || n < 8 + w * h * channels) why = @"the texture does not fit the picture";
+            CGColorSpaceRef space = base_space(image);
+            const CGColorSpaceModel model = space ? CGColorSpaceGetModel(space) : kCGColorSpaceModelUnknown;
+            const bool gray = model == kCGColorSpaceModelMonochrome;
+            // Numbers stay as they are, unless a photo has a color space of its own.
+            CFStringRef name = space ? CGColorSpaceGetName(space) : NULL;
+            const bool keep = use != PHOTO || s.plain || (name && CFEqual(name, kCGColorSpaceSRGB));
+            if (!why && keep && !gray && model != kCGColorSpaceModelRGB) why = @"the picture is neither gray nor RGB";
+            const bool single = keep && gray;
+            vImage_CGImageFormat to = {
+                .bitsPerComponent = 32, .bitsPerPixel = single ? 64 : 128, .colorSpace = keep ? space : srgb,
+                .bitmapInfo = (CGBitmapInfo)kCGImageAlphaLast | kCGBitmapByteOrder32Host | kCGBitmapFloatComponents,
+            };
+            if (!why) {
+                const vImage_Error e = vImageBuffer_InitWithCGImage(&raw, &to, NULL, image, kvImageNoFlags);
+                if (e != kvImageNoError) why = [NSString stringWithFormat:@"the picture could not be converted (vImage %ld)", (long)e];
+            }
+            if (!why) {
+                const size_t bits = CGImageGetBitsPerComponent(image), rw = s.width, rh = s.height, step = single ? 2 : 4;
+                // Without a conversion every number is a fraction of the file's depth.
+                const double top = keep && bits <= 16 ? (double)((1u << bits) - 1) : 0;
+                const bool solid = !has_alpha(image);
+                for (size_t y = 0; y < h; y++)
+                    for (size_t x = 0; x < w; x++) {
+                        size_t sx = x, sy = y;
+                        switch (s.orientation) {
+                            case 2: sx = rw - 1 - x; break;
+                            case 3: sx = rw - 1 - x; sy = rh - 1 - y; break;
+                            case 4: sy = rh - 1 - y; break;
+                            case 5: sx = y; sy = x; break;
+                            case 6: sx = y; sy = rh - 1 - x; break;
+                            case 7: sx = rw - 1 - y; sy = rh - 1 - x; break;
+                            case 8: sx = rw - 1 - y; sy = x; break;
+                        }
+                        const float *from = (const float *)((const char *)raw.data + sy * raw.rowBytes) + sx * step;
+                        double v[4];
+                        for (int k = 0; k < 3; k++) v[k] = from[single ? 0 : k];
+                        v[3] = solid ? 1 : from[step - 1];
+                        for (int k = 0; k < 4; k++) {
+                            v[k] = v[k] >= 0 ? fmin(v[k], 1) : 0;
+                            if (top) v[k] = round(v[k] * top) / top;
+                        }
+                        uint64_t *out = texture + 8 + (y * w + x) * channels;
+                        out[0] = mac_bits(v[0]);
+                        if (channels == 2) out[1] = mac_bits(v[3]);
+                        if (channels >= 3) out[1] = mac_bits(v[1]), out[2] = mac_bits(v[2]);
+                        if (channels == 4) out[3] = mac_bits(v[3]);
+                    }
+                texture[3] = use != DATA;
+            }
+        }
+        free(raw.data);
+        CGImageRelease(image);
+        CGColorSpaceRelease(srgb);
+        if (s.source) CFRelease(s.source);
+        return why ? mac_fail(@"%@", why) : mac_ok();
+    }
+}
+
+// An SF Symbol as AppKit draws it: a template, so only its cover counts.
+static NSImage *symbol(const char *name, uint64_t points, uint64_t weight, uint64_t scale, size_t *w, size_t *h, NSString **why) {
+    used = true;
+    const NSFontWeight weights[] = {
+        NSFontWeightUltraLight, NSFontWeightThin, NSFontWeightLight, NSFontWeightRegular, NSFontWeightMedium,
+        NSFontWeightSemibold, NSFontWeightBold, NSFontWeightHeavy, NSFontWeightBlack,
+    };
+    const double pt = mac_double(points), k = mac_double(scale);
+    if (!(pt >= 4 && pt <= 512) || !(k >= 1 && k <= 8) || weight > 8) {
+        *why = @"a symbol has 4 to 512 points and 1 to 8 pixels per point";
+        return nil;
+    }
+    NSImage *base = [NSImage imageWithSystemSymbolName:@(name) accessibilityDescription:nil];
+    NSImage *image = [base imageWithSymbolConfiguration:[NSImageSymbolConfiguration configurationWithPointSize:pt weight:weights[weight] scale:NSImageSymbolScaleMedium]];
+    *w = (size_t)ceil(image.size.width * k);
+    *h = (size_t)ceil(image.size.height * k);
+    if (!image || !*w || !*h || *w > 8192 || *h > 8192) {
+        *why = [NSString stringWithFormat:@"this macOS has no symbol named %s", name];
+        return nil;
+    }
+    return image;
+}
+
+vx_result vx_ext_hostSymbolSize(const char *name, uint64_t points, uint64_t weight, uint64_t scale, uint64_t *size, uint64_t n) {
+    @autoreleasepool {
+        NSString *why = nil;
+        size_t w, h;
+        if (n < 2 || !symbol(name, points, weight, scale, &w, &h, &why)) return mac_fail(@"%@", why);
+        size[0] = w;
+        size[1] = h;
+        return mac_ok();
+    }
+}
+
+// Write the cover of a symbol, from 0 to 1, into the last channel of a texture.
+vx_result vx_ext_hostSymbol(const char *name, uint64_t points, uint64_t weight, uint64_t scale, uint64_t *texture, uint64_t n) {
+    @autoreleasepool {
+        NSString *why = nil;
+        size_t w, h;
+        NSImage *image = symbol(name, points, weight, scale, &w, &h, &why);
+        if (!image) return mac_fail(@"%@", why);
+        const uint64_t channels = n >= 8 ? texture[2] : 0;
+        if (n < 8 || texture[0] != w || texture[1] != h || !channels || channels > 4 || n < 8 + w * h * channels) return mac_fail(@"the texture does not fit the symbol");
+        // AppKit draws nothing into a bitmap that has only alpha.
+        NSMutableData *cover = [NSMutableData dataWithLength:w * h * 4];
+        CGColorSpaceRef srgb = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+        CGContextRef c = CGBitmapContextCreate(cover.mutableBytes, w, h, 8, w * 4, srgb, kCGBitmapByteOrder32Big | (CGBitmapInfo)kCGImageAlphaPremultipliedLast);
+        CGColorSpaceRelease(srgb);
+        if (!c) return mac_fail(@"no memory for the symbol");
+        [NSGraphicsContext saveGraphicsState];
+        NSGraphicsContext.currentContext = [NSGraphicsContext graphicsContextWithCGContext:c flipped:NO];
+        CGContextScaleCTM(c, mac_double(scale), mac_double(scale));
+        [image drawInRect:NSMakeRect(0, 0, image.size.width, image.size.height) fromRect:NSZeroRect operation:NSCompositingOperationSourceOver fraction:1];
+        [NSGraphicsContext restoreGraphicsState];
+        CGContextRelease(c);
+        const uint8_t *from = cover.bytes;
+        for (size_t i = 0; i < w * h; i++) texture[8 + i * channels + channels - 1] = mac_bits(from[i * 4 + 3] / 255.0);
+        return mac_ok();
+    }
+}

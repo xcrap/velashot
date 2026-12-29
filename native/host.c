@@ -2,6 +2,7 @@
 #include "vela.h"
 #include <errno.h>
 #include <fcntl.h>
+#include <signal.h>
 #include <spawn.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -77,20 +78,72 @@ void vx_ext_hostExit(uint64_t code) {
     _exit((int)code);
 }
 
-uint64_t vx_ext_hostRun(const char *command) {
+// Start a program with one argument per line and `input` as its standard input,
+// or this program's own when that is negative. Zero on failure.
+static pid_t start(const char *command, int input) {
     char *copy = strdup(command), *argv[128];
     size_t n = 0;
-    if (!copy) return 127;
+    if (!copy) return 0;
     for (char *p = copy; p && n < 127;) {
         argv[n++] = p;
         p = strchr(p, '\n');
         if (p) *p++ = 0;
     }
     argv[n] = NULL;
+    posix_spawn_file_actions_t moves;
+    posix_spawn_file_actions_init(&moves);
+    if (input >= 0) posix_spawn_file_actions_adddup2(&moves, input, 0);
     pid_t pid;
-    int failed = posix_spawnp(&pid, argv[0], NULL, NULL, argv, environ);
+    int failed = posix_spawnp(&pid, argv[0], &moves, NULL, argv, environ);
+    posix_spawn_file_actions_destroy(&moves);
     free(copy);
-    return failed ? 127 : vx_ext_hostWait(pid);
+    return failed ? 0 : pid;
 }
+
+uint64_t vx_ext_hostRun(const char *command) {
+    pid_t pid = start(command, -1);
+    return pid ? vx_ext_hostWait(pid) : 127;
+}
+
+// One program at a time can read what hostFeed writes.
+static pid_t fed;
+static int feed = -1;
+
+uint64_t vx_ext_hostFeedOpen(const char *command) {
+    int ends[2];
+    if (fed || pipe(ends)) return 0;
+    fcntl(ends[0], F_SETFD, FD_CLOEXEC);
+    fcntl(ends[1], F_SETFD, FD_CLOEXEC);
+    // A program that dies early must give a short write, not end this one.
+    signal(SIGPIPE, SIG_IGN);
+    setenv("SVT_LOG", "1", 1);  // AV1 reports errors only
+    fed = start(command, ends[0]);
+    close(ends[0]);
+    if (!fed) close(ends[1]);
+    else feed = ends[1];
+    return fed != 0;
+}
+
+uint64_t vx_ext_hostFeed(const uint8_t *data, uint64_t len) {
+    while (len) {
+        ssize_t n = write(feed, data, len);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) return 0;
+        data += n;
+        len -= (uint64_t)n;
+    }
+    return 1;
+}
+
+uint64_t vx_ext_hostFeedClose(void) {
+    if (!fed) return 127;
+    close(feed);
+    pid_t pid = fed;
+    fed = 0;
+    feed = -1;
+    return vx_ext_hostWait(pid);
+}
+
+uint64_t vx_ext_hostRename(const char *from, const char *to) { return rename(from, to) == 0; }
 
 uint64_t vx_ext_hostProcess(void) { return (uint64_t)getpid(); }

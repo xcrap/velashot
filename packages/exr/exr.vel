@@ -1,0 +1,842 @@
+// OpenEXR pictures in linear light. Reads scanline and one-level tiled files
+// with one or several parts, HALF and FLOAT channels, and no, RLE, ZIPS or ZIP
+// compression. Writes one scanline part. Ports bloodshot src/mac/linear_exr.m
+// and linear_exr_decode.m, with their limits.
+import host
+import num
+import png
+
+// The numbers of the file format.
+enum Packing { None, Rle, Zips, Zip }
+
+const halfKind = 1
+const floatKind = 2
+const sideMost = 8192
+const pixelsMost = 35389440
+const bytesMost = 536870912
+const headerMost = 65536
+const channelsMost = 64
+
+// `kind` is the widest channel in use, 1 for HALF and 2 for FLOAT. `color` is
+// the colorInteropID, or "" in a file without one.
+struct Info {
+    width: u64
+    height: u64
+    kind: u64
+    packing: Packing
+    alpha: bool
+    channels: u64
+    parts: u64
+    color: string
+}
+
+// ---- Numbers ----
+
+fn little(data: u8[], at: u64, count: u64) -> u64 {
+    x = 0
+    for i in 0..count { x = x | (data[at + i] << (8 * i)) }
+    return x
+}
+
+fn put(mut out: u8[], at: u64, value: u64, count: u64) {
+    for i in 0..count { out[at + i] = (value >> (8 * i)) & 255 }
+}
+
+// A double in a smaller format, rounded to the nearest and then to even.
+// `bits` counts the stored digits of the fraction and `bias` is the exponent's.
+fn narrow(x: f64, bits: u64, bias: u64) -> u64 {
+    word = floatBits(x)
+    top = 2 * bias + 1
+    sign = (word >> 63) * ((top + 1) << bits)
+    power = (word >> 52) & 0x7FF
+    digits = word & 0xFFFFFFFFFFFFF
+    if power == 0x7FF {
+        if digits > 0 { return sign | (top << bits) | (1 << (bits - 1)) }
+        return sign | (top << bits)
+    }
+    if power + bias < 1023 - bits { return sign }
+    drop = 52 - bits
+    whole = digits | (1 << 52)
+    scaled = 0
+    if power + bias > 1023 {
+        scaled = (power + bias - 1023) << bits
+        whole = digits
+    } else {
+        // Below the normal range the exponent stays and the digits move down.
+        drop = drop + 1023 - power - bias + 1
+    }
+    kept = whole >> drop
+    rest = whole & ((1 << drop) - 1)
+    middle = 1 << (drop - 1)
+    if rest > middle || (rest == middle && kept & 1 == 1) { kept = kept + 1 }
+    out = scaled + kept
+    if out >= top << bits { out = top << bits }
+    return sign | out
+}
+
+fn half(x: f64) -> u64 {
+    return narrow(x, 10, 15)
+}
+
+fn single(x: f64) -> u64 {
+    return narrow(x, 23, 127)
+}
+
+fn widen(word: u64, bits: u64, bias: u64) -> f64 {
+    top = 2 * bias + 1
+    sign = (word >> bits) / (top + 1)
+    power = (word >> bits) & top
+    digits = word & ((1 << bits) - 1)
+    flip = (sign & 1) << 63
+    if power == top { return fromBits(flip | (0x7FF << 52) | (digits << (52 - bits))) }
+    if power > 0 { return fromBits(flip | ((power + 1023 - bias) << 52) | (digits << (52 - bits))) }
+    small = f64(digits) * fromBits((1023 + 1 - bias - bits) << 52)
+    return fromBits(flip | floatBits(small))
+}
+
+fn fromHalf(word: u64) -> f64 {
+    return widen(word, 10, 15)
+}
+
+fn fromSingle(word: u64) -> f64 {
+    return widen(word, 23, 127)
+}
+
+// ---- Inflate ----
+
+// Codes of up to 15 bits by lookup: entry = length << 16 | symbol, zero where
+// no code points. False for lengths that promise more codes than exist.
+fn codebook(lens: u64[], from: u64, count: u64, mut book: u64[]) -> bool {
+    for i in 0..32768 { book[i] = 0 }
+    code = 0
+    used = 0
+    for size in 1..16 {
+        for s in 0..count {
+            if lens[from + s] == size {
+                if code >= 1 << size { return false }
+                turned = 0
+                for b in 0..size { turned = turned | ((code >> b & 1) << (size - 1 - b)) }
+                at = turned
+                while at < 32768 {
+                    book[at] = size << 16 | s
+                    at = at + (1 << size)
+                }
+                code = code + 1
+            }
+        }
+        code = code << 1
+    }
+    return true
+}
+
+// A zlib stream into exactly `size` bytes of `out`. False when it is damaged,
+// too long or too short.
+fn inflate(src: u8[], from: u64, to: u64, mut out: u8[], size: u64) -> bool {
+    if to < from + 6 || to > src.len || src[from] & 15 != 8 { return false }
+    if (src[from] * 256 + src[from + 1]) % 31 != 0 || src[from + 1] & 32 != 0 { return false }
+    order = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15]
+    lens = array(340)
+    book = array(32768)
+    reach = array(32768)
+    at = from + 2
+    stop = to - 4
+    acc = 0
+    n = 0
+    end = 0
+    last = false
+    while !last {
+        while n < 32 {
+            if at < stop { acc = acc | (src[at] << n) }
+            at = at + 1
+            n = n + 8
+        }
+        last = acc & 1 == 1
+        kind = acc >> 1 & 3
+        acc = acc >> 3
+        n = n - 3
+        if kind == 0 {
+            // Give whole bytes back, then copy.
+            at = at - n / 8
+            acc = 0
+            n = 0
+            if at + 4 > stop { return false }
+            count = little(src, at, 2)
+            if count ^ little(src, at + 2, 2) != 0xFFFF { return false }
+            at = at + 4
+            if at + count > stop || end + count > size { return false }
+            if !copyBytes(mut out, end, src, at, count) { return false }
+            at = at + count
+            end = end + count
+        } else {
+            if kind == 3 { return false }
+            literals = 288
+            distances = 32
+            if kind == 1 {
+                for i in 0..288 {
+                    lens[i] = 8
+                    if i >= 144 { lens[i] = 9 }
+                    if i >= 256 { lens[i] = 7 }
+                    if i >= 280 { lens[i] = 8 }
+                }
+                for i in 288..320 { lens[i] = 5 }
+            } else {
+                literals = 257 + (acc & 31)
+                distances = 1 + (acc >> 5 & 31)
+                count = 4 + (acc >> 10 & 15)
+                acc = acc >> 14
+                n = n - 14
+                if literals > 286 { return false }
+                for i in 0..19 { lens[i] = 0 }
+                for i in 0..count {
+                    while n < 32 {
+                        if at < stop { acc = acc | (src[at] << n) }
+                        at = at + 1
+                        n = n + 8
+                    }
+                    lens[order[i]] = acc & 7
+                    acc = acc >> 3
+                    n = n - 3
+                }
+                if !codebook(lens, 0, 19, mut book) { return false }
+                i = 0
+                before = 0
+                while i < literals + distances {
+                    while n < 32 {
+                        if at < stop { acc = acc | (src[at] << n) }
+                        at = at + 1
+                        n = n + 8
+                    }
+                    entry = book[acc & 32767]
+                    if entry == 0 { return false }
+                    acc = acc >> (entry >> 16)
+                    n = n - (entry >> 16)
+                    s = entry & 0xFFFF
+                    times = 1
+                    value = s
+                    if s == 16 {
+                        if i == 0 { return false }
+                        value = before
+                        times = 3 + (acc & 3)
+                        acc = acc >> 2
+                        n = n - 2
+                    }
+                    if s == 17 {
+                        value = 0
+                        times = 3 + (acc & 7)
+                        acc = acc >> 3
+                        n = n - 3
+                    }
+                    if s == 18 {
+                        value = 0
+                        times = 11 + (acc & 127)
+                        acc = acc >> 7
+                        n = n - 7
+                    }
+                    if i + times > literals + distances { return false }
+                    for j in 0..times { lens[i + j] = value }
+                    i = i + times
+                    before = value
+                }
+            }
+            if !codebook(lens, literals, distances, mut reach) || !codebook(lens, 0, literals, mut book) { return false }
+            open = true
+            while open {
+                // The longest code and its extra bits take 48.
+                while n < 48 {
+                    if at < stop { acc = acc | (src[at] << n) }
+                    at = at + 1
+                    n = n + 8
+                }
+                entry = book[acc & 32767]
+                if entry == 0 || at > stop + 8 { return false }
+                acc = acc >> (entry >> 16)
+                n = n - (entry >> 16)
+                s = entry & 0xFFFF
+                if s < 256 {
+                    if end >= size { return false }
+                    out[end] = s
+                    end = end + 1
+                } else if s == 256 {
+                    open = false
+                } else {
+                    if s > 285 { return false }
+                    s = s - 257
+                    count = s + 3
+                    if s >= 8 {
+                        extra = s / 4 - 1
+                        count = ((4 + s % 4) << extra) + 3 + (acc & ((1 << extra) - 1))
+                        if s == 28 {
+                            extra = 0
+                            count = 258
+                        }
+                        acc = acc >> extra
+                        n = n - extra
+                    }
+                    entry = reach[acc & 32767]
+                    if entry == 0 { return false }
+                    acc = acc >> (entry >> 16)
+                    n = n - (entry >> 16)
+                    d = entry & 0xFFFF
+                    if d > 29 { return false }
+                    back = d + 1
+                    if d >= 4 {
+                        extra = d / 2 - 1
+                        back = ((2 + d % 2) << extra) + 1 + (acc & ((1 << extra) - 1))
+                        acc = acc >> extra
+                        n = n - extra
+                    }
+                    if back > end || end + count > size { return false }
+                    for i in 0..count { out[end + i] = out[end + i - back] }
+                    end = end + count
+                }
+            }
+        }
+    }
+    // The checksum follows the last used byte.
+    if at - n / 8 != stop || end != size { return false }
+    sum = src[to - 4] << 24 | (src[to - 3] << 16) | (src[to - 2] << 8) | src[to - 1]
+    return sum == png.adler(out, size)
+}
+
+// Tokens of a signed count: below zero that many bytes follow, otherwise one
+// byte repeats count + 1 times.
+fn unrun(src: u8[], from: u64, to: u64, mut out: u8[], size: u64) -> bool {
+    at = from
+    end = 0
+    while at < to {
+        token = src[at]
+        at = at + 1
+        if token > 127 {
+            count = 256 - token
+            if at + count > to || end + count > size { return false }
+            if !copyBytes(mut out, end, src, at, count) { return false }
+            at = at + count
+            end = end + count
+        } else {
+            if at >= to || end + token + 1 > size { return false }
+            for i in 0..token + 1 { out[end + i] = src[at] }
+            at = at + 1
+            end = end + token + 1
+        }
+    }
+    return end == size
+}
+
+// ---- Header ----
+
+fn sameText(data: u8[], at: u64, s: string) -> bool {
+    if at + s.len >= data.len { return false }
+    for i in 0..s.len { if data[at + i] != s[i] { return false } }
+    return data[at + s.len] == 0
+}
+
+fn nameEnd(data: u8[], at: u64) -> u64 {
+    i = at
+    while i < data.len && data[i] != 0 && i < at + 256 { i = i + 1 }
+    return i
+}
+
+// The offset past a header that starts at `at`, after a look at every
+// attribute, or zero when it is damaged.
+fn skipHeader(data: u8[], from: u64) -> u64 {
+    at = from
+    count = 0
+    while at < data.len && data[at] != 0 {
+        for pass in 0..2 {
+            end = nameEnd(data, at)
+            if end >= data.len || end == at || data[end] != 0 { return 0 }
+            at = end + 1
+        }
+        if at + 4 > data.len { return 0 }
+        size = little(data, at, 4)
+        at = at + 4
+        count = count + 1
+        if size > headerMost / 2 || at + size > data.len || at - from > headerMost || count > 128 { return 0 }
+        at = at + size
+    }
+    if at >= data.len { return 0 }
+    return at + 1
+}
+
+// The offset of an attribute's size word, or zero without that name and type.
+fn attribute(data: u8[], from: u64, name: string, kind: string) -> u64 {
+    at = from
+    while data[at] != 0 {
+        named = sameText(data, at, name)
+        at = nameEnd(data, at) + 1
+        typed = sameText(data, at, kind)
+        at = nameEnd(data, at) + 1
+        if named && typed { return at }
+        at = at + 4 + little(data, at, 4)
+    }
+    return 0
+}
+
+fn attributeText(data: u8[], from: u64, name: string) -> string {
+    at = attribute(data, from, name, "string")
+    s = ""
+    if at == 0 { return s }
+    size = little(data, at, 4)
+    if size > 128 { return s }
+    // Vela turns no bytes into text, so look every letter up.
+    printable = " !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~"
+    for i in 0..size {
+        c = data[at + 4 + i]
+        if c < 32 || c > 126 { return "" }
+        letter = slice(printable, c - 32, c - 31)
+        s = s + letter.value
+    }
+    return s
+}
+
+// Everything `read` needs to find pixels, in a flat table: 0 packing, 1 width,
+// 2 height, 3 tile width or zero, 4 tile height, 5 offset table, 6 chunks,
+// 7 bytes per pixel, 8 part, 9 parts, 10 channels, 11 first header. Then for r,
+// g, b and a from word 12: 1 when present, bytes before it in a pixel, kind.
+fn table() -> u64[] {
+    t = array(24)
+    return move t
+}
+
+// Pick one channel by name for slot `slot`.
+fn choose(data: u8[], list: u64, name: string, slot: u64, mut t: u64[]) -> bool {
+    at = list
+    before = 0
+    while data[at] != 0 {
+        found = sameText(data, at, name)
+        end = nameEnd(data, at) + 1
+        kind = little(data, end, 4)
+        if found {
+            t[12 + slot * 3] = 1
+            t[13 + slot * 3] = before
+            t[14 + slot * 3] = kind
+            return true
+        }
+        before = before + kind * 2
+        at = end + 16
+    }
+    return false
+}
+
+fn three(data: u8[], list: u64, a: string, b: string, c: string, mut t: u64[]) -> bool {
+    if choose(data, list, a, 0, mut t) && choose(data, list, b, 1, mut t) && choose(data, list, c, 2, mut t) { return true }
+    for i in 12..24 { t[i] = 0 }
+    return false
+}
+
+fn one(data: u8[], list: u64, name: string, mut t: u64[]) -> bool {
+    return three(data, list, name, name, name, mut t)
+}
+
+// Top-level RGB(A), then LAYER.RGB(A), or one channel for all three colors.
+fn select(data: u8[], list: u64, layer: string, part: bool, mut t: u64[]) -> Result {
+    if layer != "" {
+        if three(data, list, layer + ".R", layer + ".G", layer + ".B", mut t) {
+            alpha = choose(data, list, layer + ".A", 3, mut t)
+            return success("")
+        }
+        if one(data, list, layer, mut t) || one(data, list, layer + ".V", mut t) || one(data, list, layer + ".Y", mut t) || one(data, list, layer + ".Z", mut t) { return success("") }
+        if one(data, list, layer + ".A", mut t) {
+            alpha = choose(data, list, layer + ".A", 3, mut t)
+            return success("")
+        }
+        return failure("the EXR has no layer " + layer)
+    }
+    if three(data, list, "R", "G", "B", mut t) {
+        alpha = choose(data, list, "A", 3, mut t)
+        return success("")
+    }
+    if part {
+        if three(data, list, "X", "Y", "Z", mut t) || one(data, list, "V", mut t) || one(data, list, "Y", mut t) || one(data, list, "Z", mut t) { return success("") }
+        if one(data, list, "A", mut t) {
+            alpha = choose(data, list, "A", 3, mut t)
+            return success("")
+        }
+    }
+    return failure("the EXR has no R, G and B channels. Name a layer")
+}
+
+// Bytes per pixel of a channel list, or why it cannot be read.
+fn measure(data: u8[], list: u64, size: u64, mut t: u64[]) -> Result {
+    at = list
+    stop = list + size
+    while at < stop && data[at] != 0 {
+        end = nameEnd(data, at)
+        if end == at || end + 17 >= stop { return failure("the EXR channel list is damaged") }
+        kind = little(data, end + 1, 4)
+        if kind != halfKind && kind != floatKind { return failure("the EXR has a channel that is neither HALF nor FLOAT") }
+        if little(data, end + 9, 4) != 1 || little(data, end + 13, 4) != 1 { return failure("the EXR has a subsampled channel") }
+        t[7] = t[7] + kind * 2
+        t[10] = t[10] + 1
+        if t[10] > channelsMost { return failure("the EXR has more than 64 channels") }
+        at = end + 17
+    }
+    if at + 1 != stop || t[10] == 0 { return failure("the EXR channel list is damaged") }
+    return success("")
+}
+
+fn refusesAlpha(data: u8[], head: u64, name: string) -> bool {
+    at = attribute(data, head, name, "int")
+    return at > 0 && little(data, at + 4, 4) != 0
+}
+
+// Read the header of the part that holds `layer` into a table.
+fn parse(data: u8[], layer: string, mut t: u64[]) -> Result {
+    if data.len < 16 || little(data, 0, 4) != 20000630 { return failure("this is not an EXR file") }
+    version = little(data, 4, 4)
+    // Tiles, long names and parts are fine. Deep data and unknown flags are not.
+    if version & 255 != 2 || version & 0xFFFFE900 != 0 { return failure("the EXR is deep or of an unknown version") }
+    tiled = version & 0x200 != 0
+    several = version & 0x1000 != 0
+    if several && tiled { return failure("the EXR header is damaged") }
+    head = 8
+    after = skipHeader(data, 8)
+    if after == 0 { return failure("the EXR header is damaged") }
+    skipped = 0
+    total = 0
+    pass = layer
+    part = false
+    if several {
+        at = 8
+        found = false
+        while data[at] != 0 {
+            next = skipHeader(data, at)
+            if next == 0 || next >= data.len { return failure("the EXR header is damaged") }
+            chunks = attribute(data, at, "chunkCount", "int")
+            if chunks == 0 { return failure("an EXR part has no chunk count") }
+            name = attributeText(data, at, "name")
+            under = layer.len > name.len && name != "" && layer[name.len] == '.'
+            if under { for i in 0..name.len { if layer[i] != name[i] { under = false } } }
+            if !found && layer != "" && (name == layer || under) {
+                found = true
+                part = true
+                head = at
+                skipped = total
+                t[8] = t[9]
+                pass = ""
+                if under {
+                    rest = slice(layer, name.len + 1, layer.len)
+                    pass = rest.value
+                }
+            }
+            total = total + little(data, chunks + 4, 4)
+            if total > bytesMost / 8 { return failure("the EXR has too many chunks") }
+            t[9] = t[9] + 1
+            at = next
+        }
+        after = at + 1
+        kind = attributeText(data, head, "type")
+        if kind != "scanlineimage" && kind != "tiledimage" { return failure("the EXR part is neither scanlines nor tiles") }
+        tiled = kind == "tiledimage"
+    } else { t[9] = 1 }
+    if refusesAlpha(data, head, "unassociatedAlpha") || refusesAlpha(data, head, "oiio:UnassociatedAlpha") { return failure("the EXR has unassociated alpha") }
+
+    packing = attribute(data, head, "compression", "compression")
+    window = attribute(data, head, "dataWindow", "box2i")
+    shown = attribute(data, head, "displayWindow", "box2i")
+    list = attribute(data, head, "channels", "chlist")
+    order = attribute(data, head, "lineOrder", "lineOrder")
+    if packing == 0 || window == 0 || shown == 0 || list == 0 || order == 0 { return failure("the EXR header misses a required attribute") }
+    t[0] = data[packing + 4]
+    if t[0] > 3 { return failure("the EXR compression is not NONE, RLE, ZIPS or ZIP") }
+    if data[order + 4] != 0 && !tiled && !several { return failure("the EXR lines do not run downwards") }
+    if little(data, window + 4, 8) != 0 { return failure("the EXR window must start at 0, 0") }
+    for i in 0..16 { if data[window + 4 + i] != data[shown + 4 + i] { return failure("the EXR data and display windows differ") } }
+    t[1] = little(data, window + 12, 4) + 1
+    t[2] = little(data, window + 16, 4) + 1
+    if t[1] > sideMost || t[2] > sideMost || t[1] * t[2] > pixelsMost { return failure("the EXR is larger than 8192 pixels a side or 8192 x 4320 in all") }
+    measure(data, list + 4, little(data, list, 4), mut t)?
+    if t[1] * t[2] * t[7] > bytesMost { return failure("the EXR pixels take more than 512 MiB") }
+    if tiled {
+        tiles = attribute(data, head, "tiles", "tiledesc")
+        if tiles == 0 { return failure("the EXR has no tile size") }
+        t[3] = little(data, tiles + 4, 4)
+        t[4] = little(data, tiles + 8, 4)
+        if t[3] == 0 || t[4] == 0 || t[3] > sideMost || t[4] > sideMost || data[tiles + 12] & 15 != 0 { return failure("the EXR tiles have several levels or a bad size") }
+        t[6] = ((t[1] - 1) / t[3] + 1) * ((t[2] - 1) / t[4] + 1)
+    } else {
+        lines = 1
+        if t[0] == 3 { lines = 16 }
+        t[6] = (t[2] - 1) / lines + 1
+    }
+    counted = attribute(data, head, "chunkCount", "int")
+    if counted > 0 && little(data, counted + 4, 4) != t[6] { return failure("the EXR chunk count does not fit its window") }
+    t[5] = after + skipped * 8
+    t[11] = head
+    if t[5] + t[6] * 8 > data.len { return failure("the EXR is cut short") }
+    return select(data, list + 4, pass, part, mut t)
+}
+
+fn describe(data: u8[], t: u64[]) -> Info {
+    kind = halfKind
+    for c in 0..4 { if t[14 + c * 3] == floatKind { kind = floatKind } }
+    packing = Packing.None
+    if t[0] == 1 { packing = Packing.Rle }
+    if t[0] == 2 { packing = Packing.Zips }
+    if t[0] == 3 { packing = Packing.Zip }
+    return Info(t[1], t[2], kind, packing, t[21] == 1, t[10], t[9], attributeText(data, t[11], "colorInteropID"))
+}
+
+// ---- Read ----
+
+// Size and channels of a file. An empty layer means the top-level colors.
+fn probe(data: u8[], layer: string) -> Result<Info> {
+    t = table()
+    parse(data, layer, mut t)?
+    return success(describe(data, t))
+}
+
+// Pixels into a plate of the right size. A file without alpha is opaque.
+fn decode(data: u8[], layer: string, mut plate: u64[]) -> Result {
+    t = table()
+    parse(data, layer, mut t)?
+    width = t[1]
+    height = t[2]
+    if plate.len != 8 + width * height * 4 || plate[0] != width || plate[1] != height || plate[4] != 4 { return failure("the plate does not have the size of the EXR") }
+    spanW = width
+    spanH = 1
+    if t[0] == 3 { spanH = 16 }
+    top = 8
+    if t[3] > 0 {
+        spanW = t[3]
+        spanH = t[4]
+        top = 20
+    }
+    if t[9] > 1 { top = top + 4 }
+    most = spanW * spanH * t[7]
+    if spanW > width { most = width * spanH * t[7] }
+    raw = heap(most)
+    delta = heap(most)
+    seen = array(height)
+    for chunk in 0..t[6] {
+        wrong = "chunk " + text(chunk) + " of the EXR is damaged"
+        at = little(data, t[5] + chunk * 8, 8)
+        if at < t[5] + t[6] * 8 || at > data.len || data.len - at < top { return failure(wrong) }
+        if t[9] > 1 {
+            if little(data, at, 4) != t[8] { return failure(wrong) }
+            at = at + 4
+        }
+        x = 0
+        y = 0
+        if t[3] > 0 {
+            tx = little(data, at, 4)
+            ty = little(data, at + 4, 4)
+            if little(data, at + 8, 8) != 0 || tx > sideMost || ty > sideMost { return failure(wrong) }
+            x = tx * spanW
+            y = ty * spanH
+            at = at + 16
+        } else {
+            y = little(data, at, 4)
+            at = at + 4
+        }
+        stored = little(data, at, 4)
+        at = at + 4
+        if x >= width || y >= height || (t[3] == 0 && y % spanH != 0) || stored > data.len - at { return failure(wrong) }
+        w = spanW
+        if x + w > width { w = width - x }
+        h = spanH
+        if y + h > height { h = height - y }
+        for row in y..y + h { seen[row] = seen[row] + w }
+        size = w * h * t[7]
+        if stored == size {
+            if !copyBytes(mut raw, 0, data, at, size) { return failure(wrong) }
+        } else {
+            if stored > size || t[0] == 0 { return failure(wrong) }
+            if t[0] == 1 {
+                if !unrun(data, at, at + stored, mut delta, size) { return failure(wrong) }
+            } else if !inflate(data, at, at + stored, mut delta, size) { return failure(wrong) }
+            // Bytes were split into even and odd ones and stored as differences.
+            sum = 128
+            middle = (size + 1) / 2
+            for i in 0..size {
+                sum = (sum + delta[i] + 128) & 255
+                if i < middle { raw[2 * i] = sum } else { raw[2 * (i - middle) + 1] = sum }
+            }
+        }
+        for row in 0..h {
+            line = row * w * t[7]
+            to = 8 + ((y + row) * width + x) * 4
+            for c in 0..4 {
+                from = line + t[13 + c * 3] * w
+                if t[12 + c * 3] == 0 {
+                    for i in 0..w { plate[to + i * 4 + c] = floatBits(1.0) }
+                } else if t[14 + c * 3] == halfKind {
+                    for i in 0..w {
+                        v = fromHalf(raw[from + 2 * i] | (raw[from + 2 * i + 1] << 8))
+                        plate[to + i * 4 + c] = floatBits(v)
+                    }
+                } else {
+                    for i in 0..w {
+                        v = fromSingle(little(raw, from + 4 * i, 4))
+                        plate[to + i * 4 + c] = floatBits(v)
+                    }
+                }
+            }
+        }
+    }
+    for y in 0..height { if seen[y] != width { return failure("the EXR misses pixels in row " + text(y)) } }
+    return success("")
+}
+
+// A file as a plate for a stage of the given size in points. A file that
+// cannot be read stops the program with the reason.
+fn load(path: string, layer: string, stageW: f64, stageH: f64) -> u64[] {
+    data = host.read(path)
+    info = probe(data, layer)
+    if !info.ok { fail(path + ": " + info.error) }
+    size = info.value
+    plate = array(8 + size.width * size.height * 4)
+    plate[0] = size.width
+    plate[1] = size.height
+    plate[2] = floatBits(stageW)
+    plate[3] = floatBits(stageH)
+    plate[4] = 4
+    done = decode(data, layer, mut plate)
+    if !done.ok { fail(path + ": " + done.error) }
+    return move plate
+}
+
+// ---- Write ----
+
+fn letters(mut out: u8[], at: u64, s: string) -> u64 {
+    for i in 0..s.len { out[at + i] = s[i] }
+    out[at + s.len] = 0
+    return at + s.len + 1
+}
+
+fn named(mut out: u8[], at: u64, name: string, kind: string, size: u64) -> u64 {
+    next = letters(mut out, at, name)
+    next = letters(mut out, next, kind)
+    put(mut out, next, size, 4)
+    return next + 4
+}
+
+// Whether every value fits the format. Infinity and NaN never do.
+fn fits(c: u64[], kind: u64) -> bool {
+    most = 65504.0
+    if kind == floatKind { most = 3.4028234663852886e38 }
+    for i in 8..c.len { if !(num.abs(fromBits(c[i])) <= most) { return false } }
+    return true
+}
+
+// A canvas or a plate as linear Rec. 709, with channels A, B, G and R. A canvas
+// is opaque. `kind` is halfKind or floatKind. Check `fits` first.
+fn encode(c: u64[], kind: u64, packing: Packing) -> u8[] {
+    width = c[0]
+    height = c[1]
+    channels = 3
+    if c[4] == 4 { channels = 4 }
+    if kind != halfKind && kind != floatKind { fail("an EXR takes HALF or FLOAT pixels") }
+    if packing == Packing.Rle { fail("an EXR is written with NONE, ZIPS or ZIP") }
+    if width == 0 || height == 0 || width > sideMost || height > sideMost || width * height > pixelsMost { fail("the picture is too large for an EXR") }
+    if c.len != 8 + width * height * channels { fail("the canvas is cut short") }
+    if !fits(c, kind) { fail("a pixel is not a number or too bright for the EXR") }
+    lines = 1
+    if packing == Packing.Zip { lines = 16 }
+    chunks = (height - 1) / lines + 1
+    line = width * 8 * kind
+    out = heap(1024 + chunks * 16 + height * line)
+    put(mut out, 0, 20000630, 4)
+    put(mut out, 4, 2, 4)
+    at = named(mut out, 8, "channels", "chlist", 73)
+    names = "ABGR"
+    for i in 0..4 {
+        out[at] = names[i]
+        put(mut out, at + 1, 0, 17)
+        put(mut out, at + 2, kind, 4)
+        put(mut out, at + 10, 1, 4)
+        put(mut out, at + 14, 1, 4)
+        at = at + 18
+    }
+    out[at] = 0
+    at = named(mut out, at + 1, "compression", "compression", 1)
+    out[at] = u64(packing)
+    at = at + 1
+    for i in 0..2 {
+        window = "dataWindow"
+        if i == 1 { window = "displayWindow" }
+        at = named(mut out, at, window, "box2i", 16)
+        put(mut out, at, 0, 8)
+        put(mut out, at + 8, width - 1, 4)
+        put(mut out, at + 12, height - 1, 4)
+        at = at + 16
+    }
+    at = named(mut out, at, "lineOrder", "lineOrder", 1)
+    out[at] = 0
+    at = named(mut out, at + 1, "pixelAspectRatio", "float", 4)
+    put(mut out, at, 0x3F800000, 4)
+    at = named(mut out, at + 4, "screenWindowCenter", "v2f", 8)
+    put(mut out, at, 0, 8)
+    at = named(mut out, at + 8, "screenWindowWidth", "float", 4)
+    put(mut out, at, 0x3F800000, 4)
+    at = named(mut out, at + 4, "chromaticities", "chromaticities", 32)
+    put(mut out, at, single(0.64), 4)
+    put(mut out, at + 4, single(0.33), 4)
+    put(mut out, at + 8, single(0.30), 4)
+    put(mut out, at + 12, single(0.60), 4)
+    put(mut out, at + 16, single(0.15), 4)
+    put(mut out, at + 20, single(0.06), 4)
+    put(mut out, at + 24, single(0.3127), 4)
+    put(mut out, at + 28, single(0.3290), 4)
+    color = "lin_rec709_scene"
+    at = named(mut out, at + 32, "colorInteropID", "string", color.len)
+    for i in 0..color.len { out[at + i] = color[i] }
+    out[at + color.len] = 0
+    index = at + color.len + 1
+    at = index + chunks * 8
+
+    most = lines * line
+    raw = heap(most)
+    delta = heap(most + 8)
+    small = heap(most + most / 8 + most / 2048 + 128)
+    for chunk in 0..chunks {
+        y = chunk * lines
+        h = lines
+        if y + h > height { h = height - y }
+        size = h * line
+        for row in 0..h {
+            from = 8 + (y + row) * width * channels
+            for k in 0..4 {
+                to = row * line + k * width * 2 * kind
+                for x in 0..width {
+                    v = 1.0
+                    if k > 0 || channels == 4 { v = fromBits(c[from + x * channels + 3 - k]) }
+                    if kind == halfKind { put(mut raw, to + x * 2, half(v), 2) } else { put(mut raw, to + x * 4, single(v), 4) }
+                }
+            }
+        }
+        put(mut out, index + chunk * 8, at, 8)
+        put(mut out, at, y, 4)
+        stored = size
+        if packing != Packing.None {
+            before = 0
+            for i in 0..size {
+                v = raw[2 * (i % (size / 2)) + i / (size / 2)]
+                delta[i] = (v - before + 128) & 255
+                if i == 0 { delta[i] = v }
+                before = v
+            }
+            for i in 0..8 { delta[size + i] = 0 }
+            small[0] = 0x78
+            small[1] = 0x01
+            end = png.deflate(delta, size, mut small, 2)
+            png.big32(mut small, end, png.adler(delta, size))
+            if end + 4 < size { stored = end + 4 }
+        }
+        put(mut out, at + 4, stored, 4)
+        fitted = false
+        if stored < size { fitted = copyBytes(mut out, at + 8, small, 0, stored) } else { fitted = copyBytes(mut out, at + 8, raw, 0, size) }
+        if !fitted { fail("the EXR output is too small") }
+        at = at + 8 + stored
+    }
+    result = heap(at)
+    if !copyBytes(mut result, 0, out, 0, at) { fail("the EXR output is too small") }
+    return move result
+}
+
+// Write through a temporary file, so that no reader meets half a picture.
+fn save(path: string, c: u64[], kind: u64, packing: Packing) {
+    data = encode(c, kind, packing)
+    host.write(path + ".tmp", data)
+    if !host.rename(path + ".tmp", path) { fail("cannot write " + path) }
+}

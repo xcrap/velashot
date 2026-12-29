@@ -1,12 +1,18 @@
 // The film runner: command line, parameters, stills, movies and checks.
-// Frame times, shutter taps and weights follow bloodshot src/core/time.blood.
+// Frame times, shutter taps and weights follow bloodshot src/core/time.blood,
+// the adaptive shutter src/host/capture/shutter.blood, resuming
+// src/host/capture/render_resume.blood and presets src/host/commands/cli.blood.
 import canvas
 import clock
+import encode
+import exr
+import gpu
 import host
 import loudness
 import net
 import num
 import png
+import preview
 import wav
 
 // Everything a painter may need besides its rig. `shutter` is in seconds and
@@ -57,6 +63,38 @@ fn tapWeight(k: u64, n: u64) -> f64 {
     total = 0.0
     for j in 0..n { total = total + hann(j, n) }
     return hann(k, n) / total
+}
+
+// The same for a shutter of any angle in degrees.
+fn tapAt(base: u64, fps: u64, k: u64, n: u64, degrees: f64) -> u64 {
+    if degrees == 180.0 { return tapNs(base, fps, k, n) }
+    open = u64(f64(clock.ms(1000) / fps) * degrees / 360.0)
+    at = 2 * k + 1
+    if n <= 1 || at == n { return base }
+    if at < n {
+        back = (open * (n - at) + n) / (2 * n)
+        if base > back { return base - back }
+        return 0
+    }
+    return base + (open * (at - n) + n) / (2 * n)
+}
+
+enum Kernel { Box, Trapezoid, Hann }
+
+fn rawWeight(kernel: u64, k: u64, n: u64) -> f64 {
+    side = k
+    if n - 1 - k < k { side = n - 1 - k }
+    if kernel == u64(Kernel.Box) { return 1.0 }
+    if kernel == u64(Kernel.Hann) { return hann(k, n) }
+    return num.min((f64(side) + 0.5) / f64(n) / num.max(1.0 / f64(n), 0.2), 1.0)
+}
+
+fn tapShare(kernel: u64, k: u64, n: u64) -> f64 {
+    if kernel == u64(Kernel.Hann) { return tapWeight(k, n) }
+    if n <= 1 { return 1.0 }
+    total = 0.0
+    for j in 0..n { total = total + rawWeight(kernel, j, n) }
+    return rawWeight(kernel, k, n) / total
 }
 
 // ---- Command line ----
@@ -188,6 +226,70 @@ fn short(x: f64) -> string {
     return whole + "." + tail
 }
 
+// ---- Presets ----
+
+// The named export preset, or "" without one.
+fn preset() -> string {
+    name = option("--preset")
+    if has("--draft") { name = "draft" }
+    if has("--previs") { name = "previs" }
+    if name == "twitter" || name == "x" { return "social-x" }
+    return name
+}
+
+// Presets that fix 1080p at 60 frames per second.
+fn mastering(name: string) -> bool {
+    return name == "social-x" || name == "master" || name == "master-10bit" || name == "prores" || name == "web-vp9"
+}
+
+fn proxy(name: string) -> bool {
+    return name == "draft" || name == "previs"
+}
+
+// How to write a movie: the file name, then the preset, then single flags.
+fn settings(out: string) -> Result<encode.Settings> {
+    name = preset()
+    s = encode.usual(encode.formatOf(out))
+    if name == "social-x" || name == "print" || name == "master" || name == "master-10bit" {
+        // VideoToolbox destroys the dither of one step in flat gradients.
+        s.backend = encode.Backend.Ffmpeg
+        s.crf = 14
+        if name != "master" { s.format = encode.Format.H264 }
+        if name == "master-10bit" { s.format = encode.Format.Hevc10 }
+        if name == "print" { s.print = true }
+    } else if name == "prores" {
+        if s.format != encode.Format.ProRes422 { s.format = encode.Format.ProRes4444 }
+    } else if name == "web-vp9" {
+        s.backend = encode.Backend.Ffmpeg
+        s.crf = 18
+        s.format = encode.Format.Vp9
+    } else if name == "previs" {
+        s.format = encode.Format.H264
+    }
+    if option("--format") != "" { s.format = encode.named(option("--format"))? }
+    backend = option("--backend")
+    if backend == "auto" { s.backend = encode.Backend.Auto }
+    if backend == "ffmpeg" { s.backend = encode.Backend.Ffmpeg }
+    if backend == "avfoundation" {
+        s.backend = encode.Backend.AVFoundation
+        s.print = false
+    }
+    if backend != "" && backend != "auto" && backend != "ffmpeg" && backend != "avfoundation" {
+        return failure("--backend is auto, ffmpeg or avfoundation")
+    }
+    s.crf = countOption("--crf", s.crf, 0, 51)?
+    s.kbps = countOption("--kbps", 0, 100, 500000)?
+    s.keyframes = countOption("--keyframes", 0, 1, 10000)?
+    s.grain = countOption("--film-grain", 0, 0, 50)?
+    if proxy(name) && encode.apple(s) { s.draft = true }
+    encode.check(s)?
+    tail = encode.extension(s.format)
+    if !encode.endsWith(out, tail) && !(tail == ".mp4" && encode.endsWith(out, ".mov")) {
+        return failure("this format needs a file name that ends in " + tail)
+    }
+    return success(s)
+}
+
 // ---- Parameters ----
 
 // A knob keeps its value and limits under three keys. `notes` holds the help
@@ -251,21 +353,237 @@ fn describe(knobs: dict, notes: stringVector) {
 
 // ---- Frames ----
 
-fn paint(plan: Plan, frame: u64, rig: u64[], asset: u8[], draw: fn(u64[], u8[], Shot, mut u64[]), finish: fn(u64[], mut u64[])) -> u64[] {
+// The shutter from the command line: whether the taps adapt, the angle as the
+// bits of a double, the kernel, a count of ranges, then start, stop and taps of
+// each range in rising order.
+fn shutter() -> u64[] {
+    count = 0
+    i = 1
+    while arg(i) != "" {
+        if arg(i) == "--shutter-range" {
+            spec = arg(i + 1)
+            for c in spec { if c == ',' { count = count + 1 } }
+            count = count + 1
+        }
+        i = i + 1
+    }
+    s = array(4 + count * 3)
+    if option("--samples") == "auto" { s[0] = 1 }
+    degrees = 180.0
+    if preset() == "draft" || preset() == "previs" { degrees = 0.0 }
+    if option("--shutter-deg") != "" {
+        given = number(option("--shutter-deg"))
+        if !given.ok || given.value < 0.0 || given.value > 360.0 { fail("--shutter-deg must be between 0 and 360") }
+        degrees = given.value
+    }
+    s[1] = floatBits(degrees)
+    kernel = option("--shutter-kernel")
+    s[2] = u64(Kernel.Hann)
+    if kernel == "box" { s[2] = u64(Kernel.Box) }
+    if kernel == "trap" { s[2] = u64(Kernel.Trapezoid) }
+    if kernel != "" && kernel != "box" && kernel != "trap" && kernel != "hann" { fail("--shutter-kernel is box, trap or hann") }
+    i = 1
+    while arg(i) != "" {
+        if arg(i) == "--shutter-range" {
+            added = ranges(arg(i + 1), mut s)
+            if !added.ok { fail(added.error) }
+        }
+        i = i + 1
+    }
+    return move s
+}
+
+// START..END:N, separated by commas, into the shutter.
+fn ranges(spec: string, mut s: u64[]) -> Result<u64> {
+    start = 0
+    for i in 0..spec.len + 1 {
+        if i == spec.len || spec[i] == ',' {
+            item = slice(spec, start, i)?
+            wrong = "--shutter-range looks like 10..40:8, got '" + item + "'"
+            dots = item.len
+            colon = item.len
+            for j in 0..item.len {
+                if item[j] == '.' && dots == item.len { dots = j }
+                if item[j] == ':' { colon = j }
+            }
+            if dots + 3 > colon || colon >= item.len || item[dots + 1] != '.' { return failure(wrong) }
+            from = digits(slice(item, 0, dots)?)?
+            to = digits(slice(item, dots + 2, colon)?)?
+            n = digits(slice(item, colon + 1, item.len)?)?
+            if from >= to || n < 1 || n > 16 { return failure(wrong + ". It needs START before END and 1 to 16 taps") }
+            at = 4 + s[3] * 3
+            while at > 4 && s[at - 3] > from {
+                for j in 0..3 { s[at + j] = s[at - 3 + j] }
+                at = at - 3
+            }
+            if (at > 4 && s[at - 2] > from) || (at < 4 + s[3] * 3 && s[at + 3] < to) { return failure("the --shutter-range items overlap") }
+            s[at] = from
+            s[at + 1] = to
+            s[at + 2] = n
+            s[3] = s[3] + 1
+            start = i + 1
+        }
+    }
+    return success(0)
+}
+
+// The larger of this frame's motion and most of its neighbours', so that the
+// number of taps does not flicker.
+fn steadyMotion(before: f64, now: f64, after: f64) -> f64 {
+    return num.max(num.max(now, before * 0.88), after * 0.88)
+}
+
+// Taps for the longest distance in pixels that anything moves while the
+// shutter is open.
+fn tapsFor(pixels: f64) -> u64 {
+    if !(pixels >= 0.35) { return 1 }
+    if pixels < 2.0 { return 2 }
+    if pixels < 6.0 { return 4 }
+    if pixels < 14.0 { return 8 }
+    return 16
+}
+
+// How far edges move along one line of pixels, given five pictures of it. An
+// edge that moves d pixels changes a sum of d times its own contrast. A pixel
+// counts only when its middle picture is not the mean of all five, so a fade or
+// a move of a fraction of a pixel, which one tap already gets right, does not.
+// Every pixel of `runs` on the line gets the move of the edge that crossed it.
+fn lineMotion(taps: u64[], size: u64, first: u64, step: u64, count: u64, mut runs: u64[]) {
+    start = 0
+    change = 0.0
+    low = 1.0e9
+    high = 0.0 - 1.0e9
+    bent = false
+    for i in 0..count + 1 {
+        moving = false
+        if i < count {
+            at = first + i * step
+            sum = 0.0
+            path = 0.0
+            before = fromBits(taps[at])
+            least = before
+            most = before
+            for k in 0..5 {
+                v = fromBits(taps[k * size + at])
+                sum = sum + v
+                path = path + num.abs(v - before)
+                least = num.min(least, v)
+                most = num.max(most, v)
+                before = v
+            }
+            if path > 0.004 {
+                moving = true
+                change = change + path
+                low = num.min(low, least)
+                high = num.max(high, most)
+                if num.abs(sum / 5.0 - fromBits(taps[2 * size + at])) > 0.002 { bent = true }
+            }
+        }
+        if !moving {
+            // The still pixels on both sides complete the contrast.
+            if start > 0 && start < i {
+                v = fromBits(taps[first + (start - 1) * step])
+                low = num.min(low, v)
+                high = num.max(high, v)
+            }
+            if i < count {
+                v = fromBits(taps[first + i * step])
+                low = num.min(low, v)
+                high = num.max(high, v)
+            }
+            length = 0.0
+            if bent && high > low { length = change / (high - low) }
+            for j in start..i { runs[first + j * step] = floatBits(length) }
+            if i < count { runs[first + i * step] = 0 }
+            start = i + 1
+            change = 0.0
+            low = 1.0e9
+            high = 0.0 - 1.0e9
+            bent = false
+        }
+    }
+}
+
+// The longest move in a frame, in pixels of the final picture, from five small
+// pictures across the shutter.
+fn motion(plan: Plan, degrees: f64, frame: u64, rig: u64[], asset: u8[], draw: fn(u64[], u8[], Shot, mut u64[])) -> f64 {
+    width = 480
+    if plan.width < width { width = plan.width }
+    height = plan.height * width / plan.width
+    if height == 0 { return 0.0 }
+    size = width * height
+    taps = array(size * 5)
+    base = clock.frameNs(frame, plan.fps)
+    stageH = 960.0 * f64(plan.height) / f64(plan.width)
+    small = canvas.make(width, height, 960.0, stageH)
+    half = f64(clock.ms(1000) / plan.fps) * degrees / 720.0
+    for k in 0..5 {
+        at = f64(base) + half * (f64(k) - 2.0) / 2.0
+        canvas.erase(mut small)
+        draw(rig, asset, Shot(frame, u64(num.max(at, 0.0)), 0.0, plan.spp, plan.jobs), mut small)
+        for i in 0..size {
+            // Square roots weigh light and dark edges about equally.
+            light = 0.2126 * fromBits(small[8 + i * 3]) + 0.7152 * fromBits(small[9 + i * 3]) + 0.0722 * fromBits(small[10 + i * 3])
+            taps[k * size + i] = floatBits(sqrt(num.clamp(light, 0.0, 1.0)))
+        }
+    }
+    across = array(size)
+    down = array(size)
+    for y in 0..height { lineMotion(taps, size, y * width, 1, width, mut across) }
+    for x in 0..width { lineMotion(taps, size, x, width, height, mut down) }
+    // A slanted edge crosses a row and a column at 1 / cos and 1 / sin of its
+    // own move, and an edge along one of them fills that line completely.
+    longest = 0.0
+    for i in 0..size {
+        x = fromBits(across[i])
+        y = fromBits(down[i])
+        if x > 0.0 && y > 0.0 { longest = num.max(longest, x * y / sqrt(x * x + y * y)) }
+    }
+    return longest * f64(plan.width) / f64(width)
+}
+
+// Taps for one frame. A film with one tap blurs in its own painter, and a
+// second shutter around that would only multiply its cost.
+fn tapsAt(plan: Plan, s: u64[], frame: u64, rig: u64[], asset: u8[], draw: fn(u64[], u8[], Shot, mut u64[])) -> u64 {
+    degrees = fromBits(s[1])
+    if degrees == 0.0 { return 1 }
+    for i in 0..s[3] {
+        if frame >= s[4 + i * 3] && frame < s[5 + i * 3] { return s[6 + i * 3] }
+    }
+    if s[0] == 0 || plan.taps <= 1 { return plan.taps }
+    now = motion(plan, degrees, frame, rig, asset, draw)
+    if now >= 14.0 { return 16 }
+    before = 0.0
+    if frame > plan.first { before = motion(plan, degrees, frame - 1, rig, asset, draw) }
+    after = 0.0
+    if frame + 1 < plan.stop { after = motion(plan, degrees, frame + 1, rig, asset, draw) }
+    return tapsFor(steadyMotion(before, now, after))
+}
+
+// A frame before the finish.
+fn expose(plan: Plan, frame: u64, rig: u64[], asset: u8[], draw: fn(u64[], u8[], Shot, mut u64[])) -> u64[] {
+    s = shutter()
+    degrees = fromBits(s[1])
     base = clock.frameNs(frame, plan.fps)
     stageH = 960.0 * f64(plan.height) / f64(plan.width)
     picture = canvas.make(plan.width, plan.height, 960.0, stageH)
-    if plan.taps <= 1 {
-        half = 0.5 / f64(plan.fps)
-        draw(rig, asset, Shot(frame, base, half, plan.spp, plan.jobs), mut picture)
+    taps = tapsAt(plan, s, frame, rig, asset, draw)
+    if taps <= 1 {
+        open = degrees / 360.0 / f64(plan.fps)
+        draw(rig, asset, Shot(frame, base, open, plan.spp, plan.jobs), mut picture)
     } else {
         tap = canvas.make(plan.width, plan.height, 960.0, stageH)
-        for k in 0..plan.taps {
+        for k in 0..taps {
             canvas.erase(mut tap)
-            draw(rig, asset, Shot(frame, tapNs(base, plan.fps, k, plan.taps), 0.0, plan.spp, plan.jobs), mut tap)
-            canvas.accumulate(mut picture, tap, tapWeight(k, plan.taps))
+            draw(rig, asset, Shot(frame, tapAt(base, plan.fps, k, taps, degrees), 0.0, plan.spp, plan.jobs), mut tap)
+            canvas.accumulate(mut picture, tap, tapShare(s[2], k, taps))
         }
     }
+    return move picture
+}
+
+fn paint(plan: Plan, frame: u64, rig: u64[], asset: u8[], draw: fn(u64[], u8[], Shot, mut u64[]), finish: fn(u64[], mut u64[])) -> u64[] {
+    picture = expose(plan, frame, rig, asset, draw)
     finish(rig, mut picture)
     return move picture
 }
@@ -284,46 +602,114 @@ fn padded(n: u64) -> string {
     return s
 }
 
-fn save(path: string, plan: Plan, frame: u64, rig: u64[], asset: u8[], draw: fn(u64[], u8[], Shot, mut u64[]), finish: fn(u64[], mut u64[])) {
-    picture = paint(plan, frame, rig, asset, draw, finish)
+fn store(path: string, picture: u64[]) {
     rgb = canvas.toRgb8(picture)
     if endsWith(path, ".ppm") {
-        file = portable(rgb, plan.width, plan.height)
+        file = portable(rgb, picture[0], picture[1])
         host.write(path, file)
     } else {
-        file = png.encode(rgb, plan.width, plan.height)
+        file = png.encode(rgb, picture[0], picture[1])
         host.write(path, file)
     }
+}
+
+fn save(path: string, plan: Plan, frame: u64, rig: u64[], asset: u8[], draw: fn(u64[], u8[], Shot, mut u64[]), finish: fn(u64[], mut u64[])) {
+    picture = paint(plan, frame, rig, asset, draw, finish)
+    store(path, picture)
+}
+
+// ---- Workers ----
+
+// How many processes share `count` pieces of work. A GPU serves a few processes
+// as fast as many, and each of them holds the scene.
+fn crew(plan: Plan, count: u64) -> u64 {
+    n = plan.jobs
+    if gpu.chosen() && option("--jobs") == "" { n = 4 }
+    if n > count { n = count }
+    return n
+}
+
+// The work a restarted process has to join, as in "movie:3", or "".
+fn joined() -> string {
+    share = option("--worker")
+    for i in 0..share.len {
+        if share[i] == ':' {
+            name = slice(share, 0, i)
+            return name.value
+        }
+    }
+    return ""
+}
+
+// Start the workers of one kind of work. Gives a worker its number, and the
+// parent the count. Metal does not survive a fork, so with --gpu this program
+// starts again, comes back here and finds its share on the command line. So
+// does a preview whose film reads pictures, because it calls `setup` again.
+fn enlist(kind: string, workers: u64, mut pids: u64[]) -> u64 {
+    if joined() == kind {
+        share = option("--worker")
+        mine = slice(share, kind.len + 1, share.len)
+        host.workerJoin()
+        w = digits(mine.value)
+        return w.value
+    }
+    for w in 0..workers {
+        share = ""
+        if gpu.chosen() || (kind == "preview" && host.hostPictureUsed() == 1) { share = kind + ":" + text(w) }
+        pid = host.worker(w, share)
+        if pid == i64(0) { return w }
+        pids[w] = u64(pid)
+    }
+    return workers
+}
+
+fn dismiss(workers: u64, pids: u64[]) -> bool {
+    good = true
+    for w in 0..workers {
+        if !host.wait(i64(pids[w])) { good = false }
+    }
+    return good
+}
+
+// A film without path tracing, or a renderer without the hook of packages/gpu,
+// takes nothing from the GPU. Say so instead of leaving a slow run unexplained.
+fn leave(w: u64) {
+    if w == 0 { noteGpu() }
+    host.exit(0)
+}
+
+fn noteGpu() {
+    if gpu.chosen() && gpu.pictures() == 0 && !gpu.gaveUp() { print("note: --gpu changed nothing, because no picture was path traced on the GPU") }
 }
 
 // Deal frames to worker processes. Every frame depends only on its own time,
 // so the split cannot change a pixel.
 fn batch(folder: string, kind: string, frames: vector, plan: Plan, rig: u64[], asset: u8[], draw: fn(u64[], u8[], Shot, mut u64[]), finish: fn(u64[], mut u64[])) {
-    workers = plan.jobs
-    if workers > frames.len { workers = frames.len }
+    workers = crew(plan, frames.len)
     if workers == 0 { return }
     inner = Plan(plan.width, plan.height, plan.fps, plan.taps, plan.spp, plan.jobs / workers, plan.first, plan.stop)
+    if inner.jobs == 0 { inner.jobs = 1 }
     pids = array(workers)
-    for w in 0..workers {
-        pid = host.fork()
-        if pid == i64(0) {
-            i = w
-            while i < frames.len {
-                f = frames[i]
-                name = "f" + text(f)
-                if kind == ".ppm" { name = padded(f - plan.first) }
+    me = enlist("stills", workers, mut pids)
+    if me < workers {
+        i = me
+        while i < frames.len {
+            f = frames[i]
+            name = "f" + text(f)
+            if kind == ".ppm" { name = padded(f - plan.first) }
+            if has("--negative") {
+                picture = expose(inner, f, rig, asset, draw)
+                exr.save(folder + "/" + name + ".exr", picture, exr.halfKind, exr.Packing.Zip)
+                finish(rig, mut picture)
+                store(folder + "/" + name + kind, picture)
+            } else {
                 save(folder + "/" + name + kind, inner, f, rig, asset, draw, finish)
-                i = i + workers
             }
-            host.exit(0)
+            i = i + workers
         }
-        pids[w] = u64(pid)
+        leave(me)
     }
-    good = true
-    for w in 0..workers {
-        if !host.wait(i64(pids[w])) { good = false }
-    }
-    if !good { fail("a render worker failed") }
+    if !dismiss(workers, pids) { fail("a render worker failed") }
 }
 
 // ---- Checks ----
@@ -378,24 +764,16 @@ fn lintRange(from: u64, to: u64, plan: Plan, rig: u64[], asset: u8[], draw: fn(u
 
 fn lint(plan: Plan, rig: u64[], asset: u8[], draw: fn(u64[], u8[], Shot, mut u64[]), finish: fn(u64[], mut u64[])) -> bool {
     total = plan.stop - plan.first
-    workers = plan.jobs
-    if workers > total { workers = total }
+    workers = crew(plan, total)
     inner = Plan(plan.width, plan.height, plan.fps, plan.taps, plan.spp, 1, plan.first, plan.stop)
     pids = array(workers)
-    for w in 0..workers {
-        pid = host.fork()
-        if pid == i64(0) {
-            found = lintRange(plan.first + total * w / workers, plan.first + total * (w + 1) / workers, inner, rig, asset, draw, finish)
-            if found > 0 { host.exit(1) }
-            host.exit(0)
-        }
-        pids[w] = u64(pid)
+    me = enlist("lint", workers, mut pids)
+    if me < workers {
+        found = lintRange(plan.first + total * me / workers, plan.first + total * (me + 1) / workers, inner, rig, asset, draw, finish)
+        if found > 0 { host.exit(1) }
+        leave(me)
     }
-    clean = true
-    for w in 0..workers {
-        if !host.wait(i64(pids[w])) { clean = false }
-    }
-    return clean
+    return dismiss(workers, pids)
 }
 
 fn soundIsClean(track: u64[]) -> bool {
@@ -426,22 +804,266 @@ fn encode(out: string, folder: string, audio: string, plan: Plan) {
     if status != 0 { fail("ffmpeg could not write " + out) }
 }
 
-fn movie(out: string, plan: Plan, track: u64[], rig: u64[], asset: u8[], draw: fn(u64[], u8[], Shot, mut u64[]), finish: fn(u64[], mut u64[])) {
-    folder = out + ".frames-" + text(host.process())
-    host.makeDir(folder)
-    frames = vector()
-    for f in plan.first..plan.stop { push(mut frames, f) }
-    batch(folder, ".ppm", frames, plan, rig, asset, draw, finish)
-    audio = ""
-    if track.len > 0 && !has("--no-audio") {
-        audio = folder + "/mix.wav"
-        mix = wav.encode16(track)
-        host.write(audio, mix)
+// A mark of everything that decides the pixels of a film, for --resume.
+fn stamp(plan: Plan, layout: u64, rig: u64[], asset: u8[]) -> string {
+    program = host.program()
+    h = num.hash(layout)
+    for i in 0..program.len / 8 {
+        word = 0
+        for j in 0..8 { word = (word << 8) | program[i * 8 + j] }
+        h = num.hash(h ^ word)
     }
-    encode(out, folder, audio, plan)
-    for i in 0..frames.len { host.remove(folder + "/" + padded(i) + ".ppm") }
-    if audio != "" { host.remove(audio) }
-    host.remove(folder)
+    for b in asset { h = num.hash(h ^ b) }
+    for x in rig { h = num.hash(h ^ x) }
+    s = shutter()
+    for x in s { h = num.hash(h ^ x) }
+    mark = "velashot 1 " + text(plan.width) + "x" + text(plan.height) + " " + text(plan.fps) + " fps, frames " + text(plan.first) + " to " + text(plan.stop) + ", "
+    mark = mark + text(plan.taps) + " taps, " + text(plan.spp) + " spp, layout " + text(layout)
+    if gpu.chosen() { mark = mark + ", gpu" }
+    return mark + ", " + text(h)
+}
+
+fn letters(s: string) -> u8[] {
+    b = heap(s.len)
+    for i in 0..s.len { b[i] = s[i] }
+    return move b
+}
+
+// Where --resume keeps finished frames. An older run with other settings must
+// not lend its pictures to this one.
+fn keep(out: string, plan: Plan, layout: u64, rig: u64[], asset: u8[]) -> string {
+    if !has("--resume") { return "" }
+    folder = out + ".resume"
+    host.makeDir(folder)
+    now = letters(stamp(plan, layout, rig, asset))
+    path = folder + "/settings.txt"
+    if host.exists(path) {
+        data = host.read(path)
+        same = data.len == now.len
+        for i in 0..data.len { if same && data[i] != now[i] { same = false } }
+        if !same { fail("--resume: " + folder + " was made with another film or other settings. Remove it to start again") }
+    } else {
+        host.write(path, now)
+    }
+    return folder
+}
+
+// One worker's frames of a movie, in the layout of the encoder. A held frame
+// reuses the finish and the conversion of the last one.
+fn produce(me: u64, workers: u64, folder: string, layout: u64, plan: Plan, rig: u64[], asset: u8[], draw: fn(u64[], u8[], Shot, mut u64[]), finish: fn(u64[], mut u64[])) {
+    size = host.hostFrameSize(plan.width, plan.height, layout)
+    held = heap(size)
+    raw = array(8 + plan.width * plan.height * 3)
+    f = plan.first + me
+    while f < plan.stop {
+        path = folder + "/" + padded(f) + ".raw"
+        if folder != "" && host.exists(path) {
+            data = host.read(path)
+            if data.len != size { fail("--resume: " + path + " is damaged. Remove it to render it again") }
+            host.send(data)
+        } else {
+            picture = expose(plan, f, rig, asset, draw)
+            if !host.same(picture, raw) {
+                for i in 0..raw.len { raw[i] = picture[i] }
+                finish(rig, mut picture)
+                data = encode.frame(picture, layout)
+                if !copyBytes(mut held, 0, data, 0, size) { fail("frame copy failed") }
+            }
+            if folder != "" {
+                host.write(path + ".tmp", held)
+                if !host.rename(path + ".tmp", path) { fail("cannot write " + path) }
+            }
+            host.send(held)
+        }
+        f = f + workers
+    }
+    leave(me)
+}
+
+fn movie(out: string, plan: Plan, track: u64[], rig: u64[], asset: u8[], draw: fn(u64[], u8[], Shot, mut u64[]), finish: fn(u64[], mut u64[])) {
+    how = settings(out)
+    if !how.ok { fail(how.error) }
+    total = plan.stop - plan.first
+    layout = encode.layoutOf(how.value)
+    if host.hostFrameSize(plan.width, plan.height, layout) == 0 { fail("this format needs an even width and height") }
+    folder = keep(out, plan, layout, rig, asset)
+    workers = crew(plan, total)
+    inner = Plan(plan.width, plan.height, plan.fps, plan.taps, plan.spp, plan.jobs / workers, plan.first, plan.stop)
+    if inner.jobs == 0 { inner.jobs = 1 }
+    pids = array(workers)
+    me = enlist("movie", workers, mut pids)
+    if me < workers { produce(me, workers, folder, layout, inner, rig, asset, draw, finish) }
+    opened = encode.open(out, plan.width, plan.height, plan.fps, how.value, track, plan.first, total)
+    if !opened.ok { fail(opened.error) }
+    m = opened.value
+    for i in 0..total {
+        data = host.receive(i % workers)
+        if data.len == 0 {
+            encode.abort(m)
+            fail("a render worker failed")
+        }
+        added = encode.add(m, data)
+        if !added.ok {
+            encode.abort(m)
+            fail("frame " + text(plan.first + i) + ": " + added.error)
+        }
+    }
+    done = encode.close(m)
+    if !done.ok { fail(done.error) }
+    if !dismiss(workers, pids) { fail("a render worker failed") }
+    if folder != "" {
+        for f in plan.first..plan.stop { host.remove(folder + "/" + padded(f) + ".raw") }
+        host.remove(folder + "/settings.txt")
+        host.remove(folder)
+    }
+}
+
+// ---- Preview ----
+
+// What one worker of the preview does: orders come in and pictures, sounds and
+// picks go out. packages/preview describes the words of both. Gives the length
+// of an order that needs other parameters, or zero when the window closed.
+fn converse(mut o: u64[], waiting: u64, plan: Plan, knobs: dict, rig: u64[], asset: u8[], draw: fn(u64[], u8[], Shot, mut u64[]), finish: fn(u64[], mut u64[]), sound: fn(dict) -> u64[]) -> u64 {
+    n = waiting
+    if n == 0 { n = host.told(mut o) }
+    while n > 0 {
+        for i in 0..n - preview.oHead {
+            if valueAt(knobs, i * 3) != o[preview.oHead + i] { return n }
+        }
+        match preview.Work(o[0]) {
+            None { }
+            Picture { sendPicture(o, plan, rig, asset, draw, finish) }
+            Sound {
+                track = sound(knobs)
+                out = array(preview.aHead + track.len)
+                for i in 0..2 { out[i] = o[i] }
+                for i in 0..track.len { out[preview.aHead + i] = track[i] }
+                host.sendWords(out)
+            }
+            Pick { sendPick(o, plan, rig, asset, draw) }
+        }
+        n = host.told(mut o)
+    }
+    return 0
+}
+
+// Turn the camera of the next picture the way the order says.
+fn aim(o: u64[]) {
+    turned = o[7] | o[8] | o[10] != 0 || fromBits(o[9]) != 1.0
+    for i in 0..4 {
+        gpu.note(i, 0)
+        if turned { gpu.note(i, o[7 + i]) }
+    }
+    gpu.note(7, 0)
+}
+
+fn sendPicture(o: u64[], plan: Plan, rig: u64[], asset: u8[], draw: fn(u64[], u8[], Shot, mut u64[]), finish: fn(u64[], mut u64[])) {
+    began = net.now()
+    aim(o)
+    look = Plan(o[3], o[4], plan.fps, plan.taps, plan.spp, o[6], plan.first, plan.stop)
+    if o[5] == 0 {
+        look.taps = 1
+        if look.spp == 0 || look.spp > 4 { look.spp = 4 }
+    }
+    if o[5] == 1 {
+        c = expose(look, o[2], rig, asset, draw)
+        finish(rig, mut c)
+        send(o, began, c)
+    } else {
+        c = canvas.make(o[3], o[4], 960.0, 960.0 * f64(o[4]) / f64(o[3]))
+        draw(rig, asset, Shot(o[2], clock.frameNs(o[2], look.fps), 0.5 / f64(look.fps), look.spp, look.jobs), mut c)
+        finish(rig, mut c)
+        send(o, began, c)
+    }
+}
+
+fn send(o: u64[], began: u64, c: u64[]) {
+    raw = encode.frame(c, u64(encode.Layout.Bgra8))
+    head = preview.aHead * 8
+    out = heap(head + raw.len)
+    for i in 0..6 { preview.putWord(mut out, i, o[i]) }
+    preview.putWord(mut out, 6, gpu.noted(7))
+    preview.putWord(mut out, 7, net.now() - began)
+    if !copyBytes(mut out, head, raw, 0, raw.len) { fail("frame copy failed") }
+    host.send(out)
+}
+
+// A small picture is enough to pass the scene and the camera by packages/gpu.
+fn sendPick(o: u64[], plan: Plan, rig: u64[], asset: u8[], draw: fn(u64[], u8[], Shot, mut u64[])) {
+    aim(o)
+    width = 64
+    height = (64 * o[4] + o[3] / 2) / o[3]
+    if height == 0 { height = 1 }
+    gpu.note(8, 0)
+    gpu.note(5, o[11])
+    gpu.note(6, o[12])
+    gpu.note(4, 1)
+    c = canvas.make(width, height, 960.0, 960.0 * f64(o[4]) / f64(o[3]))
+    draw(rig, asset, Shot(o[2], clock.frameNs(o[2], plan.fps), 0.0, 1, 1), mut c)
+    out = array(preview.aHead + 22)
+    for i in 0..6 { out[i] = o[i] }
+    for i in 0..22 { out[preview.aHead + i] = gpu.noted(8 + i) }
+    host.sendWords(out)
+}
+
+fn serve(plan: Plan, mut knobs: dict, rig: u64[], asset: u8[], setup: fn(dict, u8[]) -> u64[], draw: fn(u64[], u8[], Shot, mut u64[]), finish: fn(u64[], mut u64[]), sound: fn(dict) -> u64[]) {
+    o = array(preview.oHead + knobs.len / 3)
+    n = converse(mut o, 0, plan, knobs, rig, asset, draw, finish, sound)
+    while n > 0 { n = retune(mut o, n, plan, mut knobs, asset, setup, draw, finish, sound) }
+    host.exit(0)
+}
+
+fn retune(mut o: u64[], n: u64, plan: Plan, mut knobs: dict, asset: u8[], setup: fn(dict, u8[]) -> u64[], draw: fn(u64[], u8[], Shot, mut u64[]), finish: fn(u64[], mut u64[]), sound: fn(dict) -> u64[]) -> u64 {
+    for i in 0..n - preview.oHead {
+        name = keyAt(knobs, i * 3)
+        knobs[name] = o[preview.oHead + i]
+    }
+    rig = setup(knobs, asset)
+    return converse(mut o, n, plan, knobs, rig, asset, draw, finish, sound)
+}
+
+// Open the window and print the parameters that changed in it.
+fn watch(title: string, plan: Plan, total: u64, mut knobs: dict, asset: u8[], setup: fn(dict, u8[]) -> u64[], draw: fn(u64[], u8[], Shot, mut u64[]), finish: fn(u64[], mut u64[]), sound: fn(dict) -> u64[]) -> Result<u64> {
+    frame = plan.first
+    if option("--at") != "" {
+        frame = frameAt(option("--at"), plan.fps)?
+        if frame >= total { return failure("f" + text(frame) + " is past the last frame, f" + text(total - 1)) }
+    }
+    limit = countOption("--preview-for", 0, 1, 600000)?
+    shot = option("--preview-shot")
+    if shot == "" && !host.hasScreen() { return failure("--preview needs a screen. Try --preview-shot FILE.png") }
+    workers = crew(plan, 32)
+    rig = setup(knobs, asset)
+    pids = array(workers + 1)
+    // The last worker makes the sound.
+    me = enlist("preview", workers + 1, mut pids)
+    if me <= workers { serve(plan, mut knobs, rig, asset, setup, draw, finish, sound) }
+    count = knobs.len / 3
+    s = array(preview.sHead + count * 3)
+    p = array(preview.pWords)
+    names = stringVector()
+    preview.initial(mut s, mut p, frame, total, plan.fps, plan.first, plan.stop)
+    s[preview.sKnobs] = count
+    for i in 0..count {
+        push(mut names, keyAt(knobs, i * 3))
+        for k in 0..3 { s[preview.sHead + i * 3 + k] = valueAt(knobs, i * 3 + k) }
+    }
+    if has("--no-audio") { s[preview.sMuted] = 1 }
+    mode = 1
+    if limit > 0 { mode = 2 }
+    if shot != "" { mode = 0 }
+    done = preview.run(preview.Show(title, plan.width, plan.height, workers, plan.jobs, mode, limit, shot), names, mut s, mut p)
+    host.hostWorkersEnd()
+    // A worker in the middle of a picture stops with an error, which is fine.
+    for w in 0..workers + 1 { late = host.wait(i64(pids[w])) }
+    if !done.ok { return failure(done.error) }
+    changed = ""
+    for i in 0..count {
+        value = s[preview.sHead + i * 3]
+        if value != valueAt(knobs, i * 3) { changed = changed + " --set " + names[i] + "=" + short(fromBits(value)) }
+    }
+    if changed != "" { print("changed:" + changed) }
+    return success(0)
 }
 
 // ---- Entry ----
@@ -450,21 +1072,85 @@ fn help(title: string) {
     print(title + ", rendered by Velashot")
     print("  --still FILE.png --at f57     One frame")
     print("  --stills DIR --at f0,1.5s     Several frames, written as fN.png")
-    print("  --render FILE.mp4             The film, or a part with --from and --to")
+    print("  --negative                    With --stills, also linear light before the finish")
+    print("  --crop X,Y,W,H@f57 --out FILE Part of a frame, enlarged with --scale 1 to 4")
+    print("  --render FILE                 The film, or a part with --from and --to")
     print("  --audio-out FILE.wav          The finished mix")
     print("  --lint                        Check every frame at 480x270 and the mix")
+    print("  --preview                     Watch, scrub and change the film in a window")
+    print("  --preview-shot FILE.png       A picture of that window at --at")
     print("  --params [--json]             List the parameters")
     print("  --set name=value              Change a parameter. Repeat as needed")
-    print("  --size WxH  --samples N       Picture size and shutter taps")
+    print("Pictures")
+    print("  --size WxH  --fps N           Picture size and frame rate")
     print("  --spp N  --jobs N             Path samples per pixel and processes")
+    print("  --gpu                         Trace paths on the GPU")
+    print("  --samples N|auto              Shutter taps. auto measures the motion")
+    print("  --shutter-range A..B:N        Taps for some frames. Repeat as needed")
+    print("  --shutter-deg N               Shutter angle, 0 to 360")
+    print("  --shutter-kernel K            box, trap or hann")
+    print("Movies")
+    print("  --preset NAME                 master, master-10bit, print, social-x, prores,")
+    print("                                web-vp9, draft or previs")
+    print("  --format F                    h264, hevc, hevc10, av1, prores422, prores4444,")
+    print("                                rgb, rgb16, vp9 or gif. The file name decides")
+    print("                                without it")
+    print("  --backend B                   auto, avfoundation or ffmpeg")
+    print("  --crf N  --kbps N             Quality from 0, the best, to 51, or a bit rate")
+    print("  --keyframes N  --film-grain N Frames between keyframes, and AV1 grain")
+    print("  --resume                      Keep finished frames and go on after a stop")
+    print("  --no-audio                    Leave the sound out")
 }
 
 fn known(name: string) -> u64 {
-    if name == "--params" || name == "--json" || name == "--lint" || name == "--help" || name == "--no-audio" { return 1 }
-    if name == "--still" || name == "--stills" || name == "--at" || name == "--render" { return 2 }
-    if name == "--audio-out" || name == "--set" || name == "--size" || name == "--samples" { return 2 }
+    if name == "--params" || name == "--json" || name == "--lint" || name == "--help" || name == "--no-audio" || name == "--gpu" { return 1 }
+    if name == "--resume" || name == "--draft" || name == "--previs" || name == "--negative" || name == "--preview" { return 1 }
+    if name == "--still" || name == "--stills" || name == "--at" || name == "--render" || name == "--crop" || name == "--out" || name == "--scale" { return 2 }
+    if name == "--audio-out" || name == "--set" || name == "--size" || name == "--samples" || name == "--fps" { return 2 }
+    if name == "--shutter-range" || name == "--shutter-deg" || name == "--shutter-kernel" || name == "--worker" { return 2 }
+    if name == "--preset" || name == "--format" || name == "--backend" || name == "--crf" || name == "--kbps" || name == "--keyframes" || name == "--film-grain" { return 2 }
+    if name == "--preview-shot" || name == "--preview-for" { return 2 }
     if name == "--spp" || name == "--jobs" || name == "--from" || name == "--to" { return 2 }
     return 0
+}
+
+// x,y,w,h@t in pixels of the picture.
+fn crop(spec: string, plan: Plan, rig: u64[], asset: u8[], draw: fn(u64[], u8[], Shot, mut u64[]), finish: fn(u64[], mut u64[])) -> Result<u64> {
+    wrong = "--crop looks like 120,80,320,180@2.5s, got '" + spec + "'"
+    box = array(4)
+    k = 0
+    start = 0
+    at = spec.len
+    for i in 0..spec.len {
+        if at == spec.len && (spec[i] == ',' || spec[i] == '@') {
+            if k > 3 { return failure(wrong) }
+            box[k] = digits(slice(spec, start, i)?)?
+            k = k + 1
+            start = i + 1
+            if spec[i] == '@' { at = i }
+        }
+    }
+    if k != 4 || at == spec.len { return failure(wrong) }
+    if box[2] == 0 || box[3] == 0 || box[0] + box[2] > plan.width || box[1] + box[3] > plan.height { return failure("--crop must lie inside the picture") }
+    f = frameAt(slice(spec, at + 1, spec.len)?, plan.fps)?
+    if f >= plan.stop { return failure("f" + text(f) + " is past the last frame, f" + text(plan.stop - 1)) }
+    grow = countOption("--scale", 1, 1, 4)?
+    out = option("--out")
+    if out == "" { return failure("--crop needs --out FILE.png") }
+    picture = paint(plan, f, rig, asset, draw, finish)
+    all = canvas.toRgb8(picture)
+    w = box[2] * grow
+    h = box[3] * grow
+    part = heap(w * h * 3)
+    for y in 0..h {
+        for x in 0..w {
+            from = ((box[1] + y / grow) * plan.width + box[0] + x / grow) * 3
+            for c in 0..3 { part[(y * w + x) * 3 + c] = all[from + c] }
+        }
+    }
+    file = png.encode(part, w, h)
+    host.write(out, file)
+    return success(f)
 }
 
 fn frameList(spec: string, plan: Plan, mut frames: vector) -> Result<u64> {
@@ -480,7 +1166,7 @@ fn frameList(spec: string, plan: Plan, mut frames: vector) -> Result<u64> {
     return success(frames.len)
 }
 
-fn perform(title: string, durationNs: u64, fps: u64, taps: u64, controls: fn(mut dict, mut stringVector), assets: fn() -> u8[], setup: fn(dict, u8[]) -> u64[], draw: fn(u64[], u8[], Shot, mut u64[]), finish: fn(u64[], mut u64[]), sound: fn(dict) -> u64[]) -> Result<u64> {
+fn perform(title: string, durationNs: u64, film: u64, initial: u64, controls: fn(mut dict, mut stringVector), assets: fn() -> u8[], setup: fn(dict, u8[]) -> u64[], draw: fn(u64[], u8[], Shot, mut u64[]), finish: fn(u64[], mut u64[]), sound: fn(dict) -> u64[]) -> Result<u64> {
     began = net.now()
     i = 1
     while arg(i) != "" {
@@ -503,8 +1189,32 @@ fn perform(title: string, durationNs: u64, fps: u64, taps: u64, controls: fn(mut
         return success(0)
     }
 
+    look = preset()
+    movieOut = option("--render")
+    if look != "" && look != "print" && !mastering(look) && !proxy(look) {
+        return failure("unknown preset '" + look + "'. Try master, master-10bit, print, social-x, prores, web-vp9, draft or previs")
+    }
     width = 1920
     height = 1080
+    rate = film
+    taps = initial
+    if mastering(look) {
+        rate = 60
+        // One tap means that the painter has its own shutter.
+        if taps > 1 { taps = 8 }
+        if taps > 1 && look == "web-vp9" { taps = 4 }
+    }
+    window = has("--preview") || option("--preview-shot") != ""
+    if proxy(look) || window {
+        width = 960
+        height = 540
+    }
+    if proxy(look) {
+        rate = 30
+        if look == "previs" { rate = 12 }
+        taps = 1
+    }
+    fps = countOption("--fps", rate, 1, 240)?
     if has("--lint") {
         width = 480
         height = 270
@@ -520,15 +1230,26 @@ fn perform(title: string, durationNs: u64, fps: u64, taps: u64, controls: fn(mut
     if option("--from") != "" { first = frameAt(option("--from"), fps)? }
     if option("--to") != "" { stop = frameAt(option("--to"), fps)? }
     if stop > total || first >= stop { return failure("--from and --to must select frames in 0 to " + text(total)) }
-    samples = countOption("--samples", taps, 1, 64)?
+    samples = taps
+    if option("--samples") != "auto" { samples = countOption("--samples", taps, 1, 64)? }
     if has("--lint") { samples = 1 }
     spp = countOption("--spp", 0, 1, 65536)?
     jobs = countOption("--jobs", 10, 1, 64)?
     plan = Plan(width, height, fps, samples, spp, jobs, first, stop)
+    // Stops here when the shutter options are wrong.
+    checked = shutter()
 
+    // A restarted worker goes straight to the work it shares.
+    part = joined()
+    if window {
+        asset = assets()
+        return watch(title, plan, total, mut knobs, asset, setup, draw, finish, sound)
+    }
     audioOut = option("--audio-out")
-    movieOut = option("--render")
-    if audioOut != "" || (movieOut != "" && !has("--no-audio")) || has("--lint") {
+    if part != "" { audioOut = "" }
+    if movieOut != "" { settings(movieOut)? }
+    hears = movieOut != "" && !has("--no-audio") && !proxy(look) && part == ""
+    if audioOut != "" || hears || (has("--lint") && (part == "" || part == "lint")) {
         track = sound(knobs)
         if audioOut != "" {
             if track.len == 0 { return failure("this film has no sound") }
@@ -537,18 +1258,19 @@ fn perform(title: string, durationNs: u64, fps: u64, taps: u64, controls: fn(mut
             print(audioOut)
         }
         if has("--lint") {
-            clean = soundIsClean(track)
+            clean = part != "" || soundIsClean(track)
             asset = assets()
             rig = setup(knobs, asset)
             if !lint(plan, rig, asset, draw, finish) || !clean { return failure("lint found defects") }
             print("lint: " + text(stop - first) + " frames are clean")
         }
-        if movieOut != "" {
+        if movieOut != "" && hears {
             asset = assets()
             rig = setup(knobs, asset)
             movie(movieOut, plan, track, rig, asset, draw, finish)
         }
-    } else if movieOut != "" {
+    }
+    if movieOut != "" && !hears && (part == "" || part == "movie") {
         asset = assets()
         rig = setup(knobs, asset)
         silent = array(0)
@@ -558,20 +1280,29 @@ fn perform(title: string, durationNs: u64, fps: u64, taps: u64, controls: fn(mut
 
     still = option("--still")
     folder = option("--stills")
+    if option("--crop") != "" && part == "" {
+        asset = assets()
+        rig = setup(knobs, asset)
+        crop(option("--crop"), Plan(width, height, fps, samples, spp, jobs, 0, total), rig, asset, draw, finish)?
+        noteGpu()
+        print(option("--out") + "  " + text(net.now() - began) + " ms")
+    }
     if still != "" || folder != "" {
         spec = option("--at")
         if spec == "" { spec = "f0" }
         frames = vector()
-        frameList(spec, Plan(width, height, fps, samples, spp, jobs, 0, total), mut frames)?
+        whole = Plan(width, height, fps, samples, spp, jobs, 0, total)
+        frameList(spec, whole, mut frames)?
         asset = assets()
         rig = setup(knobs, asset)
         if still != "" {
             if frames.len != 1 { return failure("--still takes one frame. Use --stills DIR for several") }
-            save(still, plan, frames[0], rig, asset, draw, finish)
+            save(still, whole, frames[0], rig, asset, draw, finish)
+            noteGpu()
             print(still + "  " + text(net.now() - began) + " ms")
         } else {
             host.makeDir(folder)
-            batch(folder, ".png", frames, plan, rig, asset, draw, finish)
+            batch(folder, ".png", frames, whole, rig, asset, draw, finish)
             print(folder + "  " + text(frames.len) + " frames in " + text(net.now() - began) + " ms")
         }
     }

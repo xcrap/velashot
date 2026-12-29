@@ -1,0 +1,300 @@
+// Movie files. H.264, HEVC and ProRes go through AVFoundation, which needs no
+// other program. Every other format, and `Backend.Ffmpeg`, feeds ffmpeg.
+//
+// Frames arrive in order, already in the layout that `Movie.layout` names. A
+// worker makes them with `encode.frame`. The file gets its final name only
+// after everything succeeded.
+//
+// Formats, quality scale and ffmpeg arguments follow bloodshot
+// src/host/encode/encoder.blood and encode_ffmpeg.blood.
+import host
+import num
+import wav
+
+enum Format { H264, Hevc, Hevc10, Av1, ProRes422, ProRes4444, Rgb, Rgb16, Vp9, Gif }
+
+enum Backend { Auto, AVFoundation, Ffmpeg }
+
+// The order of native/frame.c.
+enum Layout { Rgb16, Yuv420, Yuv420p10, Ayuv16, Bgra8 }
+
+// `crf` runs from 0, the best, to 51. `kbps` of zero keeps that quality scale.
+// `keyframes` is the most frames between two keyframes, zero for a second.
+struct Settings {
+    format: Format
+    backend: Backend
+    crf: u64
+    kbps: u64
+    keyframes: u64
+    grain: u64
+    draft: bool
+    print: bool
+}
+
+struct Movie {
+    path: string
+    temp: string
+    sound: string
+    handle: u64
+    layout: u64
+}
+
+fn usual(format: Format) -> Settings {
+    return Settings(format, Backend.Auto, 17, 0, 0, 0, false, false)
+}
+
+fn endsWith(s: string, tail: string) -> bool {
+    if s.len < tail.len { return false }
+    for i in 0..tail.len {
+        c = s[s.len - tail.len + i]
+        if c >= 'A' && c <= 'Z' { c = c + 32 }
+        if c != tail[i] { return false }
+    }
+    return true
+}
+
+// What a file name asks for, H.264 when it says nothing.
+fn formatOf(path: string) -> Format {
+    if endsWith(path, ".rgb16.mov") { return Format.Rgb16 }
+    if endsWith(path, ".rgb.mov") { return Format.Rgb }
+    if endsWith(path, ".422.mov") { return Format.ProRes422 }
+    if endsWith(path, ".mov") { return Format.ProRes4444 }
+    if endsWith(path, ".webm") { return Format.Vp9 }
+    if endsWith(path, ".gif") { return Format.Gif }
+    if endsWith(path, ".10bit.mp4") || endsWith(path, ".hevc10.mp4") { return Format.Hevc10 }
+    if endsWith(path, ".av1.mp4") { return Format.Av1 }
+    if endsWith(path, ".hevc.mp4") || endsWith(path, ".h265.mp4") { return Format.Hevc }
+    return Format.H264
+}
+
+fn named(s: string) -> Result<Format> {
+    if s == "h264" { return success(Format.H264) }
+    if s == "hevc" { return success(Format.Hevc) }
+    if s == "hevc10" { return success(Format.Hevc10) }
+    if s == "av1" { return success(Format.Av1) }
+    if s == "prores422" { return success(Format.ProRes422) }
+    if s == "prores" || s == "prores4444" { return success(Format.ProRes4444) }
+    if s == "rgb" { return success(Format.Rgb) }
+    if s == "rgb16" { return success(Format.Rgb16) }
+    if s == "vp9" { return success(Format.Vp9) }
+    if s == "gif" { return success(Format.Gif) }
+    return failure("unknown format '" + s + "'. Try h264, hevc, hevc10, av1, prores422, prores4444, rgb, rgb16, vp9 or gif")
+}
+
+fn extension(format: Format) -> string {
+    match format {
+        H264, Hevc, Hevc10, Av1 { return ".mp4" }
+        ProRes422, ProRes4444, Rgb, Rgb16 { return ".mov" }
+        Vp9 { return ".webm" }
+        Gif { return ".gif" }
+    }
+}
+
+// Whether AVFoundation writes the format.
+fn native(format: Format) -> bool {
+    return format == Format.H264 || format == Format.Hevc || format == Format.ProRes422 || format == Format.ProRes4444
+}
+
+// Whether 4:2:0 color needs an even width and height.
+fn halved(format: Format) -> bool {
+    match format {
+        ProRes422, ProRes4444, Rgb, Rgb16, Gif { return false }
+        H264, Hevc, Hevc10, Av1, Vp9 { return true }
+    }
+}
+
+fn check(s: Settings) -> Result {
+    if s.crf > 51 { return failure("the quality must be from 0 to 51") }
+    if s.kbps > 0 && (s.kbps < 100 || s.kbps > 500_000) { return failure("the bit rate must be from 100 to 500000 kbps") }
+    if s.kbps > 0 && (s.draft || s.backend == Backend.Ffmpeg || !(s.format == Format.H264 || s.format == Format.Hevc)) {
+        return failure("a bit rate needs H.264 or HEVC through AVFoundation, without draft")
+    }
+    if s.grain > 50 || (s.grain > 0 && s.format != Format.Av1) { return failure("film grain needs AV1 and a level up to 50") }
+    if s.backend == Backend.AVFoundation && !native(s.format) { return failure("AVFoundation writes H.264, HEVC and ProRes only") }
+    if s.print && s.format != Format.H264 { return failure("print needs H.264") }
+    if s.print && s.backend == Backend.AVFoundation { return failure("print needs ffmpeg") }
+    if s.draft && !(native(s.format) && s.backend != Backend.Ffmpeg) { return failure("draft needs AVFoundation") }
+    return success("")
+}
+
+// ---- ffmpeg ----
+
+fn tags() -> string {
+    return "\n-color_range\ntv\n-color_primaries\nbt709\n-color_trc\nbt709\n-colorspace\nbt709"
+}
+
+// One argument per line. Pictures come from standard input as 16-bit RGB.
+fn command(out: string, sound: string, width: u64, height: u64, fps: u64, s: Settings) -> string {
+    c = "ffmpeg\n-hide_banner\n-loglevel\nerror\n-y\n-f\nrawvideo\n-pixel_format\nrgb48le\n-video_size\n"
+    c = c + text(width) + "x" + text(height) + "\n-framerate\n" + text(fps) + "\n-i\n-"
+    if sound != "" { c = c + "\n-i\n" + sound }
+    scale = "scale=out_color_matrix=bt709:out_range=tv:flags=accurate_rnd+full_chroma_int"
+    limited = "setparams=range=tv:color_primaries=bt709:color_trc=bt709:colorspace=bt709"
+    match s.format {
+        H264, Hevc {
+            c = c + "\n-vf\n" + scale + "+error_diffusion,format=yuv420p," + limited + "\n-c:v\n"
+            if s.format == Format.H264 {
+                c = c + "libx264\n-profile:v\nhigh\n-preset\n"
+                if s.print {
+                    c = c + "slow\n-x264-params\naq-mode=3:chroma_qp_offset=-2:no-dct-decimate=1:deblock=-1,-1\n-video_track_timescale\n" + text(fps * 1000)
+                } else { c = c + "medium\n-x264-params\nthreads=12:rc-lookahead=20:sync-lookahead=4:lookahead-threads=3" }
+            } else { c = c + "libx265\n-x265-params\nlog-level=error\n-tag:v\nhvc1" }
+            c = c + "\n-crf\n" + text(s.crf) + "\n-pix_fmt\nyuv420p" + tags() + "\n-movflags\n+faststart+write_colr"
+        }
+        Hevc10, Av1 {
+            c = c + "\n-vf\n" + scale + ",format=yuv420p10le," + limited + "\n-c:v\n"
+            if s.format == Format.Av1 {
+                grain = ""
+                if s.grain > 0 { grain = "film-grain=" + text(s.grain) + ":film-grain-denoise=0:enable-overlays=1:" }
+                c = c + "libsvtav1\n-preset\n6\n-svtav1-params\n" + grain + "tune=0:aq-mode=2"
+            } else {
+                c = c + "libx265\n-x265-params\nlog-level=error:sao=0:strong-intra-smoothing=0:no-open-gop=1:aq-mode=3"
+                c = c + ":cbqpoffs=-2:crqpoffs=-2:deblock=-1,-1:colorprim=bt709:transfer=bt709:colormatrix=bt709\n-tag:v\nhvc1"
+            }
+            c = c + "\n-crf\n" + text(s.crf) + "\n-pix_fmt\nyuv420p10le" + tags() + "\n-movflags\n+faststart+write_colr"
+        }
+        ProRes422, ProRes4444 {
+            pixels = "yuv444p10le"
+            profile = "4444"
+            if s.format == Format.ProRes422 {
+                pixels = "yuv422p10le"
+                profile = "standard"
+            }
+            c = c + "\n-vf\n" + scale + ",format=" + pixels + "," + limited + "\n-c:v\nprores_ks\n-profile:v\n" + profile
+            c = c + "\n-pix_fmt\n" + pixels + tags() + "\n-movflags\n+write_colr"
+        }
+        Rgb { c = c + "\n-c:v\nlibx264rgb\n-qp\n0\n-preset\nultrafast\n-pix_fmt\nbgr0" }
+        Rgb16 {
+            c = c + "\n-vf\nformat=rgb48be,setparams=range=pc:color_primaries=bt709:color_trc=bt709:colorspace=gbr\n-c:v\npng\n-pix_fmt\nrgb48be"
+            c = c + "\n-color_range\npc\n-color_primaries\nbt709\n-color_trc\nbt709\n-colorspace\nrgb\n-movflags\n+write_colr"
+        }
+        Vp9 { c = c + "\n-vf\n" + scale + ",format=yuv420p," + limited + "\n-c:v\nlibvpx-vp9\n-crf\n" + text(s.crf) + "\n-b:v\n0\n-pix_fmt\nyuv420p" + tags() }
+        Gif { c = c + "\n-vf\nsplit[s0][s1];[s0]palettegen=stats_mode=diff[p];[s1][p]paletteuse=dither=sierra2_4a" }
+    }
+    if s.keyframes > 0 && (s.format == Format.H264 || s.format == Format.Hevc || s.format == Format.Hevc10 || s.format == Format.Av1) {
+        c = c + "\n-g\n" + text(s.keyframes)
+    }
+    if sound != "" {
+        match s.format {
+            Rgb, Rgb16 { c = c + "\n-c:a\npcm_s24le" }
+            Vp9 { c = c + "\n-c:a\nlibopus\n-b:a\n256k" }
+            H264, Hevc, Hevc10, Av1, ProRes422, ProRes4444 { c = c + "\n-c:a\naac\n-b:a\n256k" }
+            Gif { }
+        }
+        c = c + "\n-ar\n48000"
+    }
+    return c + "\n" + out
+}
+
+// ---- Movies ----
+
+// The part of a track that plays under `frames` pictures from picture `first`,
+// padded with silence. Picture times round to the nearest sample.
+fn excerpt(track: u64[], first: u64, frames: u64, fps: u64) -> u64[] {
+    from = (first * track[1] + fps / 2) / fps
+    count = ((first + frames) * track[1] + fps / 2) / fps - from
+    part = array(8 + count * 2)
+    part[0] = count
+    part[1] = track[1]
+    for i in 0..count {
+        if from + i < track[0] {
+            part[8 + i * 2] = track[8 + (from + i) * 2]
+            part[9 + i * 2] = track[9 + (from + i) * 2]
+        }
+    }
+    return move part
+}
+
+// Whether AVFoundation does the work. A bit rate and draft exist only there.
+fn apple(s: Settings) -> bool {
+    if !native(s.format) || s.print || s.backend == Backend.Ffmpeg { return false }
+    if s.backend == Backend.AVFoundation || s.kbps > 0 || s.draft { return true }
+    return host.hasScreen()
+}
+
+// The layout that `frame` has to make for these settings.
+fn layoutOf(s: Settings) -> u64 {
+    if !apple(s) { return u64(Layout.Rgb16) }
+    if s.format == Format.H264 { return u64(Layout.Yuv420) }
+    if s.format == Format.Hevc { return u64(Layout.Yuv420p10) }
+    return u64(Layout.Ayuv16)
+}
+
+// Open a movie of `frames` pictures, the first of which is picture `first` of
+// the film. An empty track makes it silent.
+fn open(path: string, width: u64, height: u64, fps: u64, s: Settings, track: u64[], first: u64, frames: u64) -> Result<Movie> {
+    check(s)?
+    if halved(s.format) && (width % 2 != 0 || height % 2 != 0) { return failure("this format needs an even width and height") }
+    temp = path + ".velashot-" + text(host.process()) + extension(s.format)
+    silent = track.len == 0 || s.format == Format.Gif
+    if apple(s) {
+        codec = 0
+        if s.format == Format.Hevc { codec = 1 }
+        if s.format == Format.ProRes422 { codec = 2 }
+        if s.format == Format.ProRes4444 { codec = 3 }
+        fast = 0
+        if s.draft { fast = 1 }
+        if silent {
+            none = array(0)
+            quiet = host.hostMovieOpen(temp, width, height, fps, codec, s.crf, s.kbps, s.keyframes, fast, none)
+            if !quiet.ok { return failure(quiet.error) }
+            return success(Movie(path, temp, "", quiet.value, layoutOf(s)))
+        }
+        part = excerpt(track, first, frames, fps)
+        handle = host.hostMovieOpen(temp, width, height, fps, codec, s.crf, s.kbps, s.keyframes, fast, part)
+        if !handle.ok { return failure(handle.error) }
+        return success(Movie(path, temp, "", handle.value, layoutOf(s)))
+    }
+    sound = ""
+    if !silent {
+        sound = temp + ".wav"
+        cut = excerpt(track, first, frames, fps)
+        data = wav.encode16(cut)
+        host.write(sound, data)
+    }
+    if !host.feedOpen(command(temp, sound, width, height, fps, s)) {
+        if sound != "" { host.remove(sound) }
+        return failure("ffmpeg is not installed. AVFoundation writes H.264, HEVC and ProRes without it")
+    }
+    return success(Movie(path, temp, sound, 0, u64(Layout.Rgb16)))
+}
+
+// A canvas in the layout of a movie. Safe in a forked worker.
+fn frame(c: u64[], layout: u64) -> u8[] {
+    data = host.hostFrame(c, layout)
+    if data.len == 0 { fail("the picture does not fit the layout of the movie") }
+    return move data
+}
+
+fn add(m: Movie, data: u8[]) -> Result {
+    if m.handle > 0 { return host.hostMovieFrame(m.handle, data) }
+    if !host.feed(data) { return failure("ffmpeg stopped before the last frame") }
+    return success("")
+}
+
+// Finish the file and give it its name. On failure nothing stays behind.
+fn close(m: Movie) -> Result {
+    why = ""
+    if m.handle > 0 {
+        done = host.hostMovieClose(m.handle)
+        if !done.ok { why = done.error }
+    } else {
+        status = host.feedClose()
+        if status != 0 { why = "ffmpeg could not write " + m.path }
+        if m.sound != "" { host.remove(m.sound) }
+    }
+    if why == "" && !host.rename(m.temp, m.path) { why = "cannot rename " + m.temp + " to " + m.path }
+    if why != "" {
+        host.remove(m.temp)
+        return failure(why)
+    }
+    return success("")
+}
+
+fn abort(m: Movie) {
+    if m.handle > 0 { host.hostMovieAbort(m.handle) } else {
+        status = host.feedClose()
+        if m.sound != "" { host.remove(m.sound) }
+    }
+    host.remove(m.temp)
+}

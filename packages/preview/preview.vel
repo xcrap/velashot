@@ -1,0 +1,888 @@
+// The preview window: scrub, play, step, loop, live parameters, sound, orbit,
+// picking, notes and reviews. native/mac/view.m draws it. The film runner's
+// workers render the pictures. Keys, limits and the review files follow
+// bloodshot src/host/viewer: preview.blood, player_common.blood,
+// viewer_orbit.blood and viewer_annotate.blood.
+import clock
+import host
+import net
+import num
+import scan
+
+// What happened in the window. Matches the events of view.m.
+enum Event { None, Close, Key, Scrub, Button, Knob, Pointer, Scroll }
+enum Button { Play, Loop, Mute, Panel, Draw, Reset }
+
+// Kinds of an order to a worker, and of its answer.
+enum Work { None, Picture, Sound, Pick }
+
+// `mode` is 0 off screen, 1 in front and 2 behind the other windows. `limit`
+// closes the window after that many milliseconds, or never at zero.
+struct Show {
+    title: string
+    width: u64
+    height: u64
+    workers: u64
+    jobs: u64
+    mode: u64
+    limit: u64
+    shot: string
+}
+
+// ---- Layouts ----
+
+// State words that view.m reads too.
+const sFrame = 0
+const sTotal = 1
+const sFps = 2
+const sPlaying = 3
+const sLoop = 4
+const sMuted = 5
+const sFirst = 6
+const sStop = 7
+const sDraw = 8
+const sPanel = 9
+const sGeneration = 10
+const sKnobs = 11
+const sSound = 12
+// Then value, low and high of every parameter as doubles.
+const sHead = 16
+
+// Words of the control loop. Yaw, elevation, distance and lift are doubles.
+const pYaw = 0
+const pElevation = 1
+const pDistance = 2
+const pLift = 3
+// 1 once a picture came from a scene that the camera can move in.
+const pScene = 4
+const pChanged = 5
+// 0 nothing, 1 a place, 2 a place on a surface that `found` describes.
+const pSelected = 6
+const pU = 7
+const pV = 8
+const pPick = 9
+const pDragX = 10
+const pDragY = 11
+const pMoved = 12
+const pCoarse = 13
+const pQuit = 14
+const pToast = 15
+const pToastEnd = 16
+const pToastNumber = 17
+const pTyping = 18
+const pSoundAt = 19
+const pTune = 20
+const pReview = 21
+const pCost = 22
+const pDirty = 23
+const pResume = 24
+const pFailed = 25
+const pMarks = 27
+const pShown = 28
+const pWords = 32
+
+// An order: kind, generation, frame, width, height, final, jobs, yaw,
+// elevation, distance, lift, u, v, then the parameters from word 16.
+const oHead = 16
+
+// An answer starts with eight words: kind, generation, frame, width, height,
+// final, scene, milliseconds. A picture goes on in BGRA bytes, a sound with its
+// track, and a pick with words 8 to 29 of packages/gpu.
+const aHead = 8
+
+fn word(data: u8[], i: u64) -> u64 {
+    x = 0
+    for k in 0..8 { x = x | (data[i * 8 + k] << (k * 8)) }
+    return x
+}
+
+fn putWord(mut data: u8[], i: u64, x: u64) {
+    for k in 0..8 { data[i * 8 + k] = (x >> (k * 8)) & 255 }
+}
+
+fn initial(mut s: u64[], mut p: u64[], frame: u64, total: u64, fps: u64, first: u64, stop: u64) {
+    s[sFrame] = frame
+    s[sTotal] = total
+    s[sFps] = fps
+    s[sFirst] = first
+    s[sStop] = stop
+    s[sLoop] = 1
+    s[sPanel] = 1
+    p[pDistance] = floatBits(1.0)
+    p[pCoarse] = 1
+    p[pDirty] = 1
+    p[pMarks] = 1
+}
+
+// ---- Text ----
+
+fn fixed(x: f64, places: u64) -> string {
+    unit = 1.0
+    for i in 0..places { unit = unit * 10.0 }
+    n = u64(num.abs(x) * unit + 0.5)
+    s = text(n)
+    while s.len <= places { s = "0" + s }
+    if places > 0 {
+        whole = slice(s, 0, s.len - places)
+        rest = slice(s, s.len - places, s.len)
+        s = whole.value + "." + rest.value
+    }
+    if x < 0.0 && n > 0 { return "-" + s }
+    return s
+}
+
+fn signed(x: f64, places: u64) -> string {
+    s = fixed(x, places)
+    if s[0] == '-' { return s }
+    return "+" + s
+}
+
+fn three(n: u64) -> string {
+    s = text(n)
+    while s.len < 3 { s = "0" + s }
+    return s
+}
+
+fn hex(c: u64) -> string {
+    all = "0123456789ABCDEF"
+    s = "#"
+    for i in 0..6 {
+        d = (c >> (20 - i * 4)) & 15
+        one = slice(all, d, d + 1)
+        s = s + one.value
+    }
+    return s
+}
+
+fn moved(p: u64[]) -> bool {
+    return fromBits(p[pYaw]) != 0.0 || fromBits(p[pElevation]) != 0.0 || fromBits(p[pDistance]) != 1.0 || fromBits(p[pLift]) != 0.0
+}
+
+fn count(n: u64, one: string) -> string {
+    if n == 1 { return "1 " + one }
+    return text(n) + " " + one + "s"
+}
+
+fn status(s: u64[], p: u64[], pins: vector, strokes: vector) -> string {
+    n = p[pToastNumber]
+    match Toast(p[pToast]) {
+        None { }
+        Still { return "Saved still_f" + text(n) + ".png" }
+        Review { return "Saved review_" + text(s[sFrame]) + "_" + three(n) + " as .png, .json and .txt" }
+        Failed { return "The file could not be written" }
+        Silent { return "There is no working sound device" }
+        Flat { return "This film has no path traced scene to move in" }
+    }
+    line = ""
+    if moved(p) {
+        line = "Orbit " + signed(fromBits(p[pYaw]), 0) + "°  " + signed(fromBits(p[pElevation]), 0) + "°  " + fixed(fromBits(p[pDistance]), 2) + "×"
+    }
+    if s[sDraw] == 1 {
+        if line != "" { line = line + "  ·  " }
+        line = line + "Draw, or click to pin"
+    }
+    if pins.len + strokes.len > 0 {
+        if line != "" { line = line + "  ·  " }
+        line = line + count(pins.len, "pin") + ", " + count(strokes.len, "stroke")
+    }
+    return line
+}
+
+enum Toast { None, Still, Review, Failed, Silent, Flat }
+
+fn toast(mut p: u64[], kind: Toast, number: u64) {
+    p[pToast] = u64(kind)
+    p[pToastNumber] = number
+    p[pToastEnd] = net.now() + 2500
+    p[pDirty] = 1
+}
+
+// Name and value of each line under the parameters, split by a tab.
+fn inspect(show: Show, s: u64[], p: u64[], found: u64[]) -> string {
+    ready = host.hostViewHas(s[sFrame])
+    line = "Picture\t" + text(show.width) + " × " + text(show.height)
+    if ready == 2 { line = line + ", final" }
+    if ready == 1 { line = line + ", draft" }
+    line = line + "\nRender\t" + text(p[pShown]) + " ms"
+    if p[pSelected] == 0 {
+        line = line + "\n \nSpace\tplay or pause\n← →\tstep, with Shift 10\nR\tplay from the start\nL, M, I\tloop, sound, panel"
+        if p[pScene] == 1 { line = line + "\nDrag, + −\tturn, zoom\nC\tfilm camera" }
+        line = line + "\nClick\tinspect\nA, T, X\tdraw, note, undo\nS\tsave picture\nP\texport review"
+        return line
+    }
+    u = fromBits(p[pU])
+    v = fromBits(p[pV])
+    line = line + "\n \nPlace\t" + fixed(u * 960.0, 1) + ", " + fixed(v * 960.0 * f64(show.height) / f64(show.width), 1)
+    line = line + "\nColor\t" + hex(host.hostViewColor(p[pU], p[pV]))
+    if p[pSelected] == 1 { return line }
+    line = line + "\nMaterial\t" + text(found[8]) + "\nDistance\t" + fixed(fromBits(found[1]), 3)
+    line = line + "\nPoint\t" + triple(found, 2, 3) + "\nNormal\t" + triple(found, 5, 2)
+    line = line + "\nAlbedo\t" + triple(found, 10, 3) + "\nMetallic\t" + fixed(fromBits(found[13]), 2)
+    line = line + "\nRoughness\t" + fixed(fromBits(found[14]), 2) + "\nIOR\t" + fixed(fromBits(found[15]), 2)
+    if fromBits(found[16]) > 0.0 { line = line + "\nCoat\t" + fixed(fromBits(found[16]), 2) + ", roughness " + fixed(fromBits(found[17]), 2) }
+    return line
+}
+
+fn triple(w: u64[], at: u64, places: u64) -> string {
+    return fixed(fromBits(w[at]), places) + "  " + fixed(fromBits(w[at + 1]), places) + "  " + fixed(fromBits(w[at + 2]), places)
+}
+
+// ---- Transport ----
+
+fn frameOf(ns: u64, fps: u64) -> u64 {
+    return (ns / 1000 * fps + 1) / 1000000
+}
+
+fn touched(mut p: u64[]) {
+    p[pChanged] = net.now()
+    p[pDirty] = 1
+}
+
+fn go(mut s: u64[], mut p: u64[], frame: u64) {
+    to = frame
+    if to >= s[sTotal] { to = s[sTotal] - 1 }
+    if to != s[sFrame] {
+        s[sFrame] = to
+        p[pSelected] = 0
+        p[pMarks] = 1
+        touched(mut p)
+    }
+}
+
+fn play(mut s: u64[], mut p: u64[], frame: u64) {
+    from = frame
+    if from < s[sFirst] || from + 1 >= s[sStop] { from = s[sFirst] }
+    go(mut s, mut p, from)
+    s[sPlaying] = 1
+    started = host.hostViewPlay(clock.frameNs(from, s[sFps]), s[sSound] & (1 - s[sMuted]))
+    if !started.ok { toast(mut p, Toast.Silent, 0) }
+    touched(mut p)
+}
+
+fn pause(mut s: u64[], mut p: u64[]) {
+    if s[sPlaying] == 0 { return }
+    s[sPlaying] = 0
+    host.hostViewPause()
+    touched(mut p)
+}
+
+fn advance(mut s: u64[], mut p: u64[]) {
+    if s[sPlaying] == 0 { return }
+    f = frameOf(host.hostViewClock(), s[sFps])
+    if f < s[sStop] {
+        go(mut s, mut p, f)
+        return
+    }
+    if s[sLoop] == 1 { play(mut s, mut p, s[sFirst]) } else {
+        go(mut s, mut p, s[sStop] - 1)
+        pause(mut s, mut p)
+    }
+}
+
+// ---- Camera ----
+
+// Everything rendered so far is out of date.
+fn renew(mut s: u64[], mut p: u64[]) {
+    s[sGeneration] = s[sGeneration] + 1
+    p[pSelected] = 0
+    p[pMarks] = 1
+    touched(mut p)
+}
+
+fn wrapped(degrees: f64) -> f64 {
+    x = degrees
+    while x >= 180.0 { x = x - 360.0 }
+    while x < -180.0 { x = x + 360.0 }
+    return x
+}
+
+fn turn(mut s: u64[], mut p: u64[], dx: f64, dy: f64, lift: bool) {
+    if lift {
+        p[pLift] = floatBits(fromBits(p[pLift]) + dy * 0.002)
+    } else {
+        p[pYaw] = floatBits(wrapped(fromBits(p[pYaw]) - dx * 0.4))
+        p[pElevation] = floatBits(num.clamp(fromBits(p[pElevation]) + dy * 0.4, -85.0, 85.0))
+    }
+    renew(mut s, mut p)
+}
+
+fn zoom(mut s: u64[], mut p: u64[], factor: f64) {
+    before = fromBits(p[pDistance])
+    after = num.clamp(before * factor, 0.15, 8.0)
+    if after == before { return }
+    p[pDistance] = floatBits(after)
+    renew(mut s, mut p)
+}
+
+fn authored(mut s: u64[], mut p: u64[]) {
+    if !moved(p) { return }
+    for i in 0..4 { p[i] = 0 }
+    p[pDistance] = floatBits(1.0)
+    renew(mut s, mut p)
+}
+
+fn canMove(mut p: u64[]) -> bool {
+    if p[pScene] == 1 { return true }
+    toast(mut p, Toast.Flat, 0)
+    return false
+}
+
+// ---- Notes ----
+
+// `pins` holds u and v of each pin in one word pair at 2i, and `strokes` one
+// word per stroke: where its points start in `points`, which holds u and v.
+// `order` remembers for undo whether a pin (1) or a stroke (2) came.
+fn addPin(mut p: u64[], mut pins: vector, mut labels: stringVector, mut order: vector, u: f64, v: f64) {
+    push(mut pins, floatBits(num.clamp01(u)))
+    push(mut pins, floatBits(num.clamp01(v)))
+    push(mut labels, "")
+    push(mut order, 1)
+    p[pMarks] = 1
+}
+
+fn draw(mut p: u64[], mut strokes: vector, mut points: vector, u: f64, v: f64, begin: bool) {
+    x = num.clamp01(u)
+    y = num.clamp01(v)
+    if begin { push(mut strokes, points.len) } else {
+        n = points.len
+        if strokes.len == 0 || n >= 2400 { return }
+        dx = x - fromBits(points[n - 2])
+        dy = y - fromBits(points[n - 1])
+        if dx * dx + dy * dy < 0.0025 * 0.0025 { return }
+    }
+    push(mut points, floatBits(x))
+    push(mut points, floatBits(y))
+    p[pMarks] = 1
+}
+
+// True for a stroke, false for a click that stayed in place.
+fn finishStroke(mut strokes: vector, mut points: vector, mut order: vector) -> bool {
+    if strokes.len == 0 { return false }
+    start = strokes[strokes.len - 1]
+    if points.len >= start + 4 {
+        push(mut order, 2)
+        return true
+    }
+    while points.len > start { gone = pop(mut points) }
+    gone = pop(mut strokes)
+    return false
+}
+
+fn undo(mut p: u64[], mut pins: vector, mut labels: stringVector, mut strokes: vector, mut points: vector, mut order: vector) {
+    p[pMarks] = 1
+    p[pDirty] = 1
+    if order.len == 0 {
+        if labels.len > 0 && labels[0] != "" { labels[0] = "" } else { p[pSelected] = 0 }
+        return
+    }
+    kind = pop(mut order)
+    if kind == 1 {
+        gone = pop(mut pins)
+        gone = pop(mut pins)
+        // The labels of the film's note and of each pin: one more than pins.
+        rest = stringVector()
+        for i in 0..labels.len - 1 { push(mut rest, labels[i]) }
+        clear(mut labels)
+        for t in rest { push(mut labels, t) }
+    } else {
+        start = pop(mut strokes)
+        while points.len > start { gone = pop(mut points) }
+    }
+}
+
+// The words view.m draws: selection, pins, strokes.
+fn sendMarks(p: u64[], pins: vector, strokes: vector, points: vector) {
+    m = array(5 + pins.len + strokes.len + points.len)
+    if p[pSelected] > 0 { m[0] = floatBits(1.0) }
+    m[1] = p[pU]
+    m[2] = p[pV]
+    m[3] = floatBits(f64(pins.len / 2))
+    at = 4
+    for x in pins {
+        m[at] = x
+        at = at + 1
+    }
+    m[at] = floatBits(f64(strokes.len))
+    at = at + 1
+    for i in 0..strokes.len {
+        stop = points.len
+        if i + 1 < strokes.len { stop = strokes[i + 1] }
+        m[at] = floatBits(f64((stop - strokes[i]) / 2))
+        at = at + 1
+        for j in strokes[i]..stop {
+            m[at] = points[j]
+            at = at + 1
+        }
+    }
+    host.hostViewMarks(m)
+}
+
+// ---- Reviews ----
+
+// A prompt to paste, as format_review_prompt writes it.
+fn prompt(title: string, s: u64[], p: u64[], found: u64[], pins: vector, labels: stringVector, strokes: vector, png: string) -> string {
+    out = "In " + title + " (f" + text(s[sFrame]) + ", yaw " + signed(fromBits(p[pYaw]), 0) + "°, elev " + signed(fromBits(p[pElevation]), 0) + "°, dist " + fixed(fromBits(p[pDistance]), 2) + "×"
+    if num.abs(fromBits(p[pLift])) >= 0.005 { out = out + ", lift " + signed(fromBits(p[pLift]), 2) }
+    out = out + ")"
+    if p[pSelected] == 2 {
+        out = out + ", material " + text(found[8]) + " (world [" + fixed(fromBits(found[2]), 2) + ", " + fixed(fromBits(found[3]), 2) + ", " + fixed(fromBits(found[4]), 2) + "])"
+    }
+    note = labels[0]
+    if note == "" { out = out + "." } else { out = out + ": " + note }
+    if pins.len + strokes.len > 0 {
+        out = out + " [" + count(pins.len / 2, "pin") + ", " + count(strokes.len, "stroke") + "; see " + png + "]"
+        for i in 1..labels.len {
+            if labels[i] != "" && labels[i] != note {
+                out = out + "\n- pin #" + text(i) + " (" + fixed(fromBits(pins[i * 2 - 2]), 2) + ", " + fixed(fromBits(pins[i * 2 - 1]), 2) + "): " + labels[i]
+            }
+        }
+    }
+    return out
+}
+
+fn list(w: u64[], at: u64) -> string {
+    return "[" + fixed(fromBits(w[at]), 4) + "," + fixed(fromBits(w[at + 1]), 4) + "," + fixed(fromBits(w[at + 2]), 4) + "]"
+}
+
+// The keys of format_review_json. Our worlds have materials where upstream has
+// draws and meshes.
+fn report(title: string, s: u64[], p: u64[], found: u64[], pins: vector, labels: stringVector, strokes: vector, points: vector, png: string) -> string {
+    out = "{\"title\":" + jsonQuote(title) + ",\"frame\":" + text(s[sFrame]) + ",\"t_ns\":" + text(clock.frameNs(s[sFrame], s[sFps])) + ",\"png\":" + jsonQuote(png)
+    out = out + ",\"orbit\":{\"yaw\":" + fixed(fromBits(p[pYaw]), 3) + ",\"elevation\":" + fixed(fromBits(p[pElevation]), 3)
+    out = out + ",\"distance\":" + fixed(fromBits(p[pDistance]), 4) + ",\"lift\":" + fixed(fromBits(p[pLift]), 4) + "},\"selected_part\":"
+    if p[pSelected] == 2 {
+        out = out + "{\"material\":" + text(found[8]) + ",\"triangle\":" + text(found[9]) + ",\"world_pos\":" + list(found, 2) + ",\"distance\":" + fixed(fromBits(found[1]), 4)
+        out = out + ",\"albedo\":" + list(found, 10) + ",\"roughness\":" + fixed(fromBits(found[14]), 4) + ",\"metallic\":" + fixed(fromBits(found[13]), 4) + ",\"ior\":" + fixed(fromBits(found[15]), 4)
+        out = out + ",\"screen_u\":" + fixed(fromBits(p[pU]), 4) + ",\"screen_v\":" + fixed(fromBits(p[pV]), 4) + "}"
+    } else { out = out + "null" }
+    parts = stringVector()
+    for i in 1..labels.len {
+        push(mut parts, "{\"kind\":\"pin\",\"id\":" + text(i) + ",\"u\":" + fixed(fromBits(pins[i * 2 - 2]), 4) + ",\"v\":" + fixed(fromBits(pins[i * 2 - 1]), 4) + ",\"label\":" + jsonQuote(labels[i]) + "}")
+    }
+    for i in 0..strokes.len {
+        stop = points.len
+        if i + 1 < strokes.len { stop = strokes[i + 1] }
+        spots = stringVector()
+        for j in 0..(stop - strokes[i]) / 2 {
+            at = strokes[i] + j * 2
+            push(mut spots, "[" + fixed(fromBits(points[at]), 4) + "," + fixed(fromBits(points[at + 1]), 4) + "]")
+        }
+        push(mut parts, "{\"kind\":\"stroke\",\"points\":[" + joinText(spots, ",") + "]}")
+    }
+    return out + ",\"annotations\":[" + joinText(parts, ",") + "],\"note\":" + jsonQuote(labels[0]) + "}"
+}
+
+fn save(path: string, body: string) -> bool {
+    data = heap(body.len)
+    for i in 0..body.len { data[i] = body[i] }
+    r = host.tryWrite(path, data)
+    return r.ok
+}
+
+fn review(title: string, s: u64[], mut p: u64[], found: u64[], pins: vector, labels: stringVector, strokes: vector, points: vector) {
+    n = p[pReview] + 1
+    stem = "review_" + text(s[sFrame]) + "_"
+    while n <= 9999 && (host.exists(stem + three(n) + ".json") || host.exists(stem + three(n) + ".txt") || host.exists(stem + three(n) + ".png")) { n = n + 1 }
+    stem = stem + three(n)
+    good = false
+    if n <= 9999 {
+        p[pReview] = n
+        picture = host.hostViewSave(stem + ".png", 1)
+        good = picture.ok && save(stem + ".json", report(title, s, p, found, pins, labels, strokes, points, stem + ".png"))
+        good = good && save(stem + ".txt", prompt(title, s, p, found, pins, labels, strokes, stem + ".png"))
+    }
+    if good { toast(mut p, Toast.Review, n) } else { toast(mut p, Toast.Failed, 0) }
+}
+
+// ---- Input ----
+
+fn key(show: Show, code: u64, mods: u64, mut s: u64[], mut p: u64[], found: u64[], mut pins: vector, mut labels: stringVector, mut strokes: vector, mut points: vector, mut order: vector) {
+    c = code
+    if c >= 'A' && c <= 'Z' { c = c + 32 }
+    shift = mods & 2 == 2 || c != code
+    if p[pTyping] == 1 {
+        // Only Return and Escape arrive while a note is typed.
+        data = host.hostViewNote()
+        p[pTyping] = 0
+        if c == 13 {
+            said = ""
+            if data.len > 0 {
+                r = scan.asText(data)
+                said = r.value
+            }
+            labels[0] = said
+            labels[labels.len - 1] = said
+        }
+        p[pDirty] = 1
+        return
+    }
+    if c == 27 || (c == 'w' && mods & 1 == 1) { p[pQuit] = 1 }
+    if mods & 1 == 1 { return }
+    step = 1
+    if shift { step = 10 }
+    if c == ' ' {
+        if s[sPlaying] == 1 { pause(mut s, mut p) } else { play(mut s, mut p, s[sFrame]) }
+    }
+    if c == 0xF702 || c == 0xF703 {
+        pause(mut s, mut p)
+        if c == 0xF703 { go(mut s, mut p, s[sFrame] + step) } else {
+            if step > s[sFrame] { step = s[sFrame] }
+            go(mut s, mut p, s[sFrame] - step)
+        }
+    }
+    if c == '0' || c == 0xF729 {
+        pause(mut s, mut p)
+        go(mut s, mut p, s[sFirst])
+    }
+    if c == 0xF72B {
+        pause(mut s, mut p)
+        go(mut s, mut p, s[sStop] - 1)
+    }
+    if c == 'r' { play(mut s, mut p, s[sFirst]) }
+    if c == 'l' { button(show, Button.Loop, mut s, mut p) }
+    if c == 'm' { button(show, Button.Mute, mut s, mut p) }
+    if c == 'i' { button(show, Button.Panel, mut s, mut p) }
+    if c == 'a' || c == 'd' { button(show, Button.Draw, mut s, mut p) }
+    if (c == '+' || c == '=') && canMove(mut p) { zoom(mut s, mut p, 0.85) }
+    if (c == '-' || c == '_') && canMove(mut p) { zoom(mut s, mut p, 1.0 / 0.85) }
+    if c == 'c' || c == 'h' { authored(mut s, mut p) }
+    if c == 't' {
+        pause(mut s, mut p)
+        before = labels[0]
+        if labels[labels.len - 1] == "" { before = "" }
+        host.hostViewType(before)
+        p[pTyping] = 1
+    }
+    if c == 'x' {
+        if shift {
+            clear(mut pins)
+            clear(mut labels)
+            push(mut labels, "")
+            clear(mut strokes)
+            clear(mut points)
+            clear(mut order)
+            p[pSelected] = 0
+            p[pMarks] = 1
+            p[pDirty] = 1
+        } else { undo(mut p, mut pins, mut labels, mut strokes, mut points, mut order) }
+    }
+    if c == 's' {
+        saved = host.hostViewSave("still_f" + text(s[sFrame]) + ".png", 2)
+        if saved.ok { toast(mut p, Toast.Still, s[sFrame]) } else { toast(mut p, Toast.Failed, 0) }
+    }
+    if c == 'p' { review(show.title, s, mut p, found, pins, labels, strokes, points) }
+}
+
+fn button(show: Show, b: Button, mut s: u64[], mut p: u64[]) {
+    match b {
+        Play { if s[sPlaying] == 1 { pause(mut s, mut p) } else { play(mut s, mut p, s[sFrame]) } }
+        Loop { s[sLoop] = 1 - s[sLoop] }
+        Mute {
+            s[sMuted] = 1 - s[sMuted]
+            if s[sPlaying] == 1 { play(mut s, mut p, s[sFrame]) }
+        }
+        Panel { s[sPanel] = 1 - s[sPanel] }
+        Draw { s[sDraw] = 1 - s[sDraw] }
+        // The caller has the first values.
+        Reset { }
+    }
+    p[pDirty] = 1
+}
+
+fn setKnob(mut s: u64[], mut p: u64[], i: u64, value: u64) {
+    at = sHead + i * 3
+    if s[at] == value { return }
+    s[at] = value
+    p[pSoundAt] = net.now() + 300
+    renew(mut s, mut p)
+}
+
+fn pointer(show: Show, e: u64[], mut s: u64[], mut p: u64[], mut pins: vector, mut labels: stringVector, mut strokes: vector, mut points: vector, mut order: vector) {
+    u = fromBits(e[2])
+    v = fromBits(e[3])
+    if e[0] == 0 {
+        p[pMoved] = 0
+        p[pDragX] = e[2]
+        p[pDragY] = e[3]
+        if s[sDraw] == 1 { draw(mut p, mut strokes, mut points, u, v, true) }
+        return
+    }
+    // The window opens at the size of the picture, so these are about points.
+    dx = (u - fromBits(p[pDragX])) * f64(show.width)
+    dy = (v - fromBits(p[pDragY])) * f64(show.height)
+    if e[0] == 1 {
+        if s[sDraw] == 1 {
+            draw(mut p, mut strokes, mut points, u, v, false)
+            return
+        }
+        if p[pMoved] == 0 && dx * dx + dy * dy < 9.0 { return }
+        if p[pMoved] == 0 && !canMove(mut p) { p[pMoved] = 2 }
+        if p[pMoved] == 2 { return }
+        p[pMoved] = 1
+        pause(mut s, mut p)
+        turn(mut s, mut p, dx, dy, e[1] & 2 == 2)
+        p[pDragX] = e[2]
+        p[pDragY] = e[3]
+        return
+    }
+    if s[sDraw] == 1 {
+        if finishStroke(mut strokes, mut points, mut order) {
+            p[pDirty] = 1
+            return
+        }
+        addPin(mut p, mut pins, mut labels, mut order, u, v)
+    }
+    if p[pMoved] == 0 && u >= 0.0 && u < 1.0 && v >= 0.0 && v < 1.0 {
+        pause(mut s, mut p)
+        p[pSelected] = 1
+        p[pU] = e[2]
+        p[pV] = e[3]
+        p[pPick] = p[pScene]
+        p[pMarks] = 1
+        p[pDirty] = 1
+    }
+}
+
+// Take one event. `start` holds the parameters the window opened with.
+fn handle(show: Show, kind: Event, e: u64[], start: u64[], mut s: u64[], mut p: u64[], found: u64[], mut pins: vector, mut labels: stringVector, mut strokes: vector, mut points: vector, mut order: vector) {
+    match kind {
+        None { }
+        Close { p[pQuit] = 1 }
+        Key { key(show, e[0], e[1], mut s, mut p, found, mut pins, mut labels, mut strokes, mut points, mut order) }
+        Scrub {
+            if e[1] == 0 {
+                p[pResume] = s[sPlaying]
+                pause(mut s, mut p)
+            }
+            go(mut s, mut p, e[0])
+            if e[1] == 2 && p[pResume] == 1 { play(mut s, mut p, s[sFrame]) }
+        }
+        Button {
+            b = Button(e[0])
+            button(show, b, mut s, mut p)
+            if b == Button.Reset {
+                for i in 0..s[sKnobs] { setKnob(mut s, mut p, i, start[i]) }
+            }
+        }
+        Knob { setKnob(mut s, mut p, e[0], e[2]) }
+        Pointer { pointer(show, e, mut s, mut p, mut pins, mut labels, mut strokes, mut points, mut order) }
+        Scroll {
+            if p[pScene] == 1 { zoom(mut s, mut p, num.exp(0.0 - num.clamp(fromBits(e[3]), -120.0, 120.0) * 0.006)) }
+        }
+    }
+}
+
+// ---- Workers ----
+
+// `busy` has four words for each worker: kind, frame, final, jobs. The last
+// worker renders the sound.
+fn asked(busy: u64[], lanes: u64, frame: u64, final: u64) -> bool {
+    for i in 0..lanes {
+        if busy[i * 4] == u64(Work.Picture) && busy[i * 4 + 1] == frame && busy[i * 4 + 2] >= final { return true }
+    }
+    return false
+}
+
+fn ask(show: Show, lane: u64, kind: Work, frame: u64, final: u64, jobs: u64, s: u64[], mut p: u64[], mut busy: u64[], mut o: u64[]) {
+    o[0] = u64(kind)
+    o[1] = s[sGeneration]
+    o[2] = frame
+    o[3] = show.width
+    o[4] = show.height
+    if final == 0 && p[pCoarse] == 1 {
+        o[3] = (show.width / 2 + 1) & ~1
+        o[4] = (show.height / 2 + 1) & ~1
+    }
+    o[5] = final
+    o[6] = jobs
+    for i in 0..4 { o[7 + i] = p[i] }
+    o[11] = p[pU]
+    o[12] = p[pV]
+    if kind == Work.Sound { o[1] = p[pTune] }
+    for i in 0..s[sKnobs] { o[oHead + i] = s[sHead + i * 3] }
+    if !host.order(lane, o) {
+        p[pFailed] = 1
+        p[pQuit] = 1
+    }
+    busy[lane * 4] = u64(kind)
+    busy[lane * 4 + 1] = frame
+    busy[lane * 4 + 2] = final
+    busy[lane * 4 + 3] = jobs
+}
+
+// Give idle workers something to do: a pick, the frame on screen, its final
+// version once nothing has changed for a moment, then the frames that come next.
+fn dispatch(show: Show, s: u64[], mut p: u64[], mut busy: u64[], mut o: u64[]) {
+    now = net.now()
+    if p[pSoundAt] > 0 && now >= p[pSoundAt] && busy[show.workers * 4] == 0 {
+        p[pSoundAt] = 0
+        p[pTune] = p[pTune] + 1
+        ask(show, show.workers, Work.Sound, 0, 0, 1, s, mut p, mut busy, mut o)
+    }
+    frame = s[sFrame]
+    fps = s[sFps]
+    span = s[sStop] - s[sFirst]
+    // Playback skips to frames that can be ready in time.
+    lead = 0
+    stride = 1
+    ahead = fps
+    if s[sPlaying] == 1 {
+        lead = p[pCost] * fps / 1000 + 1
+        stride = p[pCost] * fps / (1000 * show.workers) + 1
+        ahead = fps + lead
+    }
+    next = lead
+    for lane in 0..show.workers {
+        if busy[lane * 4] == 0 && p[pFailed] == 0 {
+            has = host.hostViewHas(frame)
+            quiet = s[sPlaying] == 0 && now - p[pChanged] >= 250
+            if p[pPick] == 1 {
+                p[pPick] = 0
+                ask(show, lane, Work.Pick, frame, 0, 1, s, mut p, mut busy, mut o)
+            } else if s[sPlaying] == 0 && has == 0 && !asked(busy, show.workers, frame, 0) {
+                jobs = 1
+                if p[pCoarse] == 1 { jobs = show.jobs }
+                ask(show, lane, Work.Picture, frame, 0, jobs, s, mut p, mut busy, mut o)
+            } else if quiet && has == 1 && !asked(busy, show.workers, frame, 1) {
+                ask(show, lane, Work.Picture, frame, 1, show.jobs, s, mut p, mut busy, mut o)
+            } else if s[sPlaying] == 1 || has == 2 {
+                found = false
+                while !found && next < ahead && next < span {
+                    f = frame + next
+                    if f >= s[sStop] && s[sLoop] == 1 { f = f - span }
+                    if f >= s[sFirst] && f < s[sStop] && f % stride == 0 && host.hostViewHas(f) == 0 && !asked(busy, show.workers, f, 0) {
+                        found = true
+                        ask(show, lane, Work.Picture, f, 0, 1, s, mut p, mut busy, mut o)
+                    }
+                    next = next + 1
+                }
+            }
+        }
+    }
+}
+
+// Half-size drafts when full ones cannot keep up with the film.
+fn pace(show: Show, mut p: u64[], fps: u64, ms: u64) {
+    p[pCost] = ms
+    room = 1000 * show.workers
+    if p[pCoarse] == 0 && ms * fps > room { p[pCoarse] = 1 } else {
+        if p[pCoarse] == 1 && ms * 5 * fps < room { p[pCoarse] = 0 }
+    }
+}
+
+fn collect(show: Show, mut s: u64[], mut p: u64[], mut busy: u64[], mut found: u64[]) {
+    for lane in 0..show.workers + 1 {
+        state = 0
+        if busy[lane * 4] != 0 { state = host.hostWorkerReady(lane) }
+        if state == 2 {
+            p[pFailed] = 1
+            p[pQuit] = 1
+        }
+        if state == 1 {
+            data = host.receive(lane)
+            busy[lane * 4] = 0
+            kind = Work(word(data, 0))
+            fresh = word(data, 1) == s[sGeneration]
+            if kind == Work.Picture {
+                p[pScene] = word(data, 6)
+                // Only a path traced film shares a picture among processes.
+                cost = word(data, 7)
+                if word(data, 6) == 1 { cost = cost * busy[lane * 4 + 3] }
+                if busy[lane * 4 + 2] == 0 { pace(show, mut p, s[sFps], cost) }
+                if fresh && busy[lane * 4 + 1] == s[sFrame] { p[pShown] = word(data, 7) }
+                if fresh && host.hostViewPicture(data) == 1 { p[pDirty] = 1 }
+            }
+            if kind == Work.Pick && fresh && p[pSelected] > 0 {
+                for i in 0..22 { found[i] = word(data, aHead + i) }
+                if found[0] == 2 { p[pSelected] = 2 }
+                p[pDirty] = 1
+            }
+            if kind == Work.Sound && word(data, 1) == p[pTune] {
+                loaded = host.hostViewSound(data)
+                s[sSound] = 0
+                if loaded.ok && data.len > 128 { s[sSound] = 1 }
+                if s[sPlaying] == 1 { play(mut s, mut p, s[sFrame]) }
+                p[pDirty] = 1
+            }
+        }
+    }
+}
+
+// One turn of the control loop: take events, collect pictures, draw, and give
+// out work. Nothing here waits longer than a tenth of a second.
+fn step(show: Show, names: stringVector, start: u64[], mut s: u64[], mut p: u64[], mut busy: u64[], mut o: u64[], mut found: u64[], mut pins: vector, mut labels: stringVector, mut strokes: vector, mut points: vector, mut order: vector) {
+    wait = 100
+    if working(show, busy) { wait = 5 }
+    if s[sPlaying] == 1 || p[pDirty] == 1 { wait = 4 }
+    if s[sPlaying] == 0 && net.now() - p[pChanged] < 300 && wait > 10 { wait = 10 }
+    e = array(4)
+    kind = host.hostViewPoll(wait, mut e)
+    while kind != 0 {
+        handle(show, Event(kind), e, start, mut s, mut p, found, mut pins, mut labels, mut strokes, mut points, mut order)
+        kind = host.hostViewPoll(0, mut e)
+    }
+    advance(mut s, mut p)
+    collect(show, mut s, mut p, mut busy, mut found)
+    if p[pToast] != 0 && net.now() >= p[pToastEnd] {
+        p[pToast] = 0
+        p[pDirty] = 1
+    }
+    if p[pMarks] == 1 {
+        p[pMarks] = 0
+        sendMarks(p, pins, strokes, points)
+    }
+    if p[pDirty] == 1 {
+        p[pDirty] = 0
+        lines = show.title + "\n" + status(s, p, pins, strokes)
+        for i in 0..names.len { lines = lines + "\n" + names[i] }
+        host.hostViewState(s, lines + "\n" + inspect(show, s, p, found))
+    }
+    if p[pQuit] == 0 && !(show.shot != "" && settled(show, s, p, busy)) { dispatch(show, s, mut p, mut busy, mut o) }
+}
+
+fn working(show: Show, busy: u64[]) -> bool {
+    for i in 0..show.workers + 1 {
+        if busy[i * 4] != 0 { return true }
+    }
+    return false
+}
+
+// Whether the final picture is on screen and nothing else is on its way.
+fn settled(show: Show, s: u64[], p: u64[], busy: u64[]) -> bool {
+    return host.hostViewHas(s[sFrame]) == 2 && p[pDirty] == 0 && p[pPick] == 0 && p[pSoundAt] == 0 && !working(show, busy)
+}
+
+// Show the window until it is closed. The workers of the film runner wait for
+// orders already. `s` holds the state from `initial`, and the last parameters
+// at the end. An error means that a worker or the window failed.
+fn run(show: Show, names: stringVector, mut s: u64[], mut p: u64[]) -> Result {
+    opened = host.hostViewOpen(show.title, show.width + 264, show.height, show.mode)
+    if !opened.ok { return opened }
+    began = net.now()
+    knobs = s[sKnobs]
+    start = array(knobs + 1)
+    for i in 0..knobs { start[i] = s[sHead + i * 3] }
+    busy = array(show.workers * 4 + 4)
+    order = array(oHead + knobs)
+    found = array(22)
+    pins = vector()
+    labels = stringVector()
+    push(mut labels, "")
+    strokes = vector()
+    points = vector()
+    history = vector()
+    p[pSoundAt] = 1
+    p[pChanged] = began
+    while p[pQuit] == 0 {
+        step(show, names, start, mut s, mut p, mut busy, mut order, mut found, mut pins, mut labels, mut strokes, mut points, mut history)
+        if show.shot != "" && settled(show, s, p, busy) {
+            saved = host.hostViewSave(show.shot, 0)
+            host.hostViewClose()
+            return saved
+        }
+        if show.limit > 0 && net.now() - began >= show.limit { p[pQuit] = 1 }
+    }
+    host.hostViewClose()
+    if p[pFailed] == 1 { return failure("a render worker failed") }
+    return success("")
+}
