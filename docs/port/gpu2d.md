@@ -1,6 +1,6 @@
 # 2D drawing, effects and the look on the GPU
 
-This branch integrates the four work branches. The 2D tests and frame comparisons passed on Apple Silicon. Performance on a physical Mac still needs measuring.
+This branch integrates the four work branches. [HANDOFF.md](../../HANDOFF.md#what-remains) records the first physical Mac measurements and the checks for the next candidate.
 
 Without `--gpu`, the CPU remains the reference. With it, a film that can draw its frame again shares pixels between the shutter, stage, effects, stamps, looks and movie encoder. The worker waits for completion before releasing a frame. If it loses pixels, it repeats the frame on the CPU. Callers outside a guard keep a CPU copy.
 
@@ -24,6 +24,14 @@ All 12 CPU PNGs matched `main` at `42de227` byte for byte. Four additional compa
 The Apple Paravirtual device supports Metal compute and lacks ray tracing. The two ray-traced frames, `gpu_big.png` and `gpu_fur.png`, and the full staged check still require a ray-capable Mac.
 
 For the physical Mac check and worker timings, see [HANDOFF.md](../../HANDOFF.md#run-on-a-physical-mac).
+
+## Reusing stage drawing
+
+The film worker lends its read-only rig for a sequence or a single exposure. On a blank GPU canvas the stage compares consecutive drawing lists word for word, including the view, clips and text. It saves the pixels after the last complete unchanged command when at least three draws can be shared. Later samples restore those pixels and draw everything from the first changed item onward, in order. This also redraws any foreground covering a moving item. The camera, rig, canvas size and format must match. The current frame keeps its own look and each shutter sample keeps its time and weight.
+
+Each worker holds at most one snapshot of 64 MiB and a key of up to 65,536 words. A changed prefix, failed frame or new rig invalidates reuse. Untracked canvases, external media and more complex drawing continue through the ordinary painter. A normal, untransformed layer of bounded boxes, masks and built-in text at full opacity can draw directly. Groups, mattes, filters, fades, blend modes and HDR ink keep their separate composite.
+
+The canvas also skips a redundant clear before a full opaque fill and drops pending runs completely covered by a later opaque run. This applies to direct drawing as well as stages. The tests in `gpucanvas`, `gpuink`, `gpu2d` and `stage` exercise these paths.
 
 ## Where the time goes
 

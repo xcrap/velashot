@@ -1,6 +1,6 @@
 // Made by solve.py from solve_core.metal, solve_paint_core.metal and the
 // packages below. Do not edit: change those and run it again.
-// from bb8b5656619cad1e4e054757c849448eeffa8e78: fluid num solve stagepaint vec
+// from ad730a1e457a84efaf081a096f3e8b495923a822: fluid num solve stagepaint vec
 // What every solver on the GPU shares: numbers, vectors, sums over all cells and
 // prefix sums. solve.py puts the kernels that it makes from the packages behind it.
 #include <metal_stdlib>
@@ -337,14 +337,6 @@ static void solve_mgBottom(device uint *a, uint at, uint size, uint nx, uint ny,
         }
 }
 
-static float stagepaint_edgeDistance(float x, float y, float halfW, float halfH, float r) {
-    float qx = num_abs(x) - halfW + r;
-    float qy = num_abs(y) - halfH + r;
-    float ox = num_max(qx, 0.0f);
-    float oy = num_max(qy, 0.0f);
-    return sqrt(ox * ox + oy * oy) + num_min(num_max(qx, qy), 0.0f) - r;
-}
-
 template <typename C_>
 static float stagepaint_coverAll(C_ c, float x, float y) {
     float a = 1.0f;
@@ -422,6 +414,111 @@ far_call static float stagepaint_cover(C_ c, float x, float y) {
     return a;
 }
 
+template <typename C_, typename CLIP_, typename LIFT_>
+static void stagepaint_k_stageBox(C_ c, CLIP_ clip, LIFT_ lift, uint how, bool squircle, uint wide, uint left, uint y, uint step, float x0, float y0, float x1, float y1, float cx, float cy, float innerW, float innerH, float r, float bw, float fr, float fg, float fb, float fa, float br, float bg, float bb, float ba, uint index_) {
+    float row = float(y);
+    float qy = num_abs(row + 0.5f - cy) - innerH;
+    float tall = num_min(row + 1.0f, y1) - num_max(row, y0);
+    float inner = num_max(num_min(row + 1.0f, y1 - bw) - num_max(row, y0 + bw), 0.0f);
+    uint line = y * wide;
+    bool sent = false;
+    uint at_ = index_;
+    uint i = (left) + (at_);
+    float x = float(i);
+    float qx = num_abs(x + 0.5f - cx) - innerW;
+    float full = 0.0f;
+    float inside = 0.0f;
+    if ((r > 0.01f && qx > 0.0f) && qy > 0.0f) {
+        float d = 0.0f;
+        if (squircle) {
+            float a = num_max(qx, qy);
+            float t = num_min(qx, qy) / a * 64.0f;
+            uint j = uint(t);
+            float k = real_of(lift[j]);
+            d = a * (k + (real_of(lift[j + 1u]) - k) * (t - float(j))) - r;
+        } else {
+            d = sqrt(qx * qx + qy * qy) - r;
+        }
+        full = num_clamp(0.5f - d, 0.0f, 1.0f);
+        if (bw > 0.0f) {
+            inside = num_clamp(0.5f - d - bw, 0.0f, 1.0f);
+        } else {
+            inside = full;
+        }
+    } else {
+        full = (num_min(x + 1.0f, x1) - num_max(x, x0)) * tall;
+        inside = num_max(num_min(x + 1.0f, x1 - bw) - num_max(x, x0 + bw), 0.0f) * inner;
+    }
+    if (full > 0.0f) {
+        float ring = num_clamp(full - inside, 0.0f, 1.0f);
+        float hold = full - ring * ba;
+        float k = 1.0f;
+        if (how == 1u) {
+            k = stagepaint_cover(clip, x, row);
+        }
+        float a = (ba * ring + fa * hold) * k;
+        if (a > 0.0f) {
+            float keep = 1.0f - a;
+            uint d = 8u + (line + i) * step;
+            if (!sent) {
+                c[d] = word_of(real_of(c[d]) * keep + (br * ring + fr * hold) * k);
+                c[d + 1u] = word_of(real_of(c[d + 1u]) * keep + (bg * ring + fg * hold) * k);
+                c[d + 2u] = word_of(real_of(c[d + 2u]) * keep + (bb * ring + fb * hold) * k);
+                if (step == 4u) {
+                    c[d + 3u] = word_of(real_of(c[d + 3u]) * keep + a);
+                }
+            }
+        }
+    }
+}
+
+template <typename T_>
+static float stagepaint_tail(T_ t, float x) {
+    if (x <= -4.0f) {
+        return 1.0f;
+    }
+    if (x >= 4.0f) {
+        return 0.0f;
+    }
+    float p = (x + 4.0f) * 64.0f;
+    uint i = uint(p);
+    float a = real_of(t[i]);
+    return a + (real_of(t[i + 1u]) - a) * (p - float(i));
+}
+
+template <typename T_>
+static float stagepaint_shadowAt(T_ t, float x, float y, float halfW, float halfH, float r, float sigma) {
+    float s = num_max(sigma * 0.5f, 0.5f);
+    float k = 1.0f / (1.41421356f * s);
+    float ax = num_abs(x);
+    float ay = num_abs(y);
+    if (r <= 0.0f) {
+        float gx = 1.0f - stagepaint_tail(t, (halfW - ax) * k) - stagepaint_tail(t, (halfW + ax) * k);
+        float gy = 1.0f - stagepaint_tail(t, (halfH - ay) * k) - stagepaint_tail(t, (halfH + ay) * k);
+        return num_clamp(gx * gy, 0.0f, 1.0f);
+    }
+    float qx = ax - halfW + r;
+    float qy = ay - halfH + r;
+    float ox = num_max(qx, 0.0f);
+    float oy = num_max(qy, 0.0f);
+    float d = sqrt(ox * ox + oy * oy) + num_min(num_max(qx, qy), 0.0f) - r;
+    float base = stagepaint_tail(t, d * k);
+    float turn = 0.0f;
+    if (qx > 0.0f && qy > 0.0f) {
+        turn = 1.0f;
+    } else if (qy > 0.0f) {
+        turn = num_clamp(0.5f + qx * (0.5f / s), 0.0f, 1.0f);
+    } else if (qx > 0.0f) {
+        turn = num_clamp(0.5f + qy * (0.5f / s), 0.0f, 1.0f);
+    }
+    if (turn <= 0.0f) {
+        return base;
+    }
+    float more = 3.0f * s * s / (2.0f * num_max(r, 0.001f));
+    float arc = 0.6666667f * base + 0.3333333f * stagepaint_tail(t, (d + more) * k);
+    return base + (arc - base) * turn;
+}
+
 template <typename C_>
 static void stagepaint_layPixels(C_ c, uint from, uint to, float r, float g, float b, float a) {
     if (from >= to) {
@@ -461,6 +558,42 @@ static void stagepaint_layPixels(C_ c, uint from, uint to, float r, float g, flo
         }
         d = d + step;
     }
+}
+
+template <typename C_, typename CLIP_, typename T_>
+static void stagepaint_k_stageShadow(C_ c, CLIP_ clip, T_ t, uint how, uint wide, uint left, uint y, float cx, float cy, float halfW, float halfH, float r, float blur, float alpha, bool even, float band, uint flatLeft, uint flatRight, bool solid, uint hideLeft, uint hideRight, float hideTop, float hideBottom, uint index_) {
+    float py = float(y) + 0.5f - cy;
+    bool central = even && num_abs(py) < band;
+    bool hidden = (solid && float(y) >= hideTop) && float(y) + 1.0f <= hideBottom;
+    uint at_ = index_;
+    uint i = (left) + (at_);
+    if (!hidden || i < hideLeft || i >= hideRight) {
+        bool across = ((((how == 2u) && even) && !central) && i >= flatLeft) && i < flatRight;
+        float px = float(i) + 0.5f - cx;
+        float sy = py;
+        if (across) {
+            px = 0.0f;
+        }
+        if (central) {
+            sy = 0.0f;
+        }
+        float a = stagepaint_shadowAt(t, px, sy, halfW, halfH, r, blur) * alpha;
+        if (how == 1u) {
+            a = a * stagepaint_cover(clip, float(i), float(y));
+        }
+        if (across || a > 0.0005f) {
+            uint at1 = y * wide + i;
+            stagepaint_layPixels(c, at1, at1 + 1u, 0.0f, 0.0f, 0.0f, a);
+        }
+    }
+}
+
+static float stagepaint_edgeDistance(float x, float y, float halfW, float halfH, float r) {
+    float qx = num_abs(x) - halfW + r;
+    float qy = num_abs(y) - halfH + r;
+    float ox = num_max(qx, 0.0f);
+    float oy = num_max(qy, 0.0f);
+    return sqrt(ox * ox + oy * oy) + num_min(num_max(qx, qy), 0.0f) - r;
 }
 
 template <typename C_, typename CLIP_>
@@ -711,7 +844,22 @@ static void paint_pixel(device float *c, device const uint *list, uint base, uin
     if (from == to) return;
     device const PaintRun *runs = (device const PaintRun *)(list + list[tiles]);
     device float *p = c + 8 + i * channels;
-    float r = p[0], g = p[1], b = p[2], a = channels == 4 ? p[3] : 0.f;
+    // A solid first fill can be the first write to an uncleared canvas.
+    // The run might cover only a few of the pixels assigned to this tile.
+    PaintRun first = runs[list[from]];
+    float r, g, b, a;
+    if (first.keep == 0.f && i >= first.first && i < first.stop) {
+        r = first.r;
+        g = first.g;
+        b = first.b;
+        a = first.a;
+        from++;
+    } else {
+        r = p[0];
+        g = p[1];
+        b = p[2];
+        a = channels == 4 ? p[3] : 0.f;
+    }
     for (uint j = from; j < to; j++) {
         PaintRun ink = runs[list[j]];
         if (i < ink.first || i >= ink.stop) continue;
@@ -736,6 +884,18 @@ static void paint_pixel(device float *c, device const uint *list, uint base, uin
 kernel void paintSpans(device float *c [[buffer(0)]], device const uint *list [[buffer(1)]],
                        constant uint *args [[buffer(2)]], uint index_ [[thread_position_in_grid]]) {
     paint_pixel(c, list, args[0], args[1], args[2], args[3], index_);
+}
+
+// kernel stageBox: c=buffer clip=buffer lift=buffer how=whole squircle=flag wide=whole left=whole step=whole x0=real y0=real x1=real y1=real cx=real cy=real innerW=real innerH=real r=real bw=real fr=real fg=real fb=real fa=real br=real bg=real bb=real ba=real first=whole per=whole size=whole base=whole
+kernel void stageBox(device uint *buffer0 [[buffer(0)]], device uint *buffer1 [[buffer(1)]], device uint *buffer2 [[buffer(2)]], constant uint *words_ [[buffer(29)]], device uint *held_ [[buffer(30)]], uint index_ [[thread_position_in_grid]], uint total_ [[threads_per_grid]]) {
+    if (words_[63] && held_[words_[63] - 1u]) return;
+    stagepaint_k_stageBox(buffer0, buffer1, buffer2, words_[0], words_[1] != 0u, words_[2], words_[3], (words_[23] + index_ / words_[24]), words_[4], real_of(words_[5]), real_of(words_[6]), real_of(words_[7]), real_of(words_[8]), real_of(words_[9]), real_of(words_[10]), real_of(words_[11]), real_of(words_[12]), real_of(words_[13]), real_of(words_[14]), real_of(words_[15]), real_of(words_[16]), real_of(words_[17]), real_of(words_[18]), real_of(words_[19]), real_of(words_[20]), real_of(words_[21]), real_of(words_[22]), index_ % words_[24]);
+}
+
+// kernel stageShadow: c=buffer clip=buffer t=buffer how=whole wide=whole left=whole cx=real cy=real halfW=real halfH=real r=real blur=real alpha=real even=flag band=real flatLeft=whole flatRight=whole solid=flag hideLeft=whole hideRight=whole hideTop=real hideBottom=real first=whole per=whole size=whole base=whole
+kernel void stageShadow(device uint *buffer0 [[buffer(0)]], device uint *buffer1 [[buffer(1)]], device uint *buffer2 [[buffer(2)]], constant uint *words_ [[buffer(29)]], device uint *held_ [[buffer(30)]], uint index_ [[thread_position_in_grid]], uint total_ [[threads_per_grid]]) {
+    if (words_[63] && held_[words_[63] - 1u]) return;
+    stagepaint_k_stageShadow(buffer0, buffer1, buffer2, words_[0], words_[1], words_[2], (words_[19] + index_ / words_[20]), real_of(words_[3]), real_of(words_[4]), real_of(words_[5]), real_of(words_[6]), real_of(words_[7]), real_of(words_[8]), real_of(words_[9]), words_[10] != 0u, real_of(words_[11]), words_[12], words_[13], words_[14] != 0u, words_[15], words_[16], real_of(words_[17]), real_of(words_[18]), index_ % words_[20]);
 }
 
 // kernel stageGradient: c=buffer clip=buffer how=whole wide=whole left=whole upright=flag x0=real y0=real w=real h=real r=real bw=real rim=real scale=real r0=real g0=real b0=real a0=real r1=real g1=real b1=real a1=real first=whole per=whole size=whole base=whole

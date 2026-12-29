@@ -16,11 +16,13 @@ The [Mac run](gpu2d.md#mac-validation) passed `gpucanvas`, `gpuink` and `gpupain
 
 ### Drawing and stage painting
 
-The CPU still finds edges, shapes glyphs and computes coverage for paths. `canvas.fill`, `draw`, `font` and `stagepaint` can pass runs of covered pixels to `gpucanvas.ink`. An unguarded caller or a canvas without its own pages keeps the original CPU loops.
+The CPU still shapes glyphs and computes coverage for paths and small boxes. `canvas.fill`, `draw`, `font` and `stagepaint` can pass runs of covered pixels to `gpucanvas.ink`. An unguarded caller or a canvas without its own pages keeps the original CPU loops.
 
-`native/mac/paint.h` indexes up to 32,768 runs in groups of 32 consecutive pixels. Each group gets its own list in painting order. The `paintSpans` kernel assigns one thread per pixel and applies the runs in that order. Changing canvas, bringing pixels to the CPU, using another kernel or filling the list ends a batch. Clearing or freeing the canvas discards pending ink. Alpha and the fraction of light kept are separate so a clip can reduce all four channels.
+`native/mac/paint.h` indexes up to 32,768 runs in groups of 32 consecutive pixels. Each group gets its own list in painting order. The `paintSpans` kernel assigns one thread per pixel and applies the runs in that order. An opaque first run can supply the pixel directly, including a full-canvas fill. Changing canvas, bringing pixels to the CPU, using another kernel or filling the list ends a batch. Clearing or freeing the canvas discards pending ink. Alpha and the fraction of light kept are separate so a clip can reduce all four channels.
 
-For larger rectangles `gpustage` runs the translated rows of gradients, glows, text coverage and window compositing. Buffers 67 and 68 hold a clip and an optional table. The other paths include CPU work such as filtering source images and sampling warped windows. `spriteOverlay` blends the rendered sprite layer into the same shared canvas in a guarded frame.
+For rectangles covering at least 16,384 pixels, `gpustage` runs translated rows for boxes, borders, shadows, gradients, glows, text coverage and window compositing. `stageBox` uses the CPU's edge math across a full row, including the table for superellipse corners. Each shadow rim remains a separate translucent box in drawing order. For blurred shadows, `stageShadow` uses the same Gaussian table, skipped interior and repeated edge samples as the CPU. Buffers 67 and 68 hold the clip and optional table.
+
+A short word or small plate also uses the GPU when the large destination already lives there. This keeps one glyph from pulling the entire picture back to the CPU. The other paths include CPU work such as filtering source images and sampling warped windows. `spriteOverlay` blends the rendered sprite layer into the same shared canvas in a guarded frame.
 
 Run `gpucanvas`, `gpupaint`, `gpuink`, `gpusprite`, `gpulook`, `film`, `filmfinish` and `host` first. Check for both `skipped` and `not checked` in the output. Run the full staged check and compare the two GPU frames as described in HANDOFF.md. Measure both stills and movies before reporting speed.
 

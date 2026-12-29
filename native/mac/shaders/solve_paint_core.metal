@@ -146,7 +146,22 @@ static void paint_pixel(device float *c, device const uint *list, uint base, uin
     if (from == to) return;
     device const PaintRun *runs = (device const PaintRun *)(list + list[tiles]);
     device float *p = c + 8 + i * channels;
-    float r = p[0], g = p[1], b = p[2], a = channels == 4 ? p[3] : 0.f;
+    // A solid first fill can be the first write to an uncleared canvas.
+    // The run might cover only a few of the pixels assigned to this tile.
+    PaintRun first = runs[list[from]];
+    float r, g, b, a;
+    if (first.keep == 0.f && i >= first.first && i < first.stop) {
+        r = first.r;
+        g = first.g;
+        b = first.b;
+        a = first.a;
+        from++;
+    } else {
+        r = p[0];
+        g = p[1];
+        b = p[2];
+        a = channels == 4 ? p[3] : 0.f;
+    }
     for (uint j = from; j < to; j++) {
         PaintRun ink = runs[list[j]];
         if (i < ink.first || i >= ink.stop) continue;

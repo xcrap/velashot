@@ -6,7 +6,7 @@ Velashot is a full port of [Bloodshot](https://github.com/anomalyco/bloodshot), 
 
 ## Which branch to use
 
-Test `gpu2d-mac-ci`. It includes the work from `wip/paint`, `wip/look`, `wip/effect` and `wip/stamp`, including cloth, lens cards and codec effects. No old patches are needed. `gpu2d` at `775f24a` is the earlier integration point. `main` at `42de227` supplies reference frames. Leave `wip/sand` separate.
+Test `gpu2d-mac-ci` for the shared stage and canvas optimizations. The previous build on `gpu2d` at `f2fe649` includes cloth, lens cards and codec effects. `main` at `42de227` supplies reference frames. Leave `wip/sand` separate.
 
 The [hosted Mac results](docs/port/gpu2d.md#mac-validation) cover Metal compute and the 2D comparisons. The hosted GPU cannot trace rays. Use a physical Mac for the full check and speed measurements.
 
@@ -45,7 +45,7 @@ For an existing clean test checkout with local `main`, use `./mac-check` directl
 The script verifies Metal compute and ray tracing. It clones `https://github.com/xcrap/vela.git` from `dev/0.8` into a new sibling folder, checks out `b79c94c54eda233a4d210d2919b6ad81de41c09b` and initializes the submodules recursively. An existing sibling must already have this revision and all 14 pinned submodules. It installs no system software, changes no branches and publishes nothing.
 
 - `bash tools/check-mac.sh --preflight` checks the machine, setup and generated shaders.
-- The default runs `sh tools/check.sh base`, then a fresh named check of all 593 tests and 14 frames. It rejects missing tests, skipped GPU or movie checks, CPU differences, GPU fallback and changed source trees. It also compares four 1080p 2D frames against CPU output.
+- The default runs `sh tools/check.sh base`, then a fresh named check of all 593 tests and 14 frames. It rejects missing tests, skipped GPU or movie checks, CPU differences, GPU fallback and changed source trees. It also compares four individual 1080p 2D frames and 14 sequence frames against CPU output. Each sequence uses one worker so that a previous frame can affect the next one.
 - After those checks, it measures the three films below at 1, 2, 4, 6 and 10 workers. Each run keeps its report, comparison frames, logs, 15 silent benchmark clips and timings in a new `Velashot-check-*` directory on the Desktop. Detailed build logs stay under `.build/check`.
 - `--check-only` leaves out the timings. After a successful full check, use `python3 -B tools/bench2d.py --out "$HOME/Desktop" --repeat 3` for repeated measurements. The tool takes the median time per film and suggests the fewest workers within 2% of the fastest rate. It does not change the default.
 
@@ -65,17 +65,17 @@ For Bloodshot's own shaders, clone it into `.upstream/bloodshot` and check out `
 
 ## What remains
 
-1. Confirm the full local run, including `gpu`, `gpuwide`, `filmsession`, `filmswitch`, `gpu_big.png` and `gpu_fur.png`.
-2. Compare the worker measurements against the current four-worker default. Retest any change on the same Mac. Record the machine, frame ranges and measured speeds.
+1. Run the new candidate on a physical Mac. On a Mac already set up by the launcher, `~/Velashot-Mac-check/velashot/Velashot.command --copy` pulls it, runs a fresh check and copies the summary.
+2. Compare the worker measurements against the previous run below. The default remains four workers.
 3. Keep the candidate separate until the exact changes for `gpu2d` pass the full staged check. Preserve `main` and the owner decisions below.
 
-Frames a second at 1920x1080 with 8 samples and ten processes, on an M4 Pro:
+The M4 Pro run of `f2fe649` passed 593 tests (587 verified earlier and six rerun), 12 exact CPU frames, two ray frames and four full HD comparisons. These are the previous rates in frames per second at 1920x1080 with eight shutter samples, one timed run per worker count, including encoding. The stop frame is excluded.
 
-| Film | On `main` | On `gpu2d` | Goal |
-| --- | --- | --- | --- |
-| Write It Plain | 25 | 25 | 100 |
-| Release Day | 24 | 24 | 100 |
-| Copper Relay | 8 to 9 | 50 | 60 |
+| Film | Frames | 1 | 2 | 4 | 6 | 10 | Goal |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Write It Plain | 60–180 | 63.70 | 99.76 | 123.84 | 123.24 | 78.43 | 100 |
+| Release Day | 60–180 | 3.91 | 6.77 | 10.85 | 12.49 | 14.16 | 100 |
+| Copper Relay | 0–150 | 83.24 | 106.87 | 115.43 | 110.57 | 85.43 | 60 |
 
 ## Rules
 

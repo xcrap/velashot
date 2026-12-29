@@ -10,7 +10,7 @@ if out.startswith("skipped: "):
     print(out.strip())
     sys.exit(0)
 assert out == "ready\n", out
-for mode in ("picture", "quantized", "replay"):
+for mode in ("stage", "picture", "quantized", "replay"):
     p = subprocess.run([stage / "run", os.environ["VELASHOT_ROOT"], mode, "--gpu"],
                        capture_output=True, text=True, timeout=60)
     assert p.returncode == 0, (mode, p.stdout, p.stderr)
