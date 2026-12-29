@@ -1,0 +1,887 @@
+// The tone of a film camera: exact AgX as Blender ships it, a 65 mm release
+// print, the dyes of a negative and the tints of a print, forward and back.
+// Ports shading/grade/cinema_math.blood, cinema_agx_ocio.blood, the tone part of
+// src/linux/negative.c, and gpu/color_transfer_abi.h.
+//
+// The functions on one color are exact. `tone` develops a whole canvas with
+// tables that stay within 0.01 of an 8-bit code of them.
+import color
+import grade
+import gradelook
+import num
+
+const PIVOT = 0.6060606060606061       // 10 of the 16.5 stops, where middle grey lands.
+const SPAN = 16.5
+const OCIO_OFFSET = 12.473931188332412 // 10 - log2(0.18).
+const CURVE_Y = 0.4894370895738783     // 0.18 to the 1 / 2.4.
+const CURVE_LOW = -0.5656756066543746
+const CURVE_HIGH = 0.7151982862790444
+
+fn least(a: f64, b: f64, c: f64) -> f64 {
+    return num.min(a, num.min(b, c))
+}
+
+fn most(a: f64, b: f64, c: f64) -> f64 {
+    return num.max(a, num.max(b, c))
+}
+
+fn smooth(low: f64, high: f64, x: f64) -> f64 {
+    t = num.clamp01((x - low) / (high - low))
+    return t * t * (3.0 - 2.0 * t)
+}
+
+fn clamped(r: f64, g: f64, b: f64) -> color.Rgb {
+    return color.Rgb(num.clamp01(r), num.clamp01(g), num.clamp01(b))
+}
+
+fn encoded(c: color.Rgb) -> color.Rgb {
+    return color.Rgb(color.encode(num.clamp01(c.r)), color.encode(num.clamp01(c.g)), color.encode(num.clamp01(c.b)))
+}
+
+fn decoded(c: color.Rgb) -> color.Rgb {
+    return color.Rgb(color.decode(num.clamp01(c.r)), color.decode(num.clamp01(c.g)), color.decode(num.clamp01(c.b)))
+}
+
+fn farthest(a: color.Rgb, b: color.Rgb) -> f64 {
+    return most(num.abs(a.r - b.r), num.abs(a.g - b.g), num.abs(a.b - b.b))
+}
+
+// ---- Exact AgX, OCIO's "AgX Base Rec.1886" in Blender 5.2 ----
+
+fn hue(r: f64, g: f64, b: f64) -> f64 {
+    high = most(r, g, b)
+    d = high - least(r, g, b)
+    if d <= 0.0 { return 0.0 }
+    h = (r - g) / d + 4.0
+    if high == g { h = (b - r) / d + 2.0 }
+    if high == r { h = (g - b) / d }
+    if h < 0.0 { return h / 6.0 + 1.0 }
+    return h / 6.0
+}
+
+fn ocioCurve(x: f64) -> f64 {
+    s = CURVE_HIGH
+    if x < PIVOT { s = CURVE_LOW }
+    t = num.clamp(2.4 * (x - PIVOT) / s, 0.0, 1.0e12)
+    return s * (t / num.pow(1.0 + t * sqrt(t), 2.0 / 3.0)) + CURVE_Y
+}
+
+// One channel from the inset space to the display.
+fn ocioChannel(v: f64, slope: f64) -> f64 {
+    x = (num.log2(num.max(v, 1.0e-10)) + OCIO_OFFSET) / SPAN
+    if slope != 1.0 { x = (x - PIVOT) * slope + PIVOT }
+    s = ocioCurve(num.clamp(x, -10.0, 10.0))
+    if s > 0.0 { return num.pow(s, 2.4) }
+    return 0.0
+}
+
+fn luminance2015(r: f64, g: f64, b: f64) -> f64 {
+    return r * 0.210351141 + g * 0.64979777 + b * 0.139851089
+}
+
+fn triangle(h: f64) -> f64 {
+    m = h
+    if m >= 6.0 { m = m - 6.0 }
+    return num.clamp01(num.abs(m - 3.0) - 1.0)
+}
+
+// Lift colors outside the display's gamut to its edge.
+fn guard(r: f64, g: f64, b: f64) -> color.Rgb {
+    low = least(r, g, b)
+    if low >= 0.0 { return clamped(r, g, b) }
+    y = luminance2015(r, g, b)
+    a = num.clamp01(num.pow(y, 0.08))
+    y = num.mix(2.0 * y - low, y, a)
+    n = luminance2015(r - low, g - low, b - low)
+    a = num.clamp01(num.pow(n, 0.08))
+    n = num.mix(2.0 * n, n, a)
+    k = 1.0
+    if n > y { k = y / num.max(n, 1.0e-12) }
+    return clamped((r - low) * k, (g - low) * k, (b - low) * k)
+}
+
+// The view after the curve, with 0.4 of the hue shift that the curve caused.
+fn ocioView(before: f64, r: f64, g: f64, b: f64) -> color.Rgb {
+    x = r
+    y = g
+    z = b
+    high = most(r, g, b)
+    low = least(r, g, b)
+    d = high - low
+    if d > 1.0e-12 && high > 0.0 {
+        turn = hue(r, g, b) - before
+        if turn > 0.5 { turn = turn - 1.0 } else if turn < -0.5 { turn = turn + 1.0 }
+        h = before + 0.4 * turn
+        h = (h - num.floor(h)) * 6.0
+        x = low + triangle(h) * d
+        y = low + triangle(h + 4.0) * d
+        z = low + triangle(h + 2.0) * d
+    }
+    return guard(x * 1.964894029 - y * 0.856007909 - z * 0.10888612, y * 1.326391892 - x * 0.299309079 - z * 0.027082813, z * 1.402563846 - x * 0.164356444 - y * 0.238207402)
+}
+
+// Scene-linear to display-linear. `slope` is the contrast around middle grey.
+fn ocio(c: color.Rgb, slope: f64) -> color.Rgb {
+    r = num.max(c.r, 0.0)
+    g = num.max(c.g, 0.0)
+    b = num.max(c.b, 0.0)
+    x = r * 0.544812996 + g * 0.373796137 + b * 0.081390866
+    y = r * 0.140415538 + g * 0.754143246 + b * 0.105441215
+    z = r * 0.088811903 + g * 0.178885106 + b * 0.732302991
+    return ocioView(hue(x, y, z), ocioChannel(x, slope), ocioChannel(y, slope), ocioChannel(z, slope))
+}
+
+// ---- Inverses ----
+
+struct Inverse {
+    r: f64
+    g: f64
+    b: f64
+    inGamut: bool
+    high: bool   // The target was at or over the curve's top.
+    low: bool    // The target was at or under its bottom.
+}
+
+struct Channel {
+    x: f64
+    low: bool
+    high: bool
+}
+
+// The scene value that the legacy sigmoid takes to y.
+fn sigmoidInverse(y: f64) -> Channel {
+    if y <= -0.00232 { return Channel(0.0, true, false) }
+    if y >= 0.9985799999999999 { return Channel(1.0, false, true) }
+    low = 0.0
+    high = 1.0
+    x = 0.5
+    for i in 0..60 {
+        if grade.curve(x) < y { low = x } else { high = x }
+        slope = ((((93.0 * x - 200.7) * x + 127.84) * x - 20.604) * x + 0.8596) * x + 0.1191
+        next = x - (grade.curve(x) - y) / slope
+        x = 0.5 * (low + high)
+        if next > low && next < high { x = next }
+    }
+    return Channel(x, false, false)
+}
+
+fn unlog(s: Channel, slope: f64) -> Channel {
+    t = (s.x - PIVOT) / slope + PIVOT
+    return Channel(color.exp2(num.clamp01(t) * SPAN - 12.47393), s.low || t < 0.0, s.high || t > 1.0)
+}
+
+fn agxInverse(c: color.Rgb, slope: f64) -> Inverse {
+    r = num.pow(num.clamp01(c.r), 1.0 / 2.2)
+    g = num.pow(num.clamp01(c.g), 1.0 / 2.2)
+    b = num.pow(num.clamp01(c.b), 1.0 / 2.2)
+    x = unlog(sigmoidInverse(r * 0.84247906522656835 + g * 0.078433606169709638 + b * 0.079223720632244199), slope)
+    y = unlog(sigmoidInverse(r * 0.042328245281955987 + g * 0.87846873476216736 + b * 0.079166115914441143), slope)
+    z = unlog(sigmoidInverse(r * 0.042375646527162879 + g * 0.078433586566234198 + b * 0.87914272195892140), slope)
+    r = x.x * 1.1968790077971005 - y.x * 0.098020880354710987 - z.x * 0.099029751141717054
+    g = y.x * 1.1519031253223930 - x.x * 0.052896848987579223 - z.x * 0.098961180144225155
+    b = z.x * 1.1510736776896804 - x.x * 0.052971629440436756 - y.x * 0.098043450716193928
+    inside = r >= -1.0e-7 && g >= -1.0e-7 && b >= -1.0e-7
+    return Inverse(num.max(r, 0.0), num.max(g, 0.0), num.max(b, 0.0), inside, x.high || y.high || z.high, x.low || y.low || z.low)
+}
+
+fn ocioChannelInverse(y: f64, slope: f64) -> Channel {
+    s = num.pow(y, 1.0 / 2.4)
+    k = CURVE_HIGH
+    if s < CURVE_Y { k = CURVE_LOW }
+    u = (s - CURVE_Y) / k
+    x = PIVOT
+    low = !(y > 0.0)
+    high = false
+    if u > 0.0 {
+        q = u * sqrt(u)
+        if q >= 1.0 - 1.0e-15 {
+            x = 10.0
+            if k < 0.0 { x = -10.0 }
+        } else { x = PIVOT + k * (u / num.pow(1.0 - q, 2.0 / 3.0)) / 2.4 }
+    }
+    if x <= -10.0 {
+        x = -10.0
+        low = true
+    } else if x >= 10.0 {
+        x = 10.0
+        high = true
+    }
+    if slope != 1.0 { x = (x - PIVOT) / slope + PIVOT }
+    stops = x * SPAN - OCIO_OFFSET
+    if stops <= num.log2(1.0e-10) { low = true }
+    if stops >= 100.0 { high = true }
+    return Channel(color.exp2(num.clamp(stops, -100.0, 100.0)), low, high)
+}
+
+// Undo `ocio`. The hue mix keeps the order of the channels, so the outer two
+// invert on their own and bisection finds the one between them.
+fn ocioInverse(c: color.Rgb, contrast: f64) -> Inverse {
+    r = num.clamp01(finiteOr(c.r, 0.0))
+    g = num.clamp01(finiteOr(c.g, 0.0))
+    b = num.clamp01(finiteOr(c.b, 0.0))
+    if r <= 0.0 && g <= 0.0 && b <= 0.0 { return Inverse(0.0, 0.0, 0.0, true, false, true) }
+    slope = 1.0
+    if contrast == contrast { slope = num.clamp(contrast, 0.25, 4.0) }
+    low = r <= 0.0 || g <= 0.0 || b <= 0.0
+    high = r >= 1.0 || g >= 1.0 || b >= 1.0
+    x = r * 0.5707726167897899 + g * 0.37762449229025985 + b * 0.05160289091995042
+    y = r * 0.1306172412286373 + g * 0.8429652275261693 + b * 0.0264175312451937
+    z = r * 0.08906842399645423 + g * 0.18741790350232665 + b * 0.7235136725012192
+    bottom = least(x, y, z)
+    top = most(x, y, z)
+    middle = num.max(num.min(x, y), num.min(num.max(x, y), z))
+    first = ocioChannelInverse(bottom, slope)
+    last = ocioChannelInverse(top, slope)
+    d = top - bottom
+    between = first.x
+    if d > 1.0e-12 && top > 0.0 && last.x > first.x {
+        want = num.clamp01((middle - bottom) / d)
+        a = first.x
+        e = last.x
+        for i in 0..56 {
+            m = 0.5 * (a + e)
+            before = (m - first.x) / (last.x - first.x)
+            after = (ocioChannel(m, slope) - bottom) / d
+            if 0.6 * before + 0.4 * after < want { a = m } else { e = m }
+        }
+        between = 0.5 * (a + e)
+    } else {
+        mid = ocioChannelInverse(middle, slope)
+        between = mid.x
+    }
+    // Put the three back in the order of x, y and z. Ties go to the first.
+    u = between
+    v = between
+    w = between
+    if x <= y && x <= z { u = first.x } else if y < x && y <= z { v = first.x } else { w = first.x }
+    if z >= y && z >= x { w = last.x } else if y > z && y >= x { v = last.x } else { u = last.x }
+    r = u * 2.1144811711429803 - v * 1.0274010399783795 - w * 0.08708013007752073
+    g = v * 1.5529190617062902 - u * 0.3704994881445313 - w * 0.18241957237933917
+    b = w * 1.4206768364916116 - u * 0.16593439867186965 - v * 0.25474243824041853
+    edge = -1.0e-7 * num.max(last.x, 1.0)
+    inside = r >= edge && g >= edge && b >= edge
+    return Inverse(num.max(r, 0.0), num.max(g, 0.0), num.max(b, 0.0), inside, high || first.high || last.high, low || first.low || last.low)
+}
+
+fn finiteOr(x: f64, other: f64) -> f64 {
+    if x == x { return x }
+    return other
+}
+
+// ---- The 65 mm release print ----
+
+// Denser blacks, reds that turn to crimson, and lights that warm to ivory.
+fn release(c: color.Rgb) -> color.Rgb {
+    y = 0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b
+    dye = 1.04 + 0.1 * (1.0 - y)
+    k = 0.86 + 0.18 * smooth(0.024, 0.405, y)
+    r = (y + (c.r - y) * dye) * k
+    g = (y + (c.g - y) * dye) * k
+    b = (y + (c.b - y) * dye) * k
+    red = num.clamp01(2.7 * (r - num.max(g, b)))
+    toe = num.exp(0.0 - y * 13.0)
+    r = r * (1.0 + 0.05 * red) * (1.0 - 0.17 * toe) + 0.00118 * toe
+    g = g * (1.0 - 0.22 * red) * (1.0 - 0.035 * toe) + 0.00171 * toe
+    b = b * (1.0 - 0.14 * red) * (1.0 + 0.12 * toe) + 0.0037 * toe
+    light = smooth(0.47, 0.995, y)
+    return color.Rgb(num.clamp01(r), num.clamp01(g) * (1.0 - 0.024 * light), num.clamp01(b) * (1.0 - 0.097 * light))
+}
+
+fn printMix(c: color.Rgb, weight: f64) -> color.Rgb {
+    return color.mix(c, release(c), weight)
+}
+
+fn miss(a: color.Rgb, b: color.Rgb) -> f64 {
+    return (a.r - b.r) * (a.r - b.r) + (a.g - b.g) * (a.g - b.g) + (a.b - b.b) * (a.b - b.b)
+}
+
+// Damped least squares from a warm start, because saturated reds have flat spots.
+fn printSearch(target: color.Rgb, weight: f64, start: color.Rgb) -> color.Rgb {
+    z = clamped(start.r, start.g, start.b)
+    for i in 0..10 {
+        f = printMix(z, weight)
+        z = clamped(z.r + 0.65 * (target.r - f.r), z.g + 0.65 * (target.g - f.g), z.b + 0.65 * (target.b - f.b))
+    }
+    damp = 1.0e-9
+    j = array(9)
+    done = false
+    for i in 0..36 {
+        f = printMix(z, weight)
+        e = miss(f, target)
+        if !done && e >= 1.0e-24 {
+            for k in 0..3 {
+                step = 1.0e-6
+                if (k == 0 && z.r + step > 1.0) || (k == 1 && z.g + step > 1.0) || (k == 2 && z.b + step > 1.0) { step = -1.0e-6 }
+                q = z
+                if k == 0 { q = color.Rgb(z.r + step, z.g, z.b) }
+                if k == 1 { q = color.Rgb(z.r, z.g + step, z.b) }
+                if k == 2 { q = color.Rgb(z.r, z.g, z.b + step) }
+                p = printMix(q, weight)
+                j[k * 3] = floatBits((p.r - f.r) / step)
+                j[k * 3 + 1] = floatBits((p.g - f.g) / step)
+                j[k * 3 + 2] = floatBits((p.b - f.b) / step)
+            }
+            a = columns(j, 0, 0) + damp
+            b = columns(j, 0, 1)
+            c = columns(j, 0, 2)
+            d = columns(j, 1, 1) + damp
+            g = columns(j, 1, 2)
+            h = columns(j, 2, 2) + damp
+            x = 0.0 - against(j, 0, f, target)
+            y = 0.0 - against(j, 1, f, target)
+            w = 0.0 - against(j, 2, f, target)
+            aa = d * h - g * g
+            bb = c * g - b * h
+            cc = b * g - c * d
+            det = a * aa + b * bb + c * cc
+            taken = false
+            if num.abs(det) > 1.0e-24 {
+                dr = (aa * x + bb * y + cc * w) / det
+                dg = (bb * x + (a * h - c * c) * y + (b * c - a * g) * w) / det
+                db = (cc * x + (b * c - a * g) * y + (a * d - b * b) * w) / det
+                share = 1.0
+                for k in 0..8 {
+                    if !taken {
+                        q = clamped(z.r + share * dr, z.g + share * dg, z.b + share * db)
+                        if miss(printMix(q, weight), target) < e {
+                            z = q
+                            taken = true
+                            damp = num.max(damp * 0.25, 1.0e-12)
+                        }
+                        share = share * 0.5
+                    }
+                }
+            }
+            if !taken {
+                q = clamped(z.r - 0.5 * (f.r - target.r), z.g - 0.5 * (f.g - target.g), z.b - 0.5 * (f.b - target.b))
+                if miss(printMix(q, weight), target) < e { z = q } else {
+                    damp = damp * 10.0
+                    if damp > 1.0e6 { done = true }
+                }
+            }
+        }
+    }
+    return z
+}
+
+fn columns(j: u64[], a: u64, b: u64) -> f64 {
+    return fromBits(j[a * 3]) * fromBits(j[b * 3]) + fromBits(j[a * 3 + 1]) * fromBits(j[b * 3 + 1]) + fromBits(j[a * 3 + 2]) * fromBits(j[b * 3 + 2])
+}
+
+fn against(j: u64[], a: u64, f: color.Rgb, t: color.Rgb) -> f64 {
+    return fromBits(j[a * 3]) * (f.r - t.r) + fromBits(j[a * 3 + 1]) * (f.g - t.g) + fromBits(j[a * 3 + 2]) * (f.b - t.b)
+}
+
+fn printInverse(target: color.Rgb, weight: f64) -> color.Rgb {
+    a = printSearch(target, weight, color.Rgb(target.r * 0.85, target.g * 0.85, target.b * 0.85))
+    e = farthest(printMix(a, weight), target)
+    if e < 1.0e-9 { return a }
+    b = printSearch(target, weight, color.Rgb(0.5, 0.5, 0.5))
+    if farthest(printMix(b, weight), target) < e { return b }
+    return a
+}
+
+// ---- The negative's dyes and the print's tints ----
+
+// Dye takes light away, so saturated colors get darker instead of brighter.
+fn dye(c: color.Rgb, amount: f64) -> color.Rgb {
+    high = num.max(0.0, most(c.r, c.g, c.b))
+    low = num.max(0.0, least(c.r, c.g, c.b))
+    chroma = 0.0
+    if high > 0.00001 { chroma = (high - low) / high }
+    keep = 1.0 / (1.0 + num.max(high - 1.5, 0.0) * 0.25)
+    k = num.max(1.0 - amount * chroma * chroma * keep * 0.72, 0.35)
+    return color.Rgb(c.r * k, c.g * k, c.b * k)
+}
+
+// Tint the lights by `warmth`, then lift the blacks to the sRGB value `lift`
+// with a tint of `shadow`. This is the split tone of the film stocks.
+fn chemistry(c: color.Rgb, warmth: f64, lift: f64, shadow: f64) -> color.Rgb {
+    out = c
+    if warmth != 0.0 {
+        y = 0.2126 * out.r + 0.7152 * out.g + 0.0722 * out.b
+        k = smooth(0.02, 0.38, y) * (1.0 - 0.25 * smooth(0.82, 1.0, y)) * warmth
+        if warmth > 0.0 { out = clamped(out.r * (1.0 + 0.14 * k), out.g * (1.0 + 0.03 * k), out.b * (1.0 - 0.17 * k)) } else { out = clamped(out.r * (1.0 + 0.14 * k), out.g * (1.0 - 0.025 * k), out.b * (1.0 - 0.13 * k)) }
+    }
+    if lift > 0.0 {
+        y = 0.2126 * out.r + 0.7152 * out.g + 0.0722 * out.b
+        toe = num.exp(0.0 - y * 16.0)
+        t = shadowTint(shadow)
+        add = color.decode(lift) * toe
+        k = toe * 0.45
+        out = clamped(out.r * (1.0 + (t.r - 1.0) * k) + t.r * add, out.g * (1.0 + (t.g - 1.0) * k) + t.g * add, out.b * (1.0 + (t.b - 1.0) * k) + t.b * add)
+    }
+    return out
+}
+
+fn shadowTint(w: f64) -> color.Rgb {
+    if w >= 0.0 { return color.Rgb(1.0 + 0.28 * w, 1.0 + 0.14 * w, num.max(1.0 - 0.42 * w, 0.25)) }
+    return color.Rgb(num.max(1.0 + 0.36 * w, 0.25), 1.0 - 0.1 * w, 1.0 - 0.34 * w)
+}
+
+// ---- One pixel of a look ----
+//
+// Only what happens inside a pixel: exposure, the pool of light, the vignette,
+// AgX and the release print. Glow, dispersion, grain and the stocks' dyes and
+// tints are left out, as upstream's solver leaves them out.
+
+fn slopeOf(look: u64[]) -> f64 {
+    k = gradelook.real(look, gradelook.logContrast)
+    if k == k { return num.clamp(k, 0.25, 4.0) }
+    return 1.0
+}
+
+// The ambient light at u, v from 0 to 1.
+fn ambientAt(look: u64[], u: f64, v: f64, aspect: f64) -> color.Rgb {
+    k = gradelook.bound(gradelook.real(look, gradelook.ambientStrength), 0.0, 4.0)
+    dx = (u - gradelook.bound(gradelook.real(look, gradelook.ambientU), -4.0, 4.0)) * aspect
+    dy = v - gradelook.bound(gradelook.real(look, gradelook.ambientV), -4.0, 4.0)
+    radius = gradelook.bound(gradelook.real(look, gradelook.ambientRadius), 0.02, 16.0)
+    k = k * num.exp((0.0 - dx * dx - dy * dy) / (radius * radius))
+    r = gradelook.bound(gradelook.real(look, gradelook.ambientRgb), 0.0, 4.0)
+    g = gradelook.bound(gradelook.real(look, gradelook.ambientRgb + 1), 0.0, 4.0)
+    b = gradelook.bound(gradelook.real(look, gradelook.ambientRgb + 2), 0.0, 4.0)
+    return color.Rgb(r * k, g * k, b * k)
+}
+
+fn vignetteAt(look: u64[], u: f64, v: f64, aspect: f64) -> f64 {
+    edge = grade.falloff(gradelook.bound(gradelook.real(look, gradelook.vignette), 0.0, 0.9))
+    dx = (u - 0.5) * aspect
+    dy = v - 0.5
+    k = 1.0 / (1.0 + edge * (dx * dx + dy * dy) / (0.25 * (aspect * aspect + 1.0)))
+    return k * k
+}
+
+fn screened(x: f64, a: f64) -> f64 {
+    v = num.max(x, 0.0)
+    return v + a * (1.0 - num.min(v, 1.0))
+}
+
+fn view(look: u64[], c: color.Rgb) -> color.Rgb {
+    if look[gradelook.agxOcio] != 0 { return ocio(c, slopeOf(look)) }
+    return grade.agx(c.r, c.g, c.b, slopeOf(look))
+}
+
+// The sRGB value, from 0 to 1, that a look gives a scene color at u, v.
+// `plate` is true for scene-linear light and false for a display picture.
+fn forward(look: u64[], scene: color.Rgb, exposure: f64, u: f64, v: f64, aspect: f64, plate: bool) -> color.Rgb {
+    e = num.max(exposure, 0.0)
+    a = ambientAt(look, u, v, aspect)
+    k = vignetteAt(look, u, v, aspect)
+    c = color.Rgb(screened(scene.r * e, a.r) * k, screened(scene.g * e, a.g) * k, screened(scene.b * e, a.b) * k)
+    if plate {
+        c = view(look, c)
+        w = gradelook.bound(gradelook.real(look, gradelook.print65), 0.0, 1.0)
+        if w > 0.0 { c = printMix(c, w) }
+    }
+    return encoded(c)
+}
+
+// The scene color behind a pixel. Multiply by the exposure for the exposed
+// light, and by pi / irradiance for a matte albedo.
+struct Solve {
+    r: f64
+    g: f64
+    b: f64
+    error: f64        // How far the way back misses the target, in 8-bit codes.
+    inGamut: bool
+    high: bool        // The target is brighter than the look can print.
+    low: bool         // The target is darker than the look can print.
+    underFloor: bool  // The ambient light alone is brighter than the target.
+}
+
+// Take the pool of light off again. A pixel under it has no light of its own.
+fn unscreened(x: f64, a: f64) -> f64 {
+    if a <= 0.0 { return num.max(x, 0.0) }
+    if x <= a + 1.0e-12 || (a >= 1.0 - 1.0e-12 && x < 1.0) { return 0.0 }
+    if x >= 1.0 { return x }
+    return (x - a) / (1.0 - a)
+}
+
+fn under(x: f64, a: f64) -> bool {
+    return a > 0.0 && (x <= a + 1.0e-12 || (a >= 1.0 - 1.0e-12 && x < 1.0))
+}
+
+fn backward(look: u64[], target: color.Rgb, exposure: f64, u: f64, v: f64, aspect: f64, plate: bool) -> Solve {
+    goal = clamped(target.r, target.g, target.b)
+    c = decoded(goal)
+    inside = true
+    high = false
+    low = false
+    if plate {
+        w = gradelook.bound(gradelook.real(look, gradelook.print65), 0.0, 1.0)
+        if w > 0.0 {
+            p = printMix(color.Rgb(0.0, 0.0, 0.0), w)
+            q = printMix(color.Rgb(1.0, 1.0, 1.0), w)
+            low = c.r < p.r - 1.0e-7 || c.g < p.g - 1.0e-7 || c.b < p.b - 1.0e-7
+            high = c.r > q.r + 1.0e-7 || c.g > q.g + 1.0e-7 || c.b > q.b + 1.0e-7
+            c = printInverse(c, w)
+        }
+        s = agxInverse(c, slopeOf(look))
+        if look[gradelook.agxOcio] != 0 { s = ocioInverse(c, slopeOf(look)) }
+        c = color.Rgb(s.r, s.g, s.b)
+        inside = s.inGamut
+        high = high || s.high
+        low = low || s.low
+    }
+    k = vignetteAt(look, u, v, aspect)
+    a = ambientAt(look, u, v, aspect)
+    c = color.Rgb(c.r / k, c.g / k, c.b / k)
+    below = under(c.r, a.r) || under(c.g, a.g) || under(c.b, a.b)
+    e = 0.0
+    if exposure > 1.0e-12 { e = 1.0 / exposure }
+    c = color.Rgb(unscreened(c.r, a.r) * e, unscreened(c.g, a.g) * e, unscreened(c.b, a.b) * e)
+    error = farthest(forward(look, c, exposure, u, v, aspect, plate), goal) * 255.0
+    return Solve(c.r, c.g, c.b, error, inside, high, low, below)
+}
+
+// What `backward` cannot undo in this look, or nothing.
+fn nonlocal(look: u64[]) -> string {
+    out = ""
+    out = noted(out, look, gradelook.bloomIntensity, "bloom")
+    out = noted(out, look, gradelook.halationIntensity, "halation")
+    out = noted(out, look, gradelook.dispersion, "dispersion")
+    out = noted(out, look, gradelook.grain, "grain")
+    out = noted(out, look, gradelook.printTooth, "print tooth")
+    out = noted(out, look, gradelook.veilingGlare, "veiling glare")
+    out = noted(out, look, gradelook.coating, "coating")
+    out = noted(out, look, gradelook.diffusion, "diffusion")
+    if out == "" { return out }
+    return "ignored, because they reach past the pixel: " + out
+}
+
+fn noted(so: string, look: u64[], word: u64, name: string) -> string {
+    if !gradelook.above(look, word, 0.0) { return so }
+    if so == "" { return name }
+    return so + ", " + name
+}
+
+// ---- A whole canvas ----
+
+const FIRST = 989       // The exponent of 2^-34, where the light tables start.
+const STEPS = 13056     // 51 octaves of 256 steps, to 2^17.
+const FINE = 4096       // Steps from 0 to 1 in the display tables.
+
+// The curve of a look over scene light, by the leading bits of the number.
+fn lightTable(slope: f64, exact: bool) -> u64[] {
+    t = array(STEPS + 2)
+    for i in 0..STEPS + 1 {
+        v = fromBits((FIRST * 256 + i) << 44)
+        if exact { t[i] = floatBits(ocioChannel(v, slope)) } else { t[i] = floatBits(grade.curve(grade.encodeLog(v, slope))) }
+    }
+    t[STEPS + 1] = t[STEPS]
+    return move t
+}
+
+// Develop scene-linear light in place. Reads the vignette, the dyes, the curve,
+// the release print and the tints of a parameter block. `gain` is the flicker.
+fn tone(mut c: u64[], p: u64[], gain: f64) {
+    w = c[0]
+    h = c[1]
+    exact = fromBits(p[gradelook.OCIO]) > 0.5
+    light = lightTable(fromBits(p[gradelook.CONTRAST]), exact)
+    // x^2.2, exp(-13 x) and exp(-16 x), side by side.
+    fine = array((FINE + 2) * 3)
+    for i in 0..FINE + 2 {
+        x = f64(i) / 4096.0
+        fine[i * 3] = floatBits(num.pow(x, 2.2))
+        fine[i * 3 + 1] = floatBits(num.exp(-13.0 * x))
+        fine[i * 3 + 2] = floatBits(num.exp(-16.0 * x))
+    }
+    edge = grade.falloff(fromBits(p[gradelook.VIGNETTE]))
+    aspect = f64(w) / f64(h)
+    edge = edge * 4.0 / (1.0 + aspect * aspect)
+    dyes = fromBits(p[gradelook.SUB_SAT])
+    stock = fromBits(p[gradelook.STOCK])
+    warmth = fromBits(p[gradelook.PRINT_WARMTH])
+    lift = fromBits(p[gradelook.TOE])
+    across = array(w)
+    for x in 0..w {
+        u = ((f64(x) + 0.5) / f64(w) - 0.5) * aspect
+        across[x] = floatBits(1.0 + edge * u * u)
+    }
+    for y in 0..h {
+        v = (f64(y) + 0.5) / f64(h) - 0.5
+        down = edge * v * v
+        row = 8 + y * w * 3
+        if exact { exactRow(mut c, row, across, down, gain, dyes, light) } else { agxRow(mut c, row, across, down, gain, dyes, light, fine) }
+        if stock > 0.0 { printRow(mut c, row, w, stock, fine) }
+        if warmth != 0.0 || lift > 0.0 { tintRow(mut c, row, w, warmth, lift, shadowTint(fromBits(p[gradelook.TOE_WARMTH])), fine) }
+    }
+}
+
+fn agxRow(mut c: u64[], row: u64, across: u64[], down: f64, gain: f64, dyes: f64, light: u64[], fine: u64[]) {
+    for i in 0..across.len {
+        at = row + i * 3
+        k = 1.0 / (fromBits(across[i]) + down)
+        k = k * k * gain
+        r = fromBits(c[at]) * k
+        g = fromBits(c[at + 1]) * k
+        b = fromBits(c[at + 2]) * k
+        if dyes > 0.0 {
+            k = density(r, g, b, dyes)
+            r = r * k
+            g = g * k
+            b = b * k
+        }
+        x = r * 0.84247906 + g * 0.0784336 + b * 0.07922375
+        y = r * 0.04232824 + g * 0.87846864 + b * 0.07916613
+        z = r * 0.04237565 + g * 0.0784336 + b * 0.87914297
+        // Each lookup takes the leading 8 bits of the fraction as its step and
+        // the rest as the way to the next. The table spans 2^-34 to 2^17.
+        if !(x > 1.0e-10) { x = 1.0e-10 }
+        if x > 131071.0 { x = 131071.0 }
+        n = floatBits(x)
+        q = (n >> 44) - 253184
+        a = fromBits(light[q])
+        x = a + (fromBits(light[q + 1]) - a) * (f64(n & 0xFFFFFFFFFFF) * 5.684341886080802e-14)
+        if !(y > 1.0e-10) { y = 1.0e-10 }
+        if y > 131071.0 { y = 131071.0 }
+        n = floatBits(y)
+        q = (n >> 44) - 253184
+        a = fromBits(light[q])
+        y = a + (fromBits(light[q + 1]) - a) * (f64(n & 0xFFFFFFFFFFF) * 5.684341886080802e-14)
+        if !(z > 1.0e-10) { z = 1.0e-10 }
+        if z > 131071.0 { z = 131071.0 }
+        n = floatBits(z)
+        q = (n >> 44) - 253184
+        a = fromBits(light[q])
+        z = a + (fromBits(light[q + 1]) - a) * (f64(n & 0xFFFFFFFFFFF) * 5.684341886080802e-14)
+        r = (x * 1.196879 - y * 0.09802088 - z * 0.09902974) * 4096.0
+        g = (y * 1.151903 - x * 0.05289685 - z * 0.09896118) * 4096.0
+        b = (z * 1.151074 - x * 0.05297164 - y * 0.09804345) * 4096.0
+        if r < 0.0 { r = 0.0 }
+        if r > 4096.0 { r = 4096.0 }
+        if g < 0.0 { g = 0.0 }
+        if g > 4096.0 { g = 4096.0 }
+        if b < 0.0 { b = 0.0 }
+        if b > 4096.0 { b = 4096.0 }
+        n = u64(r)
+        a = fromBits(fine[n * 3])
+        c[at] = floatBits(a + (fromBits(fine[n * 3 + 3]) - a) * (r - f64(n)))
+        n = u64(g)
+        a = fromBits(fine[n * 3])
+        c[at + 1] = floatBits(a + (fromBits(fine[n * 3 + 3]) - a) * (g - f64(n)))
+        n = u64(b)
+        a = fromBits(fine[n * 3])
+        c[at + 2] = floatBits(a + (fromBits(fine[n * 3 + 3]) - a) * (b - f64(n)))
+    }
+}
+
+// The share of light that the dyes let through.
+fn density(r: f64, g: f64, b: f64, amount: f64) -> f64 {
+    high = r
+    if g > high { high = g }
+    if b > high { high = b }
+    if !(high > 0.00001) { return 1.0 }
+    low = r
+    if g < low { low = g }
+    if b < low { low = b }
+    if low < 0.0 { low = 0.0 }
+    chroma = (high - low) / high
+    k = amount * chroma * chroma * 0.72
+    if high > 1.5 { k = k / (1.0 + (high - 1.5) * 0.25) }
+    if k > 0.65 { return 0.35 }
+    return 1.0 - k
+}
+
+fn exactRow(mut c: u64[], row: u64, across: u64[], down: f64, gain: f64, dyes: f64, light: u64[]) {
+    for i in 0..across.len {
+        at = row + i * 3
+        k = 1.0 / (fromBits(across[i]) + down)
+        k = k * k * gain
+        r = fromBits(c[at]) * k
+        g = fromBits(c[at + 1]) * k
+        b = fromBits(c[at + 2]) * k
+        if dyes > 0.0 {
+            k = density(r, g, b, dyes)
+            r = r * k
+            g = g * k
+            b = b * k
+        }
+        if !(r > 0.0) { r = 0.0 }
+        if !(g > 0.0) { g = 0.0 }
+        if !(b > 0.0) { b = 0.0 }
+        x = r * 0.544812996 + g * 0.373796137 + b * 0.081390866
+        y = r * 0.140415538 + g * 0.754143246 + b * 0.105441215
+        z = r * 0.088811903 + g * 0.178885106 + b * 0.732302991
+        // The hue before the curve, in sixths of a turn.
+        high = x
+        if y > high { high = y }
+        if z > high { high = z }
+        low = x
+        if y < low { low = y }
+        if z < low { low = z }
+        d = high - low
+        before = 0.0
+        if d > 0.0 {
+            if high == x { before = (y - z) / d } else if high == y { before = (z - x) / d + 2.0 } else { before = (x - y) / d + 4.0 }
+            if before < 0.0 { before = before + 6.0 }
+        }
+        if !(x > 1.0e-10) { x = 1.0e-10 }
+        if x > 131071.0 { x = 131071.0 }
+        n = floatBits(x)
+        q = (n >> 44) - 253184
+        a = fromBits(light[q])
+        x = a + (fromBits(light[q + 1]) - a) * (f64(n & 0xFFFFFFFFFFF) * 5.684341886080802e-14)
+        if !(y > 1.0e-10) { y = 1.0e-10 }
+        if y > 131071.0 { y = 131071.0 }
+        n = floatBits(y)
+        q = (n >> 44) - 253184
+        a = fromBits(light[q])
+        y = a + (fromBits(light[q + 1]) - a) * (f64(n & 0xFFFFFFFFFFF) * 5.684341886080802e-14)
+        if !(z > 1.0e-10) { z = 1.0e-10 }
+        if z > 131071.0 { z = 131071.0 }
+        n = floatBits(z)
+        q = (n >> 44) - 253184
+        a = fromBits(light[q])
+        z = a + (fromBits(light[q + 1]) - a) * (f64(n & 0xFFFFFFFFFFF) * 5.684341886080802e-14)
+        high = x
+        if y > high { high = y }
+        if z > high { high = z }
+        low = x
+        if y < low { low = y }
+        if z < low { low = z }
+        d = high - low
+        if d > 1.0e-12 {
+            t = 0.0
+            if high == x { t = (y - z) / d } else if high == y { t = (z - x) / d + 2.0 } else { t = (x - y) / d + 4.0 }
+            if t < 0.0 { t = t + 6.0 }
+            t = t - before
+            if t > 3.0 { t = t - 6.0 } else if t < -3.0 { t = t + 6.0 }
+            t = before + 0.4 * t
+            if t < 0.0 { t = t + 6.0 }
+            if t >= 6.0 { t = t - 6.0 }
+            // The three corners of the hue wheel, clamped to 0 and 1.
+            x = t - 3.0
+            if x < 0.0 { x = 0.0 - x }
+            y = t - 2.0
+            if y < 0.0 { y = 0.0 - y }
+            z = t - 4.0
+            if z < 0.0 { z = 0.0 - z }
+            x = x - 1.0
+            y = 2.0 - y
+            z = 2.0 - z
+            if x < 0.0 { x = 0.0 }
+            if x > 1.0 { x = 1.0 }
+            if y < 0.0 { y = 0.0 }
+            if y > 1.0 { y = 1.0 }
+            if z < 0.0 { z = 0.0 }
+            if z > 1.0 { z = 1.0 }
+            x = low + x * d
+            y = low + y * d
+            z = low + z * d
+        }
+        r = x * 1.964894029 - y * 0.856007909 - z * 0.10888612
+        g = y * 1.326391892 - x * 0.299309079 - z * 0.027082813
+        b = z * 1.402563846 - x * 0.164356444 - y * 0.238207402
+        if r < 0.0 || g < 0.0 || b < 0.0 {
+            safe = guard(r, g, b)
+            r = safe.r
+            g = safe.g
+            b = safe.b
+        }
+        if r > 1.0 { r = 1.0 }
+        if g > 1.0 { g = 1.0 }
+        if b > 1.0 { b = 1.0 }
+        c[at] = floatBits(r)
+        c[at + 1] = floatBits(g)
+        c[at + 2] = floatBits(b)
+    }
+}
+
+fn printRow(mut c: u64[], row: u64, w: u64, stock: f64, fine: u64[]) {
+    for i in 0..w {
+        at = row + i * 3
+        r0 = fromBits(c[at])
+        g0 = fromBits(c[at + 1])
+        b0 = fromBits(c[at + 2])
+        y = 0.2126 * r0 + 0.7152 * g0 + 0.0722 * b0
+        n = u64(y * 4096.0)
+        toe = fromBits(fine[n * 3 + 1])
+        toe = toe + (fromBits(fine[n * 3 + 4]) - toe) * (y * 4096.0 - f64(n))
+        t = (y - 0.024) * 2.6246719160104988
+        if t < 0.0 { t = 0.0 }
+        if t > 1.0 { t = 1.0 }
+        k = 0.86 + 0.18 * t * t * (3.0 - 2.0 * t)
+        t = 1.14 - 0.1 * y
+        r = (y + (r0 - y) * t) * k
+        g = (y + (g0 - y) * t) * k
+        b = (y + (b0 - y) * t) * k
+        red = g
+        if b > g { red = b }
+        red = 2.7 * (r - red)
+        if red < 0.0 { red = 0.0 }
+        if red > 1.0 { red = 1.0 }
+        r = r * (1.0 + 0.05 * red) * (1.0 - 0.17 * toe) + 0.00118 * toe
+        g = g * (1.0 - 0.22 * red) * (1.0 - 0.035 * toe) + 0.00171 * toe
+        b = b * (1.0 - 0.14 * red) * (1.0 + 0.12 * toe) + 0.0037 * toe
+        if r < 0.0 { r = 0.0 }
+        if r > 1.0 { r = 1.0 }
+        if g < 0.0 { g = 0.0 }
+        if g > 1.0 { g = 1.0 }
+        if b < 0.0 { b = 0.0 }
+        if b > 1.0 { b = 1.0 }
+        if y > 0.47 {
+            t = (y - 0.47) * 1.9047619047619047
+            if t > 1.0 { t = 1.0 }
+            t = t * t * (3.0 - 2.0 * t)
+            g = g * (1.0 - 0.024 * t)
+            b = b * (1.0 - 0.097 * t)
+        }
+        c[at] = floatBits(r0 + (r - r0) * stock)
+        c[at + 1] = floatBits(g0 + (g - g0) * stock)
+        c[at + 2] = floatBits(b0 + (b - b0) * stock)
+    }
+}
+
+fn tintRow(mut c: u64[], row: u64, w: u64, warmth: f64, lift: f64, tint: color.Rgb, fine: u64[]) {
+    kr = 0.14 * warmth
+    kg = 0.03 * warmth
+    kb = -0.17 * warmth
+    if warmth < 0.0 {
+        kg = -0.025 * warmth
+        kb = -0.13 * warmth
+    }
+    add = color.decode(lift)
+    for i in 0..w {
+        at = row + i * 3
+        r = fromBits(c[at])
+        g = fromBits(c[at + 1])
+        b = fromBits(c[at + 2])
+        y = 0.2126 * r + 0.7152 * g + 0.0722 * b
+        if y > 0.02 {
+            t = (y - 0.02) * 2.7777777777777777
+            if t > 1.0 { t = 1.0 }
+            k = t * t * (3.0 - 2.0 * t)
+            if y > 0.82 {
+                t = (y - 0.82) * 5.555555555555555
+                if t > 1.0 { t = 1.0 }
+                k = k * (1.0 - 0.25 * t * t * (3.0 - 2.0 * t))
+            }
+            r = r * (1.0 + kr * k)
+            g = g * (1.0 + kg * k)
+            b = b * (1.0 + kb * k)
+            if r > 1.0 { r = 1.0 }
+            if g > 1.0 { g = 1.0 }
+            if b > 1.0 { b = 1.0 }
+            y = 0.2126 * r + 0.7152 * g + 0.0722 * b
+        }
+        if add > 0.0 {
+            n = u64(y * 4096.0)
+            toe = fromBits(fine[n * 3 + 2])
+            toe = toe + (fromBits(fine[n * 3 + 5]) - toe) * (y * 4096.0 - f64(n))
+            k = toe * 0.45
+            toe = toe * add
+            r = r * (1.0 + (tint.r - 1.0) * k) + tint.r * toe
+            g = g * (1.0 + (tint.g - 1.0) * k) + tint.g * toe
+            b = b * (1.0 + (tint.b - 1.0) * k) + tint.b * toe
+            if r > 1.0 { r = 1.0 }
+            if g > 1.0 { g = 1.0 }
+            if b > 1.0 { b = 1.0 }
+        }
+        c[at] = floatBits(r)
+        c[at + 1] = floatBits(g)
+        c[at + 2] = floatBits(b)
+    }
+}

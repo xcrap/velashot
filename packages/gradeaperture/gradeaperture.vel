@@ -1,0 +1,667 @@
+// The light a lens throws around a bright source: spikes from the iris blades,
+// an anamorphic streak, coating ghosts and veiling glare. Ports
+// src/linux/aperture.c (bs_stop, bs_diffraction, coating, pupil and core).
+//
+// `stop` meters a scene-linear canvas: only light above 4 spreads. `flare`
+// adds the result. A single small source gets an analytic diffraction core,
+// a field of glints gets four directional blurs at half size.
+//
+// The canvas must hold finite numbers.
+import gradelook
+import num
+
+// ---- The metered stop ----
+
+const HALF_W = 0        // Size of the two spread planes, whole numbers.
+const HALF_H = 1
+const SCALE = 2         // 1080 over the height of the frame.
+const CENTER_X = 3      // Centroid of the light in pixels from the middle.
+const CENTER_Y = 4
+const FLUX = 5
+const RMS = 6
+const POINT = 7         // Weight of the analytic core.
+const BUNDLE = 8
+const STELLAR = 9       // Whole: 1 when the star plane made it.
+const LIT = 10          // Whole: 1 when anything spreads.
+const HEAD = 16         // The blades, then the cylinder.
+
+const AX = 0.956305
+const AY = 0.292372
+const BX = 0.224951
+const BY = 0.97437
+const CX = -0.731354
+const CY = 0.681998
+
+fn unit(x: f64) -> f64 {
+    if !(x > 0.0) { return 0.0 }
+    if x > 1.0 { return 1.0 }
+    return x
+}
+
+fn smooth(low: f64, high: f64, x: f64) -> f64 {
+    t = unit((x - low) / (high - low))
+    return t * t * (3.0 - 2.0 * t)
+}
+
+// Anamorphic stretch of a parameter block, 0 without one.
+fn stretchOf(p: u64[]) -> f64 {
+    return num.clamp(fromBits(p[gradelook.PYRAMID]) - 1.0, 0.0, 6.0)
+}
+
+fn starOf(p: u64[]) -> f64 {
+    star = fromBits(p[gradelook.STAR])
+    if star >= 0.0 { return star }
+    return fromBits(p[gradelook.BLOOM])
+}
+
+// Whether a parameter block asks for any of this.
+fn wanted(p: u64[]) -> bool {
+    star = starOf(p)
+    if !(fromBits(p[gradelook.PYRAMID]) >= 1.0) && !(star > 0.0) { return false }
+    return star > 0.0 || fromBits(p[gradelook.VEIL]) > 0.0 || fromBits(p[gradelook.COATING]) > 0.0
+}
+
+// A plane keeps one dark cell on every side, so a tap never leaves it. Its first
+// 2 * (h + 2) words are the lit span of every row: from, and one past the end.
+fn lit(mut plane: u64[], w: u64, h: u64) {
+    side = w + 2
+    base = 2 * (h + 2)
+    for y in 0..h + 2 {
+        low = side
+        high = 0
+        if y > 0 && y <= h {
+            for x in 1..w + 1 {
+                if plane[base + y * side + x] != 0 {
+                    if x < low { low = x }
+                    high = x + 1
+                }
+            }
+        }
+        plane[y * 2] = low
+        plane[y * 2 + 1] = high
+    }
+}
+
+// out += k * src moved by (dx, dy), bilinear, dark outside.
+fn shifted(src: u64[], mut out: u64[], w: u64, h: u64, dx: f64, dy: f64, k: f64) {
+    side = w + 2
+    base = 2 * (h + 2)
+    ix = num.floor(dx)
+    iy = num.floor(dy)
+    ax = dx - ix
+    ay = dy - iy
+    // Offsets below zero wrap around, and the sums come back.
+    mx = u64(ix + 1048576.0) - 1048576
+    my = u64(iy + 1048576.0) - 1048576
+    for y in 1..h + 1 {
+        low = out[y * 2]
+        high = out[y * 2 + 1]
+        for t in 0..2 {
+            j = y + my + t
+            e = k * ay
+            if t == 0 { e = k - e }
+            if j <= h && e != 0.0 {
+                if src[j * 2 + 1] > 0 {
+                    // Cells that see the lit span, kept inside the plane.
+                    a = src[j * 2] + 1048575 - mx
+                    b = src[j * 2 + 1] + 1048576 - mx
+                    if a < 1048577 { a = 1048577 }
+                    if b > w + 1048577 { b = w + 1048577 }
+                    a = a - 1048576
+                    b = b - 1048576
+                    if a < b && b <= side {
+                        if a < low { low = a }
+                        if b > high { high = b }
+                        to = base + y * side
+                        at = base + j * side + mx
+                        left = e * (1.0 - ax)
+                        right = e * ax
+                        for x in a..b { out[to + x] = floatBits(fromBits(out[to + x]) + fromBits(src[at + x]) * left + fromBits(src[at + x + 1]) * right) }
+                    }
+                }
+            }
+        }
+        out[y * 2] = low
+        out[y * 2 + 1] = high
+    }
+}
+
+// out = k * src, with its spans.
+fn scaled(src: u64[], mut out: u64[], w: u64, h: u64, k: f64) {
+    side = w + 2
+    base = 2 * (h + 2)
+    for y in 0..h + 2 {
+        row = base + y * side
+        for x in out[y * 2]..out[y * 2 + 1] { out[row + x] = 0 }
+        out[y * 2] = src[y * 2]
+        out[y * 2 + 1] = src[y * 2 + 1]
+        for x in src[y * 2]..src[y * 2 + 1] { out[row + x] = floatBits(fromBits(src[row + x]) * k) }
+    }
+}
+
+// One directional pass: a five tap comb along (dx, dy) that fades by f a step.
+fn comb(src: u64[], mut out: u64[], w: u64, h: u64, dx: f64, dy: f64, f: f64) {
+    norm = 1.0 / (1.0 + 2.0 * f * (1.0 + f))
+    scaled(src, mut out, w, h, norm)
+    shifted(src, mut out, w, h, dx, dy, f * norm)
+    shifted(src, mut out, w, h, 0.0 - dx, 0.0 - dy, f * norm)
+    shifted(src, mut out, w, h, 2.0 * dx, 2.0 * dy, f * f * norm)
+    shifted(src, mut out, w, h, -2.0 * dx, -2.0 * dy, f * f * norm)
+}
+
+// A tent d cells wide. Only a field of stars softens before the blades.
+fn tent(src: u64[], mut out: u64[], mut spare: u64[], w: u64, h: u64, d: f64) {
+    scaled(src, mut spare, w, h, 0.5)
+    shifted(src, mut spare, w, h, d, 0.0, 0.25)
+    shifted(src, mut spare, w, h, 0.0 - d, 0.0, 0.25)
+    scaled(spare, mut out, w, h, 0.5)
+    shifted(spare, mut out, w, h, 0.0, d, 0.25)
+    shifted(spare, mut out, w, h, 0.0, 0.0 - d, 0.25)
+}
+
+fn plane(w: u64, h: u64) -> u64[] {
+    return array((h + 2) * (w + 4))
+}
+
+// Add the whole chain of combs along one axis to a spread plane of the stop.
+fn blade(mut s: u64[], to: u64, energy: u64[], w: u64, h: u64, ax: f64, ay: f64, radius: f64, reach: f64) {
+    a = plane(w, h)
+    b = plane(w, h)
+    for y in 0..h + 2 {
+        a[y * 2] = w + 2
+        b[y * 2] = w + 2
+    }
+    comb(energy, mut a, w, h, ax, ay, num.exp(-1.0 / reach))
+    odd = true
+    d = 3.0
+    while d < 4.0 * radius {
+        f = num.exp((0.0 - d) / reach)
+        if odd { comb(a, mut b, w, h, ax * d, ay * d, f) } else { comb(b, mut a, w, h, ax * d, ay * d, f) }
+        odd = !odd
+        d = d * 3.0
+    }
+    if odd { gather(mut s, to, a, w, h) } else { gather(mut s, to, b, w, h) }
+}
+
+fn gather(mut s: u64[], to: u64, a: u64[], w: u64, h: u64) {
+    base = 2 * (h + 2)
+    for y in 1..h + 1 {
+        row = to + (y - 1) * w - 1
+        from = base + y * (w + 2)
+        for x in a[y * 2]..a[y * 2 + 1] { s[row + x] = floatBits(fromBits(s[row + x]) + fromBits(a[from + x])) }
+    }
+}
+
+// Meter a canvas. `stars` holds one energy a pixel for a night sky whose stars
+// are points of their own, or is empty: array(1).
+fn stop(c: u64[], p: u64[], stars: u64[]) -> u64[] {
+    w = c[0]
+    h = c[1]
+    hw = (w + 1) / 2
+    hh = (h + 1) / 2
+    stellar = stars.len >= w * h && w * h > 1
+    s = array(HEAD + 2 * hw * hh)
+    s[HALF_W] = hw
+    s[HALF_H] = hh
+    if stellar { s[STELLAR] = 1 }
+    k1080 = 1080.0 / f64(h)
+    s[SCALE] = floatBits(k1080)
+    energy = plane(hw, hh)
+    base = 2 * (hh + 2)
+    total = 0.0
+    mx = 0.0
+    my = 0.0
+    m2 = 0.0
+    any = false
+    for y in 0..h {
+        row = 8 + y * w * 3
+        v = f64(y) + 0.5 - 0.5 * f64(h)
+        cell = base + (y / 2 + 1) * (hw + 2) + 1
+        for x in 0..w {
+            a = 0.0
+            k = 0.0
+            if stellar {
+                a = fromBits(stars[y * w + x])
+                k = a
+            } else {
+                at = row + x * 3
+                r = fromBits(c[at])
+                g = fromBits(c[at + 1])
+                b = fromBits(c[at + 2])
+                if r > 4.0 || g > 4.0 || b > 4.0 {
+                    l = r
+                    if g > l { l = g }
+                    if b > l { l = b }
+                    t = (l - 4.0) * 0.16666666666666666
+                    if t > 1.0 { t = 1.0 }
+                    a = (l - 4.0) * t * t * (3.0 - 2.0 * t)
+                    k = r * 0.38 + g * 0.52 + b * 0.1 - 4.0
+                }
+            }
+            if a > 0.0 {
+                energy[cell + x / 2] = floatBits(fromBits(energy[cell + x / 2]) + 0.25 * a)
+                any = true
+            }
+            if k > 0.0 {
+                u = f64(x) + 0.5 - 0.5 * f64(w)
+                mx = mx + u * k
+                my = my + v * k
+                m2 = m2 + (u * u + v * v) * k
+                total = total + k
+            }
+        }
+    }
+    if !any { return move s }
+    s[LIT] = 1
+    lit(mut energy, hw, hh)
+    radius = num.max(4.0, 42.0 * f64(hh) / 540.0)
+    if stellar {
+        other = plane(hw, hh)
+        spare = plane(hw, hh)
+        for y in 0..hh + 2 {
+            other[y * 2] = hw + 2
+            spare[y * 2] = hw + 2
+        }
+        d = radius * 0.4
+        while d > 0.5 {
+            tent(energy, mut other, mut spare, hw, hh, d)
+            for i in 0..energy.len { energy[i] = other[i] }
+            d = d * 0.5
+        }
+    }
+    blade(mut s, HEAD, energy, hw, hh, AX, AY, radius, radius)
+    blade(mut s, HEAD, energy, hw, hh, BX, BY, radius, radius)
+    blade(mut s, HEAD, energy, hw, hh, CX, CY, radius, radius)
+    if stretchOf(p) > 0.0 || fromBits(p[gradelook.STOCK]) > 0.0 { blade(mut s, HEAD + hw * hh, energy, hw, hh, 1.0, 0.0, radius, radius * (2.0 + stretchOf(p))) }
+    if total > 0.0 {
+        mx = mx / total
+        my = my / total
+        s[CENTER_X] = floatBits(mx)
+        s[CENTER_Y] = floatBits(my)
+        variance = num.max(0.0, m2 / total - mx * mx - my * my)
+        pitch = 1.0
+        if stellar { pitch = k1080 * k1080 }
+        stock = fromBits(p[gradelook.STOCK])
+        flux = total * k1080 * k1080
+        s[FLUX] = floatBits(flux)
+        s[RMS] = floatBits(sqrt(variance) * k1080)
+        seen = total * pitch
+        point = num.exp((0.0 - variance) * pitch / 83.0) * seen / (seen + 27.0 + (2.6 - 27.0) * stock)
+        s[POINT] = floatBits(point)
+        s[BUNDLE] = floatBits(stock * (1.0 - point) * num.exp((0.0 - flux) / 31000.0))
+    }
+    return move s
+}
+
+// ---- Adding it to a picture ----
+
+const FALL = 16640      // exp(-x) from 0 to 65 in steps of 1/256.
+
+fn fallTable() -> u64[] {
+    t = array(FALL + 2)
+    for i in 0..FALL { t[i] = floatBits(num.exp(f64(i) / -256.0)) }
+    return move t
+}
+
+fn fall(t: u64[], x: f64) -> f64 {
+    u = x * 256.0
+    if u >= 16639.0 { return 0.0 }
+    i = u64(u)
+    a = fromBits(t[i])
+    return a + (fromBits(t[i + 1]) - a) * (u - f64(i))
+}
+
+// Where pixel (x, y) reads the plate, from the middle of the frame.
+fn sourceX(b: gradelook.Bend, u: f64, k: f64) -> f64 {
+    return u * k + b.dx
+}
+
+// Add spikes, streak, ghosts and veil of a stop to a scene-linear canvas.
+fn flare(mut c: u64[], s: u64[], p: u64[], b: gradelook.Bend) {
+    if s[LIT] == 0 { return }
+    t = fallTable()
+    star = starOf(p)
+    if star > 0.0 {
+        spikes(mut c, s, p, b, star)
+        if fromBits(s[POINT]) >= 0.0001 { glint(mut c, s, p, b, star * fromBits(s[POINT]), t) }
+    }
+    veil = fromBits(p[gradelook.VEIL])
+    coat = fromBits(p[gradelook.COATING])
+    if fromBits(s[FLUX]) > 0.0 && (veil > 0.0 || coat > 0.0) { coating(mut c, s, b, veil, coat, t) }
+}
+
+// (1 - k1 * r2) * over for the row at v: the part that u adds is `turn` * u * u.
+fn turn(c: u64[], b: gradelook.Bend) -> f64 {
+    w = f64(c[0])
+    h = f64(c[1])
+    return b.k1 * 4.0 / (w * w + h * h)
+}
+
+fn spikes(mut c: u64[], s: u64[], p: u64[], b: gradelook.Bend, star: f64) {
+    w = c[0]
+    h = c[1]
+    hw = s[HALF_W]
+    hh = s[HALF_H]
+    stretch = stretchOf(p)
+    bundle = fromBits(s[BUNDLE])
+    // Blades, then cylinder.
+    ar = star * (0.11 + bundle * 1.09)
+    ag = star * (0.11 * 0.64 + bundle * 1.09 * 0.77)
+    ab = star * (0.11 * 0.33 + bundle * 1.09 * 0.53)
+    br = star * (0.083 * stretch + bundle * 0.37)
+    bg = star * (0.083 * stretch * 0.44 + bundle * 0.64)
+    bb = star * (0.083 * stretch * 0.19 + bundle * 0.96)
+    flat = gradelook.straight(b)
+    k2 = turn(c, b)
+    sx = f64(hw) / f64(w)
+    sy = f64(hh) / f64(h)
+    line = array((hw + 1) * 2)
+    second = HEAD + hw * hh
+    right = f64(hw - 1)
+    bottom = f64(hh - 1)
+    for y in 0..h {
+        dv = f64(y) + 0.5 - 0.5 * f64(h)
+        lens = b.over * (1.0 - k2 * dv * dv)
+        row = 8 + y * w * 3
+        if flat {
+            v = num.clamp((f64(y) + 0.5) * sy - 0.5, 0.0, bottom)
+            j = u64(v)
+            f = v - f64(j)
+            e = 1.0 - f
+            next = 0
+            if j + 1 < hh { next = hw }
+            for i in 0..hw {
+                at = HEAD + j * hw + i
+                line[i * 2] = floatBits(fromBits(s[at]) * e + fromBits(s[at + next]) * f)
+                at = at + hw * hh
+                line[i * 2 + 1] = floatBits(fromBits(s[at]) * e + fromBits(s[at + next]) * f)
+            }
+            line[hw * 2] = line[hw * 2 - 2]
+            line[hw * 2 + 1] = line[hw * 2 - 1]
+            for x in 0..w {
+                u = (f64(x) + 0.5) * sx - 0.5
+                if u < 0.0 { u = 0.0 }
+                if u > right { u = right }
+                i = u64(u)
+                f = u - f64(i)
+                a = fromBits(line[i * 2])
+                a = a + (fromBits(line[i * 2 + 2]) - a) * f
+                d = fromBits(line[i * 2 + 1])
+                d = d + (fromBits(line[i * 2 + 3]) - d) * f
+                if a + d > 0.0 {
+                    at = row + x * 3
+                    c[at] = floatBits(fromBits(c[at]) + a * ar + d * br)
+                    c[at + 1] = floatBits(fromBits(c[at + 1]) + a * ag + d * bg)
+                    c[at + 2] = floatBits(fromBits(c[at + 2]) + a * ab + d * bb)
+                }
+            }
+        } else {
+            for x in 0..w {
+                du = f64(x) + 0.5 - 0.5 * f64(w)
+                k = lens - b.over * k2 * du * du
+                u = (du * k + b.dx + 0.5 * f64(w)) * sx - 0.5
+                v = (dv * k + b.dy + 0.5 * f64(h)) * sy - 0.5
+                if u < 0.0 { u = 0.0 }
+                if u > right { u = right }
+                if v < 0.0 { v = 0.0 }
+                if v > bottom { v = bottom }
+                i = u64(u)
+                j = u64(v)
+                f = u - f64(i)
+                g = v - f64(j)
+                near = 0
+                if i + 1 < hw { near = 1 }
+                next = 0
+                if j + 1 < hh { next = hw }
+                at = HEAD + j * hw + i
+                a = (fromBits(s[at]) * (1.0 - f) + fromBits(s[at + near]) * f) * (1.0 - g) + (fromBits(s[at + next]) * (1.0 - f) + fromBits(s[at + next + near]) * f) * g
+                at = second + j * hw + i
+                d = (fromBits(s[at]) * (1.0 - f) + fromBits(s[at + near]) * f) * (1.0 - g) + (fromBits(s[at + next]) * (1.0 - f) + fromBits(s[at + next + near]) * f) * g
+                if a + d > 0.0 {
+                    at = row + x * 3
+                    c[at] = floatBits(fromBits(c[at]) + a * ar + d * br)
+                    c[at + 1] = floatBits(fromBits(c[at + 1]) + a * ag + d * bg)
+                    c[at + 2] = floatBits(fromBits(c[at + 2]) + a * ab + d * bb)
+                }
+            }
+        }
+    }
+}
+
+// The analytic diffraction core of one small source, k times.
+fn glint(mut c: u64[], s: u64[], p: u64[], b: gradelook.Bend, k: f64, t: u64[]) {
+    w = c[0]
+    h = c[1]
+    stretch = stretchOf(p)
+    stock = fromBits(p[gradelook.STOCK])
+    unitScale = fromBits(s[SCALE])
+    cx = fromBits(s[CENTER_X])
+    cy = fromBits(s[CENTER_Y])
+    stellar = s[STELLAR] == 1
+    k2 = turn(c, b)
+    lineFall = 0.015 - stock * 0.003
+    for y in 0..h {
+        dv = f64(y) + 0.5 - 0.5 * f64(h)
+        lens = b.over * (1.0 - k2 * dv * dv)
+        row = 8 + y * w * 3
+        for x in 0..w {
+            du = f64(x) + 0.5 - 0.5 * f64(w)
+            e = lens - b.over * k2 * du * du
+            px = du * e + b.dx
+            py = dv * e + b.dy
+            dx = (px - cx) * unitScale
+            dy = (py - cy) * unitScale
+            r = sqrt(dx * dx + dy * dy)
+            a = 132.0 / (1.0 + 0.044 * r * r) * fall(t, r * 0.017)
+            z = 0.48 * fall(t, 0.013 * r)
+            red = a + z
+            green = a * 0.67 + z * 0.41
+            blue = a * 0.34 + z * 0.16
+            wide = 1.26 + 0.003 * r
+            edge = 1.0
+            if stellar { edge = wide / sqrt(wide * wide + 0.000256 * r * r) }
+            z = fall(t, r * lineFall)
+            if z > 0.0 {
+                q = edge / wide
+                q = q * q
+                lr = 0.0
+                lg = 0.0
+                lb = 0.0
+                near = edge / (0.83 + 0.0014 * r)
+                for i in 0..3 {
+                    n = dy * AX - dx * AY
+                    if i == 1 { n = dy * BX - dx * BY }
+                    if i == 2 { n = dy * CX - dx * CY }
+                    m = n * n * q
+                    lr = lr + 1.0 / (1.0 + m * 0.81)
+                    lg = lg + 1.0 / (1.0 + m)
+                    lb = lb + 1.0 / (1.0 + m * 1.26000625)
+                    if stock > 0.0 {
+                        n = num.abs(n)
+                        m = (n - r * 0.0159) * near
+                        if m * m < 60.0 { lr = lr + stock * 0.27 * fall(t, m * m) }
+                        m = (n - r * 0.0137) * near
+                        if m * m < 60.0 { lg = lg + stock * 0.27 * fall(t, m * m) }
+                        m = (n - r * 0.0118) * near
+                        if m * m < 60.0 { lb = lb + stock * 0.27 * fall(t, m * m) }
+                    }
+                }
+                z = z * edge * 4.4
+                red = red + z * lr
+                green = green + z * 0.71 * lg
+                blue = blue + z * 0.48 * lb
+            }
+            if stretch > 0.0 || stock > 0.0 {
+                wide = 1.0 + 0.0019 * r
+                far = num.abs(dx)
+                cylinder = 1.0
+                if stellar { cylinder = wide / sqrt(wide * wide + 0.003025 * dx * dx) }
+                long = stretch * cylinder
+                if stock > 0.0 {
+                    z = stock * long * fall(t, far * 0.0038)
+                    q = cylinder / wide
+                    n = (dy - 0.0026 * dx) * q
+                    red = red + z * 0.43 / (1.0 + n * n)
+                    n = dy * q
+                    green = green + z * 0.67 / (1.0 + n * n)
+                    n = (dy + 0.0026 * dx) * q
+                    blue = blue + z * 0.95 / (1.0 + n * n)
+                    z = stock * 0.21 * fall(t, r * 0.0087)
+                    red = red + z
+                    green = green + z * 0.4
+                    blue = blue + z * 0.09
+                }
+                n = dy * cylinder / (1.3 + 0.002 * r)
+                z = long * 0.56 * fall(t, far * 0.0056) / (1.0 + n * n)
+                red = red + z
+                green = green + z * 0.51
+                blue = blue + z * 0.25
+            }
+            if stock < 1.0 {
+                q = unitScale * unitScale
+                gx = px + 0.72 * cx
+                gy = py + 0.72 * cy
+                m = (gx * gx + gy * gy) * q / 900.0
+                if m < 60.0 {
+                    z = (1.0 - stock) * fall(t, m)
+                    red = red + z * 0.028
+                    green = green + z * 0.058
+                    blue = blue + z * 0.052
+                }
+                gx = px + 1.36 * cx
+                gy = py + 1.36 * cy
+                m = (gx * gx + gy * gy) * q / 3364.0
+                if m < 60.0 {
+                    z = (1.0 - stock) * fall(t, m)
+                    red = red + z * 0.014
+                    green = green + z * 0.004
+                    blue = blue + z * 0.002
+                }
+                gx = px - 0.38 * cx
+                gy = py - 0.38 * cy
+                m = (gx * gx + gy * gy) * q / 64.0
+                if m < 60.0 {
+                    z = (1.0 - stock) * fall(t, m)
+                    red = red + z * 0.028
+                    green = green + z * 0.008
+                    blue = blue + z * 0.004
+                }
+            }
+            at = row + x * 3
+            c[at] = floatBits(fromBits(c[at]) + red * k)
+            c[at + 1] = floatBits(fromBits(c[at + 1]) + green * k)
+            c[at + 2] = floatBits(fromBits(c[at + 2]) + blue * k)
+        }
+    }
+}
+
+// A warm veil over the frame, and six ghosts of the pupil through the middle.
+fn coating(mut c: u64[], s: u64[], b: gradelook.Bend, veil: f64, coat: f64, t: u64[]) {
+    w = c[0]
+    h = c[1]
+    k1080 = fromBits(s[SCALE])
+    cx = fromBits(s[CENTER_X]) * k1080
+    cy = fromBits(s[CENTER_Y]) * k1080
+    rms = fromBits(s[RMS])
+    flux = fromBits(s[FLUX])
+    gain = flux / (flux + 1.3)
+    k2 = turn(c, b)
+    if veil > 0.0 {
+        k = gain * veil * (0.53 + 0.47 * smooth(50.0, 15000.0, flux))
+        wide = 1.0 / (158.0 + 0.51 * rms)
+        for y in 0..h {
+            dv = f64(y) + 0.5 - 0.5 * f64(h)
+            lens = b.over * (1.0 - k2 * dv * dv)
+            for x in 0..w {
+                du = f64(x) + 0.5 - 0.5 * f64(w)
+                e = lens - b.over * k2 * du * du
+                px = (du * e + b.dx) * k1080 - cx
+                py = (dv * e + b.dy) * k1080 - cy
+                r = sqrt(px * px + py * py)
+                z = k * (0.88 * fall(t, r * wide) + 0.2 * fall(t, r * 0.0017064846416382253))
+                at = 8 + (y * w + x) * 3
+                c[at] = floatBits(fromBits(c[at]) + z)
+                c[at + 1] = floatBits(fromBits(c[at + 1]) + z * 0.49)
+                c[at + 2] = floatBits(fromBits(c[at + 2]) + z * 0.19)
+            }
+        }
+    }
+    if coat > 0.0 {
+        compact = 1.0 / (1.0 + 0.014 * rms)
+        k = gain * coat * (0.52 + 0.92 * compact)
+        a = 0.16 * rms
+        q = 0.09 + 0.23 * (1.0 - compact)
+        pupil(mut c, s, b, -0.78, 34.0 + a, q, k * 0.043, k * 0.51, k * 0.69, t)
+        pupil(mut c, s, b, -0.86, 51.0 + a, q + 0.12, k * 0.081, k * 0.14, k * 0.53, t)
+        pupil(mut c, s, b, -1.51, 92.0 + a, q + 0.39, k * 0.45, k * 0.15, k * 0.036, t)
+        pupil(mut c, s, b, -0.27, 16.0 + 0.52 * a, q + 0.17, k * 0.61, k * 0.071, k * 0.025, t)
+        pupil(mut c, s, b, 0.39, 7.0 + 0.26 * a, q + 0.16, k * 0.94, k * 0.52, k * 0.16, t)
+        pupil(mut c, s, b, -2.01, 28.0 + a, q + 0.16, k * 0.09, k * 0.35, k * 0.21, t)
+    }
+}
+
+// One ghost at `along` times the centroid. It touches only its own rectangle.
+fn pupil(mut c: u64[], s: u64[], b: gradelook.Bend, along: f64, radius: f64, soft: f64, red: f64, green: f64, blue: f64, t: u64[]) {
+    w = c[0]
+    h = c[1]
+    k1080 = fromBits(s[SCALE])
+    cx = fromBits(s[CENTER_X]) * k1080
+    cy = fromBits(s[CENTER_Y]) * k1080
+    long = num.max(1.0, sqrt(cx * cx + cy * cy))
+    ax = cx / long
+    ay = cy / long
+    // The pupil sits a fifth of its radius off its place along the axis.
+    gx = (cx * along + 0.21 * radius * ax) / k1080 - b.dx
+    gy = (cy * along + 0.21 * radius * ay) / k1080 - b.dy
+    outer = 1.1 + soft
+    reach = outer * radius / k1080 + 1.0
+    // The lens moves a point outward by less than 1 / (its least factor).
+    low = 1.0 / b.over
+    high = low
+    if b.k1 > 0.0 { high = 1.0 / (b.over * (1.0 - b.k1)) }
+    if b.k1 < 0.0 { low = 1.0 / (b.over * (1.0 - b.k1)) }
+    halfW = 0.5 * f64(w)
+    halfH = 0.5 * f64(h)
+    x0 = u64(num.clamp(num.min((gx - reach) * low, (gx - reach) * high) + halfW, 0.0, f64(w)))
+    x1 = u64(num.clamp(num.max((gx + reach) * low, (gx + reach) * high) + halfW + 1.0, 0.0, f64(w)))
+    y0 = u64(num.clamp(num.min((gy - reach) * low, (gy - reach) * high) + halfH, 0.0, f64(h)))
+    y1 = u64(num.clamp(num.max((gy + reach) * low, (gy + reach) * high) + halfH + 1.0, 0.0, f64(h)))
+    k2 = turn(c, b)
+    size = 1.0 / radius
+    fuzz = 1.0 / soft
+    rim = 1.0 / (outer - 0.73)
+    cover = 1.0 / (0.36 + soft)
+    for y in y0..y1 {
+        dv = f64(y) + 0.5 - halfH
+        lens = b.over * (1.0 - k2 * dv * dv)
+        for x in x0..x1 {
+            du = f64(x) + 0.5 - halfW
+            e = lens - b.over * k2 * du * du
+            qx = ((du * e + b.dx) * k1080 - along * cx) * size
+            qy = ((dv * e + b.dy) * k1080 - along * cy) * size
+            ox = qx - 0.21 * ax
+            oy = qy - 0.21 * ay
+            far = ox * ox + oy * oy
+            if far < outer * outer {
+                n = 0.09 * (qx * ax + qy * ay)
+                qx = qx + ax * n
+                qy = qy + ay * n
+                r = sqrt(qx * qx + qy * qy)
+                z = (r - 0.64) * cover
+                if z < 0.0 { z = 0.0 }
+                if z > 1.0 { z = 1.0 }
+                a = (1.0 - z * z * (3.0 - 2.0 * z)) * (0.44 + 0.18 * r)
+                z = (r - 0.92) * fuzz
+                a = a + 0.36 * fall(t, z * z)
+                z = (sqrt(far) - 0.73) * rim
+                if z < 0.0 { z = 0.0 }
+                if z > 1.0 { z = 1.0 }
+                a = a * (1.0 - z * z * (3.0 - 2.0 * z))
+                at = 8 + (y * w + x) * 3
+                c[at] = floatBits(fromBits(c[at]) + a * red)
+                c[at + 1] = floatBits(fromBits(c[at + 1]) + a * green)
+                c[at + 2] = floatBits(fromBits(c[at + 2]) + a * blue)
+            }
+        }
+    }
+}

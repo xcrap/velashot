@@ -1,0 +1,765 @@
+// Light that spreads in a lens and in film: highlight glow by two Gaussians or
+// by a pyramid of blurs, and a lens whose scattered light is energy that left
+// the picture. Ports src/linux/bloom.c, bloom.h and the glow parts of
+// src/linux/negative.c and src/linux/optics.h.
+//
+// `glow` returns a small canvas of added light at a half or a quarter of the
+// size, and `add` puts it on the picture. `veil` works in place.
+import color
+import grade
+import gradelook
+import num
+
+struct Knee {
+    threshold: f64
+    width: f64
+}
+
+// Where bloom starts. Up to 1 the threshold is an sRGB value with a wide knee.
+// On a linear plate a number above 1 is linear light, and starts past its knee.
+fn bloomKnee(raw: f64, linear: bool) -> Knee {
+    if linear && raw > 1.0 {
+        k = num.max(0.0001, raw * 0.08)
+        return Knee(raw + k, k)
+    }
+    t = color.decode(num.clamp01(raw))
+    return Knee(t, num.max(0.0001, t * 0.5))
+}
+
+// Where halation starts when it has its own threshold.
+fn halationKnee(raw: f64, linear: bool) -> Knee {
+    if !linear {
+        t = color.decode(num.clamp01(raw))
+        return Knee(num.max(t, 1.0e-6), num.max(t * 0.5, 0.0001))
+    }
+    v = num.clamp(raw, 0.0, 65504.0)
+    base = v
+    if v <= 1.0 { base = color.decode(v) }
+    u = num.clamp01((v - 0.65) / 0.6)
+    t = u * u * (3.0 - 2.0 * u)
+    k = num.max(base * (0.5 - 0.42 * t), 0.0001)
+    return Knee(num.max(base + k * t, 1.0e-6), k)
+}
+
+// ---- The pyramid ----
+//
+// Light in rgb and the response of the red layer in a fourth channel, so that a
+// lens that stretches highlights does not stretch the stain in the film.
+
+fn depthOf(sigma: f64) -> f64 {
+    return num.clamp(num.log2(num.max(2.0, sigma)), 1.0, 6.0)
+}
+
+// Highlights at half size. Every texel takes four pixels.
+fn extract(src: u64[], from: u64, w: u64, h: u64, mut out: u64[], bloom: Knee, own: bool, red: Knee, linear: bool) {
+    hw = (w + 1) / 2
+    hh = (h + 1) / 2
+    floor = bloom.threshold - bloom.width
+    if own && red.threshold - red.width < floor { floor = red.threshold - red.width }
+    if floor < 0.0 { floor = 0.0 }
+    k = 0.25 / bloom.width
+    q = 0.25 / red.width
+    for y in 0..hh {
+        for x in 0..hw {
+            r = 0.0
+            g = 0.0
+            b = 0.0
+            a = 0.0
+            for t in 0..4 {
+                i = x * 2 + (t & 1)
+                if i >= w { i = w - 1 }
+                j = y * 2 + t / 2
+                if j >= h { j = h - 1 }
+                at = from + (j * w + i) * 3
+                cr = fromBits(src[at])
+                cg = fromBits(src[at + 1])
+                cb = fromBits(src[at + 2])
+                m = cr
+                if cg > m { m = cg }
+                if cb > m { m = cb }
+                if m > floor {
+                    lift = 0.25 / num.max(m, 0.00001)
+                    if !linear { lift = lift * (1.0 + 2.0 * m * m) }
+                    e = shoulder(m, bloom, k) * lift
+                    r = r + cr * e
+                    g = g + cg * e
+                    b = b + cb * e
+                    if own { a = a + (cr * 0.65 + cg * 0.27 + cb * 0.08) * shoulder(m, red, q) * lift }
+                }
+            }
+            if !own { a = r * 0.65 + g * 0.27 + b * 0.08 }
+            at = (y * hw + x) * 4
+            out[at] = floatBits(r)
+            out[at + 1] = floatBits(g)
+            out[at + 2] = floatBits(b)
+            out[at + 3] = floatBits(a)
+        }
+    }
+}
+
+fn shoulder(m: f64, k: Knee, inverse: f64) -> f64 {
+    soft = m - k.threshold + k.width
+    if soft <= 0.0 { return 0.0 }
+    if soft >= 2.0 * k.width { return m - k.threshold }
+    return soft * soft * inverse
+}
+
+// Add `k` times the four channels at x, y between texels.
+fn tap(mut sum: u64[], p: u64[], from: u64, w: u64, h: u64, x: f64, y: f64, k: f64) {
+    px = num.clamp(x, 0.0, f64(w - 1))
+    py = num.clamp(y, 0.0, f64(h - 1))
+    i = u64(px)
+    j = u64(py)
+    fx = px - f64(i)
+    fy = py - f64(j)
+    right = 0
+    if i + 1 < w { right = 4 }
+    below = 0
+    if j + 1 < h { below = w * 4 }
+    at = from + (j * w + i) * 4
+    a = (1.0 - fx) * (1.0 - fy) * k
+    b = fx * (1.0 - fy) * k
+    c = (1.0 - fx) * fy * k
+    d = fx * fy * k
+    for n in 0..4 {
+        sum[n] = floatBits(fromBits(sum[n]) + fromBits(p[at + n]) * a + fromBits(p[at + right + n]) * b + fromBits(p[at + below + n]) * c + fromBits(p[at + below + right + n]) * d)
+    }
+}
+
+fn corners(mut sum: u64[], p: u64[], from: u64, w: u64, h: u64, x: f64, y: f64, d: f64, k: f64) {
+    tap(mut sum, p, from, w, h, x - d, y - d, k)
+    tap(mut sum, p, from, w, h, x + d, y - d, k)
+    tap(mut sum, p, from, w, h, x - d, y + d, k)
+    tap(mut sum, p, from, w, h, x + d, y + d, k)
+}
+
+// Halve one level into the next. The levels lie in one buffer.
+fn reduce(mut p: u64[], from: u64, w: u64, h: u64, to: u64, dw: u64, dh: u64) {
+    sum = array(4)
+    even = w == dw * 2 && h == dh * 2
+    for j in 0..dh {
+        inner = even && j > 0 && j + 1 < dh
+        for i in 0..dw {
+            at = to + (j * dw + i) * 4
+            if inner && i > 0 && i + 1 < dw {
+                // Two pixels to the left and above, then a 4 x 4 block.
+                a = from + ((j * 2 - 1) * w + i * 2 - 1) * 4
+                b = a + w * 4
+                c = b + w * 4
+                d = c + w * 4
+                for n in 0..4 {
+                    ring = fromBits(p[a + n]) + fromBits(p[a + n + 4]) + fromBits(p[a + n + 8]) + fromBits(p[a + n + 12])
+                    ring = ring + fromBits(p[d + n]) + fromBits(p[d + n + 4]) + fromBits(p[d + n + 8]) + fromBits(p[d + n + 12])
+                    ring = ring + fromBits(p[b + n]) + fromBits(p[b + n + 12]) + fromBits(p[c + n]) + fromBits(p[c + n + 12])
+                    mid = fromBits(p[b + n + 4]) + fromBits(p[b + n + 8]) + fromBits(p[c + n + 4]) + fromBits(p[c + n + 8])
+                    p[at + n] = floatBits((ring + mid * 5.0) * 0.03125)
+                }
+            } else {
+                x = (f64(i) + 0.5) * f64(w) / f64(dw) - 0.5
+                y = (f64(j) + 0.5) * f64(h) / f64(dh) - 0.5
+                for n in 0..4 { sum[n] = 0 }
+                tap(mut sum, p, from, w, h, x, y, 0.5)
+                corners(mut sum, p, from, w, h, x, y, 1.0, 0.125)
+                for n in 0..4 { p[at + n] = sum[n] }
+            }
+        }
+    }
+}
+
+const PAD = 10
+
+// The horizontal wings of an anamorphic lens over one row of the larger level.
+fn wings(p: u64[], from: u64, w: u64, h: u64, y: f64, dw: u64, stretch: f64, mut line: u64[], mut out: u64[]) {
+    py = num.clamp(y, 0.0, f64(h - 1))
+    j = u64(py)
+    f = py - f64(j)
+    a = from + j * w * 4
+    b = a
+    if j + 1 < h { b = a + w * 4 }
+    for i in 0..w + 2 * PAD {
+        k = 0
+        if i > PAD { k = i - PAD }
+        if k >= w { k = w - 1 }
+        for n in 0..3 { line[i * 3 + n] = floatBits(fromBits(p[a + k * 4 + n]) * (1.0 - f) + fromBits(p[b + k * 4 + n]) * f) }
+    }
+    ratio = f64(w) / f64(dw)
+    for i in 0..dw {
+        x = (f64(i) + 0.5) * ratio - 0.5 + 10.0
+        r = 0.0
+        g = 0.0
+        b2 = 0.0
+        for t in 1..5 {
+            d = f64(t) * (0.65 + 0.25 * stretch)
+            k = f64(5 - t) * 0.05
+            u = x + d
+            s = u64(u)
+            f2 = (u - f64(s)) * k
+            e = k - f2
+            r = r + fromBits(line[s * 3]) * e + fromBits(line[s * 3 + 3]) * f2
+            g = g + fromBits(line[s * 3 + 1]) * e + fromBits(line[s * 3 + 4]) * f2
+            b2 = b2 + fromBits(line[s * 3 + 2]) * e + fromBits(line[s * 3 + 5]) * f2
+            u = x - d
+            s = u64(u)
+            f2 = (u - f64(s)) * k
+            e = k - f2
+            r = r + fromBits(line[s * 3]) * e + fromBits(line[s * 3 + 3]) * f2
+            g = g + fromBits(line[s * 3 + 1]) * e + fromBits(line[s * 3 + 4]) * f2
+            b2 = b2 + fromBits(line[s * 3 + 2]) * e + fromBits(line[s * 3 + 5]) * f2
+        }
+        out[i * 4] = floatBits(r)
+        out[i * 4 + 1] = floatBits(g)
+        out[i * 4 + 2] = floatBits(b2)
+    }
+}
+
+// Blur a level into the larger one before it, by `light` for rgb and by `red`
+// for the fourth channel.
+fn expand(mut p: u64[], from: u64, w: u64, h: u64, to: u64, dw: u64, dh: u64, light: f64, red: f64, stretch: f64) {
+    sum = array(4)
+    line = array((w + 2 * PAD) * 3)
+    wing = array(dw * 4)
+    share = 0.0
+    if stretch > 0.0 { share = stretch / (stretch + 2.0) }
+    even = dw == w * 2 && dh == h * 2 && w >= 5 && h >= 5
+    for j in 0..dh {
+        y = (f64(j) + 0.5) * f64(h) / f64(dh) - 0.5
+        if share > 0.0 { wings(p, from, w, h, y, dw, stretch, mut line, mut wing) }
+        inner = even && j >= 4 && j + 4 < dh
+        row = to + j * dw * 4
+        for i in 0..dw {
+            at = row + i * 4
+            if inner && i >= 4 && i + 4 < dw {
+                // Four rows of the eight taps, from the far side to the near one.
+                s = 4
+                if i & 1 == 1 { s = 0 - 4 }
+                down = w * 4
+                if j & 1 == 1 { down = 0 - w * 4 }
+                c = from + (j / 2 * w + i / 2) * 4
+                b = c - down
+                a = b - down
+                d = c + down
+                for n in 0..4 {
+                    v = fromBits(p[a + n - s]) + fromBits(p[b + n - 2 * s]) + 3.0 * (fromBits(p[a + n]) + fromBits(p[c + n - 2 * s]))
+                    v = v + 24.0 * fromBits(p[b + n - s]) + 34.0 * (fromBits(p[b + n]) + fromBits(p[c + n - s])) + 38.0 * fromBits(p[c + n])
+                    v = v + 9.0 * (fromBits(p[b + n + s]) + fromBits(p[d + n - s])) + 17.0 * (fromBits(p[c + n + s]) + fromBits(p[d + n])) + 2.0 * fromBits(p[d + n + s])
+                    sum[n] = floatBits(v * 0.005208333333333333)
+                }
+            } else {
+                x = (f64(i) + 0.5) * f64(w) / f64(dw) - 0.5
+                for n in 0..4 { sum[n] = 0 }
+                k = 1.0 / 12.0
+                corners(mut sum, p, from, w, h, x, y, 0.5, 2.0 * k)
+                tap(mut sum, p, from, w, h, x - 1.0, y, k)
+                tap(mut sum, p, from, w, h, x + 1.0, y, k)
+                tap(mut sum, p, from, w, h, x, y - 1.0, k)
+                tap(mut sum, p, from, w, h, x, y + 1.0, k)
+            }
+            for n in 0..3 {
+                v = fromBits(sum[n])
+                v = v + (fromBits(wing[i * 4 + n]) - v) * share
+                old = fromBits(p[at + n])
+                p[at + n] = floatBits(old + (v - old) * light)
+            }
+            old = fromBits(p[at + 3])
+            p[at + 3] = floatBits(old + (fromBits(sum[3]) - old) * red)
+        }
+    }
+}
+
+// The half-size light and red response of a w x h picture of rgb triples that
+// starts at `from`. Four channels, with the smaller levels after it.
+fn pyramid(src: u64[], from: u64, w: u64, h: u64, p: u64[], linear: bool) -> u64[] {
+    sigma = fromBits(p[gradelook.SIGMA])
+    spread = fromBits(p[gradelook.HAL_SPREAD])
+    lightDepth = depthOf(sigma)
+    redDepth = lightDepth
+    if spread > 0.0 { redDepth = depthOf(sigma * (1.0 + 3.0 * spread)) }
+    depth = num.max(lightDepth, redDepth)
+    stretch = num.clamp(fromBits(p[gradelook.PYRAMID]) - 1.0, 0.0, 6.0)
+    // Width, height and first word of every level.
+    level = array(24)
+    level[0] = (w + 1) / 2
+    level[1] = (h + 1) / 2
+    total = level[0] * level[1] * 4
+    top = 0
+    for i in 1..8 {
+        a = level[i * 3 - 3]
+        b = level[i * 3 - 2]
+        if top + 1 == i && f64(top) < depth && (a > 1 || b > 1) {
+            level[i * 3] = (a + 1) / 2
+            level[i * 3 + 1] = (b + 1) / 2
+            level[i * 3 + 2] = total
+            total = total + level[i * 3] * level[i * 3 + 1] * 4
+            top = i
+        }
+    }
+    out = array(total)
+    raw = fromBits(p[gradelook.HAL_THRESHOLD])
+    extract(src, from, w, h, mut out, bloomKnee(fromBits(p[gradelook.THRESHOLD]), linear), raw > 0.0, halationKnee(raw, linear), linear)
+    for i in 0..top {
+        n = i * 3
+        reduce(mut out, level[n + 2], level[n], level[n + 1], level[n + 5], level[n + 3], level[n + 4])
+    }
+    keep = 0.94 + 0.035 * spread
+    for k in 0..top {
+        i = top - 1 - k
+        n = i * 3
+        light = num.clamp01(lightDepth - f64(i)) * 0.71
+        red = num.clamp01(redDepth - f64(i)) * keep
+        expand(mut out, level[n + 5], level[n + 3], level[n + 4], level[n + 2], level[n], level[n + 1], light, red, stretch)
+    }
+    return move out
+}
+
+// ---- Two Gaussians ----
+
+// Highlights at a quarter of the size into rgb triples of `out`, from word 8.
+// The red response goes to `stain` when it has its own threshold.
+fn quarter(src: u64[], from: u64, w: u64, h: u64, mut out: u64[], mut stain: u64[], bloom: Knee, own: bool, red: Knee, linear: bool) {
+    qw = out[0]
+    qh = out[1]
+    k = 1.0 / (4.0 * bloom.width + 0.00001)
+    q = 1.0 / (4.0 * red.width + 0.00001)
+    floor = bloom.threshold - bloom.width
+    if own && red.threshold - red.width < floor { floor = red.threshold - red.width }
+    if floor < 0.0 { floor = 0.0 }
+    // A linear plate averages 2 x 2 pixels before the threshold, against sparkle.
+    cells = 4
+    share = 0.0625
+    if linear {
+        cells = 2
+        share = 0.25
+    }
+    for y in 0..qh {
+        for x in 0..qw {
+            r = 0.0
+            g = 0.0
+            b = 0.0
+            a = 0.0
+            for t in 0..cells * cells {
+                cr = 0.0
+                cg = 0.0
+                cb = 0.0
+                if linear {
+                    i = x * 4 + (t & 1) * 2
+                    j = y * 4 + (t & 2)
+                    for n in 0..4 {
+                        px = i + (n & 1)
+                        if px >= w { px = w - 1 }
+                        py = j + n / 2
+                        if py >= h { py = h - 1 }
+                        at = from + (py * w + px) * 3
+                        cr = cr + fromBits(src[at]) * 0.25
+                        cg = cg + fromBits(src[at + 1]) * 0.25
+                        cb = cb + fromBits(src[at + 2]) * 0.25
+                    }
+                } else {
+                    i = x * 4 + (t & 3)
+                    j = y * 4 + t / 4
+                    if i < w && j < h {
+                        at = from + (j * w + i) * 3
+                        cr = fromBits(src[at])
+                        cg = fromBits(src[at + 1])
+                        cb = fromBits(src[at + 2])
+                    }
+                }
+                m = cr
+                if cg > m { m = cg }
+                if cb > m { m = cb }
+                if m > floor {
+                    e = grown(m, bloom, k) * share / num.max(m, 0.00001)
+                    r = r + cr * e
+                    g = g + cg * e
+                    b = b + cb * e
+                    if own { a = a + (cr * 0.55 + cg * 0.35 + cb * 0.1) * grown(m, red, q) * share / num.max(m, 0.00001) }
+                }
+            }
+            at = 8 + (y * qw + x) * 3
+            out[at] = floatBits(r)
+            out[at + 1] = floatBits(g)
+            out[at + 2] = floatBits(b)
+            if own { stain[y * qw + x] = floatBits(a) }
+        }
+    }
+}
+
+fn grown(m: f64, k: Knee, inverse: f64) -> f64 {
+    soft = m - k.threshold + k.width
+    if soft <= 0.0 { return 0.0 }
+    if soft > 2.0 * k.width { soft = 2.0 * k.width }
+    a = soft * soft * inverse
+    b = m - k.threshold
+    if b > a { return b }
+    return a
+}
+
+// Blur the triples of a canvas.
+fn soften(mut c: u64[], sigma: f64) {
+    plane = array(c.len - 8)
+    for i in 0..plane.len { plane[i] = c[i + 8] }
+    grade.blur(mut plane, c[0], c[1], sigma)
+    for i in 0..plane.len { c[i + 8] = plane[i] }
+}
+
+fn gaussians(src: u64[], from: u64, w: u64, h: u64, p: u64[], linear: bool) -> u64[] {
+    out = array(8 + (w + 3) / 4 * ((h + 3) / 4) * 3)
+    out[0] = (w + 3) / 4
+    out[1] = (h + 3) / 4
+    count = out[0] * out[1]
+    raw = fromBits(p[gradelook.HAL_THRESHOLD])
+    own = raw > 0.0
+    room = 1
+    if own { room = count }
+    stain = array(room)
+    quarter(src, from, w, h, mut out, mut stain, bloomKnee(fromBits(p[gradelook.THRESHOLD]), linear), own, halationKnee(raw, linear), linear)
+    bloom = fromBits(p[gradelook.BLOOM])
+    red = fromBits(p[gradelook.HALATION])
+    sigma = num.clamp(fromBits(p[gradelook.SIGMA]) * 0.25, 0.8, 64.0)
+    soften(mut out, sigma)
+    // The tail blurs the core again. Its share of the bloom and the stain in the
+    // film share one plane.
+    tail = array(out.len)
+    tail[0] = out[0]
+    tail[1] = out[1]
+    if own {
+        for i in 0..count {
+            tail[8 + i * 3] = floatBits(fromBits(stain[i]) * red)
+            tail[9 + i * 3] = floatBits(fromBits(stain[i]) * red * 0.26)
+            tail[10 + i * 3] = floatBits(fromBits(stain[i]) * red * 0.08)
+        }
+        soften(mut tail, sigma)
+    }
+    for i in 0..count {
+        at = 8 + i * 3
+        r = fromBits(out[at])
+        g = fromBits(out[at + 1])
+        b = fromBits(out[at + 2])
+        s = 0.0
+        if !own { s = (r * 0.55 + g * 0.35 + b * 0.1) * red }
+        tail[at] = floatBits(fromBits(tail[at]) + r * 0.45 * bloom + s)
+        tail[at + 1] = floatBits(fromBits(tail[at + 1]) + g * 0.45 * bloom + s * 0.26)
+        tail[at + 2] = floatBits(fromBits(tail[at + 2]) + b * 0.45 * bloom + s * 0.08)
+    }
+    wide = sigma * 1.7320508
+    spread = fromBits(p[gradelook.HAL_SPREAD])
+    if spread > 0.0 { wide = num.min(wide * (1.0 + spread), 128.0) }
+    soften(mut tail, wide)
+    for i in 8..out.len { out[i] = floatBits(fromBits(tail[i]) + fromBits(out[i]) * 0.55 * bloom) }
+    return move out
+}
+
+// ---- Both ----
+
+// How many pixels one texel of `glow` covers.
+fn scale(p: u64[]) -> u64 {
+    if fromBits(p[gradelook.PYRAMID]) >= 1.0 { return 2 }
+    return 4
+}
+
+// The bloom and halation of a w x h picture of rgb triples from word `from`, as
+// a small canvas of light to add. `linear` is true for a scene-linear plate.
+fn glow(src: u64[], from: u64, w: u64, h: u64, p: u64[], linear: bool) -> u64[] {
+    if scale(p) == 4 { return gaussians(src, from, w, h, p, linear) }
+    light = pyramid(src, from, w, h, p, linear)
+    out = array(8 + (w + 1) / 2 * ((h + 1) / 2) * 3)
+    out[0] = (w + 1) / 2
+    out[1] = (h + 1) / 2
+    bloom = fromBits(p[gradelook.BLOOM])
+    red = fromBits(p[gradelook.HALATION])
+    g = 0.095
+    b = 0.035
+    stock = 0.0
+    if linear {
+        // A print stock is redder, and takes its stain from the red record.
+        stock = fromBits(p[gradelook.STOCK])
+        g = num.mix(0.095, 0.025, stock)
+        b = num.mix(0.035, 0.009, stock)
+        spread = fromBits(p[gradelook.HAL_SPREAD])
+        g = num.mix(g, 0.14, spread * 0.55)
+        b = num.mix(b, 0.028, spread * 0.55)
+        if fromBits(p[gradelook.HAL_THRESHOLD]) > 0.0 { stock = 0.0 }
+    }
+    for i in 0..out[0] * out[1] {
+        x = fromBits(light[i * 4])
+        a = fromBits(light[i * 4 + 3])
+        a = (a + (x - a) * 0.7 * stock) * red
+        out[8 + i * 3] = floatBits(x * bloom + a)
+        out[9 + i * 3] = floatBits(fromBits(light[i * 4 + 1]) * bloom + a * g)
+        out[10 + i * 3] = floatBits(fromBits(light[i * 4 + 2]) * bloom + a * b)
+    }
+    return move out
+}
+
+// Add small light to a canvas between its texels.
+fn add(mut c: u64[], light: u64[], step: u64) {
+    w = c[0]
+    lw = light[0]
+    lh = light[1]
+    line = array((lw + 1) * 3)
+    for y in 0..c[1] {
+        v = num.clamp((f64(y) + 0.5) / f64(step) - 0.5, 0.0, f64(lh - 1))
+        j = u64(v)
+        f = v - f64(j)
+        a = 8 + j * lw * 3
+        b = a
+        if j + 1 < lh { b = a + lw * 3 }
+        for i in 0..lw * 3 { line[i] = floatBits(fromBits(light[a + i]) * (1.0 - f) + fromBits(light[b + i]) * f) }
+        for i in 0..3 { line[lw * 3 + i] = line[lw * 3 - 3 + i] }
+        row = 8 + y * w * 3
+        scaleX = 1.0 / f64(step)
+        last = f64(lw - 1)
+        for x in 0..w {
+            u = (f64(x) + 0.5) * scaleX - 0.5
+            if u < 0.0 { u = 0.0 }
+            if u > last { u = last }
+            i = u64(u)
+            f2 = u - f64(i)
+            e = 1.0 - f2
+            at = row + x * 3
+            i = i * 3
+            c[at] = floatBits(fromBits(c[at]) + fromBits(line[i]) * e + fromBits(line[i + 3]) * f2)
+            c[at + 1] = floatBits(fromBits(c[at + 1]) + fromBits(line[i + 1]) * e + fromBits(line[i + 4]) * f2)
+            c[at + 2] = floatBits(fromBits(c[at + 2]) + fromBits(line[i + 2]) * e + fromBits(line[i + 5]) * f2)
+        }
+    }
+}
+
+// ---- Halving and doubling by a binomial of nine ----
+//
+// A window list holds the number of weights, then for every output the first
+// input and its weights. The border mirrors, so no light is lost.
+
+fn mirrored(i: i64, n: u64) -> u64 {
+    a = i
+    if a < 0 { a = -1 - a }
+    k = u64(a) % (2 * n)
+    if k < n { return k }
+    return 2 * n - 1 - k
+}
+
+fn binomial(k: u64) -> f64 {
+    if k == 0 || k == 8 { return 1.0 }
+    if k == 1 || k == 7 { return 8.0 }
+    if k == 2 || k == 6 { return 28.0 }
+    if k == 3 || k == 5 { return 56.0 }
+    if k == 4 { return 70.0 }
+    return 0.0
+}
+
+fn put(mut t: u64[], j: u64, i: u64, x: f64) {
+    at = 1 + j * (t[0] + 1)
+    k = at + 1 + i - t[at]
+    t[k] = floatBits(fromBits(t[k]) + x)
+}
+
+fn begin(count: u64, taps: u64, n: u64) -> u64[] {
+    k = taps
+    if n < k { k = n }
+    t = array(1 + count * (k + 1))
+    t[0] = k
+    return move t
+}
+
+fn start(mut t: u64[], j: u64, first: i64, n: u64) {
+    at = 1 + j * (t[0] + 1)
+    s = first
+    if s > i64(n) - i64(t[0]) { s = i64(n) - i64(t[0]) }
+    if s < 0 { s = i64(0) }
+    t[at] = u64(s)
+}
+
+// From n samples to half as many.
+fn halving(n: u64) -> u64[] {
+    m = (n + 1) / 2
+    t = begin(m, 11, n)
+    for j in 0..m {
+        first = i64(j) * 2 - 5
+        start(mut t, j, first, n)
+        for i in 0..11 {
+            // Three neighbors of the nine. Past either end they weigh nothing.
+            a = binomial(i)
+            b = 0.0
+            c = 0.0
+            if i > 0 { b = binomial(i - 1) }
+            if i > 1 { c = binomial(i - 2) }
+            x = (b + c) / 512.0
+            if n % 2 == 1 { x = (a * f64(j) + b * f64(m) + c * f64(m - 1 - j)) / (256.0 * f64(n)) }
+            if x > 0.0 { put(mut t, j, mirrored(first + i64(i), n), x) }
+        }
+    }
+    return move t
+}
+
+// Back from half as many to n samples.
+fn doubling(n: u64) -> u64[] {
+    m = (n + 1) / 2
+    t = begin(n, 6, m)
+    for j in 0..n {
+        start(mut t, j, i64(j / 2) - 2, m)
+        for i in 0..9 {
+            q = mirrored(i64(j) - 4 + i64(i), n)
+            x = binomial(i) / 256.0
+            if n % 2 == 0 || q % 2 == 0 { put(mut t, j, q / 2, x) } else {
+                f = f64(q / 2 + 1) / f64(m)
+                put(mut t, j, q / 2, x * (1.0 - f))
+                put(mut t, j, q / 2 + 1, x * f)
+            }
+        }
+    }
+    return move t
+}
+
+// Resample `h` rows of `n` channels, and mix the result over what is there.
+fn across(src: u64[], from: u64, w: u64, mut out: u64[], to: u64, dw: u64, h: u64, n: u64, t: u64[], share: f64) {
+    taps = t[0]
+    for y in 0..h {
+        for q in 0..n {
+            a = from + y * w * n + q
+            b = to + y * dw * n + q
+            e = 1
+            for j in 0..dw {
+                s = a + t[e] * n
+                v = 0.0
+                for k in e + 1..e + 1 + taps {
+                    v = v + fromBits(t[k]) * fromBits(src[s])
+                    s = s + n
+                }
+                old = fromBits(out[b])
+                out[b] = floatBits(old + (v - old) * share)
+                b = b + n
+                e = e + taps + 1
+            }
+        }
+    }
+}
+
+// The same down the columns, for `dh` rows of `w` words.
+fn along(src: u64[], from: u64, w: u64, mut out: u64[], to: u64, dh: u64, t: u64[]) {
+    taps = t[0]
+    for j in 0..dh {
+        e = 1 + j * (taps + 1)
+        a = from + t[e] * w
+        b = to + j * w
+        for x in 0..w {
+            s = a + x
+            v = 0.0
+            for k in e + 1..e + 1 + taps {
+                v = v + fromBits(t[k]) * fromBits(src[s])
+                s = s + w
+            }
+            out[b + x] = floatBits(v)
+        }
+    }
+}
+
+// ---- The scene-linear lens ----
+
+// Scatter a share of the light by a Moffat point spread, with alpha 4 pixels at
+// 1080 lines. The sum of the light stays, unlike with an added glow.
+fn veil(mut c: u64[], fraction: f64, wing: f64, core: f64) {
+    w = c[0]
+    h = c[1]
+    if !(fraction > 0.0) || (w == 1 && h == 1) { return }
+    alpha = 4.0 * f64(h) / 1080.0
+    // Width, height and first word of the picture and nine halvings.
+    level = array(33)
+    level[0] = w
+    level[1] = h
+    mass = array(10)
+    sum = 0.0
+    count = 0
+    total = 0
+    for i in 0..9 {
+        a = level[i * 3]
+        b = level[i * 3 + 1]
+        if count == i && (a > 1 || b > 1) && !(core == 1.0 && i > 0) {
+            level[i * 3 + 3] = (a + 1) / 2
+            level[i * 3 + 4] = (b + 1) / 2
+            level[i * 3 + 5] = total
+            total = total + level[i * 3 + 3] * level[i * 3 + 4] * 3
+            v = 1.5 * f64((1 << (2 * (i + 1))) - 1)
+            q = alpha * alpha / (2.0 * v)
+            mass[i] = floatBits(num.pow(q, wing - 1.0) * num.exp(0.0 - q))
+            sum = sum + fromBits(mass[i])
+            count = i + 1
+        }
+    }
+    low = array(total)
+    side = array((w + 1) / 2 * h * 3)
+    for i in 0..count {
+        n = i * 3
+        half = halving(level[n])
+        if i == 0 { across(c, 8, w, mut side, 0, level[3], h, 3, half, 1.0) } else { across(low, level[n + 2], level[n], mut side, 0, level[n + 3], level[n + 1], 3, half, 1.0) }
+        rows = halving(level[n + 1])
+        along(side, 0, level[n + 3] * 3, mut low, level[n + 5], level[n + 4], rows)
+    }
+    for i in 0..count { mass[i] = floatBits(fromBits(mass[i]) * (1.0 - core) / sum) }
+    mass[0] = floatBits(fromBits(mass[0]) + core)
+    tail = fromBits(mass[count - 1])
+    for k in 0..count {
+        i = count - 1 - k
+        n = i * 3
+        rows = doubling(level[n + 1])
+        along(low, level[n + 5], level[n + 3] * 3, mut side, 0, level[n + 1], rows)
+        columns = doubling(level[n])
+        if i == 0 { across(side, 0, level[3], mut c, 8, w, h, 3, columns, fraction) } else {
+            both = tail + fromBits(mass[i - 1])
+            across(side, 0, level[n + 3], mut low, level[n + 2], level[n], level[n + 1], 3, columns, tail / both)
+            tail = both
+        }
+    }
+}
+
+// Like `add`, at the place where a bent frame reads its plate. `step` 1 takes
+// light at full size, which may be negative.
+fn addBent(mut c: u64[], light: u64[], step: u64, b: gradelook.Bend) {
+    if gradelook.straight(b) {
+        if step != 1 {
+            add(mut c, light, step)
+            return
+        }
+        for i in 8..c.len { c[i] = floatBits(fromBits(c[i]) + fromBits(light[i])) }
+        return
+    }
+    w = c[0]
+    h = c[1]
+    lw = light[0]
+    lh = light[1]
+    size = 1.0 / f64(step)
+    turn = b.k1 * 4.0 / (f64(w) * f64(w) + f64(h) * f64(h))
+    right = f64(lw - 1)
+    bottom = f64(lh - 1)
+    for y in 0..h {
+        dy = f64(y) + 0.5 - 0.5 * f64(h)
+        for x in 0..w {
+            dx = f64(x) + 0.5 - 0.5 * f64(w)
+            k = b.over * (1.0 - turn * (dx * dx + dy * dy))
+            u = (dx * k + b.dx + 0.5 * f64(w)) * size - 0.5
+            v = (dy * k + b.dy + 0.5 * f64(h)) * size - 0.5
+            along = 3
+            down = lw * 3
+            if u < 0.0 { u = 0.0 }
+            if v < 0.0 { v = 0.0 }
+            if u >= right {
+                u = right
+                along = 0
+            }
+            if v >= bottom {
+                v = bottom
+                down = 0
+            }
+            i = u64(u)
+            j = u64(v)
+            e11 = (u - f64(i)) * (v - f64(j))
+            e10 = u - f64(i) - e11
+            e01 = v - f64(j) - e11
+            e00 = 1.0 - (u - f64(i)) - e01
+            at = 8 + (j * lw + i) * 3
+            under = at + down
+            to = 8 + (y * w + x) * 3
+            c[to] = floatBits(fromBits(c[to]) + fromBits(light[at]) * e00 + fromBits(light[at + along]) * e10 + fromBits(light[under]) * e01 + fromBits(light[under + along]) * e11)
+            c[to + 1] = floatBits(fromBits(c[to + 1]) + fromBits(light[at + 1]) * e00 + fromBits(light[at + along + 1]) * e10 + fromBits(light[under + 1]) * e01 + fromBits(light[under + along + 1]) * e11)
+            c[to + 2] = floatBits(fromBits(c[to + 2]) + fromBits(light[at + 2]) * e00 + fromBits(light[at + along + 2]) * e10 + fromBits(light[under + 2]) * e01 + fromBits(light[under + along + 2]) * e11)
+        }
+    }
+}
