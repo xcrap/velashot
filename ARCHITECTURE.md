@@ -1,11 +1,11 @@
 # Velashot architecture
 
-Velashot is a Vela port of the core of [Bloodshot](https://github.com/anomalyco/bloodshot), a code-first film studio. A film is a pure function from a time in nanoseconds to a frame. All rendering runs on the CPU.
+Velashot is a Vela port of the core of [Bloodshot](https://github.com/anomalyco/bloodshot), a code-first film studio. A film is a pure function from a time in nanoseconds to a frame. Films render on the CPU by default. `--gpu` moves path tracing to Metal.
 
 ## Vela rules that shape the code
 
 - Records hold at most eight numbers, strings or Blobs. They cannot nest or hold buffers, so bulk data lives in flat `u64[]` arenas. Store doubles with `floatBits(x)` and read them with `fromBits(n)`.
-- There are no constants or globals. Use a function without parameters, such as `fn rate() -> u64`.
+- Name fixed numbers and text with `const` at the top of a file, and use `enum` with `match` for choices. There are no globals. Older packages use functions without parameters, such as `fn rate() -> u64`, and keep them.
 - Parameters are read-only, including numbers. Copy one to a local to change it.
 - A growable `vector` cannot be returned or put in a field. Build in a `vector`, copy to `array(n)`, then `return move data`.
 - A package is `packages/NAME/NAME.vel`. Import it by name and call `NAME.fn`. Import every package you use directly.
@@ -15,9 +15,23 @@ Velashot is a Vela port of the core of [Bloodshot](https://github.com/anomalyco/
 
 **Canvas** `u64[]`. Header of 8 words: 0 pixel width, 1 pixel height, 2 stage width in points (bits), 3 stage height in points (bits), 4–7 zero. Pixels start at word 8, three linear-light Rec.709 doubles (r, g, b) each, row by row from the top left. Values can exceed 1. Pixels per point is `width / stage width`.
 
-**Mesh** `u64[]`. Header of 8 words: 0 vertex count `n`, 1 triangle count `m`, 2–7 zero. Then `3n` position doubles, `3n` unit normal doubles and `3m` vertex indices.
+**Mesh** `u64[]`. Header of 8 words: 0 vertex count `n`, 1 triangle count `m`, 2 UV offset, 3 colour offset, 4 tangent offset, 5–7 zero. Then `3n` position doubles, `3n` unit normal doubles and `3m` vertex indices. Optional sections follow in any order: `2n` UV doubles, `3n` linear colour doubles and `4n` tangent doubles (xyz and a sign). An offset is an absolute word index, and zero means the mesh has no such section. Every reader must accept a mesh without them.
 
-**World** `u64[]`. Header of 64 words: 0 triangle base, 1 triangle count, 2 node base, 3 node count, 4 material base, 5 material count, 6 light base, 7 light count, 8–31 reserved, 32–63 free for the film. All bases are absolute word offsets.
+**Plate** `u64[]`. A layer with transparency. The header is the same as a canvas, except that word 4 is 4. Pixels are premultiplied linear-light doubles (r, g, b, a) from word 8. A canvas has 0 in word 4.
+
+**Path** `u64[]`. Header of 8 words: 0 command count, 1 point count, 2 fill rule (0 nonzero, 1 even-odd), 3–7 zero. Then one word per command (0 move, 1 line, 2 quadratic, 3 cubic, 4 close), followed by x and y doubles for each point in order: one point for a move or line, two for a quadratic, three for a cubic, none for a close.
+
+**Texture** `u64[]`. Header of 8 words: 0 width, 1 height, 2 channels (1 to 4), 3 colour space (0 linear, 1 sRGB), 4 wrap (0 repeat, 1 clamp, 2 mirror), 5 mip levels after the first, 6–7 zero. Then row-major doubles from the top left. Mip levels follow the image from large to small. A texture with more than four channels is a sheet that packs several maps.
+
+**Material** `u64[]` of `material.size` words. `packages/material` names every word. The first 12 are the order that a World material has always had. A renderer reads the copy from `material.prepared(m)`.
+
+**Map bank** `u64[]`. All the textures of a scene in one buffer. Fill a `vector` with `material.addMap`, then read the result of `material.sealed`. Map number 0 means no map.
+
+**Grid** `u64[]`. A dense 3D field. Header of 16 words: 0–2 cell counts x, y, z, 3 channels, 4 cell size, 5–7 minimum corner, 8–15 zero. Then doubles with x varying fastest, then y, then z.
+
+**Cloud** `u64[]`. Particles or bodies. Header of 8 words: 0 count, 1 words per item, 2–7 zero. Every item starts with position xyz, radius and an id. The owner documents the words after those five.
+
+**World** `u64[]`. Header of 64 words: 0 triangle base, 1 triangle count, 2 node base, 3 node count, 4 material base, 5 material count, 6 light base, 7 light count, 8 ray blocks that `world` builds for its own walk, 9 triangle attribute base (0 when no mesh has UVs, colours or tangents), 10 words per material (0 means 16), 11 map bank base (0 for none), 12 map bank length, 13–31 reserved for `world`, 32–63 free for the film. A reader must take the material size from word 10, and refuse a scene whose features it cannot draw. All bases are absolute word offsets.
 
 - Triangle, 20 words: positions p0 p1 p2 (9), normals n0 n1 n2 (9), material index, zero. World space, reordered by the BVH.
 - Node, 8 words: minimum xyz, maximum xyz, first, count. A leaf has count > 0 and `first` is a triangle index. An inner node has count 0 and `first` is the index of its left child. The right child is `first + 1`. The root is node 0.
@@ -51,6 +65,17 @@ Velashot is a Vela port of the core of [Bloodshot](https://github.com/anomalyco/
 | `wav` | `encode16(t: u64[]) -> u8[]` |
 | `png` | `encode(rgb: u8[], width, height) -> u8[]` with real DEFLATE compression |
 | `film` | Command line, parameters, stills, movies, lint. See its source for the callback types |
+| `random` | Blood's `std.rand`: `word(seed, k)`, and a stream from `seeded(seed)` with `next`, `below`, `unit`, `between`, `normal`, `shuffle` |
+
+Later packages document their functions in `docs/port/`:
+
+| Report | Packages |
+| --- | --- |
+| [motion](docs/port/motion.md) | `clock`, `motion*`, `seq*` |
+| [fields](docs/port/fields.md) | `color`, `linalg`, `noise`, `space` |
+| [surface](docs/port/surface.md) | `sdf`, `texture*`, `material*` |
+| [mesh](docs/port/mesh.md) | `mesh`, `meshops`, `spline`, `meshio` |
+| [native](docs/port/native.md) | `film`, `host`, `gpu`, `encode`, `exr`, `picture`, `preview` |
 
 ## Rules for every package
 
