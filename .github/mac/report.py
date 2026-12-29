@@ -11,11 +11,14 @@ tests = [line.split()[1] for line in lines if re.fullmatch(r"ok\s+\w+", line)]
 details = [s for s in lines if not re.match(r"^(ok\s|Missing \.build/)", s)]
 summary = []
 if tests:
-    summary.append("Returned ok before checking for skips: " + ", ".join(tests))
+    summary.append(("Reported ok before checking skips: " if run.returncode else "Passed: ") + ", ".join(tests))
 if run.returncode:
-    summary.extend(details[:45])
-    if len(details) > 45:
-        summary.extend(details[max(45, len(details)-12):])
+    results = [s for s in details if re.search(r"frames match|frames passed|  max |^FAIL", s)]
+    summary.extend(results)
+    rest = [s for s in details if s not in results]
+    summary.extend(rest[:12])
+    if len(rest) > 12:
+        summary.extend(rest[max(12, len(rest)-25):])
 else:
     summary.extend(s for s in lines if re.search(
         r"Metal device|verified|frames match|frames passed|  max |GPU compiler|GiB free|of 14 frames|^ok:|staged files are still", s))
