@@ -18,7 +18,7 @@ if run.returncode:
         summary.extend(details[max(45, len(details)-12):])
 else:
     summary.extend(s for s in lines if re.search(
-        r"Metal device|verified|frames match|frames passed|  max |GPU compiler|GiB free", s))
+        r"Metal device|verified|frames match|frames passed|  max |GPU compiler|GiB free|of 14 frames|^ok:|staged files are still", s))
 if summary:
     text = "\n".join(summary)[:7500]
     level = "error" if run.returncode else "notice"
