@@ -8,6 +8,8 @@ set -eu
 root=$(cd "$(dirname "$0")/.." && pwd)
 vela=${VELA:-$root/../vela/vela}
 name=${1-}
+# As in the launcher.
+export MACOSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-13.0}"
 # `lab`, `diff` and `review` are the three commands of tools/review.vel.
 case "$name" in
     lab|diff) name=review; set -- review "$@" ;;
@@ -23,7 +25,7 @@ if [ -z "$name" ] || [ ! -f "$root/tools/$name.vel" ]; then
         measure|qa|probe|sheet|contact|review|rolls|score_sync|performance|state_diff|proof_slice|pictures|project)
             echo "velashot: '$name' is not ported to Vela yet, see docs/port/commands.md" >&2; exit 1 ;;
     esac
-    echo "velashot: no tool named '$name'" >&2; exit 2
+    echo "velashot: no command named '$name'. ./velashot help lists them" >&2; exit 2
 fi
 shift
 build=$root/.build/tools
@@ -55,10 +57,10 @@ sources() {
 # that is moved into place can be older than the tool.
 sums() { (cd "$root" && tr '\n' '\0' | xargs -0 cksum 2>/dev/null) || true; }
 # Whether the files that the tool was made of are the same now. Each line of the list has
-# a checksum, a size and a path.
+# a checksum, a size and a path. The first line is the macOS that the tool is made for.
 fresh() {
     [ -x "$binary" ] && [ -f "$binary.sources" ] || return 1
-    cut -d ' ' -f 3- "$binary.sources" | sums | cmp -s - "$binary.sources"
+    { echo "macOS $MACOSX_DEPLOYMENT_TARGET"; sed 1d "$binary.sources" | cut -d ' ' -f 3- | sums; } | cmp -s - "$binary.sources"
 }
 if ! fresh; then
     mkdir -p "$build"
@@ -75,7 +77,7 @@ if ! fresh; then
         sources > "$stage/sources"
         { cat "$stage/sources"; echo host.link; (cd "$root" && ls native/*.c native/mac.a); } > "$stage/all"
         # From before the copy, so a change since then counts the next time.
-        sums < "$stage/all" > "$stage/sums"
+        { echo "macOS $MACOSX_DEPLOYMENT_TARGET"; sums < "$stage/all"; } > "$stage/sums"
         while read -r file; do
             [ -f "$root/$file" ] || { echo "velashot: $name needs $file, which is missing" >&2; exit 1; }
             mkdir -p "$stage/$(dirname "$file")"

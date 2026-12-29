@@ -115,7 +115,9 @@ with tempfile.TemporaryDirectory() as home:
     code, out, err = short('list', '--all')
     assert code == 2 and "unknown flag '--all'" in err, (code, err)
 code, out, err = run(os.path.join(tools, 'run.sh'), 'no-such-tool')
-assert code == 2 and 'no-such-tool' in err, (code, err)
+assert code == 2 and 'no-such-tool' in err and 'velashot help' in err, (code, err)
+assert run(os.path.join(root, 'velashot'), 'help', 'no-such-tool') == (2, '', err), 'help for nothing'
+assert run(os.path.join(root, 'velashot'), 'help', 'shot') == run(os.path.join(tools, 'run.sh'), 'shot', '--help'), 'help for a tool'
 # A tool of Bloodshot that has no source here yet says so, and does not pass for a typing error.
 planned = 'measure qa probe sheet contact review rolls score_sync performance state_diff proof_slice pictures project'.split()
 for name in planned:

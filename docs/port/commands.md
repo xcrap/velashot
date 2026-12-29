@@ -90,6 +90,7 @@ A tool is a function `run(args, mut out, mut err) -> u64` that gives the exit st
 - Rolls: `inspect` shrinks pictures with the filter of `packages/capture`, so a frame at the edge of the limits can be judged another way. A cut's film gets `--samples`, the name that films here have for `--shutter-samples`.
 - Review: PNG files are compared without ffmpeg. Labels are always letters from the system's fixed-width font, and the small copies of `--max-edge` have their own Lanczos filter. `--around` reads movies through `videoin`, so pictures have the colors that macOS decodes, and any steady movie takes seconds.
 - Review of projects: the frames for one preview go into a file that it reads, in place of a pipe that stays open. Pictures are scaled and compared here and not by ffmpeg. The film of a take is `.build/FILM`.
+- Launcher: `velashot help` groups the commands by task and needs no compiler, and `velashot help COMMAND` explains one. Films and tools are built for macOS 13 or later, or for the version in `MACOSX_DEPLOYMENT_TARGET`, so that the farm can use older Macs. They have only run on macOS 27.2.
 - Tools: `tools/run.sh` compares checksums, so an older file that is moved into place also counts as a change.
 - Score sync: the correlation comes from a transform of its own and can differ in the sixth decimal.
 - Worker: `progressive` and `accum` are accepted and do nothing (`accum_spp` is 0). A draft has 4 samples. `part_count` is known after a pick has hit something, and `trans` is null.

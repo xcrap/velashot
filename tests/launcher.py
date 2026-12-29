@@ -1,6 +1,7 @@
 """Whether the launcher builds a film exactly when it has to. Everything happens in a
 small checkout in the stage of this test, with a compiler that counts its builds."""
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -59,6 +60,35 @@ def run(want, builds, what, *args):
     assert p.stderr == 'Built .build/demo\n' * builds, (what, p.stderr)
 
 
+def ask(*args, **more):
+    p = subprocess.run([at('velashot'), *args], capture_output=True, text=True, timeout=60, env={**env, **more}, cwd=stage)
+    return p.returncode, p.stdout, p.stderr
+
+
+# The help needs no compiler. It names each command of the launcher under a task.
+nowhere = {'VELA': '/no/vela'}
+code, listed, err = ask('help', **nowhere)
+assert code == 0 and err == '' and ask(**nowhere) == ask('--help', **nowhere) == (code, listed, err), err
+rows = re.findall(r'^  ([a-z_]+) ', listed, re.M)
+assert len(rows) == len(set(rows)), rows
+script = open(at('velashot')).read()
+for word in re.findall(r'^    ([a-z]+)\) ', script[script.rindex('case "$command" in'):], re.M):
+    assert word in rows or word in ('lint',), word + ' has no line in velashot help'
+for block in listed.split('\n\n')[1:-1]:
+    assert re.match(r'[A-Z][^\n]+\n  [a-z]', block), block
+assert max(map(len, listed.split('\n'))) <= 92, 'a line is too long'
+for word in ('films', 'build', 'run', 'render', 'check', 'test', 'golden'):
+    code, out, err = ask(word, '--help', **nowhere)
+    assert code == 0 and err == '' and out.startswith('usage: velashot ' + word) and ask('help', word, **nowhere) == (0, out, ''), (word, out, err)
+    assert out.count('usage:') == 1 and '\n\n' not in out, out
+for line in ('build', 'run', 'render', 'render demo', 'check'):
+    code, out, err = ask(*line.split())
+    assert code == 2 and out == '' and err.startswith('usage: velashot ' + line.split()[0] + ' '), (line, code, err)
+code, out, err = ask('run', 'nobody')
+assert code == 1 and err == "velashot: no film named 'nobody'. ./velashot list shows them\n", err
+code, out, err = ask('list', **nowhere)
+assert code == 1 and 'no Vela compiler at /no/vela' in err, err
+
 greeting = 'fn word() -> string {\n    return "%s"\n}\n'
 film = '// A film.\nimport greeting\n\nfn main() {\n    print(greeting.word() + " " + arg(1))\n}\n'
 write(at('demo.vel'), film)
@@ -80,6 +110,17 @@ write(at('demo.vel'), film.replace('import greeting', 'import greeting\nimport o
 run('twochanged a b\n', 1, 'another import')
 write(at('packages/other/other.vel'), greeting % '!')
 run('two! a b\n', 1, 'the new package')
+
+# Films are made for an older macOS than that of this Mac, and again when somebody asks for
+# another one.
+def oldest():
+    return re.search(r'minos ([0-9.]+)', subprocess.run(['/usr/bin/otool', '-l', at('.build/demo')], capture_output=True, text=True).stdout)[1]
+
+
+assert 'MACOSX_DEPLOYMENT_TARGET' in os.environ or oldest() == '13.0', oldest()
+env['MACOSX_DEPLOYMENT_TARGET'] = '14.0'
+run('two! a b\n', 1, 'another macOS')
+assert oldest() == '14.0', oldest()
 
 with open(at('native/host.c'), 'a') as f:
     f.write('// More.\n')
