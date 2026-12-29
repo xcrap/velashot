@@ -1,6 +1,6 @@
 # What of Bloodshot is here, and what is not
 
-Checked on 29 December 2026 at commit d676db3, against Bloodshot c3226e3. The first check was at 863f75d. What was missing then and is here now stands [at the end](#finished-since-the-first-check). Fires, plumes, steam, sprites and rivers on the GPU came after d676db3. Their rows are up to date, the totals were not counted again. The reports in `docs/port/` say how each part was ported. This file says what a user of Bloodshot will not find.
+Checked on 29 December 2026 at commit d0d79ad, against Bloodshot c3226e3. The first check was at 711fa65. What was missing then and is here now stands [at the end](#finished-since-the-first-check). Fires, plumes, steam, sprites and rivers on the GPU came after d0d79ad. Their rows are up to date, the totals were not counted again. The reports in `docs/port/` say how each part was ported. This file says what a user of Bloodshot will not find.
 
 **In short:** the engine is here. I took 67 files from the rows marked done, and found a counterpart for every public function in them. What is missing lies around the engine: the pages of `performance` for a browser, and an installer. Some parts that Bloodshot runs on the GPU run on the CPU here, such as the film look.
 
@@ -12,7 +12,7 @@ Checked on 29 December 2026 at commit d676db3, against Bloodshot c3226e3. The fi
 - **Error texts.** Those without a similar text here were read for `audio`, `core`, `shading` and `stage`. The two reports on tests cover the other folders.
 - **Reach.** For every package, a script checked whether a film, a tool or a command gets to it. 457 are reached. The other 148 are for films to import, such as `pyroarc` or `stagepuppet`, or help the tests. So far only tests use them.
 
-Files, names, flags, keys of a project, presets, error texts and reach were repeated at d676db3. The sample and the other lists are from 863f75d.
+Files, names, flags, keys of a project, presets, error texts and reach were repeated at d0d79ad. The sample and the other lists are from 711fa65.
 
 Nothing was built or run for the totals and lists, and Bloodshot itself has never run on this Mac. So this file says that code exists and can be reached. That results are right is the business of the tests.
 
@@ -151,39 +151,39 @@ Bloodshot's releases, continuous integration and package scripts, `tools/transpo
 
 | What | Where | Commit |
 | --- | --- | --- |
-| AAC decodes to the same bits. Camera light below black and above white is kept | `videoin`, `linear*` | e483ad7, 526ead4 |
-| `--stills --json` counts objects, corners and triangles | `film` | e483ad7 |
-| The two path traced pictures of the picture check. All 15 are compared now | `picturesolids` | 6b840cf |
-| `--temporal-merge 1` and `2`, on the CPU and with `--gpu`. More samples are the better cure in most scenes, see the [guide](guide/films.md#render) | `tracewindow`, `tracemerge`, `tracemergewide` | 7dfefaa |
-| Bloodshot's own colors in code windows | `kitcode` | de19066 |
-| `velashot frames` and `velashot shot` | `commandsframes`, `commandsshot` | 625ad8d |
-| The four marked clips for `performance benchmark` | `tests/performance/` | 625ad8d |
-| Boxes that lay themselves out in rows, columns, stacks, grids and lists | `stagelayout` | 0c9fffb |
-| EXR files with several layers, as Blender 5 writes them | `exr` | 3096908 |
-| Scenes, meshes and materials that cannot be right are refused, and so is a scene that would fill the memory | `scenelimit`, `mesh`, `material`, `light` | 76de257 |
-| Moving patches with their own paint, the place of paint in glTF files, levels of music as tracks, a test tone | `patch`, `meshio`, `audioscope`, `audio` | 76de257 |
-| Intel's denoiser with `BLOODSHOT_DENOISE=oidn`, taken from Blender | `oidn` | ed7182b |
-| Layers that move, fade and are cut together | `stage` | c3120e9 |
-| Parameters that are a color, a text, a choice, a switch, a whole number, a time or a point | `film`, `filmparams` | d7a9352 |
-| Rendering on several Macs with `velashot farm` | `farm*` | 449b271 |
-| Steering an open window with `velashot viewer` | `commandsviewer`, `workersteer` | 449b271 |
-| `render --timeout`, and a scout that skips solvers | `velashot`, `film` | 449b271, b6a48ce |
-| Live pictures from a real Blender | `tools/blender/plates.py` | fdb4222 |
-| Letters that join. The stage does it by itself, and `font.write` with a font from `font.joined` | `font`, `stage` | 7cae3f8, 109c85a |
-| `verify` looks at the 3D scene of every frame. Edges behind clear glass stay sharp | `film`, `trace` | bb1c76d |
-| `help` by task and for one command. Films and tools are built for macOS 13 or later | `velashot`, `native/build.sh` | fb3ff42 |
-| The farm for macOS 13, with Intel's denoiser and layers | `farm*` | d3bc115 |
-| The check before a render, with "pre-render verify failed" and `--no-verify` | `film`, `tools/lint.vel` | 57e6115 |
-| Water, honey and other liquids solved on the GPU | `gpuliquid`, `gpusolve` | 1941ce1 |
-| Surfaces of liquids and impacts on the GPU, and `liquid.calm` for fine water | `gpusurface`, `gpuburst`, `liquid` | a9e28b2 |
-| Fires and plumes of smoke and dust on the GPU | `gpufire`, `pyrofire`, `pyroair` | 0871f70 |
-| Fine detail and glow of fires on the GPU | `gpuflare`, `pyroflame`, `pyroflare` | 95d3fda |
-| Light in dense smoke and steam on the GPU, and thin steam without broken pictures | `gpusteam`, `tracesmoke*` | d510088 |
-| Sprites on the GPU: their places and the painting | `gpusprite`, `particle`, `stagepaint` | b056439 |
-| Rivers on the GPU: the ground with its stones and light, the flood, rapids and the picture | `gpuriver`, `river`, `riverflood`, `riverrapids`, `riverview` | ae921d1 |
-| `rect` and `object` in a session | `film`, `commandssession`, `tracecontrol` | abfacf8 |
-| Stopping a picture in work, and light that builds up in the preview and in `--view-worker` | `preview`, `worker`, `tracecontrol` | abfacf8 |
-| Render layers of any film with `--aov-dir` and `--aov`, or `BLOODSHOT_AOV_DIR` and `BLOODSHOT_AOV` | `tracecontrol`, `tracelayers`, `tracelayerswide`, `filmswitch` | d9eb1a9 |
-| Render switches: `BLOODSHOT_BOUNCES`, `ADAPTIVE_ERROR`, `FILTER_GLOSSY`, `LIGHT_TREE`, `DENOISE`, and the time of each stage with `GPU_INFO` | `tracecontrol`, `filmswitch` | d9eb1a9 |
-| No holes in bent layers. The test cases inside upstream's source files, and tests with damaged files | `docs/port/tests-host.md`, `docs/port/tests-sim.md` | f1f72a5 |
-| The guides, and the skill for agents with 18 references and 17 films | [docs/guide](guide/README.md), [skills/velashot](../skills/velashot/SKILL.md) | f821bc5 |
+| AAC decodes to the same bits. Camera light below black and above white is kept | `videoin`, `linear*` | 4a39779, 378eaf9 |
+| `--stills --json` counts objects, corners and triangles | `film` | 4a39779 |
+| The two path traced pictures of the picture check. All 15 are compared now | `picturesolids` | 49bd9c2 |
+| `--temporal-merge 1` and `2`, on the CPU and with `--gpu`. More samples are the better cure in most scenes, see the [guide](guide/films.md#render) | `tracewindow`, `tracemerge`, `tracemergewide` | 35607e2 |
+| Bloodshot's own colors in code windows | `kitcode` | 9693b2f |
+| `velashot frames` and `velashot shot` | `commandsframes`, `commandsshot` | fe2ce54 |
+| The four marked clips for `performance benchmark` | `tests/performance/` | fe2ce54 |
+| Boxes that lay themselves out in rows, columns, stacks, grids and lists | `stagelayout` | b0767a4 |
+| EXR files with several layers, as Blender 5 writes them | `exr` | 3c2ee13 |
+| Scenes, meshes and materials that cannot be right are refused, and so is a scene that would fill the memory | `scenelimit`, `mesh`, `material`, `light` | b16325f |
+| Moving patches with their own paint, the place of paint in glTF files, levels of music as tracks, a test tone | `patch`, `meshio`, `audioscope`, `audio` | b16325f |
+| Intel's denoiser with `BLOODSHOT_DENOISE=oidn`, taken from Blender | `oidn` | 1e5d7e0 |
+| Layers that move, fade and are cut together | `stage` | 51feb44 |
+| Parameters that are a color, a text, a choice, a switch, a whole number, a time or a point | `film`, `filmparams` | c02b884 |
+| Rendering on several Macs with `velashot farm` | `farm*` | 1586a83 |
+| Steering an open window with `velashot viewer` | `commandsviewer`, `workersteer` | 1586a83 |
+| `render --timeout`, and a scout that skips solvers | `velashot`, `film` | 1586a83, 58017da |
+| Live pictures from a real Blender | `tools/blender/plates.py` | 48c1110 |
+| Letters that join. The stage does it by itself, and `font.write` with a font from `font.joined` | `font`, `stage` | 7d38494, 33e5a70 |
+| `verify` looks at the 3D scene of every frame. Edges behind clear glass stay sharp | `film`, `trace` | c3c9c86 |
+| `help` by task and for one command. Films and tools are built for macOS 13 or later | `velashot`, `native/build.sh` | e7b4a58 |
+| The farm for macOS 13, with Intel's denoiser and layers | `farm*` | 113798c |
+| The check before a render, with "pre-render verify failed" and `--no-verify` | `film`, `tools/lint.vel` | 9f54a16 |
+| Water, honey and other liquids solved on the GPU | `gpuliquid`, `gpusolve` | 2e718a4 |
+| Surfaces of liquids and impacts on the GPU, and `liquid.calm` for fine water | `gpusurface`, `gpuburst`, `liquid` | fed6cfa |
+| Fires and plumes of smoke and dust on the GPU | `gpufire`, `pyrofire`, `pyroair` | c33f953 |
+| Fine detail and glow of fires on the GPU | `gpuflare`, `pyroflame`, `pyroflare` | 6ff430d |
+| Light in dense smoke and steam on the GPU, and thin steam without broken pictures | `gpusteam`, `tracesmoke*` | f1584e2 |
+| Sprites on the GPU: their places and the painting | `gpusprite`, `particle`, `stagepaint` | b9749f3 |
+| Rivers on the GPU: the ground with its stones and light, the flood, rapids and the picture | `gpuriver`, `river`, `riverflood`, `riverrapids`, `riverview` | a00e4cb |
+| `rect` and `object` in a session | `film`, `commandssession`, `tracecontrol` | 3f5c830 |
+| Stopping a picture in work, and light that builds up in the preview and in `--view-worker` | `preview`, `worker`, `tracecontrol` | 3f5c830 |
+| Render layers of any film with `--aov-dir` and `--aov`, or `BLOODSHOT_AOV_DIR` and `BLOODSHOT_AOV` | `tracecontrol`, `tracelayers`, `tracelayerswide`, `filmswitch` | e3017b9 |
+| Render switches: `BLOODSHOT_BOUNCES`, `ADAPTIVE_ERROR`, `FILTER_GLOSSY`, `LIGHT_TREE`, `DENOISE`, and the time of each stage with `GPU_INFO` | `tracecontrol`, `filmswitch` | e3017b9 |
+| No holes in bent layers. The test cases inside upstream's source files, and tests with damaged files | `docs/port/tests-host.md`, `docs/port/tests-sim.md` | b64e8f5 |
+| The guides, and the skill for agents with 18 references and 17 films | [docs/guide](guide/README.md), [skills/velashot](../skills/velashot/SKILL.md) | 2f8f02d |
