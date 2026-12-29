@@ -14,7 +14,8 @@ translate=$here/mac/shaders/translate.py
 if [ -f "$translate" ] && [ -d "$here/../packages/tracewide" ] && command -v python3 >/dev/null 2>&1; then
     python3 "$translate" >&2 || true
 fi
-stamp=$(cat "$0" "$header" "$here"/mac/*.[mh] "$here"/mac/shaders/* | /usr/bin/shasum | cut -c 1-40)
+# clang reads the oldest macOS to run on from MACOSX_DEPLOYMENT_TARGET.
+stamp=$({ echo "${MACOSX_DEPLOYMENT_TARGET-}"; cat "$0" "$header" "$here"/mac/*.[mh] "$here"/mac/shaders/*; } | /usr/bin/shasum | cut -c 1-40)
 [ ! -f "$archive" ] || [ ! -f "$archive.stamp" ] || [ "$(cat "$archive.stamp")" != "$stamp" ] || exit 0
 # Outside this folder, which the launcher copies for every test.
 mkdir -p "$here/../.build"

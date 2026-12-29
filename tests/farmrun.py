@@ -56,7 +56,10 @@ f.refuse('--timeout-s must be > 0', *common, '--timeout-s', '0')
 f.refuse('argument --out: expected one argument', '--out')
 f.refuse('argument --resume: ignored explicit argument', *common, '--resume=1')
 f.refuse('unrecognized arguments: --fast', *common, '--fast')
-f.refuse('--aov: Velashot has no', *common, '--aov', 'albedo')
+f.refuse("unknown --aov layer 'shine' (expected albedo, normal, ", *common, '--aov', 'albedo,shine')
+f.refuse('--aov is only supported with --frames', *common[:2], '--still', 'f1', *common[4:], '--aov', 'albedo')
+f.refuse("--extra-args may not pass '--aov'", *common, '--extra-args', '--aov depth')
+f.refuse("invalid --oidn-lib 'lib.dylib' (expected the full path", *common, '--oidn-lib', 'lib.dylib')
 f.refuse('--audio file not found', *common, '--mux', f.path('a.mp4'), '--fps', '24', '--audio', 'nowhere.wav')
 f.refuse('--root is not a directory', *common, '--root', f.path('nowhere'))
 f.refuse('--mux and --binary are the same file', *common, '--mux', f.film, '--fps', '24')
@@ -152,6 +155,19 @@ done, _ = f.go('--binary', built, *base[2:], '--extra-args', '--quality final', 
 assert (done['skipped_frames'], done['rendered_frames']) == (0, 4)
 done, _ = f.go(*base, '--negative')
 assert os.path.isfile(frame(stale, 3, 'exr')) and done['extra_args'] == ['--no-audio', '--negative']
+
+# ---- layers of a frame: all of them, or the frame is not done ----
+where = f.path('layers')
+base = ['--binary', f.film, '--frames', '0..2', '--worker', 'local', '--retries', '0', '--out', where]
+f.go(*base, '--aov', 'depth,albedo', '--aov', 'group3', '--env', 'SKIP_LAYER=group3', '--env', 'SKIP_FRAME=9', code=1)
+assert os.listdir(where) == ['manifest.json']
+done, _ = f.go(*base, '--aov', 'depth,albedo', '--aov', 'group3')
+names = sorted(x for x in os.listdir(where) if x.endswith(('.png', '.exr')))
+assert names == sorted('frame_%06d%s' % (n, e) for n in range(3) for e in ('.png', '_depth.exr', '_albedo.exr', '_group3.exr')), names
+os.remove(os.path.join(where, 'frame_000001_albedo.exr'))
+write(os.path.join(where, 'frame_000002_depth.exr'), 'cut off')
+done, _ = f.go(*base, '--aov', 'depth,albedo', '--aov', 'group3', '--resume')
+assert (done['skipped_frames'], done['rendered_frames']) == (1, 2) and sorted(x for x in os.listdir(where) if x.endswith(('.png', '.exr'))) == names
 
 # ---- names that a shell would like ----
 fresh()

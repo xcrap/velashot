@@ -16,11 +16,43 @@
 The farm sends the built film, and the fonts and assets that `--asset`, `--manifest` or `--auto-assets` name. The other Macs need neither Vela nor Rust nor this checkout.
 
 - **Checked:** a built film runs in an empty folder with only its font beside it, and gives the same files. It links only to libraries of macOS.
-- **macOS 27.2 or later**, because the films are built for it. The farm reads the lowest version from the film and refuses an older Mac before it sends anything.
+- **macOS 13.0 or later.** The farm reads the lowest version from the film and refuses an older Mac before it sends anything. See [The oldest macOS](#the-oldest-macos).
 - **Apple silicon**, `sh`, `zsh` or `bash` as the login shell, and a login by SSH key. The user sets up Remote Login and the key. The farm never changes a setting.
 - **The same macOS is best.** `font.system()` reads a font of macOS. The farm warns when the Macs have different versions of it, or different major versions of macOS.
 
+- **With `BLOODSHOT_DENOISE=oidn`: the library of Intel's denoiser**, in the same version on all Macs. See [Intel's denoiser](#intels-denoiser).
+
 No real second Mac took part in the tests. A stand-in for `ssh` played it.
+
+## The oldest macOS
+
+Vela names no version when it links (`packages/vela/src/main.rs`, the call of `/usr/bin/clang -arch arm64`), so clang takes the one of this Mac. `velashot` and `tools/run.sh` therefore set `MACOSX_DEPLOYMENT_TARGET` to 13.0. Another value in the environment wins:
+
+```sh
+MACOSX_DEPLOYMENT_TARGET=15.0 ./velashot build copper_relay
+./velashot farm --binary .build/copper_relay --frames 0 --worker local --out .build/frames --dry-run   # "macos_needed": "15.0"
+```
+
+13.0 is the lowest that works. With `-Wunguarded-availability`, clang finds no newer call in `native/` for 13.0, and 11 for 12.0, among them `gpuResourceID` and `gpuAddress` of Metal. The shaders compile as Metal 3.0, the language of macOS 13, and give the same pictures as with 4.0.
+
+**No film has run on an older macOS yet.** We only know that films link for 13.0, use nothing newer, and still give the same frames on macOS 27.2.
+
+## Layers
+
+`--aov albedo,depth` goes to the film with every batch. A frame then has one more file for each layer, `frame_000012_albedo.exr`, beside `frame_000012.png`. A frame without one of its layers is not done: the batch fails, and `--resume` renders it again. The flag works only with `--frames`.
+
+## Intel's denoiser
+
+`--oidn-lib PATH` turns it on for all workers with the library at PATH on each Mac, and `oidn_lib` in a fleet file names another path for one Mac. `BLOODSHOT_DENOISE=oidn` alone, in the environment of the farm or in `--env`, lets each Mac look in the usual places, such as Blender. The five variables of [oidn.md](oidn.md) go from the environment of the farm to every worker.
+
+Two versions of the library give different pictures, so the farm checks before the first frame:
+
+- **Settings:** a fleet in which only some workers use the library, or use it with another quality, is refused.
+- **The library:** the farm sends itself to every Mac and lets it load the library there, in the way a film does. No frame starts before all Macs have answered.
+- **Different versions** stop the farm. The message names the version and the path on each Mac.
+- **No library:** that Mac is left out, and the others do its work.
+- **The same version with other files** gives a warning, because the last bits can differ.
+- **`--resume`** renders frames again that were made with another filter. `manifest.json` has the version for each worker.
 
 ## Coverage
 
@@ -28,7 +60,7 @@ No real second Mac took part in the tests. A stand-in for `ssh` played it.
 | --- | --- | --- |
 | `text.blood` | done | `farmtext` |
 | `spec.blood` | done | `farmspec` |
-| `fleet.blood` | done, without `oidn_lib` | `farmfleet` |
+| `fleet.blood` | done | `farmfleet` |
 | `integrity.blood` | done | `farmcheck` |
 | `assets.blood` | done | `farmassets` |
 | `tar.blood` | done | `farmtar` |
@@ -39,7 +71,7 @@ No real second Mac took part in the tests. A stand-in for `ssh` played it.
 | `transport_ssh.blood` | done | `farmssh`, `farmplan.sshWords` |
 | `execute.blood` | done | `farm`, `farmqueue`, `farmmux` |
 | `json_out.blood` | done | `farm.manifest`, `farmplan.dryRun` |
-| `main.blood` | done, without `--oidn-lib` and `--aov` | `farmcli`, `tools/farm.vel` |
+| `main.blood` | done | `farmcli`, `tools/farm.vel` |
 | `package.blood`, `workspace.blood` | not needed | names of the Blood build |
 | `scripts/farm/render_macs` | done | `tools/run.sh`, which was there |
 | `scripts/farm/README.md` | done | this file |
@@ -47,12 +79,15 @@ No real second Mac took part in the tests. A stand-in for `ssh` played it.
 | `farm_unit_tests.blood`, `farm_cas_tests.blood` | done | `tests/farm.vel`, `tests/farmssh.py` |
 | `farm_e2e_tests.blood`, `farm_resume_tests.blood` | done | `tests/farmrun.py`, `tests/farmssh.py` |
 
+`tests/farmssh.py` plays Macs with different versions of Intel's denoiser. Small libraries that only name a version stand in for it, so the test needs no Blender. By hand, four frames of Celadon with Blender's real library were the same from two workers and from a normal render.
+
 One upstream test has no counterpart: the one for a shared SSH control folder that is used again. The folder here is new for each run.
 
 `tests/farmfilm.py` is new. It renders a small film with 3D, a font and text, alone and on the farm:
 
 - Three local workers give the same files as a normal render, byte for byte. So do they when the film of one worker is killed halfway, and when a whole worker process is killed.
 - The joined movie has the right codec, size, rate and number of frames.
+- The plan names the oldest macOS that the launcher sets.
 - `--still`, `--crop`, `--pick`, `--negative` and `--format exr` work with a real film.
 
 ## Functions
@@ -94,13 +129,17 @@ The exit status is 0 when all is done, 1 when frames or the movie failed, and 2 
 - **`--auto-assets`** also finds `fonts/`. Films are at the root of the checkout, so it looks there for `FILM.vel`.
 - **PNG files** are checked with all their checksums. Upstream looks at the frame of the file.
 - **Local assets** are clones, not links, so a film cannot change the original.
-- **A batch** has at most 50,000 frames.
-- **`--oidn-lib`, `oidn_lib` and `--aov`** are refused with a message, because our films have neither.
-- **The JSON** has `macos_needed` in the plan and no `oidn_enabled`. The plan names the encoder instead of an `ffmpeg` command.
+- **A batch** has at most 50,000 frames, and fewer with layers.
+- **`--aov`** checks the names, and the layers come back. Upstream only passes the flag on.
+- **`--oidn-lib`** needs a full path. Upstream does not compare the versions.
+- **The JSON** has `macos_needed` in the plan and `oidn_version` for each worker in `manifest.json`. The plan names the encoder instead of an `ffmpeg` command.
 
 ## Requests
 
-None. The help line in the launcher is there.
+To `packages/film`, both agreed with its agent and not there yet:
+
+- **`--stills DIR --aov LIST`**, which writes `DIR/f12_albedo.exr`. Until then a film refuses the flag, and the farm reports that. Only the film of `tests/farmkit.py` writes layers so far.
+- **`--lint --no-pixels`**, so that the farm can check a film once before it starts, with a `--no-verify` that skips it.
 
 ## Language gaps
 

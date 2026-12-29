@@ -7,6 +7,7 @@ import subprocess
 import sys
 import time
 import zlib
+from concurrent.futures import ThreadPoolExecutor
 
 SIGNATURE = b'\x89PNG\r\n\x1a\n'
 
@@ -27,9 +28,10 @@ def exr(path):
     data += b'dataWindow\0box2i\0' + struct.pack('<I', 16) + bytes(17)
     data += struct.pack('<QII', len(data) + 8, 0, 8) + bytes(8)
     with open(path, 'wb') as f: f.write(data)
-args, given, i = sys.argv[1:], {}, 0
+args, given, layers, i = sys.argv[1:], {}, [], 0
 while i < len(args):
-    if args[i] in ('--stills', '--still', '--crop', '--out', '--at', '--set', '--params-json', '--quality'):
+    if args[i] == '--aov': layers += args[i + 1].split(','); i += 1
+    elif args[i] in ('--stills', '--still', '--crop', '--out', '--at', '--set', '--params-json', '--quality'):
         given[args[i]] = args[i + 1]; i += 1
     else: given[args[i]] = True
     i += 1
@@ -58,6 +60,8 @@ else:
         if env.get('FAIL_FRAME') == str(n): sys.exit('boom %%d' %% n)
         if env.get('SKIP_FRAME') != str(n): png('%%s/f%%d.png' %% (given['--stills'], n), 'frame=%%d,quality=%%s;' %% (n, tag), n * 9)
         if '--negative' in given: exr('%%s/f%%d.exr' %% (given['--stills'], n))
+        for name in layers:
+            if env.get('SKIP_LAYER') != name: exr('%%s/f%%d_%%s.exr' %% (given['--stills'], n, name))
         time.sleep(float(env.get('PAUSE', '0')))
 ''' % os.path.realpath(sys.executable)
 
@@ -90,6 +94,29 @@ cd "$hosts/$name/home" || exit 255
 command=$(printf '%%s' "$1" | sed -e "s#/tmp/velashot#$hosts/$name/tmp/velashot#g" -e "s#^max_kib=.*#max_kib=${STORE_KIB:-0}#")
 HOME=$hosts/$name/home exec "${LOGIN_SHELL:-/bin/zsh}" -c "$command"
 '''
+
+
+# Intel's denoiser as far as a film asks it for its version.
+LIBRARY = '''#include <stddef.h>
+static int thing;
+void *oidnNewDevice(int kind) { return kind == 5 ? &thing : NULL; }
+void *oidnNewMetalDevice(void *const *queues, int count) { return queues && count == 1 ? &thing : NULL; }
+int oidnGetDeviceError(void *device, const char **said) { if (said) *said = NULL; return 0; }
+int oidnGetDeviceInt(void *device, const char *name) { return VERSION; }
+#define EMPTY(name) void *name(void) { return NULL; }
+EMPTY(oidnReleaseDevice) EMPTY(oidnCommitDevice) EMPTY(oidnNewBuffer) EMPTY(oidnReleaseBuffer) EMPTY(oidnWriteBuffer)
+EMPTY(oidnReadBuffer) EMPTY(oidnNewFilter) EMPTY(oidnReleaseFilter) EMPTY(oidnSetFilterImage) EMPTY(oidnSetFilterBool)
+EMPTY(oidnCommitFilter) EMPTY(oidnExecuteFilter)
+'''
+
+
+def library(folder, version, *flags):
+    """A stand-in for the library in a folder, such as 20401 for 2.4.1."""
+    path = os.path.join(folder, 'libOpenImageDenoise.dylib')
+    source = write(os.path.join(folder, 'oidn.c'), LIBRARY)
+    subprocess.run(['/usr/bin/clang', '-dynamiclib', '-DVERSION=%d' % version, *flags, source, '-o', path], check=True)
+    write(os.path.join(folder, 'libOpenImageDenoise_device_metal.dylib'), 'only its name counts')
+    return path
 
 
 def write(path, words, mode=None):
@@ -125,7 +152,7 @@ class Farm:
         self.stage = os.path.realpath(stage)
         self.run = os.path.join(self.stage, 'run')
         self.box = os.path.join(self.stage, name)
-        self.temp = os.path.join(self.stage, 't')
+        self.temp = os.path.join(self.stage, 't-' + name.replace(' ', '-'))
         self.hosts = os.path.join(self.box, 'hosts')
         os.makedirs(self.temp, exist_ok=True)
         os.makedirs(self.hosts, exist_ok=True)
@@ -177,6 +204,14 @@ class Farm:
 
 def frame(folder, n, ending='png'):
     return os.path.join(folder, 'frame_%06d.%s' % (n, ending))
+
+
+def together(*parts):
+    """Run the parts of a test at the same time. Each has a Farm of its own. A farm waits for
+    shells most of the time, so this costs little and saves much."""
+    with ThreadPoolExecutor(6) as pool:
+        for job in [pool.submit(part) for part in parts]:
+            job.result()
 
 
 def until(what, limit=20):
