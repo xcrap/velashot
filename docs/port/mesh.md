@@ -1,6 +1,6 @@
 # mesh
 
-Primitives, curves, modeling tools and mesh files, in four packages: `mesh`, `spline`, `meshops` and `meshio`. Run `./velashot test mesh spline meshops meshio`, which takes about 2 seconds.
+Primitives, curves, modeling tools and mesh files, in five packages: `mesh`, `spline`, `meshops`, `meshio` and `patch`. Run `./velashot test mesh spline meshops meshio patch`, which takes about 2 seconds.
 
 ## Coverage
 
@@ -14,7 +14,7 @@ Primitives, curves, modeling tools and mesh files, in four packages: `mesh`, `sp
 | geometry/mesh/spline3d.blood | done | |
 | geometry/mesh/sweep3d.blood | done | |
 | geometry/mesh/ribbon3d.blood | done | |
-| geometry/mesh/patch3d.blood | partial | `spline.pose` samples a surface and its motion. The per-frame Metal records, their seals and their paint are missing |
+| geometry/mesh/patch3d.blood | done | `patch`, with the points from `spline.pose`. A stored mesh takes the place of the Metal records and their seals. Upstream allows 256 of them in a frame and one writer for each; here any number can be stored |
 | geometry/mesh/mesh3d_extrude.blood | done | |
 | geometry/mesh/mesh3d_bevel.blood | done | |
 | geometry/mesh/mesh3d_hardsurface.blood | done | |
@@ -24,13 +24,13 @@ Primitives, curves, modeling tools and mesh files, in four packages: `mesh`, `sp
 | geometry/mesh/decimate.blood | done | |
 | geometry/mesh/kdtree3d.blood | done | |
 | geometry/mesh/surface_pin.blood | done | |
-| geometry/mesh/sphere_cloud3d.blood | partial | The clouds are done. Their Metal buffers are missing, and nothing draws clouds yet |
+| geometry/mesh/sphere_cloud3d.blood | done | `worldwide.cloud` draws them |
 | geometry/mesh/point3d.blood | not started | Only packs a point light for the Metal tracer. It belongs to `tracer` |
 | geometry/io/obj3d.blood | done | |
 | geometry/io/mesh3d_io.blood | done | |
 | geometry/io/glb_export.blood | done | Its test for hair guides does not apply |
 | geometry/io/glb_export_png.blood | done | |
-| geometry/io/gltf3d.blood | partial | The `_GENERATED` attribute, the source position of paint, has no place in a Mesh and is ignored |
+| geometry/io/gltf3d.blood | done | `_GENERATED`, the place in the material that paint came from, stays beside the mesh in its store |
 | geometry/io/print_audit.blood | done | |
 | geometry/io/print_export.blood | done | |
 
@@ -93,6 +93,7 @@ A scene is five lists that the caller owns: `meshes`, `pictures`, `finishes` and
 | Functions | Purpose |
 | --- | --- |
 | `addMesh(mut meshes, m)`, `meshAt(meshes, id)`, `meshCount`, `rewind(mut list, mark)` | |
+| `addSourced(mut meshes, m, source)`, `sourceAt(meshes, id)`, `paintAt(meshes, id)` | a mesh whose grain follows other points than its own. `paintAt` gives a paint for `worldwide.placePainted` and `storeWith` |
 | `finish()`, `put(mut f, word, x)`, `putRgb(…)`, `bind(picture, wrapU, wrapV)`, `addFinish(mut finishes, f)`, `finishOf(finishes, id)` | a material of 48 named words |
 | `addNode(mut nodes, mut names, mesh, finish, xf, name)`, `nodeTransform(nodes, i)`, `nameOf(nodes, names, i)` | |
 | `addPicture(mut pictures, kind, width, height, data) -> Result<u64>`, `addEncoded(mut pictures, data)`, `pictureBytes(pictures, id)`, `addBm16Normal`, `addBm16Height` | kinds `rgba8`, `slope16`, `normal16`, `hdr16`, `scalar16`, and `encoded` for PNG and JPEG |
@@ -102,6 +103,16 @@ A scene is five lists that the caller owns: `meshes`, `pictures`, `finishes` and
 | `printing() -> Print`, `audit(m, Print) -> Result<Audit>`, `printBody(m, Print) -> Result<Body>`, `printBox(m, Print) -> Result<mesh.Box>` | check a mesh for 3D printing |
 | `stl(m, Print) -> Result<Blob>`, `obj(m, Print) -> Result`, `threeMf(m, Print) -> Result<Blob>` | |
 | `single(x) -> u64`, `wide(bits) -> f64`, `amount(x) -> string`, `decimal(text, start, stop) -> Number` | 32-bit floats and decimal text |
+
+### patch
+
+A mesh whose points a function gives for every picture, with paint of its own for that picture.
+
+| Functions | Purpose |
+| --- | --- |
+| `store(mut d, rest, paint, data, source, t) -> Result<u64>` | the shape at `t`, for `worldwide.instance` |
+| `storeMoving(mut d, rest, paint, data, source, Shutter(open, close)) -> Result<u64>` | the shapes at both ends of the shutter, for `worldwide.moving` |
+| `problem(rest, paint) -> string` | what is wrong with the mesh or its paint. At most 2,097,152 vertices and 4,194,304 triangles, as in upstream |
 
 ## Differences
 
@@ -113,6 +124,7 @@ A scene is five lists that the caller owns: `meshes`, `pictures`, `finishes` and
 - **Droplet tints stay doubles.** Upstream packs them into 8 bits.
 - **`rewind` has no generation count**, so it cannot notice a list that was rewound and filled again.
 - **File headers name Velashot** instead of Bloodshot.
+- **A GLB file keeps `_GENERATED`.** Upstream reads it and does not write it.
 - **As in upstream, a GLB file leaves out** tangents, motion, occlusion, sheen, specular and coat roughness maps. The reader takes all but tangents and motion.
 
 Rendering found one bug that upstream's numbers did not: mirrored points of a sphere shared a displacement height, because of a weak hash. `cellKey` is fixed and has a test.

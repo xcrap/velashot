@@ -43,7 +43,7 @@ Paths start at `bloodshot/src`. Test files are listed with what they test.
 | verify/check.blood | done | `verify`, report in `verifyrules` |
 | verify/audit_view.blood | done | `verifytrack` |
 | verify/audit_view_tests.blood | partial | Places, clips and fades of layers are in `tests/verifytrack`. The cases about packed GPU records and allocations do not apply |
-| verify/visual.blood | partial | `verifyvisual`. No limits of GPU uploads |
+| verify/visual.blood | done | `verifyvisual`. The limits of a frame are in `stage` with upstream's numbers, and what does not fit is a `dropped_shapes` finding. Left out: the 32,768 triangles of a text mesh, which is a Metal buffer |
 | verify/audit_luminance.blood, clip_index_tests, bleed_tests, type_tests, registered_type_tests | done | `verifyvisual` |
 | verify/visual_lens.blood | done | `verifylens` |
 | verify/visual_text.blood | done | `verifytext` |
@@ -68,7 +68,7 @@ Paths start at `bloodshot/src`. Test files are listed with what they test.
 | verify/scene/clearance3d.blood, clearance3d_pair, clearance3d_tests | done | `verifyclearance` |
 | verify/scene/fluid_gates.blood | done | `verifyfluid` |
 | verify/scene/scene3d_transform.blood, scene3d_transform_tests | done | `verifyscene` |
-| verify/scene/scene3d_material.blood, scene3d_material_tests | partial | `verifyscene`, with the limits of `material.problem`. Cold jets, exhausts, steam boxes and cut-out boxes are checked by `pyrofield` when they are made. No limits on how many a scene may have, and no rules for coupled transport |
+| verify/scene/scene3d_material.blood, scene3d_material_tests | partial | `verifyscene`, with the limits of `material.problem`. Cold jets, exhausts, steam boxes and cut-out boxes are checked by `pyrofield` when they are made. `scenelimit` has the limits of a whole scene, see "Limits of a 3D scene" |
 | verify/scene/scene3d_mat_ext.blood, scene3d_mat_ext_tests | partial | `verifyscene` checks the values. The checks of packed records and the warnings about what upstream's other GPU backends skip have no counterpart |
 | verify/scene/scene3d_plume_lint_tests.blood | not started | Tests only those warnings |
 | verify/scene/scene3d_spheres.blood, sphere_cloud_tests | done | `verifyscene`. The World replaces the packed buffers |
@@ -192,6 +192,29 @@ if verify.status(t) != 0 { print(joinText(notes, "\n")) }
 **3D**
 
 - `verifyscene` puts the messages of `material.problem` into upstream's "frame N: invalid Scene3D material (object K: ...)". Objects have the numbers that `worldwide.place` returns.
+
+**Limits of a 3D scene**
+
+Upstream limits one mesh and the clouds of a scene. What else it limits are buffers of the graphics card. Here a scene that is far too large would fill the memory of the Mac before the first ray, so `worldwide` and `world` stop with a hint when a scene gets more than this:
+
+| Limit | Most | Memory while it is built |
+| --- | --- | --- |
+| Triangles, not counting copies as instances | 16,777,216 | 1,750 bytes each, 29 GB in all |
+| Balls | 16,777,216 | 770 bytes each |
+| Objects and instances | 1,048,576 | 2,200 bytes each |
+
+These limits of upstream hold where the thing is made: 2,048 pictures, 16 fires, 16 boxes that keep mist away, one coupled smoke alone in a scene, and 1,048,576 particles from 64 emitters in a 2D frame. `verifyscene.check` also refuses more than 4,096 clouds.
+
+Left out, because they only describe Metal's buffers or packed records:
+
+- 65,536 material extensions, 1,024 media in them and the draw indices behind them
+- reserved bits and the stride of those records
+- 36,863 bindings of cut-out pictures
+- 64 volumes and 256 posed meshes in a frame
+- 32 cold jets, 32 paths of a burst, 4 exhausts and 8 steam boxes: they are baked into a grid here, so their number costs time only once
+- 32,768 triangles of a project or a text mesh, and `peak_triangles` and `peak_strokes` in the report of `project_capacity`
+
+No command calls `verifyscene.check`. Materials, meshes and transforms are checked when they enter a scene; a film that writes into a draft itself can call it.
 
 **Commands**
 

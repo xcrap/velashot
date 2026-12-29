@@ -13,8 +13,8 @@ All functions take a plate `c`: 8 words (width, height, both as f64 bits, 4, zer
 | mac/shaders/linear_stack_bgra.metal.inc | done | In `projectlineardisplay` |
 | project/render/linear_scopes.blood | done | In `projectlinearscopes`. The EXR header (`proj_ls_header`) belongs to the EXR writer |
 | project/render/linear_proof.blood | done | In `projectlinearproof` |
-| host/tests/linear_interop_tests.blood | partial | The bad windows of a preview are ported. The rest tests the stack, the cache and the files of the engine |
-| host/tests/gpu_optics_tests.blood | not started | Its linear cases test the veil of CinemaGrade, which `gradefilm` has, and not this glow |
+| host/tests/linear_interop_tests.blood | done | The bad windows of a preview in `projectlineardisplay`, the stack in `projecthostlinear`, the cache in `projectrenderlinear`, the rest in `projectlinearinterop`. The cases about handles that are open for an export have nothing to test |
+| host/tests/gpu_optics_tests.blood | done | Its linear cases test the veil of CinemaGrade and not this glow: `gradebloom`, `gradefilm` and `gradelook`. The holdout and the dome are in the tests of the tracer, the steps of a graded ramp in a movie in `casesoptics` |
 
 Upstream has no test with numbers for this glow, the scopes or the proof. The Python files beside our tests compute every value again from the formulas.
 

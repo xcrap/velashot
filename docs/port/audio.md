@@ -37,10 +37,10 @@ Paths start at `blood/pkg/audio`, then at `bloodshot/src`.
 | verify/critic.blood, qa | done | `audioqa` |
 | package.blood, sfx/package.blood | done | No code to port |
 | audio/audio_analysis.blood, audio_analysis_beats, partial_tracker | done | `audioscope` |
-| audio/audio_analysis_levels.blood | partial | `audioscope.pictureLevels` returns the keys. It does not add them to a timeline |
+| audio/audio_analysis_levels.blood | done | `audioscope.level`, `pictureLevels` and `levelTracks` |
 | audio/clip_mix.blood, mix, mix_duck, mix_reverb, sampler | done | `mix` |
 | audio/ensemble.blood | done | `audioensemble` |
-| audio/meter.blood | partial | `wav`, `loudness`, `audioqa`. No `synthesize_sine_stereo`, which only makes test tones |
+| audio/meter.blood | done | `wav`, `loudness`, `audioqa`. The test tone is `audio.tone` |
 | host/io/audio_files.blood | partial | `mix`. `mix_delivery` is a loop over `load` and `addClip`. `verify_audio_clips` is that loop, then `audioqa.check` |
 | host/io/sfz_loader.blood | done | `audiosfz.open` and `load` |
 
@@ -88,6 +88,7 @@ silent(rate: u64, frames: u64) -> u64[]
 cut(t: u64[], first: u64, end: u64) -> u64[]
 mono(t: u64[]) -> u64[]
 stereo(x: u64[], rate: u64) -> u64[]
+tone(rate: u64, seconds: f64, hz: f64, amplitude: f64) -> u64[]
 channel(t: u64[], c: u64) -> u64[]
 convert(t: u64[], rate: u64) -> u64[]
 mixResampled(mut t: u64[], source: u64[], startNs: u64, first: u64, end: u64, db: f64, inMs: f64, outMs: f64)
@@ -345,6 +346,7 @@ logBands(power: u64[], binHz: f64, lowHz: f64, highHz: f64, count: u64) -> u64[]
 envelope(t: u64[], attackMs: f64, releaseMs: f64) -> u64[]
 level(e: u64[], t: u64[], ns: u64) -> Loud
 pictureLevels(t: u64[], fps: u64, over: u64) -> u64[]
+levelTracks(mut s: vector, t: u64[], fps: u64, over: u64) -> Result<LevelTracks>
 beatNs(g: Grid, beat: u64) -> u64
 onsets(t: u64[]) -> u64[]
 pitch(x: u64[], rate: u64, lowHz: f64, highHz: f64) -> f64
@@ -414,7 +416,7 @@ These follow upstream and may surprise:
 
 - **ARCHITECTURE.md:** add the packages above to the table.
 - **Recordings:** done. The six sounds for `mix.sound` are in `assets/sfx`, and `tests/mix.vel` checks them there.
-- **Timeline:** a function in `seq` that turns the rows of `audioscope.pictureLevels` into three linear tracks would complete `convert_audio_to_keyframes`.
+- **Timeline:** done. `audioscope.levelTracks` adds three linear tracks to a script of `seq`.
 
 ## Language gaps
 
