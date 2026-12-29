@@ -1,6 +1,6 @@
 # stage
 
-The 2D stage, its camera and lens, the screen kit, compositions and the CPU tracker. Run `VELASHOT_TEST_JOBS=2 ./velashot test stage stagepaint stagetrunk stagesketch stageperformer stageparticle stagepuppet stagerich stagerise stagegrade stagespecs stagecamera stagelens stagelint kit kitaudio kitchart kitnote kittoken kitcode comp track2d`, which takes about a minute. `stagespecs` holds tests of upstream that belong to no package of their own. The test of `kit` also covers `kitcursor`, `kitmac`, `kitmenu` and `kitterm`. `stagelint` runs the film below and [release_day.vel](../../release_day.vel) through `--lint`.
+The 2D stage, its camera and lens, the screen kit, compositions and the CPU tracker. Run `VELASHOT_TEST_JOBS=2 ./velashot test stage stagepaint stagetrunk stagesketch stageperformer stageparticle stagepuppet stagerich stagerise stagegrade stagespecs stagecamera stagelens stagelayout stagelint kit kitaudio kitchart kitnote kittoken kitcode comp track2d`, which takes about a minute. `stagespecs` holds tests of upstream that belong to no package of their own. The test of `kit` also covers `kitcursor`, `kitmac`, `kitmenu` and `kitterm`. `stagelint` runs the film below and [release_day.vel](../../release_day.vel) through `--lint`.
 
 A titled card with a shadow, a picture, a line that rises into place and a camera move:
 
@@ -95,6 +95,7 @@ All paths are under `src/stage`.
 | kit/charts.blood | done | `kitchart` |
 | kit/annotate.blood | done | `kitnote` |
 | kit/token_stream.blood, explainer.blood, explainer_tests.blood | done | `kittoken`, and CodeDiff in `kitcode` |
+| pkg/ui of Blood: slab/slab.blood, slab/layout.blood, slab/fenwick.blood, the building half of view.blood, text/soft_breaks.blood | done | `stagelayout`, with the numbers of slab_layout_tests.blood. See [stagelayout](#stagelayout-boxes-that-lay-themselves-out) for what a window needs and a film does not |
 | comp/rate.blood, stack.blood, world.blood, plan.blood, plan_tests.blood | done | `comp` |
 | tracking/pyramid, klt, corners, support, estimate, anchor | done | `track2d` |
 
@@ -183,6 +184,53 @@ stagelens.show(mut c, s, trunk, pose)   film(mut c, pose)   showBy(jobs, mut c, 
 ```
 
 For parallax, draw a layer with `stagecamera.plane(cam, pose, 0.35)` behind the stage, or with a depth above 1 before it. `stagecamera.rigOf(trunk, slot)` returns `cam`.
+
+### stagelayout: boxes that lay themselves out
+
+Upstream draws every film through `ui.View` of Blood's own packages (`pkg/ui`), which shares out room among rows, columns, stacks and grids. `stagelayout` is that layout. It is a tree that is built anew for every frame and then placed on the stage as ordinary boxes, lines and pictures, so checks, layers and cameras treat it like anything else.
+
+```vela
+v = vector()
+stagelayout.column(mut v, 10.0)
+stagelayout.size(mut v, stagelayout.fixed(320.0), stagelayout.hug())
+stagelayout.pad(mut v, 24.0, 20.0)
+stagelayout.panel(mut v, 18.0, white)
+stagelayout.write(mut v, "Harbor at dawn", title)
+stagelayout.write(mut v, "A longer line wraps at the width of the card and pushes what is below it.", body)
+stagelayout.row(mut v, 8.0)
+stagelayout.write(mut v, "Lisbon", small)
+stagelayout.space(mut v)
+stagelayout.write(mut v, "06:42", small)
+stagelayout.end(mut v)
+stagelayout.end(mut v)
+stagelayout.show(mut v, mut s, stage.rect(80.0, 60.0, 800.0, 420.0))
+```
+
+```vela
+row(mut v, gap)   column(mut v, gap)   stack(mut v)   grid(mut v, gap)   track(mut v, length)
+scroll(mut v, gap, offset)   list(mut v, rows)   rows(heights, heads, offset, view, over) -> Rows   end(mut v)
+write(mut v, words, st)   button(mut v, words, st)   space(mut v)   room(mut v, w, h)
+image(mut v, slot, w, h)   drawing(mut v, slot, w, h)   movie(mut v, slot, ns, w, h)
+
+fixed(pt)   fill()   hug()   share(n) -> Length
+size(mut v, w, h)   atLeast(mut v, w, h)   atMost(mut v, w, h)   pad(mut v, x, y)   insets(mut v, left, top, right, bottom)
+align(mut v, Align)   justify(mut v, Justify)   rightToLeft(mut v)   leftToRight(mut v)
+panel, rounded(mut v, radius, ink)   pill(mut v, ink)   border(mut v, width, ink)   shadow(mut v, blur, dy, alpha)
+clip(mut v)   fade(mut v, opacity)   name(mut v, key)
+trim(mut v)   leading(mut v, pitch, whole)   rise(mut v, u, lift)
+
+show(mut v, mut s, r)   place(mut v, r)   draw(v, mut s)
+where(v, key) -> Rect   last(v)   find(v, key)   rectOf(v, at)   measure(words, st, limit) -> Extent
+```
+
+- The boxes `row` to `list` stay open until their `end`. The calls in the second block change the thing declared last, and after `end` that is the box just closed.
+- A row and a column are as wide as their parent and as high as their content. A stack, a scroll and a list fill their parent. A row centers its children across. `Align.Baseline` puts lines of different sizes on one baseline.
+- A `fill` shares what `fixed` and `hug` leave, within `atLeast` and `atMost`. Where room is short, short texts of a row keep their width and the long ones share the rest and wrap.
+- To draw something of your own in a layout, leave a `room` with a `name`, and paint into `where(v, key)` after `show`.
+- `rows` picks the rows of a long list that a frame has to declare, and the header that stays at the top.
+- A box that cuts its children needs `rounded`, because a cut has circular corners.
+
+Left out, because a film has no use for them: text fields, focus, hover and press, springs between two layouts, terminal cells, accessibility, and the caches that keep a layout from one frame to the next.
 
 ### The kit
 
@@ -275,6 +323,8 @@ pyramid   point   points   detector   detect   estimate   mask, polygon, key, co
 - **kittoken** computes every pose from the time instead of a compiled timeline, and does not round to 1/256.
 - **comp** uses `f64` but refuses the numbers that overflow upstream's `f32`. Errors are messages. A child of a parent without area stays flat also at rest. Upstream does that only for animated parents.
 - **track2d** uses `f64`, up to 3.4e-7 pixels from upstream's `f32` results. `gray` replaces ffmpeg's conversion.
+
+- **Baselines in stagelayout.** Upstream lays a row out as if a baseline were 0.923 of the size below the top of a line, and draws it at 0.993. Beside a title of 44 points a label of 14 then stands 2 points off. Here the layout uses the place where the letters are drawn. Lists add up the heights of their rows for every frame, where upstream keeps a Fenwick tree.
 
 ## Time
 
