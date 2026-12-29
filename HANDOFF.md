@@ -30,6 +30,16 @@ Use the profile for the intended workspace. To use the signed-in Codex CLI direc
 
 The launcher manages its own checkout in `~/Velashot-Mac-check/velashot`. It clones on `main` for reference, switches to `gpu2d-mac-ci` and pulls fast-forward updates only. It stops if the dedicated checkout has edits. Each run creates a new Desktop folder. Only the short `summary.txt` goes over SSH, including on failure. Paths, full logs, source and movies stay on the Mac. Reports arrive under `/workspace/velashot-reports/`, outside Git. Tell the agent when the transfer finishes. To retry just the transfer, append `--send` and the report folder to the same command.
 
+After a failed local suite, the dedicated checkout can resume with:
+
+```sh
+cd "$HOME/Velashot-Mac-check/velashot" && git pull --ff-only && ./mac-check --resume --copy
+```
+
+This verifies the previous full run's Git index, test manifest, stage files and logs. A failed or changed batch runs again. Changes to the renderer or missing history cause a fresh run. The same GPU skip checks, frame comparisons and timings apply. A resumed result has a separate marker and cannot replace a fresh staged check before integration.
+
+With `--copy`, the Mac copies the short summary to the clipboard. If you also specify an SSH destination before `--copy`, the clipboard is used only if delivery fails. The cloud option checks installed Codex CLIs and both standard Codex.app locations for the required tunnel option. With an older CLI, use a configured SSH profile or paste the summary. No upgrade is required for local testing.
+
 For an existing clean test checkout with local `main`, use `./mac-check` directly. It runs `bash tools/check-mac.sh` and prepares the same summary.
 
 The script verifies Metal compute and ray tracing. It clones `https://github.com/xcrap/vela.git` from `dev/0.8` into a new sibling folder, checks out `b79c94c54eda233a4d210d2919b6ad81de41c09b` and initializes the submodules recursively. An existing sibling must already have this revision and all 14 pinned submodules. It installs no system software, changes no branches and publishes nothing.

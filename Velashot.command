@@ -4,20 +4,23 @@ set -euo pipefail
 umask 077
 export PATH="$PATH:/opt/homebrew/bin:/usr/local/bin:$HOME/.cargo/bin:/Applications/Codex.app/Contents/Resources"
 stop() { echo "$*" >&2; exit 1; }
-usage() { echo "Usage: ./Velashot.command [--ssh PROFILE | --cloud ENV_ID ED25519_BASE64] [--send REPORT_DIR]"; }
+usage() { echo "Usage: ./Velashot.command [--resume] [--ssh PROFILE | --cloud ENV_ID ED25519_BASE64] [--copy] [--send REPORT_DIR]"; }
 
 # Validate the shape before cloning. mac-check checks the destination itself.
 args=("$@")
+if [ "${1:-}" = --resume ]; then shift; fi
+remote=no
 case "${1:-}" in
     --help|-h) usage; exit 0 ;;
-    --ssh) [ "$#" -ge 2 ] || { usage; exit 2; }; shift 2 ;;
-    --cloud) [ "$#" -ge 3 ] || { usage; exit 2; }; shift 3 ;;
-    "") ;;
+    --ssh) [ "$#" -ge 2 ] || { usage; exit 2; }; remote=yes; shift 2 ;;
+    --cloud) [ "$#" -ge 3 ] || { usage; exit 2; }; remote=yes; shift 3 ;;
+    ""|--copy) ;;
     *) usage; exit 2 ;;
 esac
+if [ "${1:-}" = --copy ]; then shift; fi
 retry=no
 if [ "$#" -ne 0 ]; then
-    [ "$#" = 2 ] && [ "$1" = --send ] || { usage; exit 2; }
+    [ "$remote" = yes ] && [ "$#" = 2 ] && [ "$1" = --send ] || { usage; exit 2; }
     retry=yes
     # Keep a relative report path valid after switching directories.
     args[${#args[@]}-1]=$(cd "$2" && pwd)
@@ -48,5 +51,7 @@ if [ "$retry" = no ]; then
 fi
 # Bash 3.2 with nounset needs an explicit branch for an empty argument list.
 if [ "${#args[@]}" = 0 ]; then exec ./mac-check; fi
-echo "Only a short summary goes to the Codex workspace. Logs and movies stay on your Mac."
+if [ "$remote" = yes ]; then
+    echo "Only a short summary goes to the Codex workspace. Logs and movies stay on your Mac."
+fi
 exec ./mac-check "${args[@]}"
