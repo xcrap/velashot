@@ -1,0 +1,660 @@
+import linalg
+import mediafolder
+import projectdoc
+import projectdocgen
+import projectdocpath
+import projectdocverify
+import scan
+
+// Timed text for captions: SRT files and transcripts with a time for every word. From the
+// reading half of upstream's src/project/text/captions.blood.
+//
+//     found = projecttextcue.read(mut d, path, rate, limit, clip, mut keys, mut texts, mut times, mut spans, mut first)?
+//
+// fills one entry for each caption. Words of a transcript are joined to phrases of up to 9
+// words and 3.6 seconds that break at sentences, pauses of 0.4 seconds and commas.
+//
+// Times are exact decimals with 18 places, so no cue moves by a frame through rounding.
+// One is two words: whole seconds + BIAS, and the rest in units of 10^-18. The seconds
+// round down, so the rest is never negative. The end of a cue that the cut shortens is
+// CUTOFF, the last frame of the project.
+
+const BIAS = 1000000
+const CUTOFF = 0
+const UNIT = 1000000000000000000
+const MOST_BYTES = 4000000
+const MOST_WORDS = 20000
+const MOST_CUES = 2000
+const PHRASE_WORDS = 9
+
+// Four words for each entry: start and end. A span is six: start, end, the number of its
+// piece of the text, and 0.
+const ROW = 4
+const SPAN = 6
+
+// `words` is 0 for SRT. The last three are only counted when captions are clipped.
+struct Found {
+    timed: bool
+    words: u64
+    total: u64
+    kept: u64
+    shortened: u64
+}
+
+fn cut(s: string, from: u64, to: u64) -> string {
+    part = slice(s, from, to)
+    if !part.ok { return "" }
+    return part.value
+}
+
+// ---- time ----
+
+// -1, 0 or 1. Never with CUTOFF.
+fn compare(t: vector, a: u64, u: vector, b: u64) -> i64 {
+    if t[a] < u[b] { return -1 }
+    if t[a] > u[b] { return 1 }
+    if t[a + 1] < u[b + 1] { return -1 }
+    if t[a + 1] > u[b + 1] { return 1 }
+    return 0
+}
+
+// A moment on the frames of the project: the last frame that starts at it or before, and
+// whether it is exactly that frame's start.
+struct Moment {
+    frame: i64
+    exact: bool
+}
+
+fn floorDiv(a: i64, b: i64) -> i64 {
+    q = a / b
+    if a < 0 && q * b != a { return q - 1 }
+    return q
+}
+
+fn momentOf(seconds: u64, rest: u64, rate: linalg.Ratio) -> Moment {
+    top = u64(rate.top)
+    a = rest / 1000000000 * top
+    b = rest % 1000000000 * top
+    part = a % 1000000000 * 1000000000 + b
+    n = (i64(seconds) - BIAS) * rate.top + i64(a / 1000000000 + part / UNIT)
+    frame = floorDiv(n, rate.bottom)
+    return Moment(frame, frame * rate.bottom == n && part % UNIT == 0)
+}
+
+// The first frame that does not start before a time.
+fn frame(seconds: u64, rest: u64, rate: linalg.Ratio, limit: i64) -> i64 {
+    if seconds == CUTOFF { return limit }
+    m = momentOf(seconds, rest, rate)
+    if m.exact { return m.frame }
+    return m.frame + 1
+}
+
+fn frameAt(times: vector, at: u64, rate: linalg.Ratio, limit: i64) -> i64 {
+    return frame(times[at], times[at + 1], rate, limit)
+}
+
+// Whether a time comes after the start of a frame.
+fn past(seconds: u64, rest: u64, limit: i64, rate: linalg.Ratio) -> bool {
+    m = momentOf(seconds, rest, rate)
+    return m.frame > limit || (m.frame == limit && !m.exact)
+}
+
+fn before(seconds: u64, rest: u64, limit: i64, rate: linalg.Ratio) -> bool {
+    m = momentOf(seconds, rest, rate)
+    return m.frame < limit
+}
+
+// Whether more than `span` lies between a start and an end. Both are places in `t`.
+fn longer(t: vector, start: u64, end: u64, span: u64, spanRest: u64, rate: linalg.Ratio, limit: i64) -> bool {
+    seconds = t[start] + span
+    rest = t[start + 1] + spanRest
+    if rest >= UNIT {
+        rest = rest - UNIT
+        seconds = seconds + 1
+    }
+    if t[end] == CUTOFF { return before(seconds, rest, limit, rate) }
+    return t[end] > seconds || (t[end] == seconds && t[end + 1] > rest)
+}
+
+// A JSON number as an exact time, at most a day and with at most 18 decimals. Pushes two
+// words, or nothing when it is out of range.
+fn exact(s: string, from: u64, to: u64, signed: bool, mut out: vector) -> bool {
+    at = from
+    minus = false
+    if at < to { minus = s[at] == '-' }
+    digits = byteVector()
+    places = i64(0)
+    dot = false
+    while at < to {
+        c = s[at]
+        if c == 'e' || c == 'E' { break }
+        if c == '.' { dot = true }
+        if c >= '0' && c <= '9' {
+            if dot { places = places + 1 }
+            if c != '0' || digits.len > 0 { push(mut digits, c - '0') }
+        }
+        at = at + 1
+    }
+    power = i64(0)
+    if at < to {
+        at = at + 1
+        down = false
+        if at < to { down = s[at] == '-' }
+        while at < to {
+            if s[at] >= '0' && s[at] <= '9' && power < 100000000 { power = power * 10 + i64(s[at] - '0') }
+            at = at + 1
+        }
+        if down { power = i64(0) - power }
+    }
+    shift = power - places + 18
+    if shift < 0 { return false }
+    if digits.len == 0 {
+        push(mut out, BIAS)
+        push(mut out, 0)
+        return true
+    }
+    if digits.len > 23 || shift > 23 { return false }
+    if digits.len + u64(shift) > 23 { return false }
+    for i in 0..u64(shift) { push(mut digits, 0) }
+    seconds = 0
+    rest = 0
+    for i in 0..digits.len {
+        if i + 18 < digits.len { seconds = seconds * 10 + digits[i] } else { rest = rest * 10 + digits[i] }
+    }
+    if seconds > 86400 || (seconds == 86400 && rest > 0) { return false }
+    if minus && !signed && (seconds > 0 || rest > 0) { return false }
+    signedTime(minus, seconds, rest, mut out)
+    return true
+}
+
+fn signedTime(minus: bool, seconds: u64, rest: u64, mut out: vector) {
+    if !minus {
+        push(mut out, BIAS + seconds)
+        push(mut out, rest)
+    } else if rest == 0 {
+        push(mut out, BIAS - seconds)
+        push(mut out, 0)
+    } else {
+        push(mut out, BIAS - seconds - 1)
+        push(mut out, UNIT - rest)
+    }
+}
+
+// ---- text ----
+
+// The text without white space at its ends.
+fn strip(s: string) -> string {
+    from = s.len
+    to = 0
+    at = 0
+    while at < s.len {
+        r = projectdocgen.runeAt(s, at)
+        if !projectdocgen.isSpace(r.code) {
+            if from == s.len { from = at }
+            to = r.next
+        }
+        at = r.next
+    }
+    if to == 0 { return "" }
+    return cut(s, from, to)
+}
+
+fn words(s: string) -> u64 {
+    n = 0
+    inside = false
+    at = 0
+    while at < s.len {
+        r = projectdocgen.runeAt(s, at)
+        blank = projectdocgen.isSpace(r.code)
+        if !blank && !inside { n = n + 1 }
+        inside = !blank
+        at = r.next
+    }
+    return n
+}
+
+fn lines(s: string, mut out: stringVector) {
+    clear(mut out)
+    from = 0
+    for i in 0..s.len + 1 {
+        ends = i == s.len
+        if !ends { ends = s[i] == '\n' }
+        if ends {
+            push(mut out, cut(s, from, i))
+            from = i + 1
+        }
+    }
+}
+
+fn padded(n: u64) -> string {
+    s = text(n)
+    while s.len < 4 { s = "0" + s }
+    return s
+}
+
+// ---- transcripts ----
+
+fn skipSpace(s: string, from: u64) -> u64 {
+    at = from
+    while at < s.len {
+        if s[at] != ' ' && s[at] != '\n' && s[at] != '\t' && s[at] != '\r' { break }
+        at = at + 1
+    }
+    return at
+}
+
+fn skipText(s: string, from: u64) -> u64 {
+    at = from + 1
+    while at < s.len {
+        if s[at] == '"' { return at + 1 }
+        if s[at] == '\\' { at = at + 1 }
+        at = at + 1
+    }
+    return s.len
+}
+
+// The place after a JSON value. The text has been parsed before, so it is well formed.
+fn skipValue(s: string, from: u64) -> u64 {
+    at = from
+    depth = 0
+    while at < s.len {
+        c = s[at]
+        if c == '"' {
+            at = skipText(s, at)
+            if depth == 0 { return at }
+        } else if c == '{' || c == '[' {
+            depth = depth + 1
+            at = at + 1
+        } else if c == '}' || c == ']' {
+            if depth == 0 { return at }
+            depth = depth - 1
+            at = at + 1
+            if depth == 0 { return at }
+        } else if depth == 0 && (c == ',' || c == ' ' || c == '\n' || c == '\t' || c == '\r') {
+            return at
+        } else {
+            at = at + 1
+        }
+    }
+    return at
+}
+
+// Where the value of a field begins in the text of an object, or the length of the text.
+fn fieldAt(s: string, from: u64, name: string, mut d: vector) -> u64 {
+    if from >= s.len { return s.len }
+    if s[from] != '{' { return s.len }
+    at = skipSpace(s, from + 1)
+    while at < s.len {
+        if s[at] != '"' { return s.len }
+        key = projectdoc.parseText(s, at, mut d)
+        after = skipText(s, at)
+        at = skipSpace(s, skipSpace(s, after) + 1)
+        if key.ok {
+            step = key.value
+            if projectdoc.is(d, step.value, name) { return at }
+        }
+        at = skipSpace(s, skipValue(s, at))
+        if at >= s.len || s[at] == '}' { return s.len }
+        at = skipSpace(s, at + 1)
+    }
+    return s.len
+}
+
+fn transcript(mut d: vector, s: string, signed: bool, mut keys: stringVector, mut texts: stringVector, mut times: vector) -> Result {
+    parsed = projectdoc.parse(mut d, s)
+    if !parsed.ok {
+        p = projectdoc.problem(parsed.error)
+        if p.code == "not_implemented" || p.code == "invalid" { return failure(parsed.error) }
+        return failure(projectdoc.invalid("input", "invalid transcript JSON: " + p.message))
+    }
+    list = projectdoc.get(d, parsed.value, "words")
+    n = 0
+    if projectdoc.isMap(d, parsed.value) && projectdoc.isList(d, list) { n = projectdoc.count(d, list) }
+    projectdoc.require(n > 0 && n <= MOST_WORDS, "words", "expected 1..20000 timed words")?
+    at = skipSpace(s, fieldAt(s, skipSpace(s, 0), "words", mut d) + 1)
+    low = "0"
+    if signed { low = "-86400" }
+    for i in 0..n {
+        field = "words[" + text(i) + "]"
+        v = projectdoc.item(d, list, i)
+        projectdoc.require(projectdoc.isMap(d, v), field, "expected an object with text, start and end")?
+        said = projectdoc.getText(d, v, "text")
+        projectdoc.require(words(said) == 1, field + ".text", "expected one nonblank word")?
+        for side in 0..2 {
+            name = "start"
+            if side == 1 { name = "end" }
+            ok = projectdoc.isNumber(d, projectdoc.get(d, v, name))
+            if ok {
+                from = fieldAt(s, at, name, mut d)
+                ok = exact(s, from, skipValue(s, from), signed, mut times)
+            }
+            projectdoc.require(ok, field + "." + name, "expected numeric seconds in " + low + "..86400 with at most 18 decimal places")?
+        }
+        k = i * ROW
+        ok = compare(times, k, times, k + 2) < 0
+        if ok && i > 0 { ok = compare(times, k, times, k - 2) >= 0 }
+        projectdoc.require(ok, field, "empty, overlapping or out-of-order word")?
+        push(mut keys, "w" + padded(i + 1))
+        push(mut texts, strip(said))
+        at = skipSpace(s, skipSpace(s, skipValue(s, at)) + 1)
+    }
+    return success("")
+}
+
+// ---- SRT ----
+
+fn digit(s: string, at: u64, most: u64) -> bool {
+    return s[at] >= '0' && s[at] <= most
+}
+
+// "HH:MM:SS,mmm" as a time.
+fn stamp(given: string, field: string, signed: bool, mut out: vector) -> Result {
+    s = given
+    minus = false
+    if signed && s.len > 0 { minus = s[0] == '-' }
+    if minus { s = cut(s, 1, s.len) }
+    ok = s.len == 12
+    if ok {
+        ok = digit(s, 0, '9') && digit(s, 1, '9') && s[2] == ':' && digit(s, 3, '5') && digit(s, 4, '9') && s[5] == ':'
+        ok = ok && digit(s, 6, '5') && digit(s, 7, '9') && s[8] == ',' && digit(s, 9, '9') && digit(s, 10, '9') && digit(s, 11, '9')
+    }
+    projectdoc.require(ok, field, "expected HH:MM:SS,mmm")?
+    h = (s[0] - '0') * 10 + s[1] - '0'
+    m = (s[3] - '0') * 10 + s[4] - '0'
+    n = (s[6] - '0') * 10 + s[7] - '0'
+    ms = (s[9] - '0') * 100 + (s[10] - '0') * 10 + s[11] - '0'
+    signedTime(minus, (h * 60 + m) * 60 + n, ms * 1000000000000000, mut out)
+    return success("")
+}
+
+// Cuts at blank lines, which may hold spaces.
+fn blocks(s: string, mut out: stringVector) {
+    start = 0
+    i = 0
+    while i < s.len {
+        next = i + 1
+        if s[i] == '\n' {
+            j = next
+            while j < s.len {
+                if s[j] != ' ' && s[j] != '\t' { break }
+                j = j + 1
+            }
+            if j < s.len {
+                if s[j] == '\n' {
+                    push(mut out, cut(s, start, i))
+                    while j < s.len {
+                        if s[j] != '\n' { break }
+                        j = j + 1
+                    }
+                    start = j
+                    next = j
+                }
+            }
+        }
+        i = next
+    }
+    push(mut out, cut(s, start, s.len))
+}
+
+// The place of "-->" when it stands exactly once, or the length of the line.
+fn arrow(s: string) -> u64 {
+    at = s.len
+    i = 0
+    while i + 3 <= s.len {
+        if s[i] == '-' && s[i + 1] == '-' && s[i + 2] == '>' {
+            if at != s.len { return s.len }
+            at = i
+            i = i + 3
+        } else {
+            i = i + 1
+        }
+    }
+    return at
+}
+
+fn srt(s: string, signed: bool, mut keys: stringVector, mut texts: stringVector, mut times: vector) -> Result {
+    cues = stringVector()
+    blocks(strip(s), mut cues)
+    seen = dict()
+    last = vector()
+    push(mut last, BIAS)
+    push(mut last, 0)
+    if signed { last[0] = BIAS - 86400 }
+    day = vector()
+    push(mut day, BIAS + 86400)
+    push(mut day, 0)
+    rows = stringVector()
+    for i in 0..cues.len {
+        field = "srt[" + text(i) + "]"
+        projectdoc.require(i < MOST_CUES, "input", "expected at most 2000 cues")?
+        lines(cues[i], mut rows)
+        first = strip(rows[0])
+        ok = rows.len >= 3 && first.len > 0 && first.len <= 12
+        n = 0
+        for c in first {
+            if c < '0' || c > '9' { ok = false } else if ok { n = n * 10 + c - '0' }
+        }
+        projectdoc.require(ok, field, "expected a numbered SRT cue with a time range and text")?
+        key = "s" + padded(n)
+        projectdoc.require(seen[key] == 0, field, "duplicate caption ID")?
+        seen[key] = 1
+        row = rows[1]
+        mid = arrow(row)
+        projectdoc.require(mid < row.len, field, "expected start --> end")?
+        stamp(strip(cut(row, 0, mid)), field, signed, mut times)?
+        stamp(strip(cut(row, mid + 3, row.len)), field, signed, mut times)?
+        k = i * ROW
+        ok = compare(last, 0, times, k) <= 0 && compare(times, k, times, k + 2) < 0 && compare(times, k + 2, day, 0) <= 0
+        projectdoc.require(ok, field, "empty, overlapping or out-of-order cue, or beyond 24 hours")?
+        last[0] = times[k + 2]
+        last[1] = times[k + 3]
+        said = strip(rows[2])
+        for r in 3..rows.len { said = said + "\n" + strip(rows[r]) }
+        push(mut keys, key)
+        push(mut texts, said)
+    }
+    return success("")
+}
+
+// ---- phrases ----
+
+fn lastByte(s: string) -> u64 {
+    if s.len == 0 { return 0 }
+    return s[s.len - 1]
+}
+
+fn sentence(s: string) -> bool {
+    c = lastByte(s)
+    return c == '.' || c == '!' || c == '?'
+}
+
+fn clause(s: string) -> bool {
+    c = lastByte(s)
+    return c == ',' || c == ';' || c == ':'
+}
+
+// Joins words to phrases. `first` gets the first span of every phrase and how many it has.
+fn phrases(rate: linalg.Ratio, limit: i64, mut keys: stringVector, mut texts: stringVector, mut times: vector, mut spans: vector, mut first: vector) {
+    names = stringVector()
+    said = stringVector()
+    spent = vector()
+    n = keys.len
+    i = 0
+    while i < n {
+        j = i + 1
+        while j < n {
+            if sentence(texts[j - 1]) { break }
+            // A pause of 0.4 seconds ends a phrase.
+            if times[(j - 1) * ROW + 2] != CUTOFF {
+                gap = times[j * ROW] - times[(j - 1) * ROW + 2]
+                rest = times[j * ROW + 1]
+                if rest < times[(j - 1) * ROW + 3] {
+                    rest = rest + UNIT
+                    gap = gap - 1
+                }
+                if gap > 0 || rest - times[(j - 1) * ROW + 3] >= 400000000000000000 { break }
+            }
+            if j - i >= PHRASE_WORDS || longer(times, i * ROW, j * ROW + 2, 3, 600000000000000000, rate, limit) {
+                stop = 0
+                for k in i + 3..j + 1 { if clause(texts[k - 1]) { stop = k } }
+                if stop > 0 {
+                    j = stop
+                } else if j - i >= 5 {
+                    // Leaves three words for the next phrase when this one would leave one.
+                    if j + 1 == n { j = j - 2 } else if sentence(texts[j]) { j = j - 2 }
+                }
+                break
+            }
+            j = j + 1
+        }
+        row = ""
+        pieces = 0
+        push(mut first, spans.len / SPAN)
+        push(mut first, j - i)
+        for k in i..j {
+            token = texts[k]
+            if token.len > 0 {
+                c = token[0]
+                if pieces > 0 && (c == ',' || c == '.' || c == ';' || c == ':' || c == '!' || c == '?') {
+                    row = row + token
+                } else {
+                    if pieces > 0 { row = row + " " }
+                    row = row + token
+                    pieces = pieces + 1
+                }
+            }
+            for w in 0..ROW { push(mut spans, times[k * ROW + w]) }
+            push(mut spans, pieces - 1)
+            push(mut spans, 0)
+        }
+        push(mut names, keys[i])
+        push(mut said, row)
+        push(mut spent, times[i * ROW])
+        push(mut spent, times[i * ROW + 1])
+        push(mut spent, times[(j - 1) * ROW + 2])
+        push(mut spent, times[(j - 1) * ROW + 3])
+        i = j
+    }
+    clear(mut keys)
+    clear(mut texts)
+    clear(mut times)
+    for k in 0..names.len {
+        push(mut keys, names[k])
+        push(mut texts, said[k])
+    }
+    for w in spent { push(mut times, w) }
+}
+
+// ---- files ----
+
+fn plainLines(s: string) -> string {
+    b = byteVector()
+    for i in 0..s.len {
+        c = s[i]
+        if c == '\r' {
+            push(mut b, '\n')
+        } else if c != '\n' {
+            push(mut b, c)
+        } else if i == 0 {
+            push(mut b, c)
+        } else if s[i - 1] != '\r' {
+            push(mut b, c)
+        }
+    }
+    return projectdoc.asString(b)
+}
+
+fn loaded(path: string) -> Result {
+    real = projectdocpath.realOr(path)
+    folder = mediafolder.open(projectdocpath.parent(real))
+    if !folder.ok { return failure(projectdoc.broken(projectdocpath.systemError(folder.error, path))) }
+    f = folder.value
+    raw = mediafolder.read(f, projectdocpath.lastName(real), MOST_BYTES + 1)
+    mediafolder.close(f)
+    if !raw.ok {
+        if mediafolder.trouble(raw.error) == mediafolder.Trouble.TooBig { return failure(projectdoc.invalid("input", "expected at most 4000000 bytes")) }
+        return failure(projectdoc.broken(projectdocpath.systemError(raw.error, path)))
+    }
+    frozen = raw.value
+    data = thaw(frozen)
+    projectdoc.require(data.len <= MOST_BYTES, "input", "expected at most 4000000 bytes")?
+    s = scan.asText(data)
+    if !s.ok { return failure(projectdoc.broken(projectdocverify.badText(data))) }
+    all = s.value
+    if data.len >= 3 { if data[0] == 239 && data[1] == 187 && data[2] == 191 { all = cut(all, 3, all.len) } }
+    all = plainLines(all)
+    projectdoc.require(words(all) > 0, "input", "empty caption file")?
+    return success(all)
+}
+
+// A report of what clipping to the cut removed.
+fn report(mut d: vector, f: Found, limit: i64) -> u64 {
+    out = vector()
+    unit = "cues"
+    if f.timed { unit = "words" }
+    projectdoc.addText(mut d, mut out, "unit", unit)
+    projectdoc.addInt(mut d, mut out, "cut_frames", limit)
+    projectdoc.addInt(mut d, mut out, "input", i64(f.total))
+    projectdoc.addInt(mut d, mut out, "kept", i64(f.kept))
+    projectdoc.addInt(mut d, mut out, "dropped", i64(f.total - f.kept))
+    projectdoc.addInt(mut d, mut out, "shortened", i64(f.shortened))
+    return projectdoc.made(mut d, out)
+}
+
+// With `clip`, only what lies between frame 0 and `limit` is kept, and times may be
+// negative.
+fn read(mut d: vector, path: string, rate: linalg.Ratio, limit: i64, clip: bool, mut keys: stringVector, mut texts: stringVector, mut times: vector, mut spans: vector, mut first: vector) -> Result<Found> {
+    s = loaded(path)?
+    return parse(mut d, s, rate, limit, clip, mut keys, mut texts, mut times, mut spans, mut first)
+}
+
+fn parse(mut d: vector, s: string, rate: linalg.Ratio, limit: i64, clip: bool, mut keys: stringVector, mut texts: stringVector, mut times: vector, mut spans: vector, mut first: vector) -> Result<Found> {
+    head = strip(s)
+    timed = false
+    if head.len > 0 { timed = head[0] == '{' || head[0] == '[' }
+    names = stringVector()
+    said = stringVector()
+    raw = vector()
+    if timed { transcript(mut d, s, clip, mut names, mut said, mut raw)? } else { srt(s, clip, mut names, mut said, mut raw)? }
+    shortened = 0
+    for i in 0..names.len {
+        k = i * ROW
+        a = raw[k]
+        aRest = raw[k + 1]
+        b = raw[k + 2]
+        bRest = raw[k + 3]
+        keep = true
+        if clip {
+            early = a < BIAS
+            if early {
+                a = BIAS
+                aRest = 0
+            }
+            keep = (b > BIAS || (b == BIAS && bRest > 0)) && !past(a, aRest, limit - 1, rate)
+            late = past(b, bRest, limit, rate)
+            if keep && (early || late) { shortened = shortened + 1 }
+            if late {
+                b = CUTOFF
+                bRest = 0
+            }
+        }
+        if keep {
+            push(mut keys, names[i])
+            push(mut texts, said[i])
+            push(mut times, a)
+            push(mut times, aRest)
+            push(mut times, b)
+            push(mut times, bRest)
+        }
+    }
+    found = Found(timed, 0, names.len, keys.len, shortened)
+    if timed { found = Found(timed, keys.len, names.len, keys.len, shortened) }
+    if clip && keys.len == 0 {
+        more = vector()
+        projectdoc.add(mut d, mut more, "truncation", report(mut d, found, limit))
+        extra = projectdoc.encode(d, projectdoc.made(mut d, more))
+        return failure(projectdoc.trouble("invalid", "input", "no captions intersect project frames [0," + text(limit) + ")", extra.value))
+    }
+    if timed { phrases(rate, limit, mut keys, mut texts, mut times, mut spans, mut first) }
+    return success(found)
+}

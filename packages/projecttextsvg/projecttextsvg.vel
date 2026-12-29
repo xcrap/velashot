@@ -1,0 +1,1239 @@
+import decimal
+import mediafolder
+import num
+import projectdoc
+import projectdoccheck
+import projectdocgen
+import projectdocpath
+import projectdocsave
+import projectdocvalid
+import projectops
+import projecttext
+import projecttextargs
+import scan
+import svg
+
+// Turns a local SVG file into editable path clips and groups. From upstream's
+// src/project/text/svg.blood, svg_plan.blood and svg_xml.blood, with the strict half of
+// src/geometry/svg/xml.blood, scan.blood and path.blood.
+//
+// Projects accept far less SVG than `svg.parse` does: groups, paths, circles and rects with
+// flat paint, and transforms that keep shapes similar. `check` refuses the rest with
+// upstream's messages, so call it before `svg.parse`:
+//
+//     projecttextsvg.check(source)?
+//     svg.parse(source, svg.limits(), mut doc, mut ids)?
+//
+// `plan` answers with the operations for the command `apply`; the project is not written.
+
+const MAX_BYTES = 131072
+const MAX_NODES = 128
+const MAX_DEPTH = 16
+const MAX_COORD = 65536.0
+const MAX_PATHS = 64
+const MAX_GROUPS = 64
+const MAX_COMMANDS = 4096
+const PER_PATH = 256
+const WELL = "not well-formed (invalid token)"
+
+fn wrong(message: string) -> string {
+    return projectdoc.invalid("input", message)
+}
+
+fn need(ok: bool, message: string) -> Result {
+    if ok { return success("") }
+    return failure(wrong(message))
+}
+
+// The first characters of a text, for messages.
+fn start(s: string, most: u64) -> string {
+    seen = 0
+    for i in 0..s.len {
+        if (s[i] & 192) != 128 {
+            if seen == most {
+                r = slice(s, 0, i)
+                return r.value
+            }
+            seen = seen + 1
+        }
+    }
+    return s
+}
+
+// ---------------------------------------------------------------------------
+// XML (xml.blood). A node is four words: depth, tag, and its first and last attribute.
+
+const SVG = 0
+const G = 1
+const PATH = 2
+const CIRCLE = 3
+const RECT = 4
+const OTHER = 5
+
+fn tagOf(s: string) -> u64 {
+    if s == "svg" { return SVG }
+    if s == "g" { return G }
+    if s == "path" { return PATH }
+    if s == "circle" { return CIRCLE }
+    if s == "rect" { return RECT }
+    return OTHER
+}
+
+fn malformed(s: string, at: u64, what: string) -> string {
+    line = 1
+    column = 0
+    for i in 0..at {
+        if s[i] == 10 {
+            line = line + 1
+            column = 0
+        } else if (s[i] & 192) != 128 {
+            column = column + 1
+        }
+    }
+    return wrong("malformed SVG: " + what + ": line " + text(line) + ", column " + text(column))
+}
+
+fn nameEnd(s: string, from: u64, tag: u64) -> Result<u64> {
+    if from >= s.len { return failure(malformed(s, tag, "unclosed token")) }
+    c = svg.charAt(s, from)
+    if !svg.nameStart(c.code) { return failure(malformed(s, from, WELL)) }
+    at = from + c.size
+    while at < s.len {
+        c = svg.charAt(s, at)
+        k = c.code
+        more = svg.nameStart(k) || svg.digit(k) || k == '-' || k == '.' || k == 0xb7 || (k >= 0x300 && k <= 0x36f) || k == 0x203f || k == 0x2040
+        if !more { return success(at) }
+        at = at + c.size
+    }
+    return success(at)
+}
+
+fn paintKey(key: string) -> bool {
+    return key == "fill" || key == "fill-rule" || key == "stroke" || key == "stroke-width" || key == "stroke-linecap" || key == "stroke-linejoin" || key == "color"
+}
+
+fn accepts(tag: u64, key: string) -> bool {
+    if key == "id" || key == "transform" || paintKey(key) { return true }
+    if tag == SVG { return key == "viewBox" || key == "width" || key == "height" || key == "preserveAspectRatio" }
+    if tag == PATH { return key == "d" }
+    if tag == CIRCLE { return key == "cx" || key == "cy" || key == "r" }
+    if tag == RECT { return key == "x" || key == "y" || key == "width" || key == "height" || key == "rx" || key == "ry" }
+    return false
+}
+
+// Tabs and line ends inside a value count as spaces.
+fn valueText(s: string, from: u64, to: u64) -> string {
+    plain = true
+    for i in from..to { if s[i] < 32 { plain = false } }
+    if plain {
+        r = slice(s, from, to)
+        return r.value
+    }
+    out = byteVector()
+    for i in from..to { if s[i] < 32 { push(mut out, ' ') } else { push(mut out, s[i]) } }
+    return projectdoc.asString(out)
+}
+
+// Reads one start tag. state[0] is where it ends and state[1] says that it closes itself.
+fn element(s: string, from: u64, depth: u64, parent: u64, mut nodes: vector, mut keys: stringVector, mut values: stringVector, mut state: u64[]) -> Result {
+    at = nameEnd(s, from + 1, from)?
+    name = slice(s, from + 1, at)?
+    first = keys.len
+    open = true
+    state[1] = 0
+    while open {
+        gap = at
+        while at < s.len && svg.white(s[at]) { at = at + 1 }
+        if at >= s.len { return failure(malformed(s, from, "unclosed token")) }
+        if s[at] == '>' {
+            open = false
+            at = at + 1
+        } else if s[at] == '/' {
+            if at + 1 >= s.len { return failure(malformed(s, from, "unclosed token")) }
+            if s[at + 1] != '>' { return failure(malformed(s, at + 1, WELL)) }
+            open = false
+            state[1] = 1
+            at = at + 2
+        } else {
+            if gap == at { return failure(malformed(s, at, WELL)) }
+            keyAt = at
+            at = nameEnd(s, at, from)?
+            key = slice(s, keyAt, at)?
+            while at < s.len && svg.white(s[at]) { at = at + 1 }
+            if at >= s.len { return failure(malformed(s, from, "unclosed token")) }
+            if s[at] != '=' { return failure(malformed(s, at, WELL)) }
+            at = at + 1
+            while at < s.len && svg.white(s[at]) { at = at + 1 }
+            if at >= s.len { return failure(malformed(s, from, "unclosed token")) }
+            quote = s[at]
+            if quote != '"' && quote != 39 { return failure(malformed(s, at, WELL)) }
+            at = at + 1
+            begin = at
+            while at < s.len && s[at] != quote {
+                c = svg.charAt(s, at)
+                if c.code == '<' || !svg.allowed(c.code) { return failure(malformed(s, at, WELL)) }
+                at = at + c.size
+            }
+            if at >= s.len { return failure(malformed(s, from, "unclosed token")) }
+            if svg.find(keys, first, keys.len, key) < keys.len { return failure(malformed(s, keyAt, "duplicate attribute")) }
+            push(mut keys, key)
+            push(mut values, valueText(s, begin, at))
+            at = at + 1
+        }
+    }
+    need(nodes.len / 4 < MAX_NODES && depth < MAX_DEPTH, "SVG node or depth limit exceeded")?
+    tag = tagOf(name)
+    if depth == 0 {
+        space = svg.find(keys, first, keys.len, "xmlns")
+        right = tag == SVG && space < keys.len
+        if right { right = values[space] == "http://www.w3.org/2000/svg" }
+        need(right, "expected an <svg> root with xmlns=\"http://www.w3.org/2000/svg\"")?
+    } else {
+        need(parent <= G && tag != SVG && tag != OTHER, "unsupported element: " + start(name, 60))?
+    }
+    for i in first..keys.len {
+        known = accepts(tag, keys[i]) || (depth == 0 && keys[i] == "xmlns")
+        need(known, name + ": unsupported attribute " + start(keys[i], 60))?
+    }
+    push(mut nodes, depth)
+    push(mut nodes, tag)
+    push(mut nodes, first)
+    push(mut nodes, keys.len)
+    state[0] = at
+    return success(name)
+}
+
+// Without the byte order mark, and with every line end as a single newline.
+fn normal(s: string) -> string {
+    from = 0
+    if s.len >= 3 && s[0] == 0xef && s[1] == 0xbb && s[2] == 0xbf { from = 3 }
+    returns = false
+    for i in from..s.len { if s[i] == 13 { returns = true } }
+    if !returns {
+        r = slice(s, from, s.len)
+        return r.value
+    }
+    out = byteVector()
+    for i in from..s.len {
+        after = false
+        if s[i] == 10 && i > from { after = s[i - 1] == 13 }
+        if s[i] == 13 { push(mut out, 10) } else if !after { push(mut out, s[i]) }
+    }
+    return projectdoc.asString(out)
+}
+
+// Reads a document into nodes and their attributes.
+fn read(raw: string, mut nodes: vector, mut keys: stringVector, mut values: stringVector) -> Result {
+    need(raw.len > 0 && raw.len <= MAX_BYTES, "expected 1..131072 bytes")?
+    for i in 0..raw.len {
+        c = raw[i]
+        bad = c == 0 || c == '&'
+        if c == '<' && i + 1 < raw.len { bad = raw[i + 1] == '!' || raw[i + 1] == '?' }
+        need(!bad, "XML declarations, comments, processing instructions and entities are unsupported")?
+    }
+    s = normal(raw)
+    at = 0
+    while at < s.len && svg.white(s[at]) { at = at + 1 }
+    if at >= s.len { return failure(malformed(s, s.len, "no element found")) }
+    if s[at] != '<' {
+        p = at
+        while p < s.len && s[p] != '<' && !svg.white(s[p]) { p = p + 1 }
+        if p < s.len && s[p] == '<' { return failure(malformed(s, p, WELL)) }
+        return failure(malformed(s, at, "syntax error"))
+    }
+    names = stringVector()
+    tags = vector()
+    state = array(2)
+    name = element(s, at, 0, OTHER, mut nodes, mut keys, mut values, mut state)?
+    at = state[0]
+    depth = 0
+    if state[1] == 0 {
+        depth = 1
+        push(mut names, name)
+        push(mut tags, SVG)
+    }
+    while depth > 0 {
+        if at >= s.len { return failure(malformed(s, s.len, "no element found")) }
+        if s[at] != '<' {
+            from = at
+            while at < s.len && s[at] != '<' {
+                c = svg.charAt(s, at)
+                if !svg.allowed(c.code) { return failure(malformed(s, at, WELL)) }
+                if c.code == ']' && at + 2 < s.len && s[at + 1] == ']' && s[at + 2] == '>' { return failure(malformed(s, at + 2, WELL)) }
+                at = at + c.size
+            }
+            need(svg.blank(s, from, at), "unexpected SVG text")?
+        } else if at + 1 >= s.len {
+            return failure(malformed(s, at, "unclosed token"))
+        } else if s[at + 1] == '/' {
+            end = nameEnd(s, at + 2, at)?
+            closing = slice(s, at + 2, end)?
+            while end < s.len && svg.white(s[end]) { end = end + 1 }
+            if end >= s.len { return failure(malformed(s, at, "unclosed token")) }
+            if s[end] != '>' { return failure(malformed(s, end, WELL)) }
+            if closing != names[depth - 1] { return failure(malformed(s, at + 2, "mismatched tag")) }
+            at = end + 1
+            depth = depth - 1
+        } else {
+            child = element(s, at, depth, tags[depth - 1], mut nodes, mut keys, mut values, mut state)?
+            at = state[0]
+            if state[1] == 0 {
+                tag = nodes[nodes.len - 3]
+                if depth < names.len {
+                    names[depth] = child
+                    tags[depth] = tag
+                } else {
+                    push(mut names, child)
+                    push(mut tags, tag)
+                }
+                depth = depth + 1
+            }
+        }
+    }
+    while at < s.len && svg.white(s[at]) { at = at + 1 }
+    if at < s.len {
+        closes = s[at] == '<' && at + 1 < s.len
+        if closes { closes = s[at + 1] == '/' }
+        if closes { return failure(malformed(s, at + 1, WELL)) }
+        return failure(malformed(s, at, "junk after document element"))
+    }
+    return success("")
+}
+
+fn attribute(keys: stringVector, values: stringVector, first: u64, end: u64, key: string, other: string) -> string {
+    i = svg.find(keys, first, end, key)
+    if i < end { return values[i] }
+    return other
+}
+
+// ---------------------------------------------------------------------------
+// Numbers (scan.blood)
+
+fn number(s: string) -> Result<f64> {
+    fine = s.len > 0 && svg.characters(s) <= 48
+    if fine { fine = svg.numberEnd(s, 0, s.len) == s.len }
+    need(fine, "expected a unitless number: " + start(s, 50))?
+    n = decimal.read(s, 0, s.len)
+    fine = n.ok
+    if fine { fine = decimal.finite(n.value) && num.abs(n.value) <= MAX_COORD }
+    need(fine, "SVG number outside ±65536")?
+    return success(n.value)
+}
+
+fn command(c: u64) -> bool {
+    u = c
+    if c >= 'a' && c <= 'z' { u = c - 32 }
+    return u == 'M' || u == 'L' || u == 'H' || u == 'V' || u == 'C' || u == 'S' || u == 'Q' || u == 'T' || u == 'Z'
+}
+
+// Two words a token: a command letter or 0, then the bits of a number.
+fn tokens(s: string, path: bool, mut out: vector) -> Result {
+    most = 4
+    if path { most = 7 * PER_PATH }
+    i = 0
+    before = 0
+    while i < s.len {
+        from = i
+        c = s[i]
+        i = svg.numberEnd(s, from, s.len)
+        isNumber = i > from
+        letter = !isNumber && svg.letter(c)
+        if !isNumber { i = i + 1 }
+        if isNumber || letter {
+            gap = svg.trim(s, before, from)
+            if gap.from < gap.to {
+                fine = gap.to - gap.from == 1 && s[gap.from] == ',' && !letter && out.len > 0
+                if fine { fine = out[out.len - 2] == 0 }
+                need(fine, "invalid numeric separator")?
+            }
+            need(path || out.len == 0 || from > before, "missing numeric separator")?
+            item = slice(s, from, i)?
+            if letter {
+                need(path && command(c), "unsupported SVG command: " + item)?
+                push(mut out, c)
+                push(mut out, 0)
+            } else {
+                value = number(item)?
+                push(mut out, 0)
+                push(mut out, floatBits(value))
+            }
+            need(out.len / 2 <= most, "too many SVG parameters")?
+            before = i
+        }
+    }
+    need(out.len > 0 && svg.blank(s, before, s.len), "missing or malformed SVG data")?
+    return success("")
+}
+
+// ---------------------------------------------------------------------------
+// Outlines (path.blood). A row is seven words: 0 M, 1 L, 3 C or 4 Z, then three points.
+
+const ROW = 7
+
+fn row(mut rows: vector, kind: u64, x1: f64, y1: f64, x2: f64, y2: f64, x: f64, y: f64) -> Result {
+    push(mut rows, kind)
+    push(mut rows, floatBits(x1))
+    push(mut rows, floatBits(y1))
+    push(mut rows, floatBits(x2))
+    push(mut rows, floatBits(y2))
+    push(mut rows, floatBits(x))
+    push(mut rows, floatBits(y))
+    return need(rows.len / ROW <= PER_PATH, "more than 256 commands in a path")
+}
+
+fn letterText(c: u64) -> string {
+    out = byteVector()
+    push(mut out, c)
+    return projectdoc.asString(out)
+}
+
+fn path(data: string, mut rows: vector) -> Result {
+    t = vector()
+    tokens(data, true, mut t)?
+    need(t[0] == 'M' || t[0] == 'm', "start each path with M")?
+    v = floats(6)
+    x = 0.0
+    y = 0.0
+    startX = 0.0
+    startY = 0.0
+    // The last control point, which S and T mirror.
+    cx = 0.0
+    cy = 0.0
+    letter = 0
+    before = 0
+    i = 0
+    while i < t.len {
+        if t[i] != 0 {
+            letter = t[i]
+            i = i + 2
+        }
+        need(letter != 0, "expected a command after Z")?
+        k = letter & 223
+        n = svg.arity(k)
+        whole = i + n * 2 <= t.len
+        if whole {
+            for j in 0..n {
+                if t[i + j * 2] != 0 { whole = false }
+                v[j] = fromBits(t[i + j * 2 + 1])
+            }
+        }
+        need(whole, "missing " + letterText(letter) + " parameter")?
+        i = i + n * 2
+        bx = 0.0
+        by = 0.0
+        if letter >= 'a' {
+            bx = x
+            by = y
+        }
+        if k == 'Z' {
+            row(mut rows, 4, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)?
+            x = startX
+            y = startY
+            letter = 0
+        } else if k == 'M' {
+            x = bx + v[0]
+            y = by + v[1]
+            startX = x
+            startY = y
+            row(mut rows, 0, 0.0, 0.0, 0.0, 0.0, x, y)?
+            letter = letter - 1
+        } else if k == 'L' || k == 'H' || k == 'V' {
+            if k == 'L' { y = by + v[1] }
+            if k == 'V' { y = by + v[0] } else { x = bx + v[0] }
+            row(mut rows, 1, 0.0, 0.0, 0.0, 0.0, x, y)?
+        } else if k == 'Q' || k == 'T' {
+            // A quadratic becomes the same curve with two controls.
+            ex = bx + v[n - 2]
+            ey = by + v[n - 1]
+            if k == 'Q' {
+                cx = bx + v[0]
+                cy = by + v[1]
+            } else if before == 'Q' || before == 'T' {
+                cx = x * 2.0 - cx
+                cy = y * 2.0 - cy
+            } else {
+                cx = x
+                cy = y
+            }
+            row(mut rows, 3, x + (cx - x) * 2.0 / 3.0, y + (cy - y) * 2.0 / 3.0, ex + (cx - ex) * 2.0 / 3.0, ey + (cy - ey) * 2.0 / 3.0, ex, ey)?
+            x = ex
+            y = ey
+        } else {
+            ex = bx + v[n - 2]
+            ey = by + v[n - 1]
+            ax = x
+            ay = y
+            if k == 'C' {
+                ax = bx + v[0]
+                ay = by + v[1]
+            } else if before == 'C' || before == 'S' {
+                ax = x * 2.0 - cx
+                ay = y * 2.0 - cy
+            }
+            cx = bx + v[n - 4]
+            cy = by + v[n - 3]
+            row(mut rows, 3, ax, ay, cx, cy, ex, ey)?
+            x = ex
+            y = ey
+        }
+        before = k
+    }
+    return success("")
+}
+
+// A box with round corners as eight cubics, from the right end of its top edge.
+fn box(x: f64, y: f64, w: f64, h: f64, r: f64, mut rows: vector) -> Result {
+    if r == 0.0 {
+        row(mut rows, 0, 0.0, 0.0, 0.0, 0.0, x, y)?
+        row(mut rows, 1, 0.0, 0.0, 0.0, 0.0, x + w, y)?
+        row(mut rows, 1, 0.0, 0.0, 0.0, 0.0, x + w, y + h)?
+        row(mut rows, 1, 0.0, 0.0, 0.0, 0.0, x, y + h)?
+        return row(mut rows, 4, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+    }
+    px = x + w - r
+    py = y
+    row(mut rows, 0, 0.0, 0.0, 0.0, 0.0, px, py)?
+    k = 4.0 / 3.0 * 0.19891236737965798
+    ux = 0.0
+    uy = 0.0 - 1.0
+    for i in 0..4 {
+        cx = x + r
+        cy = y + r
+        if i < 2 { cx = x + w - r }
+        if i == 1 || i == 2 { cy = y + h - r }
+        fx = cx + r * ux
+        fy = cy + r * uy
+        if projectdocgen.hypot(px - fx, py - fy) > 1.0e-10 { row(mut rows, 1, 0.0, 0.0, 0.0, 0.0, fx, fy)? }
+        // The unit vector a quarter turn on, by way of the one halfway.
+        ex = 0.0 - uy
+        ey = ux
+        vx = (ux + ex) / sqrt(2.0)
+        vy = (uy + ey) / sqrt(2.0)
+        for j in 0..2 {
+            if j == 1 {
+                vx = ex
+                vy = ey
+            }
+            px = cx + r * vx
+            py = cy + r * vy
+            row(mut rows, 3, cx + r * (ux - k * uy), cy + r * (uy + k * ux), cx + r * (vx + k * vy), cy + r * (vy - k * vx), px, py)?
+            ux = vx
+            uy = vy
+        }
+    }
+    return row(mut rows, 4, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+}
+
+fn shape(tag: u64, keys: stringVector, values: stringVector, first: u64, end: u64, mut rows: vector) -> Result {
+    if tag == PATH { return path(attribute(keys, values, first, end, "d", ""), mut rows) }
+    if tag == CIRCLE {
+        r = number(attribute(keys, values, first, end, "r", "0"))?
+        x = number(attribute(keys, values, first, end, "cx", "0"))?
+        y = number(attribute(keys, values, first, end, "cy", "0"))?
+        need(2.0 * r > 0.0, "empty shape")?
+        return box(x - r, y - r, 2.0 * r, 2.0 * r, r, mut rows)
+    }
+    x = number(attribute(keys, values, first, end, "x", "0"))?
+    y = number(attribute(keys, values, first, end, "y", "0"))?
+    w = number(attribute(keys, values, first, end, "width", "0"))?
+    h = number(attribute(keys, values, first, end, "height", "0"))?
+    // A missing radius copies the other one.
+    rx = number(attribute(keys, values, first, end, "rx", attribute(keys, values, first, end, "ry", "0")))?
+    ry = number(attribute(keys, values, first, end, "ry", attribute(keys, values, first, end, "rx", "0")))?
+    small = num.min(w, h)
+    need(rx == ry && 0.0 <= rx && rx <= small / 2.0, "unsupported corner radii")?
+    need(small > 0.0, "empty shape")?
+    return box(x, y, w, h, rx, mut rows)
+}
+
+// ---------------------------------------------------------------------------
+// Transforms (svg.blood). A turn is a complex number; `whole` marks one that is still
+// the plain 1 of a node without a scale, which upstream writes without a decimal point.
+
+struct Point {
+    x: f64
+    y: f64
+}
+
+struct Turn {
+    x: f64
+    y: f64
+    whole: bool
+    real: bool
+}
+
+struct Move {
+    a: Turn
+    b: Point
+}
+
+fn one() -> Turn {
+    return Turn(1.0, 0.0, true, true)
+}
+
+fn plainTurn(x: f64) -> Turn {
+    return Turn(x, 0.0, false, true)
+}
+
+fn sum(a: Point, b: Point) -> Point {
+    return Point(a.x + b.x, a.y + b.y)
+}
+
+fn minus(a: Point, b: Point) -> Point {
+    return Point(a.x - b.x, a.y - b.y)
+}
+
+fn times(a: Point, k: f64) -> Point {
+    return Point(a.x * k, a.y * k)
+}
+
+fn turned(a: Turn, p: Point) -> Point {
+    if a.real { return times(p, a.x) }
+    return Point(a.x * p.x - a.y * p.y, a.x * p.y + a.y * p.x)
+}
+
+fn joined(a: Turn, b: Turn) -> Turn {
+    if a.real && b.real { return Turn(a.x * b.x, 0.0, a.whole && b.whole, true) }
+    if b.real { return Turn(a.x * b.x, a.y * b.x, false, false) }
+    if a.real { return Turn(b.x * a.x, b.y * a.x, false, false) }
+    return Turn(a.x * b.x - a.y * b.y, a.x * b.y + a.y * b.x, false, false)
+}
+
+fn size(a: Turn) -> f64 {
+    if a.real { return num.abs(a.x) }
+    return projectdocgen.hypot(a.x, a.y)
+}
+
+fn transform(s: string) -> Result<Move> {
+    a = one()
+    b = Point(0.0, 0.0)
+    need(svg.characters(s) <= 1024, "overlong transform")?
+    at = 0
+    calls = 0
+    call = svg.nextCall(s, 0)
+    while call.to > 0 {
+        gap = svg.trim(s, at, call.from)
+        fine = calls < 16 && (calls == 0 || call.from > at)
+        if fine && gap.from < gap.to { fine = calls > 0 && gap.to - gap.from == 1 && s[gap.from] == ',' }
+        need(fine, "bad transform list")?
+        at = call.to + 1
+        t = vector()
+        tokens(slice(s, call.open, call.to)?, false, mut t)?
+        name = slice(s, call.from, call.nameEnd)?
+        n = t.len / 2
+        v = floats(4)
+        for i in 0..n { v[i] = fromBits(t[i * 2 + 1]) }
+        if name == "translate" && n <= 2 {
+            b = sum(b, turned(a, Point(v[0], v[1])))
+        } else if name == "scale" && n <= 2 && v[0] == v[n - 1] && v[0] > 0.0 {
+            a = joined(a, plainTurn(v[0]))
+        } else if name == "rotate" && (n == 1 || n == 3) {
+            angle = v[0] * (num.pi() / 180.0)
+            turn = Turn(num.cos(angle), num.sin(angle), false, false)
+            rest = turned(a, Point(1.0 - turn.x, 0.0 - turn.y))
+            b = sum(b, turned(Turn(rest.x, rest.y, false, false), Point(v[1], v[2])))
+            a = joined(a, turn)
+        } else {
+            return failure(wrong("unsupported transform: " + start(slice(s, call.from, at)?, 60)))
+        }
+        calls = calls + 1
+        call = svg.nextCall(s, at)
+    }
+    big = size(a)
+    need(at > 0 && svg.blank(s, at, s.len) && big >= 1.0 / 128.0 && big <= 128.0, "invalid transform")?
+    return success(Move(a, b))
+}
+
+// ---------------------------------------------------------------------------
+// Paint (svg.blood). The seven inherited values of an element, "" for one never set.
+
+const STYLES = 7
+const FILL = 0
+const RULE = 1
+const STROKE = 2
+const WIDTH = 3
+const CAP = 4
+const JOIN = 5
+const INK = 6
+
+fn styleKey(i: u64) -> string {
+    if i == FILL { return "fill" }
+    if i == RULE { return "fill-rule" }
+    if i == STROKE { return "stroke" }
+    if i == WIDTH { return "stroke-width" }
+    if i == CAP { return "stroke-linecap" }
+    if i == JOIN { return "stroke-linejoin" }
+    return "color"
+}
+
+fn startStyle(i: u64) -> string {
+    if i == FILL || i == INK { return "black" }
+    if i == RULE { return "nonzero" }
+    if i == STROKE { return "none" }
+    if i == WIDTH { return "1" }
+    if i == CAP { return "butt" }
+    return "miter"
+}
+
+fn paintColor(value: string) -> Result {
+    s = value
+    if value == "black" { s = "#000000" }
+    if value == "white" { s = "#FFFFFF" }
+    ok = s.len == 7
+    if ok { ok = s[0] == '#' }
+    if ok {
+        for i in 1..7 {
+            c = s[i]
+            if !(svg.digit(c) || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) { ok = false }
+        }
+    }
+    need(ok, "unsupported paint: " + start(s, 60))?
+    return success(s)
+}
+
+// The texts are empty for "none".
+struct Paint {
+    fill: string
+    stroke: string
+    width: f64
+    fills: bool
+    strokes: bool
+}
+
+fn paint(style: stringVector, at: u64) -> Result<Paint> {
+    need(style[at + RULE] == "nonzero", "only nonzero winding is supported")?
+    join = style[at + JOIN]
+    need(join == "round" || join == "miter" || join == "bevel", "invalid stroke-linejoin")?
+    cap = style[at + CAP]
+    need(cap == "round" || cap == "square" || cap == "butt", "invalid stroke-linecap")?
+    ink = paintColor(style[at + INK])?
+    width = number(style[at + WIDTH])?
+    need(width > 0.0, "expected a positive stroke width")?
+    fill = style[at + FILL]
+    if fill == "none" { fill = "" } else if fill == "currentColor" { fill = ink } else { fill = paintColor(fill)? }
+    stroke = style[at + STROKE]
+    if stroke == "none" { stroke = "" } else if stroke == "currentColor" { stroke = ink } else { stroke = paintColor(stroke)? }
+    if stroke.len == 0 { width = 0.0 }
+    return success(Paint(fill, stroke, width, fill.len > 0, stroke.len > 0))
+}
+
+// The outline tool draws round joins, and round caps on open lines.
+fn strokeRules(tag: u64, rows: vector, style: stringVector, at: u64) -> Result {
+    moves = 0
+    closes = 0
+    singles = true
+    for i in 0..rows.len / ROW {
+        kind = rows[i * ROW]
+        if kind == 0 { moves = moves + 1 }
+        if kind == 4 { closes = closes + 1 }
+        if kind != i % 2 { singles = false }
+    }
+    need(closes == moves || style[at + CAP] == "round", "open strokes require round caps")?
+    return need(singles || tag == CIRCLE || style[at + JOIN] == "round", "expected round joins")
+}
+
+// ---------------------------------------------------------------------------
+// Bounds (svg.blood)
+
+fn inside(p: Point, edge: f64, room: Point) -> Result {
+    fine = edge <= p.x && p.x <= room.x - edge && edge <= p.y && p.y <= room.y - edge
+    return need(fine, "artwork would require viewport or layer clipping")
+}
+
+fn spot(rows: vector, i: u64, k: u64) -> Point {
+    return Point(fromBits(rows[i * ROW + 1 + k * 2]), fromBits(rows[i * ROW + 2 + k * 2]))
+}
+
+// Refuses an outline that leaves the room, with its curves followed to where they turn.
+fn bounds(rows: vector, a: Turn, b: Point, room: Point, width: f64) -> Result {
+    edge = width * size(a) / 2.0 - 0.001
+    p = Point(0.0, 0.0)
+    for i in 0..rows.len / ROW {
+        kind = rows[i * ROW]
+        if kind != 4 {
+            end = sum(turned(a, spot(rows, i, 2)), b)
+            inside(end, edge, room)?
+            if kind == 3 {
+                c = sum(turned(a, spot(rows, i, 0)), b)
+                d = sum(turned(a, spot(rows, i, 1)), b)
+                for axis in 0..2 {
+                    x = p.x
+                    y = c.x
+                    z = d.x
+                    w = end.x
+                    if axis == 1 {
+                        x = p.y
+                        y = c.y
+                        z = d.y
+                        w = end.y
+                    }
+                    u = w - 3.0 * z + 3.0 * y - x
+                    v = z - 2.0 * y + x
+                    r = y - x
+                    disc = v * v - u * r
+                    if disc >= 0.0 {
+                        q = 0.0 - v - sqrt(disc)
+                        if v < 0.0 { q = 0.0 - v + sqrt(disc) }
+                        for side in 0..2 {
+                            t = 0.0
+                            if side == 0 && u != 0.0 { t = q / u }
+                            if side == 1 && q != 0.0 { t = r / q }
+                            if t > 0.0 && t < 1.0 {
+                                s = 1.0 - t
+                                turn = sum(sum(sum(times(p, s * s * s), times(c, 3.0 * s * s * t)), times(d, 3.0 * s * t * t)), times(end, t * t * t))
+                                inside(turn, edge, room)?
+                            }
+                        }
+                    }
+                }
+            }
+            p = end
+        }
+    }
+    return success("")
+}
+
+// ---------------------------------------------------------------------------
+// The view box, and a check without a project
+
+struct View {
+    origin: Point
+    size: Point
+}
+
+fn viewOf(keys: stringVector, values: stringVector, end: u64) -> Result<View> {
+    t = vector()
+    tokens(attribute(keys, values, 0, end, "viewBox", ""), false, mut t)?
+    fine = t.len == 8
+    if fine { fine = fromBits(t[5]) >= 1.0 && fromBits(t[7]) >= 1.0 }
+    need(fine, "expected viewBox minX minY width height")?
+    v = View(Point(fromBits(t[1]), fromBits(t[3])), Point(fromBits(t[5]), fromBits(t[7])))
+    par = attribute(keys, values, 0, end, "preserveAspectRatio", "xMidYMid meet")
+    need(par == "xMidYMid" || par == "xMidYMid meet", "unsupported preserveAspectRatio")?
+    for i in 0..2 {
+        key = "width"
+        want = v.size.x
+        if i == 1 {
+            key = "height"
+            want = v.size.y
+        }
+        place = svg.find(keys, 0, end, key)
+        if place < end {
+            n = number(values[place])?
+            need(n == want, "intrinsic viewport differs from viewBox")?
+        }
+    }
+    return success(v)
+}
+
+// Adds the paint of a node at the end of the inherited ones.
+fn inherit(keys: stringVector, values: stringVector, first: u64, end: u64, depth: u64, mut style: stringVector) {
+    for i in 0..STYLES {
+        value = startStyle(i)
+        if depth > 0 { value = style[(depth - 1) * STYLES + i] }
+        value = attribute(keys, values, first, end, styleKey(i), value)
+        k = depth * STYLES + i
+        if k < style.len { style[k] = value } else { push(mut style, value) }
+    }
+}
+
+// Refuses an SVG that a project cannot hold. Every rule but those about the canvas.
+fn check(source: string) -> Result {
+    nodes = vector()
+    keys = stringVector()
+    values = stringVector()
+    read(source, mut nodes, mut keys, mut values)?
+    view = viewOf(keys, values, nodes[3])?
+    turns = vector()
+    style = stringVector()
+    count = 0
+    groups = 1
+    commands = 0
+    for i in 0..nodes.len / 4 {
+        depth = nodes[i * 4]
+        tag = nodes[i * 4 + 1]
+        first = nodes[i * 4 + 2]
+        end = nodes[i * 4 + 3]
+        inherit(keys, values, first, end, depth, mut style)
+        ink = paint(style, depth * STYLES)?
+        m = Move(one(), Point(0.0, 0.0))
+        if depth > 0 { m = stacked(turns, depth - 1) }
+        place = svg.find(keys, first, end, "transform")
+        if tag == G || place < end {
+            need(tag != SVG, "root transform unsupported")?
+            own = Move(one(), Point(0.0, 0.0))
+            if place < end { own = transform(values[place])? }
+            m = Move(joined(m.a, own.a), sum(turned(m.a, own.b), m.b))
+            groups = groups + 1
+            need(groups <= MAX_GROUPS, "expected at most 64 groups")?
+        }
+        if tag <= G {
+            stack(mut turns, depth, m)
+        } else {
+            count = count + 1
+            need(count <= MAX_PATHS, "expected at most 64 painted elements")?
+            need(ink.fills || ink.strokes, tagName(tag) + ": missing visible fill or stroke")?
+            rows = vector()
+            shape(tag, keys, values, first, end, mut rows)?
+            commands = commands + rows.len / ROW
+            need(commands <= MAX_COMMANDS, "expected at most 4096 commands in total")?
+            if ink.strokes { strokeRules(tag, rows, style, depth * STYLES)? }
+            bounds(rows, m.a, minus(m.b, view.origin), view.size, ink.width)?
+        }
+    }
+    return need(count > 0, "no painted elements")
+}
+
+fn tagName(tag: u64) -> string {
+    if tag == PATH { return "path" }
+    if tag == CIRCLE { return "circle" }
+    if tag == RECT { return "rect" }
+    if tag == G { return "g" }
+    return "svg"
+}
+
+// Six words a depth: turn, its two marks and the shift.
+fn stack(mut turns: vector, depth: u64, m: Move) {
+    while turns.len < depth * 6 + 6 { push(mut turns, 0) }
+    turns[depth * 6] = floatBits(m.a.x)
+    turns[depth * 6 + 1] = floatBits(m.a.y)
+    turns[depth * 6 + 2] = 0
+    turns[depth * 6 + 3] = 0
+    if m.a.whole { turns[depth * 6 + 2] = 1 }
+    if m.a.real { turns[depth * 6 + 3] = 1 }
+    turns[depth * 6 + 4] = floatBits(m.b.x)
+    turns[depth * 6 + 5] = floatBits(m.b.y)
+}
+
+fn stacked(turns: vector, depth: u64) -> Move {
+    k = depth * 6
+    a = Turn(fromBits(turns[k]), fromBits(turns[k + 1]), turns[k + 2] == 1, turns[k + 3] == 1)
+    return Move(a, Point(fromBits(turns[k + 4]), fromBits(turns[k + 5])))
+}
+
+// ---------------------------------------------------------------------------
+// The plan (svg_plan.blood)
+
+fn threeDigits(n: u64) -> string {
+    if n < 10 { return "00" + text(n) }
+    if n < 100 { return "0" + text(n) }
+    return text(n)
+}
+
+fn sizeNode(mut d: vector, a: Turn) -> u64 {
+    if a.whole { return projectdoc.int(mut d, 1) }
+    return projectdoc.real(mut d, size(a))
+}
+
+fn groupOp(mut d: vector, name: string, parent: string, a: Turn, b: Point, before: u64, groups: u64) -> Result<u64> {
+    need(before + 1 <= MAX_GROUPS, "expected at most 64 groups")?
+    projectdoc.require(!projectdoc.has(d, groups, name), "prefix", "group " + name + " already exists")?
+    t = vector()
+    projectdoc.addInt(mut d, mut t, "anchor_x", 0)
+    projectdoc.addInt(mut d, mut t, "anchor_y", 0)
+    projectdoc.add(mut d, mut t, "tx", projectdoc.real(mut d, b.x))
+    projectdoc.add(mut d, mut t, "ty", projectdoc.real(mut d, b.y))
+    projectdoc.add(mut d, mut t, "scale_x", sizeNode(mut d, a))
+    projectdoc.add(mut d, mut t, "scale_y", sizeNode(mut d, a))
+    turn = 0.0
+    if !a.real { turn = num.atan2(a.y, a.x) * (180.0 / num.pi()) }
+    projectdoc.add(mut d, mut t, "rotation", projectdoc.real(mut d, turn))
+    g = vector()
+    projectdoc.add(mut d, mut g, "transform", projectdoc.made(mut d, t))
+    if parent.len > 0 { projectdoc.addText(mut d, mut g, "parent", parent) }
+    o = vector()
+    projectdoc.addText(mut d, mut o, "op", "group")
+    projectdoc.addText(mut d, mut o, "id", name)
+    projectdoc.add(mut d, mut o, "group", projectdoc.made(mut d, g))
+    return success(projectdoc.made(mut d, o))
+}
+
+fn kindName(kind: u64) -> string {
+    if kind == 0 { return "M" }
+    if kind == 1 { return "L" }
+    if kind == 3 { return "C" }
+    return "Z"
+}
+
+fn sourceOf(mut d: vector, rows: vector, view: Point, ink: Paint) -> u64 {
+    list = vector()
+    for i in 0..rows.len / ROW {
+        kind = rows[i * ROW]
+        e = vector()
+        push(mut e, projectdoc.words(mut d, kindName(kind)))
+        from = 5
+        if kind == 3 { from = 1 }
+        if kind == 4 { from = ROW }
+        for k in from..ROW { push(mut e, projectdoc.real(mut d, fromBits(rows[i * ROW + k]))) }
+        push(mut list, projectdoc.listed(mut d, e))
+    }
+    s = vector()
+    projectdoc.addText(mut d, mut s, "type", "path")
+    projectdoc.add(mut d, mut s, "viewbox", pairNode(mut d, view))
+    if ink.fills { projectdoc.addText(mut d, mut s, "fill", ink.fill) }
+    if ink.strokes {
+        projectdoc.addText(mut d, mut s, "stroke", ink.stroke)
+        projectdoc.add(mut d, mut s, "stroke_width", projectdoc.real(mut d, ink.width))
+    }
+    projectdoc.add(mut d, mut s, "commands", projectdoc.listed(mut d, list))
+    return projectdoc.made(mut d, s)
+}
+
+fn pairNode(mut d: vector, p: Point) -> u64 {
+    e = vector()
+    push(mut e, projectdoc.real(mut d, p.x))
+    push(mut e, projectdoc.real(mut d, p.y))
+    return projectdoc.listed(mut d, e)
+}
+
+// The source text of a local file, which has to be UTF-8.
+fn load(name: string) -> Result {
+    real = projectdocpath.realOr(name)
+    need(projectdocpath.isFile(real), "expected a local SVG file")?
+    folder = mediafolder.open(projectdocpath.parent(real))
+    if !folder.ok { return failure(projectdoc.broken("cannot read SVG file")) }
+    f = folder.value
+    raw = mediafolder.read(f, projectdocpath.lastName(real), MAX_BYTES + 1)
+    mediafolder.close(f)
+    if !raw.ok {
+        if mediafolder.trouble(raw.error) == mediafolder.Trouble.TooBig { return failure(wrong("expected 1..131072 bytes")) }
+        return failure(projectdoc.broken("cannot read SVG file"))
+    }
+    frozen = raw.value
+    data = thaw(frozen)
+    need(data.len > 0 && data.len <= MAX_BYTES, "expected 1..131072 bytes")?
+    s = scan.asText(data)
+    if !s.ok { return failure(wrong("expected UTF-8 SVG")) }
+    return s
+}
+
+const PLAN = "input at duration track prefix scale offset:2 emit-ops! json!"
+
+// The largest even number of steps of two that covers x.
+fn evenUp(x: f64) -> i64 {
+    return i64(num.ceil(x / 2.0)) * i64(2)
+}
+
+fn overlaps(d: vector, clips: u64, track: i64, count: i64, first: i64, end: i64) -> Result {
+    for i in 0..projectdoc.count(d, clips) {
+        clip = projectdoc.item(d, clips, i)
+        t = projectdoc.getInt(d, clip, "track", 0)
+        from = projectdoc.getInt(d, clip, "at", 0)
+        long = projectdoc.getInt(d, clip, "duration", 0)
+        if track <= t && t < track + count && from < end && first < from + long {
+            return failure(projectdoc.trouble("overlap", "track", "overlaps " + projectdoc.getText(d, clip, "id") + " on track " + text(t) + "; use another --track", ""))
+        }
+    }
+    return success("")
+}
+
+// Plans clips for a document; the arguments are the verb's without the project.
+fn plan(mut d: vector, doc: u64, names: stringVector, given: stringVector) -> Result<u64> {
+    if !projecttextargs.has(names, "input") { return failure(projectdoc.usage("the following arguments are required: --input")) }
+    prefix = projecttextargs.value(names, given, "prefix", "svg")
+    track = projecttextargs.integer(names, given, "track", 1)?
+    scale = projecttextargs.number(names, given, "scale", 0, 1.0)?
+    x = projecttextargs.number(names, given, "offset", 1, 0.0)?
+    y = projecttextargs.number(names, given, "offset", 0, 0.0)?
+    projectdoccheck.identifierText(prefix, "prefix")?
+    projectdoc.require(svg.characters(prefix) <= 48, "prefix", "use at most 48 ID characters")?
+    projectdoccheck.integer(d, projectdoc.int(mut d, track), "track", 0, 65535)?
+    first = projectdoccheck.frameAt(d, doc, projecttextargs.value(names, given, "at", "0"))?
+    limit = projectdoccheck.extent(d, doc)
+    long = limit - first
+    if projecttextargs.has(names, "duration") { long = projectdoccheck.frameAt(d, doc, projecttextargs.value(names, given, "duration", ""))? }
+    projectdoccheck.integer(d, projectdoc.int(mut d, first), "at", 0, projectdoc.MAX_FRAME)?
+    projectdoccheck.integer(d, projectdoc.int(mut d, long), "duration", 1, projectdoc.MAX_FRAME)?
+    end = first + long
+    projectdoccheck.integer(d, projectdoc.int(mut d, end), "end", 0, projectdoc.MAX_FRAME)?
+    projectdoc.require(limit == 0 || end <= limit, "duration", "artwork ends beyond the cut at frame " + text(limit))?
+    projectdoc.require(scale >= 1.0 / 128.0 && scale <= 128.0, "scale", "expected 1/128..128")?
+
+    nodes = vector()
+    keys = stringVector()
+    values = stringVector()
+    read(load(projecttextargs.value(names, given, "input", ""))?, mut nodes, mut keys, mut values)?
+    view = viewOf(keys, values, nodes[3])?
+    origin = view.origin
+    room = view.size
+    sizes = projectdoc.get(d, doc, "size")
+    canvas = Point(projectdoc.number(d, projectdoc.item(d, sizes, 0), 0.0), projectdoc.number(d, projectdoc.item(d, sizes, 1), 0.0))
+    fine = x >= 0.0 && x <= canvas.x - room.x * scale && y >= 0.0 && y <= canvas.y - room.y * scale
+    projectdoc.require(fine, "offset", "scaled viewport must fit on the canvas")?
+
+    // Every clip covers the whole view box, moved inside its layer so that the rect is even.
+    w = evenUp(room.x * scale)
+    h = evenUp(room.y * scale)
+    fit = num.min(f64(w) / room.x, f64(h) / room.y)
+    pad = times(minus(Point(f64(w), f64(h)), times(room, fit)), 0.5)
+    anchor = minus(times(Point(0.0 - origin.x, 0.0 - origin.y), fit), pad)
+    left = evenUp(anchor.x)
+    top = evenUp(anchor.y)
+    need(left <= 15360 && left >= -15360 && top <= 15360 && top >= -15360, "viewBox origin exceeds clip bounds")?
+    shift = sum(pad, Point(f64(left), f64(top)))
+
+    base = projectdoc.revision(d, doc)?
+    ops = vector()
+    guard = vector()
+    projectdoc.addText(mut d, mut guard, "op", "guard")
+    projectdoc.addText(mut d, mut guard, "revision", base)
+    push(mut ops, projectdoc.made(mut d, guard))
+    clips = projectdoc.get(d, doc, "clips")
+    known = projectdoc.get(d, doc, "groups")
+    media = projectdoc.get(d, doc, "media")
+    ratio = scale / fit
+    push(mut ops, groupOp(mut d, prefix, "", plainTurn(ratio), minus(Point(x, y), times(sum(times(origin, fit), shift), ratio)), 0, known)?)
+    groups = 1
+    count = 0
+    commands = 0
+    whole = one()
+    if projecttextargs.has(names, "scale") { whole = plainTurn(scale) }
+    turns = vector()
+    parents = stringVector()
+    style = stringVector()
+    for i in 0..nodes.len / 4 {
+        depth = nodes[i * 4]
+        tag = nodes[i * 4 + 1]
+        from = nodes[i * 4 + 2]
+        to = nodes[i * 4 + 3]
+        inherit(keys, values, from, to, depth, mut style)
+        ink = paint(style, depth * STYLES)?
+        parent = prefix
+        m = Move(one(), Point(0.0, 0.0))
+        if depth > 0 {
+            parent = parents[depth - 1]
+            m = stacked(turns, depth - 1)
+        }
+        place = svg.find(keys, from, to, "transform")
+        if tag == G || place < to {
+            need(tag != SVG, "root transform unsupported")?
+            own = Move(one(), Point(0.0, 0.0))
+            if place < to { own = transform(values[place])? }
+            name = prefix + ".g" + threeDigits(groups)
+            still = Turn(1.0 - own.a.x, 0.0 - own.a.y, own.a.whole, own.a.real)
+            push(mut ops, groupOp(mut d, name, parent, own.a, sum(times(own.b, fit), turned(still, shift)), groups, known)?)
+            groups = groups + 1
+            parent = name
+            m = Move(joined(m.a, own.a), sum(turned(m.a, own.b), m.b))
+        }
+        if tag <= G {
+            stack(mut turns, depth, m)
+            if depth < parents.len { parents[depth] = parent } else { push(mut parents, parent) }
+        } else {
+            count = count + 1
+            need(count <= MAX_PATHS, "expected at most 64 painted elements")?
+            projectdoc.require(track + i64(count) <= 65536, "track", "need " + text(count) + " consecutive tracks")?
+            cid = prefix + ".p" + threeDigits(count)
+            src = cid + ".path"
+            taken = projectdoc.has(d, media, src)
+            for k in 0..projectdoc.count(d, clips) { if projectdoc.getText(d, projectdoc.item(d, clips, k), "id") == cid { taken = true } }
+            projectdoc.require(!taken, "prefix", cid + " or " + src + " already exists")?
+            need(ink.fills || ink.strokes, tagName(tag) + ": missing visible fill or stroke")?
+            rows = vector()
+            shape(tag, keys, values, from, to, mut rows)?
+            commands = commands + rows.len / ROW
+            need(commands <= MAX_COMMANDS, "expected at most 4096 commands in total")?
+            if ink.strokes { strokeRules(tag, rows, style, depth * STYLES)? }
+            source = sourceOf(mut d, rows, room, ink)
+            projectdocgen.path(d, source, "media." + src)?
+            bounds(rows, joined(whole, m.a), times(minus(m.b, origin), scale), times(room, scale), ink.width)?
+            bounds(rows, plainTurn(fit), shift, canvas, ink.width)?
+            e = vector()
+            projectdoc.addText(mut d, mut e, "op", "generate")
+            projectdoc.addText(mut d, mut e, "id", src)
+            projectdoc.add(mut d, mut e, "source", source)
+            push(mut ops, projectdoc.made(mut d, e))
+            c = vector()
+            projectdoc.addText(mut d, mut c, "id", cid)
+            projectdoc.addText(mut d, mut c, "src", src)
+            projectdoc.addText(mut d, mut c, "parent", parent)
+            projectdoc.addInt(mut d, mut c, "at", first)
+            projectdoc.addInt(mut d, mut c, "duration", long)
+            projectdoc.addInt(mut d, mut c, "in", 0)
+            projectdoc.addInt(mut d, mut c, "track", track + i64(count) - 1)
+            r = vector()
+            push(mut r, projectdoc.int(mut d, left))
+            push(mut r, projectdoc.int(mut d, top))
+            push(mut r, projectdoc.int(mut d, w))
+            push(mut r, projectdoc.int(mut d, h))
+            projectdoc.add(mut d, mut c, "rect", projectdoc.listed(mut d, r))
+            o = vector()
+            projectdoc.addText(mut d, mut o, "op", "add")
+            projectdoc.add(mut d, mut o, "clip", projectdoc.made(mut d, c))
+            push(mut ops, projectdoc.made(mut d, o))
+        }
+    }
+    need(count > 0, "no painted elements")?
+    overlaps(d, clips, track, i64(count), first, end)?
+
+    out = vector()
+    projectdoc.addText(mut d, mut out, "revision", base)
+    projectdoc.addText(mut d, mut out, "prefix", prefix)
+    projectdoc.addInt(mut d, mut out, "start", first)
+    projectdoc.addInt(mut d, mut out, "end", end)
+    projectdoc.addInt(mut d, mut out, "track", track)
+    four = vector()
+    push(mut four, projectdoc.real(mut d, origin.x))
+    push(mut four, projectdoc.real(mut d, origin.y))
+    push(mut four, projectdoc.real(mut d, room.x))
+    push(mut four, projectdoc.real(mut d, room.y))
+    projectdoc.add(mut d, mut out, "viewbox", projectdoc.listed(mut d, four))
+    projectdoc.add(mut d, mut out, "scale", sizeNode(mut d, whole))
+    if projecttextargs.has(names, "offset") {
+        projectdoc.add(mut d, mut out, "offset", pairNode(mut d, Point(x, y)))
+    } else {
+        zero = vector()
+        push(mut zero, projectdoc.int(mut d, 0))
+        push(mut zero, projectdoc.int(mut d, 0))
+        projectdoc.add(mut d, mut out, "offset", projectdoc.listed(mut d, zero))
+    }
+    projectdoc.addInt(mut d, mut out, "paths", i64(count))
+    projectdoc.addInt(mut d, mut out, "groups", i64(groups))
+    projectdoc.addInt(mut d, mut out, "commands", i64(commands))
+    projectdoc.add(mut d, mut out, "ops", projectdoc.listed(mut d, ops))
+    return success(projectdoc.made(mut d, out))
+}
+
+// proj_cr_check_artwork of src/project/cli/cli_render_args.blood without its report on the
+// graphics card, which the renderer adds: the plan has to leave a project that is still
+// sound, with room for its titles.
+fn checked(mut d: vector, doc: u64, base: string, made: u64, look: scoped fn(mut vector, projectdocvalid.Ask, u64, string, string, string) -> Result<u64>) -> Result<bool> {
+    edited = projectops.apply(mut d, doc, projectdoc.get(d, made, "ops"), false)
+    if !edited.ok {
+        p = projectdoc.problem(edited.error)
+        if p.code == "not_implemented" { return failure(edited.error) }
+        return failure(projectdoc.trouble("edit_failed", "ops", p.message, ""))
+    }
+    summary = projectdocvalid.check(mut d, edited.value, base, look)?
+    projecttext.validateLayout(mut d, edited.value, summary, base)?
+    return success(true)
+}
+
+// What `svg`, `follow` and `clone` print about a plan: all of it, or with --emit-ops only its
+// edits, after they were tried on the project.
+fn reply(mut d: vector, doc: u64, base: string, made: u64, emit: bool, look: scoped fn(mut vector, projectdocvalid.Ask, u64, string, string, string) -> Result<u64>) -> Result {
+    checked(mut d, doc, base, made, look)?
+    if emit { return projectdoc.encode(d, projectdoc.get(d, made, "ops")) }
+    fields = vector()
+    projectdoc.pairsOf(d, made, mut fields)
+    out = vector()
+    projectdoc.add(mut d, mut out, "ok", projectdoc.TRUE)
+    for x in fields { push(mut out, x) }
+    return projectdoc.encode(d, projectdoc.made(mut d, out))
+}
+
+// The verb `svg PROJECT --input PATH`.
+fn verb(mut d: vector, args: stringVector, look: scoped fn(mut vector, projectdocvalid.Ask, u64, string, string, string) -> Result<u64>) -> Result {
+    names = stringVector()
+    values = stringVector()
+    rest = stringVector()
+    projecttextargs.parse(args, PLAN, mut names, mut values, mut rest)?
+    if rest.len == 0 { return failure(projectdoc.usage("the following arguments are required: project")) }
+    if rest.len > 1 { return failure(projectdoc.usage("unrecognized arguments: " + rest[1])) }
+    path = projectdocpath.realOr(rest[0])
+    base = projectdocpath.parent(path)
+    doc = projectdocsave.read(mut d, path)?
+    projectdocvalid.check(mut d, doc, base, look)?
+    answer = plan(mut d, doc, names, values)?
+    return reply(mut d, doc, base, answer, projecttextargs.has(names, "emit-ops"), look)
+}

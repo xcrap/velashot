@@ -1,0 +1,936 @@
+import mediafolder
+import num
+import projectdoc
+import projectdoccheck
+import projectdocgen
+import projectdocpath
+import projectdocsave
+import projectdocvalid
+import projecttext
+import projecttextargs
+import projecttextfont
+import projecttextglyph
+
+// The largest size and the best line breaks at which a title fits its box. From upstream's
+// src/project/text/fit_text.blood, fit_text_measure.blood and fit_text_fit.blood.
+//
+//     options = {"source": {type: text, ...}, "box": [x, y, width, height], "min_size": 12}
+//     fitted = projecttextfit.fit(mut d, options, look)?
+//
+// gives {source, rect, ink, baselines, advance, line_height}, or the error `no_fit` with
+// the reason. Options may add max_lines (2), place ("ink" puts the ink itself into the box,
+// "box" the row), and break_long, which may break inside a word that is wider than the
+// box. With {"project", "media", "min_size", "text"?, "preserve_span"?} a title on a path
+// is fitted to the shortest of its clips and the answer has the operations to apply.
+//
+// Every size is measured with the real font, so there are limits: 64 breaks, 512 layouts,
+// 8192 measurements and 32 for titles drawn as outlines.
+
+const MOST_BREAKS = 64
+const BATCH = 512
+const MOST_MEASURES = 8192
+const LEAST_GAP = 2.0
+const GLYPH_BATCH = 7
+const GLYPH_MEASURES = 32
+const MOST_BYTES = 2048
+
+// A place where a line may end: the end of the text before it, the start of the text after
+// it, 1 + the word that it splits, and whether it follows punctuation.
+const SPOT = 4
+
+fn tooMany(mut d: vector, reason: string, limit: u64) -> string {
+    more = vector()
+    projectdoc.addText(mut d, mut more, "reason", reason)
+    projectdoc.addInt(mut d, mut more, "limit", i64(limit))
+    extra = projectdoc.encode(d, projectdoc.made(mut d, more))
+    return projectdoc.trouble("search_limit", "source.text", "fit search exceeds " + text(limit) + " " + reason + "; narrow the input", extra.value)
+}
+
+fn smaller(a: u64, b: u64) -> u64 {
+    if a < b { return a }
+    return b
+}
+
+fn larger(a: u64, b: u64) -> u64 {
+    if a > b { return a }
+    return b
+}
+
+fn cut(s: string, from: u64, to: u64) -> string {
+    part = slice(s, from, to)
+    if !part.ok { return "" }
+    return part.value
+}
+
+// ---- where a line may end: fit_text.blood ----
+
+// The end of a text without its spaces, narrow or full width.
+fn trimmed(s: string) -> u64 {
+    end = 0
+    at = 0
+    while at < s.len {
+        r = projectdocgen.runeAt(s, at)
+        at = r.next
+        if r.code != 32 && r.code != 0x3000 { end = at }
+    }
+    return end
+}
+
+// A word of more than one character without a sign that forbids a break.
+fn breakable(word: string) -> bool {
+    at = 0
+    n = 0
+    while at < word.len {
+        r = projectdocgen.runeAt(word, at)
+        c = r.code
+        if c == 0xA0 || c == 0x2007 || c == 0x202F || c == 0x2060 || c == 0x2011 { return false }
+        n = n + 1
+        at = r.next
+    }
+    return n > 1
+}
+
+fn stops(word: string) -> bool {
+    at = 0
+    c = 0
+    while at < word.len {
+        r = projectdocgen.runeAt(word, at)
+        c = r.code
+        at = r.next
+    }
+    if c == ',' || c == ';' || c == ':' || c == 0x2014 { return true }
+    return c == 0x3001 || c == 0x3002 || c == 0xFF01 || c == 0xFF1F
+}
+
+fn placeOf(list: stringVector, word: string) -> u64 {
+    for i in 0..list.len { if list[i] == word { return i } }
+    return list.len
+}
+
+fn noBreaks() -> string {
+    return projectdoc.trouble("measure_failed", "source.text", "cannot determine Unicode breaks", "")
+}
+
+// Fills the places where the text may break, when there may be `extra` more lines, and its
+// words with where each one starts: a pair of word and byte.
+fn scan(mut d: vector, s: string, extra: u64, mut spots: vector, mut words: stringVector, mut begins: vector) -> Result {
+    ends = vector()
+    start = 0
+    while start <= s.len {
+        stop = start
+        while stop < s.len {
+            if s[stop] == '\n' { break }
+            stop = stop + 1
+        }
+        clear(mut ends)
+        whole = mediafolder.lineEnds(cut(s, start, stop), mut ends)
+        if !whole.ok { return failure(noBreaks()) }
+        from = start
+        for end in ends {
+            next = start + end
+            piece = cut(s, from, next)
+            word = cut(piece, 0, trimmed(piece))
+            if projectdocgen.nonblank(word) {
+                k = placeOf(words, word)
+                if k == words.len { push(mut words, word) }
+                push(mut begins, k)
+                push(mut begins, from)
+                if extra != 0 && next < stop {
+                    push(mut spots, from + word.len)
+                    push(mut spots, next)
+                    push(mut spots, 0)
+                    if stops(word) { push(mut spots, 1) } else { push(mut spots, 0) }
+                }
+            }
+            from = next
+        }
+        start = stop + 1
+    }
+    if spots.len / SPOT > MOST_BREAKS { return failure(tooMany(mut d, "breaks", MOST_BREAKS)) }
+    return success("")
+}
+
+fn combinations(n: u64, k: u64, cap: u64) -> u64 {
+    if k > n { return 0 }
+    m = smaller(k, n - k)
+    out = 1
+    for i in 1..m + 1 {
+        if out > cap { return cap + 1 }
+        out = out * (n - m + i) / i
+    }
+    return smaller(out, cap + 1)
+}
+
+// Every way to break the text in up to `extra` places. `plans` gets three words for each:
+// how many words it splits, where they stand in `split`, and how many breaks follow
+// punctuation.
+fn wraps(mut d: vector, s: string, extra: u64, spots: vector, mut texts: stringVector, mut plans: vector, mut split: vector) -> Result {
+    n = spots.len / SPOT
+    if n > MOST_BREAKS { return failure(tooMany(mut d, "breaks", MOST_BREAKS)) }
+    total = 0
+    most = smaller(extra, n)
+    for e in 0..most + 1 {
+        c = combinations(n, e, BATCH)
+        if c > BATCH - total { return failure(tooMany(mut d, "layouts", BATCH)) }
+        total = total + c
+    }
+    known = dict()
+    cuts = array(most + 1)
+    for size in 0..most + 1 {
+        for i in 0..size { cuts[i] = i }
+        going = true
+        while going {
+            row = ""
+            start = 0
+            first = split.len
+            after = 0
+            for i in 0..size {
+                k = cuts[i] * SPOT
+                row = row + cut(s, start, spots[k]) + "\n"
+                start = spots[k + 1]
+                if spots[k + 2] > 0 { push(mut split, spots[k + 2] - 1) }
+                after = after + spots[k + 3]
+            }
+            row = row + cut(s, start, s.len)
+            if row.len <= MOST_BYTES {
+                at = known[row]
+                if at == 0 {
+                    push(mut texts, row)
+                    push(mut plans, 0)
+                    push(mut plans, 0)
+                    push(mut plans, 0)
+                    at = texts.len
+                    known[row] = at
+                }
+                plans[(at - 1) * 3] = split.len - first
+                plans[(at - 1) * 3 + 1] = first
+                plans[(at - 1) * 3 + 2] = after
+            }
+            // The next choice, in order.
+            going = false
+            left = size
+            while left > 0 && !going {
+                left = left - 1
+                if cuts[left] < n - size + left {
+                    cuts[left] = cuts[left] + 1
+                    for i in left + 1..size { cuts[i] = cuts[i - 1] + 1 }
+                    going = true
+                }
+            }
+        }
+    }
+    return success("")
+}
+
+// Adds the texts alone, for captions.
+fn wrapsPlain(mut d: vector, s: string, extra: u64, mut texts: stringVector) -> Result {
+    spots = vector()
+    words = stringVector()
+    begins = vector()
+    plans = vector()
+    split = vector()
+    scan(mut d, s, extra, mut spots, mut words, mut begins)?
+    found = stringVector()
+    wraps(mut d, s, extra, spots, mut found, mut plans, mut split)?
+    for t in found { push(mut texts, t) }
+    return success("")
+}
+
+fn textBefore(a: string, b: string) -> bool {
+    n = smaller(a.len, b.len)
+    for i in 0..n { if a[i] != b[i] { return a[i] < b[i] } }
+    return a.len < b.len
+}
+
+fn spotBefore(spots: vector, a: u64, b: u64, words: stringVector) -> bool {
+    if spots[a] != spots[b] { return spots[a] < spots[b] }
+    if spots[a + 1] != spots[b + 1] { return spots[a + 1] < spots[b + 1] }
+    if spots[a + 2] != spots[b + 2] {
+        if spots[a + 2] == 0 { return true }
+        if spots[b + 2] == 0 { return false }
+        return textBefore(words[spots[a + 2] - 1], words[spots[b + 2] - 1])
+    }
+    return spots[a + 3] < spots[b + 3]
+}
+
+// ---- sizes ----
+
+
+// The sizes to try, largest first: the title's own, every whole point and the smallest
+// allowed. Each is the bits of the size and its node.
+fn sizes(mut d: vector, ceiling: f64, floor: u64, mut out: vector) -> Result {
+    least = projectdoc.number(d, floor, 0.0)
+    ok = projectdoc.isNumber(d, floor) && least >= 6.0 && least <= ceiling
+    projectdoc.require(ok, "min_size", "expected 6 through source.size")?
+    clear(mut out)
+    push(mut out, floatBits(ceiling))
+    push(mut out, projectdoc.real(mut d, ceiling))
+    k = u64(num.ceil(ceiling))
+    low = u64(num.ceil(least))
+    while k > low {
+        k = k - 1
+        if f64(k) != least {
+            push(mut out, floatBits(f64(k)))
+            push(mut out, projectdoc.int(mut d, i64(k)))
+        }
+    }
+    if least != ceiling {
+        push(mut out, floatBits(least))
+        push(mut out, floor)
+    }
+    return success("")
+}
+
+// ---- measuring ----
+
+
+fn opened(mut d: vector, source: u64, base: string) -> Result<Blob> {
+    found = projectdoc.NONE
+    name = ""
+    if projecttext.faceName(d, source) == "file" {
+        found = projecttextfont.resolve(mut d, projectdoc.getText(d, source, "font"), base, "text[0].font")?
+        name = projectdoc.getText(d, found, "postscript")
+    }
+    s = projectdoc.getText(d, source, "text")
+    face = projecttext.openFace(d, source, found)
+    if found != projectdoc.NONE {
+        whole = projecttext.complete(face, s, "generator 0: font '" + projectdoc.getText(d, found, "path") + "'", name)
+        if !whole.ok { return failure(projecttext.badText(whole.error)) }
+    }
+    dressed = projecttextglyph.dress(face, s)
+    return success(freeze(dressed))
+}
+
+// Measures every text at every size: rows for the first size, then for the second.
+// `spent` counts the measurements.
+fn measured(mut d: vector, source: u64, face: u8[], texts: stringVector, ladder: vector, from: u64, to: u64, mut spent: vector, mut rows: vector) -> Result {
+    n = texts.len * (to - from)
+    if n > MOST_MEASURES - spent[0] { return failure(tooMany(mut d, "measurements", MOST_MEASURES)) }
+    spent[0] = spent[0] + n
+    for k in from..to {
+        sized = projectdoc.with(mut d, source, "size", ladder[2 * k + 1])
+        for i in 0..texts.len {
+            v = projectdoc.words(mut d, texts[i])
+            title = projectdoc.with(mut d, sized, "text", v)
+            projectdocgen.source(d, title, "text[" + text(i) + "]")?
+            row = projecttext.measureOne(mut d, title, face, false, false, projecttext.Path(projectdoc.NONE, 0.0, 0.0))
+            if !row.ok { return failure(projecttext.badText("generator " + text(i) + ": " + row.error)) }
+            push(mut rows, row.value)
+        }
+    }
+    return success("")
+}
+
+// Adds the places inside words that are wider than the box.
+fn splitLong(mut d: vector, source: u64, face: u8[], width: f64, ladder: vector, words: stringVector, begins: vector, mut spots: vector, mut spent: vector) -> Result {
+    tokens = stringVector()
+    whose = vector()
+    for i in 0..words.len {
+        if breakable(words[i]) {
+            push(mut tokens, words[i])
+            push(mut whose, i)
+        }
+    }
+    rows = vector()
+    measured(mut d, source, face, tokens, ladder, 0, 1, mut spent, mut rows)?
+    ends = vector()
+    for t in 0..tokens.len {
+        if projectdoc.getNumber(d, rows[t], "advance", 0.0) > width {
+            word = tokens[t]
+            clear(mut ends)
+            whole = mediafolder.characterEnds(word, mut ends)
+            if !whole.ok { return failure(noBreaks()) }
+            for b in 0..begins.len / 2 {
+                if begins[2 * b] == whose[t] {
+                    from = 0
+                    for i in 0..ends.len {
+                        if i + 1 < ends.len {
+                            left = projectdocgen.runeAt(word, from)
+                            right = projectdocgen.runeAt(word, ends[i])
+                            if mediafolder.letterOrDigit(left.code) && mediafolder.letterOrDigit(right.code) {
+                                push(mut spots, begins[2 * b + 1] + ends[i])
+                                push(mut spots, begins[2 * b + 1] + ends[i])
+                                push(mut spots, whose[t] + 1)
+                                push(mut spots, 0)
+                            }
+                        }
+                        from = ends[i]
+                    }
+                }
+            }
+        }
+    }
+    n = spots.len / SPOT
+    for i in 1..n {
+        k = i
+        while k > 0 {
+            if !spotBefore(spots, k * SPOT, (k - 1) * SPOT, words) { break }
+            for w in 0..SPOT {
+                other = spots[k * SPOT + w]
+                spots[k * SPOT + w] = spots[(k - 1) * SPOT + w]
+                spots[(k - 1) * SPOT + w] = other
+            }
+            k = k - 1
+        }
+    }
+    return success("")
+}
+
+// ---- a measured title in the box: fit_text_measure.blood ----
+
+fn missed(mut d: vector, reason: string) -> u64 {
+    out = vector()
+    projectdoc.addText(mut d, mut out, "reason", reason)
+    return projectdoc.made(mut d, out)
+}
+
+fn clippedRun(mut d: vector, ink: u64) -> u64 {
+    out = missed(mut d, "run_clip")
+    return projectdoc.with(mut d, out, "ink", ink)
+}
+
+// The even distance that moves the ink where its alignment wants it, without leaving the
+// box or the canvas limits.
+fn shift(inkIt: bool, origin: f64, edge: f64, spare: f64, align: f64) -> i64 {
+    if !inkIt { return 0 }
+    target = origin + spare * align - edge
+    low = num.max(-15360.0 - origin, origin - edge)
+    high = num.min(15360.0 - origin, origin + spare - edge)
+    least = i64(num.ceil(low / 2.0))
+    most = i64(num.floor(high / 2.0))
+    near = i64(projectdoccheck.roundEven(target / 2.0))
+    if most < near { near = most }
+    if least > near { near = least }
+    return near + near
+}
+
+fn moved(mut d: vector, v: u64, by: i64) -> u64 {
+    if projectdoc.isWhole(d, v) { return projectdoc.int(mut d, projectdoc.whole(d, v, 0) + by) }
+    return projectdoc.real(mut d, projectdoc.number(d, v, 0.0) + f64(by))
+}
+
+fn positive(mut d: vector, x: f64) -> u64 {
+    if x <= 0.0 { return projectdoc.int(mut d, 0) }
+    return projectdoc.real(mut d, x)
+}
+
+fn part(d: vector, v: u64, i: u64) -> f64 {
+    return projectdoc.number(d, projectdoc.item(d, v, i), 0.0)
+}
+
+fn factor(name: string, first: string, last: string) -> f64 {
+    if name == first { return 0.0 }
+    if name == last { return 1.0 }
+    return 0.5
+}
+
+// {source, rect, ink, baselines, advance, line_height} when the title fits, or {reason, ...}.
+fn put(mut d: vector, source: u64, row: u64, box: u64, inkIt: bool) -> Result<u64> {
+    if projectdoc.count(d, box) != 4 { return failure(projectdoc.broken("expected [x,y,width,height]")) }
+    x = part(d, box, 0)
+    y = part(d, box, 1)
+    w = part(d, box, 2)
+    h = part(d, box, 3)
+    advance = projectdoc.getNumber(d, row, "advance", 0.0)
+    if advance > w {
+        out = vector()
+        projectdoc.addText(mut d, mut out, "reason", "width")
+        projectdoc.addFrom(mut d, mut out, row, "advance")
+        projectdoc.add(mut d, mut out, "available", projectdoc.item(d, box, 2))
+        return success(projectdoc.made(mut d, out))
+    }
+    at = projecttext.layout(mut d, source, row, box)?
+    baseline = projectdoc.getNumber(d, at, "baseline", 0.0)
+    ink = projectdoc.get(d, at, "ink")
+    left = part(d, ink, 0)
+    top = part(d, ink, 1)
+    iw = part(d, ink, 2)
+    ih = part(d, ink, 3)
+    if iw == 0.0 || ih == 0.0 { return success(missed(mut d, "no_ink")) }
+    align = projectdoc.textOr(d, source, "align", "center")
+    // The bearing of the first letter may hang over the edge that its line is pinned to, at
+    // any size. The other edge and ink wider than the box may not.
+    outside = iw > w || (align != "left" && left < x) || (align != "right" && left + iw > x + w)
+    outlines = projectdoc.has(d, row, "glyph_rest")
+    if !outlines {
+        if (inkIt && iw > w) || (!inkIt && outside) { return success(clippedRun(mut d, ink)) }
+    }
+    height = projecttext.runBox(projectdoc.getNumber(d, source, "size", 64.0))
+    middle = (height + projectdoc.getNumber(d, row, "ascent", 0.0) - projectdoc.getNumber(d, row, "descent", 0.0)) / 2.0
+    lines = projectdoc.get(d, row, "line_metrics")
+    n = 1
+    if projectdoc.isList(d, lines) { n = projectdoc.count(d, lines) }
+    bases = vector()
+    above = false
+    bottom = 0.0
+    for i in 0..n {
+        line = row
+        if projectdoc.isList(d, lines) { line = projectdoc.item(d, lines, i) }
+        base = baseline + projectdoc.getNumber(d, line, "baseline", 0.0)
+        push(mut bases, floatBits(base))
+        own = projectdoc.get(d, line, "ink")
+        if projectdoc.count(d, own) < 4 { return failure(projectdoc.broken("expected ink")) }
+        up = part(d, own, 1)
+        high = part(d, own, 3)
+        if high != 0.0 {
+            if !outlines && (middle + up < 0.0 || middle + up + high > height) { return success(clippedRun(mut d, ink)) }
+            gap = base + up - bottom
+            if above && gap < LEAST_GAP {
+                out = vector()
+                projectdoc.addText(mut d, mut out, "reason", "line_gap")
+                projectdoc.add(mut d, mut out, "gap", projectdoc.real(mut d, gap))
+                return success(projectdoc.made(mut d, out))
+            }
+            above = true
+            bottom = base + up + high
+        }
+    }
+    if top < y || top + ih > y + h {
+        over = vector()
+        projectdoc.addInt(mut d, mut over, "width", 0)
+        projectdoc.add(mut d, mut over, "top", positive(mut d, y - top))
+        projectdoc.add(mut d, mut over, "bottom", positive(mut d, top + ih - y - h))
+        out = vector()
+        projectdoc.addText(mut d, mut out, "reason", "height")
+        projectdoc.add(mut d, mut out, "ink_height", projectdoc.item(d, ink, 3))
+        projectdoc.add(mut d, mut out, "box_height", projectdoc.item(d, box, 3))
+        projectdoc.add(mut d, mut out, "overflow", projectdoc.made(mut d, over))
+        return success(projectdoc.made(mut d, out))
+    }
+    dx = shift(inkIt, x, left, w - iw, factor(align, "left", "right"))
+    dy = shift(inkIt, y, top, h - ih, factor(projectdoc.textOr(d, source, "valign", "center"), "top", "bottom"))
+    past = outside
+    if inkIt { past = num.abs(x + f64(dx)) > 15360.0 || left + f64(dx) < x || left + f64(dx) + iw > x + w }
+    if past {
+        if !outlines { return success(clippedRun(mut d, ink)) }
+        out = vector()
+        projectdoc.addText(mut d, mut out, "reason", "ink_width")
+        projectdoc.add(mut d, mut out, "ink", ink)
+        projectdoc.add(mut d, mut out, "available", projectdoc.item(d, box, 2))
+        return success(projectdoc.made(mut d, out))
+    }
+    rect = vector()
+    push(mut rect, moved(mut d, projectdoc.item(d, box, 0), dx))
+    push(mut rect, moved(mut d, projectdoc.item(d, box, 1), dy))
+    push(mut rect, projectdoc.item(d, box, 2))
+    push(mut rect, projectdoc.item(d, box, 3))
+    marks = vector()
+    push(mut marks, projectdoc.real(mut d, left + f64(dx)))
+    push(mut marks, projectdoc.real(mut d, top + f64(dy)))
+    push(mut marks, projectdoc.item(d, ink, 2))
+    push(mut marks, projectdoc.item(d, ink, 3))
+    lows = vector()
+    for b in bases { push(mut lows, projectdoc.real(mut d, fromBits(b) + f64(dy))) }
+    out = vector()
+    projectdoc.add(mut d, mut out, "source", source)
+    projectdoc.add(mut d, mut out, "rect", projectdoc.listed(mut d, rect))
+    projectdoc.add(mut d, mut out, "ink", projectdoc.listed(mut d, marks))
+    projectdoc.add(mut d, mut out, "baselines", projectdoc.listed(mut d, lows))
+    projectdoc.addFrom(mut d, mut out, row, "advance")
+    projectdoc.addFrom(mut d, mut out, row, "line_height")
+    return success(projectdoc.made(mut d, out))
+}
+
+// The clip that a title on a path is fitted for, and its measure before.
+struct Way {
+    on: bool
+    clip: string
+    name: string
+    before: u64
+    keep: bool
+    guide: u64
+    w: f64
+    h: f64
+}
+
+fn putOnPath(mut d: vector, source: u64, row: u64, way: Way) -> u64 {
+    arc = projectdoc.get(d, row, "arc")
+    past = projectdoc.get(d, arc, "overflow")
+    extra = 0.0
+    if way.keep { extra = projectdoc.getNumber(d, row, "advance", 0.0) - projectdoc.getNumber(d, way.before, "advance", 0.0) }
+    out = vector()
+    if projectdoc.truthy(d, past) || extra > 0.0 {
+        reason = "text_path_overflow"
+        if !projectdoc.truthy(d, past) {
+            reason = "preserve_span"
+            past = projectdoc.real(mut d, projecttext.round6(extra))
+        }
+        projectdoc.addText(mut d, mut out, "reason", reason)
+        projectdoc.addText(mut d, mut out, "clip", way.clip)
+        projectdoc.addText(mut d, mut out, "src", way.name)
+        projectdoc.addFrom(mut d, mut out, row, "advance")
+        projectdoc.add(mut d, mut out, "arc", arc)
+        projectdoc.add(mut d, mut out, "previous_advance", projectdoc.get(d, way.before, "advance"))
+        projectdoc.add(mut d, mut out, "overflow_px", past)
+        return projectdoc.made(mut d, out)
+    }
+    projectdoc.add(mut d, mut out, "source", source)
+    projectdoc.addFrom(mut d, mut out, row, "advance")
+    projectdoc.add(mut d, mut out, "arc", arc)
+    return projectdoc.made(mut d, out)
+}
+
+// The same title with only the ends of what its tracking and offset reach.
+fn still(mut d: vector, source: u64) -> u64 {
+    out = source
+    if projectdoc.has(d, out, "animator") {
+        one = vector()
+        projectdoc.addInt(mut d, mut one, "opacity", 1)
+        out = projectdoc.with(mut d, out, "animator", projectdoc.made(mut d, one))
+    }
+    out = ends(mut d, out, "tracking_em")
+    return ends(mut d, out, "path_offset")
+}
+
+fn ends(mut d: vector, source: u64, name: string) -> u64 {
+    list = projectdoc.get(d, source, name)
+    if !projectdoc.isList(d, list) { return source }
+    if projectdoc.count(d, list) <= 2 { return source }
+    low = projectdoc.get(d, projectdoc.item(d, list, 0), "value")
+    high = low
+    for i in 1..projectdoc.count(d, list) {
+        v = projectdoc.get(d, projectdoc.item(d, list, i), "value")
+        x = projectdoc.number(d, v, 0.0)
+        if x < projectdoc.number(d, low, 0.0) { low = v }
+        if x > projectdoc.number(d, high, 0.0) { high = v }
+    }
+    items = vector()
+    a = vector()
+    projectdoc.addInt(mut d, mut a, "at", 0)
+    projectdoc.add(mut d, mut a, "value", low)
+    push(mut items, projectdoc.made(mut d, a))
+    b = vector()
+    projectdoc.addInt(mut d, mut b, "at", 1)
+    projectdoc.add(mut d, mut b, "value", high)
+    push(mut items, projectdoc.made(mut d, b))
+    return projectdoc.with(mut d, source, name, projectdoc.listed(mut d, items))
+}
+
+// ---- searching: fit_text_fit.blood ----
+
+fn noFit(mut d: vector, message: string, floor: u64, miss: u64) -> string {
+    more = vector()
+    projectdoc.add(mut d, mut more, "min_size", floor)
+    if projectdoc.isMap(d, miss) { projectdoc.pairsOf(d, miss, mut more) }
+    extra = projectdoc.encode(d, projectdoc.made(mut d, more))
+    return projectdoc.trouble("no_fit", "min_size", message, extra.value)
+}
+
+// Outlines are slow to measure, so the ladder is searched in steps of an eighth. That is
+// right as long as a smaller size fits whenever a larger one does.
+fn fitOutlines(mut d: vector, source: u64, ladder: vector, box: u64, inkIt: bool, base: string, way: Way) -> Result<u64> {
+    probe = still(mut d, source)
+    frozen = opened(mut d, source, base)?
+    face = thaw(frozen)
+    low = 0
+    high = ladder.len / 2
+    tries = vector()
+    push(mut tries, 0)
+    if high > 1 { push(mut tries, 1) }
+    best = projectdoc.NONE
+    miss = projectdoc.NONE
+    used = 0
+    while low < high {
+        used = used + tries.len
+        if used > GLYPH_MEASURES { return failure(tooMany(mut d, "glyph_measurements", GLYPH_MEASURES)) }
+        for k in tries {
+            sized = projectdoc.with(mut d, probe, "size", ladder[2 * k + 1])
+            projectdocgen.source(d, sized, "text[0]")?
+            row = projecttext.measureOne(mut d, sized, face, true, false, projecttext.Path(way.guide, way.w, way.h))
+            if !row.ok {
+                p = projectdoc.problem(projecttext.badText("generator 0: " + row.error))
+                return failure(projectdoc.trouble("measure_failed", "source.text", p.message, ""))
+            }
+            title = projectdoc.with(mut d, source, "size", ladder[2 * k + 1])
+            answer = projectdoc.NONE
+            if way.on { answer = putOnPath(mut d, title, row.value, way) } else { answer = put(mut d, title, row.value, box, inkIt)? }
+            if projectdoc.has(d, answer, "source") {
+                best = answer
+                high = k
+                break
+            }
+            miss = answer
+            low = k + 1
+        }
+        clear(mut tries)
+        if low < high {
+            left = high - low
+            n = smaller(left, GLYPH_BATCH)
+            for i in 1..n + 1 { push(mut tries, low + i * left / (n + 1)) }
+        }
+    }
+    if best != projectdoc.NONE { return success(best) }
+    return failure(noFit(mut d, "no single-line rest fit at or above min_size", ladder[ladder.len - 1], miss))
+}
+
+fn fitBox(mut d: vector, options: u64) -> Result<u64> {
+    projectdoccheck.fields(d, options, "$", "source box min_size", "max_lines place break_long")?
+    source = projectdoc.get(d, options, "source")
+    projectdoc.require(projectdoc.isMap(d, source), "source", "expected a generator object")?
+    projectdoc.require(projectdoc.typeIs(d, source, "text"), "source.type", "expected text")?
+    projectdocgen.source(d, source, "source")?
+    ceiling = projectdoc.getNumber(d, source, "size", 64.0)
+    box = projectdoc.get(d, options, "box")
+    ok = projectdoc.isList(d, box)
+    if ok { ok = projectdoc.count(d, box) == 4 }
+    projectdoc.require(ok, "box", "expected [x,y,width,height]")?
+    for i in 0..4 {
+        least = i64(2)
+        if i < 2 { least = -15360 }
+        field = "box[" + text(i) + "]"
+        n = projectdoccheck.integer(d, projectdoc.item(d, box, i), field, least, 15360)?
+        projectdoc.require(n % 2 == 0, field, "use even pixel coordinates and dimensions")?
+    }
+    floor = projectdoc.get(d, options, "min_size")
+    ladder = vector()
+    sizes(mut d, ceiling, floor, mut ladder)?
+    limit = projectdoccheck.integerOr(d, options, "$", "max_lines", 1, 16, 2)
+    if !limit.ok { return failure(projectdoc.invalid("max_lines", "expected an integer from 1 to 16")) }
+    place = projectdoc.get(d, options, "place")
+    ok = place == projectdoc.NONE || projectdoc.is(d, place, "box") || projectdoc.is(d, place, "ink")
+    projectdoc.require(ok, "place", "expected box or ink")?
+    inkIt = !projectdoc.is(d, place, "box")
+    long = projectdoc.get(d, options, "break_long")
+    projectdoc.require(long == projectdoc.NONE || projectdoc.isBool(d, long), "break_long", "expected true or false")?
+    split = long == projectdoc.TRUE
+    s = projectdoc.getText(d, source, "text")
+    if projectdoc.has(d, source, "tracking_em") || projectdoc.has(d, source, "animator") {
+        projectdoc.require(!contains(s, "\n"), "source.text", "glyph tracking and animation require a single line")?
+        return fitOutlines(mut d, source, ladder, box, inkIt, ".", Way(false, "", "", projectdoc.NONE, false, projectdoc.NONE, 0.0, 0.0))
+    }
+    hard = 1
+    for c in s { if c == '\n' { hard = hard + 1 } }
+    if i64(hard) > limit.value { return failure(projectdoc.trouble("no_fit", "max_lines", "explicit lines exceed max_lines", "{\"reason\":\"hard_lines\"}")) }
+    extra = u64(limit.value) - hard
+    frozen = opened(mut d, source, ".")?
+    face = thaw(frozen)
+    spent = vector()
+    push(mut spent, 0)
+    raw = vector()
+    only = stringVector()
+    push(mut only, s)
+    measured(mut d, source, face, only, ladder, 0, 1, mut spent, mut raw)?
+    first = put(mut d, projectdoc.with(mut d, source, "size", ladder[1]), raw[0], box, inkIt)?
+    if projectdoc.has(d, first, "source") { return success(first) }
+    spots = vector()
+    words = stringVector()
+    begins = vector()
+    scan(mut d, s, extra, mut spots, mut words, mut begins)?
+    width = part(d, box, 2)
+    if split && extra != 0 { splitLong(mut d, source, face, width, ladder, words, begins, mut spots, mut spent)? }
+    texts = stringVector()
+    plans = vector()
+    halves = vector()
+    wraps(mut d, s, extra, spots, mut texts, mut plans, mut halves)?
+    count = texts.len
+    // A word that a plan splits has to be too wide for the box, so it is measured as well.
+    labels = dict()
+    for i in 0..count { labels[texts[i]] = i + 1 }
+    more = vector()
+    for k in halves {
+        if labels[words[k]] == 0 {
+            labels[words[k]] = 1
+            push(mut more, k)
+        }
+    }
+    for i in 1..more.len {
+        k = i
+        while k > 0 {
+            if !textBefore(words[more[k]], words[more[k - 1]]) { break }
+            other = more[k]
+            more[k] = more[k - 1]
+            more[k - 1] = other
+            k = k - 1
+        }
+    }
+    for k in more {
+        push(mut texts, words[k])
+        labels[words[k]] = texts.len
+    }
+    rest = stringVector()
+    for i in 1..texts.len { push(mut rest, texts[i]) }
+    misses = vector()
+    at = 0
+    high = ladder.len / 2
+    while at < high {
+        rows = vector()
+        to = at + 1
+        if at == 0 {
+            push(mut rows, raw[0])
+            if rest.len > 0 { measured(mut d, source, face, rest, ladder, 0, 1, mut spent, mut rows)? }
+        } else {
+            n = smaller(larger(BATCH / texts.len, 1), (MOST_MEASURES - spent[0]) / texts.len)
+            if n == 0 { return failure(tooMany(mut d, "measurements", MOST_MEASURES)) }
+            to = smaller(at + n, high)
+            measured(mut d, source, face, texts, ladder, at, to, mut spent, mut rows)?
+        }
+        for b in 0..to - at {
+            clear(mut misses)
+            best = projectdoc.NONE
+            bestSplit = 0
+            bestLines = 0
+            bestScore = 0.0
+            for p in 0..count {
+                fits = true
+                for i in 0..plans[3 * p] {
+                    row = rows[b * texts.len + labels[words[halves[plans[3 * p + 1] + i]]] - 1]
+                    if projectdoc.getNumber(d, row, "advance", 0.0) <= width {
+                        fits = false
+                        break
+                    }
+                }
+                if fits {
+                    row = rows[b * texts.len + p]
+                    title = projectdoc.with(mut d, source, "text", projectdoc.words(mut d, texts[p]))
+                    title = projectdoc.with(mut d, title, "size", ladder[2 * (at + b) + 1])
+                    answer = put(mut d, title, row, box, inkIt)?
+                    if projectdoc.has(d, answer, "reason") {
+                        push(mut misses, answer)
+                    } else {
+                        lines = projectdoc.get(d, row, "line_metrics")
+                        n = 1
+                        if projectdoc.isList(d, lines) { n = projectdoc.count(d, lines) }
+                        sum = 0.0
+                        for i in 0..n { sum = sum + widthOf(d, row, lines, i) }
+                        mean = sum / f64(n)
+                        ragged = 0.0
+                        for i in 0..n {
+                            off = (widthOf(d, row, lines, i) - mean) / width
+                            ragged = ragged + off * off
+                        }
+                        score = ragged - 0.075 * f64(plans[3 * p + 2])
+                        better = best == projectdoc.NONE || plans[3 * p] < bestSplit
+                        if !better && plans[3 * p] == bestSplit { better = n < bestLines || (n == bestLines && score < bestScore) }
+                        if better {
+                            best = answer
+                            bestSplit = plans[3 * p]
+                            bestLines = n
+                            bestScore = score
+                        }
+                    }
+                }
+            }
+            if best != projectdoc.NONE { return success(best) }
+        }
+        at = to
+    }
+    miss = projectdoc.NONE
+    for m in misses {
+        if !projectdoc.is(d, projectdoc.get(d, m, "reason"), "width") {
+            miss = m
+            break
+        }
+    }
+    if miss == projectdoc.NONE {
+        for m in misses {
+            if miss == projectdoc.NONE || projectdoc.getNumber(d, m, "advance", 0.0) < projectdoc.getNumber(d, miss, "advance", 0.0) { miss = m }
+        }
+        if !split && words.len <= smaller(MOST_MEASURES - spent[0], BATCH) && words.len > 0 {
+            rows = vector()
+            measured(mut d, source, face, words, ladder, high - 1, high, mut spent, mut rows)?
+            w = 0
+            for i in 1..words.len {
+                if projectdoc.getNumber(d, rows[i], "advance", 0.0) > projectdoc.getNumber(d, rows[w], "advance", 0.0) { w = i }
+            }
+            if projectdoc.getNumber(d, rows[w], "advance", 0.0) > width {
+                out = vector()
+                projectdoc.addText(mut d, mut out, "reason", "unbreakable")
+                projectdoc.addText(mut d, mut out, "token", words[w])
+                projectdoc.addFrom(mut d, mut out, rows[w], "advance")
+                projectdoc.add(mut d, mut out, "available", projectdoc.item(d, box, 2))
+                miss = projectdoc.made(mut d, out)
+            }
+        }
+    }
+    return failure(noFit(mut d, "no unclipped layout at or above min_size", floor, miss))
+}
+
+fn widthOf(d: vector, row: u64, lines: u64, i: u64) -> f64 {
+    if projectdoc.isList(d, lines) { return projectdoc.getNumber(d, projectdoc.item(d, lines, i), "advance", 0.0) }
+    return projectdoc.getNumber(d, row, "advance", 0.0)
+}
+
+fn fitPath(mut d: vector, options: u64, look: scoped fn(mut vector, projectdocvalid.Ask, u64, string, string, string) -> Result<u64>) -> Result<u64> {
+    projectdoccheck.fields(d, options, "$", "project media min_size", "text preserve_span")?
+    given = projectdoc.getText(d, options, "project")
+    ok = projectdoc.isText(d, projectdoc.get(d, options, "project")) && projectdocgen.nonblank(given)
+    if ok { ok = !projectdocgen.hasNul(d, projectdoc.get(d, options, "project")) }
+    projectdoc.require(ok, "project", "expected a project path")?
+    name = projectdoccheck.identifier(d, projectdoc.get(d, options, "media"), "media")?
+    keep = projectdoc.get(d, options, "preserve_span")
+    projectdoc.require(keep == projectdoc.NONE || projectdoc.isBool(d, keep), "preserve_span", "expected true or false")?
+    path = projectdocpath.realOr(given)
+    base = projectdocpath.parent(path)
+    doc = projectdocsave.read(mut d, path)?
+    projectdocvalid.check(mut d, doc, base, look)?
+    original = projectdoc.get(d, projectdoc.get(d, doc, "media"), name)
+    ok = projectdoc.isMap(d, original)
+    if ok { ok = projectdoc.has(d, original, "text_path") }
+    projectdoc.require(ok, "media", "expected text on a static text_path")?
+    source = original
+    if projectdoc.has(d, options, "text") { source = projectdoc.with(mut d, original, "text", projectdoc.get(d, options, "text")) }
+    projectdocgen.source(d, source, "source")?
+    ceiling = projectdoc.getNumber(d, source, "size", 64.0)
+    ladder = vector()
+    sizes(mut d, ceiling, projectdoc.get(d, options, "min_size"), mut ladder)?
+    probe = still(mut d, original)
+    limit = projecttext.pathLimit(mut d, doc, name, probe, base, GLYPH_MEASURES)?
+    before = projectdoc.get(d, limit, "row")
+    guide = projectdoc.get(d, projectdoc.get(d, doc, "media"), projectdoc.getText(d, original, "text_path"))
+    clip = projectdoc.getText(d, limit, "clip")
+    way = Way(true, clip, name, before, keep == projectdoc.TRUE, guide, projectdoc.getNumber(d, limit, "w", 0.0), projectdoc.getNumber(d, limit, "h", 0.0))
+    fitted = fitOutlines(mut d, source, ladder, projectdoc.NONE, false, base, way)?
+    revision = projectdoc.revision(d, doc)?
+    edits = vector()
+    guard = vector()
+    projectdoc.addText(mut d, mut guard, "op", "guard")
+    projectdoc.addText(mut d, mut guard, "revision", revision)
+    push(mut edits, projectdoc.made(mut d, guard))
+    props = vector()
+    if !projectdoc.equal(d, projectdoc.get(d, source, "text"), projectdoc.get(d, original, "text")) { projectdoc.addFrom(mut d, mut props, source, "text") }
+    size = projectdoc.get(d, projectdoc.get(d, fitted, "source"), "size")
+    if projectdoc.number(d, size, -1.0) != ceiling { projectdoc.add(mut d, mut props, "size", size) }
+    if props.len > 0 {
+        patch = vector()
+        projectdoc.addText(mut d, mut patch, "op", "patch")
+        projectdoc.addText(mut d, mut patch, "media", name)
+        projectdoc.add(mut d, mut patch, "props", projectdoc.made(mut d, props))
+        push(mut edits, projectdoc.made(mut d, patch))
+    }
+    last = vector()
+    projectdoc.addFrom(mut d, mut last, before, "advance")
+    projectdoc.addFrom(mut d, mut last, before, "arc")
+    out = vector()
+    projectdoc.pairsOf(d, fitted, mut out)
+    projectdoc.addText(mut d, mut out, "revision", revision)
+    projectdoc.addText(mut d, mut out, "media", name)
+    projectdoc.addText(mut d, mut out, "clip", clip)
+    projectdoc.addFrom(mut d, mut out, source, "text_path")
+    projectdoc.add(mut d, mut out, "previous", projectdoc.made(mut d, last))
+    projectdoc.add(mut d, mut out, "preserve_span", projectdoc.flag(way.keep))
+    projectdoc.add(mut d, mut out, "ops", projectdoc.listed(mut d, edits))
+    return success(projectdoc.made(mut d, out))
+}
+
+fn fit(mut d: vector, options: u64, look: scoped fn(mut vector, projectdocvalid.Ask, u64, string, string, string) -> Result<u64>) -> Result<u64> {
+    ok = projectdoc.isMap(d, options)
+    if ok { ok = projectdoc.has(d, options, "project") }
+    if ok { return fitPath(mut d, options, look) }
+    return fitBox(mut d, options)
+}
+
+// The verb `fit-text OPTIONS`.
+fn fitText(mut d: vector, args: stringVector, look: scoped fn(mut vector, projectdocvalid.Ask, u64, string, string, string) -> Result<u64>) -> Result {
+    names = stringVector()
+    values = stringVector()
+    rest = stringVector()
+    projecttextargs.parse(args, "json!", mut names, mut values, mut rest)?
+    if rest.len == 0 { return failure(projectdoc.usage("the following arguments are required: options")) }
+    if rest.len > 1 { return failure(projectdoc.usage("unrecognized argument: " + rest[1])) }
+    options = projecttextargs.json(mut d, rest[0])?
+    answer = fit(mut d, options, look)?
+    out = vector()
+    projectdoc.add(mut d, mut out, "ok", projectdoc.TRUE)
+    projectdoc.pairsOf(d, answer, mut out)
+    return projectdoc.encode(d, projectdoc.made(mut d, out))
+}

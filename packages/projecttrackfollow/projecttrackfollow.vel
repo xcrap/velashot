@@ -1,0 +1,405 @@
+import linalg
+import num
+import projectdoc
+import projectdoccheck
+import projectdocfx
+import projectdocgen
+import projectdocpose
+import projectdocvalid
+import projecttrackpin
+import projecttrackround
+import projecttracksurface
+
+// Where one point of a tracked surface is on the finished picture, frame by frame, and the
+// keys that keep it in place. From upstream's src/project/tracking/follow_math.blood; the
+// `follow` command that uses it is projecttrackcamera.
+//
+//     view = projecttrackfollow.look(mut d, doc, clip, pin, uv, "", mut layers)?
+//     seen = projecttrackfollow.at(mut d, view, layers, frame)?
+//     list = projecttrackfollow.points(mut d, v, field)?      the answer to Need.Points
+
+const TOLERANCE = 0.12
+
+// A clip and its packed pin, the checked track of a flat one, and the point as [u, v].
+struct View {
+    doc: u64
+    clip: u64
+    pin: u64
+    track: u64
+    uv: u64
+}
+
+// `clock` is the frame of the track as text, `about` what the track says there.
+struct Seen {
+    shown: bool
+    x: f64
+    y: f64
+    clock: u64
+    about: u64
+}
+
+struct Point {
+    x: f64
+    y: f64
+}
+
+fn number(d: vector, list: u64, i: u64) -> f64 {
+    return projectdoc.number(d, projectdoc.item(d, list, i), 0.0)
+}
+
+// ---- the point on the surface ----
+
+// The place u, v of a grid of vertices, row by row from the top left. The grid is seen in the
+// perspective of its outer corners, and each cell is cut from its top left to its bottom right.
+fn point(d: vector, vertices: u64, cols: u64, rows: u64, u: f64, v: f64, mesh: bool) -> Result<Point> {
+    n = projectdoc.count(d, vertices)
+    projectdoc.require(cols >= 2 && rows >= 2 && n == cols * rows, "clip", "degenerate outer corners")?
+    p = floats(2 * n)
+    for i in 0..n {
+        p[2 * i] = number(d, projectdoc.item(d, vertices, i), 0)
+        p[2 * i + 1] = number(d, projectdoc.item(d, vertices, i), 1)
+    }
+    tr = 2 * (cols - 1)
+    br = 2 * (n - 1)
+    bl = 2 * (n - cols)
+    ax = p[tr] - p[br]
+    ay = p[tr + 1] - p[br + 1]
+    bx = p[bl] - p[br]
+    by = p[bl + 1] - p[br + 1]
+    rx = p[0] - p[tr] - p[bl] + p[br]
+    ry = p[1] - p[tr + 1] - p[bl + 1] + p[br + 1]
+    det = ax * by - ay * bx
+    projectdoc.require(det != 0.0, "clip", "degenerate outer corners")?
+    a = (rx * by - ry * bx) / det
+    b = (ax * ry - ay * rx) / det
+    x = u * f64(cols - 1)
+    y = v * f64(rows - 1)
+    i = u64(num.max(x, 0.0))
+    j = u64(num.max(y, 0.0))
+    if i > cols - 2 { i = cols - 2 }
+    if j > rows - 2 { j = rows - 2 }
+    s = x - f64(i)
+    t = y - f64(j)
+    sumX = 0.0
+    sumY = 0.0
+    total = 0.0
+    for k in 0..3 {
+        col = i
+        row = j
+        w = 1.0 - num.max(s, t)
+        if k == 1 {
+            col = i + 1
+            row = j + 1
+            w = num.min(s, t)
+        }
+        if k == 2 {
+            if s > t { col = i + 1 } else { row = j + 1 }
+            w = num.abs(s - t)
+        }
+        weight = w * (1.0 + a * f64(col) / f64(cols - 1) + b * f64(row) / f64(rows - 1))
+        px = p[2 * (row * cols + col)]
+        py = p[2 * (row * cols + col) + 1]
+        // The renderer keeps the vertices of a mesh in 1/256 of a pixel.
+        if mesh {
+            px = num.floor(px * 256.0 + 0.5) / 256.0 + 0.5
+            py = num.floor(py * 256.0 + 0.5) / 256.0 + 0.5
+        }
+        sumX = sumX + weight * px
+        sumY = sumY + weight * py
+        total = total + weight
+    }
+    projectdoc.require(total > 0.0, "clip", "material point crosses the projective horizon")?
+    return success(Point(sumX / total, sumY / total))
+}
+
+// ---- the layers above it ----
+
+// The groups of a clip, outermost first.
+fn chain(d: vector, doc: u64, clip: u64, mut out: stringVector) -> Result<bool> {
+    clear(mut out)
+    parent = projectdoc.get(d, clip, "parent")
+    if projectdoc.isNothing(parent) { return success(true) }
+    groups = projectdoc.get(d, doc, "groups")
+    if groups != projectdoc.NONE {
+        if !projectdoc.isMap(d, groups) { return failure(projectdoc.invalid("groups", "expected a map of group IDs to groups")) }
+        projectdoc.require(projectdoc.count(d, groups) <= 4096, "groups", "expected at most 4096 groups")?
+    }
+    start = projectdoccheck.identifier(d, parent, "clip.parent")?
+    known = dict()
+    projectdocvalid.chain(d, groups, start, "clip.parent", known, mut out)?
+    return projectdoc.require(out.len <= 64, "clip.parent", "expected at most 64 ancestors")
+}
+
+fn sizeOf(d: vector, doc: u64, i: u64) -> i64 {
+    return projectdoc.whole(d, projectdoc.item(d, projectdoc.get(d, doc, "size"), i), 0)
+}
+
+// Prepares a clip: fills `layers` with the transforms above the surface, two words each (the
+// transform, and whether it belongs to the clip itself). The group `skip` is left out.
+fn look(mut d: vector, doc: u64, clip: u64, pin: u64, uv: u64, skip: string, mut layers: vector) -> Result<View> {
+    clear(mut layers)
+    track = projectdoc.NONE
+    active = pin
+    if !projectdoc.truthy(d, projectdoc.get(d, pin, "mesh")) {
+        track = projecttrackpin.read(mut d, projectdoc.getText(d, pin, "path"))?
+        if !projectdoc.has(d, pin, "surface") && !projectdoc.has(d, pin, "clone_patch") {
+            roi = projectdoc.get(d, track, "roi")
+            x = projectdoc.getInt(d, roi, "x", 0)
+            y = projectdoc.getInt(d, roi, "y", 0)
+            active = framed(mut d, pin, x, y, x + projectdoc.getInt(d, roi, "w", 0), y + projectdoc.getInt(d, roi, "h", 0))
+        }
+    }
+    w = sizeOf(d, doc, 0)
+    h = sizeOf(d, doc, 1)
+    long = projectdoc.getInt(d, clip, "duration", 1)
+    names = stringVector()
+    chain(d, doc, clip, mut names)?
+    groups = projectdoc.get(d, doc, "groups")
+    for name in names {
+        turn = projectdoc.get(d, projectdoc.get(d, groups, name), "transform")
+        if name != skip && projectdoc.truthy(d, turn) {
+            projectdocfx.transform(d, turn, "transform", projectdoccheck.Box(0.0, 0.0, f64(w), f64(h)), long)?
+            push(mut layers, turn)
+            push(mut layers, 0)
+        }
+    }
+    turn = projectdoc.get(d, clip, "transform")
+    if projectdoc.truthy(d, turn) {
+        projectdocfx.transform(d, turn, "transform", projectdoccheck.clipRect(d, clip, w, h), long)?
+        push(mut layers, turn)
+        push(mut layers, 1)
+    }
+    return success(View(doc, clip, active, track, uv))
+}
+
+// A pin with a plain rectangle.
+fn framed(mut d: vector, pin: u64, left: i64, top: i64, right: i64, bottom: i64) -> u64 {
+    list = vector()
+    for i in 0..4 {
+        x = left
+        y = top
+        if i == 1 || i == 2 { x = right }
+        if i >= 2 { y = bottom }
+        push(mut list, projectdoc.int(mut d, x))
+        push(mut list, projectdoc.int(mut d, y))
+    }
+    e = vector()
+    projectdoc.add(mut d, mut e, "corners", projectdoc.listed(mut d, list))
+    projectdoc.add(mut d, mut e, "offsets", projectdoc.emptyList(mut d))
+    return projectdoc.with(mut d, pin, "surface", projectdoc.made(mut d, e))
+}
+
+fn overflow() -> string {
+    return projectdoc.broken("track clock overflow")
+}
+
+struct Clock {
+    top: i64
+    bottom: i64
+}
+
+// The frame of the track under a frame of the project. The bottom is 0 for a picture.
+fn clockAt(d: vector, view: View, frame: i64) -> Result<Clock> {
+    pin = view.pin
+    i = frame - projectdoc.getInt(d, view.clip, "at", 0)
+    pictures = projectdoc.get(d, pin, "pictures")
+    if pictures != projectdoc.NONE {
+        v = projectdoc.NONE
+        if projectdoc.isList(d, pictures) {
+            if i >= 0 && u64(i) < projectdoc.count(d, pictures) { v = projectdoc.item(d, pictures, u64(i)) }
+        } else {
+            v = projectdoc.get(d, pictures, text(i))
+        }
+        if v == projectdoc.NONE { return failure(projectdoc.broken("missing picture ordinal for frame " + text(i))) }
+        return success(Clock(projectdoc.whole(d, v, 0), 0))
+    }
+    rate = projectdoccheck.rateOf(d, view.doc)?
+    own = linalg.ratio(projectdoc.getInt(d, pin, "rate_num", 0), projectdoc.getInt(d, pin, "rate_den", 1))
+    from = linalg.ratio(projectdoc.getInt(d, pin, "in_num", 0), projectdoc.getInt(d, pin, "in_den", 1))
+    if !own.ok || !from.ok { return failure(overflow()) }
+    step = linalg.ratioQuotient(own.value, rate)
+    if !step.ok { return failure(overflow()) }
+    gone = linalg.ratioProduct(step.value, linalg.ratioWhole(i))
+    if !gone.ok { return failure(overflow()) }
+    now = linalg.ratioSum(from.value, gone.value)
+    if !now.ok { return failure(overflow()) }
+    r = now.value
+    return success(Clock(r.top, r.bottom))
+}
+
+// The point at a frame of the project.
+fn at(mut d: vector, view: View, layers: vector, frame: i64) -> Result<Seen> {
+    c = clockAt(d, view, frame)?
+    place = f64(c.top)
+    named = text(c.top)
+    if c.bottom != 0 {
+        place = f64(c.top) / f64(c.bottom)
+        named = linalg.ratioText(linalg.Ratio(c.top, c.bottom))
+    }
+    clock = projectdoc.words(mut d, named)
+    pin = view.pin
+    mesh = projectdoc.get(d, pin, "mesh")
+    solid = projectdoc.truthy(d, mesh)
+    about = projectdoc.NONE
+    vertices = projectdoc.NONE
+    cols = 2
+    rows = 2
+    if solid {
+        about = projecttracksurface.sample(mut d, mesh, place, projectdoc.textOr(d, pin, "loss", "hold"), projectdoc.getNumber(d, pin, "min_confidence", 0.0), view.uv, projectdoc.get(d, pin, "cloth"))?
+        vertices = projectdoc.get(d, about, "vertices")
+        cols = u64(projectdoc.getInt(d, about, "cols", 2))
+        rows = u64(projectdoc.getInt(d, about, "rows", 2))
+    } else {
+        about = projecttrackpin.sample(mut d, pin, view.track, place)?
+        corners = projectdoc.get(d, about, "corners")
+        if projectdoc.truthy(d, corners) {
+            list = vector()
+            push(mut list, projectdoc.item(d, corners, 0))
+            push(mut list, projectdoc.item(d, corners, 1))
+            push(mut list, projectdoc.item(d, corners, 3))
+            push(mut list, projectdoc.item(d, corners, 2))
+            vertices = projectdoc.listed(mut d, list)
+        }
+    }
+    if !projectdoc.truthy(d, vertices) { return success(Seen(false, 0.0, 0.0, clock, about)) }
+    uv = projectdoc.get(d, about, "mesh_uv")
+    if uv == projectdoc.NONE { uv = view.uv }
+    x = 0.0
+    y = 0.0
+    depths = projectdoc.get(d, about, "depths")
+    if depths != projectdoc.NONE {
+        spot = projecttracksurface.visible(d, vertices, depths, cols, rows, number(d, uv, 0), number(d, uv, 1))
+        if !spot.shown {
+            reason = projectdoc.words(mut d, "occluded")
+            about = projectdoc.with(mut d, about, "reason", reason)
+            return success(Seen(false, 0.0, 0.0, clock, about))
+        }
+        x = spot.x
+        y = spot.y
+    } else {
+        p = point(d, vertices, cols, rows, number(d, uv, 0), number(d, uv, 1), solid)?
+        x = p.x
+        y = p.y
+    }
+    m = projectdocpose.identity()
+    w = sizeOf(d, view.doc, 0)
+    h = sizeOf(d, view.doc, 1)
+    for i in 0..layers.len / 2 {
+        rect = projectdoccheck.Box(0.0, 0.0, f64(w), f64(h))
+        local = frame
+        if layers[2 * i + 1] == 1 {
+            rect = projectdoccheck.clipRect(d, view.clip, w, h)
+            local = frame - projectdoc.getInt(d, view.clip, "at", 0)
+        }
+        m = projectdocpose.under(m, projectdocpose.channels(d, layers[2 * i], rect, f64(local)))?
+    }
+    return success(Seen(true, m.a * x + m.b * y + m.c, m.d * x + m.e * y + m.f, clock, about))
+}
+
+// {doc, clip, pin, uv, frames} becomes a list with {point, clock, observation} for each frame.
+fn points(mut d: vector, v: u64, field: string) -> Result<u64> {
+    layers = vector()
+    view = look(mut d, projectdoc.get(d, v, "doc"), projectdoc.get(d, v, "clip"), projectdoc.get(d, v, "pin"), projectdoc.get(d, v, "uv"), "", mut layers)?
+    frames = projectdoc.get(d, v, "frames")
+    out = vector()
+    for i in 0..projectdoc.count(d, frames) {
+        s = at(mut d, view, layers, projectdoc.whole(d, projectdoc.item(d, frames, i), 0))?
+        e = vector()
+        p = projectdoc.NULL
+        if s.shown {
+            pair = vector()
+            push(mut pair, projectdoc.real(mut d, s.x))
+            push(mut pair, projectdoc.real(mut d, s.y))
+            p = projectdoc.listed(mut d, pair)
+        }
+        projectdoc.add(mut d, mut e, "point", p)
+        projectdoc.add(mut d, mut e, "clock", s.clock)
+        projectdoc.add(mut d, mut e, "observation", s.about)
+        push(mut out, projectdoc.made(mut d, e))
+    }
+    return success(projectdoc.listed(mut d, out))
+}
+
+// The point at each frame from `first` on: x and y in `p`, and 1 in `held` where the track
+// was lost and the last place stands in. Fails where there is no place at all.
+fn subject(mut d: vector, view: View, layers: vector, frames: vector, mut p: f64[], mut held: vector) -> Result<bool> {
+    clear(mut held)
+    for i in 0..frames.len {
+        t = i64(frames[i])
+        start = d.len
+        s = at(mut d, view, layers, t)?
+        if !s.shown {
+            e = vector()
+            projectdoc.addInt(mut d, mut e, "frame", t)
+            projectdoc.add(mut d, mut e, "track_frame", s.clock)
+            reason = projectdoc.get(d, s.about, "reason")
+            if reason == projectdoc.NONE { reason = projectdoc.NULL }
+            projectdoc.add(mut d, mut e, "reason", reason)
+            more = projectdoc.encode(d, projectdoc.made(mut d, e))?
+            return failure(projectdoc.trouble("no_pose", "clip", projectdoc.getText(d, view.clip, "id") + " has no pose at f" + text(t), more))
+        }
+        p[2 * i] = s.x
+        p[2 * i + 1] = s.y
+        push(mut held, projectdoc.get(d, s.about, "held"))
+        // What was said about this frame is not needed again.
+        while d.len > start { pop(mut d) }
+    }
+    return success(true)
+}
+
+// ---- few keys for many values ----
+
+// The places of the keys: straight lines between them stay within the tolerance of every
+// value, and none is longer than 32. `p` holds pairs; a single row has 0 for its y.
+fn keyframes(p: f64[], count: u64, mut keep: vector) {
+    clear(mut keep)
+    push(mut keep, 0)
+    i = 0
+    while i + 1 < count {
+        end = i + 1
+        top = i + 33
+        if top > count { top = count }
+        for j in i + 2..top {
+            across = f64(j - i)
+            sx = (p[2 * j] - p[2 * i]) / across
+            sy = (p[2 * j + 1] - p[2 * i + 1]) / across
+            ok = true
+            for k in i + 1..j {
+                f = f64(k - i)
+                if projectdocgen.hypot(p[2 * k] - p[2 * i] - sx * f, p[2 * k + 1] - p[2 * i + 1] - sy * f) > TOLERANCE {
+                    ok = false
+                    break
+                }
+            }
+            if !ok { break }
+            end = j
+        }
+        push(mut keep, end)
+        i = end
+    }
+}
+
+// ---- how far off it is ----
+
+// {mean, p95, max, worst_frame} of errors in pixels, one a frame from `start` on.
+fn errors(mut d: vector, e: f64[], start: i64) -> u64 {
+    n = e.len
+    sum = 0.0
+    worst = 0
+    order = vector()
+    for i in 0..n {
+        sum = sum + e[i]
+        if e[i] > e[worst] { worst = i }
+        push(mut order, floatBits(num.abs(e[i])))
+    }
+    sort(mut order)
+    k = u64(num.ceil(0.95 * f64(n)))
+    if k > 0 { k = k - 1 }
+    if k >= n { k = n - 1 }
+    out = vector()
+    projectdoc.add(mut d, mut out, "mean", projectdoc.real(mut d, projecttrackround.near(sum / f64(n), 4)))
+    projectdoc.add(mut d, mut out, "p95", projectdoc.real(mut d, projecttrackround.near(fromBits(order[k]), 4)))
+    projectdoc.add(mut d, mut out, "max", projectdoc.real(mut d, projecttrackround.near(e[worst], 4)))
+    projectdoc.addInt(mut d, mut out, "worst_frame", start + i64(worst))
+    return projectdoc.made(mut d, out)
+}

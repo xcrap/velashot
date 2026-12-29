@@ -1,0 +1,700 @@
+import num
+import projectdoc
+import projectdoccheck
+import projecttrackcloth
+import projecttrackround
+
+// Tracks of a bending surface: the format `track --model surface` writes, its checks, the
+// mesh at any frame and the table a renderer reads. From upstream's
+// src/project/tracking/surface.blood, surface_bind.blood and the sampling half of
+// surface_cloth.blood.
+//
+// A track is a node of the document tree: {version: 1, model: "surface", width, height,
+// from, to, reference_frame, grid, frames} and optionally `depths` for sheets that fold
+// over themselves and `cloth` (see projecttrackcloth). `grid` is a regular rectangle of 2
+// to 17 columns and rows. Each frame has the place of every vertex, or is lost.
+
+// Marks of the records in the table; a plain mesh starts with its columns, 2 to 17.
+const TAG_CLOTH = -1
+const TAG_DEPTH = -2
+const TAG_DEPTH_CLOTH = -3
+const HEADER = 8
+
+fn broken(message: string) -> string {
+    return projectdoc.broken(message)
+}
+
+// ---- the grid ----
+
+fn points(d: vector, list: u64, count: u64, field: string, mut out: f64[]) -> Result<bool> {
+    ok = projectdoc.isList(d, list)
+    if ok { ok = projectdoc.count(d, list) == count }
+    if !ok { return failure(broken(field + ": expected " + text(count) + " points")) }
+    for i in 0..count {
+        p = projectdoc.item(d, list, i)
+        ok = projectdoc.isList(d, p)
+        if ok { ok = projectdoc.count(d, p) == 2 }
+        if ok { ok = projectdoccheck.within(d, projectdoc.item(d, p, 0), -65536.0, 65536.0) && projectdoccheck.within(d, projectdoc.item(d, p, 1), -65536.0, 65536.0) }
+        if !ok { return failure(broken(field + "[" + text(i) + "]: expected [x,y] in ±65536 pixels")) }
+        out[2 * i] = projectdoc.number(d, projectdoc.item(d, p, 0), 0.0)
+        out[2 * i + 1] = projectdoc.number(d, projectdoc.item(d, p, 1), 0.0)
+    }
+    return success(true)
+}
+
+// Fills the corners of each triangle and of each edge of the border, clockwise. Every
+// triangle weighs twice its area, which goes to `area`.
+fn topology(d: vector, grid: u64, width: i64, height: i64, mut triangles: vector, mut border: vector, mut area: vector) -> Result<bool> {
+    ok = projectdoc.is(d, projectdoc.get(d, grid, "coordinates"), "pixel_centers_0_based") && projectdoc.is(d, projectdoc.get(d, grid, "order"), "row_major_top_down") && projectdoc.is(d, projectdoc.get(d, grid, "diagonal"), "tl_br")
+    if !ok { return failure(broken("grid: expected row-major pixel centers with TL-BR diagonals")) }
+    cols = u64(projectdoc.getInt(d, grid, "cols", 0))
+    rows = u64(projectdoc.getInt(d, grid, "rows", 0))
+    n = cols * rows
+    p = floats(2 * n)
+    points(d, projectdoc.get(d, grid, "reference"), n, "grid.reference", mut p)?
+    x0 = p[0]
+    y0 = p[1]
+    x1 = p[2 * n - 2]
+    y1 = p[2 * n - 1]
+    if !(0.0 <= x0 && x0 < x1 && x1 <= f64(width - 1) && 0.0 <= y0 && y0 < y1 && y1 <= f64(height - 1)) { return failure(broken("grid.reference: expected a positive rectangle inside the image")) }
+    dx = (x1 - x0) / f64(cols - 1)
+    dy = (y1 - y0) / f64(rows - 1)
+    for i in 0..n {
+        x = p[2 * i]
+        y = p[2 * i + 1]
+        r = i / cols
+        c = i % cols
+        bad = x != p[2 * c] || y != p[2 * r * cols + 1] || num.abs(x - (x0 + f64(c) * dx)) > 1.0e-6 || num.abs(y - (y0 + f64(r) * dy)) > 1.0e-6
+        if bad { return failure(broken("grid.reference[" + text(i) + "]: expected a regular row-major rectangle")) }
+        if c > 0 && r > 0 {
+            w = x - p[2 * (i - 1)]
+            h = y - p[2 * (i - cols) + 1]
+            if w <= 0.0 || h <= 0.0 || w * h == 0.0 { return failure(broken("grid.reference: degenerate cell")) }
+            push(mut triangles, i - cols - 1)
+            push(mut triangles, i - cols)
+            push(mut triangles, i)
+            push(mut triangles, i - cols - 1)
+            push(mut triangles, i)
+            push(mut triangles, i - 1)
+            push(mut area, floatBits(w * h))
+            push(mut area, floatBits(w * h))
+        }
+    }
+    for j in 0..cols - 1 { push(mut border, j) }
+    for r in 0..rows - 1 { push(mut border, (r + 1) * cols - 1) }
+    for j in 0..cols - 1 { push(mut border, n - 1 - j) }
+    for r in 0..rows - 1 { push(mut border, n - cols - r * cols) }
+    return success(true)
+}
+
+// ---- folds and overlaps while the points move ----
+
+struct Sweep {
+    value: f64
+    slope: f64
+    square: f64
+}
+
+// Twice the area of a triangle as its corners move from p to q, as a parabola in time.
+fn sweep(p: f64[], q: f64[], i: u64, j: u64, k: u64) -> Sweep {
+    a = 2 * i
+    b = 2 * j
+    c = 2 * k
+    ux = p[b] - p[a]
+    uy = p[b + 1] - p[a + 1]
+    dax = q[a] - p[a]
+    day = q[a + 1] - p[a + 1]
+    dux = q[b] - p[b] - dax
+    duy = q[b + 1] - p[b + 1] - day
+    vx = p[c] - p[a]
+    vy = p[c + 1] - p[a + 1]
+    dvx = q[c] - p[c] - dax
+    dvy = q[c + 1] - p[c + 1] - day
+    return Sweep(ux * vy - uy * vx, ux * dvy - uy * dvx + dux * vy - duy * vx, dux * dvy - duy * dvx)
+}
+
+// The smallest value of such a parabola that starts at a minimum.
+fn least(s: Sweep) -> f64 {
+    if -2.0 * s.square < s.slope && s.slope < 0.0 { return s.value - s.slope * s.slope / (4.0 * s.square) }
+    return s.value
+}
+
+// Whether point k reaches the edge from i to j on the way.
+fn touch(p: f64[], q: f64[], i: u64, j: u64, k: u64) -> bool {
+    s = sweep(p, q, i, j, k)
+    first = -1.0
+    second = -1.0
+    always = false
+    if s.square != 0.0 {
+        disc = s.slope * s.slope - 4.0 * s.square * s.value
+        if disc < 0.0 { return false }
+        root = sqrt(disc)
+        if floatBits(s.slope) >> 63 == 1 { root = 0.0 - root }
+        half = -0.5 * (s.slope + root)
+        if half != 0.0 {
+            first = half / s.square
+            second = s.value / half
+        } else {
+            first = 0.0
+        }
+    } else if s.slope != 0.0 {
+        first = 0.0 - s.value / s.slope
+    } else {
+        if s.value != 0.0 { return false }
+        always = true
+    }
+    dpx = q[2 * k] - p[2 * k]
+    dpy = q[2 * k + 1] - p[2 * k + 1]
+    ax = p[2 * i] - p[2 * k]
+    ay = p[2 * i + 1] - p[2 * k + 1]
+    dax = q[2 * i] - p[2 * i] - dpx
+    day = q[2 * i + 1] - p[2 * i + 1] - dpy
+    bx = p[2 * j] - p[2 * k]
+    by = p[2 * j + 1] - p[2 * k + 1]
+    dbx = q[2 * j] - p[2 * j] - dpx
+    dby = q[2 * j + 1] - p[2 * j + 1] - dpy
+    if always { return least(Sweep(ax * bx + ay * by, ax * dbx + ay * dby + dax * bx + day * by, dax * dbx + day * dby)) <= 0.0 }
+    for side in 0..2 {
+        t = first
+        if side == 1 { t = second }
+        if 0.0 <= t && t <= 1.0 {
+            if (ax + t * dax) * (bx + t * dbx) + (ay + t * day) * (by + t * dby) <= 0.0 { return true }
+        }
+    }
+    return false
+}
+
+fn still(p: f64[], i: u64, j: u64, k: u64) -> f64 {
+    s = sweep(p, p, i, j, k)
+    return s.value
+}
+
+// Refuses a mesh that folds or crosses itself at p, or on the way from there back to q.
+fn geometry(p: f64[], q: f64[], moves: bool, triangles: vector, border: vector, area: vector, field: string, projected: bool) -> Result<bool> {
+    for t in 0..area.len {
+        a = triangles[3 * t]
+        b = triangles[3 * t + 1]
+        c = triangles[3 * t + 2]
+        small = least(sweep(p, q, a, b, c))
+        if projected {
+            if small <= 0.0 { return failure(broken(field + ": overlapping or reversed sheet needs varying depth")) }
+        } else if 100.0 * small < 14.0 * fromBits(area[t]) {
+            return failure(broken(field + ": triangle " + text(a) + "," + text(b) + "," + text(c) + " folds or falls below 0.14 of reference area"))
+        }
+    }
+    // The boxes of the border's edges, sorted by their left sides, then every other value.
+    n = border.len
+    box = floats(4 * n)
+    order = array(n)
+    for e in 0..n {
+        i = 2 * border[e]
+        j = 2 * border[(e + 1) % n]
+        box[4 * e] = num.min(num.min(p[i], p[j]), num.min(q[i], q[j]))
+        box[4 * e + 1] = num.max(num.max(p[i], p[j]), num.max(q[i], q[j]))
+        box[4 * e + 2] = num.min(num.min(p[i + 1], p[j + 1]), num.min(q[i + 1], q[j + 1]))
+        box[4 * e + 3] = num.max(num.max(p[i + 1], p[j + 1]), num.max(q[i + 1], q[j + 1]))
+        at = e
+        while at > 0 {
+            if !before(box, border, e, order[at - 1]) { break }
+            order[at] = order[at - 1]
+            at = at - 1
+        }
+        order[at] = e
+    }
+    for x in 0..n {
+        e = order[x]
+        i = border[e]
+        j = border[(e + 1) % n]
+        for y in x + 1..n {
+            f = order[y]
+            if box[4 * f] > box[4 * e + 1] { break }
+            k = border[f]
+            l = border[(f + 1) % n]
+            if box[4 * f + 2] > box[4 * e + 3] || box[4 * f + 3] < box[4 * e + 2] || i == l || j == k { continue }
+            crosses = false
+            if moves {
+                crosses = touch(p, q, i, j, k) || touch(p, q, i, j, l) || touch(p, q, k, l, i) || touch(p, q, k, l, j)
+            } else {
+                crosses = still(p, i, j, k) * still(p, i, j, l) <= 0.0 && still(p, k, l, i) * still(p, k, l, j) <= 0.0
+            }
+            if crosses { return failure(broken(field + ": self-overlap at edges " + text(i) + "," + text(j) + " and " + text(k) + "," + text(l))) }
+        }
+    }
+    return success(true)
+}
+
+fn before(box: f64[], border: vector, a: u64, b: u64) -> bool {
+    for k in 0..4 {
+        if box[4 * a + k] < box[4 * b + k] { return true }
+        if box[4 * a + k] > box[4 * b + k] { return false }
+    }
+    return border[a] < border[b]
+}
+
+// ---- the whole track ----
+
+fn unitNumbers(d: vector, list: u64, count: u64) -> bool {
+    if !projectdoc.isList(d, list) { return false }
+    if projectdoc.count(d, list) != count { return false }
+    for i in 0..count { if !projectdoccheck.within(d, projectdoc.item(d, list, i), 0.0, 1.0) { return false } }
+    return true
+}
+
+fn samePoints(d: vector, a: u64, b: u64) -> bool {
+    if projectdoc.count(d, a) != projectdoc.count(d, b) { return false }
+    for i in 0..projectdoc.count(d, a) {
+        for k in 0..2 { if projectdoc.number(d, projectdoc.item(d, projectdoc.item(d, a, i), k), -1.0) != projectdoc.number(d, projectdoc.item(d, projectdoc.item(d, b, i), k), -2.0) { return false } }
+    }
+    return true
+}
+
+fn validate(d: vector, track: u64) -> Result<bool> {
+    folded = projectdoc.has(d, track, "depths")
+    cloth = projectdoc.has(d, track, "cloth")
+    names = "from frames grid height model reference_frame to version width"
+    if folded { names = "depths " + names }
+    if cloth { names = "cloth " + names }
+    projecttrackcloth.fields(d, track, names, "track")?
+    if !(projectdoc.isInt(d, projectdoc.get(d, track, "version")) && projectdoc.getInt(d, track, "version", 0) == 1) { return failure(broken("version: expected integer 1")) }
+    if !projectdoc.is(d, projectdoc.get(d, track, "model"), "surface") { return failure(broken("model: expected surface")) }
+    width = projecttrackcloth.integer(d, projectdoc.get(d, track, "width"), 129, 8192, "width")?
+    height = projecttrackcloth.integer(d, projectdoc.get(d, track, "height"), 129, 8192, "height")?
+    from = projecttrackcloth.integer(d, projectdoc.get(d, track, "from"), 0, 2147483645, "from")?
+    most = from + 10000
+    if most > i64(2147483647) { most = i64(2147483647) }
+    end = projecttrackcloth.integer(d, projectdoc.get(d, track, "to"), from + 2, most, "to")?
+    reference = projecttrackcloth.integer(d, projectdoc.get(d, track, "reference_frame"), from, end - 1, "reference_frame")?
+    frames = projectdoc.get(d, track, "frames")
+    ok = projectdoc.isList(d, frames)
+    if ok { ok = i64(projectdoc.count(d, frames)) == end - from }
+    if !ok { return failure(broken("frames: expected one observation per frame in [from,to)")) }
+    count = projectdoc.count(d, frames)
+    depths = projectdoc.get(d, track, "depths")
+    if folded {
+        ok = projectdoc.isList(d, depths)
+        if ok { ok = projectdoc.count(d, depths) == count }
+        if !ok { return failure(broken("depths: expected one depth row per observation")) }
+    }
+    grid = projectdoc.get(d, track, "grid")
+    projecttrackcloth.fields(d, grid, "cols coordinates diagonal order reference rows", "grid")?
+    cols = projecttrackcloth.integer(d, projectdoc.get(d, grid, "cols"), 2, 17, "grid.cols")?
+    rows = projecttrackcloth.integer(d, projectdoc.get(d, grid, "rows"), 2, 17, "grid.rows")?
+    n = u64(cols * rows)
+    each = 2 + 2 * n
+    if folded { each = 3 + 3 * n }
+    if each * count > projecttrackcloth.MAX_WORDS { return failure(broken("surface exceeds 4194304 words")) }
+    triangles = vector()
+    border = vector()
+    area = vector()
+    topology(d, grid, width, height, mut triangles, mut border, mut area)?
+    p = floats(2 * n)
+    prior = floats(2 * n)
+    seen = false
+    for index in 0..count {
+        frame = from + i64(index)
+        field = "frame " + text(frame)
+        v = projectdoc.item(d, frames, index)
+        projecttrackcloth.fields(d, v, "confidence frame inliers matches min_area_ratio reason status support vertices", field)?
+        projecttrackcloth.integer(d, projectdoc.get(d, v, "frame"), frame, frame, field)?
+        matches = projecttrackcloth.integer(d, projectdoc.get(d, v, "matches"), 0, 384, field + ".matches")?
+        projecttrackcloth.integer(d, projectdoc.get(d, v, "inliers"), 0, matches, field + ".inliers")?
+        if !projectdoccheck.within(d, projectdoc.get(d, v, "support"), 0.0, 1.0) { return failure(broken(field + ".support: expected 0..1")) }
+        trust = projectdoc.get(d, v, "confidence")
+        if !unitNumbers(d, trust, n) { return failure(broken(field + ".confidence: expected " + text(n) + " numbers in 0..1")) }
+        status = projectdoc.get(d, v, "status")
+        reason = projectdoc.get(d, v, "reason")
+        list = projectdoc.get(d, v, "vertices")
+        ratio = projectdoc.get(d, v, "min_area_ratio")
+        depth = projectdoc.NULL
+        if folded { depth = projectdoc.item(d, depths, index) }
+        zero = true
+        whole = true
+        for i in 0..n {
+            x = projectdoc.number(d, projectdoc.item(d, trust, i), 0.0)
+            if x != 0.0 { zero = false }
+            if x != 1.0 { whole = false }
+        }
+        if frame != reference && projectdoc.is(d, status, "lost") {
+            ok = projectdoc.among(d, reason, "weak_support planar_degenerate planar_fold texture singular fold") && list == projectdoc.NULL && ratio == projectdoc.NULL && zero && depth == projectdoc.NULL
+            if !ok { return failure(broken(field + ": inconsistent loss record")) }
+            seen = false
+            continue
+        }
+        expected = "tracked"
+        if frame == reference { expected = "reference" }
+        if !projectdoc.is(d, status, expected) || reason != projectdoc.NULL { return failure(broken(field + ": invalid status or reason")) }
+        if folded {
+            if !unitNumbers(d, depth, n) { return failure(broken(field + ": expected " + text(n) + " vertex depths in 0..1")) }
+            if ratio != projectdoc.NULL { return failure(broken(field + ": projected area bound must be null for a depth mesh")) }
+        } else if !projectdoccheck.within(d, ratio, 0.14, 1.7976931348623157e308) {
+            return failure(broken(field + ".min_area_ratio: expected a finite number >= 0.14"))
+        }
+        points(d, list, n, field + ".vertices", mut p)?
+        if frame == reference {
+            ok = whole
+            if ok && !folded { ok = samePoints(d, list, projectdoc.get(d, grid, "reference")) }
+            if !ok { return failure(broken(field + ": expected the fixed reference grid with unit confidence")) }
+        }
+        if !folded {
+            if seen { geometry(p, prior, true, triangles, border, area, field, false)? } else { geometry(p, p, false, triangles, border, area, field, false)? }
+        } else {
+            flat = true
+            first = projectdoc.number(d, projectdoc.item(d, depth, 0), 0.0)
+            for i in 0..n { if projectdoc.number(d, projectdoc.item(d, depth, i), 0.0) != first { flat = false } }
+            if flat { geometry(p, p, false, triangles, border, area, field, true)? }
+        }
+        for i in 0..2 * n { prior[i] = p[i] }
+        seen = true
+    }
+    if cloth { projecttrackcloth.validate(d, track)? }
+    return success(true)
+}
+
+// ---- the mesh at a frame ----
+
+fn usable(d: vector, frame: u64, low: f64) -> bool {
+    if projecttrackcloth.lost(d, frame) { return false }
+    return projectdoc.getNumber(d, frame, "support", -1.0) >= low
+}
+
+fn between(mut d: vector, a: u64, b: u64, phase: f64) -> u64 {
+    out = vector()
+    n = projectdoc.count(d, a)
+    if projectdoc.count(d, b) < n { n = projectdoc.count(d, b) }
+    for i in 0..n {
+        x = projectdoc.number(d, projectdoc.item(d, a, i), 0.0)
+        push(mut out, projectdoc.real(mut d, x + (projectdoc.number(d, projectdoc.item(d, b, i), 0.0) - x) * phase))
+    }
+    return projectdoc.listed(mut d, out)
+}
+
+// The mesh at `frame`, a number between the frames of the track: {cols, rows, held,
+// vertices, cloth, reason, mesh_uv, depths, support, confidence}, where only the fields that
+// say something are there. `loss` is hold, hide or error; `low` is the least support that
+// counts. `artwork` is [u, v] or NONE, and `settings` the pin's own cloth controls or NONE.
+fn sample(mut d: vector, track: u64, frame: f64, loss: string, low: f64, artwork: u64, settings: u64) -> Result<u64> {
+    if !(loss == "hold" || loss == "hide" || loss == "error") || !(low >= 0.0 && low <= 1.0) { return failure(broken("expected hold, hide or error and min_confidence in 0..1")) }
+    grid = projectdoc.get(d, track, "grid")
+    frames = projectdoc.get(d, track, "frames")
+    count = i64(projectdoc.count(d, frames))
+    hasCloth = projectdoc.has(d, track, "cloth")
+    controls = projecttrackcloth.controls(mut d, settings)
+    e = vector()
+    projectdoc.addFrom(mut d, mut e, grid, "cols")
+    projectdoc.addFrom(mut d, mut e, grid, "rows")
+    index = i64(num.floor(frame)) - projectdoc.getInt(d, track, "from", 0)
+    held = false
+    current = projectdoc.NONE
+    reason = ""
+    if index < 0 || index >= count {
+        reason = "outside_track"
+    } else {
+        current = projectdoc.item(d, frames, u64(index))
+        if !usable(d, current, low) {
+            if loss == "hold" {
+                while index >= 0 {
+                    if usable(d, projectdoc.item(d, frames, u64(index)), low) { break }
+                    index = index - 1
+                }
+            }
+            if loss != "hold" || index < 0 {
+                reason = projectdoc.getText(d, current, "reason")
+                if reason == "" { reason = "low_confidence" }
+            } else {
+                held = true
+            }
+        }
+    }
+    projectdoc.add(mut d, mut e, "held", projectdoc.flag(held))
+    vertices = projectdoc.NULL
+    phase = 0.0
+    other = projectdoc.NONE
+    shown = projectdoc.NONE
+    if reason == "" {
+        shown = projectdoc.item(d, frames, u64(index))
+        vertices = projectdoc.get(d, shown, "vertices")
+        phase = frame - f64(projectdoc.getInt(d, current, "frame", 0))
+        moves = phase != 0.0 && !held && index + 1 < count
+        if moves {
+            other = projectdoc.item(d, frames, u64(index + 1))
+            moves = usable(d, other, low)
+        }
+        if moves {
+            list = projectdoc.get(d, other, "vertices")
+            out = vector()
+            for i in 0..projectdoc.count(d, vertices) { push(mut out, between(mut d, projectdoc.item(d, vertices, i), projectdoc.item(d, list, i), phase)) }
+            vertices = projectdoc.listed(mut d, out)
+        } else {
+            phase = 0.0
+        }
+    }
+    projectdoc.add(mut d, mut e, "vertices", vertices)
+    if hasCloth {
+        cloth = projectdoc.get(d, track, "cloth")
+        c = vector()
+        projectdoc.addFrom(mut d, mut c, cloth, "source")
+        projectdoc.addFrom(mut d, mut c, cloth, "axis")
+        projectdoc.pairsOf(d, controls, mut c)
+        projectdoc.addFrom(mut d, mut c, cloth, "height_axis")
+        projectdoc.add(mut d, mut e, "cloth", projectdoc.made(mut d, c))
+    }
+    if reason != "" {
+        projectdoc.addText(mut d, mut e, "reason", reason)
+        if current == projectdoc.NONE {
+            projectdoc.addInt(mut d, mut e, "support", 0)
+            zero = projectdoc.int(mut d, 0)
+            out = vector()
+            for i in 0..projectdoc.count(d, projectdoc.get(d, grid, "reference")) { push(mut out, zero) }
+            projectdoc.add(mut d, mut e, "confidence", projectdoc.listed(mut d, out))
+        } else {
+            projectdoc.addFrom(mut d, mut e, current, "support")
+            projectdoc.addFrom(mut d, mut e, current, "confidence")
+        }
+        return success(projectdoc.made(mut d, e))
+    }
+    if !projectdoc.isNothing(artwork) && hasCloth {
+        want = projecttrackcloth.Point(projectdoc.number(d, projectdoc.item(d, artwork, 0), 0.0), projectdoc.number(d, projectdoc.item(d, artwork, 1), 0.0))
+        strength = projectdoc.getNumber(d, controls, "deformation", 0.0)
+        if strength == 0.0 {
+            projectdoc.add(mut d, mut e, "mesh_uv", artwork)
+        } else {
+            at = projecttrackcloth.unwarp(d, track, u64(index), phase, want, strength)?
+            out = vector()
+            push(mut out, projectdoc.real(mut d, at.x))
+            push(mut out, projectdoc.real(mut d, at.y))
+            projectdoc.add(mut d, mut e, "mesh_uv", projectdoc.listed(mut d, out))
+        }
+    }
+    depths = projectdoc.get(d, track, "depths")
+    if depths != projectdoc.NONE {
+        line = projectdoc.item(d, depths, u64(index))
+        if phase != 0.0 { line = between(mut d, line, projectdoc.item(d, depths, u64(index + 1)), phase) }
+        projectdoc.add(mut d, mut e, "depths", line)
+    }
+    support = projectdoc.get(d, current, "support")
+    trust = projectdoc.get(d, current, "confidence")
+    if phase != 0.0 {
+        a = projectdoc.number(d, support, 0.0)
+        support = projectdoc.real(mut d, a + (projectdoc.getNumber(d, other, "support", 0.0) - a) * phase)
+        trust = between(mut d, trust, projectdoc.get(d, other, "confidence"), phase)
+    }
+    projectdoc.add(mut d, mut e, "support", support)
+    projectdoc.add(mut d, mut e, "confidence", trust)
+    return success(projectdoc.made(mut d, e))
+}
+
+// ---- what a folded sheet hides ----
+
+struct Spot {
+    x: f64
+    y: f64
+    shown: bool
+}
+
+// Where the point u, v of a sheet is on the picture, in pixels from its corner, and whether
+// no nearer part of the sheet lies in front of it and its front faces the camera.
+fn visible(d: vector, vertices: u64, depths: u64, cols: u64, rows: u64, u: f64, v: f64) -> Spot {
+    n = projectdoc.count(d, vertices)
+    p = floats(2 * n)
+    for i in 0..n {
+        for k in 0..2 { p[2 * i + k] = projecttrackround.even(projectdoc.number(d, projectdoc.item(d, projectdoc.item(d, vertices, i), k), 0.0) * 256.0) / 256.0 + 0.5 }
+    }
+    z = projecttrackcloth.plainNumbers(d, depths)
+    x0 = u * f64(cols - 1)
+    y0 = v * f64(rows - 1)
+    c = u64(num.max(x0, 0.0))
+    r = u64(num.max(y0, 0.0))
+    if c > cols - 2 { c = cols - 2 }
+    if r > rows - 2 { r = rows - 2 }
+    wx = x0 - f64(c)
+    wy = y0 - f64(r)
+    corner = r * cols + c
+    middle = corner + cols
+    if wx >= wy { middle = corner + 1 }
+    last = corner + cols + 1
+    a = 1.0 - num.max(wx, wy)
+    b = num.abs(wx - wy)
+    e = num.min(wx, wy)
+    x = a * p[2 * corner] + b * p[2 * middle] + e * p[2 * last]
+    y = a * p[2 * corner + 1] + b * p[2 * middle + 1] + e * p[2 * last + 1]
+    nearest = -1.0e300
+    shown = false
+    for line in 0..rows - 1 {
+        for column in 0..cols - 1 {
+            cell = line * cols + column
+            for half in 0..2 {
+                j = cell + 1
+                k = cell + cols + 1
+                if half == 1 {
+                    j = cell + cols + 1
+                    k = cell + cols
+                }
+                ax = p[2 * cell]
+                ay = p[2 * cell + 1]
+                bx = p[2 * j] - ax
+                by = p[2 * j + 1] - ay
+                cx = p[2 * k] - ax
+                cy = p[2 * k + 1] - ay
+                det = bx * cy - by * cx
+                if det == 0.0 { continue }
+                bj = ((x - ax) * cy - (y - ay) * cx) / det
+                bk = (bx * (y - ay) - by * (x - ax)) / det
+                if num.min(num.min(bj, bk), 1.0 - bj - bk) < -1.0e-8 { continue }
+                depth = (1.0 - bj - bk) * z[cell] + bj * z[j] + bk * z[k]
+                if depth < nearest { continue }
+                nearest = depth
+                shown = false
+                if det > 0.0 {
+                    su = f64(column) + bj
+                    sv = f64(line) + bk
+                    if half == 0 { su = su + bk } else { sv = sv + bj }
+                    shown = num.max(num.abs(su / f64(cols - 1) - u), num.abs(sv / f64(rows - 1) - v)) <= 1.0e-6
+                }
+            }
+        }
+    }
+    return Spot(x, y, shown)
+}
+
+// ---- the table the renderer reads ----
+
+fn canonical(d: vector, v: u64) -> string {
+    if projectdoc.isNumber(d, v) { return text(projectdoc.number(d, v, 0.0)) }
+    if v == projectdoc.TRUE { return "yes" }
+    if v == projectdoc.FALSE { return "no" }
+    return "s" + projectdoc.textOf(d, v)
+}
+
+fn append(d: vector, list: u64, mut out: vector) {
+    if projectdoc.isList(d, list) { for i in 0..projectdoc.count(d, list) { push(mut out, projectdoc.item(d, list, i)) } }
+}
+
+const SETTINGS = "deformation shading sheen occlusion relief"
+
+// Adds the mesh of every frame to `table`, a vector of nodes, and gives the pin with
+// {first, offsets} as its mesh: where the record of each frame starts, or -1 for one that
+// shows nothing. Pins with the same track and controls share their records through `known`.
+// A record is cols, rows and the vertices, after a header and before the dense values when
+// the sheet has depths or cloth.
+fn bind(mut d: vector, pin: u64, mut table: vector, mut known: dict) -> Result<u64> {
+    if !projectdoc.has(d, pin, "mesh") { return success(pin) }
+    mesh = projectdoc.get(d, pin, "mesh")
+    material = projectdoc.get(d, pin, "material")
+    controls = projecttrackcloth.controls(mut d, projectdoc.get(d, pin, "cloth"))
+    finished = projectdoc.isMap(d, material) && projectdoc.getNumber(d, material, "strength", 0.0) > 0.0
+    finish = 0
+    if finished {
+        kind = projectdoc.getText(d, material, "finish")
+        if kind == "ink" { finish = 1 }
+        if kind == "embroidery" { finish = 2 }
+        if kind == "vinyl" { finish = 3 }
+        if kind == "foil" { finish = 4 }
+        if finish == 0 { return failure(broken("invalid material finish")) }
+    }
+    active = finished
+    for i in 0..projectdoc.count(d, controls) { if !projectdoc.is(d, projectdoc.keyNode(d, controls, i), "relief") && projectdoc.truthy(d, projectdoc.valueOf(d, controls, i)) { active = true } }
+    cloth = projectdoc.NONE
+    if active { cloth = projectdoc.get(d, mesh, "cloth") }
+    path = projectdoc.getText(d, pin, "path")
+    key = text(path.len) + ":" + path
+    names = stringVector()
+    projectdoccheck.eachName(SETTINGS, mut names)
+    if cloth != projectdoc.NONE { for name in names { key = key + "|" + canonical(d, projectdoc.get(d, controls, name)) } }
+    frames = projectdoc.get(d, mesh, "frames")
+    count = projectdoc.count(d, frames)
+    depths = projectdoc.get(d, mesh, "depths")
+    folded = depths != projectdoc.NONE
+    grid = projectdoc.get(d, mesh, "grid")
+    many = u64(projectdoc.getInt(d, grid, "cols", 0) * projectdoc.getInt(d, grid, "rows", 0))
+    dense = u64(projectdoc.getInt(d, cloth, "height_axis", 0))
+    fields = projectdoc.get(d, cloth, "fields")
+    old = hasKey(known, key)
+    cursor = table.len
+    if old { cursor = known[key] }
+    first = cursor
+    offsets = vector()
+    high = vector()
+    bright = vector()
+    for i in 0..count {
+        v = projectdoc.item(d, frames, i)
+        if projecttrackcloth.lost(d, v) {
+            push(mut offsets, u64(-1))
+            continue
+        }
+        size = 2 + 2 * many
+        if cloth != projectdoc.NONE { size = size + HEADER + projectdoc.count(d, projectdoc.item(d, fields, i)) + dense * dense }
+        if folded {
+            size = size + many
+            if cloth == projectdoc.NONE { size = size + 1 }
+        }
+        push(mut offsets, cursor)
+        cursor = cursor + size
+        if old { continue }
+        if cursor > projecttrackcloth.DENSE_WORDS { return failure(broken("combined surface tracks exceed 16777216 grid words")) }
+        if cloth != projectdoc.NONE {
+            tag = i64(TAG_CLOTH)
+            if folded { tag = i64(TAG_DEPTH_CLOTH) }
+            push(mut table, projectdoc.int(mut d, tag))
+            push(mut table, projectdoc.get(d, cloth, "axis"))
+            for name in names { push(mut table, projectdoc.get(d, controls, name)) }
+            push(mut table, projectdoc.get(d, cloth, "height_axis"))
+        } else if folded {
+            push(mut table, projectdoc.int(mut d, i64(TAG_DEPTH)))
+        }
+        push(mut table, projectdoc.get(d, grid, "cols"))
+        push(mut table, projectdoc.get(d, grid, "rows"))
+        list = projectdoc.get(d, v, "vertices")
+        for k in 0..many {
+            push(mut table, projectdoc.item(d, projectdoc.item(d, list, k), 0))
+            push(mut table, projectdoc.item(d, projectdoc.item(d, list, k), 1))
+        }
+        if folded { append(d, projectdoc.item(d, depths, i), mut table) }
+        if cloth != projectdoc.NONE {
+            append(d, projectdoc.item(d, fields, i), mut table)
+            projecttrackcloth.heights(d, projectdoc.item(d, projectdoc.get(d, cloth, "heights"), i), dense, mut high)?
+            projecttrackcloth.gains(d, projectdoc.item(d, projectdoc.get(d, cloth, "gains"), i), dense, mut bright)?
+            for k in 0..high.len { push(mut table, projectdoc.int(mut d, i64(bright[k] << 16) + i64(high[k]) + 16384)) }
+        }
+        if table.len != cursor { return failure(broken("a surface record has another size")) }
+    }
+    if !old { known[key] = first }
+    low = projectdoc.getNumber(d, pin, "min_confidence", 0.0)
+    list = vector()
+    for i in 0..count {
+        at = i64(offsets[i])
+        if projectdoc.getNumber(d, projectdoc.item(d, frames, i), "support", 0.0) < low { at = i64(-1) }
+        push(mut list, projectdoc.int(mut d, at))
+    }
+    m = vector()
+    projectdoc.add(mut d, mut m, "first", projectdoc.get(d, mesh, "from"))
+    projectdoc.add(mut d, mut m, "offsets", projectdoc.listed(mut d, list))
+    if finished {
+        projectdoc.addInt(mut d, mut m, "finish", i64(finish))
+        projectdoc.addFrom(mut d, mut m, material, "strength")
+        projectdoc.addFrom(mut d, mut m, material, "light")
+        projectdoc.addFrom(mut d, mut m, material, "scale")
+    }
+    packed = projectdoc.made(mut d, m)
+    bare = projectdoc.without(mut d, projectdoc.without(mut d, pin, "cloth"), "material")
+    return success(projectdoc.with(mut d, bare, "mesh", packed))
+}
+
+// The answer to projectdocscene.Need.Surface: {pins} becomes {pins, surfaces}, the pins in
+// the same order and the table they point into.
+fn bound(mut d: vector, v: u64, field: string) -> Result<u64> {
+    pins = projectdoc.get(d, v, "pins")
+    table = vector()
+    known = dict()
+    out = vector()
+    for i in 0..projectdoc.count(d, pins) { push(mut out, bind(mut d, projectdoc.item(d, pins, i), mut table, mut known)?) }
+    e = vector()
+    projectdoc.add(mut d, mut e, "pins", projectdoc.listed(mut d, out))
+    projectdoc.add(mut d, mut e, "surfaces", projectdoc.listed(mut d, table))
+    return success(projectdoc.made(mut d, e))
+}
+
+// The answer to projectdocpose.Need.Mesh: the mesh of {pin, frame}.
+fn mesh(mut d: vector, v: u64, field: string) -> Result<u64> {
+    pin = projectdoc.get(d, v, "pin")
+    return sample(mut d, projectdoc.get(d, pin, "mesh"), projectdoc.getNumber(d, v, "frame", 0.0), projectdoc.textOr(d, pin, "loss", "hold"), projectdoc.getNumber(d, pin, "min_confidence", 0.0), projectdoc.NONE, projectdoc.get(d, pin, "cloth"))
+}

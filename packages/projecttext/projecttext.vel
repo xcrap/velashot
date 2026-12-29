@@ -1,0 +1,866 @@
+import font
+import projectdoc
+import projectdoccheck
+import projectdocgen
+import projectdocvalid
+import projecttextfont
+import projecttextglyph
+import typeset
+import num
+
+// How large the titles of a project are and where they lie in their rectangles, before
+// anything is drawn. From upstream's src/project/text/typography.blood,
+// typography_layout.blood, typography_probes.blood and the measuring part of
+// src/project/host/project_generator.blood.
+//
+// A row is what one title measures, a map:
+//   arc?          only on a path: {ink?, lower_bound?, length, start, end, overflow, clusters}
+//   advance       width of the widest line
+//   ink           [left, top, width, height] from the start of the first baseline, y down
+//   ascent descent line_height
+//   line_metrics? {advance, ink, x, baseline} for each line of several
+//   glyph_rest?   {min_em, max_em}, the tracking of a title whose letters move
+//   lines
+//
+// The project renderer draws a plain title as one run box for each line, and a title whose
+// letters move, or that follows a path, as outlines. `layout` knows the difference.
+
+const MOST_LINES = 16
+
+// ---- lines and boxes: project_generator.blood, typography_layout.blood ----
+
+// The end of every line in bytes. False when the text is blank, has other controls than
+// line breaks or more than 16 lines.
+fn rows(s: string, mut ends: vector) -> bool {
+    clear(mut ends)
+    seen = false
+    at = 0
+    while at < s.len {
+        r = projectdocgen.runeAt(s, at)
+        c = r.code
+        if c == 10 {
+            if ends.len + 1 >= MOST_LINES { return false }
+            push(mut ends, at)
+        } else if c < 32 || (c >= 127 && c <= 159) || c == 8232 || c == 8233 {
+            return false
+        } else if !projectdocgen.isSpace(c) {
+            seen = true
+        }
+        at = r.next
+    }
+    if !seen { return false }
+    push(mut ends, s.len)
+    return true
+}
+
+// The distance between lines when a title does not set it.
+fn rowHeight(size: f64) -> f64 {
+    return size * 16.0 / 13.0
+}
+
+// The row that a line is aligned by. A single line never gets a taller one than its
+// rectangle.
+fn rowBox(size: f64, lines: u64, rectHeight: f64) -> f64 {
+    natural = rowHeight(size)
+    if lines == 1 && rectHeight < natural { return rectHeight }
+    return natural
+}
+
+// The box that a plain line is drawn and clipped in, around the middle of its row. Two em
+// leave room for faces with long descenders.
+fn runBox(size: f64) -> f64 {
+    return size * 2.0
+}
+
+// ---- the source of a title ----
+
+fn faceName(d: vector, v: u64) -> string {
+    name = projectdoc.textOr(d, v, "font", "system")
+    if !projectdocgen.isBuiltinFont(name) { return "file" }
+    if name == "system" { return projectdoc.textOr(d, v, "weight", "regular") }
+    return name
+}
+
+struct Range {
+    low: f64
+    high: f64
+}
+
+// The lowest and the highest value of a control, whether it is a number or a list of keys.
+fn range(d: vector, v: u64, name: string) -> Range {
+    c = projectdoc.get(d, v, name)
+    if !projectdoc.isList(d, c) {
+        x = projectdoc.number(d, c, 0.0)
+        return Range(x, x)
+    }
+    low = 0.0
+    high = 0.0
+    for i in 0..projectdoc.count(d, c) {
+        x = projectdoc.getNumber(d, projectdoc.item(d, c, i), "value", 0.0)
+        if i == 0 || x < low { low = x }
+        if i == 0 || x > high { high = x }
+    }
+    return Range(low, high)
+}
+
+// Whether the letters of a title are drawn as outlines: with tracking, an animator or a
+// path below them.
+fn outlined(d: vector, v: u64, field: string) -> Result<bool> {
+    moving = projectdocgen.glyphs(d, v, field)?
+    return success(moving || projectdoc.has(d, v, "text_path"))
+}
+
+fn four(mut d: vector, a: f64, b: f64, c: f64, e: f64) -> u64 {
+    items = vector()
+    push(mut items, projectdoc.real(mut d, a))
+    push(mut items, projectdoc.real(mut d, b))
+    push(mut items, projectdoc.real(mut d, c))
+    push(mut items, projectdoc.real(mut d, e))
+    return projectdoc.listed(mut d, items)
+}
+
+// ---- measuring ----
+
+fn badText(message: string) -> string {
+    return projectdoc.trouble("measure_failed", "text", "project_render: " + message, "")
+}
+
+// The font of a title, with `path` and `postscript` of a face from a file.
+fn openFace(d: vector, v: u64, found: u64) -> u8[] {
+    path = ""
+    name = ""
+    if found != projectdoc.NONE {
+        path = projectdoc.getText(d, found, "path")
+        name = projectdoc.getText(d, found, "postscript")
+    }
+    return projecttextglyph.open(faceName(d, v), path, name)
+}
+
+// A title in its own font must not borrow letters from another one.
+fn complete(face: u8[], s: string, where: string, name: string) -> Result {
+    missing = vector()
+    font.lacking(face, s, mut missing)
+    at = 0
+    units = 0
+    while at < s.len && missing.len > 0 {
+        r = projectdocgen.runeAt(s, at)
+        // A line break needs no glyph.
+        if r.code != 10 {
+            for c in missing {
+                if c == r.code { return failure(where + ": missing glyph in " + name + " at UTF-16 offset " + text(units)) }
+            }
+        }
+        units = units + 1
+        if r.code > 0xFFFF { units = units + 1 }
+        at = r.next
+    }
+    return success("")
+}
+
+fn cut(s: string, from: u64, to: u64) -> string {
+    part = slice(s, from, to)
+    if !part.ok { return "" }
+    return part.value
+}
+
+// Where a title's path is and how large its clip. `guide` is a path source or NONE.
+struct Path {
+    guide: u64
+    w: f64
+    h: f64
+}
+
+fn arcNode(mut d: vector, a: projecttextglyph.Arc, live: bool, count: u64, ink: u64) -> u64 {
+    out = vector()
+    if ink != projectdoc.NONE { projectdoc.add(mut d, mut out, "ink", ink) }
+    if live { projectdoc.add(mut d, mut out, "lower_bound", projectdoc.TRUE) }
+    projectdoc.add(mut d, mut out, "length", projectdoc.real(mut d, a.length))
+    projectdoc.add(mut d, mut out, "start", projectdoc.real(mut d, a.start))
+    projectdoc.add(mut d, mut out, "end", projectdoc.real(mut d, a.end))
+    projectdoc.add(mut d, mut out, "overflow", projectdoc.real(mut d, a.overflow))
+    projectdoc.addInt(mut d, mut out, "clusters", i64(count))
+    return projectdoc.made(mut d, out)
+}
+
+fn inkNode(mut d: vector, letters: vector) -> u64 {
+    items = vector()
+    for i in 0..letters.len / projecttextglyph.INK {
+        k = i * projecttextglyph.INK
+        one = vector()
+        projectdoc.addInt(mut d, mut one, "at", i64(letters[k]))
+        projectdoc.addInt(mut d, mut one, "len", i64(letters[k + 1]))
+        projectdoc.add(mut d, mut one, "space", projectdoc.flag(letters[k + 2] == 1))
+        projectdoc.add(mut d, mut one, "rtl", projectdoc.flag(letters[k + 3] == 1))
+        projectdoc.add(mut d, mut one, "left", projectdoc.real(mut d, fromBits(letters[k + 4])))
+        projectdoc.add(mut d, mut one, "right", projectdoc.real(mut d, fromBits(letters[k + 5])))
+        push(mut items, projectdoc.made(mut d, one))
+    }
+    return projectdoc.listed(mut d, items)
+}
+
+// One title in an open font. With `probe` the row also tells where each letter has its ink,
+// on a straight line. The errors are the renderer's own words, without a code.
+fn measureOne(mut d: vector, v: u64, face: u8[], moving: bool, probe: bool, p: Path) -> Result<u64> {
+    s = projectdoc.getText(d, v, "text")
+    size = projectdoc.getNumber(d, v, "size", 64.0)
+    if s.len == 0 || s.len > 2048 || !(size >= 6.0 && size <= 1024.0) {
+        return failure("expected text up to 2048 UTF-8 bytes at size 6..1024")
+    }
+    step = projectdoc.getNumber(d, v, "line_height", rowHeight(size))
+    ends = vector()
+    if !(step >= 1.0 && step <= 7680.0) || !rows(s, mut ends) {
+        return failure("expected nonblank text, up to 16 LF-separated lines without other controls, line_height 1..7680")
+    }
+    align = projecttextglyph.alignment(projectdoc.textOr(d, v, "align", "center"))
+    if !align.ok { return failure("invalid text alignment") }
+    m = typeset.metrics(face, size)
+    out = vector()
+    if moving {
+        em = range(d, v, "tracking_em")
+        if ends.len != 1 || !(em.low >= -1.0 && em.high <= 1.0) {
+            return failure("glyph rest needs one line and -1 <= min_em <= max_em <= 1")
+        }
+        l = projecttextglyph.line(face, s, size)
+        projecttextglyph.check(l)?
+        e = projecttextglyph.envelope(l, em.low, em.high, align.value)
+        a = projecttextglyph.inkX(l, em.low, e.low)
+        b = projecttextglyph.inkX(l, em.high, e.high)
+        left = num.min(a.left, b.left)
+        right = num.max(a.right, b.right)
+        ink = typeset.ink(face, s, size)
+        if probe {
+            letters = vector()
+            projecttextglyph.clusterInk(l, mut letters)?
+            arc = projecttextglyph.arc(e.width, e.width, align.value, 0.0, 0.0)?
+            marks = inkNode(mut d, letters)
+            projectdoc.add(mut d, mut out, "arc", arcNode(mut d, arc, false, l[0], marks))
+        } else if p.guide != projectdoc.NONE {
+            rail = vector()
+            projecttextglyph.rail(d, p.guide, p.w, p.h, mut rail)?
+            offset = range(d, v, "path_offset")
+            arc = projecttextglyph.arc(e.width, projecttextglyph.railFloor(rail), align.value, offset.low, offset.high)?
+            projectdoc.add(mut d, mut out, "arc", arcNode(mut d, arc, projecttextglyph.railLive(rail), l[0], projectdoc.NONE))
+        }
+        projectdoc.add(mut d, mut out, "advance", projectdoc.real(mut d, e.width))
+        projectdoc.add(mut d, mut out, "ink", four(mut d, left, ink.y, right - left, ink.h))
+        heights(mut d, mut out, m, step)
+        rest = vector()
+        projectdoc.add(mut d, mut rest, "min_em", projectdoc.real(mut d, em.low))
+        projectdoc.add(mut d, mut rest, "max_em", projectdoc.real(mut d, em.high))
+        projectdoc.add(mut d, mut out, "glyph_rest", projectdoc.made(mut d, rest))
+        projectdoc.addInt(mut d, mut out, "lines", 1)
+        return success(projectdoc.made(mut d, out))
+    }
+    if ends.len == 1 {
+        ink = typeset.ink(face, s, size)
+        projectdoc.add(mut d, mut out, "advance", projectdoc.real(mut d, typeset.measure(face, s, size)))
+        projectdoc.add(mut d, mut out, "ink", four(mut d, ink.x, ink.y, ink.w, ink.h))
+        heights(mut d, mut out, m, step)
+        projectdoc.addInt(mut d, mut out, "lines", 1)
+        return success(projectdoc.made(mut d, out))
+    }
+    advances = vector()
+    widest = 0.0
+    from = 0
+    for end in ends {
+        wide = typeset.measure(face, cut(s, from, end), size)
+        push(mut advances, floatBits(wide))
+        widest = num.max(widest, wide)
+        from = end + 1
+    }
+    lines = vector()
+    any = false
+    x0 = 0.0
+    y0 = 0.0
+    x1 = 0.0
+    y1 = 0.0
+    from = 0
+    for i in 0..ends.len {
+        advance = fromBits(advances[i])
+        ink = typeset.ink(face, cut(s, from, ends[i]), size)
+        from = ends[i] + 1
+        x = (widest - advance) * align.value
+        base = f64(i) * step
+        one = vector()
+        projectdoc.add(mut d, mut one, "advance", projectdoc.real(mut d, advance))
+        projectdoc.add(mut d, mut one, "ink", four(mut d, ink.x, ink.y, ink.w, ink.h))
+        projectdoc.add(mut d, mut one, "x", projectdoc.real(mut d, x))
+        projectdoc.add(mut d, mut one, "baseline", projectdoc.real(mut d, base))
+        push(mut lines, projectdoc.made(mut d, one))
+        // Every ink box follows its own aligned line, also across blank rows.
+        if ink.w > 0.0 && ink.h > 0.0 {
+            if !any || x + ink.x < x0 { x0 = x + ink.x }
+            if !any || base + ink.y < y0 { y0 = base + ink.y }
+            if !any || x + ink.x + ink.w > x1 { x1 = x + ink.x + ink.w }
+            if !any || base + ink.y + ink.h > y1 { y1 = base + ink.y + ink.h }
+            any = true
+        }
+    }
+    projectdoc.add(mut d, mut out, "advance", projectdoc.real(mut d, widest))
+    projectdoc.add(mut d, mut out, "ink", four(mut d, x0, y0, x1 - x0, y1 - y0))
+    heights(mut d, mut out, m, step)
+    projectdoc.addInt(mut d, mut out, "lines", i64(ends.len))
+    projectdoc.add(mut d, mut out, "line_metrics", projectdoc.listed(mut d, lines))
+    return success(projectdoc.made(mut d, out))
+}
+
+fn heights(mut d: vector, mut out: vector, m: font.Metrics, step: f64) {
+    projectdoc.add(mut d, mut out, "ascent", projectdoc.real(mut d, m.ascent))
+    projectdoc.add(mut d, mut out, "descent", projectdoc.real(mut d, m.descent))
+    projectdoc.add(mut d, mut out, "line_height", projectdoc.real(mut d, step))
+}
+
+// Checks one title and measures it. `index` is its number in the list it came from.
+fn measureSource(mut d: vector, v: u64, base: string, index: u64, probe: bool, p: Path) -> Result<u64> {
+    field = "text[" + text(index) + "]"
+    ok = projectdoc.isMap(d, v)
+    if ok { ok = projectdoc.typeIs(d, v, "text") }
+    projectdoc.require(ok, field, "expected a text generator")?
+    projectdocgen.source(d, v, field)?
+    moving = outlined(d, v, field)?
+    found = projectdoc.NONE
+    name = ""
+    if faceName(d, v) == "file" {
+        found = projecttextfont.resolve(mut d, projectdoc.getText(d, v, "font"), base, field + ".font")?
+        name = projectdoc.getText(d, found, "postscript")
+    }
+    if projectdoc.has(d, v, "text_path") {
+        projectdoc.require(p.guide != projectdoc.NONE, field + ".text_path", "measure a path title in its project")?
+    }
+    s = projectdoc.getText(d, v, "text")
+    face = openFace(d, v, found)
+    where = "generator " + text(index)
+    if found != projectdoc.NONE {
+        whole = complete(face, s, where + ": font '" + projectdoc.getText(d, found, "path") + "'", name)
+        if !whole.ok { return failure(badText(whole.error)) }
+    }
+    dressed = projecttextglyph.dress(face, s)
+    row = measureOne(mut d, v, dressed, moving || probe, probe, p)
+    if row.ok { return row }
+    if projectdoc.starts(row.error, 0, "glyph:") || projectdoc.starts(row.error, 0, "text_path:") { return failure(badText(row.error)) }
+    if projectdoc.starts(row.error, 0, "letter") || projectdoc.starts(row.error, 0, "no independent") { return failure(badText(row.error)) }
+    return failure(badText(where + ": " + row.error))
+}
+
+// Every title of a list, for `measure --text`.
+fn measure(mut d: vector, sources: vector, base: string, mut out: vector) -> Result {
+    clear(mut out)
+    for i in 0..sources.len {
+        row = measureSource(mut d, sources[i], base, i, false, Path(projectdoc.NONE, 0.0, 0.0))?
+        push(mut out, row)
+    }
+    return success("")
+}
+
+// ---- a title in its rectangle: typography_layout.blood ----
+
+// How far the ink of a plain title reaches past the run boxes of its lines, above and
+// below. Each box is `box` high with the baseline where the renderer puts it.
+fn clipped(d: vector, row: u64, box: f64, ascent: f64, descent: f64) -> Range {
+    base = (box + ascent - descent) * 0.5
+    top = 0.0
+    bottom = 0.0
+    lines = projectdoc.get(d, row, "line_metrics")
+    n = 1
+    if projectdoc.isList(d, lines) { n = projectdoc.count(d, lines) }
+    for i in 0..n {
+        holder = row
+        if projectdoc.isList(d, lines) { holder = projectdoc.item(d, lines, i) }
+        ink = projectdoc.get(d, holder, "ink")
+        if projectdoc.isList(d, ink) {
+            if projectdoc.count(d, ink) >= 4 {
+                up = projectdoc.number(d, projectdoc.item(d, ink, 1), 0.0)
+                h = projectdoc.number(d, projectdoc.item(d, ink, 3), 0.0)
+                if h > 0.0 {
+                    top = num.max(top, 0.0 - (base + up))
+                    bottom = num.max(bottom, base + up + h - box)
+                }
+            }
+        }
+    }
+    return Range(top, bottom)
+}
+
+// Zero is a whole number here, as in upstream's reply. Outlines may touch the rectangle's
+// edge by a pixel.
+fn excess(mut d: vector, x: f64, outlines: bool) -> u64 {
+    if !(x > 0.0) || (outlines && !(x > 1.0)) { return projectdoc.int(mut d, 0) }
+    return projectdoc.real(mut d, x)
+}
+
+fn factor(name: string, first: string, last: string) -> f64 {
+    if name == first { return 0.0 }
+    if name == last { return 1.0 }
+    return 0.5
+}
+
+// {rect, baseline, ink, overflow: {width, top, bottom}} of a measured title.
+fn layout(mut d: vector, v: u64, row: u64, rect: u64) -> Result<u64> {
+    ok = projectdoc.isList(d, rect)
+    if ok { ok = projectdoc.count(d, rect) == 4 }
+    if !ok { return failure(projectdoc.broken("expected [x,y,width,height]")) }
+    ink = projectdoc.get(d, row, "ink")
+    ok = projectdoc.isList(d, ink)
+    if ok { ok = projectdoc.count(d, ink) == 4 }
+    if !ok { return failure(projectdoc.broken("expected ink")) }
+    x = projectdoc.number(d, projectdoc.item(d, rect, 0), 0.0)
+    y = projectdoc.number(d, projectdoc.item(d, rect, 1), 0.0)
+    width = projectdoc.number(d, projectdoc.item(d, rect, 2), 0.0)
+    height = projectdoc.number(d, projectdoc.item(d, rect, 3), 0.0)
+    size = projectdoc.getNumber(d, v, "size", 64.0)
+    lines = u64(projectdoc.getInt(d, row, "lines", 1))
+    step = projectdoc.getNumber(d, row, "line_height", 0.0)
+    line = rowBox(size, lines, height)
+    spare = height - line - f64(lines - 1) * step
+    top = y + spare * factor(projectdoc.textOr(d, v, "valign", "center"), "top", "bottom")
+    ascent = projectdoc.getNumber(d, row, "ascent", 0.0)
+    descent = projectdoc.getNumber(d, row, "descent", 0.0)
+    baseline = top + (line + ascent - descent) * 0.5
+    advance = projectdoc.getNumber(d, row, "advance", 0.0)
+    pen = x + factor(projectdoc.textOr(d, v, "align", "center"), "left", "right") * (width - advance)
+    left = projectdoc.number(d, projectdoc.item(d, ink, 0), 0.0) + pen
+    up = projectdoc.number(d, projectdoc.item(d, ink, 1), 0.0) + baseline
+    h = projectdoc.number(d, projectdoc.item(d, ink, 3), 0.0)
+    outlines = projectdoc.has(d, row, "glyph_rest")
+    over = y - up
+    under = up + h - y - height
+    if !outlines {
+        c = clipped(d, row, runBox(size), ascent, descent)
+        over = num.max(over, c.low)
+        under = num.max(under, c.high)
+    }
+    more = vector()
+    projectdoc.add(mut d, mut more, "width", excess(mut d, advance - width, outlines))
+    projectdoc.add(mut d, mut more, "top", excess(mut d, over, outlines))
+    projectdoc.add(mut d, mut more, "bottom", excess(mut d, under, outlines))
+    box = vector()
+    push(mut box, projectdoc.real(mut d, left))
+    push(mut box, projectdoc.real(mut d, up))
+    push(mut box, projectdoc.item(d, ink, 2))
+    push(mut box, projectdoc.item(d, ink, 3))
+    out = vector()
+    projectdoc.add(mut d, mut out, "rect", rect)
+    projectdoc.add(mut d, mut out, "baseline", projectdoc.real(mut d, baseline))
+    projectdoc.add(mut d, mut out, "ink", projectdoc.listed(mut d, box))
+    projectdoc.add(mut d, mut out, "overflow", projectdoc.made(mut d, more))
+    return success(projectdoc.made(mut d, out))
+}
+
+// ---- the titles of a project ----
+
+fn clipRect(mut d: vector, doc: u64, clip: u64) -> u64 {
+    rect = projectdoc.get(d, clip, "rect")
+    if rect != projectdoc.NONE { return rect }
+    items = vector()
+    push(mut items, projectdoc.int(mut d, 0))
+    push(mut items, projectdoc.int(mut d, 0))
+    size = projectdoc.get(d, doc, "size")
+    if projectdoc.isList(d, size) { for i in 0..projectdoc.count(d, size) { push(mut items, projectdoc.item(d, size, i)) } }
+    return projectdoc.listed(mut d, items)
+}
+
+// Measures the titles in `labels`, source nodes named by `names`. Each of `clips` that
+// `wanted` marks with 1 + the number of its title gets a row. A title on a path is measured
+// for every size of clip that shows it.
+//
+// `found` gets three words for each clip: its title, its number and its row. A title that
+// no clip shows has the clip count for a number.
+fn projectRows(mut d: vector, doc: u64, names: stringVector, labels: vector, wanted: vector, base: string, mut found: vector) -> Result {
+    media = projectdoc.get(d, doc, "media")
+    projectdocgen.textPaths(d, media)?
+    clips = projectdoc.get(d, doc, "clips")
+    for k in 0..labels.len {
+        v = labels[k]
+        name = names[k]
+        way = projectdoc.getText(d, v, "text_path")
+        guide = projectdoc.NONE
+        if projectdoc.has(d, v, "text_path") { guide = projectdoc.get(d, media, way) }
+        sizes = wordMap()
+        used = false
+        for i in 0..wanted.len + 1 {
+            shown = i < wanted.len
+            if shown { shown = wanted[i] == k + 1 }
+            if shown || (i == wanted.len && !used) {
+                used = true
+                clip = projectdoc.NONE
+                if shown { clip = projectdoc.item(d, clips, i) }
+                rect = clipRect(mut d, doc, clip)
+                w = projectdoc.number(d, projectdoc.item(d, rect, 2), 0.0)
+                h = projectdoc.number(d, projectdoc.item(d, rect, 3), 0.0)
+                key = 0
+                if guide != projectdoc.NONE { key = u64(w) << 32 | u64(h) }
+                if !hasKey(sizes, key) {
+                    row = measureSource(mut d, v, base, 0, false, Path(guide, w, h))
+                    if !row.ok {
+                        if !shown { return failure(row.error) }
+                        return failure(located(mut d, row.error, projectdoc.getText(d, clip, "id"), name, guide, way))
+                    }
+                    sizes[key] = row.value
+                }
+                push(mut found, k)
+                push(mut found, i)
+                push(mut found, sizes[key])
+            }
+        }
+    }
+    return success("")
+}
+
+// A measuring error with the clip and the title it is about.
+fn located(mut d: vector, error: string, clip: string, name: string, guide: u64, way: string) -> string {
+    p = projectdoc.problem(error)
+    message = clip + " (source " + name + "): " + p.message
+    more = vector()
+    projectdoc.addText(mut d, mut more, "clip", clip)
+    projectdoc.addText(mut d, mut more, "src", name)
+    if guide != projectdoc.NONE && contains(p.message, "text_path:") {
+        projectdoc.addText(mut d, mut more, "text_path", way)
+        extra = projectdoc.encode(d, projectdoc.made(mut d, more))
+        return projectdoc.trouble("invalid", "media." + name + ".text_path", message, extra.value)
+    }
+    extra = projectdoc.encode(d, projectdoc.made(mut d, more))
+    return projectdoc.trouble(p.code, "media." + name + ".text", message, extra.value)
+}
+
+// What `measure` says about a project: {metrics: {title: row}, clips: {clip: layout}}.
+fn metrics(mut d: vector, doc: u64, base: string) -> Result<u64> {
+    media = projectdoc.get(d, doc, "media")
+    names = stringVector()
+    labels = vector()
+    number = dict()
+    if projectdoc.isMap(d, media) {
+        for i in 0..projectdoc.count(d, media) {
+            v = projectdoc.valueOf(d, media, i)
+            if projectdoc.isMap(d, v) {
+                if projectdoc.typeIs(d, v, "text") {
+                    push(mut names, projectdoc.keyOf(d, media, i))
+                    push(mut labels, v)
+                    number[projectdoc.keyOf(d, media, i)] = labels.len
+                }
+            }
+        }
+    }
+    clips = projectdoc.get(d, doc, "clips")
+    if !projectdoc.isList(d, clips) { return failure(projectdoc.broken("expected clips array")) }
+    wanted = vector()
+    for i in 0..projectdoc.count(d, clips) {
+        push(mut wanted, number[projectdoc.getText(d, projectdoc.item(d, clips, i), "src")])
+    }
+    found = vector()
+    projectRows(mut d, doc, names, labels, wanted, base, mut found)?
+    sizes = projectdoc.emptyMap(mut d)
+    places = projectdoc.emptyMap(mut d)
+    for r in 0..found.len / 3 {
+        k = found[3 * r]
+        row = found[3 * r + 2]
+        arc = projectdoc.get(d, row, "arc")
+        if arc != projectdoc.NONE {
+            row = projectdoc.without(mut d, row, "arc")
+            row = projectdoc.without(mut d, row, "ink")
+        }
+        sizes = projectdoc.with(mut d, sizes, names[k], row)
+        if found[3 * r + 1] < wanted.len {
+            clip = projectdoc.item(d, clips, found[3 * r + 1])
+            rect = clipRect(mut d, doc, clip)
+            one = vector()
+            projectdoc.addText(mut d, mut one, "src", names[k])
+            if arc != projectdoc.NONE {
+                projectdoc.add(mut d, mut one, "rect", rect)
+                projectdoc.addText(mut d, mut one, "text_path", projectdoc.getText(d, labels[k], "text_path"))
+                projectdoc.addFrom(mut d, mut one, row, "advance")
+                projectdoc.add(mut d, mut one, "arc", arc)
+            } else {
+                placed = layout(mut d, labels[k], row, rect)?
+                projectdoc.addFrom(mut d, mut one, placed, "rect")
+                projectdoc.addFrom(mut d, mut one, placed, "baseline")
+                projectdoc.addFrom(mut d, mut one, placed, "ink")
+                projectdoc.addFrom(mut d, mut one, placed, "overflow")
+            }
+            entry = projectdoc.made(mut d, one)
+            places = projectdoc.with(mut d, places, projectdoc.getText(d, clip, "id"), entry)
+        }
+    }
+    out = vector()
+    projectdoc.add(mut d, mut out, "metrics", sizes)
+    projectdoc.add(mut d, mut out, "clips", places)
+    return success(projectdoc.made(mut d, out))
+}
+
+// ---- numbers in messages ----
+
+fn round6(x: f64) -> f64 {
+    scaled = x * 1000000.0
+    if x == 0.0 || !(num.abs(scaled) < 9.0e15) { return x }
+    return projectdoccheck.roundEven(scaled) / 1000000.0
+}
+
+// Three decimals of the exact binary value, ties to even, as Python formats it.
+fn fixed3(x: f64) -> string {
+    a = num.abs(x)
+    n = 0
+    if a < 9.0e15 {
+        bits = floatBits(a)
+        raw = bits >> 52
+        mantissa = bits & 0xFFFFFFFFFFFFF
+        if raw > 0 { mantissa = mantissa | 0x10000000000000 } else { raw = 1 }
+        // The value is mantissa * 2^(raw - 1075), and 1000 mantissas fit a word.
+        whole = mantissa * 1000
+        if raw >= 1075 {
+            n = whole << (raw - 1075)
+        } else if 1075 - raw < 64 {
+            down = 1075 - raw
+            n = whole >> down
+            rest = whole & ((1 << down) - 1)
+            half = 1 << (down - 1)
+            if rest > half || (rest == half && n & 1 == 1) { n = n + 1 }
+        }
+    }
+    part = text(n % 1000)
+    while part.len < 3 { part = "0" + part }
+    sign = ""
+    if x < 0.0 { sign = "-" }
+    return sign + text(n / 1000) + "." + part
+}
+
+// ---- the check before drawing ----
+
+fn worst(d: vector, over: u64) -> string {
+    side = "width"
+    best = projectdoc.getNumber(d, over, "width", 0.0)
+    top = projectdoc.getNumber(d, over, "top", 0.0)
+    if top > best {
+        best = top
+        side = "top"
+    }
+    if projectdoc.getNumber(d, over, "bottom", 0.0) > best { side = "bottom" }
+    return side
+}
+
+// Clips that only serve as a matte while nothing uses them: proj_matte_routes of
+// project/render/pack_fx.blood, as far as this check needs it.
+fn idleMattes(d: vector, clips: u64, mut idle: dict) {
+    place = dict()
+    for i in 0..projectdoc.count(d, clips) { place[projectdoc.getText(d, projectdoc.item(d, clips, i), "id")] = i + 1 }
+    used = dict()
+    for i in 0..projectdoc.count(d, clips) {
+        c = projectdoc.item(d, clips, i)
+        m = projectdoc.get(d, c, "matte")
+        if projectdoc.truthy(d, m) {
+            name = projectdoc.getText(d, m, "clip")
+            idle[name] = 1
+            if place[name] > 0 {
+                other = projectdoc.item(d, clips, place[name] - 1)
+                a = projectdoc.getInt(d, c, "at", 0)
+                b = projectdoc.getInt(d, other, "at", 0)
+                meets = a < b + projectdoc.getInt(d, other, "duration", 0) && b < a + projectdoc.getInt(d, c, "duration", 0)
+                if meets && shows(d, c) { used[name] = 1 }
+            }
+        }
+    }
+    for i in 0..projectdoc.count(d, clips) {
+        name = projectdoc.getText(d, projectdoc.item(d, clips, i), "id")
+        if used[name] == 1 { idle[name] = 0 }
+    }
+}
+
+fn shows(d: vector, clip: u64) -> bool {
+    opacity = projectdoc.get(d, clip, "opacity")
+    return opacity == projectdoc.NONE || projectdoc.truthy(d, opacity)
+}
+
+// Refuses a project with a title that does not fit: moving letters past their rectangle, or
+// a line longer than its path. `summary` is what `projectdocvalid.check` answers. Plain
+// titles are only checked for what cannot be measured at all, since those are clipped.
+fn validateLayout(mut d: vector, doc: u64, summary: u64, base: string) -> Result {
+    records = projectdoc.get(d, summary, "media")
+    children = projectdoc.get(d, summary, "children")
+    if projectdoc.isList(d, records) && projectdoc.isList(d, children) {
+        for i in 0..projectdoc.count(d, records) {
+            r = projectdoc.item(d, records, i)
+            if projectdoc.getFlag(d, r, "is_comp", false) {
+                at = projectdocvalid.childOf(d, summary, projectdoc.getText(d, r, "path"))
+                if at != projectdoc.NONE {
+                    // One level of children, so a child has none of its own.
+                    child = projectdoc.without(mut d, at, "children")
+                    validateLayout(mut d, projectdoc.get(d, at, "doc"), child, base)?
+                }
+            }
+        }
+    }
+    clips = projectdoc.get(d, doc, "clips")
+    if !projectdoc.isList(d, clips) { return failure(projectdoc.broken("expected clips array")) }
+    media = projectdoc.get(d, doc, "media")
+    idle = dict()
+    idleMattes(d, clips, mut idle)
+    names = stringVector()
+    labels = vector()
+    number = dict()
+    wanted = vector()
+    for i in 0..projectdoc.count(d, clips) {
+        c = projectdoc.item(d, clips, i)
+        name = projectdoc.getText(d, c, "src")
+        source = projectdoc.get(d, media, name)
+        r = projectdocvalid.mediaOf(d, summary, name)
+        seen = r != projectdoc.NONE && shows(d, c)
+        if seen { seen = projectdoc.getFlag(d, r, "video", false) }
+        if projectdoc.has(d, c, "video") { seen = seen && projectdoc.truthy(d, projectdoc.get(d, c, "video")) }
+        if idle[projectdoc.getText(d, c, "id")] == 1 && !projectdoc.truthy(d, projectdoc.get(d, c, "matte_visible")) { seen = false }
+        k = 0
+        if seen && projectdoc.isMap(d, source) {
+            face = projectdoc.get(d, projectdoc.get(d, r, "json"), "font")
+            moving = projectdoc.has(d, source, "animator") || projectdoc.has(d, source, "text_path")
+            if !moving && projectdoc.has(d, source, "tracking_em") { moving = projectdocgen.glyphs(d, source, "media." + name)? }
+            if face != projectdoc.NONE || moving {
+                if number[name] == 0 {
+                    label = source
+                    if projectdoc.isMap(d, face) && !projectdoc.truthy(d, projectdoc.get(d, face, "collection")) {
+                        label = projectdoc.with(mut d, source, "font", projectdoc.words(mut d, projectdoc.getText(d, face, "path")))
+                    }
+                    push(mut names, name)
+                    push(mut labels, label)
+                    number[name] = labels.len
+                }
+                k = number[name]
+            }
+        }
+        push(mut wanted, k)
+    }
+    found = vector()
+    projectRows(mut d, doc, names, labels, wanted, base, mut found)?
+    for r in 0..found.len / 3 {
+        k = found[3 * r]
+        i = found[3 * r + 1]
+        row = found[3 * r + 2]
+        if i < wanted.len && projectdoc.has(d, row, "glyph_rest") {
+            clip = projectdoc.item(d, clips, i)
+            id = projectdoc.getText(d, clip, "id")
+            field = "clips[" + text(i) + "].rect"
+            more = vector()
+            projectdoc.addText(mut d, mut more, "clip", id)
+            projectdoc.addText(mut d, mut more, "src", names[k])
+            arc = projectdoc.get(d, row, "arc")
+            if arc != projectdoc.NONE {
+                over = projectdoc.getNumber(d, arc, "overflow", 0.0)
+                if over > 0.0 {
+                    way = projectdoc.getText(d, labels[k], "text_path")
+                    projectdoc.addText(mut d, mut more, "text_path", way)
+                    projectdoc.addFrom(mut d, mut more, row, "advance")
+                    projectdoc.add(mut d, mut more, "overflow_px", projectdoc.get(d, arc, "overflow"))
+                    projectdoc.addFrom(mut d, mut more, arc, "length")
+                    extra = projectdoc.encode(d, projectdoc.made(mut d, more))
+                    return failure(projectdoc.trouble("text_path_overflow", field, (id + " (source " + names[k] + "): rest span exceeds path "
+                        + way + " by " + fixed3(over) + " px; lengthen the path or reduce the offset or size"), extra.value))
+                }
+            } else {
+                rect = clipRect(mut d, doc, clip)
+                placed = layout(mut d, labels[k], row, rect)?
+                over = projectdoc.get(d, placed, "overflow")
+                side = worst(d, over)
+                past = projectdoc.getNumber(d, over, side, 0.0)
+                if past != 0.0 {
+                    hint = "enlarge the rect or use velashot project fit-text"
+                    sides = vector()
+                    rounded(mut d, mut sides, over, "width")
+                    rounded(mut d, mut sides, over, "top")
+                    rounded(mut d, mut sides, over, "bottom")
+                    projectdoc.add(mut d, mut more, "rect", rect)
+                    projectdoc.addFrom(mut d, mut more, row, "advance")
+                    projectdoc.add(mut d, mut more, "overflow", projectdoc.made(mut d, sides))
+                    projectdoc.addText(mut d, mut more, "hint", hint)
+                    extra = projectdoc.encode(d, projectdoc.made(mut d, more))
+                    return failure(projectdoc.trouble("text_overflow", field, (id + " (source " + names[k] + "): rest text overflows rect "
+                        + side + " by " + fixed3(past) + " px; " + hint), extra.value))
+                }
+            }
+        }
+    }
+    return success("")
+}
+
+fn rounded(mut d: vector, mut out: vector, over: u64, name: string) {
+    v = projectdoc.get(d, over, name)
+    if !projectdoc.isWhole(d, v) { v = projectdoc.real(mut d, round6(projectdoc.number(d, v, 0.0))) }
+    projectdoc.add(mut d, mut out, name, v)
+}
+
+// ---- probes: typography_probes.blood ----
+
+// The clip on which the path of a title is shortest: {clip, w, h, row}. Refuses animated
+// paths and more than `limit` sizes.
+fn pathLimit(mut d: vector, doc: u64, src: string, v: u64, base: string, limit: u64) -> Result<u64> {
+    media = projectdoc.get(d, doc, "media")
+    projectdocgen.textPaths(d, media)?
+    guide = projectdoc.get(d, media, projectdoc.getText(d, v, "text_path"))
+    if guide == projectdoc.NONE { return failure(projectdoc.broken("missing text path guide")) }
+    live = projectdocgen.guide(d, guide, "media")?
+    projectdoc.require(!live, "media", "fit-text requires a static guide; animated text_path fitting is unsupported")?
+    clips = projectdoc.get(d, doc, "clips")
+    if !projectdoc.isList(d, clips) { return failure(projectdoc.broken("expected clips array")) }
+    sizes = wordMap()
+    best = projectdoc.NONE
+    shortest = 0.0
+    for i in 0..projectdoc.count(d, clips) {
+        clip = projectdoc.item(d, clips, i)
+        if projectdoc.getText(d, clip, "src") == src {
+            rect = clipRect(mut d, doc, clip)
+            w = projectdoc.number(d, projectdoc.item(d, rect, 2), 0.0)
+            h = projectdoc.number(d, projectdoc.item(d, rect, 3), 0.0)
+            key = u64(w) << 32 | u64(h)
+            if !hasKey(sizes, key) {
+                if sizes.len + 1 > limit {
+                    more = vector()
+                    projectdoc.addText(mut d, mut more, "src", src)
+                    projectdoc.addText(mut d, mut more, "reason", "path_sizes")
+                    projectdoc.addInt(mut d, mut more, "limit", i64(limit))
+                    extra = projectdoc.encode(d, projectdoc.made(mut d, more))
+                    return failure(projectdoc.trouble("search_limit", "media", "fit exceeds " + text(limit) + " distinct text path sizes", extra.value))
+                }
+                sizes[key] = 1
+                row = measureSource(mut d, v, base, sizes.len - 1, false, Path(guide, w, h))?
+                length = projectdoc.getNumber(d, projectdoc.get(d, row, "arc"), "length", 0.0)
+                if best == projectdoc.NONE || length < shortest {
+                    shortest = length
+                    out = vector()
+                    projectdoc.addText(mut d, mut out, "clip", projectdoc.getText(d, clip, "id"))
+                    projectdoc.add(mut d, mut out, "w", projectdoc.item(d, rect, 2))
+                    projectdoc.add(mut d, mut out, "h", projectdoc.item(d, rect, 3))
+                    projectdoc.add(mut d, mut out, "row", row)
+                    best = projectdoc.made(mut d, out)
+                }
+            }
+        }
+    }
+    if best == projectdoc.NONE { return failure(projectdoc.invalid("media", "no clips use " + projecttextfont.quoted(src))) }
+    return success(best)
+}
+
+// Where each letter of a title has its ink, for a matte that follows letters:
+// {ink: [{at, len, space, rtl, left, right}], tight, loose, outlines}. The two gaps are the
+// tracking extremes in pixels. Refuses a title that its rectangle clips.
+fn letterInk(mut d: vector, v: u64, rect: u64, base: string) -> Result<u64> {
+    projectdocgen.source(d, v, "target")?
+    moving = outlined(d, v, "target")?
+    none = Path(projectdoc.NONE, 0.0, 0.0)
+    probed = measureSource(mut d, v, base, 0, true, none)?
+    checks = vector()
+    push(mut checks, probed)
+    if !moving {
+        plain = measureSource(mut d, v, base, 1, false, none)?
+        push(mut checks, plain)
+    }
+    for row in checks {
+        placed = layout(mut d, v, row, rect)?
+        over = projectdoc.get(d, placed, "overflow")
+        fits = projectdoc.getNumber(d, over, "width", 0.0) == 0.0 && projectdoc.getNumber(d, over, "top", 0.0) == 0.0
+        fits = fits && projectdoc.getNumber(d, over, "bottom", 0.0) == 0.0
+        projectdoc.require(fits, "target", "lettering must fit its rect without clipping or ellipsis")?
+    }
+    size = projectdoc.getNumber(d, v, "size", 64.0)
+    em = range(d, v, "tracking_em")
+    out = vector()
+    projectdoc.addFrom(mut d, mut out, projectdoc.get(d, probed, "arc"), "ink")
+    projectdoc.add(mut d, mut out, "tight", projectdoc.real(mut d, em.low * size))
+    projectdoc.add(mut d, mut out, "loose", projectdoc.real(mut d, em.high * size))
+    projectdoc.add(mut d, mut out, "outlines", projectdoc.flag(moving))
+    return success(projectdoc.made(mut d, out))
+}

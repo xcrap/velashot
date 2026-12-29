@@ -1,0 +1,585 @@
+import mediafolder
+import num
+import projectdoc
+import projectdoccheck
+import projectdocfx
+import projectdocgen
+import projectdocnum
+import projectdocpath
+import projectdocpose
+import projectmediacache
+import projectpackkeys
+import projecttracksurface
+import scan
+
+// The `pin` of a clip: which track it follows, how its rectangle sits on the track, and what
+// it does while the track is lost. From upstream's src/project/tracking/pin.blood and
+// pin_track.blood.
+//
+//     track = projecttrackpin.read(mut d, path)?              a checked track file
+//     packed = projecttrackpin.pack(mut d, pin, base, field)? the answer to Ask.Pin
+//     seen = projecttrackpin.surface(mut d, v, field)?        the answer to Need.Surface
+//
+// A track file is JSON of version 1: {version, from, to, width, height, model, roi, frames}
+// and perhaps `reference`. Each frame has a 3 x 3 motion from the reference picture, in
+// pixels counted from the middle of the first one, or is lost. A track with the model
+// `surface` belongs to projecttracksurface.
+
+const MAX_FRAME = 2147483646
+const MAX_KEYS = 4096
+const MOST_BYTES = 67108864
+const QUAD = "expected four [x,y] corners in TL, TR, BR, BL order"
+const SHIFTS = "expected four [dx,dy] pairs in TL, TR, BR, BL order"
+const CANVAS = "use a planar track at the project canvas size"
+
+// ---- the track file ----
+
+// The nine numbers of a motion, by rows.
+fn matrix(d: vector, v: u64, mut m: f64[]) -> bool {
+    if !projectdoc.isList(d, v) { return false }
+    if projectdoc.count(d, v) != 3 { return false }
+    for r in 0..3 {
+        line = projectdoc.item(d, v, r)
+        if !projectdoc.isList(d, line) { return false }
+        if projectdoc.count(d, line) != 3 { return false }
+        for c in 0..3 {
+            x = projectdoc.item(d, line, c)
+            if !projectdoc.isNumber(d, x) { return false }
+            m[3 * r + c] = projectdoc.number(d, x, 0.0)
+            if !projectdocnum.finite(m[3 * r + c]) { return false }
+        }
+    }
+    return true
+}
+
+fn atLeast(d: vector, v: u64, low: f64) -> bool {
+    if !projectdoc.isNumber(d, v) { return false }
+    x = projectdoc.number(d, v, low - 1.0)
+    return projectdocnum.finite(x) && x >= low
+}
+
+struct Pixel {
+    x: f64
+    y: f64
+}
+
+fn isLost(d: vector, key: u64) -> bool {
+    return projectdoc.is(d, projectdoc.get(d, key, "status"), "lost")
+}
+
+fn observation(d: vector, key: u64, frame: i64, reference: i64, model: string, origin: Pixel, size: Pixel) -> Result<bool> {
+    ok = projectdoc.isMap(d, key)
+    if ok { ok = projectdoc.isInt(d, projectdoc.get(d, key, "frame")) && projectdoc.getInt(d, key, "frame", -1) == frame }
+    if !ok { return failure(projectdoc.broken("expected consecutive track frame " + text(frame))) }
+    where = "frame " + text(frame) + ": "
+    matches = projectdoc.getInt(d, key, "matches", -1)
+    inliers = projectdoc.getInt(d, key, "inliers", -1)
+    score = projectdoc.get(d, key, "confidence")
+    ok = projectdoc.isInt(d, projectdoc.get(d, key, "matches")) && projectdoc.isInt(d, projectdoc.get(d, key, "inliers"))
+    ok = ok && matches >= 0 && inliers >= 0 && inliers <= matches && projectdoccheck.within(d, score, 0.0, 1.0)
+    if !ok { return failure(projectdoc.broken(where + "invalid support or confidence")) }
+    trust = projectdoc.number(d, score, 0.0)
+    motion = projectdoc.get(d, key, "motion")
+    center = projectdoc.get(d, key, "center")
+    rms = projectdoc.get(d, key, "rms_px")
+    reason = projectdoc.get(d, key, "reason")
+    if isLost(d, key) {
+        ok = trust == 0.0 && projectdoc.among(d, reason, "no_features too_few_points degenerate weak_consensus outside_frame")
+        ok = ok && projectdoc.isNothing(motion) && projectdoc.isNothing(center) && projectdoc.isNothing(rms)
+        if !ok { return failure(projectdoc.broken(where + "inconsistent loss record")) }
+        return success(true)
+    }
+    ok = projectdoc.is(d, projectdoc.get(d, key, "status"), "tracked") && projectdoc.isNothing(reason) && trust != 0.0 && inliers != 0
+    ok = ok && atLeast(d, rms, 0.0) && projectdoc.isMap(d, center)
+    if ok { ok = atLeast(d, projectdoc.get(d, center, "x"), -1.7976931348623157e308) && atLeast(d, projectdoc.get(d, center, "y"), -1.7976931348623157e308) }
+    if !ok { return failure(projectdoc.broken(where + "invalid tracked observation")) }
+    m = floats(9)
+    if !matrix(d, motion, mut m) { return failure(projectdoc.broken(where + "expected a finite 3x3 motion matrix")) }
+    p = m[6]
+    q = m[7]
+    det = m[0] * (m[4] - m[5] * q) - m[1] * (m[3] - m[5] * p) + m[2] * (m[3] * q - m[4] * p)
+    bad = m[8] != 1.0 || !projectdocnum.finite(det) || det == 0.0
+    bad = bad || (model != "homography" && (p != 0.0 || q != 0.0))
+    bad = bad || (model == "similarity" && (m[0] != m[4] || m[1] != 0.0 - m[3]))
+    bad = bad || (model == "translation" && (m[0] != 1.0 || m[1] != 0.0 || m[3] != 0.0 || m[4] != 1.0))
+    if frame == reference { for i in 0..9 { if (i % 4 == 0 && m[i] != 1.0) || (i % 4 != 0 && m[i] != 0.0) { bad = true } } }
+    if bad { return failure(projectdoc.broken(where + "singular or inconsistent " + model + " motion")) }
+    z = p * origin.x + q * origin.y + 1.0
+    if !projectdocnum.finite(z) || num.abs(z) < 1.0e-12 { return failure(projectdoc.broken(where + "invalid center projection")) }
+    u = (m[0] * origin.x + m[1] * origin.y + m[2]) / z
+    v = (m[3] * origin.x + m[4] * origin.y + m[5]) / z
+    inside = u >= 0.0 && u < size.x && v >= 0.0 && v < size.y
+    near = num.abs(u - projectdoc.getNumber(d, center, "x", 0.0)) < 1.0e-5 && num.abs(v - projectdoc.getNumber(d, center, "y", 0.0)) < 1.0e-5
+    if !inside || !near { return failure(projectdoc.broken(where + "motion does not match the tracked center")) }
+    return success(true)
+}
+
+// Checks a track of a flat surface.
+fn validate(d: vector, track: u64) -> Result<bool> {
+    projectdoccheck.fields(d, track, "track", "version from to width height model roi frames", "reference")?
+    projectdoccheck.integer(d, projectdoc.get(d, track, "version"), "version", 1, 1)?
+    first = projectdoccheck.integer(d, projectdoc.get(d, track, "from"), "from", 0, i64(MAX_FRAME))?
+    most = first + 100000
+    if most > i64(MAX_FRAME) + 1 { most = i64(MAX_FRAME) + 1 }
+    end = projectdoccheck.integer(d, projectdoc.get(d, track, "to"), "to", first + 1, most)?
+    named = projectdoc.has(d, track, "reference")
+    reference = first
+    if named { reference = projectdoccheck.integer(d, projectdoc.get(d, track, "reference"), "reference", first, end - 1)? }
+    frames = projectdoc.get(d, track, "frames")
+    ok = projectdoc.isList(d, frames)
+    if ok { ok = i64(projectdoc.count(d, frames)) == end - first }
+    if !ok { return failure(projectdoc.broken("frame count does not match [from, to)")) }
+    model = projectdoc.getText(d, track, "model")
+    if !projectdoc.among(d, projectdoc.get(d, track, "model"), "translation similarity affine homography") { return failure(projectdoc.broken("unknown tracking model")) }
+    roi = projectdoc.get(d, track, "roi")
+    projectdoccheck.fields(d, roi, "roi", "x y w h", "")?
+    width = projectdoccheck.integer(d, projectdoc.get(d, track, "width"), "width", 1, 8192)?
+    x = projectdoccheck.integer(d, projectdoc.get(d, roi, "x"), "roi.x", 0, width - 1)?
+    w = projectdoccheck.integer(d, projectdoc.get(d, roi, "w"), "roi.w", 1, width - x)?
+    height = projectdoccheck.integer(d, projectdoc.get(d, track, "height"), "height", 1, 8192)?
+    y = projectdoccheck.integer(d, projectdoc.get(d, roi, "y"), "roi.y", 0, height - 1)?
+    h = projectdoccheck.integer(d, projectdoc.get(d, roi, "h"), "roi.h", 1, height - y)?
+    origin = Pixel(f64(x) + f64(w) / 2.0, f64(y) + f64(h) / 2.0)
+    size = Pixel(f64(width), f64(height))
+    moving = false
+    for i in 0..projectdoc.count(d, frames) {
+        key = projectdoc.item(d, frames, i)
+        observation(d, key, first + i64(i), reference, model, origin, size)?
+        if !isLost(d, key) { moving = true }
+    }
+    if named && moving && isLost(d, projectdoc.item(d, frames, u64(reference - first))) { return failure(projectdoc.broken("track has motion but reference is lost")) }
+    return success(true)
+}
+
+fn isMesh(d: vector, track: u64) -> bool {
+    return projectdoc.is(d, projectdoc.get(d, track, "model"), "surface")
+}
+
+// A checked track of either kind. A file that was not touched since is not read again.
+fn read(mut d: vector, path: string) -> Result<u64> {
+    about = projectdocpath.info(path)
+    if !about.ok { return failure(projectdoc.broken(projectdocpath.systemError(about.error, path))) }
+    facts = about.value
+    known = projectmediacache.recall(d, "track " + path, facts)
+    if known != projectdoc.NONE { return success(known) }
+    if facts.size > MOST_BYTES { return failure(projectdoc.broken("track exceeds 64 MiB")) }
+    folder = mediafolder.open(projectdocpath.parent(path))
+    if !folder.ok { return failure(projectdoc.broken(projectdocpath.systemError(folder.error, path))) }
+    f = folder.value
+    raw = mediafolder.read(f, projectdocpath.lastName(path), MOST_BYTES)
+    mediafolder.close(f)
+    if !raw.ok {
+        if mediafolder.trouble(raw.error) == mediafolder.Trouble.TooBig { return failure(projectdoc.broken("track exceeds 64 MiB")) }
+        return failure(projectdoc.broken(projectdocpath.systemError(raw.error, path)))
+    }
+    frozen = raw.value
+    data = thaw(frozen)
+    words = scan.asText(data)
+    if !words.ok { return failure(projectdoc.broken("invalid UTF-8 in file: " + path)) }
+    track = projectdoc.parse(mut d, words.value)?
+    if projectdoc.isMap(d, track) && isMesh(d, track) { projecttracksurface.validate(d, track)? } else { validate(d, track)? }
+    projectmediacache.note(mut d, "track " + path, facts, track)
+    return success(track)
+}
+
+// The real path of the file a field names.
+fn pathOf(d: vector, v: u64, base: string, field: string) -> Result {
+    name = projectdoc.textOf(d, v)
+    message = "expected a local motion track JSON path"
+    ok = projectdoc.isText(d, v)
+    if ok { ok = projectdocgen.nonblank(name) && !projectdocgen.hasNul(d, v) }
+    projectdoc.require(ok, field, message)?
+    path = projectdocpath.realOr(projectdocpath.joined(base, name))
+    if !projectdocpath.isFile(path) { return failure(projectdoc.trouble("track_missing", field, "expected a local motion track file: " + path, "")) }
+    return success(path)
+}
+
+// The checked track of a field, with errors that name the field and the file.
+fn trackOf(mut d: vector, v: u64, base: string, field: string) -> Result<u64> {
+    path = pathOf(d, v, base, field)?
+    track = read(mut d, path)
+    if track.ok { return track }
+    p = projectdoc.problem(track.error)
+    if p.code == "not_implemented" { return track }
+    message = projectdoc.textOf(d, v) + ": "
+    if p.code == "invalid" && p.field != "" { message = message + p.field + ": " }
+    return failure(projectdoc.trouble("invalid_track", field, message + p.message, ""))
+}
+
+// ---- packing ----
+
+// The rectangle of a pin as {corners, offsets}: eight numbers, and a curve for each unless
+// there are none.
+fn packSurface(mut d: vector, v: u64, field: string) -> Result<u64> {
+    projectdoccheck.fields(d, v, field, "corners", "offsets")?
+    corners = projectdoc.get(d, v, "corners")
+    ok = projectdoc.isList(d, corners)
+    if ok { ok = projectdoc.count(d, corners) == 4 }
+    projectdoc.require(ok, field + ".corners", QUAD)?
+    flat = vector()
+    p = floats(8)
+    for i in 0..4 {
+        corner = projectdoc.item(d, corners, i)
+        projectdocfx.numbers(d, corner, field + ".corners[" + text(i) + "]", 2, -65536.0, 65536.0, "")?
+        for k in 0..2 {
+            push(mut flat, projectdoc.item(d, corner, k))
+            p[2 * i + k] = projectdocfx.single(projectdoc.number(d, projectdoc.item(d, corner, k), 0.0))
+        }
+    }
+    winding = 0.0
+    for i in 0..4 {
+        a = 2 * ((i + 3) % 4)
+        b = 2 * ((i + 1) % 4)
+        ux = p[a] - p[2 * i]
+        uy = p[a + 1] - p[2 * i + 1]
+        vx = p[b] - p[2 * i]
+        vy = p[b + 1] - p[2 * i + 1]
+        turn = ux * vy - uy * vx
+        ok = turn * turn > 1.0e-24 * (ux * ux + uy * uy) * (vx * vx + vy * vy) && (winding == 0.0 || winding * turn > 0.0)
+        projectdoc.require(ok, field + ".corners[" + text(i) + "]", "expected a strictly convex quad without crossing or collapsed edges")?
+        winding = turn
+    }
+    curves = vector()
+    shifts = projectdoc.get(d, v, "offsets")
+    if shifts != projectdoc.NONE {
+        ok = projectdoc.isList(d, shifts)
+        if ok { ok = projectdoc.count(d, shifts) == 4 }
+        projectdoc.require(ok, field + ".offsets", SHIFTS)?
+        for i in 0..4 {
+            pair = projectdoc.item(d, shifts, i)
+            where = field + ".offsets[" + text(i) + "]"
+            ok = projectdoc.isList(d, pair)
+            if ok { ok = projectdoc.count(d, pair) == 2 }
+            projectdoc.require(ok, where, "expected [dx,dy]")?
+            for k in 0..2 {
+                axis = where + "[" + text(k) + "]"
+                curve = projectdoc.item(d, pair, k)
+                few = !projectdoc.isList(d, curve)
+                if !few { few = projectdoc.count(d, curve) <= MAX_KEYS }
+                projectdoc.require(few, axis, "expected 1.." + text(MAX_KEYS) + " keys")?
+                keys = projectpackkeys.keys(mut d, curve, axis, -65536.0, 65536.0)?
+                for j in 0..projectdoc.count(d, keys) { projectdoccheck.integer(d, projectdoc.get(d, projectdoc.item(d, keys, j), "at"), axis + "[" + text(j) + "].at", 0, i64(MAX_FRAME))? }
+                push(mut curves, keys)
+            }
+        }
+    }
+    e = vector()
+    projectdoc.add(mut d, mut e, "corners", projectdoc.listed(mut d, flat))
+    projectdoc.add(mut d, mut e, "offsets", projectdoc.listed(mut d, curves))
+    return success(projectdoc.made(mut d, e))
+}
+
+fn setting(mut d: vector, v: u64, name: string, other: i64, low: f64, high: f64, field: string, message: string, mut e: vector) -> Result<bool> {
+    x = projectdoc.get(d, v, name)
+    if x == projectdoc.NONE { x = projectdoc.int(mut d, other) }
+    projectdoc.require(projectdoccheck.within(d, x, low, high), field + "." + name, message)?
+    projectdoc.add(mut d, mut e, name, x)
+    return success(true)
+}
+
+fn materialOf(mut d: vector, v: u64, field: string) -> Result<u64> {
+    projectdoccheck.fields(d, v, field, "finish", "strength light scale")?
+    finish = projectdoc.get(d, v, "finish")
+    projectdoc.require(projectdoc.among(d, finish, "ink embroidery vinyl foil"), field + ".finish", "expected ink, embroidery, vinyl, foil")?
+    e = vector()
+    setting(mut d, v, "strength", 1, 0.0, 1.0, field, "expected 0..1", mut e)?
+    setting(mut d, v, "light", -135, -180.0, 180.0, field, "expected -180..180", mut e)?
+    setting(mut d, v, "scale", 1, 0.5, 3.0, field, "expected 0.5..3", mut e)?
+    projectdoc.add(mut d, mut e, "finish", finish)
+    return success(projectdoc.made(mut d, e))
+}
+
+// The pin as the renderer reads it. The size of the project's canvas is needed for a pin with
+// `clone`; without one (width 0) the answer has the size of the track as `track_size`, and
+// whoever knows the canvas compares it, with the message CANVAS.
+fn packFor(mut d: vector, pin: u64, base: string, field: string, width: i64, height: i64) -> Result<u64> {
+    if projectdoc.isNothing(pin) { return success(projectdoc.NULL) }
+    clock = projectdocfx.pinClock(d, pin, field)?
+    loss = projectdoc.get(d, pin, "loss")
+    if loss == projectdoc.NONE { loss = projectdoc.words(mut d, "hold") }
+    projectdoc.require(projectdoc.among(d, loss, "hold hide error"), field + ".loss", "expected hold, hide or error")?
+    low = projectdoc.get(d, pin, "min_confidence")
+    projectdoc.require(low == projectdoc.NONE || projectdoccheck.within(d, low, 0.0, 1.0), field + ".min_confidence", "expected a number in 0..1")?
+    path = pathOf(d, projectdoc.get(d, pin, "path"), base, field + ".path")?
+    track = trackOf(mut d, projectdoc.get(d, pin, "path"), base, field + ".path")?
+    mesh = isMesh(d, track)
+    clothed = mesh && projectdoc.has(d, track, "cloth")
+    given = projectdoc.get(d, pin, "material")
+    material = projectdoc.NONE
+    if given != projectdoc.NONE {
+        projectdoc.require(clothed, field + ".material", "expected a baked cloth track")?
+        material = materialOf(mut d, given, field + ".material")?
+    }
+    cloth = projectdoc.get(d, pin, "cloth")
+    if cloth != projectdoc.NONE {
+        projectdoc.require(clothed, field + ".cloth", "expected a baked cloth track")?
+        projectdoccheck.fields(d, cloth, field + ".cloth", "", "deformation shading sheen occlusion relief")?
+        for i in 0..projectdoc.count(d, cloth) { projectdoc.require(projectdoccheck.within(d, projectdoc.valueOf(d, cloth, i), 0.0, 1.0), field + ".cloth." + projectdoc.keyOf(d, cloth, i), "expected 0..1")? }
+    }
+    flat = projectdoc.get(d, pin, "surface")
+    projectdoc.require(!mesh || flat == projectdoc.NONE, field + ".surface", "a mesh track already defines the surface; edit its vertices instead")?
+    clone = projectdoc.get(d, pin, "clone")
+    e = vector()
+    projectdoc.addText(mut d, mut e, "path", path)
+    if clone != projectdoc.NONE {
+        w = projectdoc.getInt(d, track, "width", 0)
+        h = projectdoc.getInt(d, track, "height", 0)
+        projectdoc.require(!mesh && (width == 0 || (w == width && h == height)), field + ".clone", CANVAS)?
+        offset = projectdoc.get(d, clone, "offset")
+        dx = projectdoc.item(d, offset, 0)
+        dy = projectdoc.item(d, offset, 1)
+        projectdoc.require(num.abs(projectdoc.number(d, dx, 0.0)) < f64(w) && num.abs(projectdoc.number(d, dy, 0.0)) < f64(h), field + ".clone.offset", "translated image must overlap the canvas")?
+        smooth = projectdoc.get(d, clone, "smooth")
+        if smooth == projectdoc.NONE { smooth = projectdoc.int(mut d, 0) }
+        patch = vector()
+        projectdoc.add(mut d, mut patch, "dx", dx)
+        projectdoc.add(mut d, mut patch, "dy", dy)
+        projectdoc.add(mut d, mut patch, "smooth", smooth)
+        projectdoc.add(mut d, mut e, "clone_patch", projectdoc.made(mut d, patch))
+        if width == 0 {
+            size = vector()
+            push(mut size, projectdoc.get(d, track, "width"))
+            push(mut size, projectdoc.get(d, track, "height"))
+            projectdoc.add(mut d, mut e, "track_size", projectdoc.listed(mut d, size))
+        }
+    }
+    if material != projectdoc.NONE { projectdoc.add(mut d, mut e, "material", material) }
+    if cloth != projectdoc.NONE { projectdoc.add(mut d, mut e, "cloth", cloth) }
+    if mesh { projectdoc.add(mut d, mut e, "mesh", track) }
+    // A pin on a movie plate has no clock of its own; its pictures come from the plate.
+    top = clock.top
+    if !clock.timed { top = i64(1) }
+    projectdoc.addInt(mut d, mut e, "rate_num", top)
+    projectdoc.addInt(mut d, mut e, "rate_den", clock.bottom)
+    projectdoc.addInt(mut d, mut e, "in_num", clock.from)
+    projectdoc.addInt(mut d, mut e, "in_den", clock.over)
+    projectdoc.add(mut d, mut e, "loss", loss)
+    projectdoc.add(mut d, mut e, "min_confidence", projectdoc.real(mut d, projectdoc.getNumber(d, pin, "min_confidence", 0.0)))
+    after = projectdoc.get(d, pin, "after_effects")
+    if after == projectdoc.NONE { after = projectdoc.NULL }
+    projectdoc.add(mut d, mut e, "after_effects", after)
+    projectdoc.addFrom(mut d, mut e, pin, "picture_blur")
+    if flat != projectdoc.NONE { projectdoc.add(mut d, mut e, "surface", packSurface(mut d, flat, field + ".surface")?) }
+    return success(projectdoc.made(mut d, e))
+}
+
+fn pack(mut d: vector, pin: u64, base: string, field: string) -> Result<u64> {
+    return packFor(mut d, pin, base, field, 0, 0)
+}
+
+// ---- the rectangle at a frame ----
+
+fn usable(d: vector, key: u64, low: f64) -> bool {
+    if !projectdoc.is(d, projectdoc.get(d, key, "status"), "tracked") { return false }
+    return projectdoc.getNumber(d, key, "confidence", 0.0) >= low
+}
+
+// Moves four corners in pixels from the corner of the picture.
+fn project(corners: f64[], m: f64[], mut out: f64[]) -> Result<bool> {
+    ahead = false
+    for i in 0..4 {
+        x = projectdocfx.single(corners[2 * i]) - 0.5
+        y = projectdocfx.single(corners[2 * i + 1]) - 0.5
+        z = m[6] * x + m[7] * y + 1.0
+        ok = projectdocnum.finite(z) && num.abs(z) >= 1.0e-12 && (i == 0 || ahead == (z > 0.0))
+        projectdoc.require(ok, "pin.surface.corners", "surface crosses the projective horizon")?
+        ahead = z > 0.0
+        u = (m[0] * x + m[1] * y + m[2]) / z
+        v = (m[3] * x + m[4] * y + m[5]) / z
+        projectdoc.require(num.abs(u) <= 1.0e30 && num.abs(v) <= 1.0e30, "pin.surface.corners", "unbounded projection")?
+        out[2 * i] = projectdocfx.single(u + 0.5)
+        out[2 * i + 1] = projectdocfx.single(v + 0.5)
+    }
+    return success(true)
+}
+
+// 1 or -1 for a convex quad, 0 for one that crosses itself or has no area.
+fn winding(p: f64[]) -> i64 {
+    sign = i64(0)
+    for i in 0..4 {
+        a = 2 * ((i + 3) % 4)
+        b = 2 * ((i + 2) % 4)
+        x = p[2 * i] - p[a]
+        y = p[2 * i + 1] - p[a + 1]
+        u = p[a] - p[b]
+        v = p[a + 1] - p[b + 1]
+        turn = u * y - v * x
+        if turn * turn <= 1.0e-24 * (u * u + v * v) * (x * x + y * y) || f64(sign) * turn < 0.0 { return 0 }
+        sign = i64(1)
+        if turn < 0.0 { sign = i64(-1) }
+    }
+    return sign
+}
+
+// How a picture moved by dx, dy has to be bent to lie over the tracked plane.
+fn cloneResidual(m: f64[], dx: f64, dy: f64, mut out: f64[]) -> Result<bool> {
+    x = m[0] * dx + m[1] * dy
+    y = m[3] * dx + m[4] * dy
+    z = m[6] * dx + m[7] * dy
+    u = m[3] * m[7] - m[4] * m[6]
+    v = m[1] * m[6] - m[0] * m[7]
+    w = m[0] * m[4] - m[1] * m[3]
+    det = m[2] * u + m[5] * v + w
+    r = w - dx * u - dy * v
+    s = det + z * r
+    projectdoc.require(projectdocnum.finite(s) && det != 0.0 && num.abs(s) > 1.0e-12 * num.abs(det), "pin.clone", "singular offset")?
+    out[0] = (det + x * u) / s
+    out[1] = x * v / s
+    out[2] = (x * r - det * dx) / s
+    out[3] = y * u / s
+    out[4] = (det + y * v) / s
+    out[5] = (y * r - det * dy) / s
+    out[6] = z * u / s
+    out[7] = z * v / s
+    return success(true)
+}
+
+// The corners of a patch taken from beside the plane, smoothed over the frames around.
+fn clonePoints(d: vector, track: u64, index: i64, patch: u64, low: f64, mut out: f64[]) -> Result<bool> {
+    dx = projectdoc.getNumber(d, patch, "dx", 0.0)
+    dy = projectdoc.getNumber(d, patch, "dy", 0.0)
+    sigma = projectdoc.getNumber(d, patch, "smooth", 0.0)
+    right = dx + f64(projectdoc.getInt(d, track, "width", 0))
+    under = dy + f64(projectdoc.getInt(d, track, "height", 0))
+    corners = floats(8)
+    corners[0] = dx
+    corners[1] = dy
+    corners[2] = right
+    corners[3] = dy
+    corners[4] = right
+    corners[5] = under
+    corners[6] = dx
+    corners[7] = under
+    from = projectdoc.getInt(d, track, "from", 0)
+    if from + index == projectdoc.getInt(d, track, "reference", from) {
+        for i in 0..8 { out[i] = projectdocfx.single(corners[i]) }
+        return success(true)
+    }
+    frames = projectdoc.get(d, track, "frames")
+    count = i64(projectdoc.count(d, frames))
+    radius = i64(num.ceil(3.0 * sigma))
+    first = index
+    last = index
+    while first > 0 && first > index - radius {
+        if !usable(d, projectdoc.item(d, frames, u64(first - 1)), low) { break }
+        first = first - 1
+    }
+    while last < count - 1 && last < index + radius {
+        if !usable(d, projectdoc.item(d, frames, u64(last + 1)), low) { break }
+        last = last + 1
+    }
+    m = floats(9)
+    part = floats(8)
+    sums = floats(9)
+    total = 0.0
+    for step in 0..2 * u64(radius) + 1 {
+        k = i64(step) - radius
+        t = 0.0
+        if k != 0 { t = f64(k) / sigma }
+        weight = num.exp(-0.5 * t * t)
+        at = index + k
+        if at < first { at = first }
+        if at > last { at = last }
+        matrix(d, projectdoc.get(d, projectdoc.item(d, frames, u64(at)), "motion"), mut m)
+        cloneResidual(m, dx, dy, mut part)?
+        for j in 0..8 { sums[j] = sums[j] + part[j] * weight }
+        total = total + weight
+    }
+    for j in 0..8 { sums[j] = sums[j] / total }
+    sums[8] = 1.0
+    return project(corners, sums, mut out)
+}
+
+fn projected(d: vector, track: u64, index: i64, pin: u64, low: f64, mut out: f64[]) -> Result<bool> {
+    patch = projectdoc.get(d, pin, "clone_patch")
+    if patch != projectdoc.NONE { return clonePoints(d, track, index, patch, low, mut out) }
+    m = floats(9)
+    matrix(d, projectdoc.get(d, projectdoc.item(d, projectdoc.get(d, track, "frames"), u64(index)), "motion"), mut m)
+    corners = floats(8)
+    list = projectdoc.get(d, projectdoc.get(d, pin, "surface"), "corners")
+    for j in 0..8 { corners[j] = projectdoc.number(d, projectdoc.item(d, list, j), 0.0) }
+    return project(corners, m, mut out)
+}
+
+fn pairs(mut d: vector, p: f64[]) -> u64 {
+    out = vector()
+    for i in 0..4 {
+        pair = vector()
+        push(mut pair, projectdoc.real(mut d, p[2 * i]))
+        push(mut pair, projectdoc.real(mut d, p[2 * i + 1]))
+        push(mut out, projectdoc.listed(mut d, pair))
+    }
+    return projectdoc.listed(mut d, out)
+}
+
+fn gone(mut d: vector, reason: string, confidence: u64) -> u64 {
+    e = vector()
+    projectdoc.add(mut d, mut e, "corners", projectdoc.NULL)
+    projectdoc.add(mut d, mut e, "held", projectdoc.FALSE)
+    projectdoc.addText(mut d, mut e, "reason", reason)
+    if confidence != projectdoc.NONE { projectdoc.add(mut d, mut e, "confidence", confidence) }
+    return projectdoc.made(mut d, e)
+}
+
+// Where the rectangle of a packed pin is at a frame of its track, a number that may lie
+// between two: {corners, offsets, held, confidence}, or corners null and the reason.
+fn sample(mut d: vector, pin: u64, track: u64, frame: f64) -> Result<u64> {
+    frames = projectdoc.get(d, track, "frames")
+    count = i64(projectdoc.count(d, frames))
+    index = i64(num.floor(frame)) - projectdoc.getInt(d, track, "from", 0)
+    if index < 0 || index >= count { return success(gone(mut d, "outside_track", projectdoc.NONE)) }
+    low = projectdoc.getNumber(d, pin, "min_confidence", 0.0)
+    hold = projectdoc.textOr(d, pin, "loss", "hold") == "hold"
+    current = projectdoc.item(d, frames, u64(index))
+    trust = projectdoc.get(d, current, "confidence")
+    held = !usable(d, current, low)
+    phase = 0.0
+    if held {
+        reason = "low_confidence"
+        if isLost(d, current) { reason = projectdoc.getText(d, current, "reason") }
+        while hold && index >= 0 {
+            if usable(d, projectdoc.item(d, frames, u64(index)), low) { break }
+            index = index - 1
+        }
+        if !hold || index < 0 { return success(gone(mut d, reason, trust)) }
+    } else if index + 1 < count {
+        if usable(d, projectdoc.item(d, frames, u64(index + 1)), low) { phase = frame - projectdoc.getNumber(d, current, "frame", 0.0) }
+    }
+    points = floats(8)
+    projected(d, track, index, pin, low, mut points)?
+    if phase != 0.0 {
+        next = projectdoc.item(d, frames, u64(index + 1))
+        other = floats(8)
+        projected(d, track, index + 1, pin, low, mut other)?
+        part = projectdocfx.single(phase)
+        for j in 0..8 { points[j] = projectdocfx.single(points[j] + projectdocfx.single(projectdocfx.single(other[j] - points[j]) * part)) }
+        a = projectdoc.number(d, trust, 0.0)
+        trust = projectdoc.real(mut d, a + (projectdoc.getNumber(d, next, "confidence", 0.0) - a) * phase)
+    }
+    shown = projectdoc.getInt(d, projectdoc.item(d, frames, u64(index)), "frame", 0)
+    clock = f64(shown)
+    if phase != 0.0 { clock = frame }
+    shifts = floats(8)
+    curves = projectdoc.get(d, projectdoc.get(d, pin, "surface"), "offsets")
+    if projectdoc.isList(d, curves) { for j in 0..projectdoc.count(d, curves) { shifts[j] = projectdocpose.at(d, projectdoc.item(d, curves, j), clock) } }
+    result = floats(8)
+    for j in 0..8 { result[j] = projectdocfx.single(points[j] + shifts[j]) }
+    if winding(points) * winding(result) <= 0 {
+        named = text(shown)
+        if phase != 0.0 { named = projectdocnum.write(frame) }
+        return failure(projectdoc.invalid("pin.surface", "invalid corrected quad at track frame " + named))
+    }
+    e = vector()
+    projectdoc.add(mut d, mut e, "corners", pairs(mut d, result))
+    projectdoc.add(mut d, mut e, "offsets", pairs(mut d, shifts))
+    projectdoc.add(mut d, mut e, "held", projectdoc.flag(held))
+    projectdoc.add(mut d, mut e, "confidence", trust)
+    return success(projectdoc.made(mut d, e))
+}
+
+// The answer to projectdocpose.Need.Surface: the rectangle of {pin, frame}.
+fn surface(mut d: vector, v: u64, field: string) -> Result<u64> {
+    pin = projectdoc.get(d, v, "pin")
+    track = read(mut d, projectdoc.getText(d, pin, "path"))?
+    return sample(mut d, pin, track, projectdoc.getNumber(d, v, "frame", 0.0))
+}
