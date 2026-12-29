@@ -1,6 +1,6 @@
 # stage
 
-The 2D stage, its camera and lens, the screen kit, compositions and the CPU tracker. Run `VELASHOT_TEST_JOBS=2 ./velashot test stage stagepaint stagetrunk stagesketch stageperformer stageparticle stagepuppet stagerich stagerise stagegrade stagespecs stagecamera stagelens stagelayout stagelint kit kitaudio kitchart kitnote kittoken kitcode comp track2d`, which takes about a minute. `stagespecs` holds tests of upstream that belong to no package of their own. The test of `kit` also covers `kitcursor`, `kitmac`, `kitmenu` and `kitterm`. `stagelint` runs the film below and [release_day.vel](../../release_day.vel) through `--lint`.
+The 2D stage, its camera and lens, the screen kit, compositions and the CPU tracker. Run `VELASHOT_TEST_JOBS=2 ./velashot test stage stagepaint stagetrunk stagesketch stageperformer stageparticle stagepuppet stagerich stagerise stagegrade stagespecs stagecamera stagelens stagegroup stagelayout stagelint kit kitaudio kitchart kitnote kittoken kitcode comp track2d`, which takes about a minute. `stagespecs` holds tests of upstream that belong to no package of their own. The test of `kit` also covers `kitcursor`, `kitmac`, `kitmenu` and `kitterm`. `stagelint` runs the film below and [release_day.vel](../../release_day.vel) through `--lint`.
 
 A titled card with a shadow, a picture, a line that rises into place and a camera move:
 
@@ -69,6 +69,7 @@ All paths are under `src/stage`.
 | frame.blood | done | Layers, mattes, effects, adjustments, tags, subjects and limits are in `stage`. `set_cinema_grade` is `stagegrade` |
 | draw.blood | done | In `stage` |
 | eval.blood, eval_tests.blood | done | `stage.show`, `base` and `top`. One pass at a time is `stage.showPart`. The count of allocations has no counterpart. The numbers are checked on pixels |
+| layer/transform.blood | done | Poses, looks and maps are `layer`, a layer of a frame is `stage.layerBegin`, and groups are `stage.groupBegin` and `groupWhole`, with the rules of project/host/project_group.blood. The packed blocks for the graphics chip have no counterpart |
 | overlay.blood | done | Callouts and the vignette |
 | bleed.blood | done | |
 | glide.blood | done | Text stands at its exact place, so the cache of 24 probes is not needed. See Differences |
@@ -140,6 +141,7 @@ line, curve, arc(mut s, ..., pen, ink)   triangle, quad, polygon   path(mut s, p
 
 image(mut s, slot, r, alpha)   drawing(mut s, slot, r, alpha)   movie(mut s, slot, ns, r, alpha)   tint(mut s, ink)
 layerBegin(mut s, pose, look)   layerMapped(mut s, affine, look)   layerShaped(mut s, pose, basis, look)   layerEnd(mut s)
+groupBegin(mut s, pose)   groupMapped(mut s, affine)   groupWhole(mut s, pose, look)   groupClip(mut s, r, radius)   groupEnd(mut s)
 matteSave(mut s, name)   matteUse(mut s, name, luma, invert)
 filter(mut s, fx)   filterMixed(mut s, fx, mix)   adjust(mut s, stack, opacity)   tables(mut s, slot)   grids(mut s, slot)
 surface, causticBar, causticDrop, beam, hatch, inkWater
@@ -163,6 +165,30 @@ look = gradelook.appleDark()
 stagegrade.set(mut s, look)                                      // in the painter, before stage.show
 fn finish(rig: u64[], mut c: u64[]) { stagegrade.display(film.jobs(), mut c) }     // develop for linear light
 ```
+
+#### Groups of layers
+
+A group gives everything until its `groupEnd` one more pose, on top of the poses of its layers. Groups nest up to 64 deep. The film draws no plate for that:
+
+```vela
+stage.groupWhole(mut s, layer.turned(layer.about(480.0, 270.0), -6.0 * (1.0 - u)), layer.faded(layer.plain(), u))
+stage.groupClip(mut s, stage.rect(180.0, 90.0, 600.0, 360.0), 24.0)
+stage.card(mut s, stage.rect(220.0, 130.0, 300.0, 180.0), 18.0, white, 0.3)
+stage.groupBegin(mut s, layer.scaled(layer.about(560.0, 280.0), 0.8 + 0.2 * u))
+stage.layerBegin(mut s, layer.moved(layer.rest(), 0.0, 40.0 * (1.0 - u)), layer.plain())
+stage.card(mut s, stage.rect(430.0, 210.0, 260.0, 150.0), 18.0, blue, 0.3)
+stage.layerEnd(mut s)
+stage.groupEnd(mut s)
+stage.groupEnd(mut s)
+```
+
+- `groupBegin` moves, scales and turns. Each layer goes to the frame once, through the product of all maps, so it stays as sharp as a layer outside a group.
+- `groupWhole` also fades, blurs and blends its layers as one object. Without it, two cards that overlap show through each other during a fade. A blend mode of a layer inside meets only what is in the group.
+- `groupClip` cuts the group at a rounded rect that moves with it. A group has one cut, and groups in each other cut together.
+- Things in no layer are fine in a group. They get layers of their own, which count towards the 64 of a frame.
+- A `matteSave` and its `matteUse` belong in the same `groupWhole`. `stage.adjust` belongs outside of one.
+- A clip from `clipTo` that is set before a group turns with what it cuts, as in a layer. `groupClip` on a group around it stays.
+- `--lint` and `--dump-layout` know the poses and the opacity of groups, and not their cuts.
 
 ### Around the stage
 
@@ -216,7 +242,7 @@ fixed(pt)   fill()   hug()   share(n) -> Length
 size(mut v, w, h)   atLeast(mut v, w, h)   atMost(mut v, w, h)   pad(mut v, x, y)   insets(mut v, left, top, right, bottom)
 align(mut v, Align)   justify(mut v, Justify)   rightToLeft(mut v)   leftToRight(mut v)
 panel, rounded(mut v, radius, ink)   pill(mut v, ink)   border(mut v, width, ink)   shadow(mut v, blur, dy, alpha)
-clip(mut v)   fade(mut v, opacity)   name(mut v, key)
+clip(mut v)   fade(mut v, opacity)   pose(mut v, scale, degrees, x, y)   name(mut v, key)
 trim(mut v)   leading(mut v, pitch, whole)   rise(mut v, u, lift)
 
 show(mut v, mut s, r)   place(mut v, r)   draw(v, mut s)
@@ -228,6 +254,7 @@ where(v, key) -> Rect   last(v)   find(v, key)   rectOf(v, at)   measure(words, 
 - A `fill` shares what `fixed` and `hug` leave, within `atLeast` and `atMost`. Where room is short, short texts of a row keep their width and the long ones share the rest and wrap.
 - To draw something of your own in a layout, leave a `room` with a `name`, and paint into `where(v, key)` after `show`.
 - `rows` picks the rows of a long list that a frame has to declare, and the header that stays at the top.
+- `pose` shows a box and all it holds larger or turned, while the layout stays. That makes it a group of the stage.
 - A box that cuts its children needs `rounded`, because a cut has circular corners.
 
 Left out, because a film has no use for them: text fields, focus, hover and press, springs between two layouts, terminal cells, accessibility, and the caches that keep a layout from one frame to the next.
@@ -312,7 +339,8 @@ pyramid   point   points   detector   detect   estimate   mask, polygon, key, co
 - **Text** stands at its exact place unless `stage.loosen` pulls it to whole pixels, as the camera does at rest. Letters are set one at a time without ligatures. Widths are within 0.0007 em per letter of the system's. ROUNDED is up to 0.80 pixels off, and SERIF up to 0.46.
 - **Edges.** Straight sides cover pixels by area, and SVG and animated text are filled exactly. There is no tolerance and no budget of triangles for them. Shadows are within 0.0006 of the exact Gaussian.
 - **Clips** cut by every clip around them, including the round corners of the outer ones.
-- **Layers.** Upstream flattens a layer to a texture as large as the frame, so what stands outside is lost. Here it slides in whole. A layer with effects or a puppet is still cut at the frame. Layers do not nest, as upstream.
+- **Layers.** Upstream flattens a layer to a texture as large as the frame, so what stands outside is lost. Here it slides in whole. A layer with effects or a puppet is still cut at the frame. Layers do not nest, as upstream, but groups of them do.
+- **Groups.** Upstream has them in project files only, draws an isolated group on a canvas as large as the frame and maps that once more. Here its layers go through the whole chain at once, which is sharper, and stand where upstream puts them. Upstream refuses an isolated group in another one and has no cut for a group.
 - **Sketches** share the 4,096 strokes of a frame. The 384 of one upstream sketch are dropped.
 - **stage.adjust** takes no color to clear with.
 - **Puppets.** Folds are judged by relative area, with 1e-7 as the limit.
@@ -335,6 +363,7 @@ Milliseconds for one 1920 by 1080 frame on one thread of an M4 Pro that was also
 | The card above, with its camera move | 18 |
 | Desktop with a window, menu, terminal, dialog and pointer | 41 |
 | Card between two blurred parallax layers, 4 and 14 points | 218 |
+| Two turned cards with shadows, as layers, in a `groupBegin`, in a faded `groupWhole` with a cut | 41, 41, 48 |
 | Lens without blur, on 1, 4 and 10 processes | 160, 64, 47 |
 | Lens with a blur of 9 pixels over most of the frame, the same | 1,370, 400, 230 |
 | Lens with a blur of 40 pixels, the same | 1,230, 370, 190 |
