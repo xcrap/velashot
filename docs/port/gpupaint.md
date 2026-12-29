@@ -4,11 +4,27 @@ The part "paint" of [gpu2d.md](gpu2d.md). The section below is for whoever goes 
 
 ## State
 
-Last changed on 29 December 2026, when the work moved to another place.
+### Changes awaiting a Mac run
 
-**In short:** `gpucanvas`, the foundation for the other three parts, is written and tested on the branch `wip/paint`. It is not on `main` yet. Nothing of the shutter, the shapes, the text or the bytes of a frame uses it so far, so no film is faster yet.
+The draft builds on `wip/paint`. The older test results below cover that branch alone.
 
-### Done, on the branch wip/paint
+- With `--gpu`, ordinary stills and movies run inside a guard from the first shutter sample through the finish. The cutoff of 16,384 pixels is provisional. For separate negatives, preview steps and sessions, the guard covers the exposure. It settles before saving the negative or changing the preview cache.
+- `gpupaint.gatherAt` adds the samples in order. It saves each count of invalid channels to buffer 69 and reads them all after the last sample. A nested shutter uses its own immediate counts. The finish sees a plate over black and keeps its alpha. The look mark in word 7 stays on the CPU.
+- A movie worker keeps the raw pixels in buffer 64 and compares the eight header words separately. A change to the look alone must run the finish again. `gpuframe` uses 65 for the curve from `native/frame.c` and 66 for the bytes of any of the six encoder layouts. Only those bytes and small counters need to come back for a movie.
+- A guard ends after the queue finishes. If the frame is lost, the worker invalidates the held picture, restores the dropped count, forgets cached light and draws the frame again on the CPU before sending or saving it. Nested painting cannot reset a failed guard.
+- `solve.py` now handles loops that advance a word index by a fixed integer such as 3, 4 or 8.
+
+### Drawing and stage painting
+
+The CPU still finds edges, shapes glyphs and computes coverage for paths. `canvas.fill`, `draw`, `font` and `stagepaint` can pass runs of covered pixels to `gpucanvas.ink`. An unguarded caller or a canvas without its own pages keeps the original CPU loops.
+
+`native/mac/paint.h` indexes up to 32,768 runs in groups of 32 consecutive pixels. Each group gets its own list in painting order. The `paintSpans` kernel assigns one thread per pixel and applies the runs in that order. Changing canvas, bringing pixels to the CPU, using another kernel or filling the list ends a batch. Clearing or freeing the canvas discards pending ink. Alpha and the fraction of light kept are separate so a clip can reduce all four channels.
+
+For larger rectangles `gpustage` runs the translated rows of gradients, glows, text coverage and window compositing. Buffers 67 and 68 hold a clip and an optional table. The other paths include CPU work such as filtering source images and sampling warped windows. `spriteOverlay` blends the rendered sprite layer into the same shared canvas in a guarded frame.
+
+Run `gpucanvas`, `gpupaint`, `gpuink`, `gpusprite`, `gpulook`, `film`, `filmfinish` and `host` first. Check for both `skipped` and `not checked` in the output. Run the full staged check and compare the two GPU frames as described in HANDOFF.md. Measure both stills and movies before reporting speed.
+
+### Earlier work on wip/paint
 
 The branch builds. These tests pass there: `gpucanvas` (new), `gpuwide`, `gpusprite`, `gpuliquid`, `gpuliquidcalm`, `gpusurface`, `gpuburst`, `gpufire`, `gpuflare`, `gpusteam`, `gpuriver`, `gpu`, `canvas`, `draw`, `font`, `layer`, `effect`, `stagepaint`, `film` and `filmfinish`. The whole suite has not run there.
 
@@ -27,7 +43,7 @@ The branch builds. These tests pass there: `gpucanvas` (new), `gpuwide`, `gpuspr
 
 All `solve_*.metal` have another checksum in their first lines. Run `python3 native/mac/shaders/solve.py` after a merge instead of merging them. The branch has older versions of `packages/grade` and the look files than `main`: take those from `main`.
 
-### Half done, on the branch wip/paint
+### Limits of wip/paint before this draft
 
 - `gather` runs in the test only. `canvas.gather` does not call it yet.
 - `differ`, `undress` and `dress` compile, but nothing has run them.
@@ -68,14 +84,9 @@ The questions that a design like this has to answer:
 
 ### Next steps
 
-1. Merge the branch, run the whole suite, and tell the parts look, effect and stamp that `gpucanvas` is there. They copy whole canvases until then.
-2. `solve.py`: a number that goes up by a constant at the end of a pass (`i = i + 4`) should follow from the index like `n = n + 1`. In `head` the test `v[3][:2] != ('num', '1')` has to go. The part effect needs it.
-3. The shutter in `film.develop`: `canvas.erase` and `canvas.gather` with the count of dropped channels. Then `film.polish`, and `host.same` in `film.produce`, which would bring every picture home. Then `hostCanvasGuard` around a frame, and drawing it again on the CPU.
-4. The bytes of a frame: `native/frame.c` as a kernel, with its table of the curve, so that only the finished bytes come back.
-5. Shapes and text. `draw.enclose` and `font.fill` give runs: a row, a first and a last pixel, a coverage. The plan is to collect them for each canvas and to paint them in one render pass, whose shader reads the pixel under it, so that the order stays. `bring` ends the list. `gpu_sprite.m` has such a shader.
-6. How many processes a movie gets with `--gpu`. `film.crew` says 4 today. Measure.
-7. Plates from `array()` in `layer.vel`, `stage.vel` and `film.blank` should come from `canvas.plate`.
-8. `hostSprites` could paint straight onto a twin.
+1. Run the Mac checks and timings above. Verify replay during the finish and a held picture with a different look.
+2. Measure the cost of making runs, packing them and waiting for the GPU at the end of the shutter. Include short text, many overlapping panels, repeated clears and a CPU read in the middle.
+3. Compare one, two, four, six and ten processes for a 2D movie. The default in `film.crew` is still four.
 
 ### Learned
 

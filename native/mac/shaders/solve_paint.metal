@@ -1,6 +1,6 @@
 // Made by solve.py from solve_core.metal, solve_paint_core.metal and the
 // packages below. Do not edit: change those and run it again.
-// from 13a6c3978ce75f2ae74926270b1d525899acd8c5: fluid num solve vec
+// from bb8b5656619cad1e4e054757c849448eeffa8e78: fluid num solve stagepaint vec
 // What every solver on the GPU shares: numbers, vectors, sums over all cells and
 // prefix sums. solve.py puts the kernels that it makes from the packages behind it.
 #include <metal_stdlib>
@@ -337,7 +337,430 @@ static void solve_mgBottom(device uint *a, uint at, uint size, uint nx, uint ny,
         }
 }
 
-// Drawing: the canvas, the shutter, shapes, text and the bytes of a frame. For packages/gpupaint and packages/gpudraw.
+static float stagepaint_edgeDistance(float x, float y, float halfW, float halfH, float r) {
+    float qx = num_abs(x) - halfW + r;
+    float qy = num_abs(y) - halfH + r;
+    float ox = num_max(qx, 0.0f);
+    float oy = num_max(qy, 0.0f);
+    return sqrt(ox * ox + oy * oy) + num_min(num_max(qx, qy), 0.0f) - r;
+}
+
+template <typename C_>
+static float stagepaint_coverAll(C_ c, float x, float y) {
+    float a = 1.0f;
+    float left = x;
+    float over = y;
+    float right = x + 1.0f;
+    float under = y + 1.0f;
+    float px = x + 0.5f;
+    float py = y + 0.5f;
+    for (uint k = 0u, k_end = c[0u]; k < k_end; k++) {
+        uint at = 1u;
+        if (k > 0u) {
+            at = 2u + k * 5u;
+        }
+        float x0 = real_of(c[at]);
+        float y0 = real_of(c[at + 1u]);
+        float x1 = real_of(c[at + 2u]);
+        float y1 = real_of(c[at + 3u]);
+        if (x >= x1 || y >= y1 || x + 1.0f <= x0 || y + 1.0f <= y0) {
+            return 0.0f;
+        }
+        float r = real_of(c[at + 4u]);
+        if ((r > 0.01f && (px < x0 + r || px > x1 - r)) && (py < y0 + r || py > y1 - r)) {
+            float dx = num_max(x0 + r - px, px - x1 + r);
+            float dy = num_max(y0 + r - py, py - y1 + r);
+            a = num_min(a, num_clamp(0.5f - sqrt(dx * dx + dy * dy) + r, 0.0f, 1.0f));
+        } else {
+            left = num_max(left, x0);
+            over = num_max(over, y0);
+            right = num_min(right, x1);
+            under = num_min(under, y1);
+        }
+    }
+    if (left >= right || over >= under) {
+        return 0.0f;
+    }
+    a = a * (right - left) * (under - over);
+    if (c[0u] == 0u) {
+        return a;
+    }
+    float f = real_of(c[6u]);
+    if (f > 0.0f) {
+        a = a * num_clamp(num_min(py - real_of(c[2u]), real_of(c[4u]) - py) / f, 0.0f, 1.0f);
+    }
+    return a;
+}
+
+template <typename C_>
+far_call static float stagepaint_cover(C_ c, float x, float y) {
+    if (c[0u] != 1u) {
+        return stagepaint_coverAll(c, x, y);
+    }
+    float x0 = real_of(c[1u]);
+    float y0 = real_of(c[2u]);
+    float x1 = real_of(c[3u]);
+    float y1 = real_of(c[4u]);
+    if (x >= x1 || y >= y1 || x + 1.0f <= x0 || y + 1.0f <= y0) {
+        return 0.0f;
+    }
+    float r = real_of(c[5u]);
+    float a = 1.0f;
+    float px = x + 0.5f;
+    float py = y + 0.5f;
+    if ((r > 0.01f && (px < x0 + r || px > x1 - r)) && (py < y0 + r || py > y1 - r)) {
+        float dx = num_max(x0 + r - px, px - x1 + r);
+        float dy = num_max(y0 + r - py, py - y1 + r);
+        a = num_clamp(0.5f - sqrt(dx * dx + dy * dy) + r, 0.0f, 1.0f);
+    } else {
+        a = (num_min(x + 1.0f, x1) - num_max(x, x0)) * (num_min(y + 1.0f, y1) - num_max(y, y0));
+    }
+    float f = real_of(c[6u]);
+    if (f > 0.0f) {
+        a = a * num_clamp(num_min(py - y0, y1 - py) / f, 0.0f, 1.0f);
+    }
+    return a;
+}
+
+template <typename C_>
+static void stagepaint_layPixels(C_ c, uint from, uint to, float r, float g, float b, float a) {
+    if (from >= to) {
+        return;
+    }
+    uint step = 3u;
+    if (c[4u] == 4u) {
+        step = 4u;
+    }
+    uint d = 8u + from * step;
+    uint end = 8u + to * step;
+    if (a >= 1.0f) {
+        uint rb = word_of(r);
+        uint gb = word_of(g);
+        uint bb = word_of(b);
+        while (d < end) {
+            c[d] = rb;
+            c[d + 1u] = gb;
+            c[d + 2u] = bb;
+            if (step == 4u) {
+                c[d + 3u] = word_of(1.0f);
+            }
+            d = d + step;
+        }
+        return;
+    }
+    if (((!(a > 0.0f) && (r == 0.0f)) && (g == 0.0f)) && (b == 0.0f)) {
+        return;
+    }
+    float keep = 1.0f - a;
+    while (d < end) {
+        c[d] = word_of(real_of(c[d]) * keep + r);
+        c[d + 1u] = word_of(real_of(c[d + 1u]) * keep + g);
+        c[d + 2u] = word_of(real_of(c[d + 2u]) * keep + b);
+        if (step == 4u) {
+            c[d + 3u] = word_of(real_of(c[d + 3u]) * keep + a);
+        }
+        d = d + step;
+    }
+}
+
+template <typename C_, typename CLIP_>
+static void stagepaint_k_stageGradient(C_ c, CLIP_ clip, uint how, uint wide, uint left, uint y, bool upright, float x0, float y0, float w, float h, float r, float bw, float rim, float scale, float r0, float g0, float b0, float a0, float r1, float g1, float b1, float a1, uint index_) {
+    float row = float(y);
+    float tall = num_min(row + 1.0f, y0 + h) - num_max(row, y0);
+    uint at_ = index_;
+    uint i = (left) + (at_);
+    float x = float(i);
+    float u = 0.0f;
+    if (upright) {
+        u = num_clamp((row + 0.5f - y0) / num_max(h, scale), 0.0f, 1.0f);
+    } else {
+        u = num_clamp((x + 0.5f - x0) / num_max(w, scale), 0.0f, 1.0f);
+    }
+    float full = (num_min(x + 1.0f, x0 + w) - num_max(x, x0)) * tall;
+    float ring = 0.0f;
+    if (r > 0.01f || bw > 0.0f) {
+        float d = stagepaint_edgeDistance(x + 0.5f - x0 - w * 0.5f, row + 0.5f - y0 - h * 0.5f, w * 0.5f, h * 0.5f, r);
+        if (r > 0.01f) {
+            full = num_clamp(0.5f - d, 0.0f, 1.0f);
+        }
+        if (bw > 0.0f && rim > 0.001f) {
+            ring = num_clamp(rim * (full - num_clamp(0.5f - d - bw, 0.0f, 1.0f)), 0.0f, 1.0f);
+        }
+    }
+    float k = 1.0f;
+    if (how == 1u) {
+        k = stagepaint_cover(clip, x, row);
+    }
+    float hold = num_max(full - ring, 0.0f) * k;
+    ring = ring * k;
+    uint at1 = y * wide + i;
+    stagepaint_layPixels(c, at1, at1 + 1u, ring + (r0 + (r1 - r0) * u) * hold, ring + (g0 + (g1 - g0) * u) * hold, ring + (b0 + (b1 - b0) * u) * hold, ring + (a0 + (a1 - a0) * u) * hold);
+}
+
+template <typename C_, typename CLIP_, typename TABLE_>
+static void stagepaint_k_stageGlow(C_ c, CLIP_ clip, TABLE_ table, uint how, uint wide, uint left, uint y, float cx, float cy, float halfW, float halfH, float r, float g, float b, float a, uint index_) {
+    float uy = (float(y) + 0.5f - cy) / halfH;
+    uint at_ = index_;
+    uint i = (left) + (at_);
+    float ux = (float(i) + 0.5f - cx) / halfW;
+    float d2 = ux * ux + uy * uy;
+    if (d2 < 1.0f) {
+        float p = d2 * 1024.0f;
+        uint j = uint(p);
+        float f = real_of(table[j]) + (real_of(table[j + 1u]) - real_of(table[j])) * (p - float(j));
+        if (how == 1u) {
+            f = f * stagepaint_cover(clip, float(i), float(y));
+        }
+        if (a * f > 0.0005f) {
+            stagepaint_layPixels(c, y * wide + i, y * wide + i + 1u, r * f, g * f, b * f, a * f);
+        }
+    }
+}
+
+template <typename C_, typename CLIP_, typename W_, typename T_>
+static void stagepaint_k_stagePour(C_ c, CLIP_ clip, W_ w, T_ t, uint how, uint x, uint y, uint j, uint step, float r, float g, float b, float alpha, uint index_) {
+    uint at_ = index_;
+    uint i = at_;
+    uint from = 8u + (j * w[0u] + i) * 4u + 3u;
+    uint o = 8u + ((y + j) * c[0u] + x + i) * step;
+    if (w[from] != 0u) {
+        float p = num_min(real_of(w[from]), 1.0f) * 64.0f;
+        uint q = uint(p);
+        float a = real_of(t[q]);
+        a = (a + (real_of(t[q + 1u]) - a) * (p - float(q))) * alpha;
+        if (how == 1u) {
+            a = a * stagepaint_cover(clip, float(x + i), float(y + j));
+        }
+        float keep = 1.0f - a;
+        c[o] = word_of(real_of(c[o]) * keep + r * a);
+        c[o + 1u] = word_of(real_of(c[o + 1u]) * keep + g * a);
+        c[o + 2u] = word_of(real_of(c[o + 2u]) * keep + b * a);
+        if (step == 4u) {
+            c[o + 3u] = word_of(real_of(c[o + 3u]) * keep + a);
+        }
+    }
+}
+
+template <typename C_, typename CLIP_, typename W_>
+static void stagepaint_k_stageOver(C_ c, CLIP_ clip, W_ w, uint how, uint x, uint y, uint j, uint step, float alpha, uint index_) {
+    uint at_ = index_;
+    uint i = at_;
+    uint from = 8u + (j * w[0u] + i) * 4u;
+    uint o = 8u + ((y + j) * c[0u] + x + i) * step;
+    if (w[from + 3u] != 0u) {
+        float k = alpha;
+        if (how == 1u) {
+            k = k * stagepaint_cover(clip, float(x + i), float(y + j));
+        }
+        float a = real_of(w[from + 3u]) * k;
+        float keep = 1.0f - a;
+        c[o] = word_of(real_of(c[o]) * keep + real_of(w[from]) * k);
+        c[o + 1u] = word_of(real_of(c[o + 1u]) * keep + real_of(w[from + 1u]) * k);
+        c[o + 2u] = word_of(real_of(c[o + 2u]) * keep + real_of(w[from + 2u]) * k);
+        if (step == 4u) {
+            c[o + 3u] = word_of(real_of(c[o + 3u]) * keep + a);
+        }
+    }
+}
+
+// Drawing: the canvas, the shutter, shapes, text and the bytes of a frame. For packages/gpupaint.
+// Canvases come with their header, so pixels begin at word 8, which is the third float4.
+
+static bool4 paint_wild(uint4 bits) { return (bits & 0x7F800000u) == 0x7F800000u; }
+
+// ---- The shutter, for canvas.gather and film.polish ----
+
+// Four channels of sum += c * weight. One that is infinite or not a number adds nothing and
+// counts in the register `place`.
+// @kernel gather: sum=buffer c=buffer words=whole weight=real place=whole
+static void paint_gather(device uint *sum, device uint *c, device uint *held_, uint words, float weight, uint place, uint index_) {
+    uint at = 8 + index_ * 4;
+    uint4 bits = ((device uint4 *)c)[2 + index_];
+    bool4 real = uint4(at, at + 1, at + 2, at + 3) < words, drop = paint_wild(bits);
+    device float4 &to = ((device float4 *)sum)[2 + index_];
+    to += select(as_type<float4>(bits), float4(0.f), drop || !real) * weight;
+    if (any(drop && real)) atomic_fetch_add_explicit((device atomic_uint *)(held_ + place), popcount(uint(dot(float4(drop && real), float4(1.f, 2.f, 4.f, 8.f)))), memory_order_relaxed);
+}
+
+// The register becomes 1 when two canvases differ in four channels, as numbers with their bits.
+// @kernel differ: a=buffer b=buffer words=whole place=whole
+static void paint_differ(device uint *a, device uint *b, device uint *held_, uint words, uint place, uint index_) {
+    uint at = 8 + index_ * 4;
+    bool4 real = uint4(at, at + 1, at + 2, at + 3) < words;
+    if (any((((device uint4 *)a)[2 + index_] != ((device uint4 *)b)[2 + index_]) && real)) atomic_store_explicit((device atomic_uint *)(held_ + place), 1u, memory_order_relaxed);
+}
+
+// The colors of a plate for the finish of a film, and back.
+// @kernel undress: plate=buffer c=buffer
+static void paint_undress(device uint *plate, device uint *c, uint index_) { ((device packed_uint3 *)(c + 8))[index_] = ((device uint4 *)plate)[2 + index_].xyz; }
+// @kernel dress: plate=buffer c=buffer
+static void paint_dress(device uint *plate, device uint *c, uint index_) { *(device packed_uint3 *)((device uint4 *)plate + 2 + index_) = ((device packed_uint3 *)(c + 8))[index_]; }
+
+// ---- Movie bytes. native/frame.c and Bloodshot's src/mac/shaders/canvas_film.metal.inc ----
+// table is the CPU's sRGB curve sampled at squared distances. The layout numbers
+// follow encode.Layout. Write the final bytes directly, including a partial last word.
+static float paint_coded(device float *table, float x) {
+    if (!(x > 0.f)) return 0.f;
+    if (x >= 1.f) return 1.f;
+    if (x <= 0.0031308f) return x * 12.92f;
+    float u = sqrt(x) * 4096.f;
+    uint i = uint(u);
+    return table[i] + (table[i + 1] - table[i]) * (u - float(i));
+}
+
+static uint paint_pcg(uint v) {
+    uint s = v * 747796405u + 2891336453u;
+    uint w = ((s >> ((s >> 28) + 4)) ^ s) * 277803737u;
+    return (w >> 22) ^ w;
+}
+
+static float paint_noise(uint x, uint y, uint channel, uint plain) {
+    if (plain) return 0.5f;
+    return float(paint_pcg(paint_pcg(paint_pcg(x) + y) + channel) >> 8) * (1.f / 16777216.f);
+}
+
+struct PaintYcc { float y, b, r; };
+
+static PaintYcc paint_ycc(float r, float g, float b) {
+    float y = 0.2126f * r + 0.7152f * g + 0.0722f * b;
+    return PaintYcc{y, (b - y) * (1.f / 1.8556f), (r - y) * (1.f / 1.5748f)};
+}
+
+// RGB16, AYUV16, BGRA8 and RGBA16. Only the two alpha layouts want straight color.
+// @kernel filmPixels: c=floats table=floats out=buffer width=whole channels=whole kind=whole plain=whole
+static void paint_pixels(device float *c, device float *table, device uint *out, uint width, uint channels, uint kind, uint plain, uint index_) {
+    device float *p = c + 8 + index_ * channels;
+    float alpha = channels == 4 ? clamp(p[3], 0.f, 1.f) : 1.f;
+    float k = (kind != 3 && kind != 5) || alpha == 1.f ? 1.f : alpha * 65535.f >= 0.5f ? 1.f / alpha : 0.f;
+    float rgb[3];
+    for (uint j = 0; j < 3; j++) rgb[j] = paint_coded(table, p[j] * k);
+    if (kind == 4) {
+        float n = paint_noise(index_ % width, index_ / width, 0, plain);
+        uint pixel = 0xff000000u;
+        for (uint j = 0; j < 3; j++) {
+            float v = rgb[j] * 255.f, nearest = round(v);
+            uint code = uint(abs(v - nearest) < 0.0625f ? nearest : floor(v + n));
+            pixel |= code << (16 - 8 * j);
+        }
+        out[index_] = pixel;
+    } else {
+        device ushort *to = (device ushort *)out + index_ * (kind == 0 ? 3 : 4);
+        if (kind == 3) {
+            PaintYcc v = paint_ycc(rgb[0], rgb[1], rgb[2]);
+            to[0] = ushort(alpha * 65535.f + 0.5f);
+            to[1] = ushort((16.f + 219.f * v.y) * 256.f + 0.5f);
+            to[2] = ushort((128.f + 224.f * v.b) * 256.f + 0.5f);
+            to[3] = ushort((128.f + 224.f * v.r) * 256.f + 0.5f);
+        } else {
+            for (uint j = 0; j < 3; j++) to[j] = ushort(rgb[j] * 65535.f + 0.5f);
+            if (kind == 5) to[3] = ushort(alpha * 65535.f + 0.5f);
+        }
+    }
+}
+
+static PaintYcc paint_sample(device float *p, device float *table) {
+    return paint_ycc(paint_coded(table, p[0]), paint_coded(table, p[1]), paint_coded(table, p[2]));
+}
+
+static void paint_store(device uint *out, uint at, float value, bool deep) {
+    if (deep) ((device ushort *)out)[at] = ushort(uint(value) << 6);
+    else ((device uchar *)out)[at] = uchar(value);
+}
+
+// One thread owns a 2 by 2 block, with chroma centered on the left column.
+// @kernel film420: c=floats table=floats out=buffer width=whole height=whole channels=whole kind=whole plain=whole
+static void paint_420(device float *c, device float *table, device uint *out, uint width, uint height, uint channels, uint kind, uint plain, uint index_) {
+    uint x = (index_ * 2) % width, y = (index_ * 2 / width) * 2;
+    bool deep = kind == 2;
+    float scale = deep ? 4.f : 1.f;
+    float cb = 0.f, cr = 0.f;
+    for (uint j = 0; j < 2; j++) {
+        uint at = (y + j) * width + x;
+        PaintYcc side = paint_sample(c + 8 + (x ? at - 1 : at) * channels, table);
+        cb += 0.125f * side.b;
+        cr += 0.125f * side.r;
+        for (uint i = 0; i < 2; i++) {
+            PaintYcc v = paint_sample(c + 8 + (at + i) * channels, table);
+            float k = i ? 0.125f : 0.25f;
+            cb += k * v.b;
+            cr += k * v.r;
+            float code = floor((16.f + 219.f * v.y) * scale + paint_noise(x + i, y + j, 0, plain));
+            paint_store(out, at + i, min(code, 235.f * scale), deep);
+        }
+    }
+    uint at = width * height + index_ * 2;
+    float b = floor((128.f + 224.f * cb) * scale + paint_noise(x, y, 1, plain));
+    float r = floor((128.f + 224.f * cr) * scale + paint_noise(x, y, 2, plain));
+    paint_store(out, at, clamp(b, 16.f * scale, 240.f * scale), deep);
+    paint_store(out, at + 1, clamp(r, 16.f * scale, 240.f * scale), deep);
+}
+
+// ---- Ordered fills, shapes, glyphs and stage ink. See native/mac/paint.h. ----
+// No two threads write the same pixel. Only one thread needs its original
+// value, even if a dozen glyphs or translucent panels overlap there.
+struct PaintRun {
+    uint first, stop;
+    float r, g, b, a, keep;
+};
+
+static void paint_pixel(device float *c, device const uint *list, uint base, uint pixels, uint channels, uint tiles, uint index_) {
+    uint i = base + index_;
+    if (i >= pixels) return;
+    uint tile = index_ / 32;
+    uint from = list[tile], to = list[tile + 1];
+    if (from == to) return;
+    device const PaintRun *runs = (device const PaintRun *)(list + list[tiles]);
+    device float *p = c + 8 + i * channels;
+    float r = p[0], g = p[1], b = p[2], a = channels == 4 ? p[3] : 0.f;
+    for (uint j = from; j < to; j++) {
+        PaintRun ink = runs[list[j]];
+        if (i < ink.first || i >= ink.stop) continue;
+        if (ink.keep == 0.f) {
+            r = ink.r;
+            g = ink.g;
+            b = ink.b;
+            a = ink.a;
+        } else {
+            r = r * ink.keep + ink.r;
+            g = g * ink.keep + ink.g;
+            b = b * ink.keep + ink.b;
+            a = a * ink.keep + ink.a;
+        }
+    }
+    p[0] = r;
+    p[1] = g;
+    p[2] = b;
+    if (channels == 4) p[3] = a;
+}
+
+kernel void paintSpans(device float *c [[buffer(0)]], device const uint *list [[buffer(1)]],
+                       constant uint *args [[buffer(2)]], uint index_ [[thread_position_in_grid]]) {
+    paint_pixel(c, list, args[0], args[1], args[2], args[3], index_);
+}
+
+// kernel stageGradient: c=buffer clip=buffer how=whole wide=whole left=whole upright=flag x0=real y0=real w=real h=real r=real bw=real rim=real scale=real r0=real g0=real b0=real a0=real r1=real g1=real b1=real a1=real first=whole per=whole size=whole base=whole
+kernel void stageGradient(device uint *buffer0 [[buffer(0)]], device uint *buffer1 [[buffer(1)]], constant uint *words_ [[buffer(29)]], device uint *held_ [[buffer(30)]], uint index_ [[thread_position_in_grid]], uint total_ [[threads_per_grid]]) {
+    if (words_[63] && held_[words_[63] - 1u]) return;
+    stagepaint_k_stageGradient(buffer0, buffer1, words_[0], words_[1], words_[2], (words_[20] + index_ / words_[21]), words_[3] != 0u, real_of(words_[4]), real_of(words_[5]), real_of(words_[6]), real_of(words_[7]), real_of(words_[8]), real_of(words_[9]), real_of(words_[10]), real_of(words_[11]), real_of(words_[12]), real_of(words_[13]), real_of(words_[14]), real_of(words_[15]), real_of(words_[16]), real_of(words_[17]), real_of(words_[18]), real_of(words_[19]), index_ % words_[21]);
+}
+
+// kernel stageGlow: c=buffer clip=buffer table=buffer how=whole wide=whole left=whole cx=real cy=real halfW=real halfH=real r=real g=real b=real a=real first=whole per=whole size=whole base=whole
+kernel void stageGlow(device uint *buffer0 [[buffer(0)]], device uint *buffer1 [[buffer(1)]], device uint *buffer2 [[buffer(2)]], constant uint *words_ [[buffer(29)]], device uint *held_ [[buffer(30)]], uint index_ [[thread_position_in_grid]], uint total_ [[threads_per_grid]]) {
+    if (words_[63] && held_[words_[63] - 1u]) return;
+    stagepaint_k_stageGlow(buffer0, buffer1, buffer2, words_[0], words_[1], words_[2], (words_[11] + index_ / words_[12]), real_of(words_[3]), real_of(words_[4]), real_of(words_[5]), real_of(words_[6]), real_of(words_[7]), real_of(words_[8]), real_of(words_[9]), real_of(words_[10]), index_ % words_[12]);
+}
+
+// kernel stagePour: c=buffer clip=buffer w=buffer t=buffer how=whole x=whole y=whole step=whole r=real g=real b=real alpha=real first=whole per=whole size=whole base=whole
+kernel void stagePour(device uint *buffer0 [[buffer(0)]], device uint *buffer1 [[buffer(1)]], device uint *buffer2 [[buffer(2)]], device uint *buffer3 [[buffer(3)]], constant uint *words_ [[buffer(29)]], device uint *held_ [[buffer(30)]], uint index_ [[thread_position_in_grid]], uint total_ [[threads_per_grid]]) {
+    if (words_[63] && held_[words_[63] - 1u]) return;
+    stagepaint_k_stagePour(buffer0, buffer1, buffer2, buffer3, words_[0], words_[1], words_[2], (words_[8] + index_ / words_[9]), words_[3], real_of(words_[4]), real_of(words_[5]), real_of(words_[6]), real_of(words_[7]), index_ % words_[9]);
+}
+
+// kernel stageOver: c=buffer clip=buffer w=buffer how=whole x=whole y=whole step=whole alpha=real first=whole per=whole size=whole base=whole
+kernel void stageOver(device uint *buffer0 [[buffer(0)]], device uint *buffer1 [[buffer(1)]], device uint *buffer2 [[buffer(2)]], constant uint *words_ [[buffer(29)]], device uint *held_ [[buffer(30)]], uint index_ [[thread_position_in_grid]], uint total_ [[threads_per_grid]]) {
+    if (words_[63] && held_[words_[63] - 1u]) return;
+    stagepaint_k_stageOver(buffer0, buffer1, buffer2, words_[0], words_[1], words_[2], (words_[5] + index_ / words_[6]), words_[3], real_of(words_[4]), index_ % words_[6]);
+}
 
 // kernel fill: to=buffer at=whole value=whole
 kernel void fill(device uint *buffer0 [[buffer(0)]], constant uint *words_ [[buffer(29)]], device uint *held_ [[buffer(30)]], uint index_ [[thread_position_in_grid]], uint total_ [[threads_per_grid]]) {
@@ -493,4 +916,40 @@ kernel void mgUp(device uint *buffer0 [[buffer(0)]], constant uint *words_ [[buf
 kernel void mgBottom(device uint *buffer0 [[buffer(0)]], constant uint *words_ [[buffer(29)]], device uint *held_ [[buffer(30)]], uint index_ [[thread_position_in_grid]], uint total_ [[threads_per_grid]]) {
     if (words_[63] && held_[words_[63] - 1u]) return;
     solve_mgBottom(buffer0, words_[0], words_[1], words_[2], words_[3], words_[4], words_[5]);
+}
+
+// kernel gather: sum=buffer c=buffer words=whole weight=real place=whole
+kernel void gather(device uint *buffer0 [[buffer(0)]], device uint *buffer1 [[buffer(1)]], constant uint *words_ [[buffer(29)]], device uint *held_ [[buffer(30)]], uint index_ [[thread_position_in_grid]], uint total_ [[threads_per_grid]]) {
+    if (words_[63] && held_[words_[63] - 1u]) return;
+    paint_gather(buffer0, buffer1, held_, words_[0], real_of(words_[1]), words_[2], index_);
+}
+
+// kernel differ: a=buffer b=buffer words=whole place=whole
+kernel void differ(device uint *buffer0 [[buffer(0)]], device uint *buffer1 [[buffer(1)]], constant uint *words_ [[buffer(29)]], device uint *held_ [[buffer(30)]], uint index_ [[thread_position_in_grid]], uint total_ [[threads_per_grid]]) {
+    if (words_[63] && held_[words_[63] - 1u]) return;
+    paint_differ(buffer0, buffer1, held_, words_[0], words_[1], index_);
+}
+
+// kernel undress: plate=buffer c=buffer
+kernel void undress(device uint *buffer0 [[buffer(0)]], device uint *buffer1 [[buffer(1)]], constant uint *words_ [[buffer(29)]], device uint *held_ [[buffer(30)]], uint index_ [[thread_position_in_grid]], uint total_ [[threads_per_grid]]) {
+    if (words_[63] && held_[words_[63] - 1u]) return;
+    paint_undress(buffer0, buffer1, index_);
+}
+
+// kernel dress: plate=buffer c=buffer
+kernel void dress(device uint *buffer0 [[buffer(0)]], device uint *buffer1 [[buffer(1)]], constant uint *words_ [[buffer(29)]], device uint *held_ [[buffer(30)]], uint index_ [[thread_position_in_grid]], uint total_ [[threads_per_grid]]) {
+    if (words_[63] && held_[words_[63] - 1u]) return;
+    paint_dress(buffer0, buffer1, index_);
+}
+
+// kernel filmPixels: c=buffer table=buffer out=buffer width=whole channels=whole kind=whole plain=whole
+kernel void filmPixels(device uint *buffer0 [[buffer(0)]], device uint *buffer1 [[buffer(1)]], device uint *buffer2 [[buffer(2)]], constant uint *words_ [[buffer(29)]], device uint *held_ [[buffer(30)]], uint index_ [[thread_position_in_grid]], uint total_ [[threads_per_grid]]) {
+    if (words_[63] && held_[words_[63] - 1u]) return;
+    paint_pixels((device float *)buffer0, (device float *)buffer1, buffer2, words_[0], words_[1], words_[2], words_[3], index_);
+}
+
+// kernel film420: c=buffer table=buffer out=buffer width=whole height=whole channels=whole kind=whole plain=whole
+kernel void film420(device uint *buffer0 [[buffer(0)]], device uint *buffer1 [[buffer(1)]], device uint *buffer2 [[buffer(2)]], constant uint *words_ [[buffer(29)]], device uint *held_ [[buffer(30)]], uint index_ [[thread_position_in_grid]], uint total_ [[threads_per_grid]]) {
+    if (words_[63] && held_[words_[63] - 1u]) return;
+    paint_420((device float *)buffer0, (device float *)buffer1, buffer2, words_[0], words_[1], words_[2], words_[3], words_[4], index_);
 }

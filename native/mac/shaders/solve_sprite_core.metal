@@ -65,3 +65,15 @@ fragment float4 spriteInk(SpriteBox in [[stage_in]], float4 under [[color(0)]], 
     float keep = 1.f - in.ink.w * f;
     return float4(under.rgb * keep + in.ink.rgb * f, under.w * keep);
 }
+
+// Composite only the scissored part of the render target. In ordinary mode
+// layer.w is transmittance. For additive light it is the sum of coverages.
+kernel void spriteOverlay(texture2d<float, access::read> layer [[texture(0)]], device float *c [[buffer(0)]],
+                          constant uint *args [[buffer(1)]], uint2 offset [[thread_position_in_grid]]) {
+    uint2 xy = offset + uint2(args[0], args[1]);
+    float4 ink = layer.read(xy);
+    float keep = args[4] ? 1.f : ink.w;
+    device float *p = c + 8 + (xy.y * args[2] + xy.x) * args[3];
+    for (uint i = 0; i < 3; i++) p[i] = p[i] * keep + ink[i];
+    if (args[3] == 4) p[3] = min(p[3] * keep + (args[4] ? ink.w : 1.f - ink.w), 1.f);
+}

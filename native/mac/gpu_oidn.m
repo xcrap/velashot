@@ -552,6 +552,8 @@ vx_result vx_ext_hostDenoiseReady(uint64_t mist) {
 vx_result vx_ext_hostDenoise(uint64_t *canvas, uint64_t canvasLen, const uint64_t *film, uint64_t filmLen, const uint64_t *how, uint64_t howLen) {
     @autoreleasepool {
         if (howLen < 10) return mac_fail(SWITCH ": the description of the film is cut short");
+        mac_wake_mut(canvas, canvasLen);
+        mac_wake(film, filmLen);
         const uint64_t across = how[0], down = how[1];
         const struct Film f = {
             .words = film, .across = across, .size = how[2], .guides = how[3], .front = how[4],

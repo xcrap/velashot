@@ -57,6 +57,16 @@ uint64_t vx_ext_hostFileSize(const char *path) {
     return stat(path, &s) || !S_ISREG(s.st_mode) ? ~0ull : (uint64_t)s.st_size;
 }
 
+// The pixels of a canvas can be on the GPU, on pages that are locked here: gpu_canvas.m. They
+// come back when the program touches one, but a call of the system only fails. So whoever
+// hands words of Vela to the system touches one first.
+static void wake(const uint64_t *words, uint64_t n) {
+    if (n > 8) (void)*(volatile const uint64_t *)(words + 8);
+}
+static void wake_mut(uint64_t *words, uint64_t n) {
+    if (n > 8) *(volatile uint64_t *)(words + 8) = *(volatile uint64_t *)(words + 8);
+}
+
 // Read `room` bytes from offset `from` into memory. Gives how many there were, or ~0 for a
 // file that cannot be read.
 static uint64_t read_part(const char *path, uint64_t from, void *out, uint64_t room) {
@@ -90,12 +100,14 @@ vx_buffer vx_ext_hostReadPart(const char *path, uint64_t from, uint64_t count) {
 // The words of hostAppend back into a buffer, from word `from` on. Gives how many.
 uint64_t vx_ext_hostReadWords(const char *path, uint64_t from, uint64_t *out, uint64_t room) {
     if (from > INT64_MAX / 8) return 0;
+    wake_mut(out, room);
     uint64_t n = read_part(path, from * 8, out, room * 8);
     return n == ~0ull ? 0 : n / 8;
 }
 
 // The same at the end of a file, for words as they lie in memory.
 uint64_t vx_ext_hostAppend(const char *path, const uint64_t *words, uint64_t count) {
+    wake(words, count);
     FILE *f = fopen(path, "ab");
     if (!f) return 0;
     size_t n = count ? fwrite(words, sizeof *words, count, f) : 0;

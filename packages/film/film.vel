@@ -17,6 +17,10 @@ import exr
 import filmparams
 import filmswitch
 import gpu
+import gpucanvas
+import gpuframe
+import gpupaint
+import gpusolve
 import host
 import json
 import loudness
@@ -792,13 +796,7 @@ fn blank(width: u64, height: u64, stageH: f64) -> u64[] {
         c = canvas.make(width, height, 960.0, stageH)
         return move c
     }
-    p = array(8 + width * height * 4)
-    p[0] = width
-    p[1] = height
-    p[2] = floatBits(960.0)
-    p[3] = floatBits(stageH)
-    p[4] = 4
-    return move p
+    return canvas.plate(width, height, 960.0, stageH)
 }
 
 // How many processes the work on this frame may use, for `finish`. The same number is in
@@ -807,6 +805,32 @@ fn jobs() -> u64 {
     n = host.hostNoted(72)
     if n == 0 { return 1 }
     return n
+}
+
+// Only use the shutter kernels when the whole frame can be repeated. A preview
+// can have a partial picture of its own. Leave those exposures on the CPU.
+// Provisional cutoff shared with the film looks until the shutter is timed.
+const PAINT_LEAST = 16384
+
+fn beginFrame(plan: Plan) -> bool {
+    if plan.width * plan.height < PAINT_LEAST || host.hostCanvasGuard(3) != 0 || !gpusolve.wanted() { return false }
+    host.hostCanvasGuard(1)
+    return true
+}
+
+fn painting() -> bool {
+    return host.hostCanvasGuard(2) != 0 && !gpusolve.gone()
+}
+
+// A command can fail after run returned. Do not publish, or reuse the frame,
+// until the queue has finished and all pixels are accounted for.
+fn endFrame(dropped: u64) -> bool {
+    if host.hostCanvasGuard(0) == 0 { return true }
+    if !gpusolve.gone() { gpusolve.leave("the frame", "the GPU lost pixels") }
+    host.hostNote(gpu.CPU_ONLY, 1)
+    host.hostNote(DROPPED, dropped)
+    if host.hostNoted(MERGE) > 0 { tracewindow.forget() }
+    return false
 }
 
 // The finish of a film works on light, so a plate shows it its picture over
@@ -824,6 +848,18 @@ fn polish(rig: u64[], mut picture: u64[], finish: fn(u64[], mut u64[])) {
     }
     c = canvas.make(picture[0], picture[1], fromBits(picture[2]), fromBits(picture[3]))
     c[7] = picture[7]
+    if painting() {
+        colors = gpupaint.undress(picture, mut c)
+        if !colors.ok {
+            gpusolve.leave("the plate", colors.error)
+            return
+        }
+        finish(rig, mut c)
+        if !painting() { return }
+        back = gpupaint.dress(mut picture, c)
+        if !back.ok { gpusolve.leave("the plate", back.error) }
+        return
+    }
     for i in 0..picture[0] * picture[1] {
         for k in 0..3 { c[8 + i * 3 + k] = picture[8 + i * 4 + k] }
     }
@@ -856,6 +892,19 @@ fn exposed(plan: Plan, frame: u64, base: u64, rig: u64[], asset: u8[], draw: fn(
 
 // With as many shutter samples as `tapsNear` found, and with --trace-detail.
 fn detailed(plan: Plan, s: u64[], taps: u64, frame: u64, base: u64, rig: u64[], asset: u8[], draw: fn(u64[], u8[], Shot, mut u64[])) -> u64[] {
+    // A movie or a finished still already owns the guard. Preview steps,
+    // sessions and separate negatives need a complete exposure on the CPU
+    // before they can update a cache or write an unfinished picture.
+    if beginFrame(plan) {
+        dropped = host.hostNoted(DROPPED)
+        candidate = exposurePixels(plan, s, taps, frame, base, rig, asset, draw)
+        if painting() { gpucanvas.settle(candidate) }
+        if endFrame(dropped) { return move candidate }
+    }
+    return exposurePixels(plan, s, taps, frame, base, rig, asset, draw)
+}
+
+fn exposurePixels(plan: Plan, s: u64[], taps: u64, frame: u64, base: u64, rig: u64[], asset: u8[], draw: fn(u64[], u8[], Shot, mut u64[])) -> u64[] {
     if host.hostNoted(DETAIL) != 2 { return develop(plan, s, taps, frame, base, rig, asset, draw) }
     big = develop(Plan(plan.width * 2, plan.height * 2, plan.fps, plan.taps, plan.spp, plan.jobs, plan.first, plan.stop), s, taps, frame, base, rig, asset, draw)
     return halved(big)
@@ -891,6 +940,8 @@ const MERGE = 80
 const MERGED = 81
 // How many channels of single exposures were infinite or not a number, for --lint.
 const DROPPED = 83
+// The outer shutter owns gpupaint.DROPS until it has all its samples.
+const GATHERING = 92
 // The frame plus one while --lint paints it.
 const CHECKED = 84
 // Whether --lint has painted a 3D scene, and the samples that it gives one.
@@ -1062,14 +1113,37 @@ fn develop(plan: Plan, s: u64[], taps: u64, frame: u64, base: u64, rig: u64[], a
     } else {
         tap = blank(plan.width, plan.height, stageH)
         open = exposure(plan.fps, degrees, base)
+        on = painting()
+        batch = on && host.hostNoted(GATHERING) == 0
+        if batch { host.hostNote(GATHERING, 1) }
         for k in 0..taps {
             canvas.erase(mut tap)
             at = tapAt(base, plan.fps, k, taps, degrees)
             if open.end > 0 && degrees > 0.0 { at = open.start + (open.end - open.start) * (2 * k + 1) / (2 * taps) }
             shoot(Shot(frame, at, 0.0, plan.spp, plan.jobs), plan.fps, k + 1 == taps, rig, asset, draw, mut tap)
-            dropped = canvas.gather(mut picture, tap, tapShare(s[2], k, taps))
+            weight = tapShare(s[2], k, taps)
+            dropped = 0
+            if on {
+                if !painting() { break }
+                part = 0
+                total = 1
+                if batch {
+                    part = k
+                    total = taps
+                }
+                counted = gpupaint.gatherAt(mut picture, tap, weight, part, total)
+                if !counted.ok {
+                    // The sample may already have reached the sum. Never add it twice.
+                    gpusolve.leave("the shutter", counted.error)
+                    break
+                }
+                dropped = counted.value
+            } else {
+                dropped = canvas.gather(mut picture, tap, weight)
+            }
             if dropped > 0 { host.hostNote(DROPPED, host.hostNoted(DROPPED) + dropped) }
         }
+        if batch { host.hostNote(GATHERING, 0) }
         // The look that a stage asks of `finish`. It is not light, so it is not averaged.
         picture[7] = tap[7]
     }
@@ -1083,6 +1157,13 @@ fn paint(plan: Plan, frame: u64, rig: u64[], asset: u8[], draw: fn(u64[], u8[], 
 
 // The same at a time that may lie between two frames.
 fn paintAt(plan: Plan, frame: u64, base: u64, rig: u64[], asset: u8[], draw: fn(u64[], u8[], Shot, mut u64[]), finish: fn(u64[], mut u64[])) -> u64[] {
+    if beginFrame(plan) {
+        dropped = host.hostNoted(DROPPED)
+        candidate = exposeAt(plan, frame, base, rig, asset, draw)
+        if painting() { complete(rig, mut candidate, finish) }
+        if painting() { gpucanvas.settle(candidate) }
+        if endFrame(dropped) { return move candidate }
+    }
     picture = exposeAt(plan, frame, base, rig, asset, draw)
     complete(rig, mut picture, finish)
     return move picture
@@ -2149,11 +2230,35 @@ fn keepFrame(path: string, pixels: u8[]) {
     if !host.rename(path + ".tmp", path) { fail("cannot write " + path) }
 }
 
+// Slot 64 holds the unfinished picture of this worker. The header, including the
+// stage look, stays on the CPU. The bytes are private until endFrame succeeds.
+fn movieBytes(plan: Plan, f: u64, layout: u64, rig: u64[], asset: u8[], draw: fn(u64[], u8[], Shot, mut u64[]), finish: fn(u64[], mut u64[]), mut header: u64[], mut held: u8[]) -> bool {
+    if !beginFrame(plan) { return false }
+    dropped = host.hostNoted(DROPPED)
+    c = expose(plan, f, rig, asset, draw)
+    if painting() {
+        same = gpupaint.repeat(c, mut header)
+        if !same.ok {
+            gpusolve.leave("the held frame", same.error)
+        } else if !same.value {
+            complete(rig, mut c, finish)
+            if painting() {
+                result = gpuframe.pack(c, layout, mut held)
+                if !result.ok { gpusolve.leave("movie bytes", result.error) }
+            }
+        }
+    }
+    if endFrame(dropped) { return true }
+    header[0] = 0
+    return false
+}
+
 // One worker's frames of a movie, in the layout of the encoder. A held frame
 // reuses the finish and the conversion of the last one.
 fn produce(me: u64, workers: u64, folder: string, layout: u64, plan: Plan, rig: u64[], asset: u8[], draw: fn(u64[], u8[], Shot, mut u64[]), finish: fn(u64[], mut u64[])) {
     size = host.hostFrameSize(plan.width, plan.height, layout)
     held = heap(size)
+    header = array(8)
     channels = 3
     if transparent() { channels = 4 }
     raw = array(8 + plan.width * plan.height * channels)
@@ -2163,12 +2268,18 @@ fn produce(me: u64, workers: u64, folder: string, layout: u64, plan: Plan, rig: 
         if folder != "" { path = folder + "/" + padded(f) + ".raw" }
         ready = kept(path, size)
         if ready.len > 0 { host.send(ready) } else {
-            picture = expose(plan, f, rig, asset, draw)
-            if !host.same(picture, raw) {
-                for i in 0..raw.len { raw[i] = picture[i] }
-                complete(rig, mut picture, finish)
-                data = encode.frame(picture, layout)
-                if !copyBytes(mut held, 0, data, 0, size) { fail("frame copy failed") }
+            if movieBytes(plan, f, layout, rig, asset, draw, finish, mut header, mut held) {
+                raw[0] = 0
+            } else {
+                // Both paths share the held bytes. Only one previous picture matches.
+                header[0] = 0
+                picture = expose(plan, f, rig, asset, draw)
+                if !host.same(picture, raw) {
+                    for i in 0..raw.len { raw[i] = picture[i] }
+                    complete(rig, mut picture, finish)
+                    data = encode.frame(picture, layout)
+                    if !copyBytes(mut held, 0, data, 0, size) { fail("frame copy failed") }
+                }
             }
             if folder != "" { keepFrame(path, held) }
             host.send(held)

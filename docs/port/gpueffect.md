@@ -2,47 +2,38 @@
 
 ## State
 
-Written for whoever goes on with this part, on any Mac. The job is part "effect" of [gpu2d.md](gpu2d.md): put layers, blends, masks, effects, transitions and the painter of the stage on the GPU, in `packages/gpueffect` with buffers 128 to 159.
+The layer, effect and transition work from `wip/effect` is integrated here for Apple Silicon testing. The CPU remains the default. With `--gpu`, a frame that `film` can draw again shares canvases and plates through `gpucanvas`. Other callers and two-channel mattes use separate buffers so the caller still has the original pixels if the GPU fails.
 
-**On main:** only this page. `solve_effect_core.metal` and `solve_effect_loops.py` are empty there, and `layer`, `effect` and `transition` are unchanged.
-
-**On the branch wip/effect:** everything else. It builds. The tests `effect`, `layer`, `transition` and `stagepaint` pass there without `--gpu`, and `farcalls.py` finds nothing. No other tests were run there. Three effects are wrong on the GPU (below), so do not merge it yet.
-
-| File on the branch | What |
+| Part | Work on the GPU |
 | --- | --- |
-| `packages/gpueffect/gpueffect.vel` | The package: one function for each step, and the only place that copies pixels (`bring`, `touched`) |
-| `packages/layer/layer.vel` | Calls in `blur`, `layPart` and `mattePart`, and the new `cells`, `weights`, `weightsIf` |
-| `packages/effect/effect.vel` | A call at the top of each effect, and the new `edgesOf` and `onGpu` for the projection |
-| `packages/transition/transition.vel` | A call in `picture` |
-| `native/mac/shaders/solve_effect_core.metal` | Kernels by hand |
-| `native/mac/shaders/solve_effect_loops.py` | Four loops taken from `effect`: invert, chroma key, luma key, HSL secondary |
-| `native/mac/shaders/solve.py` | Two lines: a number that goes up by a constant (`i = i + 4`) follows from the index. The part "paint" plans the same change |
-| `native/mac/shaders/solve_effect.metal` | Made by `solve.py` |
-| `gputry.vel` | Runs everything on both processors and prints times and differences |
+| `layer` | Compositing, blend modes, mattes and masks, Gaussian blur with held or clear edges, Lanczos crops and insets, lens card development, pupil filtering and projection |
+| `effect` | Invert, chroma and luma keys, grading, LUTs, HSL secondary, noise, displacement, grain, masks, frames, directional blur, glow, matte cleanup, drop shadow, corner pin, light wrap, surface grids, folded sheets and cloth |
+| `transition` | `picture` with 4 × 4 samples per pixel |
 
-All other files on the branch that differ from main are older copies of other people's work, such as `grade`, `solve_look*` and `solve_paint*`. Do not take them.
+`layer.make` now calls `canvas.plate`. The layers in a frame can stay on the GPU between operations. The threshold is still an estimate of 65,536 pixels unless the GPU already has the pixels. The solver gets a fresh buffer for the table or tap list of each operation.
 
-### Compared with the CPU
+## Changes since the first comparison
 
-`gputry` at 1920x1080. "Apart" is the largest difference of a channel after encoding, of 255. The limits are 1 for one channel and 0.02 for the mean.
+- **Glow.** The coarsest level never reached the output. The upward pass now spreads level i + 1 into level i, down to level 1, just as `effect.spreadLight` does. The weight for each level is stored in the previous record.
+- **Matte spread.** When two donors have nearly equal coverage, converting to float can change which color reaches a transparent pixel. The spread passes the original alpha words for ordering. Strict comparison keeps the earlier tap for an exact tie. Reading the alpha may bring a GPU plate back to the CPU. A plate already painted in floats has only that precision.
+- **Strong grain.** Computing a rotated position in floats can change the 10-bit weights of the noise lattice. The CPU now supplies the two axes separately, with 40 fractional bits. The GPU adds them per pixel and interpolates the same 1,026 response entries as `effect.developRow`. Very close to half a weight step, the rounding can still differ from the CPU's successive additions.
+- **Crops and insets.** `layer.cutFrame` still checks the crop and computes both Lanczos tables on the CPU. The GPU filters the source rows that contribute, then the columns. A crop repeats the edge texels. An inset samples transparent black outside the picture and applies the matte after filtering. Coordinates that exceed signed 32-bit range stay on the CPU.
+- **[Lens cards](gpulens.md).** `gpulens` handles textures, light passes, development and projection. For pictures of at least 65,536 pixels, `layer.pupils` passes the two original weight tables to the GPU. Each of the six blur levels reads a sharp level of the developed picture. These reusable pyramids have 16 header words and use separate buffers.
+- **[Cloth and folded sheets](gpucloth.md).** The CPU resolves edges and depth in face order. In `effect.drawQuads`, a later face wins when two depths differ by at most 0.00000003. The GPU uses those face numbers to shade blocks of 2 × 2 pixels, including blocks split across several faces.
 
-| Works | Apart |
-| --- | --- |
-| Layers at rest, moved, scaled, turned, blurred, all blend modes, masks, mattes | 0.44 |
-| Blurs, sigma 0.44 to 125, clear and held edges | 0.44 |
-| Invert, chroma key, luma key, grade, table, HSL secondary | 0.01 |
-| Noise, displace, normal grain | 0.11 |
-| Mask, frame, directional blur | 0.03 |
-| Drop shadow, choke, feather | 0.33 |
-| Corner pin, light wrap, `transition.picture` | 0.20 |
+## Tests
 
-| Wrong | Apart | Mean | What is known |
-| --- | --- | --- | --- |
-| Glow, both tries | 32 and 43 | 2.3 and 6.9 | The GPU is too dark. Not looked into. Compare the levels one by one: `bright`, then `thinColumn`/`thinRow` with their pads, `spread`, `shine` |
-| Matte spread ("cleanup spread", 6 px) | 37 | 0.000015 | Only a few pixels. A guess: two donors with the same alpha, of which the CPU takes another one |
-| Strong grain | 2.0 | 0.004 | One channel in some pixels. A guess: the CPU reads its response from a table of 1024 steps, and the kernel works it out |
+Run `./velashot test gpueffect layer effect transition stagepaint` on an Apple Silicon Mac. Read `.build/test/gpueffect/check.txt` and `out.txt` for skips. The Python check starts the test again with `--gpu`. Each case renders its reference on the CPU, checks for actual GPU work, and compares encoded channels. A difference above 1 in 255 or a mean of 0.02 or more fails the test. The tests include a pair of different donor alphas that round to the same float and a plate offset far from the origin.
 
-### Times
+The crop tests cover native resolution, fractional positions, held edges, a grey inset, an offset inset on black and a 16 to 1 reduction. They use both canvas and plate destinations. The pupil test checks every value in all six levels, then compares images projected from both results on the CPU.
+
+Run `./velashot test gpucloth gpulens` for the surface and lens checks. The Linux checks regenerated the effect shader in memory and compared numerical models of the corrections and Lanczos passes. They cannot establish Metal compilation, pixel parity on the Mac or performance. The new GPU tests, `farcalls.py` and the full staged checks are still required.
+
+## Buffers
+
+128–130 hold pictures on the copy path, 131–132 are scratch space, 133 holds tables or lists, 134 holds tile ranges, 135 holds spread shadow, 136–137 hold light wrap, 138 holds the grain axes and 139 holds the original alpha words for matte spread. The range 140–149 is reserved for surfaces and 150–159 for lens cards. The buffers of shared canvases are assigned by `gpucanvas`.
+
+## Earlier timings on wip/effect
 
 One frame of 1920x1080 on an M4 Pro that was busy with other work, so they are rough. **The GPU times include copying the pictures there and back.**
 
@@ -61,23 +52,7 @@ One frame of 1920x1080 on an M4 Pro that was busy with other work, so they are r
 
 Not measured: the GPU without the copies, Release Day before and after, and ten processes at once.
 
-### Next steps
+## Still to check
 
-1. Repair the three wrong effects.
-2. The painter of `stagepaint` (boxes, shadows, gradients, glows, strokes, triangles, text, pictures, `over`, `warp`) and the plates in `stage.lay` and `layObject`. Nothing of this is begun. Make groups and masks with `canvas.plate`.
-3. Replace `bring` and `touched` in `gpueffect` by `gpucanvas` when it is there, and let `takes` ask `gpucanvas.there`.
-4. Find from how many pixels on the GPU is faster. `SMALL` in `gpueffect` is 65536, which is a guess.
-5. Turn `gputry` into `tests/gpueffect.vel` with a `.py`, in the way of `tests/gpusprite`.
-6. Merge. The part "stamp" changes other functions of the same files: in `layer` the lens cards (`develop`, `reduce`, `pupils`, `openUp`, `sample*`, `photograph`, `exposeRows`), in `effect` the cloths (`surfaced` and below). Bring changes in one by one, never whole files.
-7. Measure Release Day at 1920x1080 before and after.
-8. Not looked at yet: the Lanczos functions `crop`, `inset` and `cutFrame` in `layer`.
-
-### Good to know
-
-- **Build** with Vela 0.8.0-dev and `MACOSX_DEPLOYMENT_TARGET=13.0`. Run `python3 solve.py` in `native/mac/shaders` after each change of a kernel or of a translated loop.
-- **Compare** with `gputry x --gpu` for everything, or `gputry WORD --gpu` for the names with that word. It starts with `--gpu`. `host.hostNote(4, 4)` then sends the work to the CPU, and `host.hostNote(4, 0)` back to the GPU.
-- **Do not call `layer.touched(p)` on the way to the GPU.** It reads all pixels on the CPU. The kernels work on the whole plate.
-- **Buffers:** 128 canvas, 129 plate, 130 other picture, 131 copy to read from, 132 work of the blurs, 133 record or list of an effect, 134 tiles, 135 spread shadow, 136 and 137 light wrap.
-- **Pictures in a buffer** keep the eight header words of the array, so width and height are words 0 and 1.
-- **`gpucanvas` as announced:** `bring(c)` gives a buffer with the same words as the array, `touched(mut c)` follows a kernel that wrote, `there(c)` says whether the newest pixels are on the GPU, and `settle` is only for speed. `gpusolve.run` will no longer wait, so an error comes from the next call that waits. `gpusolve.fresh(slot, words)` gives an empty buffer for the list of one step.
-- **The first call** of a kernel also builds it, so call each one once before measuring.
+- Measure the threshold for each effect, and Release Day at 1920 × 1080 with one and ten processes.
+- Check the cost of the Lanczos tables for frequently repeated crops.

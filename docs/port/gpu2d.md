@@ -1,6 +1,12 @@
 # 2D drawing, effects and the look on the GPU
 
-With `--gpu` a film should also draw, blur, mix its shutter samples and get its look on the Mac's GPU, as Bloodshot does. This page is the plan and the rules for the four parts. It becomes the overview when they are done.
+This branch integrates the four work branches. The code still needs a build, image comparisons and timings on an Apple Silicon Mac. The numbers below are earlier measurements.
+
+Without `--gpu`, the CPU remains the reference. With it, a film that can draw its frame again shares pixels between the shutter, stage, effects, stamps, looks and movie encoder. The worker waits for completion before releasing a frame. If it loses pixels, it repeats the frame on the CPU. Callers outside a guard keep a CPU copy.
+
+See [paint](gpupaint.md), [look](gpulook.md), [effects](gpueffect.md), [cloth](gpucloth.md), [lens cards](gpulens.md) and [stamps and codec](gpustamp.md) for the paths, exceptions and tests. Run the checks in [HANDOFF.md](../../HANDOFF.md) and inspect the GPU tests for skips.
+
+On Apple Silicon, `./velashot test gpucloth gpulens gpucodec gpu2d` runs the three individual checks and two frames that combine them. The last test shades a cloth, develops and projects the result through a lens, then applies the codec. One frame combines block motion, torn rows, chroma shift, inversion and tube collapse. The other includes crunch and starvation. The test checks that each step ran on the GPU and compares the encoded pixels with a CPU frame. A separate process simulates a GPU failure after the codec and compares the entire replayed frame with the CPU result, bit for bit.
 
 ## Where the time goes
 
@@ -18,12 +24,12 @@ With ten processes the first two render at about 25 frames a second and Copper R
 
 | Part | Packages | Library | Buffers |
 | --- | --- | --- | --- |
-| paint | `gpucanvas`, `gpupaint`, and the calls in `film`, `canvas`, `draw`, `font` | `solve_paint` | 64 to 95 |
+| paint | `gpucanvas`, `gpupaint`, `gpuframe`, `gpustage` and calls in `film`, `canvas`, `draw`, `font`, `stagepaint` | `solve_paint` | 64 to 95 |
 | look | `gpulook`, and the calls in `grade*`, `stagegrade`, `stagelens` | `solve_look` | 96 to 127 |
-| effect | `gpueffect`, and the calls in `layer`, `effect`, `transition`, `stagepaint` | `solve_effect` | 128 to 159 |
-| stamp | `gpustamp`, and the calls in `stamp*`, the cloths and lens cards of `effect` | `solve_stamp` | 160 to 191 |
+| effect | `gpueffect`, `gpulens` and calls in `layer`, `effect`, `transition` | `solve_effect` | 128 to 159 |
+| stamp | `gpustamp` and calls in `stamp*` | `solve_stamp` | 160 to 191 |
 
-Each part owns `native/mac/shaders/solve_NAME_core.metal` (kernels by hand), `solve_NAME_loops.py` (loops that `solve.py` takes from the packages) and the generated `solve_NAME.metal`. Only `paint` changes `solve.py`, `solve_core.metal`, `gpusolve` and `native/mac/*.m`. The others ask it.
+Each part owns `native/mac/shaders/solve_NAME_core.metal` (kernels by hand), `solve_NAME_loops.py` (loops that `solve.py` takes from the packages) and the generated `solve_NAME.metal`. The effect library also includes `solve_effect_lens_core.metal`. The generator tracks both sources and checks kernel names and argument limits. Only `paint` changes `solve.py`, `solve_core.metal`, `gpusolve` and `native/mac/*.m`. The others ask it.
 
 ## Rules
 
@@ -55,4 +61,4 @@ While the GPU has the newest pixels, the memory pages of the array are locked. C
 - `gpusolve.fresh(slot, words)` gives an empty buffer without waiting. Call it before `load` for a list or a table that belongs to one step.
 - Put all steps of one effect into one `run`. Either all of them go to the GPU or none, so the CPU can still do the work when it fails.
 
-Until this is in the shared tree, the other parts copy the whole canvas in and out with `gpusolve.load` and `take`, in one place of their package.
+Outside guarded frames the other parts can still use `gpusolve.load` and `take`. Two-channel mattes and other layouts with different headers also use separate buffers.

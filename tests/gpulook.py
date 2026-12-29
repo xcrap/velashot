@@ -22,5 +22,7 @@ for args in ((), ("switch", "--gpu")):
 if not open(stage + "/out.txt").read().startswith("skipped"):
     out, err = run("switch", "--gpu")
     assert out.startswith("switch ") and out != plain and not err, out + err
+    out, err = run("guarded", "--gpu")
+    assert out.strip() == "guarded looks ok" and not err, out + err
 text = open(shaders + "/solve_look.metal").read()
 assert not text.startswith("// stale"), text[:200]
