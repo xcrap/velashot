@@ -195,13 +195,24 @@ void vx_ext_hostWorkerSend(const uint8_t *data, uint64_t len) {
     if (!all(out, (const uint8_t *)&len, 8) || !all(out, data, len)) _exit(1);
 }
 
+// The pixels of a canvas can be on the GPU, on pages that are locked here: gpu_canvas.m. They
+// come back when the program touches one, but a call of the system only fails. So whoever
+// hands words of Vela to the system touches one first.
+static void wake(const uint64_t *words, uint64_t n) {
+    if (n > 8) (void)*(volatile const uint64_t *)(words + 8);
+}
+
 // The same for words, such as a sound track.
-void vx_ext_hostWorkerSendWords(const uint64_t *words, uint64_t n) { vx_ext_hostWorkerSend((const uint8_t *)words, n * 8); }
+void vx_ext_hostWorkerSendWords(const uint64_t *words, uint64_t n) {
+    wake(words, n);
+    vx_ext_hostWorkerSend((const uint8_t *)words, n * 8);
+}
 
 // Give a worker an order of a few words. Zero when it is gone.
 uint64_t vx_ext_hostWorkerOrder(uint64_t lane, const uint64_t *words, uint64_t n) {
     if (lane >= (uint64_t)used || lanes[lane].orders < 0) return 0;
     signal(SIGPIPE, SIG_IGN);
+    wake(words, n);
     return all(lanes[lane].orders, (const uint8_t *)&n, 8) && all(lanes[lane].orders, (const uint8_t *)words, n * 8);
 }
 
@@ -217,6 +228,8 @@ uint64_t vx_ext_hostWorkerTold(uint64_t *words, uint64_t len) {
             got += (uint64_t)r;
         }
         if (n > len) return 0;
+        // Not only a look, because the system writes there.
+        if (!part && n > 8) *(volatile uint64_t *)(words + 8) = 0;
         to = (uint8_t *)words;
         got = 0;
     }

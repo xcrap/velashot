@@ -147,13 +147,16 @@ bool mac_wait(id<MTLCommandBuffer> work, NSString *what, NSString **why) {
     return false;
 }
 
-// The name of the GPU, or why there is none that can trace rays.
-vx_result vx_ext_hostGpu(void) {
+// A Metal device can run 2D kernels even when it cannot trace rays.
+static vx_result gpu_name(bool rays) {
     @autoreleasepool {
         NSString *why = nil;
         id<MTLDevice> device = mac_device(&why);
         if (!device) return mac_fail(@"%@", why);
-        if (!device.supportsRaytracing) return mac_fail(@"%@ cannot trace rays", device.name);
+        if (rays && !device.supportsRaytracing) return mac_fail(@"%@ cannot trace rays", device.name);
         return mac_text(device.name);
     }
 }
+
+vx_result vx_ext_hostGpu(void) { return gpu_name(true); }
+vx_result vx_ext_hostGpuCompute(void) { return gpu_name(false); }

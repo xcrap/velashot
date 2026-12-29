@@ -774,6 +774,7 @@ static bool convert(VelashotVideo *v, CVPixelBufferRef from, uint64_t *canvas, u
         chroma_place(from, &acrossMid, &downMid);
         const bool turned = turn & 1;
         const size_t ow = turned ? h : w, channels = canvas && canvas[4] == 4 ? 4 : 3;
+        if (canvas) canvas[8] = 0;   // Wakes it, see mac_wake_mut.
         for (size_t x = 0; x < w; x++) alpha[x] = 1;
         for (size_t y = 0; y < h; y++) {
             read_luma(&s, y, luma, alpha);

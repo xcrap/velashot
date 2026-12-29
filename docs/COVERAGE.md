@@ -1,8 +1,8 @@
 # What of Bloodshot is here, and what is not
 
-Checked on 29 December 2026 at commit d0d79ad, against Bloodshot c3226e3. The first check was at 711fa65. What was missing then and is here now stands [at the end](#finished-since-the-first-check). Fires, plumes, steam, sprites and rivers on the GPU came after d0d79ad. Their rows are up to date, the totals were not counted again. The reports in `docs/port/` say how each part was ported. This file says what a user of Bloodshot will not find.
+Checked on 29 December 2026 at commit d0d79ad, against Bloodshot c3226e3. The first check was at 711fa65. What was missing then and is here now stands [at the end](#finished-since-the-first-check). The GPU work on fires, plumes, steam, sprites, rivers and 2D films came after d0d79ad. The rows below cover it. The totals are still those of d0d79ad. The reports in `docs/port/` say how each part was ported. This file says what a user of Bloodshot will not find.
 
-**In short:** the engine is here. I took 67 files from the rows marked done, and found a counterpart for every public function in them. What is missing lies around the engine: the pages of `performance` for a browser, and an installer. Some parts that Bloodshot runs on the GPU run on the CPU here, such as the film look.
+**In short.** The engine is here. I took 67 files from the rows marked done, and found a counterpart for every public function in them. The browser pages of `performance` and an installer are still missing. With `--gpu`, [2D films](port/gpu2d.md) can use Metal for painting the stage, layers, effects, stamps, shutter blur, the film look and packing pixels for a movie.
 
 ## How this was checked
 
@@ -58,12 +58,13 @@ Everything here could work on this Mac. "Work" is a guess: small changes one pac
 | What | State | Why | What a user notices | Work |
 | --- | --- | --- | --- | --- |
 | `verify` and `--lint` on a 3D film | replaced | They paint every frame at 480 by 270 with 4 samples to look for broken and popping pixels. Upstream checks the numbers of the 3D scene and paints nothing. `--lint --no-pixels` and the check before a render do the same here | `verify` finds more, but takes longer: 3 minutes with 2 jobs for the 120 frames of the example `still_life` | small |
-| Other parts of Bloodshot's Metal code: the 2D stage and its effects, the film look, the linear pipeline of projects, shutter blur. Around the path tracer: our own denoiser for wide scenes, photon caustics and shafts of light, the tables of probes and reservoirs, combing of hair, picking | replaced | They run on the CPU, see [native.md](port/native.md) and [gpuwide.md](port/gpuwide.md). In the simulations with `--gpu`, only finding the bricks of impacts and a multigrid of 6 ms stay there, see [gpusolve.md](port/gpusolve.md). Sand, snow, mud, jelly and the dust of a demolition run on the CPU in Bloodshot too | Same kind of result, longer waits | large |
+| Other parts of Bloodshot's Metal code | replaced | The [linear pipeline of projects](port/linearview.md) runs on the CPU. So do our [wide scene](port/gpuwide.md) denoiser, photon caustics, shafts of light, the tables of probes and reservoirs, combing of hair and picking. The [simulation report](port/gpusolve.md#coverage) lists the steps that still run there | These steps still take CPU time with `--gpu` | large |
+| Parts of [2D drawing](port/gpu2d.md) | replaced | The CPU shapes text, finds path edges, resolves depth on folded sheets and runs custom pixel functions. Small pictures and some individual grading passes also stay on the CPU | The [Mac comparisons](port/gpu2d.md#mac-validation) check the pictures. Movie speed on a physical Mac still needs measuring | |
 | `performance --viewer`, `performance verify`, the page of `performance studio` | missing | They need Three.js, esbuild and gltf-validator. Node and Bun are here, those three packages are not, and somebody has to agree to download them | A captured performance cannot be looked at in the browser. The commands refuse and say why | medium |
 | `scene3d_plume_lint` warnings | left out | They warn about upstream's other GPU backends | None | |
 | Live takes in projects: `live_take`, `take_player` | partial | Upstream's list of producers is empty, so nobody can use it there either | None | |
 | An installer and updates: `bloodshot_install`, `bloodshot_release`, Homebrew, AUR | left out | They publish Bloodshot's own programs | Velashot needs a checkout with the Vela compiler and Rust. There is no single program to install | medium |
-| Partial in name only: `core/time`, `core/codec`, `measure/probe_cli`, `shader_registry`, `hdr_exposure.metal`, `scene3d_material`, `scene3d_mat_ext`, `project_capacity` | partial | Traits, packed records, Metal text and the budgets of Metal have no use in Vela. `clock`, `seqhash`, `measureprobecli`, `stampink`, `film`, `verifyscene` and `projecthostplayer` do the job | None | |
+| Partial in name only: `core/time`, `core/codec`, `measure/probe_cli`, `shader_registry`, `hdr_exposure.metal`, `scene3d_material`, `scene3d_mat_ext`, `project_capacity` | partial | `film` adds shutter samples with `gpupaint` on the GPU or `canvas` on the CPU. `clock`, `seqhash`, `measureprobecli`, `stampink`, `verifyscene` and `projecthostplayer` cover the other functions | None | |
 | Tests that are partly ported: 21 files in `host`, `project` and `verify`. Two more have no row: `pathtrace_oidn_medium_tests` and `gpu_print_tests` | partial | The rest compares Metal pictures or belongs to another package. Intel's denoiser and the print look have tests of their own here | None directly | medium |
 
 ## Cannot work here
@@ -181,6 +182,7 @@ Bloodshot's releases, continuous integration and package scripts, `tools/transpo
 | Light in dense smoke and steam on the GPU, and thin steam without broken pictures | `gpusteam`, `tracesmoke*` | f1584e2 |
 | Sprites on the GPU: their places and the painting | `gpusprite`, `particle`, `stagepaint` | b9749f3 |
 | Rivers on the GPU: the ground with its stones and light, the flood, rapids and the picture | `gpuriver`, `river`, `riverflood`, `riverrapids`, `riverview` | a00e4cb |
+| 2D painting, shutter blur, effects, stamps, film looks and movie frame conversion on the GPU | [gpu2d](port/gpu2d.md), including [cloth](port/gpucloth.md) and [lens cards](port/gpulens.md) | 1d7b60b, 48bdc8b |
 | `rect` and `object` in a session | `film`, `commandssession`, `tracecontrol` | 3f5c830 |
 | Stopping a picture in work, and light that builds up in the preview and in `--view-worker` | `preview`, `worker`, `tracecontrol` | 3f5c830 |
 | Render layers of any film with `--aov-dir` and `--aov`, or `BLOODSHOT_AOV_DIR` and `BLOODSHOT_AOV` | `tracecontrol`, `tracelayers`, `tracelayerswide`, `filmswitch` | e3017b9 |

@@ -1,6 +1,6 @@
 // Paints sprites for packages/gpusprite with the shaders of shaders/solve_sprite.metal.
-// Adapted from Bloodshot's src/mac/particle_mac.m. The canvas lives on the CPU, so the GPU
-// blends the sprites on an empty layer and this file lays that over the canvas.
+// Adapted from Bloodshot's src/mac/particle_mac.m. The GPU blends sprites on a layer.
+// In a guarded frame it lays the layer over the canvas too.
 #import "mac.h"
 #include <math.h>
 #include <stdatomic.h>
@@ -93,6 +93,21 @@ vx_result vx_ext_hostSprites(uint64_t *canvas, uint64_t canvasLen, const uint64_
         id<MTLRenderPipelineState> state = pipeline(&why);
         if (!state) return mac_fail(@"%@", why);
 
+        // A guarded frame gives us its twin. Submit any work on the same
+        // queue before using it. The render passes below wait for completion.
+        uint64_t slot = viewLen > 5 ? view[5] : 0;
+        id<MTLBuffer> twin = mac_canvas(slot);
+        static id<MTLComputePipelineState> overlay;
+        if (slot) {
+            if (!twin || twin.length / 4 < HEAD + wide * high * step) return mac_fail(@"no canvas for sprites");
+            if (!overlay) {
+                NSString *source = mac_solver("sprite", &why);
+                if (source) overlay = mac_pipeline(source, @"spriteOverlay", &why);
+                if (!overlay) return mac_fail(@"%@", why);
+            }
+            mac_send();
+        }
+
         static id<MTLBuffer> placedDots, layer, cut;
         static id<MTLTexture> target;
         if (!bigger(&placedDots, count * sizeof(Dot)) || !bigger(&cut, clipLen * 4)) return mac_fail(@"%llu sprites do not fit in GPU memory", count);
@@ -128,12 +143,12 @@ vx_result vx_ext_hostSprites(uint64_t *canvas, uint64_t canvasLen, const uint64_
         uint64_t across = all.right - all.left, down = all.bottom - all.top;
         if (!target || target.width != wide || target.height != high) {
             MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA32Float width:wide height:high mipmapped:NO];
-            d.usage = MTLTextureUsageRenderTarget;
+            d.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
             d.storageMode = MTLStorageModePrivate;
             target = nil;
             target = [device newTextureWithDescriptor:d];
         }
-        if (!target || !bigger(&layer, across * down * 16)) {
+        if (!target || (!twin && !bigger(&layer, across * down * 16))) {
             free(boxes);
             return mac_fail(@"a layer of %llu x %llu does not fit in GPU memory", wide, high);
         }
@@ -149,6 +164,10 @@ vx_result vx_ext_hostSprites(uint64_t *canvas, uint64_t canvasLen, const uint64_
             pass.colorAttachments[0].clearColor = MTLClearColorMake(0.0, 0.0, 0.0, seen.additive ? 0.0 : 1.0);
             id<MTLCommandBuffer> work = [mac_queue() commandBuffer];
             id<MTLRenderCommandEncoder> draw = [work renderCommandEncoderWithDescriptor:pass];
+            if (!draw) {
+                free(boxes);
+                return mac_fail(@"cannot start a render pass for sprites");
+            }
             [draw setRenderPipelineState:state];
             [draw setScissorRect:(MTLScissorRect){all.left, all.top, across, down}];
             [draw setVertexBuffer:placedDots offset:0 atIndex:0];
@@ -157,8 +176,26 @@ vx_result vx_ext_hostSprites(uint64_t *canvas, uint64_t canvasLen, const uint64_
             [draw setFragmentBuffer:cut offset:0 atIndex:2];
             [draw drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4 instanceCount:MIN(count, p * PART) - first * PART baseInstance:first * PART];
             [draw endEncoding];
-            if (p == parts) {
+            if (p == parts && twin) {
+                id<MTLComputeCommandEncoder> finish = [work computeCommandEncoder];
+                if (!finish) {
+                    free(boxes);
+                    return mac_fail(@"cannot blend the sprite layer");
+                }
+                uint32_t args[] = {(uint32_t)all.left, (uint32_t)all.top, (uint32_t)wide, (uint32_t)step, seen.additive};
+                [finish setComputePipelineState:overlay];
+                [finish setTexture:target atIndex:0];
+                [finish setBuffer:twin offset:0 atIndex:0];
+                [finish setBytes:args length:sizeof args atIndex:1];
+                NSUInteger group = MIN((NSUInteger)256, overlay.maxTotalThreadsPerThreadgroup);
+                [finish dispatchThreads:MTLSizeMake(across, down, 1) threadsPerThreadgroup:MTLSizeMake(MIN(group, (NSUInteger)across), 1, 1)];
+                [finish endEncoding];
+            } else if (p == parts) {
                 id<MTLBlitCommandEncoder> copy = [work blitCommandEncoder];
+                if (!copy) {
+                    free(boxes);
+                    return mac_fail(@"cannot copy the sprite layer");
+                }
                 [copy copyFromTexture:target sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(all.left, all.top, 0) sourceSize:MTLSizeMake(across, down, 1)
                              toBuffer:layer destinationOffset:0 destinationBytesPerRow:across * 16 destinationBytesPerImage:across * down * 16];
                 [copy endEncoding];
@@ -171,7 +208,9 @@ vx_result vx_ext_hostSprites(uint64_t *canvas, uint64_t canvasLen, const uint64_
         }
         free(boxes);
         mac_solved++;
+        if (twin) return mac_ok();
 
+        mac_wake_mut(canvas, canvasLen);
         const float *over = layer.contents;
         dispatch_apply((size_t)down, DISPATCH_APPLY_AUTO, ^(size_t row) {
             const float *l = over + row * across * 4;

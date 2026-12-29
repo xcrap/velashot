@@ -49,6 +49,14 @@ static inline uint32_t pcg(uint32_t v) {
 static bool plain;
 void vx_ext_hostPlain(uint64_t on) { plain = on != 0; }
 
+// The same samples and rounding mode for the GPU's movie kernels.
+const float *velashot_frame_curve(size_t *bytes, bool *undithered) {
+    fill_curve();
+    *bytes = sizeof curve;
+    *undithered = plain;
+    return curve;
+}
+
 // Fixed to the screen and uniform in [0, 1).
 static inline float noise(uint32_t x, uint32_t y, uint32_t channel) {
     if (plain) return 0.5f;

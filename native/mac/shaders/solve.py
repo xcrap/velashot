@@ -2,9 +2,11 @@
 
 The Vela packages are the reference. A loop over cells or particles becomes a
 kernel with one thread for each pass, and every formula in it comes from the same
-lines. LIBRARIES below names the loops. What needs another method on the GPU, such
+lines. LIBRARIES below names the loops, and so does LOOPS in solve_NAME_loops.py for a
+library that has such a file. What needs another method on the GPU, such
 as sums over all cells, sorting and the pressure solver, is written by hand in
-solve_core.metal and solve_NAME_core.metal.
+solve_core.metal and solve_NAME_core.metal. The effect library also includes
+solve_effect_lens_core.metal for the card lens.
 
     python3 native/mac/shaders/solve.py
 
@@ -272,16 +274,19 @@ class Solve(Translator):
                 out.append(s)
             return out
         body = cut(body)
-        # A number that goes up by one at the end of each pass follows from the index.
+        # A number that goes up by a fixed number of words at the end of each pass follows from the index.
         inner = list(body)
         known = {s[1][1] for s in before if s[0] == 'set' and s[1][0] == 'name'}
         while inner and inner[-1][0] == 'set' and inner[-1][1][0] == 'name' and inner[-1][1][1] in known and inner[-1][1][1] not in spec.reduce:
             n, v = inner[-1][1][1], inner[-1][2]
-            if v[:2] != ('bin', '+') or v[2][:2] != ('name', n) or v[3][:2] != ('num', '1'):
+            if v[:2] != ('bin', '+') or v[2][:2] != ('name', n) or v[3][0] != 'num' or not v[3][1].isdigit():
                 break
             if any(low[:2] != ('num', '0') for _, low, _ in ranges):
                 raise SystemExit(f'{where}: {n} counts passes that do not start at 0')
-            head.append(('set', name(n), ('bin', '+', name(n), name('index_'), 0), 0))
+            offset = name('index_')
+            if v[3][1] != '1':
+                offset = ('bin', '*', offset, v[3], 0)
+            head.append(('set', name(n), ('bin', '+', name(n), offset, 0), 0))
             inner.pop()
         if any(s[0] == 'return' for s in statements(inner)):
             raise SystemExit(f'{where}: the loop returns from the function')
@@ -384,7 +389,12 @@ def wrapper(kernel, call, listed, order, extra, own={}, layer=()):
     if layer:
         at = f'({args["first"]} + index_ / {args["per"]})'
         args |= {'index_': f'index_ % {args["per"]}', layer[0]: at, layer[1]: f'{args["base"]} + {at} * {args["size"]}'}
-    out = [f'// kernel {kernel}: ' + ' '.join(f'{p}X=real {p}Y=real {p}Z=real' if k == 'vector' else f'{p}={"buffer" if k == "floats" else k}' for p, k in listed)]
+    # gpu_solve.m reads this signature into MOST_ARGS names of NAME bytes.
+    signature = ' '.join(f'{p}X=real {p}Y=real {p}Z=real' if k == 'vector' else f'{p}={"buffer" if k == "floats" else k}' for p, k in listed)
+    names = [arg.split('=')[0] for arg in signature.split()]
+    if len(names) > 32 or any(len(n) >= 24 for n in names) or len(set(names)) != len(names):
+        raise SystemExit(f'{kernel}: arguments do not fit gpu_solve.m: {signature}')
+    out = [f'// kernel {kernel}: {signature}']
     top = binds + ['constant uint *words_ [[buffer(29)]]', 'device uint *held_ [[buffer(30)]]', 'uint index_ [[thread_position_in_grid]]', 'uint total_ [[threads_per_grid]]']
     out.append(f'kernel void {kernel}({", ".join(top)}) {{')
     out.append('    if (words_[63] && held_[words_[63] - 1u]) return;')
@@ -397,10 +407,17 @@ def wrapper(kernel, call, listed, order, extra, own={}, layer=()):
 HAND = re.compile(r'^// @kernel (\w+):(.*)\n((?:template <.*>\n)?)static void (\w+)\(([^{]*)\) \{', re.M)
 
 
+def hand_sources(here, library):
+    """Keep the order of the hand-written parts the same in the shader and its stamp."""
+    core = f'{here}/solve_{library}_core.metal'
+    if library == 'effect':
+        return [core, f'{here}/solve_effect_lens_core.metal']
+    return [core] if os.path.exists(core) else []
+
+
 def build(library, loops, root, here):
     core = open(f'{here}/solve_core.metal').read()
-    own = f'{here}/solve_{library}_core.metal'
-    hand = open(own).read() if os.path.exists(own) else ''
+    hand = '\n'.join(open(p).read() for p in hand_sources(here, library))
     t = Solve(root, translate.natives(core + '\n' + hand))
     made, roots = {}, []
     for kernel, spec in loops.items():
@@ -445,8 +462,12 @@ def build(library, loops, root, here):
         extra = {f'push_{n}': p for n, p in spec.pushes.items()}
         kernels.append(wrapper(kernel, f'{spec.module}_k_{kernel}', listed, order, extra, spec.own, spec.layer))
     # The kernels written by hand get the same wrapper.
+    names = set(loops)
     for m in HAND.finditer(core + '\n' + hand):
         kernel, args, fn = m[1], m[2].split(), m[4]
+        if kernel in names:
+            raise SystemExit(f'{library}: duplicate kernel {kernel}')
+        names.add(kernel)
         order = [p.strip().split(' ')[-1].lstrip('*&') for p in m[5].split(',')]
         kernels.append(wrapper(kernel, fn, [tuple(a.split('=')) for a in args], order, {}))
     first, last = hand.split(translate.MARK) if translate.MARK in hand else ('', hand)
@@ -456,15 +477,30 @@ def build(library, loops, root, here):
 
 
 def sources(here, library):
-    out = [__file__, translate.__file__, f'{here}/solve_core.metal', f'{here}/solve_{library}_core.metal']
+    out = [__file__, translate.__file__, f'{here}/solve_core.metal', *hand_sources(here, library), f'{here}/solve_{library}_loops.py']
     return [p for p in out if os.path.exists(p)]
+
+
+def separate(here):
+    """The libraries that list their loops in a file of their own, solve_NAME_loops.py."""
+    out = {}
+    for file in sorted(os.listdir(here)):
+        m = re.fullmatch(r'solve_(\w+)_loops\.py', file)
+        if m:
+            space = {'Loop': Loop}
+            exec(compile(open(f'{here}/{file}').read(), file, 'exec'), space)
+            out[m[1]] = space['LOOPS']
+    return out
 
 
 def main(check=False):
     here = os.path.dirname(os.path.abspath(__file__))
     root = os.path.join(here, '..', '..', '..', 'packages')
     bad = 0
-    for library, loops in LIBRARIES.items():
+    # Some tests have the shaders without the packages.
+    if not os.path.isdir(root):
+        return 0
+    for library, loops in {**LIBRARIES, **separate(here)}.items():
         needs = {s.module for s in loops.values()}
         if not all(os.path.exists(f'{root}/{m}/{m}.vel') for m in needs):
             continue
@@ -483,7 +519,8 @@ def main(check=False):
             continue
         try:
             names, text = build(library, loops, root, here)
-            text = f'// Made by solve.py from solve_core.metal, solve_{library}_core.metal and the\n// packages below. Do not edit: change those and run it again.\n// from {stamp(names)}: {" ".join(names)}\n{text}'
+            parts = ', '.join(os.path.basename(p) for p in hand_sources(here, library))
+            text = f'// Made by solve.py from solve_core.metal, {parts} and the\n// packages below. Do not edit: change those and run it again.\n// from {stamp(names)}: {" ".join(names)}\n{text}'
         except (SystemExit, Exception) as e:
             if '--trace' in sys.argv:
                 raise

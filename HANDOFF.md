@@ -1,0 +1,96 @@
+# Handover: 2D drawing, effects and the film look on the GPU
+
+For the person or agent who goes on with this work. State of 29 December 2026.
+
+Velashot is a full port of [Bloodshot](https://github.com/anomalyco/bloodshot), a film renderer written in Blood, to [Vela](https://github.com/xcrap/vela), for Macs with Apple Silicon. The engine is complete, tested and on `main`. The path tracer and the simulations also run on the GPU with `--gpu`. This branch adds the rest: 2D drawing, layers, effects, stamps and the film look.
+
+## Which branch to use
+
+Test `gpu2d-mac-ci` for the shared stage and canvas optimizations. The previous build on `gpu2d` at `f2fe649` includes cloth, lens cards and codec effects. `main` at `42de227` supplies reference frames. Leave `wip/sand` separate.
+
+The [hosted Mac results](docs/port/gpu2d.md#mac-validation) cover Metal compute and the 2D comparisons. The hosted GPU cannot trace rays. Use a physical Mac for the full check and speed measurements.
+
+## Run on a physical Mac
+
+Use a native Apple Silicon terminal in a logged-in desktop session. Have Git, Python 3, Rust, Xcode with the Metal compiler, FFmpeg and ffprobe available. FFmpeg needs libx264, libx264rgb, libx265 with 10-bit support, libsvtav1, libvpx-vp9 and libopus. Allow at least 25 GiB free on the project volume at each check, plus room for the Desktop output.
+
+The launcher is in Git. From the `gpu2d-mac-ci` branch, with a Codex SSH profile named `velashot`, run:
+
+```sh
+git pull --ff-only && ./Velashot.command --ssh velashot
+```
+
+From any other branch, read the launcher from Git without switching branches or touching local edits:
+
+```sh
+git fetch origin gpu2d-mac-ci && git show FETCH_HEAD:Velashot.command | bash -s -- --ssh velashot
+```
+
+Use the profile for the intended workspace. To use the signed-in Codex CLI directly, replace `--ssh velashot` with `--cloud ENV_ID ED25519_BASE64`, using the environment ID and verified public host key from that workspace. Keep both out of Git. Omit the arguments to keep results local.
+
+The launcher manages its own checkout in `~/Velashot-Mac-check/velashot`. It clones on `main` for reference, switches to `gpu2d-mac-ci` and pulls fast-forward updates only. It stops if the dedicated checkout has edits. Each run creates a new Desktop folder. Only the short `summary.txt` goes over SSH, including on failure. Paths, full logs, source and movies stay on the Mac. Reports arrive under `/workspace/velashot-reports/`, outside Git. Tell the agent when the transfer finishes. To retry just the transfer, append `--send` and the report folder to the same command.
+
+After a failed local suite, the dedicated checkout can resume with:
+
+```sh
+cd "$HOME/Velashot-Mac-check/velashot" && git pull --ff-only && ./mac-check --resume --copy
+```
+
+This verifies the previous full run's Git index, test manifest, stage files and logs. A failed or changed batch runs again. Changes to the renderer or missing history cause a fresh run. The same GPU skip checks, frame comparisons and timings apply. A resumed result has a separate marker and cannot replace a fresh staged check before integration.
+
+With `--copy`, the Mac copies the short summary to the clipboard. If you also specify an SSH destination before `--copy`, the clipboard is used only if delivery fails. The cloud option checks installed Codex CLIs and both standard Codex.app locations for the required tunnel option. With an older CLI, use a configured SSH profile or paste the summary. No upgrade is required for local testing.
+
+For an existing clean test checkout with local `main`, use `./mac-check` directly. It runs `bash tools/check-mac.sh` and prepares the same summary.
+
+The script verifies Metal compute and ray tracing. It clones `https://github.com/xcrap/vela.git` from `dev/0.8` into a new sibling folder, checks out `b79c94c54eda233a4d210d2919b6ad81de41c09b` and initializes the submodules recursively. An existing sibling must already have this revision and all 14 pinned submodules. It installs no system software, changes no branches and publishes nothing.
+
+- `bash tools/check-mac.sh --preflight` checks the machine, setup and generated shaders.
+- The default runs `sh tools/check.sh base`, then a fresh named check of all 593 tests and 14 frames. It rejects missing tests, skipped GPU or movie checks, CPU differences, GPU fallback and changed source trees. It also compares four individual 1080p 2D frames and 14 sequence frames against CPU output. Each sequence uses one worker so that a previous frame can affect the next one.
+- After those checks, it measures the three films below at 1, 2, 4, 6 and 10 workers. Each run keeps its report, comparison frames, logs, 15 silent benchmark clips and timings in a new `Velashot-check-*` directory on the Desktop. Detailed build logs stay under `.build/check`.
+- `--check-only` leaves out the timings. After a successful full check, use `python3 -B tools/bench2d.py --out "$HOME/Desktop" --repeat 3` for repeated measurements. The tool takes the median time per film and suggests the fewest workers within 2% of the fastest rate. It does not change the default.
+
+If a check fails, keep the first failing log. Report the test name and relevant error without private paths. A failed or partial run cannot qualify new binaries for timing.
+
+Vela needs Rust and builds itself the first time. Newer versions of Vela, up to at least 857cc90, cannot link very small programs that have a C file beside them (`_vx_retain` or `_vx_release` is undefined), and the tests `guide` and `launcher` fail with them. So stay with b79c94c until that is repaired.
+
+For Bloodshot's own shaders, clone it into `.upstream/bloodshot` and check out `c3226e3`. Use it as reference only.
+
+## Read first
+
+1. [docs/port/gpu2d.md](docs/port/gpu2d.md): the plan, the rules, the numbers of the buffers, how a canvas is shared
+2. The section "State" in [gpupaint.md](docs/port/gpupaint.md), [gpulook.md](docs/port/gpulook.md), [gpueffect.md](docs/port/gpueffect.md) and [gpustamp.md](docs/port/gpustamp.md): done, half done, next steps, what we learned
+3. [docs/PORT.md](docs/PORT.md) and [ARCHITECTURE.md](ARCHITECTURE.md): rules for every package
+4. [docs/port/gpusolve.md](docs/port/gpusolve.md) and the head of `native/mac/shaders/solve.py`: how loops of our packages become Metal kernels
+5. `docs/primer.md` of Vela. The language is new, so trust it over habit
+
+## What remains
+
+1. Run the new candidate on a physical Mac. On a Mac already set up by the launcher, `~/Velashot-Mac-check/velashot/Velashot.command --copy` pulls it, runs a fresh check and copies the summary.
+2. Compare the worker measurements against the previous run below. The default remains four workers.
+3. Keep the candidate separate until the exact changes for `gpu2d` pass the full staged check. Preserve `main` and the owner decisions below.
+
+The M4 Pro run of `f2fe649` passed 593 tests (587 verified earlier and six rerun), 12 exact CPU frames, two ray frames and four full HD comparisons. These are the previous rates in frames per second at 1920x1080 with eight shutter samples, one timed run per worker count, including encoding. The stop frame is excluded.
+
+| Film | Frames | 1 | 2 | 4 | 6 | 10 | Goal |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Write It Plain | 60–180 | 63.70 | 99.76 | 123.84 | 123.24 | 78.43 | 100 |
+| Release Day | 60–180 | 3.91 | 6.77 | 10.85 | 12.49 | 14.16 | 100 |
+| Copper Relay | 0–150 | 83.24 | 106.87 | 115.43 | 110.57 | 85.43 | 60 |
+
+## Rules
+
+- The CPU stays the default. Without `--gpu` every byte of a picture stays as it is. With it, no channel is off by more than 1 of 255. Write down each exception with its reason.
+- A GPU test can return success after printing `skipped` or `not checked`. Check the logs before counting passes.
+- Commit a part when it is finished and tested. Name the files, no `git add -A`: Vela's compiler sometimes leaves files in the folder for a moment.
+- Before a commit, stage the files and run `sh tools/check.sh NAME`. It tests exactly what is staged: all tests, the shaders against the packages, and 14 frames of the films. The 12 without `--gpu` must stay the same. `gpu_big.png` and `gpu_fur.png` previously differed from `main` by one in 96 of 6,220,800 and 6 of 921,600 values respectively. Measure both again on this candidate.
+- If several agents work at once, no two change the same files.
+
+## Decisions for the owner
+
+- Steam under a sky is about 5% too dark in our test, as probably in Bloodshot. A finer grid repairs most of it but differs from Bloodshot.
+- Should the calmer water, `liquid.calm`, be on by default?
+- The browser pages of `performance` need three npm packages: three, esbuild and gltf-validator.
+- Velashot's own code has no LICENSE file yet. The README says MIT.
+- Sand, snow and mud on the GPU: finish and add them, or not?
+
+Never tried for real: listening to the sound, the preview with a mouse, two Macs that render together, Blender with a window, and Bloodshot itself beside it.

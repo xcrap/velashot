@@ -1,6 +1,6 @@
 // Made by solve.py from solve_core.metal, solve_sprite_core.metal and the
 // packages below. Do not edit: change those and run it again.
-// from ec26d616bf59383286232ae7ff03dff12b14c2b4: color fluid num particle random solve stage stagepaint vec
+// from d10942ce4828ea30f5deaef799e02bb1416e3097: color fluid num particle random solve stage stagepaint vec
 // What every solver on the GPU shares: numbers, vectors, sums over all cells and
 // prefix sums. solve.py puts the kernels that it makes from the packages behind it.
 #include <metal_stdlib>
@@ -867,6 +867,18 @@ fragment float4 spriteInk(SpriteBox in [[stage_in]], float4 under [[color(0)]], 
     if (view.additive) return under + in.ink * f;
     float keep = 1.f - in.ink.w * f;
     return float4(under.rgb * keep + in.ink.rgb * f, under.w * keep);
+}
+
+// Composite only the scissored part of the render target. In ordinary mode
+// layer.w is transmittance. For additive light it is the sum of coverages.
+kernel void spriteOverlay(texture2d<float, access::read> layer [[texture(0)]], device float *c [[buffer(0)]],
+                          constant uint *args [[buffer(1)]], uint2 offset [[thread_position_in_grid]]) {
+    uint2 xy = offset + uint2(args[0], args[1]);
+    float4 ink = layer.read(xy);
+    float keep = args[4] ? 1.f : ink.w;
+    device float *p = c + 8 + (xy.y * args[2] + xy.x) * args[3];
+    for (uint i = 0; i < 3; i++) p[i] = p[i] * keep + ink[i];
+    if (args[3] == 4) p[3] = min(p[3] * keep + (args[4] ? ink.w : 1.f - ink.w), 1.f);
 }
 
 // kernel every: p=buffer out=buffer

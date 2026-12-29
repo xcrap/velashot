@@ -1,0 +1,298 @@
+// The shutter, held pictures and encoder input. Everything stays in memory.
+import canvas
+import encode
+import film
+import gpu
+import gpucanvas
+import gpuframe
+import gpupaint
+import gpusolve
+import host
+import num
+
+fn expect(ok: bool, why: string) { if !ok { fail(why) } }
+
+// Exact multiples of 1/256 so that the CPU and GPU must agree bit for bit.
+// The last thread has one, two, three or four real channels.
+fn shutter(w: u64, channels: u64) -> Result {
+    tap = gpucanvas.make(w, 19, 960.0, 540.0, channels)
+    sum = gpucanvas.make(w, 19, 960.0, 540.0, channels)
+    for i in 8..tap.len { tap[i] = floatBits(f64(i % 257) / 256.0) }
+    tap[8] = 0x7FF8000000000000
+    tap[tap.len - 1] = 0xFFF0000000000000
+    invalid = gpupaint.gather(mut sum, tap, fromBits(tap[8]))
+    expect(!invalid.ok, "the shutter accepted a non-finite weight")
+    first = gpupaint.gather(mut sum, tap, 0.25)?
+    expect(first == 2 && gpucanvas.there(sum), "the shutter lost its count or its pixels")
+    for i in 8..tap.len { tap[i] = floatBits(0.5) }
+    second = gpupaint.gather(mut sum, tap, 0.75)?
+    expect(second == 0, "the second exposure kept the dropped count")
+    for i in 8..sum.len {
+        want = 0.375
+        if i != 8 && i != sum.len - 1 { want = want + f64(i % 257) / 1024.0 }
+        if fromBits(sum[i]) != want { fail("wrong shutter sum at " + text(i)) }
+    }
+
+    // A changed look has the same pixels. A change to the last channel has the same header.
+    header = array(8)
+    fresh = gpupaint.repeat(sum, mut header)?
+    held = gpupaint.repeat(sum, mut header)?
+    expect(!fresh && held, "first and second frame")
+    sum[7] = 123
+    mark = gpupaint.repeat(sum, mut header)?
+    expect(!mark && header[7] == 123, "a held frame lost its look")
+    sum[sum.len - 1] = floatBits(0.125)
+    changed = gpupaint.repeat(sum, mut header)?
+    again = gpupaint.repeat(sum, mut header)?
+    expect(!changed && again, "last channel of a held frame")
+    return success("")
+}
+
+// Even if an intervening operation clears register zero, the shutter must
+// report each invalid channel once and only after the last sample.
+fn counts() -> Result {
+    a = gpucanvas.make(213, 11, 213.0, 11.0, 3)
+    b = gpucanvas.make(213, 11, 213.0, 11.0, 3)
+    for k in 0..8 {
+        b[8 + k] = 0x7FF8000000000000
+        count = gpupaint.gatherAt(mut a, b, 0.125, k, 8)?
+        if k < 7 { expect(count == 0, "early shutter count") } else { expect(count == 36, "lost shutter count") }
+        steps = stringVector()
+        gpusolve.hold(mut steps, 0, 777)
+        gpusolve.run("paint", mut steps)?
+    }
+    return success("")
+}
+
+fn plate() -> Result {
+    p = gpucanvas.make(131, 129, 960.0, 540.0, 4)
+    c = gpucanvas.make(131, 129, 960.0, 540.0, 3)
+    mixed = gpupaint.gather(mut p, c, 0.5)
+    expect(!mixed.ok, "a shutter mixed different channel counts")
+    for i in 8..p.len { p[i] = floatBits(f64(i % 257) / 256.0) }
+    gpupaint.undress(p, mut c)?
+    for i in 0..c[0] * c[1] {
+        for k in 0..3 {
+            at = 8 + 3 * i + k
+            if c[at] != p[8 + 4 * i + k] { fail("wrong plate color") }
+            c[at] = floatBits(1.0 - fromBits(c[at]))
+        }
+    }
+    gpupaint.dress(mut p, c)?
+    for i in 8..p.len {
+        want = f64(i % 257) / 256.0
+        if i % 4 != 3 { want = 1.0 - want }
+        if fromBits(p[i]) != want { fail("wrong finished color or alpha at " + text(i)) }
+    }
+    return success("")
+}
+
+// Compare codes, since a difference of one in a 16-bit code can change both bytes.
+fn code(data: u8[], i: u64, size: u64, layout: u64) -> u64 {
+    if size == 1 { return data[i] }
+    n = data[i] + data[i + 1] * 256
+    if layout == u64(encode.Layout.Yuv420p10) {
+        if n % 64 != 0 { fail("10-bit samples must be left aligned") }
+        return n / 64
+    }
+    return n
+}
+
+// A ramp, a black edge, highlights and varying coverage. Include odd sizes and
+// a 4:2:0 plane that ends halfway through a word.
+fn frames(w: u64, h: u64, channels: u64) -> Result {
+    c = gpucanvas.make(w, h, 960.0, 540.0, channels)
+    for i in 0..w * h {
+        at = 8 + i * channels
+        alpha = 1.0
+        if channels == 4 {
+            alpha = f64(i % 257) / 256.0
+            c[at + 3] = floatBits(alpha)
+        }
+        c[at] = floatBits(alpha * f64(i % w) / f64(w - 1))
+        c[at + 1] = floatBits(alpha * f64(i / w) / f64(h - 1))
+        c[at + 2] = floatBits(alpha * (f64(i % 41) / 32.0 - 0.125))
+    }
+    for plain in 0..2 {
+        host.hostPlain(plain)
+        for layout in 0..6 {
+            want = host.hostFrame(c, layout)
+            out = heap(want.len)
+            before = gpu.pictures()
+            got = gpuframe.pack(c, layout, mut out)
+            if want.len == 0 {
+                expect(!got.ok, "odd 4:2:0 frame accepted")
+                continue
+            }
+            if !got.ok { fail(got.error) }
+            expect(gpu.pictures() > before, "the GPU did not pack a frame")
+            size = 2
+            if layout == u64(encode.Layout.Bgra8) || layout == u64(encode.Layout.Yuv420) { size = 1 }
+            sum = 0.0
+            for i in 0..want.len / size {
+                d = num.abs(f64(code(want, i * size, size, layout)) - f64(code(out, i * size, size, layout)))
+                if d > 1.0 { fail("layout " + text(layout) + " at sample " + text(i) + " is off by " + text(d)) }
+                sum = sum + d
+            }
+            expect(sum < 0.02 * f64(want.len / size), "mean frame error for layout " + text(layout))
+            short = heap(want.len - 1)
+            bad = gpuframe.pack(c, layout, mut short)
+            expect(!bad.ok, "a short output buffer was accepted")
+        }
+    }
+    host.hostPlain(0)
+    return success("")
+}
+
+fn draw(rig: u64[], asset: u8[], shot: film.Shot, mut c: u64[]) {
+    c[7] = shot.ns
+    for i in 8..c.len { c[i] = floatBits(f64((i + shot.ns) % 521) / 521.0) }
+    c[10] = 0x7FF8000000000000
+}
+
+fn finish(rig: u64[], mut c: u64[]) {
+    if gpusolve.wanted() {
+        expect(gpucanvas.there(c) && gpu.pictures() >= 3, "the shutter did not run on the GPU")
+        if arg(2) == "replay" {
+            host.hostSolveOff(2)
+            print("failed during finish")
+        }
+    }
+    c[8] = floatBits(fromBits(c[8]) + 0.25)
+}
+
+// A failure after the last tap must restart the whole frame. Compare with
+// a fresh CPU frame down to the bits of the doubles and the mark of the look.
+fn pictureTest(replay: bool) {
+    plan = film.Plan(321, 181, 24, 3, 0, 1, 0, 24)
+    rig = array(0)
+    asset = heap(0)
+    picture = film.paintAt(plan, 12, 500000000, rig, asset, draw, finish)
+    expect(host.hostNoted(film.DROPPED) == 3, "lost or double-counted dropped channels")
+    expect(picture[7] == film.tapNs(500000000, 24, 2, 3), "wrong look after the shutter")
+    if !gpu.chosen() {
+        expect(gpu.pictures() == 0, "the shutter ran without --gpu")
+        return
+    }
+    expect(gpu.pictures() >= 3 && gpusolve.gone() == replay, "unexpected CPU fallback state")
+    if !replay { host.hostSolveOff(1) }
+    reference = film.paintAt(plan, 12, 500000000, rig, asset, draw, finish)
+    if replay {
+        expect(host.same(picture, reference), "the retried picture differs from the CPU")
+        return
+    }
+    a = canvas.toRgb8(reference)
+    b = canvas.toRgb8(picture)
+    expect(a.len == b.len, "the shutter changed the picture size")
+    sum = 0.0
+    for i in 0..a.len {
+        d = num.abs(f64(a[i]) - f64(b[i]))
+        if d > 1.0 { fail("finished picture differs at channel " + text(i)) }
+        sum = sum + d
+    }
+    expect(sum < 0.02 * f64(a.len), "too much error after the shutter and finish")
+}
+
+// The pixels before the finish never change. The stage asks for red twice,
+// green twice, then a different look while the GPU fails.
+fn marked(rig: u64[], asset: u8[], shot: film.Shot, mut c: u64[]) {
+    c[7] = 1 + shot.frame / 2
+}
+
+fn tint(rig: u64[], mut c: u64[]) {
+    mark = c[7]
+    print("finish " + text(mark))
+    if mark == 3 {
+        host.hostSolveOff(2)
+        return
+    }
+    expect(mark == 1 || mark == 2, "wrong movie look")
+    for i in 0..c[0] * c[1] { c[8 + 3 * i + mark - 1] = floatBits(1.0) }
+}
+
+fn movie() {
+    plan = film.Plan(192, 128, 24, 3, 0, 1, 0, 5)
+    layout = u64(encode.Layout.Bgra8)
+    rig = array(0)
+    asset = heap(0)
+    header = array(8)
+    held = heap(host.hostFrameSize(plan.width, plan.height, layout))
+    for f in 0..4 {
+        ok = film.movieBytes(plan, f, layout, rig, asset, marked, tint, mut header, mut held)
+        expect(ok && header[7] == 1 + f / 2, "movie look was lost")
+        for i in 0..held.len {
+            want = 0
+            if i % 4 == 3 || i % 4 == 2 - f / 2 { want = 255 }
+            if held[i] != want { fail("wrong movie byte on frame " + text(f)) }
+        }
+    }
+    accepted = film.movieBytes(plan, 4, layout, rig, asset, marked, tint, mut header, mut held)
+    expect(!accepted && header[0] == 0, "a failed movie frame was accepted or cached")
+    expect(gpusolve.gone() && !gpu.drawing(), "the next movie frame would still use the GPU")
+}
+
+// A guest has ordinary CPU pages. Failed readback must leave its words intact.
+fn guest() -> Result {
+    c = array(8 + 31 * 3)
+    c[0] = 31
+    c[1] = 1
+    c[7] = 17
+    for i in 8..c.len { c[i] = floatBits(f64(i)) }
+    host.hostCanvasGuard(1)
+    slot = gpucanvas.bring(c)?
+    host.hostSolveOff(2)
+    gpucanvas.touched(mut c)
+    expect(host.hostCanvasGuard(0) == 1, "failed guest readback went unnoticed")
+    expect(c[0] == 31 && c[1] == 1 && c[7] == 17, "a failed readback changed the header")
+    for i in 8..c.len { if fromBits(c[i]) != f64(i) { fail("a failed readback changed guest pixels") } }
+    return success("")
+}
+
+fn main() {
+    if arg(2) == "exposure" {
+        plan = film.Plan(321, 181, 24, 3, 0, 1, 0, 24)
+        rig = array(0)
+        asset = heap(0)
+        host.hostNote(90, 1)
+        expect(gpu.drawing(), "a liquid warning disabled tracing")
+        host.hostSolveOff(2)
+        c = film.expose(plan, 12, rig, asset, draw)
+        expect(gpusolve.gone() && !gpu.drawing(), "a failed exposure stayed on the GPU")
+        expect(host.hostCanvasGuard(3) == 0 && host.hostNoted(film.GATHERING) == 0, "shutter still open")
+        expect(host.hostNoted(film.DROPPED) == 3, "the failed exposure counted twice")
+        ref = film.expose(plan, 12, rig, asset, draw)
+        expect(host.same(c, ref), "unfinished exposure replay differed")
+        print("exposure ok")
+        return
+    }
+    if arg(2) == "movie" {
+        movie()
+        print("movie ok")
+        return
+    }
+    if arg(2) == "replay" || arg(2) == "picture" {
+        pictureTest(arg(2) == "replay")
+        print(arg(2) + " ok")
+        return
+    }
+    if arg(2) == "guest" {
+        guest()?
+        print("guest ok")
+        return
+    }
+    ready = gpu.compute()
+    if !ready.ok {
+        print("skipped: " + ready.error)
+        return
+    }
+    expect(!gpusolve.wanted(), "the GPU was enabled without --gpu")
+    for w in 16..20 { shutter(w, 3)? }
+    shutter(17, 4)?
+    counts()?
+    plate()?
+    for channels in 3..5 {
+        frames(130, 134, channels)?
+        frames(131, 129, channels)?
+    }
+    print("gpupaint ok")
+}

@@ -10,9 +10,9 @@ It is a port of [Bloodshot](https://github.com/anomalyco/bloodshot) (MIT, © 202
 
 ## What you need
 
-- A Mac with Apple Silicon. Velashot has only run on an M4 Pro with macOS 27.2.
+- A Mac with Apple Silicon. The 2D renderer can use Metal without ray tracing. The 3D tracer needs a GPU that supports ray tracing to run with `--gpu`.
 - Xcode or its command line tools, for `clang`.
-- The Vela compiler, version 0.8.0-dev, in a folder named `vela` beside this one. It is on the branch `dev/0.8`, because `main` still has 0.7, which cannot build Velashot. `VELA=/path/to/vela` names another place. Vela builds itself the first time and needs Rust for that.
+- The Vela compiler, version 0.8.0-dev at commit `b79c94c` on `dev/0.8`, in a folder named `vela` beside this one. Follow the [setup steps](docs/guide/setup.md#what-you-need) to get that version and its submodules. `VELA=/path/to/vela` names another place. Vela builds itself the first time and needs Rust for that.
 - `ffmpeg` and `ffprobe` for `velashot project`, for tools that read movies, and for GIF, WebM and AV1. Films render to H.264, HEVC and ProRes without them.
 - `python3` for the tests. It comes with the command line tools.
 - Blender is optional. Velashot can use the denoiser that comes with it, and a project can show pictures from a scene that is open in it.
@@ -61,6 +61,7 @@ The first command that needs a film builds it, which takes a few seconds. `f92` 
 ## Render a heavy film
 
 ```sh
+./velashot frame copper_relay f92 target/contact-gpu.png --gpu
 ./velashot frame celadon f57 target/gpu.png --gpu
 BLOODSHOT_DENOISE=oidn ./velashot frame celadon f57 target/clean.png --size 640x360 --spp 16
 ./velashot render copper_relay target/copper_relay.mp4 --timeout 600
@@ -68,7 +69,8 @@ BLOODSHOT_DENOISE=oidn ./velashot frame celadon f57 target/clean.png --size 640x
   --out target/frames --mux target/farm.mp4 --fps 60
 ```
 
-- `--gpu` traces 3D scenes on the Mac's GPU and draws everything that the CPU tracer draws. Our own denoiser and a few other steps stay on the CPU. [gpuwide.md](docs/port/gpuwide.md) has the times and the differences.
+- Films draw on the CPU by default. With `--gpu`, Metal can paint shapes and text, combine layers, apply effects and stamps, mix shutter samples for motion blur and give the frame its film look. If a GPU pass fails while drawing a 2D still or movie, the worker redraws the whole frame on the CPU before writing it.
+- The same flag turns on [3D path tracing](docs/port/gpuwide.md) and [simulations](docs/port/gpusolve.md) on the GPU, including liquids, impacts, fires, plumes, steam, rivers and particle sprites.
 - `BLOODSHOT_DENOISE=oidn` cleans 3D pictures with Intel's denoiser, which comes with Blender. It was better than our own in every scene that we measured, see [oidn.md](docs/port/oidn.md).
 - `--timeout` ends a render that takes longer than so many seconds.
 - `--aov-dir DIR` writes layers of 3D frames as EXR files for compositing: color, depth, normals, mattes and light groups. `--aov albedo,depth` picks some.
@@ -172,6 +174,7 @@ Bloodshot has about 293,000 lines of Blood outside its tests. Most of that has a
 | Fonts, type styles, animated text, captions | [text](docs/port/text.md) |
 | The 2D stage, its camera, interface parts, automatic layout | [stage](docs/port/stage.md) |
 | Film looks, lenses, grain, stamps | [look](docs/port/look.md) |
+| 2D drawing, effects, motion blur and film looks on the GPU | [gpu2d](docs/port/gpu2d.md) |
 | Modeling, sculpting, textures, skies, materials, OBJ and glTF | [mesh](docs/port/mesh.md), [surface](docs/port/surface.md) |
 | Path tracing on the CPU and the GPU, Intel's denoiser | [tracer](docs/port/tracer.md), [gpuwide](docs/port/gpuwide.md), [oidn](docs/port/oidn.md) |
 | Rigid bodies, breaking, cloth, soft bodies, rods | [bodies](docs/port/bodies.md), [cloth](docs/port/cloth.md) |
@@ -189,7 +192,8 @@ Bloodshot has about 293,000 lines of Blood outside its tests. Most of that has a
 
 [COVERAGE.md](docs/COVERAGE.md) has the whole list. The main gaps:
 
-- **Slower than in Bloodshot:** the 2D stage and its effects, the film look, shutter blur, caustics and some other steps of the path tracer run on the CPU here and on the GPU there. With `--gpu`, path tracing, liquids, impacts, fires, plumes, steam, rivers and particle sprites do use the GPU.
+- **Work that stays on the CPU.** The CPU shapes letters, finds the edges of paths and runs stamps that call a function of your own for each pixel. It also handles the linear engine of `project`, photon caustics and our denoiser for wide scenes.
+- **Checks still to run.** The full staged check includes two frames that need GPU ray tracing. Both hosted runs used a virtual GPU without it. The speed of 2D movies and the best number of workers still need measuring on a physical Mac.
 - **Refused with a message:** `velashot performance verify` and `--viewer`, so `performance studio` has no page to show. They need Three.js and other packages for Node, which Velashot does not download.
 - **Left out:** Bloodshot for Linux and Windows, its installer, `lexicon` (rules for the Blood language) and the benchmark for liquids on the GPU.
 
@@ -209,6 +213,8 @@ These parts have tests, but have never been used for real:
 ```
 
 Without names it runs all tests, which takes long: there are hundreds. Each test is a small program that gets built first. Six run at the same time, and `VELASHOT_TEST_JOBS=2` makes it two.
+
+Two [Mac runs](docs/port/gpu2d.md#mac-validation) each passed 22 selected tests. All 12 CPU frames matched `main` byte for byte. Of four 1080p frames drawn on both processors, three matched exactly. In Copper Relay, 53 of 6,220,800 color values differed by 1 out of 255.
 
 [docs/PORT.md](docs/PORT.md) has the rules of the port, and [docs/LANGUAGE_GAPS.md](docs/LANGUAGE_GAPS.md) what Vela lacked for it.
 
