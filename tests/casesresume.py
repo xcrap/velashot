@@ -94,7 +94,12 @@ for name, stop in (('hold.mov', 2), ('move.mov', 4)):
     kept = sorted(f for f in os.listdir(name + '.resume') if f.endswith('.raw'))
     check(status != 0 and len(kept) == stop and not os.path.exists(name), 'a stop at frame %d keeps those before it: %s' % (stop, kept))
     write(name + '.resume/%06d.raw.tmp' % stop, b'partial')
+    # What macOS leaves beside half a movie, and a file with another name that has to stay.
+    half = read(name + '.resume/movie.txt').decode()
+    write(half + '.sb-74d08597-oQMVFm', b'half')
+    write('other.' + half + '.sb-1', b'mine')
     status, said, drawn = film('--render', name, '--resume', *movie)
+    check(read('other.' + half + '.sb-1') == b'mine', 'a file with another name stays')
     check(status == 0 and frames(drawn) == list(range(stop, 8)), 'only the missing frames are painted: %s' % drawn)
     check(hashes(said) == fresh, 'the hashes after a stop at frame %d: %s' % (stop, hashes(said)))
     check(timeless(name) == timeless('direct.mov'), 'the movie after a stop at frame %d' % stop)
