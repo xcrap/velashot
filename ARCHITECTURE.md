@@ -76,6 +76,7 @@ Later packages document their functions in `docs/port/`:
 | [surface](docs/port/surface.md) | `sdf`, `texture*`, `material*` |
 | [mesh](docs/port/mesh.md) | `mesh`, `meshops`, `spline`, `meshio` |
 | [audio](docs/port/audio.md) | `sfx`, `loudness`, `wav`, `mix`, `music`, `audio*` |
+| [stage](docs/port/stage.md) | `stage*`, `kit*`, `comp`, `track2d` |
 | [vector2d](docs/port/vector2d.md) | `draw`, `shape`, `svg`, `layer`, `effect`, `transition` |
 | [look](docs/port/look.md) | `grade*`, `stamp*` |
 | [text](docs/port/text.md) | `font`, `lettering`, `typeset`, `reveal`, `caption` |

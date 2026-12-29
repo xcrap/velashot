@@ -1,0 +1,284 @@
+# stage
+
+The 2D stage, its camera and lens, the screen kit, compositions and the CPU tracker. Run `VELASHOT_TEST_JOBS=2 ./velashot test stage stagepaint stagetrunk stagesketch stageperformer stageparticle stagepuppet stagerich stagecamera stagelens kit kitaudio kitchart kitnote kittoken kitcode comp track2d`, which takes about 50 seconds. The test of `kit` also covers `kitcursor`, `kitmac`, `kitmenu` and `kitterm`.
+
+A titled card with a shadow, a picture, a line that rises into place and a camera move:
+
+```vela
+import clock
+import film
+import seq
+import stage
+import stagecamera
+import stagetrunk
+
+const PHOTO = 32
+const CAMERA = 33
+
+fn controls(mut knobs: dict, mut notes: stringVector) {}
+
+fn assets() -> u8[] { return heap(0) }
+
+fn setup(knobs: dict, asset: u8[]) -> u64[] {
+    b = vector()
+    stagetrunk.begin(mut b)
+    stagetrunk.addFaces(mut b, "")
+    stagetrunk.addImage(mut b, "photo.png")
+    script = vector()
+    seq.begin(mut script)
+    cam = stagecamera.make(mut script, 960.0, 540.0)
+    stagecamera.pushIn(mut script, cam, clock.ms(1500), 560.0, 220.0, 1.6, clock.ms(900))
+    stagecamera.reset(mut script, cam, clock.ms(4000), clock.ms(900))
+    stagecamera.keep(mut b, cam, script)
+    return stagetrunk.pack(b)
+}
+
+fn draw(rig: u64[], asset: u8[], shot: film.Shot, mut c: u64[]) {
+    s = vector()
+    stage.begin(mut s, c, shot.ns)
+    stage.fill(mut s, stage.ink(226, 231, 242, 1.0))
+    stagecamera.roll(mut s, rig, CAMERA, 60)
+    stage.card(mut s, stage.rect(250.0, 90.0, 460.0, 340.0), 24.0, stage.ink(255, 255, 255, 1.0), 0.4)
+    stage.image(mut s, PHOTO, stage.rect(270.0, 110.0, 420.0, 200.0), 1.0)
+    title = stage.style(30.0, stage.SEMIBOLD, stage.ink(24, 26, 36, 1.0))
+    stage.rise(mut s, "Harbor at dawn", 270.0, 330.0, title, clock.cubicOut(clock.ramp(shot.ns, clock.ms(300), clock.ms(500))), 26.0)
+    stage.show(mut c, s, rig)
+}
+
+fn finish(rig: u64[], mut c: u64[]) {}
+
+fn sound(knobs: dict) -> u64[] { return array(0) }
+
+fn main() { film.run("Card", clock.ms(6000), 60, 1, controls, assets, setup, draw, finish, sound) }
+```
+
+A frame is a list `s` that is filled in the order of painting and shown at the end. The list knows its time and holds no state from the frame before. `rig` is the trunk: the faces, pictures, drawings, movies and timelines that `setup` packed. Faces take slots 0 to 31, and everything else is numbered from 32 in the order it was added. The `add` functions return the slot.
+
+## Coverage
+
+All paths are under `src/stage`.
+
+| Upstream file | State | Notes |
+| --- | --- | --- |
+| stage_specs.blood | done | Specs are function arguments and small structs. `Prop`, `RectProp` and `ColorProp` are in `seq`, `SharedSheet` in `seqreel`. `RectProp.loose` is the largest `seq.trackLoose` of the four tracks |
+| stage_specs_tests.blood | partial | Limits, order, text and shapes are ported. Tests of packed GPU buffers and of fitting nodes to a layout have no counterpart |
+| frame.blood | partial | Layers, mattes, effects, adjustments, tags and limits are in `stage`. Missing: `set_cinema_grade`, for which a film calls `gradefilm.develop` in `finish`, and `subject`, which only collects bounds for upstream's scout |
+| draw.blood | done | In `stage` |
+| eval.blood, eval_tests.blood | done | `stage.show`, `base` and `top`. Encoding one GPU pass at a time and the count of allocations have no counterpart. The numbers are checked on pixels |
+| overlay.blood | done | Callouts and the vignette |
+| bleed.blood | done | |
+| glide.blood | done | Text stands at its exact place, so the cache of 24 probes is not needed. See Differences |
+| glide_rate_tests.blood | partial | The ramp of a camera move is checked. Exposure across a change of speed belongs to `motiontime` |
+| camera_tests.blood | done | |
+| sketch.blood, sketch_path.blood | done | Single strokes in `stage`, paths with fillets, hexagons, ripples and arrow heads in `stagesketch` |
+| svg.blood, svg_tests.blood, svg_ext_tests.blood | done | `stagetrunk.addSvg` and `stage.drawing` |
+| text_animator.blood | done | `stage.perform`, `performAlong` and `performPosed` over `typeset` |
+| rich_line.blood | done | `stagerich` |
+| particles_draw.blood | done | `stageparticle` |
+| performer.blood | done | `stageperformer` |
+| puppet.blood | done | `stagepuppet` over `rigpuppet` |
+| video.blood | done | `stagetrunk.addMovie` and `stage.movie` over `videoin` |
+| exr_plate.blood | not started | It hands a live stream of EXR frames from another process to the GPU. A rendered picture can go into the trunk with `addPlate` |
+| plate_ground.blood | done | `stage.ground` records it. Nothing reads it yet |
+| camera/rig2d.blood, rig2d_tests.blood | done | `stagecamera` |
+| camera/lens.blood, lens_shot.blood | done | `stagelens`, with the pixels of `mac/lens_mac.m` |
+| kit/palette.blood | done | `kit` |
+| kit/cursor.blood | done | `kitcursor` |
+| kit/macos.blood, macos_tests.blood | done | `kitmac` |
+| kit/menus.blood | done | `kitmenu` |
+| kit/terminal.blood | done | `kitterm`, and the typing in `kit` |
+| kit/audio_draw.blood | done | `kitaudio` |
+| kit/charts.blood | done | `kitchart` |
+| kit/annotate.blood | done | `kitnote` |
+| kit/token_stream.blood, explainer.blood, explainer_tests.blood | done | `kittoken`, and CodeDiff in `kitcode` |
+| comp/rate.blood, stack.blood, world.blood, plan.blood, plan_tests.blood | done | `comp` |
+| tracking/pyramid, klt, corners, support, estimate, anchor | done | `track2d` |
+
+Upstream has no phone and no button of its own. Its buttons are part of the dialog and the comment card, and so they are here.
+
+## Functions
+
+Lengths are points of a stage 960 wide. Times are nanoseconds. Colors are `stage.ink(r, g, b, alpha)` from sRGB bytes, or `stage.tone(rgb, alpha)` from linear light.
+
+### stagetrunk: what setup packs
+
+```vela
+begin(mut b)   pack(b) -> u64[]
+addFaces(mut b, extra)   addFace(mut b, face, extra)   addFont(mut b, bytes, extra) -> slot
+addImage(mut b, path)   addSymbol(mut b, name, points, weight, scale)   addTexture(mut b, t)   addPlate(mut b, canvas) -> slot
+addSvg(mut b, source) -> Result<u64>   addMovie(mut b, path)   addWords(mut b, words)   addList(mut b, list) -> slot
+sizeOf(trunk, slot) -> Size   list(trunk, slot, mut out)   find(trunk, slot, kind) -> u64
+```
+
+`extra` names characters besides ASCII and common signs.
+
+### stage: a frame
+
+```vela
+begin(mut s, c, ns)   beginSized(mut s, width, height, wide, high, ns)   show(mut c, s, trunk)
+base(mut c, s, trunk)   top(mut c, s, trunk)   check(s)   dropped(s)   trouble(s)
+backdrop(mut s)   front(mut s)   overlay(mut s)
+mask(mut s, r, radius) -> item   clipTo(mut s, item)   unclip(mut s)   bleedBegin(mut s)   bleedEnd(mut s)
+
+rect(x, y, w, h)   whole(s)   inset(r, by)   scaled(r, x, y, k)   cover(size, r)   contain(size, r)
+fill(mut s, ink)   panel(mut s, r, radius, ink)   card(mut s, r, radius, ink, shade)   pill(mut s, r, ink)   dot(mut s, x, y, radius, ink)
+box(mut s, r, corners, radius, ink)   border(mut s, width, ink)   shadow(mut s, blur, dy, alpha)
+gradient(mut s, r, radius, from, to, down)   glow(mut s, r, ink, spread)
+
+style(size, face, ink)   width(words, st)   lineHeight(size)   write(mut s, words, x, y, st)
+writeIn(mut s, words, x, y, h, st)   writeCentered(mut s, words, r, st)   writeRight(mut s, words, edge, y, h, st)
+rise(mut s, words, x, y, st, u, lift)   roll(mut s, old, new, x, y, was, st, u, travel)   loosen(mut s, loose)
+perform(mut s, line, x, y, stack, ranges)   performAlong(..., spans, origin)   performPosed(mut s, line, x, y, pose)
+
+pen(width)   butt(p)   trimmed(p, from, to)   comet(p, from, to, feather)   dashes(p, period, duty)
+line, curve, arc(mut s, ..., pen, ink)   triangle, quad, polygon   path(mut s, path, ink)   trace(mut s, path, stroke, ink)
+
+image(mut s, slot, r, alpha)   drawing(mut s, slot, r, alpha)   movie(mut s, slot, ns, r, alpha)   tint(mut s, ink)
+layerBegin(mut s, pose, look)   layerMapped(mut s, affine, look)   layerShaped(mut s, pose, basis, look)   layerEnd(mut s)
+matteSave(mut s, name)   matteUse(mut s, name, luma, invert)
+filter(mut s, fx)   filterMixed(mut s, fx, mix)   adjust(mut s, stack, opacity)   tables(mut s, slot)   grids(mut s, slot)
+surface, causticBar, causticDrop, beam, hatch, inkWater
+
+callTo(mut s, item, edge, label, detail, accent, callout())   callAt(mut s, x, y, ...)
+camera(mut s, x, y, zoom)   filmed(s, x, y)   seen(s, item) -> Rect   last(s) -> item   tag(mut s, name, r)   ground(mut s, r, ink)
+```
+
+`border`, `shadow` and `tint` change the shape before them. A layer uses `layer.Pose` and `layer.Look`. Every other stamp of `stamp*` can be drawn on the canvas between `base` and `top`.
+
+A frame that asks for too much stops the film with a message such as `stage: at 1.5 s the frame has 65 pictures, but a frame holds 64`. The limits are upstream's: 4,096 quads, triangles and strokes each, 96 backdrop shapes, 1,024 lights, 64 pictures, movies, clipped lines and layers each, 256 bled items, 64 emitters with 1,048,576 particles, 65,536 vertices, 131,072 faces and 256 rectangles of stamps.
+
+### Around the stage
+
+```vela
+stagesketch.path(mut s, points, closed, fillet, pen, ink)   cubic, hexagon, roundRect, ripple, arrowHead
+stageparticle.show(mut s, system, ns, additive, streak)
+stagepuppet.bind(points, faces, pins, poses, mut out) -> Result<bool>   bend(mut s, puppet, targets, poses) -> Result<bool>
+stageperformer.aim(eye, target, focal, x, y)   fit(height, points, x, y)   joint(p, take, which, ns) -> space.Spot
+stagerich.prose(mut s, trunk, words, x, y, st) -> x   badge(mut s, trunk, words, x, y, st, ink, fill) -> x
+
+stagecamera.make(mut script, wide, high) -> Rig   pan, pushIn, reset, dim, knock   keep(mut b, rig, script) -> slot
+stagecamera.roll(mut s, trunk, slot, fps) -> Pose   rollIn(..., shot)   plane(rig, pose, depth) -> layer.Pose
+stagecamera.sample(rig, timeline, ns, shot, fps) -> Pose   film(mut s, pose)
+
+stagelens.closeUp(u, v, pitch, yaw, roll, zoom, bokeh, aspect)   focusPull(from, to, zoom, roll, progress, aspect)
+stagelens.blend(a, b, u, aspect)   carryZoom   depthOfField   cover   flat()   set   get   project   unproject   blurAt
+stagelens.show(mut c, s, trunk, pose)   film(mut c, pose)
+```
+
+For parallax, draw a layer with `stagecamera.plane(cam, pose, 0.35)` behind the stage, or with a depth above 1 before it. `stagecamera.rigOf(trunk, slot)` returns `cam`.
+
+### The kit
+
+```vela
+kitmac.desktop(mut s, app, menus, clock, alpha)   menuBar   window(mut s, r, title, tabs, look) -> clip   inside(r, tabs, look)
+kitmac.light()   dark()   at(look, activeTab, alpha)   unfocused(look)   tabBar   lights
+kitcursor.show(mut s, x, y, cursor, ring)   arrow()   of(shape)   clicking(cursor, down, ripple)
+kitmenu.menu(mut s, items, x, y, open(hover, pop)) -> Rect   rowRect   dialog(mut s, words, sheet(pop), accent) -> Rect   buttonRect
+kitterm.pane(mut s, r, path, size, alpha) -> Pane   command(mut s, pane, words, u)   output(mut s, pane, lines, ink)   caret
+kitaudio.addSpectrum(mut b, track, spec)   addWaveform(mut b, track)   spectrum   ring   waveform
+kitchart.bars(mut s, r, title, names, notes, values, rising(start))   sparkline   baseline   price   change
+kitnote.redact   stamp   slam   comment(mut s, r, note, card, who)   cell   between
+kittoken.begin, word, becomes, badge, leaves, bracket, sweep, when   add(mut b, w) -> slot   show(mut s, rig, slot, x, y, fps)
+kitcode.begin, keep, insert, remove, put, step   add(mut b, w) -> slot   show(mut s, rig, slot, x, y, wide, sized(size), fps)
+kit.clip(mut s, item) -> was   clipRect   typed(s, u)   wrap   rims   plate   red, yellow, green, blue(alpha) ...
+```
+
+Lists are text with one entry a line. `u` runs from 0 to 1.
+
+### comp
+
+```vela
+w = vector()
+comp.begin(mut w)
+card = comp.make(mut w, 960.0, 540.0, motiontime.film(), clock.sec(3.0))
+comp.content(mut w, 0, clock.sec(3.0))
+root = comp.make(mut w, 960.0, 540.0, motiontime.video(), clock.sec(8.0))
+comp.nested(mut w, card, clock.sec(1.0), clock.sec(4.0))
+comp.startsAt(mut w, i64(clock.sec(1.0)))
+comp.place(mut w, 40.0, 0.0)
+slot = comp.add(mut b, w, root)
+```
+
+Rates belong to compositions, and all lengths and times are nanoseconds. After `content`, `null` or `nested`, these change the new layer: `hide`, `follow(parent)`, `startsAt`, `stretched`, `posed`, `anchor`, `place`, `scale`, `turn`, `fade` and `basis`. After `animate` and `bind(comp, layer)` come `placeKeys`, `scaleKeys`, `turnKeys` and `fadeKeys`. In a frame:
+
+```vela
+walk = vector()
+comp.start(mut walk, rig, slot, ns)
+while comp.more(mut walk, rig) {
+    leaf = comp.leaf(walk)      // id, comp, layer, depth, source ns, frame, time
+    look = comp.world(walk)     // map, opacity
+    stage.layerMapped(mut s, look.map, layer.faded(layer.plain(), look.opacity))
+    ...
+    stage.layerEnd(mut s)
+}
+```
+
+`compile`, `seek`, `step`, `frameNs`, `frameAt` and `sourceNs` return a `Result`, and `step` takes a callback that remaps time.
+
+### track2d
+
+```vela
+frames(w, h) -> u8[]   gray(canvas) -> u8[]   anchor(image, w, h, region, model, mut store) -> u64[]   advance(mut t, mut store, image) -> Problem
+sample(t) -> Sample   motion(t) -> Transform   project(transform, x, y)
+pyramid   point   points   detector   detect   estimate   mask, polygon, key, corner   support   draw   ...Masked
+```
+
+## Differences
+
+- **Order.** Shapes, text and pictures land in the order they were declared. Upstream draws all quads and then all text in each layer.
+- **Text** stands at its exact place unless `stage.loosen` pulls it to whole pixels, as the camera does at rest. Letters are set one at a time without ligatures. Widths are within 0.0007 em per letter of the system's. ROUNDED is up to 0.80 pixels off, and SERIF up to 0.46.
+- **Edges.** Straight sides cover pixels by area, and SVG and animated text are filled exactly. There is no tolerance and no budget of triangles for them. Shadows are within 0.0006 of the exact Gaussian.
+- **Clips** cut by every clip around them, including the round corners of the outer ones.
+- **Layers.** Upstream flattens a layer to a texture as large as the frame, so what stands outside is lost. Here it slides in whole. A layer with effects or a puppet is still cut at the frame. Layers do not nest, as upstream.
+- **Sketches** share the 4,096 strokes of a frame. The 384 of one upstream sketch are dropped.
+- **stage.adjust** takes no color to clear with.
+- **Puppets.** Folds are judged by relative area, with 1e-7 as the limit.
+- **Lens.** `stagelens` matches the Mac shader to 3e-15. From a blur of 6 pixels on it samples every second pixel, up to 0.0083 off. `gradelens` ports the Linux lens, takes the same poses and suits drafts.
+- **Kit.** Themes are light or dark instead of a struct of colors. The dark looks are new. The palette of `kitcode` is new, since upstream reads it from a package that is not in its source.
+- **kittoken** computes every pose from the time instead of a compiled timeline, and does not round to 1/256.
+- **comp** uses `f64` but refuses the numbers that overflow upstream's `f32`. Errors are messages. A child of a parent without area stays flat also at rest. Upstream does that only for animated parents.
+- **track2d** uses `f64`, up to 3.4e-7 pixels from upstream's `f32` results. `gray` replaces ffmpeg's conversion.
+
+## Time
+
+Milliseconds for one 1920 by 1080 frame on one thread of an M4 Pro that was also busy with other work. `film` renders frames in parallel.
+
+| Scene | ms |
+| --- | --- |
+| The card above, with its camera move | 18 |
+| Desktop with a window, menu, terminal, dialog and pointer | 41 |
+| Card between two blurred parallax layers, 4 and 14 points | 218 |
+| Lens without blur | 175 |
+| Lens with a blur of 9 pixels over most of the frame | 1,400 |
+| Tracker: gray, pyramid, corners, 200 points both ways, homography | 9, 0.9, 18, 1.4, 0.1 |
+
+A blurred layer costs as much as the box around all it holds. Two dots in opposite corners are cheaper in a layer each.
+
+The tracker finds a translation within 0.012 pixels, where upstream allows 0.05, and a homography within 0.064, where it allows 0.15.
+
+The tests write pictures of every kit component, of nine moments of a camera move and of compositions to `.build/test/NAME/`.
+
+## Requests
+
+- The auditing packages: read what `stage.ground` and `stage.tag` record, if contrast is to be checked against a 3D picture.
+
+## Language gaps
+
+A condition cannot go on in the next line:
+
+```vela
+if a > 1
+    && a < 5 { ... }                     // [syntax_error] Expected '{', found '&&'
+```
+
+`match` takes enums and no numbers:
+
+```vela
+match i { 0 { ... } _ { ... } }          // [syntax_error] Expected a name, found '0'
+```
+
+The parameters of a closure cannot be given types, which a reader would like to see:
+
+```vela
+each(fn[k](x: u64) { return x * k })     // [syntax_error] Expected ')', found ':'
+```

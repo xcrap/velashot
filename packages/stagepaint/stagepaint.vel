@@ -1,0 +1,1495 @@
+// The painters behind `stage`: boxes with borders and shadows, gradients, glows, strokes,
+// triangles and pictures, on a canvas or a plate. The formulas are those of the shaders
+// Bloodshot draws with, pkg/ui/mac/shaders.metal.inc: quad_fs, stroke_fs, tri_fs,
+// image_fs, clip_coverage and txb_text_coverage.
+//
+// Every painter reads one item of a stage list and a View that takes stage points to
+// pixels. `stage` writes the items. Films call `stage`, not this package.
+import num
+
+// An item: 0 kind, 1 length in words, 2 flags, 3 the item it is clipped to, 4 the layer
+// it belongs to, 5-8 its rect. The rest depends on the kind. Offsets count from the start
+// of the item, and lengths are stage points.
+const KIND = 0
+const SIZE = 1
+const FLAGS = 2
+const CLIP = 3
+const LAYER = 4
+const RECT = 5
+const BODY = 10
+
+// Box: fill, border, shadow. Gradient: fill to second ink. Glow: fill at the peak.
+const CORNERS = 10
+const RADIUS = 11
+const FILL = 12
+const BORDER = 16
+const EDGE = 17
+const BLUR = 21
+const DROP = 22
+const SHADE = 23
+const SECOND = 24
+const UPRIGHT = 28
+const RIM = 29
+const BOX = 30
+
+enum Corners { Sharp, Rounded, Squircle, Capsule, Circle }
+
+// A stroke: 10 its geometry (0 line, 1 curve, 2 arc), 11-16 the points of a curve, or
+// center, radius and the two angles of an arc.
+const FORM = 10
+const POINTS = 11
+const WIDTH = 17
+const INK = 18
+const FROM = 22
+const TO = 23
+const ROUND = 24
+const FEATHER = 25
+const PERIOD = 26
+const DUTY = 27
+const STROKE = 28
+
+// A triangle: 10-15 corners, 16-27 inks, 28 the edges that join another triangle (1 a-b,
+// 2 b-c, 4 c-a).
+const TRI = 29
+
+// Stage points to pixels: `px = x * k + dx`. `scale` is pixels per point without the
+// camera's zoom.
+struct View {
+    k: f64
+    dx: f64
+    dy: f64
+    scale: f64
+}
+
+fn at(s: vector, i: u64) -> f64 {
+    return fromBits(s[i])
+}
+
+fn finite(x: f64) -> bool {
+    return (floatBits(x) & 0x7FF0000000000000) != 0x7FF0000000000000
+}
+
+// ---- Clips: clip_coverage ----
+// A clip `u64[]` in pixels: 0 how many boxes cut it, 1-4 the sides of the innermost, 5 its
+// corner radius, 6 how far the coverage fades in from its top and bottom. Five words follow
+// for each box around it that cuts it too: its sides and its radius.
+
+fn open() -> u64[] {
+    return array(7)
+}
+
+// The clip in pixels for an item that is a box or a mask.
+fn clipOf(s: vector, item: u64, v: View, feather: f64) -> u64[] { return clipRoom(s, item, v, feather, 0) }
+
+// The same with room for `more` boxes around it.
+fn clipRoom(s: vector, item: u64, v: View, feather: f64, more: u64) -> u64[] {
+    c = array(7 + more * 5)
+    c[0] = 1
+    x = at(s, item + RECT)
+    y = at(s, item + RECT + 1)
+    w = at(s, item + RECT + 2)
+    h = at(s, item + RECT + 3)
+    c[1] = floatBits(x * v.k + v.dx)
+    c[2] = floatBits(y * v.k + v.dy)
+    c[3] = floatBits((x + w) * v.k + v.dx)
+    c[4] = floatBits((y + h) * v.k + v.dy)
+    c[5] = floatBits(radiusOf(s, item) * v.k)
+    c[6] = floatBits(feather * v.k)
+    return move c
+}
+
+// Cut a clip by a box around it, unless all of it lies inside.
+fn narrow(mut c: u64[], s: vector, item: u64, v: View) {
+    o = clipOf(s, item, v, 0.0)
+    if meets(o, fromBits(c[1]), fromBits(c[2]), fromBits(c[3]), fromBits(c[4])) == 2 { return }
+    at = 2 + c[0] * 5
+    for i in 0..5 { c[at + i] = o[i + 1] }
+    c[0] = c[0] + 1
+}
+
+// The corner radius an item is drawn with.
+fn radiusOf(s: vector, item: u64) -> f64 {
+    kind = s[item + CORNERS]
+    most = num.max(num.min(at(s, item + RECT + 2), at(s, item + RECT + 3)) * 0.5, 0.0)
+    if kind == u64(Corners.Sharp) { return 0.0 }
+    if kind == u64(Corners.Capsule) || kind == u64(Corners.Circle) { return most }
+    return num.clamp(at(s, item + RADIUS), 0.0, most)
+}
+
+// How much of the pixel with its top left at x, y lies in the clip. Straight sides cover
+// by area. Upstream asks whether the middle of the pixel is inside, which steps when a
+// side moves.
+fn cover(c: u64[], x: f64, y: f64) -> f64 {
+    if c[0] != 1 { return coverAll(c, x, y) }
+    x0 = fromBits(c[1])
+    y0 = fromBits(c[2])
+    x1 = fromBits(c[3])
+    y1 = fromBits(c[4])
+    if x >= x1 || y >= y1 || x + 1.0 <= x0 || y + 1.0 <= y0 { return 0.0 }
+    r = fromBits(c[5])
+    a = 1.0
+    px = x + 0.5
+    py = y + 0.5
+    if r > 0.01 && (px < x0 + r || px > x1 - r) && (py < y0 + r || py > y1 - r) {
+        dx = num.max(x0 + r - px, px - x1 + r)
+        dy = num.max(y0 + r - py, py - y1 + r)
+        a = num.clamp(0.5 - sqrt(dx * dx + dy * dy) + r, 0.0, 1.0)
+    } else {
+        a = (num.min(x + 1.0, x1) - num.max(x, x0)) * (num.min(y + 1.0, y1) - num.max(y, y0))
+    }
+    f = fromBits(c[6])
+    if f > 0.0 { a = a * num.clamp(num.min(py - y0, y1 - py) / f, 0.0, 1.0) }
+    return a
+}
+
+// The same for boxes in boxes. The nearest sides count, so sides that coincide cover once,
+// and of the corners the one that leaves least.
+fn coverAll(c: u64[], x: f64, y: f64) -> f64 {
+    a = 1.0
+    left = x
+    over = y
+    right = x + 1.0
+    under = y + 1.0
+    px = x + 0.5
+    py = y + 0.5
+    for k in 0..c[0] {
+        at = 1
+        if k > 0 { at = 2 + k * 5 }
+        x0 = fromBits(c[at])
+        y0 = fromBits(c[at + 1])
+        x1 = fromBits(c[at + 2])
+        y1 = fromBits(c[at + 3])
+        if x >= x1 || y >= y1 || x + 1.0 <= x0 || y + 1.0 <= y0 { return 0.0 }
+        r = fromBits(c[at + 4])
+        if r > 0.01 && (px < x0 + r || px > x1 - r) && (py < y0 + r || py > y1 - r) {
+            dx = num.max(x0 + r - px, px - x1 + r)
+            dy = num.max(y0 + r - py, py - y1 + r)
+            a = num.min(a, num.clamp(0.5 - sqrt(dx * dx + dy * dy) + r, 0.0, 1.0))
+        } else {
+            left = num.max(left, x0)
+            over = num.max(over, y0)
+            right = num.min(right, x1)
+            under = num.min(under, y1)
+        }
+    }
+    if left >= right || over >= under { return 0.0 }
+    a = a * (right - left) * (under - over)
+    if c[0] == 0 { return a }
+    f = fromBits(c[6])
+    if f > 0.0 { a = a * num.clamp(num.min(py - fromBits(c[2]), fromBits(c[4]) - py) / f, 0.0, 1.0) }
+    return a
+}
+
+// 0 if a pixel box lies outside the clip, 2 if the clip leaves all of it, else 1.
+fn meets(c: u64[], x0: f64, y0: f64, x1: f64, y1: f64) -> u64 {
+    if c[0] == 0 { return 2 }
+    how = meetsBox(c, 1, fromBits(c[6]), x0, y0, x1, y1)
+    for k in 1..c[0] {
+        if how == 0 { return 0 }
+        other = meetsBox(c, 2 + k * 5, 0.0, x0, y0, x1, y1)
+        if other < how { how = other }
+    }
+    return how
+}
+
+fn meetsBox(c: u64[], at: u64, f: f64, x0: f64, y0: f64, x1: f64, y1: f64) -> u64 {
+    a = fromBits(c[at])
+    b = fromBits(c[at + 1])
+    d = fromBits(c[at + 2])
+    e = fromBits(c[at + 3])
+    if !(d > a) || !(e > b) || x0 >= d || y0 >= e || x1 <= a || y1 <= b { return 0 }
+    r = fromBits(c[at + 4])
+    // Clear of the corners is enough on one axis.
+    inX = x0 >= a && x1 <= d
+    inY = y0 >= b && y1 <= e
+    if !inX || !inY || (f > 0.0 && (y0 < b + f || y1 > e - f)) { return 1 }
+    if r > 0.01 && (x0 < a + r || x1 > d - r) && (y0 < b + r || y1 > e - r) { return 1 }
+    return 2
+}
+
+// ---- Laying ink down ----
+
+fn lanes(c: u64[]) -> u64 {
+    if c[4] == 4 { return 4 }
+    return 3
+}
+
+// Premultiplied ink over pixels `from` to `to`, counted from the start of the picture.
+fn lay(mut c: u64[], from: u64, to: u64, r: f64, g: f64, b: f64, a: f64) {
+    if from >= to { return }
+    step = 3
+    if c[4] == 4 { step = 4 }
+    d = 8 + from * step
+    end = 8 + to * step
+    if a >= 1.0 {
+        rb = floatBits(r)
+        gb = floatBits(g)
+        bb = floatBits(b)
+        while d < end {
+            c[d] = rb
+            c[d + 1] = gb
+            c[d + 2] = bb
+            if step == 4 { c[d + 3] = 0x3FF0000000000000 }
+            d = d + step
+        }
+        return
+    }
+    if !(a > 0.0) && r == 0.0 && g == 0.0 && b == 0.0 { return }
+    keep = 1.0 - a
+    while d < end {
+        c[d] = floatBits(fromBits(c[d]) * keep + r)
+        c[d + 1] = floatBits(fromBits(c[d + 1]) * keep + g)
+        c[d + 2] = floatBits(fromBits(c[d + 2]) * keep + b)
+        if step == 4 { c[d + 3] = floatBits(fromBits(c[d + 3]) * keep + a) }
+        d = d + step
+    }
+}
+
+fn pixel(x: f64, most: u64) -> u64 {
+    return u64(num.clamp(x, 0.0, f64(most)))
+}
+
+// ---- Shadows: shadow_rounded_box ----
+
+// Abramowitz and Stegun 7.1.26.
+fn erf(x: f64) -> f64 {
+    a = num.abs(x)
+    t = 1.0 / (1.0 + 0.3275911 * a)
+    y = 1.0 - (((((1.061405429 * t - 1.453152027) * t) + 1.421413741) * t - 0.284496736) * t + 0.254829592) * t * num.exp(0.0 - a * a)
+    if x < 0.0 { return 0.0 - y }
+    return y
+}
+
+// Half of one less erf(x), from -4 to 4 in steps of a 64th.
+fn tails() -> u64[] {
+    t = array(514)
+    for i in 0..514 { t[i] = floatBits(0.5 * (1.0 - erf(f64(i) / 64.0 - 4.0))) }
+    return move t
+}
+
+fn tail(t: u64[], x: f64) -> f64 {
+    if x <= -4.0 { return 1.0 }
+    if x >= 4.0 { return 0.0 }
+    p = (x + 4.0) * 64.0
+    i = u64(p)
+    a = fromBits(t[i])
+    return a + (fromBits(t[i + 1]) - a) * (p - f64(i))
+}
+
+// The shadow of a rounded box at an offset from its middle. `sigma` is the blur length,
+// twice the deviation of the Gaussian.
+fn shadowAt(t: u64[], x: f64, y: f64, halfW: f64, halfH: f64, r: f64, sigma: f64) -> f64 {
+    s = num.max(sigma * 0.5, 0.5)
+    k = 1.0 / (1.41421356 * s)
+    ax = num.abs(x)
+    ay = num.abs(y)
+    if r <= 0.0 {
+        gx = 1.0 - tail(t, (halfW - ax) * k) - tail(t, (halfW + ax) * k)
+        gy = 1.0 - tail(t, (halfH - ay) * k) - tail(t, (halfH + ay) * k)
+        return num.clamp(gx * gy, 0.0, 1.0)
+    }
+    qx = ax - halfW + r
+    qy = ay - halfH + r
+    ox = num.max(qx, 0.0)
+    oy = num.max(qy, 0.0)
+    d = sqrt(ox * ox + oy * oy) + num.min(num.max(qx, qy), 0.0) - r
+    base = tail(t, d * k)
+    turn = 0.0
+    if qx > 0.0 && qy > 0.0 {
+        turn = 1.0
+    } else if qy > 0.0 {
+        turn = num.clamp(0.5 + qx * (0.5 / s), 0.0, 1.0)
+    } else if qx > 0.0 {
+        turn = num.clamp(0.5 + qy * (0.5 / s), 0.0, 1.0)
+    }
+    if turn <= 0.0 { return base }
+    more = 3.0 * s * s / (2.0 * num.max(r, 0.001))
+    arc = 0.6666667 * base + 0.3333333 * tail(t, (d + more) * k)
+    return base + (arc - base) * turn
+}
+
+fn shadow(mut c: u64[], s: vector, item: u64, v: View, clip: u64[]) {
+    blur = at(s, item + BLUR) * v.k
+    alpha = at(s, item + SHADE)
+    if !(blur > 0.01) || !(alpha > 0.001) { return }
+    x0 = at(s, item + RECT) * v.k + v.dx
+    y0 = at(s, item + RECT + 1) * v.k + v.dy
+    halfW = at(s, item + RECT + 2) * v.k * 0.5
+    halfH = at(s, item + RECT + 3) * v.k * 0.5
+    dy = at(s, item + DROP) * v.k
+    r = radiusOf(s, item) * v.k
+    cx = x0 + halfW
+    cy = y0 + halfH + dy
+    pad = blur * 2.4 + 2.0 * v.scale
+    wide = c[0]
+    left = pixel(num.floor(cx - halfW - pad), wide)
+    right = pixel(num.ceil(cx + halfW + pad), wide)
+    top = pixel(num.floor(cy - halfH - pad), c[1])
+    bottom = pixel(num.ceil(cy + halfH + pad), c[1])
+    if left >= right || top >= bottom { return }
+    how = meets(clip, f64(left), f64(top), f64(right), f64(bottom))
+    if how == 0 { return }
+    t = tails()
+    // Beyond this far from a corner only one side counts.
+    reach = r + num.max(blur * 0.5, 0.5)
+    if r <= 0.0 { reach = 0.0 }
+    // The part an opaque box hides anyway.
+    solid = at(s, item + FILL + 3) >= 1.0
+    hideTop = y0 + r + 1.0
+    hideBottom = y0 + halfH * 2.0 - r - 1.0
+    hideLeft = pixel(num.ceil(x0 + 1.0), wide)
+    hideRight = pixel(num.floor(x0 + halfW * 2.0 - 1.0), wide)
+    // One row far from the corners, used again for every such row.
+    middle = array(right - left)
+    gx = array(right - left)
+    if r <= 0.0 {
+        k = 1.0 / (1.41421356 * num.max(blur * 0.5, 0.5))
+        for i in left..right {
+            ax = num.abs(f64(i) + 0.5 - cx)
+            gx[i - left] = floatBits(1.0 - tail(t, (halfW - ax) * k) - tail(t, (halfW + ax) * k))
+        }
+    } else {
+        for i in left..right { middle[i - left] = floatBits(shadowAt(t, f64(i) + 0.5 - cx, 0.0, halfW, halfH, r, blur)) }
+    }
+    flatLeft = pixel(num.ceil(cx - halfW + reach), wide)
+    flatRight = pixel(num.floor(cx + halfW - reach), wide)
+    even = r > 0.0 && halfH > reach + blur && halfW > reach
+    for y in top..bottom {
+        py = f64(y) + 0.5 - cy
+        line = y * wide
+        hidden = solid && f64(y) >= hideTop && f64(y) + 1.0 <= hideBottom
+        central = even && num.abs(py) < halfH - reach - blur
+        across = 0.0
+        if r <= 0.0 {
+            k = 1.0 / (1.41421356 * num.max(blur * 0.5, 0.5))
+            ay = num.abs(py)
+            across = 1.0 - tail(t, (halfH - ay) * k) - tail(t, (halfH + ay) * k)
+        }
+        i = left
+        while i < right {
+            if hidden && i >= hideLeft && i < hideRight {
+                i = hideRight
+            } else if how == 2 && even && !central && i >= flatLeft && i < flatRight {
+                // Between the corners the shadow is the same along the row.
+                stop = flatRight
+                if hidden && hideLeft < stop && hideLeft > i { stop = hideLeft }
+                a = shadowAt(t, 0.0, py, halfW, halfH, r, blur) * alpha
+                lay(mut c, line + i, line + stop, 0.0, 0.0, 0.0, a)
+                i = stop
+            } else {
+                a = 0.0
+                if r <= 0.0 {
+                    a = fromBits(gx[i - left]) * across
+                } else if central {
+                    a = fromBits(middle[i - left])
+                } else {
+                    a = shadowAt(t, f64(i) + 0.5 - cx, py, halfW, halfH, r, blur)
+                }
+                a = a * alpha
+                if how == 1 { a = a * cover(clip, f64(i), f64(y)) }
+                if a > 0.0005 { lay(mut c, line + i, line + i + 1, 0.0, 0.0, 0.0, a) }
+                i = i + 1
+            }
+        }
+    }
+}
+
+// ---- Boxes: sdf_rrect, quad_fs ----
+
+// (1 + t^p)^(1/p) for t from 0 to 1 in 64 steps: the superellipse radius over the longer
+// side. Corners of cards use p = 2.7 and turn into circles as the box gets rounder.
+fn bulge(ratio: f64) -> u64[] {
+    u = num.clamp((ratio - 0.55) / 0.4, 0.0, 1.0)
+    p = 2.7 + (2.0 - 2.7) * u * u * (3.0 - 2.0 * u)
+    t = array(66)
+    t[0] = floatBits(1.0)
+    for i in 1..66 { t[i] = floatBits(num.pow(1.0 + num.pow(f64(i) / 64.0, p), 1.0 / p)) }
+    return move t
+}
+
+fn boxes(mut c: u64[], s: vector, item: u64, v: View, clip: u64[]) {
+    shadow(mut c, s, item, v, clip)
+    x0 = at(s, item + RECT) * v.k + v.dx
+    y0 = at(s, item + RECT + 1) * v.k + v.dy
+    w = at(s, item + RECT + 2) * v.k
+    h = at(s, item + RECT + 3) * v.k
+    if !(w > 0.0) || !(h > 0.0) || !(num.abs(x0) + num.abs(y0) + w + h < 1.0e12) { return }
+    x1 = x0 + w
+    y1 = y0 + h
+    r = radiusOf(s, item) * v.k
+    bw = at(s, item + BORDER) * v.k
+    fa = num.clamp(at(s, item + FILL + 3), 0.0, 1.0)
+    fr = at(s, item + FILL) * fa
+    fg = at(s, item + FILL + 1) * fa
+    fb = at(s, item + FILL + 2) * fa
+    ba = num.clamp(at(s, item + EDGE + 3), 0.0, 1.0)
+    if !(bw > 0.0) || ba <= 0.001 {
+        bw = 0.0
+        ba = 0.0
+    }
+    br = at(s, item + EDGE) * ba
+    bg = at(s, item + EDGE + 1) * ba
+    bb = at(s, item + EDGE + 2) * ba
+    if fa <= 0.0 && ba <= 0.0 { return }
+    wide = c[0]
+    left = pixel(num.floor(x0), wide)
+    right = pixel(num.ceil(x1), wide)
+    top = pixel(num.floor(y0), c[1])
+    bottom = pixel(num.ceil(y1), c[1])
+    if left >= right || top >= bottom { return }
+    how = meets(clip, f64(left), f64(top), f64(right), f64(bottom))
+    if how == 0 { return }
+    // Away from the sides every pixel of a row is alike.
+    zone = num.ceil(r + bw) + 2.0
+    from = pixel(num.ceil(x0 + zone), wide)
+    to = pixel(num.floor(x1 - zone), wide)
+    if from >= to || how == 1 {
+        from = right
+        to = right
+    }
+    squircle = false
+    halfW = w * 0.5
+    halfH = h * 0.5
+    small = num.min(halfW, halfH)
+    if s[item + CORNERS] == u64(Corners.Squircle) && r > 1.5 * v.k && r < small * 0.95 { squircle = true }
+    ratio = 0.0
+    if small > 0.0 { ratio = r / small }
+    table = array(0)
+    if squircle {
+        lifted = bulge(ratio)
+        paintRows(mut c, item, clip, how, lifted, true, left, right, top, bottom, from, to, x0, y0, x1, y1, r, bw, fr, fg, fb, fa, br, bg, bb, ba)
+        return
+    }
+    paintRows(mut c, item, clip, how, table, false, left, right, top, bottom, from, to, x0, y0, x1, y1, r, bw, fr, fg, fb, fa, br, bg, bb, ba)
+}
+
+fn paintRows(mut c: u64[], item: u64, clip: u64[], how: u64, lift: u64[], squircle: bool, left: u64, right: u64, top: u64, bottom: u64, from: u64, to: u64, x0: f64, y0: f64, x1: f64, y1: f64, r: f64, bw: f64, fr: f64, fg: f64, fb: f64, fa: f64, br: f64, bg: f64, bb: f64, ba: f64) {
+    wide = c[0]
+    step = lanes(c)
+    cx = (x0 + x1) * 0.5
+    cy = (y0 + y1) * 0.5
+    innerW = (x1 - x0) * 0.5 - r
+    innerH = (y1 - y0) * 0.5 - r
+    for y in top..bottom {
+        row = f64(y)
+        qy = num.abs(row + 0.5 - cy) - innerH
+        // Coverage by area along straight sides.
+        tall = num.min(row + 1.0, y1) - num.max(row, y0)
+        inner = num.max(num.min(row + 1.0, y1 - bw) - num.max(row, y0 + bw), 0.0)
+        line = y * wide
+        i = left
+        while i < right {
+            if i == from {
+                ring = tall - inner
+                hold = tall - ring * ba
+                lay(mut c, line + from, line + to, br * ring + fr * hold, bg * ring + fg * hold, bb * ring + fb * hold, ba * ring + fa * hold)
+                i = to
+            } else {
+                x = f64(i)
+                qx = num.abs(x + 0.5 - cx) - innerW
+                full = 0.0
+                inside = 0.0
+                if r > 0.01 && qx > 0.0 && qy > 0.0 {
+                    d = 0.0
+                    if squircle {
+                        a = num.max(qx, qy)
+                        t = num.min(qx, qy) / a * 64.0
+                        j = u64(t)
+                        k = fromBits(lift[j])
+                        d = a * (k + (fromBits(lift[j + 1]) - k) * (t - f64(j))) - r
+                    } else {
+                        d = sqrt(qx * qx + qy * qy) - r
+                    }
+                    full = num.clamp(0.5 - d, 0.0, 1.0)
+                    if bw > 0.0 { inside = num.clamp(0.5 - d - bw, 0.0, 1.0) } else { inside = full }
+                } else {
+                    full = (num.min(x + 1.0, x1) - num.max(x, x0)) * tall
+                    inside = num.max(num.min(x + 1.0, x1 - bw) - num.max(x, x0 + bw), 0.0) * inner
+                }
+                if full > 0.0 {
+                    ring = num.clamp(full - inside, 0.0, 1.0)
+                    hold = full - ring * ba
+                    k = 1.0
+                    if how == 1 { k = cover(clip, x, row) }
+                    a = (ba * ring + fa * hold) * k
+                    if a > 0.0 {
+                        keep = 1.0 - a
+                        d = 8 + (line + i) * step
+                        c[d] = floatBits(fromBits(c[d]) * keep + (br * ring + fr * hold) * k)
+                        c[d + 1] = floatBits(fromBits(c[d + 1]) * keep + (bg * ring + fg * hold) * k)
+                        c[d + 2] = floatBits(fromBits(c[d + 2]) * keep + (bb * ring + fb * hold) * k)
+                        if step == 4 { c[d + 3] = floatBits(fromBits(c[d + 3]) * keep + a) }
+                    }
+                }
+                i = i + 1
+            }
+        }
+    }
+}
+
+// ---- Gradients and glows: kinds 4 and 5 of quad_fs ----
+
+// Distance from the edge of a box with circular corners, negative inside.
+fn edgeDistance(x: f64, y: f64, halfW: f64, halfH: f64, r: f64) -> f64 {
+    qx = num.abs(x) - halfW + r
+    qy = num.abs(y) - halfH + r
+    ox = num.max(qx, 0.0)
+    oy = num.max(qy, 0.0)
+    return sqrt(ox * ox + oy * oy) + num.min(num.max(qx, qy), 0.0) - r
+}
+
+fn gradient(mut c: u64[], s: vector, item: u64, v: View, clip: u64[]) {
+    x0 = at(s, item + RECT) * v.k + v.dx
+    y0 = at(s, item + RECT + 1) * v.k + v.dy
+    w = at(s, item + RECT + 2) * v.k
+    h = at(s, item + RECT + 3) * v.k
+    if !(w > 0.0) || !(h > 0.0) || !(num.abs(x0) + num.abs(y0) + w + h < 1.0e12) { return }
+    r = radiusOf(s, item) * v.k
+    bw = at(s, item + BORDER) * v.k
+    rim = at(s, item + RIM)
+    upright = s[item + UPRIGHT] == 1
+    wide = c[0]
+    left = pixel(num.floor(x0), wide)
+    right = pixel(num.ceil(x0 + w), wide)
+    top = pixel(num.floor(y0), c[1])
+    bottom = pixel(num.ceil(y0 + h), c[1])
+    if left >= right || top >= bottom { return }
+    how = meets(clip, f64(left), f64(top), f64(right), f64(bottom))
+    if how == 0 { return }
+    a0 = at(s, item + FILL + 3)
+    a1 = at(s, item + SECOND + 3)
+    r0 = at(s, item + FILL) * a0
+    g0 = at(s, item + FILL + 1) * a0
+    b0 = at(s, item + FILL + 2) * a0
+    r1 = at(s, item + SECOND) * a1
+    g1 = at(s, item + SECOND + 1) * a1
+    b1 = at(s, item + SECOND + 2) * a1
+    for y in top..bottom {
+        row = f64(y)
+        tall = num.min(row + 1.0, y0 + h) - num.max(row, y0)
+        for i in left..right {
+            x = f64(i)
+            u = 0.0
+            if upright { u = num.clamp((row + 0.5 - y0) / num.max(h, v.k), 0.0, 1.0) } else { u = num.clamp((x + 0.5 - x0) / num.max(w, v.k), 0.0, 1.0) }
+            full = (num.min(x + 1.0, x0 + w) - num.max(x, x0)) * tall
+            ring = 0.0
+            if r > 0.01 || bw > 0.0 {
+                d = edgeDistance(x + 0.5 - x0 - w * 0.5, row + 0.5 - y0 - h * 0.5, w * 0.5, h * 0.5, r)
+                if r > 0.01 { full = num.clamp(0.5 - d, 0.0, 1.0) }
+                if bw > 0.0 && rim > 0.001 { ring = num.clamp(rim * (full - num.clamp(0.5 - d - bw, 0.0, 1.0)), 0.0, 1.0) }
+            }
+            k = 1.0
+            if how == 1 { k = cover(clip, x, row) }
+            hold = num.max(full - ring, 0.0) * k
+            ring = ring * k
+            at1 = y * wide + i
+            lay(mut c, at1, at1 + 1, ring + (r0 + (r1 - r0) * u) * hold, ring + (g0 + (g1 - g0) * u) * hold, ring + (b0 + (b1 - b0) * u) * hold, ring + (a0 + (a1 - a0) * u) * hold)
+        }
+    }
+}
+
+// A round pool of light. BLUR holds its spread as a share of the half size.
+fn glow(mut c: u64[], s: vector, item: u64, v: View, clip: u64[]) {
+    halfW = at(s, item + RECT + 2) * v.k * 0.5
+    halfH = at(s, item + RECT + 3) * v.k * 0.5
+    if !(halfW > 0.0) || !(halfH > 0.0) { return }
+    cx = at(s, item + RECT) * v.k + v.dx + halfW
+    cy = at(s, item + RECT + 1) * v.k + v.dy + halfH
+    if !(num.abs(cx) + num.abs(cy) + halfW + halfH < 1.0e12) { return }
+    wide = c[0]
+    left = pixel(num.floor(cx - halfW), wide)
+    right = pixel(num.ceil(cx + halfW), wide)
+    top = pixel(num.floor(cy - halfH), c[1])
+    bottom = pixel(num.ceil(cy + halfH), c[1])
+    if left >= right || top >= bottom { return }
+    how = meets(clip, f64(left), f64(top), f64(right), f64(bottom))
+    if how == 0 { return }
+    sigma = at(s, item + BLUR)
+    if !(sigma > 0.01) { sigma = 0.45 }
+    k = 0.5 / (sigma * sigma)
+    edge = num.exp(0.0 - k)
+    a = at(s, item + FILL + 3)
+    r = at(s, item + FILL) * a
+    g = at(s, item + FILL + 1) * a
+    b = at(s, item + FILL + 2) * a
+    // The falloff by squared distance, in 1024 steps.
+    table = array(1026)
+    for i in 0..1025 {
+        d2 = f64(i) / 1024.0
+        table[i] = floatBits(num.clamp((num.exp(0.0 - k * d2) - edge) / num.max(1.0 - edge, 0.00001), 0.0, 1.0) * (1.0 - d2))
+    }
+    for y in top..bottom {
+        uy = (f64(y) + 0.5 - cy) / halfH
+        for i in left..right {
+            ux = (f64(i) + 0.5 - cx) / halfW
+            d2 = ux * ux + uy * uy
+            if d2 < 1.0 {
+                p = d2 * 1024.0
+                j = u64(p)
+                f = fromBits(table[j]) + (fromBits(table[j + 1]) - fromBits(table[j])) * (p - f64(j))
+                if how == 1 { f = f * cover(clip, f64(i), f64(y)) }
+                if a * f > 0.0005 { lay(mut c, y * wide + i, y * wide + i + 1, r * f, g * f, b * f, a * f) }
+            }
+        }
+    }
+}
+
+// ---- Strokes: stroke_fs ----
+
+// Antiderivative of sqrt(u^2 + d2).
+fn speedSum(u: f64, d2: f64, eps: f64) -> f64 {
+    r = sqrt(u * u + d2)
+    more = 0.0
+    if d2 > eps {
+        more = d2 * num.log(num.max((num.abs(u) + r) / sqrt(d2), 1.0))
+        if u < 0.0 { more = 0.0 - more }
+    }
+    return 0.5 * (u * r + more)
+}
+
+// Half the length of a curve up to `t`, where a = p1 - p0 and b = p0 - 2 p1 + p2.
+fn halfLength(ax: f64, ay: f64, bx: f64, by: f64, t: f64) -> f64 {
+    c2 = ax * ax + ay * ay
+    a2 = bx * bx + by * by
+    if a2 <= 0.0001 * c2 {
+        x = ax + 0.5 * t * bx
+        y = ay + 0.5 * t * by
+        return t * sqrt(x * x + y * y)
+    }
+    sa = sqrt(a2)
+    u0 = (ax * bx + ay * by) / sa
+    u1 = u0 + sa * t
+    d2 = num.max(c2 - u0 * u0, 0.0)
+    eps = 1.0e-10 * num.max(c2, a2)
+    return num.max((speedSum(u1, d2, eps) - speedSum(u0, d2, eps)) / sa, 0.0)
+}
+
+// The parameter where a share of the length is reached.
+fn atLength(ax: f64, ay: f64, bx: f64, by: f64, total: f64, target: f64) -> f64 {
+    if target <= 0.0 || target >= 1.0 || total <= 1.0e-6 { return target }
+    goal = target * total
+    lo = 0.0
+    hi = 1.0
+    t = target
+    for i in 0..12 {
+        err = halfLength(ax, ay, bx, by, t) - goal
+        if num.abs(err) <= 1.0e-9 * total { return t }
+        if err < 0.0 { lo = t } else { hi = t }
+        sx = ax + t * bx
+        sy = ay + t * by
+        speed = sqrt(sx * sx + sy * sy)
+        next = 0.5 * (lo + hi)
+        if speed > 0.00001 {
+            guess = t - err / speed
+            if guess > lo && guess < hi { next = guess }
+        }
+        t = next
+    }
+    return t
+}
+
+// Widen `lo` and `hi` of every row that the segment's strip of half width `pad` crosses.
+fn sweep(mut lo: u64[], mut hi: u64[], top: u64, ax: f64, ay: f64, bx: f64, by: f64, pad: f64) {
+    y0 = num.min(ay, by) - pad
+    y1 = num.max(ay, by) + pad
+    first = u64(num.clamp(num.floor(y0) - f64(top), 0.0, f64(lo.len)))
+    last = u64(num.clamp(num.ceil(y1) - f64(top), 0.0, f64(lo.len)))
+    dy = by - ay
+    for r in first..last {
+        up = f64(top + r) - pad
+        down = up + 1.0 + pad * 2.0
+        t0 = 0.0
+        t1 = 1.0
+        if num.abs(dy) > 1.0e-9 {
+            a = (up - ay) / dy
+            b = (down - ay) / dy
+            t0 = num.clamp(num.min(a, b), 0.0, 1.0)
+            t1 = num.clamp(num.max(a, b), 0.0, 1.0)
+        }
+        xa = ax + (bx - ax) * t0
+        xb = ax + (bx - ax) * t1
+        lo[r] = floatBits(num.min(fromBits(lo[r]), num.min(xa, xb) - pad))
+        hi[r] = floatBits(num.max(fromBits(hi[r]), num.max(xa, xb) + pad))
+    }
+}
+
+fn stroke(mut c: u64[], s: vector, item: u64, v: View, clip: u64[]) {
+    form = s[item + FORM]
+    hw = at(s, item + WIDTH) * 0.5 * v.k
+    alpha = num.min(at(s, item + INK + 3), 1.0)
+    if !(alpha > 0.0) || !(hw > 0.0) { return }
+    p0x = at(s, item + POINTS) * v.k + v.dx
+    p0y = at(s, item + POINTS + 1) * v.k + v.dy
+    p1x = 0.0
+    p1y = 0.0
+    p2x = 0.0
+    p2y = 0.0
+    radius = 0.0
+    start = 0.0
+    turn = 0.0
+    if form == 2 {
+        radius = at(s, item + POINTS + 2) * v.k
+        start = at(s, item + POINTS + 3)
+        turn = at(s, item + POINTS + 4) - start
+        if !(radius >= 0.0) { return }
+    } else {
+        p1x = at(s, item + POINTS + 2) * v.k + v.dx
+        p1y = at(s, item + POINTS + 3) * v.k + v.dy
+        p2x = at(s, item + POINTS + 4) * v.k + v.dx
+        p2y = at(s, item + POINTS + 5) * v.k + v.dy
+    }
+    if !(num.abs(p0x) + num.abs(p0y) + num.abs(p1x) + num.abs(p1y) + num.abs(p2x) + num.abs(p2y) + radius + hw < 1.0e9) { return }
+    s0 = at(s, item + FROM)
+    s1 = at(s, item + TO)
+    feather = at(s, item + FEATHER)
+    period = at(s, item + PERIOD) * v.k
+    duty = at(s, item + DUTY)
+    round = s[item + ROUND] == 1
+    aa = 0.75
+    pad = hw + aa
+    // p0 + 2 t a + t^2 b
+    ax = p1x - p0x
+    ay = p1y - p0y
+    bx = p0x - 2.0 * p1x + p2x
+    by = p0y - 2.0 * p1y + p2y
+    straight = form != 2 && bx * bx + by * by <= 1.0e-8 * (ax * ax + ay * ay) + 1.0e-12
+    total = 0.0
+    if form == 2 { total = num.abs(turn) * radius } else { total = 2.0 * halfLength(ax, ay, bx, by, 1.0) }
+    windowed = s0 > 0.0 || s1 < 1.0 || feather > 0.01 || period > 0.01
+    byLength = form == 1 && windowed && !straight && total > 1.0e-6
+    // The ends that show.
+    t0 = s0
+    t1 = s1
+    if byLength {
+        t0 = atLength(ax, ay, bx, by, total * 0.5, s0)
+        t1 = atLength(ax, ay, bx, by, total * 0.5, s1)
+    }
+    e0x = p0x + 2.0 * t0 * ax + t0 * t0 * bx
+    e0y = p0y + 2.0 * t0 * ay + t0 * t0 * by
+    e1x = p0x + 2.0 * t1 * ax + t1 * t1 * bx
+    e1y = p0y + 2.0 * t1 * ay + t1 * t1 * by
+    if form == 2 {
+        e0x = p0x + radius * num.cos(start + turn * s0)
+        e0y = p0y + radius * num.sin(start + turn * s0)
+        e1x = p0x + radius * num.cos(start + turn * s1)
+        e1y = p0y + radius * num.sin(start + turn * s1)
+    }
+    // A closed ring needs no ends.
+    whole = form == 2 && num.abs(turn) >= 6.2831852 && s0 <= 0.0 && s1 >= 1.0 && feather <= 0.01 && period <= 0.01
+    // Which pixels of each row to look at.
+    lowY = 0.0
+    highY = 0.0
+    if form == 2 {
+        lowY = p0y - radius
+        highY = p0y + radius
+    } else {
+        lowY = num.min(p0y, num.min(p1y, p2y))
+        highY = num.max(p0y, num.max(p1y, p2y))
+    }
+    top = pixel(num.floor(lowY - pad), c[1])
+    bottom = pixel(num.ceil(highY + pad), c[1])
+    if top >= bottom { return }
+    lo = array(bottom - top)
+    hi = array(bottom - top)
+    for i in 0..lo.len {
+        lo[i] = floatBits(1.0e30)
+        hi[i] = floatBits(-1.0e30)
+    }
+    if straight {
+        sweep(mut lo, mut hi, top, p0x, p0y, p2x, p2y, pad)
+    } else {
+        // A chord strays from its curve by at most this much with n of them.
+        n = 1
+        if form == 2 {
+            n = u64(num.clamp(num.ceil(num.abs(turn) * (s1 - s0) * sqrt(radius) * 0.5), 2.0, 256.0))
+        } else {
+            n = u64(num.clamp(num.ceil(sqrt(sqrt(bx * bx + by * by)) * 0.5), 2.0, 256.0))
+        }
+        lastX = e0x
+        lastY = e0y
+        for i in 1..n + 1 {
+            u = f64(i) / f64(n)
+            x = 0.0
+            y = 0.0
+            if form == 2 {
+                g = start + turn * (s0 + (s1 - s0) * u)
+                x = p0x + radius * num.cos(g)
+                y = p0y + radius * num.sin(g)
+            } else {
+                t = t0 + (t1 - t0) * u
+                x = p0x + 2.0 * t * ax + t * t * bx
+                y = p0y + 2.0 * t * ay + t * t * by
+            }
+            sweep(mut lo, mut hi, top, lastX, lastY, x, y, pad + 1.0)
+            lastX = x
+            lastY = y
+        }
+    }
+    span = num.max(total, 0.001)
+    dx = p2x - p0x
+    dy = p2y - p0y
+    long = dx * dx + dy * dy
+    r = at(s, item + INK) * alpha
+    g = at(s, item + INK + 1) * alpha
+    b = at(s, item + INK + 2) * alpha
+    if clip[0] > 0 && meets(clip, 0.0 - 1.0e9, lowY - pad, 1.0e9, highY + pad) == 0 { return }
+    clipped = clip[0] > 0
+    wide = c[0]
+    step = lanes(c)
+    fullTurn = 6.283185307179586
+    for q in 0..lo.len {
+        if fromBits(lo[q]) < fromBits(hi[q]) {
+            left = pixel(num.floor(fromBits(lo[q])), wide)
+            right = pixel(num.ceil(fromBits(hi[q])), wide)
+            y = f64(top + q) + 0.5
+            line = (top + q) * wide
+            for i in left..right {
+                x = f64(i) + 0.5
+                t = 0.0
+                d = 0.0
+                along = 0.0
+                if form == 2 {
+                    vx = x - p0x
+                    vy = y - p0y
+                    d = num.abs(sqrt(vx * vx + vy * vy) - radius)
+                    if !whole && turn != 0.0 && d <= pad {
+                        angle = start
+                        if vx * vx + vy * vy >= 1.0e-12 { angle = num.atan2(vy, vx) }
+                        rel = angle - start
+                        if turn > 0.0 {
+                            rel = rel - num.floor(rel / fullTurn) * fullTurn
+                        } else {
+                            rel = rel - num.ceil(rel / fullTurn) * fullTurn
+                        }
+                        t = rel / turn
+                    }
+                    along = t
+                } else if straight {
+                    if long > 1.0e-12 { t = num.clamp(((x - p0x) * dx + (y - p0y) * dy) / long, 0.0, 1.0) }
+                    vx = x - p0x - dx * t
+                    vy = y - p0y - dy * t
+                    d = sqrt(vx * vx + vy * vy)
+                    along = t
+                } else {
+                    t = 0.5
+                    for n in 0..5 {
+                        sx = 2.0 * (ax + t * bx)
+                        sy = 2.0 * (ay + t * by)
+                        ex = p0x + 2.0 * t * ax + t * t * bx - x
+                        ey = p0y + 2.0 * t * ay + t * t * by - y
+                        t = t - (ex * sx + ey * sy) / (sx * sx + sy * sy + 0.00001)
+                        if t < 0.0 { t = 0.0 }
+                        if t > 1.0 { t = 1.0 }
+                    }
+                    vx = p0x + 2.0 * t * ax + t * t * bx - x
+                    vy = p0y + 2.0 * t * ay + t * t * by - y
+                    d = sqrt(vx * vx + vy * vy)
+                    along = t
+                    if byLength && t > 0.0 && t < 1.0 { along = num.clamp(halfLength(ax, ay, bx, by, t) * 2.0 / total, 0.0, 1.0) }
+                }
+                shown = true
+                if round && !whole {
+                    ux = x - e0x
+                    uy = y - e0y
+                    wx = x - e1x
+                    wy = y - e1y
+                    d0 = ux * ux + uy * uy
+                    d1 = wx * wx + wy * wy
+                    near = sqrt(num.min(d0, d1))
+                    if along < s0 || along > s1 {
+                        d = near
+                        if d0 <= d1 { along = s0 } else { along = s1 }
+                    } else {
+                        d = num.min(d, near)
+                    }
+                } else if !whole {
+                    if along < s0 || along > s1 { shown = false }
+                    if form != 2 && s0 <= 0.0 && t <= 0.0 {
+                        gx = ax
+                        gy = ay
+                        if gx * gx + gy * gy < 1.0e-8 {
+                            gx = dx
+                            gy = dy
+                        }
+                        if (x - p0x) * gx + (y - p0y) * gy < 0.0 { shown = false }
+                    }
+                    if form != 2 && s1 >= 1.0 && t >= 1.0 {
+                        gx = p2x - p1x
+                        gy = p2y - p1y
+                        if gx * gx + gy * gy < 1.0e-8 {
+                            gx = dx
+                            gy = dy
+                        }
+                        if (x - p2x) * gx + (y - p2y) * gy > 0.0 { shown = false }
+                    }
+                }
+                if shown && d < hw + aa * 0.5 {
+                    k = num.min((hw + 0.5 * aa - d) / aa, 1.0)
+                    if feather > 0.01 {
+                        f = num.clamp((along - s0) * span / feather, 0.0, 1.0)
+                        k = k * f * f
+                    }
+                    if period > 0.01 {
+                        f = along * total / period
+                        if f - num.floor(f) > duty { k = 0.0 }
+                    }
+                    if clipped { k = k * cover(clip, f64(i), f64(top + q)) }
+                    if k * alpha > 0.0005 {
+                        keep = 1.0 - alpha * k
+                        o = 8 + (line + i) * step
+                        c[o] = floatBits(fromBits(c[o]) * keep + r * k)
+                        c[o + 1] = floatBits(fromBits(c[o + 1]) * keep + g * k)
+                        c[o + 2] = floatBits(fromBits(c[o + 2]) * keep + b * k)
+                        if step == 4 { c[o + 3] = floatBits(fromBits(c[o + 3]) * keep + alpha * k) }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ---- Triangles: tri_fs ----
+
+fn triangle(mut c: u64[], s: vector, item: u64, v: View, clip: u64[]) {
+    ax = at(s, item + BODY) * v.k + v.dx
+    ay = at(s, item + BODY + 1) * v.k + v.dy
+    bx = at(s, item + BODY + 2) * v.k + v.dx
+    by = at(s, item + BODY + 3) * v.k + v.dy
+    cx = at(s, item + BODY + 4) * v.k + v.dx
+    cy = at(s, item + BODY + 5) * v.k + v.dy
+    if !(num.abs(ax) + num.abs(ay) + num.abs(bx) + num.abs(by) + num.abs(cx) + num.abs(cy) < 1.0e9) { return }
+    e0x = bx - ax
+    e0y = by - ay
+    e1x = cx - bx
+    e1y = cy - by
+    e2x = ax - cx
+    e2y = ay - cy
+    area = e0x * (cy - ay) - e0y * (cx - ax)
+    if num.abs(area) < 1.0e-5 { return }
+    sign = 1.0
+    if area < 0.0 { sign = -1.0 }
+    n0 = sign / num.max(sqrt(e0x * e0x + e0y * e0y), 1.0e-5)
+    n1 = sign / num.max(sqrt(e1x * e1x + e1y * e1y), 1.0e-5)
+    n2 = sign / num.max(sqrt(e2x * e2x + e2y * e2y), 1.0e-5)
+    joined = s[item + BODY + 18]
+    wide = c[0]
+    left = pixel(num.floor(num.min(ax, num.min(bx, cx)) - 0.5), wide)
+    right = pixel(num.ceil(num.max(ax, num.max(bx, cx)) + 0.5), wide)
+    top = pixel(num.floor(num.min(ay, num.min(by, cy)) - 0.5), c[1])
+    bottom = pixel(num.ceil(num.max(ay, num.max(by, cy)) + 0.5), c[1])
+    if left >= right || top >= bottom { return }
+    how = meets(clip, f64(left), f64(top), f64(right), f64(bottom))
+    if how == 0 { return }
+    for y in top..bottom {
+        py = f64(y) + 0.5
+        for i in left..right {
+            px = f64(i) + 0.5
+            d0 = n0 * (e0x * (py - ay) - e0y * (px - ax))
+            d1 = n1 * (e1x * (py - by) - e1y * (px - bx))
+            d2 = n2 * (e2x * (py - cy) - e2y * (px - cx))
+            if d0 > -0.5 && d1 > -0.5 && d2 > -0.5 {
+                k = num.min(sideCover(d0, e0x * sign, e0y * sign, joined & 1), num.min(sideCover(d1, e1x * sign, e1y * sign, joined & 2), sideCover(d2, e2x * sign, e2y * sign, joined & 4)))
+                if how == 1 { k = k * cover(clip, f64(i), f64(y)) }
+                if k > 0.0005 {
+                    wa = num.max((e1x * (py - by) - e1y * (px - bx)) / area, 0.0)
+                    wc = num.max((e0x * (py - ay) - e0y * (px - ax)) / area, 0.0)
+                    wb = num.max(1.0 - wa - wc, 0.0)
+                    sum = num.max(wa + wb + wc, 1.0e-6)
+                    wa = wa / sum * k
+                    wb = wb / sum * k
+                    wc = wc / sum * k
+                    ink = item + BODY + 6
+                    aa = at(s, ink + 3)
+                    ba = at(s, ink + 7)
+                    ca = at(s, ink + 11)
+                    r = at(s, ink) * aa * wa + at(s, ink + 4) * ba * wb + at(s, ink + 8) * ca * wc
+                    g = at(s, ink + 1) * aa * wa + at(s, ink + 5) * ba * wb + at(s, ink + 9) * ca * wc
+                    b = at(s, ink + 2) * aa * wa + at(s, ink + 6) * ba * wb + at(s, ink + 10) * ca * wc
+                    lay(mut c, y * wide + i, y * wide + i + 1, r, g, b, num.min(aa * wa + ba * wb + ca * wc, 1.0))
+                }
+            }
+        }
+    }
+}
+
+// An edge shared with a neighbor gives each pixel to one of the two.
+fn sideCover(d: f64, ex: f64, ey: f64, joined: u64) -> f64 {
+    if joined == 0 { return num.clamp(0.5 + d, 0.0, 1.0) }
+    if d > 0.0 || (d == 0.0 && (ey < 0.0 || (ey == 0.0 && ex > 0.0))) { return 1.0 }
+    return 0.0
+}
+
+// ---- Text: txb_text_coverage ----
+
+fn encoded(l: f64) -> f64 {
+    if l <= 0.0031308 { return l * 12.92 }
+    return 1.055 * num.pow(l, 1.0 / 2.4) - 0.055
+}
+
+fn decoded(x: f64) -> f64 {
+    if x <= 0.04045 { return x / 12.92 }
+    return num.pow((x + 0.055) / 1.055, 2.4)
+}
+
+// The coverage that makes linear blending look as if the letters were blended in sRGB
+// over a ground of brightness `ground`.
+fn transfer(a: f64, ink: f64, coded: f64, ground: f64) -> f64 {
+    low = decoded(ground)
+    gap = ink - low
+    if num.abs(gap) < 0.02 { return a }
+    return num.clamp((decoded(ground + (coded - ground) * a) - low) / gap, 0.0, 1.0)
+}
+
+// Coverage in 64 steps for an ink of this luminance. Dark inks count as standing on a
+// light ground and light inks on a dark one.
+fn weights(luminance: f64) -> u64[] {
+    ink = num.clamp(luminance, 0.0, 1.0)
+    coded = encoded(ink)
+    u = num.clamp((coded - 0.35) / 0.3, 0.0, 1.0)
+    u = u * u * (3.0 - 2.0 * u)
+    t = array(66)
+    for i in 0..65 {
+        a = f64(i) / 64.0
+        t[i] = floatBits(transfer(a, ink, coded, 0.94) * (1.0 - u) + transfer(a, ink, coded, 0.06) * u)
+    }
+    t[65] = t[64]
+    return move t
+}
+
+// Lay a window of white letters over the picture in an ink. The window's top left pixel
+// is at x, y of the picture.
+fn pour(mut c: u64[], w: u64[], x: u64, y: u64, r: f64, g: f64, b: f64, alpha: f64, clip: u64[]) {
+    t = weights(0.2126 * r + 0.7152 * g + 0.0722 * b)
+    how = meets(clip, f64(x), f64(y), f64(x + w[0]), f64(y + w[1]))
+    if how == 0 { return }
+    step = lanes(c)
+    for j in 0..w[1] {
+        from = 8 + j * w[0] * 4 + 3
+        o = 8 + ((y + j) * c[0] + x) * step
+        for i in 0..w[0] {
+            if w[from] != 0 {
+                p = num.min(fromBits(w[from]), 1.0) * 64.0
+                q = u64(p)
+                a = fromBits(t[q])
+                a = (a + (fromBits(t[q + 1]) - a) * (p - f64(q))) * alpha
+                if how == 1 { a = a * cover(clip, f64(x + i), f64(y + j)) }
+                keep = 1.0 - a
+                c[o] = floatBits(fromBits(c[o]) * keep + r * a)
+                c[o + 1] = floatBits(fromBits(c[o + 1]) * keep + g * a)
+                c[o + 2] = floatBits(fromBits(c[o + 2]) * keep + b * a)
+                if step == 4 { c[o + 3] = floatBits(fromBits(c[o + 3]) * keep + a) }
+            }
+            from = from + 4
+            o = o + step
+        }
+    }
+}
+
+// Lay a window that holds its own colors, premultiplied.
+fn over(mut c: u64[], w: u64[], x: u64, y: u64, alpha: f64, clip: u64[]) {
+    how = meets(clip, f64(x), f64(y), f64(x + w[0]), f64(y + w[1]))
+    if how == 0 { return }
+    step = lanes(c)
+    for j in 0..w[1] {
+        from = 8 + j * w[0] * 4
+        o = 8 + ((y + j) * c[0] + x) * step
+        for i in 0..w[0] {
+            if w[from + 3] != 0 {
+                k = alpha
+                if how == 1 { k = k * cover(clip, f64(x + i), f64(y + j)) }
+                a = fromBits(w[from + 3]) * k
+                keep = 1.0 - a
+                c[o] = floatBits(fromBits(c[o]) * keep + fromBits(w[from]) * k)
+                c[o + 1] = floatBits(fromBits(c[o + 1]) * keep + fromBits(w[from + 1]) * k)
+                c[o + 2] = floatBits(fromBits(c[o + 2]) * keep + fromBits(w[from + 2]) * k)
+                if step == 4 { c[o + 3] = floatBits(fromBits(c[o + 3]) * keep + a) }
+            }
+            from = from + 4
+            o = o + step
+        }
+    }
+}
+
+// ---- Pictures: image_fs ----
+// A stored picture: 0 width, 1 height, 2 levels, 3 what a full channel stands for, 4 one
+// if it is opaque, 5 zero, then its levels, each half the size of the one before. A texel
+// is one word of four 16-bit channels, r in the low bits, linear and premultiplied.
+
+const PICTURE = 6
+const UNIT = 65535.0
+
+fn halved(n: u64) -> u64 {
+    if n < 2 { return 1 }
+    return n / 2
+}
+
+fn levelsOf(w: u64, h: u64) -> u64 {
+    n = 1
+    a = w
+    b = h
+    while a > 1 || b > 1 {
+        a = halved(a)
+        b = halved(b)
+        n = n + 1
+    }
+    return n
+}
+
+// One row of a level, sampled at the columns in `spots`: a texel and a share of the next.
+fn sampleRow(p: u64[], row: u64, last: u64, spots: u64[], k: f64, mut out: u64[]) {
+    n = spots.len / 2
+    for i in 0..n {
+        a = spots[i * 2]
+        b = a
+        if a < last { b = a + 1 }
+        u = p[row + a]
+        o = i * 4
+        if a == b || spots[i * 2 + 1] == 0 {
+            out[o] = floatBits(f64(u & 0xFFFF) * k)
+            out[o + 1] = floatBits(f64(u >> 16 & 0xFFFF) * k)
+            out[o + 2] = floatBits(f64(u >> 32 & 0xFFFF) * k)
+            out[o + 3] = floatBits(f64(u >> 48) * k)
+        } else {
+            f = fromBits(spots[i * 2 + 1]) * k
+            e = k - f
+            w = p[row + b]
+            out[o] = floatBits(f64(u & 0xFFFF) * e + f64(w & 0xFFFF) * f)
+            out[o + 1] = floatBits(f64(u >> 16 & 0xFFFF) * e + f64(w >> 16 & 0xFFFF) * f)
+            out[o + 2] = floatBits(f64(u >> 32 & 0xFFFF) * e + f64(w >> 32 & 0xFFFF) * f)
+            out[o + 3] = floatBits(f64(u >> 48) * e + f64(w >> 48) * f)
+        }
+    }
+}
+
+// The stored picture at `store` over a rect in pixels. Upstream samples one level, which
+// shimmers when a large photo shrinks, so this blends the two nearest levels.
+fn image(mut c: u64[], p: u64[], store: u64, x0: f64, y0: f64, x1: f64, y1: f64, alpha: f64, clip: u64[]) {
+    if !(x1 > x0) || !(y1 > y0) || !(alpha > 0.0) || !(num.abs(x0) + num.abs(y0) + num.abs(x1) + num.abs(y1) < 1.0e9) { return }
+    wide = c[0]
+    left = pixel(num.floor(x0), wide)
+    right = pixel(num.ceil(x1), wide)
+    top = pixel(num.floor(y0), c[1])
+    bottom = pixel(num.ceil(y1), c[1])
+    if left >= right || top >= bottom { return }
+    how = meets(clip, f64(left), f64(top), f64(right), f64(bottom))
+    if how == 0 { return }
+    count = p[store + 2]
+    ratio = num.max(f64(p[store]) / (x1 - x0), f64(p[store + 1]) / (y1 - y0))
+    lod = 0.0
+    if ratio > 1.0 { lod = num.min(num.log2(ratio), f64(count - 1)) }
+    first = u64(lod)
+    share = lod - f64(first)
+    if share < 0.02 { share = 0.0 }
+    if share > 0.98 {
+        first = first + 1
+        share = 0.0
+    }
+    n = right - left
+    fine = array(n * 4)
+    fineNext = array(n * 4)
+    spots = array(n * 2)
+    rough = array(0)
+    if share > 0.0 {
+        coarse = array(n * 4)
+        coarseNext = array(n * 4)
+        far = array(n * 2)
+        imageRows(mut c, p, store, first, share, left, right, top, bottom, x0, y0, x1, y1, alpha, clip, how, mut fine, mut fineNext, mut spots, mut coarse, mut coarseNext, mut far)
+        return
+    }
+    none = array(0)
+    also = array(0)
+    imageRows(mut c, p, store, first, 0.0, left, right, top, bottom, x0, y0, x1, y1, alpha, clip, how, mut fine, mut fineNext, mut spots, mut rough, mut none, mut also)
+}
+
+struct Level {
+    at: u64
+    w: u64
+    h: u64
+}
+
+fn levelAt(p: u64[], store: u64, k: u64) -> Level {
+    at0 = store + PICTURE
+    w = p[store]
+    h = p[store + 1]
+    for i in 0..k {
+        at0 = at0 + w * h
+        w = halved(w)
+        h = halved(h)
+    }
+    return Level(at0, w, h)
+}
+
+fn columnsOf(mut spots: u64[], left: u64, x0: f64, x1: f64, w: u64) {
+    for i in 0..spots.len / 2 {
+        u = num.clamp((f64(left + i) + 0.5 - x0) / (x1 - x0) * f64(w) - 0.5, 0.0, f64(w - 1))
+        a = u64(u)
+        spots[i * 2] = a
+        spots[i * 2 + 1] = floatBits(u - f64(a))
+    }
+}
+
+fn imageRows(mut c: u64[], p: u64[], store: u64, first: u64, share: f64, left: u64, right: u64, top: u64, bottom: u64, x0: f64, y0: f64, x1: f64, y1: f64, alpha: f64, clip: u64[], how: u64, mut a0: u64[], mut a1: u64[], mut spots: u64[], mut b0: u64[], mut b1: u64[], mut far: u64[]) {
+    near = levelAt(p, store, first)
+    next = levelAt(p, store, first + 1)
+    k = fromBits(p[store + 3]) / UNIT
+    columnsOf(mut spots, left, x0, x1, near.w)
+    if share > 0.0 { columnsOf(mut far, left, x0, x1, next.w) }
+    none = 0xFFFFFFFFFFFFFFFF
+    // Which rows the two lines of each level hold. They swap roles by parity.
+    evenA = none
+    oddA = none
+    evenB = none
+    oddB = none
+    step = lanes(c)
+    n = right - left
+    // How much of the first and last columns the picture covers.
+    for y in top..bottom {
+        row = f64(y)
+        tall = num.min(row + 1.0, y1) - num.max(row, y0)
+        at0 = num.clamp((row + 0.5 - y0) / (y1 - y0) * f64(near.h) - 0.5, 0.0, f64(near.h - 1))
+        r0 = u64(at0)
+        f1 = at0 - f64(r0)
+        r1 = r0
+        if r0 + 1 < near.h { r1 = r0 + 1 }
+        for r in r0..r1 + 1 {
+            if r % 2 == 0 && evenA != r {
+                sampleRow(p, near.at + r * near.w, near.w - 1, spots, k, mut a0)
+                evenA = r
+            }
+            if r % 2 == 1 && oddA != r {
+                sampleRow(p, near.at + r * near.w, near.w - 1, spots, k, mut a1)
+                oddA = r
+            }
+        }
+        // Weights of the even and the odd line.
+        wa = 1.0 - f1
+        wb = f1
+        if r0 % 2 == 1 {
+            wa = f1
+            wb = 1.0 - f1
+        }
+        if r1 == r0 {
+            wa = f64(1 - r0 % 2)
+            wb = 1.0 - wa
+        }
+        wc = 0.0
+        wd = 0.0
+        if share > 0.0 {
+            at1 = num.clamp((row + 0.5 - y0) / (y1 - y0) * f64(next.h) - 0.5, 0.0, f64(next.h - 1))
+            q0 = u64(at1)
+            f2 = at1 - f64(q0)
+            q1 = q0
+            if q0 + 1 < next.h { q1 = q0 + 1 }
+            for r in q0..q1 + 1 {
+                if r % 2 == 0 && evenB != r {
+                    sampleRow(p, next.at + r * next.w, next.w - 1, far, k, mut b0)
+                    evenB = r
+                }
+                if r % 2 == 1 && oddB != r {
+                    sampleRow(p, next.at + r * next.w, next.w - 1, far, k, mut b1)
+                    oddB = r
+                }
+            }
+            wc = 1.0 - f2
+            wd = f2
+            if q0 % 2 == 1 {
+                wc = f2
+                wd = 1.0 - f2
+            }
+            if q1 == q0 {
+                wc = f64(1 - q0 % 2)
+                wd = 1.0 - wc
+            }
+            wa = wa * (1.0 - share)
+            wb = wb * (1.0 - share)
+            wc = wc * share
+            wd = wd * share
+        }
+        o = 8 + (y * c[0] + left) * step
+        for i in 0..n {
+            j = i * 4
+            m = alpha
+            if tall < 1.0 || i == 0 || i + 1 == n {
+                x = f64(left + i)
+                m = m * tall * (num.min(x + 1.0, x1) - num.max(x, x0))
+            }
+            if how == 1 { m = m * cover(clip, f64(left + i), row) }
+            pr = fromBits(a0[j]) * wa + fromBits(a1[j]) * wb
+            pg = fromBits(a0[j + 1]) * wa + fromBits(a1[j + 1]) * wb
+            pb = fromBits(a0[j + 2]) * wa + fromBits(a1[j + 2]) * wb
+            pa = fromBits(a0[j + 3]) * wa + fromBits(a1[j + 3]) * wb
+            if share > 0.0 {
+                pr = pr + fromBits(b0[j]) * wc + fromBits(b1[j]) * wd
+                pg = pg + fromBits(b0[j + 1]) * wc + fromBits(b1[j + 1]) * wd
+                pb = pb + fromBits(b0[j + 2]) * wc + fromBits(b1[j + 2]) * wd
+                pa = pa + fromBits(b0[j + 3]) * wc + fromBits(b1[j + 3]) * wd
+            }
+            // Alpha is stored on the scale of the colors.
+            pa = num.min(pa / (k * UNIT), 1.0) * m
+            keep = 1.0 - pa
+            c[o] = floatBits(fromBits(c[o]) * keep + pr * m)
+            c[o + 1] = floatBits(fromBits(c[o + 1]) * keep + pg * m)
+            c[o + 2] = floatBits(fromBits(c[o + 2]) * keep + pb * m)
+            if step == 4 { c[o + 3] = floatBits(fromBits(c[o + 3]) * keep + pa) }
+            o = o + step
+        }
+    }
+}
+
+// ---- Particles: mac/shaders/particle.metal.inc ----
+// 10 one to add light, 11 the seconds of travel a tail shows, 12 how many, then 9 words
+// each: x, y, radius, the velocity in points a second and a premultiplied ink.
+
+const DOTS = 13
+const DOT = 9
+
+fn dots(mut c: u64[], s: vector, item: u64, v: View, clip: u64[]) {
+    additive = s[item + 10] == 1
+    streak = at(s, item + 11)
+    wide = c[0]
+    high = c[1]
+    step = lanes(c)
+    for k in 0..s[item + 12] {
+        o = item + DOTS + k * DOT
+        // Tiny sprites keep their light by fading instead of vanishing.
+        r = num.min(at(s, o + 2) * v.k, 1.0e7)
+        x = num.clamp(at(s, o), -1.0e15, 1.0e15) * v.k + v.dx
+        y = num.clamp(at(s, o + 1), -1.0e15, 1.0e15) * v.k + v.dy
+        if r > 0.0 {
+            tx = 0.0
+            ty = 0.0
+            tail = 0.0
+            if streak > 0.0 {
+                tx = num.clamp(at(s, o + 3) * streak * v.k, -1.0e7, 1.0e7)
+                ty = num.clamp(at(s, o + 4) * streak * v.k, -1.0e7, 1.0e7)
+                tail = sqrt(tx * tx + ty * ty)
+            }
+            pad = r + 0.5
+            left = pixel(num.floor(num.min(x, x - tx) - pad), wide)
+            right = pixel(num.ceil(num.max(x, x - tx) + pad), wide)
+            top = pixel(num.floor(num.min(y, y - ty) - pad), high)
+            bottom = pixel(num.ceil(num.max(y, y - ty) + pad), high)
+            thin = num.min(2.0 * r, 1.0)
+            pr = at(s, o + 5) * thin
+            pg = at(s, o + 6) * thin
+            pb = at(s, o + 7) * thin
+            pa = at(s, o + 8) * thin
+            ax = 1.0
+            ay = 0.0
+            if tail > 0.0 {
+                ax = tx / tail
+                ay = ty / tail
+            }
+            for j in top..bottom {
+                dy = f64(j) + 0.5 - y
+                p = 8 + (j * wide + left) * step
+                for i in left..right {
+                    dx = f64(i) + 0.5 - x
+                    along = dx * ax + dy * ay
+                    along = along - num.clamp(along, 0.0 - tail, 0.0)
+                    across = dy * ax - dx * ay
+                    f = num.min(pad - sqrt(along * along + across * across), 1.0)
+                    if f > 0.0 {
+                        if clip[0] > 0 { f = f * cover(clip, f64(i), f64(j)) }
+                        keep = 1.0
+                        if !additive { keep = 1.0 - pa * f }
+                        c[p] = floatBits(fromBits(c[p]) * keep + pr * f)
+                        c[p + 1] = floatBits(fromBits(c[p + 1]) * keep + pg * f)
+                        c[p + 2] = floatBits(fromBits(c[p + 2]) * keep + pb * f)
+                        if step == 4 {
+                            a = fromBits(c[p + 3]) * keep + pa * f
+                            c[p + 3] = floatBits(num.min(a, 1.0))
+                        }
+                    }
+                    p = p + step
+                }
+            }
+        }
+    }
+}
+
+// ---- Warped layers: mac/puppet_mac.m ----
+// 10 vertices, 11 triangles, then for every vertex where it goes and where it was, and
+// three indices for every triangle, wound so that the area is positive.
+
+const WARP = 12
+
+// Draw the flattened window `w`, which starts at pixel wx, wy, through a mesh into the
+// window `o`, which starts at ox, oy. Triangles that share an edge share no pixel.
+fn warp(mut o: u64[], ox: f64, oy: f64, w: u64[], wx: f64, wy: f64, s: vector, item: u64, v: View) {
+    points = item + WARP
+    faces = points + s[item + 10] * 4
+    for t in 0..s[item + 11] {
+        a = points + s[faces + t * 3] * 4
+        b = points + s[faces + t * 3 + 1] * 4
+        c = points + s[faces + t * 3 + 2] * 4
+        ax = at(s, a) * v.k + v.dx - ox
+        ay = at(s, a + 1) * v.k + v.dy - oy
+        bx = at(s, b) * v.k + v.dx - ox
+        by = at(s, b + 1) * v.k + v.dy - oy
+        cx = at(s, c) * v.k + v.dx - ox
+        cy = at(s, c + 1) * v.k + v.dy - oy
+        area = (bx - ax) * (cy - ay) - (by - ay) * (cx - ax)
+        if area > 0.0 {
+            au = at(s, a + 2) * v.k + v.dx - wx
+            av = at(s, a + 3) * v.k + v.dy - wy
+            bu = at(s, b + 2) * v.k + v.dx - wx
+            bv = at(s, b + 3) * v.k + v.dy - wy
+            cu = at(s, c + 2) * v.k + v.dx - wx
+            cv = at(s, c + 3) * v.k + v.dy - wy
+            left = pixel(num.floor(num.min(ax, num.min(bx, cx)) - 0.5), o[0])
+            right = pixel(num.ceil(num.max(ax, num.max(bx, cx)) + 0.5), o[0])
+            top = pixel(num.floor(num.min(ay, num.min(by, cy)) - 0.5), o[1])
+            bottom = pixel(num.ceil(num.max(ay, num.max(by, cy)) + 0.5), o[1])
+            for j in top..bottom {
+                py = f64(j) + 0.5
+                for i in left..right {
+                    px = f64(i) + 0.5
+                    e0 = (bx - ax) * (py - ay) - (by - ay) * (px - ax)
+                    e1 = (cx - bx) * (py - by) - (cy - by) * (px - bx)
+                    e2 = (ax - cx) * (py - cy) - (ay - cy) * (px - cx)
+                    if owns(e0, bx - ax, by - ay) && owns(e1, cx - bx, cy - by) && owns(e2, ax - cx, ay - cy) {
+                        ka = e1 / area
+                        kb = e2 / area
+                        kc = 1.0 - ka - kb
+                        bilinear(mut o, 8 + (j * o[0] + i) * 4, w, au * ka + bu * kb + cu * kc, av * ka + bv * kb + cv * kc)
+                    }
+                }
+            }
+        }
+    }
+}
+
+// Whether a pixel on or inside an edge belongs to its triangle: Metal's top left rule.
+fn owns(e: f64, dx: f64, dy: f64) -> bool {
+    return e > 0.0 || (e == 0.0 && (dy < 0.0 || (dy == 0.0 && dx > 0.0)))
+}
+
+// Four texels of a window around a place in its pixels. Outside there is nothing.
+fn bilinear(mut o: u64[], to: u64, w: u64[], u: f64, v: f64) {
+    x = u + 0.5
+    y = v + 0.5
+    if !(x > 0.0) || !(y > 0.0) || !(x < f64(w[0]) + 1.0) || !(y < f64(w[1]) + 1.0) {
+        for k in 0..4 { o[to + k] = 0 }
+        return
+    }
+    // Texel indices one higher than they are, so that the first can be 0.
+    i = u64(x)
+    j = u64(y)
+    fx = x - f64(i)
+    fy = y - f64(j)
+    for k in 0..4 {
+        sum = 0.0
+        if j >= 1 {
+            row = 8 + (j - 1) * w[0] * 4 + k
+            if i >= 1 { sum = sum + fromBits(w[row + (i - 1) * 4]) * (1.0 - fx) * (1.0 - fy) }
+            if i < w[0] { sum = sum + fromBits(w[row + i * 4]) * fx * (1.0 - fy) }
+        }
+        if j < w[1] {
+            row = 8 + j * w[0] * 4 + k
+            if i >= 1 { sum = sum + fromBits(w[row + (i - 1) * 4]) * (1.0 - fx) * fy }
+            if i < w[0] { sum = sum + fromBits(w[row + i * 4]) * fx * fy }
+        }
+        o[to + k] = floatBits(sum)
+    }
+}

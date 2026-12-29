@@ -1,0 +1,900 @@
+import layer
+import motionkey
+import motionpath
+import motiontime
+import num
+import shape
+import stagetrunk
+
+// Compositions: stacks of layers with a size, a frame rate and a length of their own. A layer
+// can hold another composition, follow another layer of its stack and run its source at any
+// speed. Ported from Bloodshot's stage/comp: rate, stack, world and plan.
+//
+//     w = vector()
+//     comp.begin(mut w)
+//     badge = comp.make(mut w, 400.0, 200.0, motiontime.whole(24), clock.sec(3.0))
+//     comp.content(mut w, 0, clock.sec(3.0))
+//     film = comp.make(mut w, 960.0, 540.0, motiontime.whole(60), clock.sec(8.0))
+//     comp.nested(mut w, badge, clock.sec(1.0), clock.sec(4.0))
+//     comp.startsAt(mut w, i64(clock.sec(1.0)))
+//     comp.place(mut w, 120.0, 80.0)
+//     slot = comp.add(mut b, w, film)
+//
+// A frame then draws what shows, from the back to the front:
+//
+//     walk = vector()
+//     comp.start(mut walk, rig, slot, t)
+//     while comp.more(mut walk, rig) {
+//         leaf = comp.leaf(walk)
+//         look = comp.world(walk)
+//         stage.layerMapped(mut s, look.map, layer.faded(layer.plain(), look.opacity))
+//         // draw layer leaf.layer of comp leaf.comp at leaf.source
+//         stage.layerEnd(mut s)
+//     }
+//
+// Compositions count from 0 in the order they are made, and layers from 0 at the back of
+// theirs. Lengths are pixels of the composition, or points if it is as wide as the stage.
+
+// Null has a place and a clock and no picture. Precomp shows another composition.
+enum Kind { Content, Null, Precomp }
+
+enum Order { BackToFront, FrontToBack }
+
+const NONE = 0xffffffffffffffff
+const SECOND = 1000000000
+// Coefficients past the largest f32 are an error, as upstream.
+const FAR = 3.4028234663852886e38
+
+// ---- Building ----
+// 0 compositions, 1 the first, 2 the last, 3 the last layer, 4 layers, 5 bindings, 6 the first,
+// 7 the last, 8 words of all tracks. A record starts with where the next one is.
+
+const HEAD = 9
+
+const COUNT = 7
+const FIRST = 8
+const LATEST = 9
+
+const KIND = 0
+const CHILD = 1
+const FROM = 2
+const TO = 3
+const START = 4
+const STRETCH = 5
+const PER = 6
+const PARENT = 7
+const HIDDEN = 8
+const POSE = 9
+const OPACITY = 16
+const SHAPED = 17
+const BASIS = 18
+const GIVEN = 22
+
+fn begin(mut w: vector) {
+    clear(mut w)
+    for i in 0..HEAD { push(mut w, 0) }
+}
+
+// A new composition. The layers that follow are its layers. Returns its number.
+fn make(mut w: vector, wide: f64, high: f64, rate: motiontime.Rate, length: u64) -> u64 {
+    at = w.len
+    if w[0] == 0 { w[1] = at } else { w[w[2]] = at }
+    w[2] = at
+    w[3] = 0
+    w[0] = w[0] + 1
+    push(mut w, 0)
+    push(mut w, floatBits(wide))
+    push(mut w, floatBits(high))
+    push(mut w, rate.num)
+    push(mut w, rate.den)
+    push(mut w, length)
+    for i in 0..4 { push(mut w, 0) }
+    return w[0] - 1
+}
+
+// Inside another composition, this one holds each of its frames. Without it, it is sampled
+// at the exact time of the outer one.
+fn holdFrames(mut w: vector) {
+    if w[0] == 0 { fail("comp: make a composition first") }
+    w[w[2] + 6] = 1
+}
+
+fn add3(mut w: vector, kind: Kind, child: u64, from: u64, to: u64) -> u64 {
+    if w[0] == 0 { fail("comp: make a composition first") }
+    c = w[2]
+    at = w.len
+    if w[c + COUNT] == 0 { w[c + FIRST] = at } else { w[w[c + LATEST]] = at }
+    w[c + LATEST] = at
+    w[c + COUNT] = w[c + COUNT] + 1
+    w[3] = at
+    w[4] = w[4] + 1
+    push(mut w, 0)
+    for i in 0..GIVEN { push(mut w, 0) }
+    given(mut w, KIND, u64(kind))
+    given(mut w, CHILD, child)
+    given(mut w, FROM, from)
+    given(mut w, TO, to)
+    stretched(mut w, 1, 1)
+    given(mut w, PARENT, NONE)
+    posed(mut w, layer.rest(), 1.0)
+    return w[c + COUNT] - 1
+}
+
+fn given(mut w: vector, field: u64, x: u64) {
+    if w[3] == 0 { fail("comp: add a layer first") }
+    w[w[3] + 1 + field] = x
+}
+
+// Layers. Each lies in front of the one before it, shows between two times of its composition
+// and returns its number there.
+fn content(mut w: vector, from: u64, to: u64) -> u64 { return add3(mut w, Kind.Content, 0, from, to) }
+fn null(mut w: vector) -> u64 { return add3(mut w, Kind.Null, 0, 0, 0) }
+fn nested(mut w: vector, child: u64, from: u64, to: u64) -> u64 { return add3(mut w, Kind.Precomp, child, from, to) }
+
+// What follows sets the last layer. A null or a hidden layer still moves its followers.
+fn hide(mut w: vector) { given(mut w, HIDDEN, 1) }
+fn follow(mut w: vector, parent: u64) { given(mut w, PARENT, parent) }
+
+// Where time zero of the source falls, in time of the composition. It can lie before zero.
+fn startsAt(mut w: vector, t: i64) { given(mut w, START, u64(t)) }
+
+// How long the source takes, as a fraction: 2 / 1 is half speed, -1 / 2 is backwards at double
+// speed. A layer that runs backwards reaches source zero at its start.
+fn stretched(mut w: vector, long: i64, per: u64) {
+    given(mut w, STRETCH, u64(long))
+    given(mut w, PER, per)
+}
+
+fn posed(mut w: vector, p: layer.Pose, opacity: f64) {
+    given(mut w, POSE, floatBits(p.x))
+    given(mut w, POSE + 1, floatBits(p.y))
+    given(mut w, POSE + 2, floatBits(p.scaleX))
+    given(mut w, POSE + 3, floatBits(p.scaleY))
+    given(mut w, POSE + 4, floatBits(p.turn))
+    given(mut w, POSE + 5, floatBits(p.anchorX))
+    given(mut w, POSE + 6, floatBits(p.anchorY))
+    given(mut w, OPACITY, floatBits(opacity))
+}
+
+fn number(w: vector, field: u64) -> f64 { return fromBits(w[w[3] + 1 + field]) }
+
+// The point of the layer that is placed, and that it scales and turns about. Set it before `place`.
+fn anchor(mut w: vector, x: f64, y: f64) {
+    given(mut w, POSE + 5, floatBits(x))
+    given(mut w, POSE + 6, floatBits(y))
+}
+
+// Where the anchor goes, in the space of the layer it follows or of the composition.
+fn place(mut w: vector, x: f64, y: f64) {
+    given(mut w, POSE, floatBits(x - number(w, POSE + 5)))
+    given(mut w, POSE + 1, floatBits(y - number(w, POSE + 6)))
+}
+
+fn scale(mut w: vector, x: f64, y: f64) {
+    given(mut w, POSE + 2, floatBits(x))
+    given(mut w, POSE + 3, floatBits(y))
+}
+
+fn turn(mut w: vector, degrees: f64) { given(mut w, POSE + 4, floatBits(degrees)) }
+
+fn fade(mut w: vector, opacity: f64) { given(mut w, OPACITY, floatBits(opacity)) }
+
+// A basis before scale and turn. Only a to d of the map count.
+fn basis(mut w: vector, m: shape.Affine) {
+    given(mut w, SHAPED, 1)
+    given(mut w, BASIS, floatBits(m.a))
+    given(mut w, BASIS + 1, floatBits(m.b))
+    given(mut w, BASIS + 2, floatBits(m.c))
+    given(mut w, BASIS + 3, floatBits(m.d))
+}
+
+// ---- Keys: LayerTracks ----
+// A binding is where the next one is, the composition, the layer and where its four tracks are.
+
+// Animate a layer: the last one, or any by number. Then give keys for at least one of its
+// place, scale, turn and opacity. The rest stays as set. Key times are those of the
+// composition around the layer.
+fn animate(mut w: vector) {
+    if w[3] == 0 { fail("comp: add a layer first") }
+    bind(mut w, w[0] - 1, w[w[2] + COUNT] - 1)
+}
+
+fn bind(mut w: vector, comp: u64, layer: u64) {
+    at = w.len
+    if w[5] == 0 { w[6] = at } else { w[w[7]] = at }
+    w[7] = at
+    w[5] = w[5] + 1
+    push(mut w, 0)
+    push(mut w, comp)
+    push(mut w, layer)
+    for i in 0..4 { push(mut w, 0) }
+}
+
+fn track(mut w: vector, field: u64, words: vector) {
+    if w[5] == 0 { fail("comp: call animate before the keys") }
+    w[w[7] + 3 + field] = w.len
+    push(mut w, words.len)
+    for x in words { push(mut w, x) }
+    w[8] = w[8] + words.len + 1
+}
+
+// Keys of `motionpath` for where the anchor goes, and for the two scales.
+fn placeKeys(mut w: vector, keys: vector) {
+    t = vector()
+    motionpath.compile(keys, mut t)
+    track(mut w, 0, t)
+}
+
+fn scaleKeys(mut w: vector, keys: vector) {
+    t = vector()
+    motionpath.compile(keys, mut t)
+    track(mut w, 1, t)
+}
+
+// Keys of `motionkey` for the turn in degrees and for the opacity.
+fn turnKeys(mut w: vector, keys: vector) {
+    t = vector()
+    motionkey.compile(keys, mut t)
+    track(mut w, 2, t)
+}
+
+fn fadeKeys(mut w: vector, keys: vector) {
+    t = vector()
+    motionkey.compile(keys, mut t)
+    track(mut w, 3, t)
+}
+
+// ---- Exact frame grids: rate.blood ----
+
+fn checkRate(num: u64, den: u64) -> Result<bool> {
+    if num == 0 || den == 0 || num > 0xffffffff || den > 0xffffffff || num > den * SECOND { return failure("a frame rate must be above 0 and at most 1000000000") }
+    return success(true)
+}
+
+// When a frame starts: floor(frame * den * 10^9 / num), split so that nothing overflows but
+// a time past the largest u64.
+fn frameNs(num: u64, den: u64, frame: u64) -> Result<u64> {
+    checkRate(num, den)?
+    cycles = frame / num
+    if cycles > NONE / (den * SECOND) { return failure("frame " + text(frame) + " is past the largest time") }
+    whole = cycles * den * SECOND
+    rest = frame % num * den
+    tail = rest / num * SECOND + rest % num * SECOND / num
+    if tail > NONE - whole { return failure("frame " + text(frame) + " is past the largest time") }
+    return success(whole + tail)
+}
+
+// The last frame that starts at or before t.
+fn frameAt(num: u64, den: u64, t: u64) -> Result<u64> {
+    checkRate(num, den)?
+    seconds = t / SECOND
+    partial = ((t % SECOND + 1) * num - 1) / SECOND
+    return success(seconds / den * num + (seconds % den * num + partial) / den)
+}
+
+// ---- Source time: Layer.source_ns ----
+
+fn sum(a: i64, b: i64) -> Result<i64> {
+    c = a + b
+    if a < 0 && b < 0 && c >= 0 || a >= 0 && b >= 0 && c < 0 { return failure("a source time is out of range") }
+    return success(c)
+}
+
+fn largest() -> i64 { return 9223372036854775807 }
+
+// floor((t - start) * per / long).
+fn sourceNs(t: u64, start: i64, long: i64, per: u64) -> Result<i64> {
+    checkStretch(long, per)?
+    if t > u64(largest()) { return failure("a source time is out of range") }
+    // Not start itself: minus the smallest i64 is itself.
+    if start < 0 && start == i64(0) - start { return failure("a source time is out of range") }
+    gone = sum(i64(t), i64(0) - start)?
+    d = i64(per)
+    whole = gone / long
+    size = whole
+    if size < 0 { size = i64(0) - size }
+    if size > largest() / d { return failure("a source time is out of range") }
+    rest = gone % long * d
+    tail = rest / long
+    if rest % long != 0 && (rest < 0) != (long < 0) { tail = tail - 1 }
+    return sum(whole * d, tail)
+}
+
+fn checkStretch(long: i64, per: u64) -> Result<bool> {
+    if long == 0 || per == 0 || per > 0xffffffff || long > 2147483647 || long < -2147483648 { return failure("a stretch is a fraction with two parts other than 0") }
+    return success(true)
+}
+
+// ---- Space: world.blood ----
+
+// Where a layer lies in the outermost composition. The opacity is its own and that of the
+// compositions around it, never that of a layer it follows.
+struct World {
+    map: shape.Affine
+    opacity: f64
+}
+
+fn origin() -> World { return World(shape.identity(), 1.0) }
+
+fn finite(x: f64) -> bool { return num.abs(x) <= FAR }
+
+fn sound(w: World) -> bool {
+    m = w.map
+    return finite(m.a) && finite(m.b) && finite(m.c) && finite(m.d) && finite(m.e) && finite(m.f) && finite(w.opacity)
+}
+
+// Whether a map flattens everything to a line or a point.
+fn flat(m: shape.Affine) -> bool { return m.a * m.d == m.c * m.b }
+
+// A follower: p * T(place) * R * S * basis * T(-anchor).
+fn child(p: shape.Affine, x: layer.Pose, own: shape.Affine, opacity: f64) -> World {
+    c = 1.0
+    s = 0.0
+    if x.turn != 0.0 {
+        c = num.cos(x.turn * (num.pi() / 180.0))
+        s = num.sin(x.turn * (num.pi() / 180.0))
+    }
+    ma = (p.a * c + p.c * s) * x.scaleX
+    mb = (p.b * c + p.d * s) * x.scaleX
+    mc = (p.c * c - p.a * s) * x.scaleY
+    md = (p.d * c - p.b * s) * x.scaleY
+    a = ma * own.a + mc * own.b
+    b = mb * own.a + md * own.b
+    k = ma * own.c + mc * own.d
+    d = mb * own.c + md * own.d
+    px = x.anchorX + x.x
+    py = x.anchorY + x.y
+    e = p.e + (p.a * px + p.c * py - (a * x.anchorX + k * x.anchorY))
+    f = p.f + (p.b * px + p.d * py - (b * x.anchorX + d * x.anchorY))
+    return World(shape.Affine(a, b, k, d, e, f), num.clamp01(opacity))
+}
+
+// A layer of a composition inside a layer `outer`.
+fn within(outer: World, w: World) -> World { return World(shape.compose(outer.map, w.map), outer.opacity * w.opacity) }
+
+fn poseIn(d: u64[], at: u64) -> layer.Pose {
+    k = at + POSE
+    return layer.Pose(fromBits(d[k]), fromBits(d[k + 1]), fromBits(d[k + 2]), fromBits(d[k + 3]), fromBits(d[k + 4]), fromBits(d[k + 5]), fromBits(d[k + 6]))
+}
+
+fn basisIn(d: u64[], at: u64) -> shape.Affine {
+    if d[at + SHAPED] == 0 { return shape.identity() }
+    k = at + BASIS
+    return shape.Affine(fromBits(d[k]), fromBits(d[k + 1]), fromBits(d[k + 2]), fromBits(d[k + 3]), 0.0, 0.0)
+}
+
+fn poseOk(p: layer.Pose, opacity: f64) -> bool {
+    return finite(p.x) && finite(p.y) && finite(p.scaleX) && finite(p.scaleY) && finite(p.turn) && finite(p.anchorX) && finite(p.anchorY) && finite(opacity)
+}
+
+// ---- The plan: plan.blood ----
+// 0 the outermost composition, 1 compositions, 2 operations, 3 where they are, 4 where tracks
+// are, 5 where layers are. The compositions follow from 8.
+
+const PLANNED = 8
+
+const WIDE = 0
+const HIGH = 1
+const NUM = 2
+const DEN = 3
+const LONG = 4
+const HELD = 5
+const LAYERS = 6
+const AT = 7
+const DEPTH = 8
+const INSTANCES = 9
+const LEAVES = 10
+const OPS = 11
+const OPSEND = 12
+const COMP = 13
+
+// After the given fields: where the layer lies at rest, whether that is flat, its operation,
+// whether it can show, and its place in the count of all instances.
+const WORLD = 22
+const FLAT = 29
+const OP = 30
+const SHOWN = 31
+const ORDINAL = 32
+const LAYER = 33
+
+// An operation: the layer, how its parent is known (0 none, 1 at rest, 2 by an operation),
+// which, and four tracks.
+const OPERATION = 7
+
+// What a plan may hold. The first two are for all compositions together. The rest hold for each
+// with all that is inside it, shown or not.
+struct Limits {
+    comps: u64
+    layers: u64
+    depth: u64
+    instances: u64
+    leaves: u64
+}
+
+fn limits() -> Limits { return Limits(65536, 1000000, 16384, 1000000, 262144) }
+
+// The words a plan needs.
+fn words(w: vector) -> u64 {
+    n = PLANNED + w[0] * COMP + w[4] * LAYER + w[8]
+    if w[5] > 0 { n = n + w[4] * OPERATION }
+    return n
+}
+
+// Checks every composition and lays out a plan in `d`, which holds words(w) zeros.
+fn compile(w: vector, root: u64, most: Limits, mut d: u64[]) -> Result<bool> {
+    n = w[0]
+    if root >= n { return failure("composition " + text(root) + " does not exist") }
+    if n > most.comps { return failure("a plan holds at most " + text(most.comps) + " compositions") }
+    if most.depth == 0 { return failure("compositions nest at most 0 deep") }
+    d[0] = root
+    d[1] = n
+    d[5] = PLANNED + n * COMP
+    d[3] = d[5] + w[4] * LAYER
+    d[4] = d[3]
+    if w[5] > 0 { d[4] = d[3] + w[4] * OPERATION }
+    from = w[1]
+    total = 0
+    for i in 0..n {
+        c = PLANNED + i * COMP
+        if !(fromBits(w[from + 1]) > 0.0) || !(fromBits(w[from + 2]) > 0.0) { return failure("composition " + text(i) + " needs a size above 0") }
+        checkRate(w[from + 3], w[from + 4])?
+        for k in 0..6 { d[c + k] = w[from + 1 + k] }
+        d[c + LAYERS] = w[from + COUNT]
+        d[c + AT] = d[5] + total * LAYER
+        d[c + DEPTH] = 1
+        if w[from + COUNT] > most.layers - total { return failure("a plan holds at most " + text(most.layers) + " layers") }
+        at = w[from + FIRST]
+        for k in 0..w[from + COUNT] {
+            to = d[5] + (total + k) * LAYER
+            for x in 0..GIVEN { d[to + x] = w[at + 1 + x] }
+            d[to + OP] = NONE
+            at = w[at]
+        }
+        total = total + w[from + COUNT]
+        from = w[from]
+    }
+    bindings(w, mut d)?
+    for i in 0..n { settle(w, i, mut d)? }
+    index(mut d, most)?
+    return success(true)
+}
+
+// Leaves in the field OP of a layer the number of its binding.
+fn bindings(w: vector, mut d: u64[]) -> Result<bool> {
+    at = w[6]
+    for j in 0..w[5] {
+        i = w[at + 1]
+        k = w[at + 2]
+        if i >= d[1] { return failure("keys for composition " + text(i) + ", which does not exist") }
+        c = PLANNED + i * COMP
+        if k >= d[c + LAYERS] { return failure("keys for " + named(i, k) + ", which does not exist") }
+        to = d[c + AT] + k * LAYER + OP
+        if d[to] != NONE { return failure(named(i, k) + " is animated twice") }
+        if w[at + 3] + w[at + 4] + w[at + 5] + w[at + 6] == 0 { return failure(named(i, k) + " is animated without keys") }
+        d[to] = at
+        at = w[at]
+    }
+    return success(true)
+}
+
+fn named(i: u64, k: u64) -> string { return "layer " + text(k) + " of composition " + text(i) }
+
+fn putWorld(mut d: u64[], at: u64, w: World) {
+    m = w.map
+    d[at] = floatBits(m.a)
+    d[at + 1] = floatBits(m.b)
+    d[at + 2] = floatBits(m.c)
+    d[at + 3] = floatBits(m.d)
+    d[at + 4] = floatBits(m.e)
+    d[at + 5] = floatBits(m.f)
+    d[at + 6] = floatBits(w.opacity)
+}
+
+fn worldIn(d: u64[], at: u64) -> World {
+    return World(shape.Affine(fromBits(d[at]), fromBits(d[at + 1]), fromBits(d[at + 2]), fromBits(d[at + 3]), fromBits(d[at + 4]), fromBits(d[at + 5])), fromBits(d[at + 6]))
+}
+
+// Finds where the layers of a composition lie, whatever their order: up from each to one that
+// is known, then back down. Writes the operations of those that move, leaders first.
+fn settle(w: vector, i: u64, mut d: u64[]) -> Result<bool> {
+    c = PLANNED + i * COMP
+    n = d[c + LAYERS]
+    first = d[c + AT]
+    marks = heap(n)
+    chain = vector()
+    d[c + OPS] = d[2]
+    for s in 0..n {
+        if marks[s] == 2 { continue }
+        clear(mut chain)
+        k = s
+        while marks[k] != 2 {
+            if marks[k] == 1 { return failure(named(i, k) + " follows itself") }
+            marks[k] = 1
+            push(mut chain, k)
+            up = d[first + k * LAYER + PARENT]
+            if up == NONE { break }
+            if up >= n { return failure(named(i, k) + " follows layer " + text(up) + ", which does not exist") }
+            k = up
+        }
+        for j in 0..chain.len {
+            k = chain[chain.len - 1 - j]
+            solve(w, i, k, mut d)?
+            marks[k] = 2
+        }
+    }
+    d[c + OPSEND] = d[2]
+    return success(true)
+}
+
+fn solve(w: vector, i: u64, k: u64, mut d: u64[]) -> Result<bool> {
+    first = d[PLANNED + i * COMP + AT]
+    at = first + k * LAYER
+    checkStretch(i64(d[at + STRETCH]), d[at + PER])?
+    leader = origin()
+    sunk = false
+    how = 0
+    which = 0
+    if d[at + PARENT] != NONE {
+        up = first + d[at + PARENT] * LAYER
+        leader = worldIn(d, up + WORLD)
+        sunk = d[up + FLAT] == 1
+        how = 1
+        which = up
+        // Keys for the opacity alone do not move the followers.
+        if d[up + OP] != NONE {
+            if spatial(d, d[up + OP]) {
+                how = 2
+                which = d[up + OP]
+            }
+        }
+    }
+    pose = poseIn(d, at)
+    opacity = fromBits(d[at + OPACITY])
+    rest = child(leader.map, pose, basisIn(d, at), opacity)
+    if !poseOk(pose, opacity) || !sound(rest) { return failure(named(i, k) + " has a place, scale or turn that is out of range") }
+    putWorld(mut d, at + WORLD, rest)
+    if sunk || flat(rest.map) { d[at + FLAT] = 1 }
+    if d[at + HIDDEN] == 0 && d[at + KIND] != u64(Kind.Null) && rest.opacity > 0.0 && d[at + FLAT] == 0 { d[at + SHOWN] = 1 }
+    bound = d[at + OP]
+    if bound == NONE && how != 2 { return success(true) }
+
+    // It moves, so it can show at some time whatever it does at rest.
+    d[at + SHOWN] = 0
+    if d[at + HIDDEN] == 0 && d[at + KIND] != u64(Kind.Null) { d[at + SHOWN] = 1 }
+    op = d[3] + d[2] * OPERATION
+    d[op] = at
+    d[op + 1] = how
+    d[op + 2] = which
+    if bound != NONE {
+        for x in 0..4 {
+            from = w[bound + 3 + x]
+            if from != 0 {
+                // d[6] is how much of the room for tracks is taken.
+                to = d[4] + d[6]
+                for y in 0..w[from] + 1 { d[to + y] = w[from + y] }
+                d[6] = d[6] + w[from] + 1
+                d[op + 3 + x] = to
+            }
+        }
+    }
+    d[at + OP] = d[2]
+    d[2] = d[2] + 1
+    return success(true)
+}
+
+// Whether an operation moves the layer, by keys of its own or by its leader.
+fn spatial(d: u64[], n: u64) -> bool {
+    op = d[3] + n * OPERATION
+    return d[op + 1] == 2 || d[op + 3] + d[op + 4] + d[op + 5] != 0
+}
+
+// Counts each composition once with all inside it, and rejects one that holds itself.
+fn index(mut d: u64[], most: Limits) -> Result<bool> {
+    n = d[1]
+    marks = heap(n)
+    stack = vector()
+    nexts = vector()
+    for start in 0..n {
+        if marks[start] == 2 { continue }
+        marks[start] = 1
+        push(mut stack, start)
+        push(mut nexts, 0)
+        while stack.len > 0 {
+            i = stack[stack.len - 1]
+            k = nexts[nexts.len - 1]
+            c = PLANNED + i * COMP
+            if k == d[c + LAYERS] {
+                marks[i] = 2
+                gone = pop(mut stack) + pop(mut nexts)
+                continue
+            }
+            at = d[c + AT] + k * LAYER
+            before = d[c + INSTANCES]
+            if d[at + KIND] == u64(Kind.Precomp) {
+                inner = d[at + CHILD]
+                if inner >= n { return failure(named(i, k) + " shows composition " + text(inner) + ", which does not exist") }
+                if marks[inner] == 1 { return failure("composition " + text(inner) + " contains itself") }
+                if marks[inner] == 0 {
+                    if stack.len >= most.depth { return failure("compositions nest at most " + text(most.depth) + " deep") }
+                    marks[inner] = 1
+                    push(mut stack, inner)
+                    push(mut nexts, 0)
+                    continue
+                }
+                sub = PLANNED + inner * COMP
+                if d[sub + DEPTH] >= d[c + DEPTH] { d[c + DEPTH] = d[sub + DEPTH] + 1 }
+                d[c + INSTANCES] = d[c + INSTANCES] + d[sub + INSTANCES]
+                d[c + LEAVES] = d[c + LEAVES] + d[sub + LEAVES]
+            }
+            if d[at + KIND] == u64(Kind.Content) { d[c + LEAVES] = d[c + LEAVES] + 1 }
+            d[c + INSTANCES] = d[c + INSTANCES] + 1
+            if d[c + DEPTH] > most.depth { return failure("compositions nest at most " + text(most.depth) + " deep") }
+            if d[c + INSTANCES] > most.instances { return failure("composition " + text(i) + " holds more than " + text(most.instances) + " layers, with those inside it") }
+            if d[c + LEAVES] > most.leaves { return failure("composition " + text(i) + " holds more than " + text(most.leaves) + " pictures, with those inside it") }
+            d[at + ORDINAL] = before
+            nexts[nexts.len - 1] = k + 1
+        }
+    }
+    return success(true)
+}
+
+// The plan of a composition with the usual limits. What is wrong with it stops the film.
+fn plan(w: vector, root: u64) -> u64[] {
+    d = array(words(w))
+    done = compile(w, root, limits(), mut d)
+    if !done.ok { fail("comp: " + done.error) }
+    return move d
+}
+
+// The same in the trunk of a film. Returns its slot.
+fn add(mut b: vector, w: vector, root: u64) -> u64 {
+    d = plan(w, root)
+    return stagetrunk.addWords(mut b, d)
+}
+
+// ---- The walk: CompWalk ----
+// 0 where the plan starts, 1 open levels, 2 the order, 3 where the poses of the operations are,
+// 4 levels there is room for, 5 operations there is room for, 6-12 the leaf, 13-19 its world.
+// Then the levels, each with 0 its composition, 1 its frame, 2 its time, 3-5 the instance that
+// shows it, 6-12 the world of that, 13 the next layer.
+
+const LEAF = 6
+const LOOK = 13
+const LEVELS = 20
+const LEVEL = 14
+const POSED = 8
+
+// Makes room to walk a plan that starts at `b`. A walk serves any number of times.
+fn open(mut k: vector, d: u64[], b: u64) {
+    clear(mut k)
+    deep = d[b + PLANNED + d[b] * COMP + DEPTH]
+    for i in 0..LEVELS + deep * LEVEL + d[b + 2] * POSED { push(mut k, 0) }
+    k[0] = b
+    k[3] = LEVELS + deep * LEVEL
+    k[4] = deep
+    k[5] = d[b + 2]
+}
+
+// Returned by `remap` to leave the clock of a layer as it is.
+fn ordinary() -> i64 { return -9223372036854775807 - 1 }
+
+// Goes to a time of the outermost composition, from any other. Past its end nothing shows.
+fn seek(mut k: vector, d: u64[], t: u64, order: Order) -> Result<bool> {
+    if k.len == 0 { return failure("open the walk first") }
+    b = k[0]
+    k[1] = 0
+    c = b + PLANNED + d[b] * COMP
+    if k[4] < d[c + DEPTH] || k[5] < d[b + 2] { return failure("this walk was opened for another plan") }
+    if t >= d[c + LONG] { return success(false) }
+    frame = frameAt(d[c + NUM], d[c + DEN], t)?
+    sample(mut k, d, d[b], t)?
+    k[LEVELS] = d[b]
+    k[LEVELS + 1] = frame
+    k[LEVELS + 2] = t
+    k[LEVELS + 13] = 0
+    k[2] = u64(order)
+    k[1] = 1
+    return success(true)
+}
+
+// Moves the layers of a composition that have keys, or follow one that has.
+fn sample(mut k: vector, d: u64[], i: u64, t: u64) -> Result<bool> {
+    b = k[0]
+    c = b + PLANNED + i * COMP
+    if d[c + OPS] == d[c + OPSEND] { return success(true) }
+    keys = vector()
+    for j in d[c + OPS]..d[c + OPSEND] {
+        op = b + d[b + 3] + j * OPERATION
+        at = b + d[op]
+        to = k[3] + j * POSED
+        leader = origin()
+        sunk = false
+        if d[op + 1] == 1 {
+            leader = worldIn(d, b + d[op + 2] + WORLD)
+            sunk = d[b + d[op + 2] + FLAT] == 1
+        }
+        if d[op + 1] == 2 {
+            up = k[3] + d[op + 2] * POSED
+            leader = worldOf(k, up + 1)
+            sunk = k[up] == 1
+        }
+        // What is flat stays flat however its followers turn.
+        k[to] = 1
+        if !sunk {
+            p = poseIn(d, at)
+            opacity = fromBits(d[at + OPACITY])
+            if d[op + 3] != 0 {
+                load(d, b + d[op + 3], mut keys)
+                q = motionpath.at(keys, t)
+                p.x = q.x - p.anchorX
+                p.y = q.y - p.anchorY
+            }
+            if d[op + 4] != 0 {
+                load(d, b + d[op + 4], mut keys)
+                q = motionpath.at(keys, t)
+                p.scaleX = q.x
+                p.scaleY = q.y
+            }
+            if d[op + 5] != 0 {
+                load(d, b + d[op + 5], mut keys)
+                p.turn = motionkey.at(keys, t)
+            }
+            if d[op + 6] != 0 {
+                load(d, b + d[op + 6], mut keys)
+                opacity = num.clamp01(motionkey.at(keys, t))
+            }
+            now = child(leader.map, p, basisIn(d, at), opacity)
+            if !poseOk(p, opacity) || !sound(now) {
+                k[1] = 0
+                return failure(named(i, (at - b - d[c + AT]) / LAYER) + " has a place, scale or turn that is out of range")
+            }
+            if !flat(now.map) { k[to] = 0 }
+            keep(mut k, to + 1, now)
+        }
+    }
+    return success(true)
+}
+
+fn load(d: u64[], at: u64, mut out: vector) {
+    clear(mut out)
+    for i in at + 1..at + 1 + d[at] { push(mut out, d[i]) }
+}
+
+fn keep(mut k: vector, at: u64, w: World) {
+    m = w.map
+    k[at] = floatBits(m.a)
+    k[at + 1] = floatBits(m.b)
+    k[at + 2] = floatBits(m.c)
+    k[at + 3] = floatBits(m.d)
+    k[at + 4] = floatBits(m.e)
+    k[at + 5] = floatBits(m.f)
+    k[at + 6] = floatBits(w.opacity)
+}
+
+fn worldOf(k: vector, at: u64) -> World {
+    return World(shape.Affine(fromBits(k[at]), fromBits(k[at + 1]), fromBits(k[at + 2]), fromBits(k[at + 3]), fromBits(k[at + 4]), fromBits(k[at + 5])), fromBits(k[at + 6]))
+}
+
+// The next picture that shows, or false after the last. `remap` takes the number of an
+// instance, its composition, its layer and the time there. It returns the source time in
+// place of the usual one, or `ordinary()`.
+fn step(mut k: vector, d: u64[], remap: scoped fn(u64, u64, u64, u64) -> i64) -> Result<bool> {
+    b = k[0]
+    while k[1] > 0 {
+        top = k[1] - 1
+        lv = LEVELS + top * LEVEL
+        i = k[lv]
+        c = b + PLANNED + i * COMP
+        n = d[c + LAYERS]
+        j = k[lv + 13]
+        if j >= n {
+            k[1] = top
+            continue
+        }
+        k[lv + 13] = j + 1
+        if k[2] == u64(Order.FrontToBack) { j = n - 1 - j }
+        at = b + d[c + AT] + j * LAYER
+        t = k[lv + 2]
+        if d[at + SHOWN] == 0 || t < d[at + FROM] || t >= d[at + TO] { continue }
+        world = worldIn(d, at + WORLD)
+        if d[at + OP] != NONE {
+            now = k[3] + d[at + OP] * POSED
+            if k[now] == 1 { continue }
+            world = worldOf(k, now + 1)
+            if world.opacity <= 0.0 { continue }
+        }
+        id = d[at + ORDINAL]
+        if top > 0 {
+            id = id + k[lv + 3] + 1
+            world = within(worldOf(k, lv + 6), world)
+            if !sound(world) { return failure(named(i, j) + " has a place, scale or turn that is out of range") }
+        }
+        if world.opacity <= 0.0 { continue }
+        source = remap(id, i, j, t)
+        if source == ordinary() { source = sourceNs(t, i64(d[at + START]), i64(d[at + STRETCH]), d[at + PER])? }
+        if d[at + KIND] == u64(Kind.Precomp) {
+            enter(mut k, d, d[at + CHILD], source, id, i, j, world)?
+            continue
+        }
+        k[LEAF] = id
+        k[LEAF + 1] = i
+        k[LEAF + 2] = j
+        k[LEAF + 3] = top
+        k[LEAF + 4] = u64(source)
+        k[LEAF + 5] = k[lv + 1]
+        k[LEAF + 6] = t
+        keep(mut k, LOOK, world)
+        return success(true)
+    }
+    return success(false)
+}
+
+// Opens a composition inside a layer: Layer.precomp_at. Off either end of it nothing shows.
+fn enter(mut k: vector, d: u64[], inner: u64, source: i64, id: u64, i: u64, j: u64, world: World) -> Result<bool> {
+    c = k[0] + PLANNED + inner * COMP
+    if source < 0 || u64(source) >= d[c + LONG] { return success(false) }
+    t = u64(source)
+    frame = frameAt(d[c + NUM], d[c + DEN], t)?
+    if d[c + HELD] == 1 { t = frameNs(d[c + NUM], d[c + DEN], frame)? }
+    sample(mut k, d, inner, t)?
+    lv = LEVELS + k[1] * LEVEL
+    k[lv] = inner
+    k[lv + 1] = frame
+    k[lv + 2] = t
+    k[lv + 3] = id
+    k[lv + 4] = i
+    k[lv + 5] = j
+    keep(mut k, lv + 6, world)
+    k[lv + 13] = 0
+    k[1] = k[1] + 1
+    return success(true)
+}
+
+// A picture to draw: the number of the instance, its composition and layer, how many
+// compositions it is inside, its source time, and the frame and time of its composition. The
+// number is the same at every time, as long as the plan is.
+struct Leaf {
+    id: u64
+    comp: u64
+    layer: u64
+    depth: u64
+    source: i64
+    frame: u64
+    time: u64
+}
+
+// The picture the walk stands on, and where it lies.
+fn leaf(k: vector) -> Leaf { return Leaf(k[LEAF], k[LEAF + 1], k[LEAF + 2], k[LEAF + 3], i64(k[LEAF + 4]), k[LEAF + 5], k[LEAF + 6]) }
+
+fn world(k: vector) -> World { return worldOf(k, LOOK) }
+
+struct Instance {
+    found: bool
+    id: u64
+    comp: u64
+    layer: u64
+}
+
+// The layers around the one the walk stands on, the outermost first.
+fn around(k: vector, n: u64) -> Instance {
+    if k[1] == 0 || n >= k[1] - 1 { return Instance(false, 0, 0, 0) }
+    lv = LEVELS + (n + 1) * LEVEL
+    return Instance(true, k[lv + 3], k[lv + 4], k[lv + 5])
+}
+
+// For films, which stop with a message at a fault. `start` goes to a time and `more` to each
+// picture, from the back to the front.
+fn start(mut k: vector, rig: u64[], slot: u64, t: u64) {
+    b = stagetrunk.find(rig, slot, stagetrunk.Kind.Words) + 1
+    open(mut k, rig, b)
+    went = seek(mut k, rig, t, Order.BackToFront)
+    if !went.ok { fail("comp: " + went.error) }
+}
+
+fn untouched(id: u64, comp: u64, layer: u64, t: u64) -> i64 { return ordinary() }
+
+fn more(mut k: vector, rig: u64[]) -> bool {
+    r = step(mut k, rig, untouched)
+    if !r.ok { fail("comp: " + r.error) }
+    return r.value
+}

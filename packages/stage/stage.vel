@@ -1,0 +1,1996 @@
+// The Stage: a 2D frame as a list of things to draw. A painter fills the list from the
+// time and shows it. Ported from Bloodshot's src/stage.
+//
+//     fn paint(rig: u64[], asset: u8[], shot: film.Shot, mut c: u64[]) {
+//         s = vector()
+//         stage.begin(mut s, c, shot.ns)
+//         stage.panel(mut s, stage.rect(240.0, 140.0, 480.0, 260.0), 18.0, stage.ink(255, 255, 255, 1.0))
+//         stage.shadow(mut s, 24.0, 8.0, 0.3)
+//         stage.write(mut s, "Hello", 272.0, 170.0, stage.style(34.0, stage.BOLD, stage.ink(20, 22, 28, 1.0)))
+//         stage.show(mut c, s, rig)
+//     }
+//
+// `rig` is a trunk from `stagetrunk`: type, pictures, drawings and movies packed in setup.
+// Positions are stage points, 960 across, from the top left, and may leave the frame.
+//
+// Things cover each other in the order they are drawn. Three groups stand apart: what is
+// drawn after `backdrop` lies under everything and ignores the camera, a layer is one
+// object from `layerBegin` to `layerEnd`, and what is drawn after `overlay` lies on top and
+// ignores the camera and the lens.
+//
+// A frame has limits, as upstream. What does not fit is counted, and `show` stops the film
+// with a message that names it.
+import clock
+import color
+import draw
+import effect
+import font
+import layer
+import num
+import reveal
+import scan
+import shape
+import stagepaint
+import stagetrunk
+import stamp
+import stampink
+import svg
+import typeset
+import videoin
+
+// ---- The list ----
+// 64 words, then the items of `stagepaint`. Header: 0 mark, 1 stage width, 2 height, 3-4
+// pixels, 5 time in ns, 6 the last item or zero, 7 the clip for new items, 8 group flags,
+// 9 the open layer, 10 loose, 11-17 the camera (x, y, zoom, shake x, shake y, vignette,
+// one if it is set), 18 the soft edge of a text clip, 19 one more than the trunk slot of the
+// tables that color effects read, 20-39 how many of each kind were asked for, 40 one more
+// than the slot of the grids that surface effects read.
+
+const MARK = 0x53544147
+const HEAD = 64
+const LAST = 6
+const CLIPPED = 7
+const GROUP = 8
+const OPEN = 9
+const LOOSE = 10
+const CAMERA = 11
+const SOFT = 18
+const TABLES = 19
+const COUNTS = 20
+const GRIDS = 40
+
+const BACK = 1
+const OVER = 2
+const BLED = 4
+
+enum Kind { Mask, Box, Gradient, Glow, Text, Stroke, Triangle, Path, Image, Movie, Drawing, Layer, Callout, Dots, Warp, Effect, Adjust, Tag, Ground, Stamp }
+
+// What a frame can hold.
+enum Budget { Backdrop, Light, Image, Movie, ClippedText, Layer, Quad, Triangle, Stroke, Bleed, Emitter, Particle, Vertex, Face, Stamp }
+
+// frame.blood, budget.blood, transform.blood, bleed.blood, particles_draw.blood, puppet.blood
+// and the MAX_EXTERNAL of pkg/ui.
+fn limit(b: Budget) -> u64 {
+    match b {
+        Backdrop { return 96 }
+        Light { return 1024 }
+        Image, Movie, ClippedText, Layer { return 64 }
+        Quad, Triangle, Stroke { return 4096 }
+        Bleed { return 256 }
+        Emitter { return 64 }
+        Particle { return 1048576 }
+        Vertex { return 65536 }
+        Face { return 131072 }
+        Stamp { return 256 }
+    }
+}
+
+fn plural(b: Budget) -> string {
+    match b {
+        Backdrop { return "backdrop shapes" }
+        Light { return "lights" }
+        Image { return "pictures" }
+        Movie { return "movies" }
+        ClippedText { return "clipped lines of text" }
+        Layer { return "layers" }
+        Quad { return "boxes" }
+        Triangle { return "triangles" }
+        Stroke { return "strokes" }
+        Bleed { return "bleeds" }
+        Emitter { return "particle systems" }
+        Particle { return "particles" }
+        Vertex { return "mesh points" }
+        Face { return "mesh triangles" }
+        Stamp { return "stamps" }
+    }
+}
+
+fn begin(mut s: vector, c: u64[], ns: u64) {
+    beginSized(mut s, c[0], c[1], fromBits(c[2]), fromBits(c[3]), ns)
+}
+
+// The same without a canvas.
+fn beginSized(mut s: vector, width: u64, height: u64, wide: f64, high: f64, ns: u64) {
+    clear(mut s)
+    for i in 0..HEAD { push(mut s, 0) }
+    s[0] = MARK
+    s[1] = floatBits(wide)
+    s[2] = floatBits(high)
+    s[3] = width
+    s[4] = height
+    s[5] = ns
+    s[LOOSE] = floatBits(1.0)
+    camera(mut s, wide * 0.5, high * 0.5, 1.0)
+    s[CAMERA + 6] = 0
+}
+
+fn wide(s: vector) -> f64 { return fromBits(s[1]) }
+
+fn high(s: vector) -> f64 { return fromBits(s[2]) }
+
+fn time(s: vector) -> u64 { return s[5] }
+
+// Count one more thing of a kind. False when the frame is full.
+fn admit(mut s: vector, b: Budget) -> bool {
+    at = COUNTS + u64(b)
+    s[at] = s[at] + 1
+    return s[at] <= limit(b)
+}
+
+// Count many at once. They fit whole or not at all.
+fn admitAll(mut s: vector, b: Budget, n: u64) -> bool {
+    at = COUNTS + u64(b)
+    s[at] = s[at] + n
+    return s[at] <= limit(b)
+}
+
+fn asked(s: vector, b: Budget) -> u64 { return s[COUNTS + u64(b)] }
+
+// How many things did not fit.
+fn dropped(s: vector) -> u64 {
+    n = 0
+    for i in 0..Budget.len {
+        most = limit(Budget(i))
+        if s[COUNTS + i] > most {
+            // A cloud or a mesh is left out as one thing.
+            if i > u64(Budget.Emitter) && i < u64(Budget.Stamp) { n = n + 1 } else { n = n + s[COUNTS + i] - most }
+        }
+    }
+    return n
+}
+
+// Count things a film left out itself, so that `show` reports them.
+fn drop(mut s: vector, b: Budget, n: u64) {
+    at = COUNTS + u64(b)
+    if s[at] < limit(b) { s[at] = limit(b) }
+    s[at] = s[at] + n
+}
+
+// Which limits the frame breaks, or "".
+fn trouble(s: vector) -> string {
+    parts = stringVector()
+    for i in 0..Budget.len {
+        b = Budget(i)
+        if s[COUNTS + i] > limit(b) { push(mut parts, text(s[COUNTS + i]) + " " + plural(b) + ", but a frame holds " + text(limit(b))) }
+    }
+    return joinText(parts, "; ")
+}
+
+// Start an item and return its offset. The caller pushes its body, then calls `seal`.
+fn item(mut s: vector, kind: Kind, r: Rect) -> u64 {
+    if s.len < HEAD { fail("stage: call stage.begin before drawing") }
+    at = s.len
+    push(mut s, u64(kind))
+    push(mut s, 0)
+    push(mut s, s[GROUP])
+    push(mut s, s[CLIPPED])
+    push(mut s, s[OPEN])
+    push(mut s, floatBits(r.x))
+    push(mut s, floatBits(r.y))
+    push(mut s, floatBits(r.w))
+    push(mut s, floatBits(r.h))
+    push(mut s, 0)
+    return at
+}
+
+fn seal(mut s: vector, at: u64) {
+    s[at + stagepaint.SIZE] = s.len - at
+    s[LAST] = at
+}
+
+fn put(mut s: vector, x: f64) { push(mut s, floatBits(x)) }
+
+// The thing drawn last, to clip to or to point at. Zero if it was too small or invisible.
+fn last(s: vector) -> u64 { return s[LAST] }
+
+fn count(s: vector, kind: Kind) -> u64 {
+    n = 0
+    at = HEAD
+    while at < s.len {
+        if s[at] == u64(kind) { n = n + 1 }
+        at = at + s[at + stagepaint.SIZE]
+    }
+    return n
+}
+
+// The n-th item of a kind, or zero.
+fn nth(s: vector, kind: Kind, n: u64) -> u64 {
+    left = n
+    at = HEAD
+    while at < s.len {
+        if s[at] == u64(kind) {
+            if left == 0 { return at }
+            left = left - 1
+        }
+        at = at + s[at + stagepaint.SIZE]
+    }
+    return 0
+}
+
+// ---- Rects and inks ----
+
+struct Rect {
+    x: f64
+    y: f64
+    w: f64
+    h: f64
+}
+
+fn rect(x: f64, y: f64, w: f64, h: f64) -> Rect { return Rect(x, y, w, h) }
+
+fn right(r: Rect) -> f64 { return r.x + r.w }
+
+fn bottom(r: Rect) -> f64 { return r.y + r.h }
+
+fn whole(s: vector) -> Rect { return Rect(0.0, 0.0, wide(s), high(s)) }
+
+fn inset(r: Rect, by: f64) -> Rect { return Rect(r.x + by, r.y + by, num.max(r.w - by * 2.0, 0.0), num.max(r.h - by * 2.0, 0.0)) }
+
+// kit/palette.blood: a rect scaled about a point.
+fn scaled(r: Rect, x: f64, y: f64, k: f64) -> Rect {
+    return Rect(x + (r.x - x) * k, y + (r.y - y) * k, r.w * k, r.h * k)
+}
+
+// Where an item was declared, before the camera and its layer.
+fn rectOf(s: vector, at: u64) -> Rect {
+    if at == 0 { return Rect(0.0, 0.0, 0.0, 0.0) }
+    from = at + stagepaint.RECT
+    return Rect(fromBits(s[from]), fromBits(s[from + 1]), fromBits(s[from + 2]), fromBits(s[from + 3]))
+}
+
+// Linear light with straight alpha.
+struct Ink {
+    r: f64
+    g: f64
+    b: f64
+    a: f64
+}
+
+// From sRGB bytes.
+fn ink(r: u64, g: u64, b: u64, a: f64) -> Ink {
+    c = color.srgb(r, g, b)
+    return Ink(c.r, c.g, c.b, a)
+}
+
+fn tone(c: color.Rgb, a: f64) -> Ink { return Ink(c.r, c.g, c.b, a) }
+
+fn rgb(i: Ink) -> color.Rgb { return color.Rgb(i.r, i.g, i.b) }
+
+fn bare() -> Ink { return Ink(0.0, 0.0, 0.0, 0.0) }
+
+// The same ink with its alpha multiplied, or replaced.
+fn fade(i: Ink, k: f64) -> Ink { return Ink(i.r, i.g, i.b, i.a * k) }
+
+fn withAlpha(i: Ink, a: f64) -> Ink { return Ink(i.r, i.g, i.b, a) }
+
+fn blend(a: Ink, b: Ink, u: f64) -> Ink {
+    k = num.clamp01(u)
+    return Ink(a.r + (b.r - a.r) * k, a.g + (b.g - a.g) * k, a.b + (b.b - a.b) * k, a.a + (b.a - a.a) * k)
+}
+
+fn putInk(mut s: vector, i: Ink) {
+    put(mut s, i.r)
+    put(mut s, i.g)
+    put(mut s, i.b)
+    put(mut s, i.a)
+}
+
+fn inkAt(s: vector, at: u64) -> Ink { return Ink(fromBits(s[at]), fromBits(s[at + 1]), fromBits(s[at + 2]), fromBits(s[at + 3])) }
+
+// ---- Groups and clips ----
+
+// Everything until `front` lies under the rest of the frame and ignores the camera, so a
+// push-in has depth against it.
+fn backdrop(mut s: vector) { s[GROUP] = s[GROUP] & BLED | BACK }
+
+// Everything until `front` lies on top and ignores the camera and the lens.
+fn overlay(mut s: vector) { s[GROUP] = s[GROUP] & BLED | OVER }
+
+fn front(mut s: vector) { s[GROUP] = s[GROUP] & BLED }
+
+// Clip what follows to an item from `last`, and to what that was clipped to itself. Rounded
+// corners count. Zero is no clip.
+fn clipTo(mut s: vector, at: u64) { s[CLIPPED] = at }
+
+fn unclip(mut s: vector) { s[CLIPPED] = 0 }
+
+// An invisible clip. One made inside another clip is cut by that too.
+fn mask(mut s: vector, r: Rect, radius: f64) -> u64 {
+    at = item(mut s, Kind.Mask, Rect(r.x, r.y, num.max(r.w, 0.0), num.max(r.h, 0.0)))
+    if radius > 0.0 { push(mut s, u64(stagepaint.Corners.Rounded)) } else { push(mut s, 0) }
+    put(mut s, radius)
+    seal(mut s, at)
+    return at
+}
+
+// bleed.blood: say that what follows leaves the frame on purpose. Positions are signed
+// everywhere here, so this only marks the items for a check of the layout.
+fn bleedBegin(mut s: vector) {
+    if s[GROUP] & BLED != 0 { fail("stage: bleedBegin inside another bleed") }
+    s[GROUP] = s[GROUP] | BLED
+}
+
+fn bleedEnd(mut s: vector) { s[GROUP] = s[GROUP] & ~BLED }
+
+fn isBled(s: vector, at: u64) -> bool { return s[at + stagepaint.FLAGS] & BLED != 0 }
+
+// ---- Boxes: draw.blood, kit/palette.blood ----
+
+// A filled box. `border`, `shadow` and `fadeTo` change the box drawn last.
+fn box(mut s: vector, r: Rect, corners: stagepaint.Corners, radius: f64, fill: Ink) {
+    s[LAST] = 0
+    if !(r.w > 0.01) || !(r.h > 0.01) { return }
+    if !room(mut s) { return }
+    at = item(mut s, Kind.Box, r)
+    push(mut s, u64(corners))
+    put(mut s, num.max(radius, 0.0))
+    putInk(mut s, fill)
+    for i in 16..stagepaint.BOX { push(mut s, 0) }
+    seal(mut s, at)
+}
+
+// Backdrops have their own budget beside that of all boxes.
+fn room(mut s: vector) -> bool {
+    if s[GROUP] & BACK != 0 && !admit(mut s, Budget.Backdrop) { return false }
+    if s[GROUP] & BLED != 0 && !admit(mut s, Budget.Bleed) { return false }
+    return admit(mut s, Budget.Quad)
+}
+
+fn isBox(s: vector) -> bool {
+    if s[LAST] == 0 { return false }
+    return s[s[LAST]] <= u64(Kind.Glow) && s[s[LAST]] != u64(Kind.Mask)
+}
+
+fn border(mut s: vector, width: f64, edge: Ink) {
+    if !isBox(s) || !(width > 0.0) || edge.a <= 0.001 { return }
+    at = s[LAST]
+    s[at + stagepaint.BORDER] = floatBits(width)
+    s[at + stagepaint.EDGE] = floatBits(edge.r)
+    s[at + stagepaint.EDGE + 1] = floatBits(edge.g)
+    s[at + stagepaint.EDGE + 2] = floatBits(edge.b)
+    s[at + stagepaint.EDGE + 3] = floatBits(edge.a)
+}
+
+// A soft black shadow. The Gaussian has half of `blur` as its deviation.
+fn shadow(mut s: vector, blur: f64, dy: f64, alpha: f64) {
+    if !isBox(s) || !(alpha > 0.001) { return }
+    at = s[LAST]
+    s[at + stagepaint.BLUR] = floatBits(blur)
+    s[at + stagepaint.DROP] = floatBits(dy)
+    s[at + stagepaint.SHADE] = floatBits(num.clamp01(alpha))
+}
+
+fn fill(mut s: vector, i: Ink) { box(mut s, whole(s), stagepaint.Corners.Sharp, 0.0, i) }
+
+// A card: Apple's corners, or sharp ones for a radius of zero.
+fn panel(mut s: vector, r: Rect, radius: f64, i: Ink) {
+    if radius > 0.0 { box(mut s, r, stagepaint.Corners.Squircle, radius, i) } else { box(mut s, r, stagepaint.Corners.Sharp, 0.0, i) }
+}
+
+// The panel of upstream's draw_panel with its fixed shadow of 24 points, 8 down.
+fn card(mut s: vector, r: Rect, radius: f64, i: Ink, shade: f64) {
+    panel(mut s, r, radius, i)
+    shadow(mut s, 24.0, 8.0, shade)
+}
+
+fn pill(mut s: vector, r: Rect, i: Ink) { box(mut s, r, stagepaint.Corners.Capsule, 0.0, i) }
+
+fn dot(mut s: vector, x: f64, y: f64, radius: f64, i: Ink) {
+    if radius <= 0.05 {
+        s[LAST] = 0
+        return
+    }
+    box(mut s, Rect(x - radius, y - radius, radius * 2.0, radius * 2.0), stagepaint.Corners.Circle, 0.0, i)
+}
+
+// Two inks across a box, or down it.
+fn gradient(mut s: vector, r: Rect, radius: f64, from: Ink, to: Ink, down: bool) {
+    s[LAST] = 0
+    if !(r.w > 0.01) || !(r.h > 0.01) { return }
+    if !room(mut s) { return }
+    at = item(mut s, Kind.Gradient, r)
+    if radius > 0.0 { push(mut s, u64(stagepaint.Corners.Rounded)) } else { push(mut s, 0) }
+    put(mut s, radius)
+    putInk(mut s, from)
+    for i in 16..stagepaint.SECOND { push(mut s, 0) }
+    putInk(mut s, to)
+    if down { push(mut s, 1) } else { push(mut s, 0) }
+    push(mut s, 0)
+    seal(mut s, at)
+}
+
+// A pool of light in an ellipse. `spread` is the deviation as a share of the half size,
+// 0.45 upstream.
+fn glow(mut s: vector, r: Rect, i: Ink, spread: f64) {
+    s[LAST] = 0
+    if !(r.w > 0.01) || !(r.h > 0.01) || i.a <= 0.0 { return }
+    if s[GROUP] & BACK == 0 && !admit(mut s, Budget.Light) { return }
+    if !room(mut s) { return }
+    at = item(mut s, Kind.Glow, r)
+    push(mut s, u64(stagepaint.Corners.Circle))
+    push(mut s, 0)
+    putInk(mut s, i)
+    for k in 16..stagepaint.BOX { push(mut s, 0) }
+    s[at + stagepaint.BLUR] = floatBits(spread)
+    seal(mut s, at)
+}
+
+// ---- Text: draw.blood, glide.blood ----
+// A line of text: 10 size, 11 face, 12-15 ink, 16 tracking, 17 loose, 18 the soft edge of
+// its clip, 19 how many characters, 20 on their codes.
+
+const TEXT = 20
+
+const REGULAR = 0
+const MEDIUM = 1
+const SEMIBOLD = 2
+const BOLD = 3
+const MONO = 4
+const LIGHT = 5
+const TABULAR = 6
+const ITALIC = 7
+const BOLD_ITALIC = 8
+const ROUNDED = 9
+const SERIF = 10
+
+const LINE = 1.2307693
+const PAD = 4.0
+const SLOT_EDGE = 0.42
+
+fn style(size: f64, face: u64, i: Ink) -> typeset.Style { return typeset.style(size, face, color.Rgb(i.r, i.g, i.b), i.a) }
+
+fn lineHeight(size: f64) -> f64 { return size * LINE }
+
+// The width layout counts with, from upstream's table of the system faces.
+fn width(words: string, st: typeset.Style) -> f64 { return typeset.width(words, st.size, st.face) + typeset.gaps(words, st.size, st.track) }
+
+// 0 snaps the lines that follow to whole pixels, for the crispest text at rest. 1 leaves
+// them where they are, and is the default. Upstream snaps lines at rest and lets go of
+// the grid over four frames around a move: pass `clock.looseOfMoves` or `seq.trackLoose`
+// to do the same.
+fn loosen(mut s: vector, loose: f64) { s[LOOSE] = floatBits(num.clamp01(loose)) }
+
+// One line with the top left of its line box at x, y.
+fn write(mut s: vector, words: string, x: f64, y: f64, st: typeset.Style) {
+    s[LAST] = 0
+    if words.len == 0 || st.alpha <= 0.004 || !(st.size > 0.0) { return }
+    if s[CLIPPED] != 0 && !admit(mut s, Budget.ClippedText) { return }
+    if s[GROUP] & BLED != 0 && !admit(mut s, Budget.Bleed) { return }
+    at = item(mut s, Kind.Text, Rect(x, y, width(words, st) + PAD, lineHeight(st.size)))
+    put(mut s, st.size)
+    push(mut s, st.face)
+    putInk(mut s, Ink(st.r, st.g, st.b, st.alpha))
+    put(mut s, st.track)
+    push(mut s, s[LOOSE])
+    push(mut s, s[SOFT])
+    push(mut s, 0)
+    i = 0
+    n = 0
+    while i < words.len {
+        got = font.decode(words, i)
+        push(mut s, got >> 3)
+        i = i + (got & 7)
+        n = n + 1
+    }
+    s[at + 19] = n
+    seal(mut s, at)
+}
+
+// What a line says, for checks.
+fn wordsOf(s: vector, at: u64) -> string {
+    parts = stringVector()
+    for i in 0..s[at + 19] { push(mut parts, stagetrunk.glyphText(s[at + TEXT + i])) }
+    return joinText(parts, "")
+}
+
+// kit/palette.blood: a line in the middle of a height, of a box, or against a right edge.
+fn writeIn(mut s: vector, words: string, x: f64, y: f64, h: f64, st: typeset.Style) {
+    write(mut s, words, x, y + (h - lineHeight(st.size)) * 0.5, st)
+}
+
+fn writeCentered(mut s: vector, words: string, r: Rect, st: typeset.Style) {
+    if r.w <= 0.5 { return }
+    writeIn(mut s, words, r.x + (r.w - width(words, st)) * 0.5, r.y, r.h, st)
+}
+
+fn writeRight(mut s: vector, words: string, edge: f64, y: f64, h: f64, st: typeset.Style) {
+    writeIn(mut s, words, edge - width(words, st), y, h, st)
+}
+
+// How much of a line shows at `dy` from its seat in a line box `lh` high.
+fn presence(dy: f64, lh: f64) -> f64 {
+    return 1.0 - clock.smoother(num.clamp01((num.abs(dy) - 0.2 * lh) / num.max(0.8 * lh, 0.001)))
+}
+
+// A line that rises `lift` points through its own line box as `u` goes from 0 to 1.
+fn rise(mut s: vector, words: string, x: f64, y: f64, st: typeset.Style, u: f64, lift: f64) {
+    if words.len == 0 || st.alpha <= 0.004 || !(st.size > 0.0) || !(u > 0.002) { return }
+    lh = lineHeight(st.size)
+    dy = lift * (1.0 - u)
+    a = st.alpha * clock.smoother(num.clamp01(num.clamp01(u) * 1.8)) * presence(dy, lh)
+    if a <= 0.004 { return }
+    edge = SLOT_EDGE * st.size
+    slot = mask(mut s, Rect(x - 2.0, y - 4.0 - edge, width(words, st) + PAD + 4.0, lh + 6.0 + edge * 2.0), 0.0)
+    keep = s[CLIPPED]
+    s[CLIPPED] = slot
+    if dy != 0.0 { s[SOFT] = floatBits(edge) }
+    write(mut s, words, x, y + dy, typeset.inked(st, typeset.paintOf(st), a))
+    s[SOFT] = 0
+    s[CLIPPED] = keep
+}
+
+// One line rolls out of a slot and the next rolls in, `travel` points apart.
+fn roll(mut s: vector, old: string, new: string, x: f64, y: f64, was: typeset.Style, st: typeset.Style, u: f64, travel: f64) {
+    if !(st.size > 0.0) || (old.len == 0 && new.len == 0) { return }
+    t = num.clamp01(u)
+    wideOld = PAD
+    wideNew = PAD
+    if old.len > 0 { wideOld = width(old, st) + PAD }
+    if new.len > 0 { wideNew = width(new, st) + PAD }
+    lh = lineHeight(st.size)
+    edge = SLOT_EDGE * st.size
+    slot = mask(mut s, Rect(x - 2.0, y - 2.0 - edge, num.max(wideOld, wideNew) + 4.0, lh + 4.0 + edge * 2.0), 0.0)
+    keep = s[CLIPPED]
+    s[CLIPPED] = slot
+    turn = reveal.reelEase(t)
+    if t > 0.0 && t < 1.0 { s[SOFT] = floatBits(edge) }
+    away = 0.0 - travel * turn
+    a = was.alpha * (1.0 - clock.smoother(turn)) * presence(away, lh)
+    if old.len > 0 && a > 0.004 { write(mut s, old, x, y + away, typeset.inked(was, typeset.paintOf(was), a)) }
+    toward = travel * (1.0 - turn)
+    a = st.alpha * clock.smoother(turn) * presence(toward, lh)
+    if new.len > 0 && a > 0.004 { write(mut s, new, x, y + toward, typeset.inked(st, typeset.paintOf(st), a)) }
+    s[SOFT] = 0
+    s[CLIPPED] = keep
+}
+
+// ---- Strokes: sketch.blood ----
+
+// `from` and `to` are the part of the length that shows. The tail fades in over `feather`
+// device pixels.
+struct Pen {
+    width: f64
+    from: f64
+    to: f64
+    feather: f64
+    period: f64
+    duty: f64
+    round: bool
+}
+
+fn pen(width: f64) -> Pen { return Pen(width, 0.0, 1.0, 0.0, 0.0, 1.0, true) }
+
+fn butt(p: Pen) -> Pen { return Pen(p.width, p.from, p.to, p.feather, p.period, p.duty, false) }
+
+fn trimmed(p: Pen, from: f64, to: f64) -> Pen { return Pen(p.width, num.clamp01(from), num.clamp01(to), p.feather, p.period, p.duty, p.round) }
+
+fn comet(p: Pen, from: f64, to: f64, feather: f64) -> Pen { return Pen(p.width, num.clamp01(from), num.clamp01(to), feather, p.period, p.duty, p.round) }
+
+// Dashes of `duty` of every `period` points.
+fn dashes(p: Pen, period: f64, duty: f64) -> Pen { return Pen(p.width, p.from, p.to, p.feather, period, duty, p.round) }
+
+fn strokeItem(mut s: vector, form: u64, x0: f64, y0: f64, x1: f64, y1: f64, x2: f64, y2: f64, r: Rect, p: Pen, i: Ink) {
+    s[LAST] = 0
+    if !admit(mut s, Budget.Stroke) { return }
+    if s[GROUP] & BLED != 0 && !admit(mut s, Budget.Bleed) { return }
+    at = item(mut s, Kind.Stroke, r)
+    push(mut s, form)
+    put(mut s, x0)
+    put(mut s, y0)
+    put(mut s, x1)
+    put(mut s, y1)
+    put(mut s, x2)
+    put(mut s, y2)
+    put(mut s, p.width)
+    putInk(mut s, i)
+    put(mut s, p.from)
+    put(mut s, p.to)
+    if p.round { push(mut s, 1) } else { push(mut s, 0) }
+    put(mut s, p.feather)
+    put(mut s, p.period)
+    put(mut s, p.duty)
+    seal(mut s, at)
+}
+
+fn line(mut s: vector, x0: f64, y0: f64, x1: f64, y1: f64, p: Pen, i: Ink) {
+    curveAs(mut s, 0, x0, y0, (x0 + x1) * 0.5, (y0 + y1) * 0.5, x1, y1, p, i)
+}
+
+fn curve(mut s: vector, x0: f64, y0: f64, x1: f64, y1: f64, x2: f64, y2: f64, p: Pen, i: Ink) {
+    curveAs(mut s, 1, x0, y0, x1, y1, x2, y2, p, i)
+}
+
+fn curveAs(mut s: vector, form: u64, x0: f64, y0: f64, x1: f64, y1: f64, x2: f64, y2: f64, p: Pen, i: Ink) {
+    half = p.width * 0.5
+    left = num.min(x0, num.min(x1, x2)) - half
+    top = num.min(y0, num.min(y1, y2)) - half
+    r = Rect(left, top, num.max(x0, num.max(x1, x2)) + half - left, num.max(y0, num.max(y1, y2)) + half - top)
+    strokeItem(mut s, form, x0, y0, x1, y1, x2, y2, r, p, i)
+}
+
+// An arc in radians, clockwise on screen from the right.
+fn arc(mut s: vector, x: f64, y: f64, radius: f64, start: f64, end: f64, p: Pen, i: Ink) {
+    out = radius + p.width * 0.5
+    strokeItem(mut s, 2, x, y, radius, start, end, 0.0, Rect(x - out, y - out, out * 2.0, out * 2.0), p, i)
+}
+
+// ---- Triangles and polygons: frame.blood ----
+
+fn triangle(mut s: vector, x0: f64, y0: f64, x1: f64, y1: f64, x2: f64, y2: f64, a: Ink, b: Ink, c: Ink, joined: u64) {
+    s[LAST] = 0
+    if !admit(mut s, Budget.Triangle) { return }
+    left = num.min(x0, num.min(x1, x2))
+    top = num.min(y0, num.min(y1, y2))
+    at = item(mut s, Kind.Triangle, Rect(left, top, num.max(x0, num.max(x1, x2)) - left, num.max(y0, num.max(y1, y2)) - top))
+    put(mut s, x0)
+    put(mut s, y0)
+    put(mut s, x1)
+    put(mut s, y1)
+    put(mut s, x2)
+    put(mut s, y2)
+    putInk(mut s, a)
+    putInk(mut s, b)
+    putInk(mut s, c)
+    push(mut s, joined)
+    seal(mut s, at)
+}
+
+// Four corners in order, with an ink at each: two triangles without a seam.
+fn quad(mut s: vector, corners: u64[], a: Ink, b: Ink, c: Ink, d: Ink, alpha: f64) {
+    k = num.clamp01(alpha)
+    if k <= 0.001 { return }
+    x0 = fromBits(corners[0])
+    y0 = fromBits(corners[1])
+    x2 = fromBits(corners[4])
+    y2 = fromBits(corners[5])
+    triangle(mut s, x0, y0, fromBits(corners[2]), fromBits(corners[3]), x2, y2, fade(a, k), fade(b, k), fade(c, k), 4)
+    triangle(mut s, x0, y0, x2, y2, fromBits(corners[6]), fromBits(corners[7]), fade(a, k), fade(c, k), fade(d, k), 1)
+}
+
+// A convex polygon from x and y doubles in one ink.
+fn polygon(mut s: vector, points: vector, i: Ink) {
+    n = points.len / 2
+    if n < 3 || i.a <= 0.001 { return }
+    for k in 1..n - 1 {
+        joined = 0
+        if k > 1 { joined = 1 }
+        if k + 2 < n { joined = joined | 4 }
+        triangle(mut s, fromBits(points[0]), fromBits(points[1]), fromBits(points[k * 2]), fromBits(points[k * 2 + 1]), fromBits(points[k * 2 + 2]), fromBits(points[k * 2 + 3]), i, i, i, joined)
+    }
+}
+
+// ---- Outlines, pictures, drawings and movies ----
+// A path: 10-13 ink, 14 stroke width or zero to fill, 15 cap, 16 join, 17 miter limit,
+// 18 the words of its Path, which follow.
+
+// Fill any Path of `shape`, `svg`, `font` or `typeset`, copied into the list.
+fn path(mut s: vector, p: u64[], i: Ink) {
+    putPath(mut s, p, i, draw.Stroke(0.0, draw.Cap.Butt, draw.Join.Miter, 4.0))
+}
+
+// Draw its outline.
+fn trace(mut s: vector, p: u64[], pen: draw.Stroke, i: Ink) {
+    if pen.width > 0.0 { putPath(mut s, p, i, pen) }
+}
+
+fn putPath(mut s: vector, p: u64[], i: Ink, pen: draw.Stroke) {
+    s[LAST] = 0
+    if p[0] == 0 || i.a <= 0.0 { return }
+    if !admit(mut s, Budget.Stroke) { return }
+    b = shape.bounds(p)
+    more = 0.0
+    if pen.width > 0.0 { more = pen.width * num.max(pen.limit, 1.5) * 0.5 }
+    at = item(mut s, Kind.Path, Rect(b.x - more, b.y - more, b.w + more * 2.0, b.h + more * 2.0))
+    putInk(mut s, i)
+    put(mut s, pen.width)
+    push(mut s, u64(pen.cap))
+    push(mut s, u64(pen.join))
+    put(mut s, pen.limit)
+    push(mut s, p.len)
+    for w in p { push(mut s, w) }
+    seal(mut s, at)
+}
+
+// A line of a `typeset` layout with its animators, one path a letter.
+fn perform(mut s: vector, l: u64[], x: f64, y: f64, stack: vector, ranges: vector) {
+    pose = vector()
+    done = typeset.poses(l, stack, ranges, mut pose)
+    if !done.ok { fail("stage.perform: " + done.error) }
+    performPosed(mut s, l, x, y, pose)
+}
+
+// The same line along an open path, `origin` points from its start: `spans` is what
+// `shape.spans(path, true)` measured. Letters move in the frame of the path.
+fn performAlong(mut s: vector, l: u64[], x: f64, y: f64, stack: vector, ranges: vector, spans: u64[], origin: f64) {
+    pose = vector()
+    done = typeset.poses(l, stack, ranges, mut pose)
+    if !done.ok { fail("stage.performAlong: " + done.error) }
+    for i in 0..l[0] {
+        p = i * typeset.TRANSFORM
+        // The middle of the letter's advance before its own motion.
+        middle = fromBits(pose[p + 10])
+        way = shape.placeAt(spans, origin + middle)
+        dx = fromBits(pose[p + 2]) - middle
+        dy = fromBits(pose[p + 5])
+        xx = fromBits(pose[p])
+        xy = fromBits(pose[p + 1])
+        yx = fromBits(pose[p + 3])
+        yy = fromBits(pose[p + 4])
+        pose[p] = floatBits(way.dx * xx - way.dy * yx)
+        pose[p + 1] = floatBits(way.dx * xy - way.dy * yy)
+        pose[p + 3] = floatBits(way.dy * xx + way.dx * yx)
+        pose[p + 4] = floatBits(way.dy * xy + way.dx * yy)
+        pose[p + 2] = floatBits(way.x + way.dx * dx - way.dy * dy)
+        pose[p + 5] = floatBits(way.y + way.dy * dx + way.dx * dy)
+    }
+    performPosed(mut s, l, x, y, pose)
+}
+
+// The same from poses the film changed itself, 12 words a letter as `typeset.poses` gives.
+fn performPosed(mut s: vector, l: u64[], x: f64, y: f64, pose: vector) {
+    if l[7] > 0 { fail("stage.perform: the font has no outline for " + text(l[7]) + " of these characters") }
+    for i in 0..l[0] {
+        p = i * typeset.TRANSFORM
+        a = fromBits(pose[p + 9])
+        if a > 0.0 {
+            own = typeset.outlineOf(l, i)
+            if own[0] > 0 {
+                m = shape.Affine(fromBits(pose[p]), fromBits(pose[p + 3]), fromBits(pose[p + 1]), fromBits(pose[p + 4]), fromBits(pose[p + 2]) + x, fromBits(pose[p + 5]) + y)
+                moved = shape.transform(own, m)
+                path(mut s, moved, Ink(fromBits(pose[p + 6]), fromBits(pose[p + 7]), fromBits(pose[p + 8]), a))
+            }
+        }
+    }
+}
+
+// Words 10 slot, 11 alpha, 12 time, 13-16 the tint of a drawing, 17 one to stretch it.
+fn slotItem(mut s: vector, kind: Kind, b: Budget, slot: u64, r: Rect, alpha: f64, ns: u64) {
+    s[LAST] = 0
+    a = num.clamp01(alpha)
+    if a <= 0.001 || !(r.w > 0.0) || !(r.h > 0.0) || !stagepaint.finite(r.x + r.y + r.w + r.h) { return }
+    if !admit(mut s, b) { return }
+    at = item(mut s, kind, r)
+    push(mut s, slot)
+    put(mut s, a)
+    push(mut s, ns)
+    for i in 0..5 { push(mut s, 0) }
+    seal(mut s, at)
+}
+
+// A picture from the trunk, stretched over a rect.
+fn image(mut s: vector, slot: u64, r: Rect, alpha: f64) { slotItem(mut s, Kind.Image, Budget.Image, slot, r, alpha, 0) }
+
+// A movie from the trunk at its own time `ns`.
+fn movie(mut s: vector, slot: u64, ns: u64, r: Rect, alpha: f64) { slotItem(mut s, Kind.Movie, Budget.Movie, slot, r, alpha, ns) }
+
+// svg.blood: an SVG drawing from the trunk, fitted into a rect with its shape kept.
+fn drawing(mut s: vector, slot: u64, r: Rect, alpha: f64) { slotItem(mut s, Kind.Drawing, Budget.Image, slot, r, alpha, 0) }
+
+// Mix every ink of the drawing drawn last toward one ink, by the alpha of that ink.
+fn tint(mut s: vector, i: Ink) {
+    if !isDrawing(s) { return }
+    at = s[LAST]
+    s[at + 13] = floatBits(num.clamp01(i.r))
+    s[at + 14] = floatBits(num.clamp01(i.g))
+    s[at + 15] = floatBits(num.clamp01(i.b))
+    s[at + 16] = floatBits(num.clamp01(i.a))
+}
+
+// Fill the rect with the drawing drawn last, whatever its shape.
+fn stretch(mut s: vector) {
+    if isDrawing(s) { s[s[LAST] + 17] = 1 }
+}
+
+fn isDrawing(s: vector) -> bool { return s[LAST] != 0 && s[s[LAST]] == u64(Kind.Drawing) }
+
+// The rect of a size that fills `r` or fits inside it, with the middles together.
+fn cover(size: stagetrunk.Size, r: Rect) -> Rect { return placed(size, r, num.max(r.w / size.width, r.h / size.height)) }
+
+fn contain(size: stagetrunk.Size, r: Rect) -> Rect { return placed(size, r, num.min(r.w / size.width, r.h / size.height)) }
+
+fn placed(size: stagetrunk.Size, r: Rect, k: f64) -> Rect {
+    w = size.width * k
+    h = size.height * k
+    return Rect(r.x + (r.w - w) * 0.5, r.y + (r.h - h) * 0.5, w, h)
+}
+
+// ---- Stamps of `stamp` and `stampink`: Stage.shader, surface and ink_water of frame.blood ----
+// 10 which, 11 alpha, 12 seconds, 13-15 a color, 16-17 a style or an ink, 18-25 the numbers of
+// the stamp's struct, 26 how far it reaches past its rect.
+
+enum Stamping { Bar, Drop, Surface, Beam, Hatch, Water }
+
+const STAMP = 18
+
+fn stampItem(mut s: vector, which: Stamping, r: Rect, tint: color.Rgb, style: u64, seconds: f64, alpha: f64, reach: f64, cost: u64) -> bool {
+    s[LAST] = 0
+    if alpha < 0.004 || !(r.w > 0.0) || !(r.h > 0.0) { return false }
+    if !admitAll(mut s, Budget.Stamp, cost) { return false }
+    at = item(mut s, Kind.Stamp, r)
+    push(mut s, u64(which))
+    put(mut s, alpha)
+    put(mut s, seconds)
+    put(mut s, tint.r)
+    put(mut s, tint.g)
+    put(mut s, tint.b)
+    push(mut s, style)
+    push(mut s, 0)
+    for i in 0..8 { push(mut s, 0) }
+    put(mut s, reach)
+    seal(mut s, at)
+    return true
+}
+
+fn number(mut s: vector, i: u64, x: f64) { s[s[LAST] + STAMP + i] = floatBits(x) }
+
+fn causticBar(mut s: vector, r: Rect, b: stamp.Bar, i: stamp.Ink, seconds: f64, alpha: f64) {
+    if !stampItem(mut s, Stamping.Bar, r, color.Rgb(0.0, 0.0, 0.0), u64(i), seconds, alpha, 2.0, 1) { return }
+    number(mut s, 0, b.frac)
+    number(mut s, 1, b.energy)
+    number(mut s, 2, b.seed)
+    number(mut s, 3, b.hatch)
+    number(mut s, 4, b.muted)
+    number(mut s, 5, b.knockLeft)
+    number(mut s, 6, b.knockRight)
+    number(mut s, 7, b.wake)
+}
+
+fn causticDrop(mut s: vector, r: Rect, i: stamp.Ink, heat: f64, seconds: f64, alpha: f64) {
+    if !stampItem(mut s, Stamping.Drop, r, color.Rgb(0.0, 0.0, 0.0), u64(i), seconds, alpha, r.h, 1) { return }
+    number(mut s, 0, heat)
+}
+
+// A lit card with a soft shadow. Draw it before what lies on it.
+fn surface(mut s: vector, r: Rect, f: stamp.Surface, style: stamp.Style, tint: color.Rgb, alpha: f64) {
+    if !stampItem(mut s, Stamping.Surface, r, tint, u64(style), 0.0, alpha, 8.0 + 72.0 * num.max(f.elevation, 0.0), 1) { return }
+    number(mut s, 0, f.radius)
+    number(mut s, 1, f.elevation)
+    number(mut s, 2, f.rim)
+    number(mut s, 3, f.grain)
+    number(mut s, 4, f.seed)
+}
+
+fn beam(mut s: vector, r: Rect, b: stamp.Beam, tint: color.Rgb, seconds: f64, alpha: f64) {
+    hue = 0
+    if b.keepHue { hue = 1 }
+    if !stampItem(mut s, Stamping.Beam, r, tint, hue, seconds, alpha, num.max(b.needle * 4.0, 96.0), 1) { return }
+    number(mut s, 0, b.head)
+    number(mut s, 1, b.energy)
+    number(mut s, 2, b.glow)
+    number(mut s, 3, b.core)
+    number(mut s, 4, b.needle)
+    number(mut s, 5, b.seed)
+}
+
+fn hatch(mut s: vector, r: Rect, h: stamp.Hatch, tint: color.Rgb, alpha: f64) {
+    if !stampItem(mut s, Stamping.Hatch, r, tint, 0, 0.0, alpha, 2.0, 1) { return }
+    number(mut s, 0, h.reveal)
+    number(mut s, 1, h.pitch)
+    number(mut s, 2, h.line)
+    number(mut s, 3, h.fill)
+    number(mut s, 4, h.lead)
+    number(mut s, 5, h.knockLeft)
+    number(mut s, 6, h.knockRight)
+}
+
+// Ink clouds in still water. It paints its own ground, so nothing has to lie under it.
+fn inkWater(mut s: vector, r: Rect, w: stampink.Water, ground: color.Rgb, seconds: f64, alpha: f64) {
+    if !stampItem(mut s, Stamping.Water, r, ground, 0, seconds, alpha, 0.0, 3) { return }
+    number(mut s, 0, w.emerge)
+    number(mut s, 1, w.dropX)
+    number(mut s, 2, w.dropY)
+    number(mut s, 3, w.wine)
+    number(mut s, 4, w.pulse)
+    number(mut s, 5, w.stir)
+    number(mut s, 6, w.zoom)
+    number(mut s, 7, w.period)
+}
+
+// ---- Layers: frame.blood ----
+// 10-16 the Pose, 17 opacity, 18 blur, 19 blend, 20 where its last item ends, 21 its part
+// in a matte (0 none, 1 saved and hidden, 2 cut by alpha, 3 by luma, 4 more if inverted),
+// 22 the name of that matte, 23-26 a basis before scale and turn.
+
+// Everything until `layerEnd` is flattened, then moved, faded and blurred as one object.
+// Draw at rest and animate the pose. Layers do not nest: opening one closes the last.
+fn layerBegin(mut s: vector, pose: layer.Pose, look: layer.Look) { layerShaped(mut s, pose, shape.identity(), look) }
+
+// The same through any affine map, as `comp` gives for a layer of a composition. It can shear.
+fn layerMapped(mut s: vector, m: shape.Affine, look: layer.Look) { layerShaped(mut s, layer.Pose(m.e, m.f, 1.0, 1.0, 0.0, 0.0, 0.0), m, look) }
+
+fn layerShaped(mut s: vector, pose: layer.Pose, basis: shape.Affine, look: layer.Look) {
+    layerEnd(mut s)
+    s[LAST] = 0
+    if !admit(mut s, Budget.Layer) { return }
+    at = item(mut s, Kind.Layer, whole(s))
+    put(mut s, pose.x)
+    put(mut s, pose.y)
+    put(mut s, pose.scaleX)
+    put(mut s, pose.scaleY)
+    put(mut s, pose.turn)
+    put(mut s, pose.anchorX)
+    put(mut s, pose.anchorY)
+    put(mut s, look.opacity)
+    put(mut s, look.blur)
+    push(mut s, u64(look.blend))
+    push(mut s, 0)
+    push(mut s, 0)
+    push(mut s, 0)
+    put(mut s, basis.a)
+    put(mut s, basis.b)
+    put(mut s, basis.c)
+    put(mut s, basis.d)
+    seal(mut s, at)
+    s[OPEN] = at
+}
+
+fn layerEnd(mut s: vector) {
+    if s[OPEN] != 0 { s[s[OPEN] + 20] = s.len }
+    s[OPEN] = 0
+}
+
+// Hide the open layer and keep it as a matte under a number of the film's choice.
+fn matteSave(mut s: vector, name: u64) {
+    if s[OPEN] == 0 { fail("stage.matteSave belongs between layerBegin and layerEnd") }
+    s[s[OPEN] + 21] = 1
+    s[s[OPEN] + 22] = name
+}
+
+// Cut the open layer with a saved matte, by its alpha or by its light.
+fn matteUse(mut s: vector, name: u64, luma: bool, invert: bool) {
+    if s[OPEN] == 0 { fail("stage.matteUse belongs between layerBegin and layerEnd") }
+    how = 2
+    if luma { how = 3 }
+    if invert { how = how + 4 }
+    s[s[OPEN] + 21] = how
+    s[s[OPEN] + 22] = name
+}
+
+// ---- Effects of a layer: effects/contract.blood ----
+
+// Run an effect of `effect` on the open layer, up to 16 in order, before its pose, its fade
+// and its blur. The lengths of effects are pixels.
+fn filter(mut s: vector, fx: u64[]) { filterMixed(mut s, fx, 1.0) }
+
+fn filterMixed(mut s: vector, fx: u64[], mix: f64) {
+    if s[OPEN] == 0 { fail("stage.filter belongs between layerBegin and layerEnd") }
+    stack = vector()
+    if !effect.addMixed(mut stack, fx, mix) { fail("stage.filter: the effect does not fit") }
+    at = item(mut s, Kind.Effect, rect(0.0, 0.0, 0.0, 0.0))
+    for w in stack { push(mut s, w) }
+    seal(mut s, at)
+    if stack.len == 0 { return }
+    if effectsOf(s, s[OPEN], s.len) > effect.LIMIT { fail("stage: a layer holds " + text(effect.LIMIT) + " effects") }
+}
+
+fn effectsOf(s: vector, open: u64, stop: u64) -> u64 {
+    n = 0
+    at = open
+    while at < stop {
+        if s[at] == u64(Kind.Effect) && s[at + stagepaint.SIZE] > stagepaint.BODY { n = n + 1 }
+        at = at + s[at + stagepaint.SIZE]
+    }
+    return n
+}
+
+// Where effects find their tables and their grids: slots of loose words in the trunk that
+// hold what `effect.bindLut` and `effect.addGrid` filled.
+fn tables(mut s: vector, slot: u64) { s[TABLES] = slot + 1 }
+
+fn grids(mut s: vector, slot: u64) { s[GRIDS] = slot + 1 }
+
+// Filter the whole frame as it stands, through a stack of `effect.add`.
+fn adjust(mut s: vector, stack: vector, opacity: f64) {
+    layerEnd(mut s)
+    s[LAST] = 0
+    if !(opacity > 0.0) || stack.len == 0 { return }
+    if !admit(mut s, Budget.Layer) { return }
+    at = item(mut s, Kind.Adjust, whole(s))
+    put(mut s, num.min(opacity, 1.0))
+    for w in stack { push(mut s, w) }
+    seal(mut s, at)
+}
+
+// ---- Notes that draw nothing: frame.blood, plate_ground.blood ----
+
+// Name a region for a dump of the layout.
+fn tag(mut s: vector, name: string, r: Rect) {
+    if name.len == 0 { return }
+    keep = s[LAST]
+    at = item(mut s, Kind.Tag, r)
+    for i in 0..name.len { push(mut s, name[i]) }
+    seal(mut s, at)
+    s[LAST] = keep
+}
+
+fn tagName(s: vector, at: u64) -> string {
+    raw = heap(s[at + stagepaint.SIZE] - stagepaint.BODY)
+    for i in 0..raw.len { raw[i] = s[at + stagepaint.BODY + i] }
+    name = scan.asText(raw)
+    if !name.ok { fail(name.error) }
+    return name.value
+}
+
+// Say what a 3D picture under the stage shows inside a rect, for checks of contrast.
+fn ground(mut s: vector, r: Rect, i: Ink) {
+    keep = s[LAST]
+    at = item(mut s, Kind.Ground, r)
+    putInk(mut s, i)
+    seal(mut s, at)
+    s[LAST] = keep
+}
+
+fn poseAt(s: vector, at: u64) -> layer.Pose {
+    return layer.Pose(fromBits(s[at + 10]), fromBits(s[at + 11]), fromBits(s[at + 12]), fromBits(s[at + 13]), fromBits(s[at + 14]), fromBits(s[at + 15]), fromBits(s[at + 16]))
+}
+
+// The map of an open layer in a pose, with its basis if it has one.
+fn posed(s: vector, at: u64, pose: layer.Pose) -> shape.Affine {
+    basis = shape.Affine(fromBits(s[at + 23]), fromBits(s[at + 24]), fromBits(s[at + 25]), fromBits(s[at + 26]), 0.0, 0.0)
+    if basis.a == 1.0 && basis.b == 0.0 && basis.c == 0.0 && basis.d == 1.0 { return layer.map(pose) }
+    return layer.mapBasis(pose, basis)
+}
+
+// ---- The camera: camera/rig2d.blood ----
+
+// Film the frame from x, y at a zoom. `stagecamera` samples whole moves.
+fn camera(mut s: vector, x: f64, y: f64, zoom: f64) { cameraShaken(mut s, x, y, zoom, 0.0, 0.0, 0.0) }
+
+fn cameraShaken(mut s: vector, x: f64, y: f64, zoom: f64, dx: f64, dy: f64, vignette: f64) {
+    s[CAMERA] = floatBits(x)
+    s[CAMERA + 1] = floatBits(y)
+    s[CAMERA + 2] = floatBits(num.max(zoom, 0.05))
+    s[CAMERA + 3] = floatBits(dx)
+    s[CAMERA + 4] = floatBits(dy)
+    s[CAMERA + 5] = floatBits(vignette)
+    s[CAMERA + 6] = 1
+}
+
+// Within this of rest the camera does nothing at all.
+fn still(s: vector) -> bool {
+    return num.abs(fromBits(s[CAMERA + 2]) - 1.0) < 0.0001 && num.abs(fromBits(s[CAMERA]) - wide(s) * 0.5) < 0.001 && num.abs(fromBits(s[CAMERA + 1]) - high(s) * 0.5) < 0.001 && num.abs(fromBits(s[CAMERA + 3])) < 0.001 && num.abs(fromBits(s[CAMERA + 4])) < 0.001
+}
+
+// Where the camera shows a point of the stage.
+fn filmed(s: vector, x: f64, y: f64) -> shape.Point {
+    if still(s) { return shape.Point(x, y) }
+    k = fromBits(s[CAMERA + 2])
+    return shape.Point((x - fromBits(s[CAMERA])) * k + wide(s) * 0.5 + fromBits(s[CAMERA + 3]), (y - fromBits(s[CAMERA + 1])) * k + high(s) * 0.5 + fromBits(s[CAMERA + 4]))
+}
+
+fn filmedRect(s: vector, r: Rect) -> Rect {
+    if still(s) { return r }
+    p = filmed(s, r.x, r.y)
+    k = fromBits(s[CAMERA + 2])
+    return Rect(p.x, p.y, r.w * k, r.h * k)
+}
+
+// A rect that covers the whole frame is a backdrop and stays where it is.
+fn covers(s: vector, r: Rect) -> bool {
+    return r.x <= 0.5 && r.y <= 0.5 && r.x + r.w >= wide(s) - 0.5 && r.y + r.h >= high(s) - 0.5
+}
+
+// A layer's pose as it applies to pixels the camera has already placed.
+fn filmedPose(s: vector, pose: layer.Pose) -> layer.Pose {
+    if still(s) { return pose }
+    k = fromBits(s[CAMERA + 2])
+    a = filmed(s, pose.anchorX, pose.anchorY)
+    return layer.Pose(pose.x * k, pose.y * k, pose.scaleX, pose.scaleY, pose.turn, a.x, a.y)
+}
+
+// Where an item ends up on screen, after its layer and the camera.
+fn seen(s: vector, at: u64) -> Rect {
+    r = rectOf(s, at)
+    if s[at + stagepaint.FLAGS] & (BACK | OVER) != 0 { return r }
+    if !isFull(s, at) { r = filmedRect(s, r) }
+    if s[at + stagepaint.LAYER] == 0 { return r }
+    own = s[at + stagepaint.LAYER]
+    m = posed(s, own, filmedPose(s, poseAt(s, own)))
+    b = layer.placeBox(m, shape.Box(r.x, r.y, r.w, r.h))
+    return Rect(b.x, b.y, b.w, b.h)
+}
+
+// ---- Callouts and the vignette: overlay.blood ----
+
+enum Edge { Top, Bottom, Left, Right, TopLeft, TopRight, BottomLeft, BottomRight, Center }
+
+enum Side { Above, Below, Left, Right, AboveRight, AboveLeft, BelowRight, BelowLeft }
+
+struct Callout {
+    side: Side
+    reach: f64
+    elbow: bool
+    progress: f64
+    retract: f64
+    alpha: f64
+}
+
+fn callout() -> Callout { return Callout(Side.AboveRight, 34.0, true, 1.0, 0.0, 1.0) }
+
+fn edgePoint(r: Rect, edge: Edge) -> shape.Point {
+    x = r.x + r.w * 0.5
+    y = r.y + r.h * 0.5
+    if edge == Edge.Left || edge == Edge.TopLeft || edge == Edge.BottomLeft { x = r.x }
+    if edge == Edge.Right || edge == Edge.TopRight || edge == Edge.BottomRight { x = r.x + r.w }
+    if edge == Edge.Top || edge == Edge.TopLeft || edge == Edge.TopRight { y = r.y }
+    if edge == Edge.Bottom || edge == Edge.BottomLeft || edge == Edge.BottomRight { y = r.y + r.h }
+    return shape.Point(x, y)
+}
+
+fn sideWay(side: Side) -> shape.Point {
+    d = 0.70710677
+    match side {
+        Above { return shape.Point(0.0, -1.0) }
+        Below { return shape.Point(0.0, 1.0) }
+        Left { return shape.Point(-1.0, 0.0) }
+        Right { return shape.Point(1.0, 0.0) }
+        AboveRight { return shape.Point(d, 0.0 - d) }
+        AboveLeft { return shape.Point(0.0 - d, 0.0 - d) }
+        BelowRight { return shape.Point(d, d) }
+        BelowLeft { return shape.Point(0.0 - d, d) }
+    }
+}
+
+// A callout: 10 the item it points at or zero, 11 edge, 12 side, 13 reach, 14 elbow,
+// 15 progress, 16 retract, 17 alpha, 18-20 accent, 21-22 widths of label and detail,
+// 23-24 their lengths, then their codes.
+
+// Point at an item from `last`, wherever its layer and the camera take it. A label in the
+// accent and a quieter detail stand on a dark chip at the end of the leader.
+fn callTo(mut s: vector, at: u64, edge: Edge, label: string, detail: string, accent: Ink, c: Callout) {
+    if at == 0 { return }
+    putCallout(mut s, rectOf(s, at), at, edge, label, detail, accent, c)
+}
+
+// Point at a place on the stage. It follows the camera.
+fn callAt(mut s: vector, x: f64, y: f64, label: string, detail: string, accent: Ink, c: Callout) {
+    putCallout(mut s, Rect(x, y, 0.0, 0.0), 0, Edge.Center, label, detail, accent, c)
+}
+
+fn putCallout(mut s: vector, r: Rect, target: u64, edge: Edge, label: string, detail: string, accent: Ink, c: Callout) {
+    a = num.clamp01(c.alpha)
+    p = num.clamp01(c.progress)
+    t = num.clamp01(c.retract)
+    s[LAST] = 0
+    if a <= 0.004 || p <= 0.004 || t >= 0.996 { return }
+    // A callout that does not fit is left out whole.
+    need = 0
+    if calloutDot(a, p, t) > 0.004 { need = need + 1 }
+    if a * chipShare(p, t) > 0.01 { need = need + 2 }
+    if asked(s, Budget.Stroke) >= limit(Budget.Stroke) {
+        drop(mut s, Budget.Stroke, 1)
+        return
+    }
+    if asked(s, Budget.Quad) + need > limit(Budget.Quad) {
+        drop(mut s, Budget.Quad, 1)
+        return
+    }
+    s[COUNTS + u64(Budget.Stroke)] = s[COUNTS + u64(Budget.Stroke)] + 1
+    s[COUNTS + u64(Budget.Quad)] = s[COUNTS + u64(Budget.Quad)] + need
+    at = item(mut s, Kind.Callout, r)
+    push(mut s, target)
+    push(mut s, u64(edge))
+    push(mut s, u64(c.side))
+    put(mut s, c.reach)
+    if c.elbow { push(mut s, 1) } else { push(mut s, 0) }
+    put(mut s, p)
+    put(mut s, t)
+    put(mut s, a)
+    put(mut s, accent.r)
+    put(mut s, accent.g)
+    put(mut s, accent.b)
+    put(mut s, typeset.width(label, 11.0, SEMIBOLD))
+    if detail.len > 0 { put(mut s, typeset.width(detail, 11.0, REGULAR)) } else { put(mut s, 0.0) }
+    push(mut s, typeset.codepoints(label))
+    push(mut s, typeset.codepoints(detail))
+    both = label + detail
+    i = 0
+    while i < both.len {
+        got = font.decode(both, i)
+        push(mut s, got >> 3)
+        i = i + (got & 7)
+    }
+    seal(mut s, at)
+}
+
+fn calloutDot(a: f64, p: f64, t: f64) -> f64 {
+    return a * clock.smoother(num.clamp01(p * 3.0)) * (1.0 - clock.smoother(num.clamp01(t * 2.5)))
+}
+
+fn chipShare(p: f64, t: f64) -> f64 {
+    return clock.smoother(num.clamp01((p - 0.35) / 0.65)) * (1.0 - clock.smoother(num.clamp01((t - 0.35) / 0.65)))
+}
+
+// Write the pieces of a callout of `s` into the list `o`.
+fn resolve(s: vector, at: u64, mut o: vector) {
+    tip = edgePoint(seenFor(s, at), Edge(s[at + 11]))
+    side = Side(s[at + 12])
+    way = sideWay(side)
+    reach = fromBits(s[at + 13])
+    p = fromBits(s[at + 15])
+    t = fromBits(s[at + 16])
+    a = fromBits(s[at + 17])
+    accent = Ink(fromBits(s[at + 18]), fromBits(s[at + 19]), fromBits(s[at + 20]), 1.0)
+    upright = side == Side.Above || side == Side.Below
+    elbow = s[at + 14] == 1 && !upright
+    ex = tip.x + way.x * reach
+    ey = tip.y + way.y * reach
+    to = 1.0
+    if way.x < -0.1 { to = -1.0 }
+    sx = ex
+    if elbow { sx = ex + to * 18.0 }
+    labelW = fromBits(s[at + 21])
+    detailW = fromBits(s[at + 22])
+    gap = 0.0
+    if s[at + 24] > 0 { gap = 7.0 }
+    w = labelW + gap + detailW + 26.0
+    h = 24.0
+    chipIn = clock.smoother(num.clamp01((p - 0.35) / 0.65))
+    slide = (1.0 - chipIn) * 5.0
+    down = 1.0
+    if way.y < 0.0 { down = -1.0 }
+    x = sx + slide
+    y = ey - h * 0.5
+    if upright {
+        x = sx - w * 0.5
+        y = ey + slide * down
+        if down < 0.0 { y = y - h }
+    } else if to < 0.0 {
+        x = sx - w - slide
+    }
+    safe = 16.0
+    x = num.max(num.min(x, num.max(wide(s) - safe - w, 0.0)), safe)
+    y = num.max(num.min(y, num.max(high(s) - safe - h, 0.0)), safe)
+    chip = Rect(x, y, w, h)
+    jx = x + 2.0
+    jy = y + h * 0.5
+    if upright {
+        jx = x + w * 0.5
+        jy = y + 0.5
+        if down < 0.0 { jy = y + h - 0.5 }
+    } else if to < 0.0 {
+        jx = x + w - 2.0
+    }
+    mx = (tip.x + jx) * 0.5
+    my = (tip.y + jy) * 0.5
+    if elbow {
+        mx = ex
+        my = ey
+    }
+    curve(mut o, tip.x, tip.y, mx, my, jx, jy, trimmed(pen(1.0), t, p), fade(accent, 0.7 * a))
+    spot = calloutDot(a, p, t)
+    if spot > 0.004 { dot(mut o, tip.x, tip.y, 2.0, fade(accent, spot)) }
+    shown = a * chipShare(p, t)
+    if shown <= 0.01 { return }
+    pill(mut o, chip, bare())
+    shadow(mut o, 12.0, 5.0, 0.5 * shown)
+    pill(mut o, chip, ink(18, 20, 25, 0.97 * shown))
+    border(mut o, 1.0, fade(accent, 0.34 * shown))
+    ty = y + (h - lineHeight(11.0)) * 0.5
+    copyWords(mut o, s, at + 25, s[at + 23], x + 13.0, ty, labelW, SEMIBOLD, fade(accent, shown))
+    copyWords(mut o, s, at + 25 + s[at + 23], s[at + 24], x + 13.0 + labelW + gap, ty, detailW, REGULAR, ink(178, 184, 193, shown))
+}
+
+fn seenFor(s: vector, at: u64) -> Rect {
+    if s[at + 10] != 0 { return seen(s, s[at + 10]) }
+    if s[at + stagepaint.FLAGS] & (BACK | OVER) != 0 { return rectOf(s, at) }
+    return filmedRect(s, rectOf(s, at))
+}
+
+fn copyWords(mut o: vector, s: vector, from: u64, n: u64, x: f64, y: f64, w: f64, face: u64, i: Ink) {
+    if n == 0 || i.a <= 0.004 { return }
+    at = item(mut o, Kind.Text, Rect(x, y, w + PAD, lineHeight(11.0)))
+    put(mut o, 11.0)
+    push(mut o, face)
+    putInk(mut o, i)
+    push(mut o, 0)
+    push(mut o, floatBits(1.0))
+    push(mut o, 0)
+    push(mut o, n)
+    for k in 0..n { push(mut o, s[from + k]) }
+    seal(mut o, at)
+}
+
+// Four soft dark bands along the edges of the frame.
+fn vignette(mut s: vector, strength: f64) {
+    k = num.clamp01(strength)
+    if k <= 0.004 { return }
+    if asked(s, Budget.Quad) + 4 > limit(Budget.Quad) { return }
+    w = wide(s)
+    h = high(s)
+    dark = ink(2, 3, 6, 0.62 * k)
+    none = ink(2, 3, 6, 0.0)
+    y = h * 0.24
+    x = w * 0.18
+    gradient(mut s, Rect(0.0, 0.0, w, y), 0.0, dark, none, true)
+    gradient(mut s, Rect(0.0, h - y, w, y), 0.0, none, dark, true)
+    gradient(mut s, Rect(0.0, 0.0, x, h), 0.0, dark, none, false)
+    gradient(mut s, Rect(w - x, 0.0, x, h), 0.0, none, dark, false)
+}
+
+// ---- Showing a frame: eval.blood ----
+
+// Paint the list over whatever `c` holds. `trunk` is what `stagetrunk.pack` returned.
+fn show(mut c: u64[], s: vector, trunk: u64[]) {
+    check(s)
+    base(mut c, s, trunk)
+    top(mut c, s, trunk)
+}
+
+// Stop if the frame breaks a limit.
+fn check(s: vector) {
+    if s.len < HEAD { fail("stage: call stage.begin before stage.show") }
+    if dropped(s) > 0 { fail("stage: at " + text(num.round(f64(s[5]) / 1.0e6) / 1000.0) + " s the frame has " + trouble(s)) }
+}
+
+// The part that a lens films: backdrops, then what the camera sees, then its vignette.
+fn base(mut c: u64[], s: vector, trunk: u64[]) {
+    scale = f64(c[0]) / fromBits(s[1])
+    fixed = stagepaint.View(scale, 0.0, 0.0, scale)
+    v = viewOf(s, scale)
+    walk(mut c, s, trunk, HEAD, s.len, BACK, fixed, fixed)
+    walk(mut c, s, trunk, HEAD, s.len, 0, v, fixed)
+    if fromBits(s[CAMERA + 5]) > 0.004 {
+        o = vector()
+        beginSized(mut o, s[3], s[4], wide(s), high(s), s[5])
+        vignette(mut o, fromBits(s[CAMERA + 5]))
+        walk(mut c, o, trunk, HEAD, o.len, 0, fixed, fixed)
+    }
+}
+
+// The part that stays upright and sharp on top.
+fn top(mut c: u64[], s: vector, trunk: u64[]) {
+    scale = f64(c[0]) / fromBits(s[1])
+    fixed = stagepaint.View(scale, 0.0, 0.0, scale)
+    walk(mut c, s, trunk, HEAD, s.len, OVER, fixed, fixed)
+    if count(s, Kind.Callout) == 0 { return }
+    o = vector()
+    beginSized(mut o, s[3], s[4], wide(s), high(s), s[5])
+    at = HEAD
+    while at < s.len {
+        if s[at] == u64(Kind.Callout) { resolve(s, at, mut o) }
+        at = at + s[at + stagepaint.SIZE]
+    }
+    walk(mut c, o, trunk, HEAD, o.len, 0, fixed, fixed)
+}
+
+fn viewOf(s: vector, scale: f64) -> stagepaint.View {
+    if still(s) { return stagepaint.View(scale, 0.0, 0.0, scale) }
+    k = fromBits(s[CAMERA + 2])
+    x = wide(s) * 0.5 + fromBits(s[CAMERA + 3]) - fromBits(s[CAMERA]) * k
+    y = high(s) * 0.5 + fromBits(s[CAMERA + 4]) - fromBits(s[CAMERA + 1]) * k
+    return stagepaint.View(k * scale, x * scale, y * scale, scale)
+}
+
+// Paint one group of the items between two offsets.
+fn walk(mut c: u64[], s: vector, trunk: u64[], from: u64, to: u64, group: u64, v: stagepaint.View, fixed: stagepaint.View) {
+    at = from
+    while at < to {
+        next = at + s[at + stagepaint.SIZE]
+        if s[at + stagepaint.FLAGS] & (BACK | OVER) == group {
+            if s[at] == u64(Kind.Layer) {
+                lay(mut c, s, trunk, at, group, v, fixed)
+                next = endOf(s, at)
+            } else if s[at] == u64(Kind.Adjust) {
+                adjusted(mut c, s, trunk, at)
+            } else {
+                paint(mut c, s, trunk, at, v, fixed)
+            }
+        }
+        at = next
+    }
+}
+
+// The pixels an item may touch: x0, y0, x1, y1.
+struct Reach {
+    x0: f64
+    y0: f64
+    x1: f64
+    y1: f64
+}
+
+fn reach(s: vector, at: u64, v: stagepaint.View) -> Reach {
+    r = rectOf(s, at)
+    left = 0.0
+    up = 0.0
+    down = 0.0
+    kind = Kind(s[at])
+    if kind == Kind.Box {
+        blur = fromBits(s[at + stagepaint.BLUR])
+        if fromBits(s[at + stagepaint.SHADE]) > 0.001 {
+            left = blur * 2.4 + 2.0
+            up = left + num.abs(fromBits(s[at + stagepaint.DROP]))
+            down = up
+        }
+    }
+    if kind == Kind.Stamp {
+        left = fromBits(s[at + STAMP + 8])
+        up = left
+        down = left
+    }
+    if kind == Kind.Text {
+        size = fromBits(s[at + 10])
+        left = size
+        up = size * 0.6
+        down = up
+    }
+    return Reach((r.x - left) * v.k + v.dx - 2.0, (r.y - up) * v.k + v.dy - 2.0, (r.x + r.w + left) * v.k + v.dx + 2.0, (r.y + r.h + down) * v.k + v.dy + 2.0)
+}
+
+fn isFull(s: vector, at: u64) -> bool {
+    kind = Kind(s[at])
+    return kind != Kind.Text && kind != Kind.Stroke && kind != Kind.Path && kind != Kind.Dots && kind != Kind.Warp && covers(s, rectOf(s, at))
+}
+
+fn window(c: u64[], x0: u64, y0: u64, x1: u64, y1: u64) -> u64[] {
+    scale = f64(c[0]) / fromBits(c[2])
+    w = array(8 + (x1 - x0) * (y1 - y0) * 4)
+    w[0] = x1 - x0
+    w[1] = y1 - y0
+    w[2] = floatBits(f64(x1 - x0) / scale)
+    w[3] = floatBits(f64(y1 - y0) / scale)
+    w[4] = 4
+    return move w
+}
+
+// A window for the whole pixels of `r`, with its left and top one in words 5 and 6 as floats:
+// they can lie outside the frame. No words at all if it holds no pixel.
+fn windowOf(c: u64[], r: Reach) -> u64[] {
+    if !(r.x1 > r.x0) || !(r.y1 > r.y0) { return array(0) }
+    w = window(c, 0, 0, u64(r.x1 - r.x0), u64(r.y1 - r.y0))
+    w[5] = floatBits(r.x0)
+    w[6] = floatBits(r.y0)
+    return move w
+}
+
+// The whole pixels around `r`, grown by `more`, that also lie in `room`.
+fn within(r: Reach, more: f64, room: Reach) -> Reach {
+    return Reach(num.max(num.floor(r.x0 - more), room.x0), num.max(num.floor(r.y0 - more), room.y0), num.min(num.ceil(r.x1 + more), room.x1), num.min(num.ceil(r.y1 + more), room.y1))
+}
+
+fn frameOf(c: u64[]) -> Reach { return Reach(0.0, 0.0, f64(c[0]), f64(c[1])) }
+
+// The pixels of a layer that its map `m` brings into the frame, so that what stands outside
+// the frame can slide in. A map that shrinks a layer a lot shows at most half a frame more on
+// every side.
+fn roomOf(c: u64[], m: shape.Affine, more: f64) -> Reach {
+    all = frameOf(c)
+    if !layer.valid(m) || layer.minScale(m) < 0.0001 { return all }
+    scale = f64(c[0]) / fromBits(c[2])
+    w = fromBits(c[2])
+    h = fromBits(c[3])
+    p = layer.unplace(m, 0.0, 0.0, 0.0001)
+    q = layer.unplace(m, w, 0.0, 0.0001)
+    r = layer.unplace(m, 0.0, h, 0.0001)
+    t = layer.unplace(m, w, h, 0.0001)
+    x0 = num.min(num.min(p.x, q.x), num.min(r.x, t.x)) * scale
+    y0 = num.min(num.min(p.y, q.y), num.min(r.y, t.y)) * scale
+    x1 = num.max(num.max(p.x, q.x), num.max(r.x, t.x)) * scale
+    y1 = num.max(num.max(p.y, q.y), num.max(r.y, t.y)) * scale
+    if x1 - x0 > all.x1 * 2.0 {
+        x0 = num.max(x0, all.x1 * -0.5)
+        x1 = num.min(x1, all.x1 * 1.5)
+    }
+    if y1 - y0 > all.y1 * 2.0 {
+        y0 = num.max(y0, all.y1 * -0.5)
+        y1 = num.min(y1, all.y1 * 1.5)
+    }
+    // Two pixels more for the filter that reads them.
+    return Reach(num.floor(x0 - more) - 2.0, num.floor(y0 - more) - 2.0, num.ceil(x1 + more) + 2.0, num.ceil(y1 + more) + 2.0)
+}
+
+// A layer drawn at rest, in a `windowOf`. Empty if there is nothing to see.
+fn flatten(c: u64[], s: vector, trunk: u64[], at: u64, group: u64, v: stagepaint.View, fixed: stagepaint.View) -> u64[] {
+    from = at + s[at + stagepaint.SIZE]
+    to = endOf(s, at)
+    // Flatten only what the items cover and the map can show.
+    x0 = 1.0e30
+    y0 = 1.0e30
+    x1 = -1.0e30
+    y1 = -1.0e30
+    warp = 0
+    k = from
+    while k < to {
+        r = reach(s, k, v)
+        if s[k] == u64(Kind.Warp) && s[k + 11] > 0 { warp = k }
+        if isFull(s, k) { r = reach(s, k, fixed) }
+        if paints(Kind(s[k])) {
+            x0 = num.min(x0, r.x0)
+            y0 = num.min(y0, r.y0)
+            x1 = num.max(x1, r.x1)
+            y1 = num.max(y1, r.y1)
+        }
+        k = k + s[k + stagepaint.SIZE]
+    }
+    more = num.ceil(fromBits(s[at + 18]) * f64(c[1]) / 1080.0 * 2.0) + 1.0
+    // Effects count the pixels of the frame, and a mesh moves them on its own, so both get
+    // the frame as it is.
+    filters = effectsOf(s, from, to) > 0
+    box = frameOf(c)
+    if !filters {
+        if warp == 0 { box = roomOf(c, mapOf(s, at, group), more) }
+        box = within(Reach(x0, y0, x1, y1), more, box)
+    }
+    w = windowOf(c, box)
+    if w.len == 0 { return move w }
+    walk(mut w, s, trunk, from, to, group, stagepaint.View(v.k, v.dx - box.x0, v.dy - box.y0, v.scale), stagepaint.View(fixed.k, fixed.dx - box.x0, fixed.dy - box.y0, fixed.scale))
+    if filters { filtered(mut w, c, s, trunk, from, to, v) }
+    if warp == 0 { return move w }
+    // The mesh carries the flattened pixels to where its corners went.
+    bent = within(reach(s, warp, v), more, frameOf(c))
+    o = windowOf(c, bent)
+    if o.len == 0 { return move o }
+    stagepaint.warp(mut o, bent.x0, bent.y0, w, box.x0, box.y0, s, warp, v)
+    return move o
+}
+
+fn endOf(s: vector, at: u64) -> u64 {
+    if s[at + 20] == 0 { return s.len }
+    return s[at + 20]
+}
+
+fn paints(kind: Kind) -> bool {
+    return kind != Kind.Mask && kind != Kind.Callout && kind != Kind.Layer && kind != Kind.Warp && kind != Kind.Effect && kind != Kind.Adjust && kind != Kind.Tag && kind != Kind.Ground
+}
+
+// Loose words of the trunk as a vector, or none.
+fn bank(s: vector, trunk: u64[], word: u64, mut out: vector) {
+    clear(mut out)
+    if s[word] == 0 { return }
+    from = stagetrunk.find(trunk, s[word] - 1, stagetrunk.Kind.Words)
+    for i in 0..trunk[from] { push(mut out, trunk[from + 1 + i]) }
+}
+
+// Run the effects among some items on a plate that starts at the top left of the frame.
+fn filtered(mut w: u64[], c: u64[], s: vector, trunk: u64[], from: u64, to: u64, v: stagepaint.View) {
+    stack = vector()
+    fx = array(effect.WORDS)
+    at = from
+    while at < to {
+        size = s[at + stagepaint.SIZE]
+        if s[at] == u64(Kind.Effect) && size > stagepaint.BODY {
+            for i in 0..effect.WORDS { fx[i] = s[at + stagepaint.BODY + 1 + i] }
+            filmedEffect(mut fx, v)
+            push(mut stack, s[at + stagepaint.BODY])
+            for i in 0..effect.WORDS { push(mut stack, fx[i]) }
+        }
+        at = at + size
+    }
+    runStack(mut w, stack, c, s, trunk)
+}
+
+fn runStack(mut w: u64[], stack: vector, c: u64[], s: vector, trunk: u64[]) {
+    luts = vector()
+    bank(s, trunk, TABLES, mut luts)
+    folds = vector()
+    bank(s, trunk, GRIDS, mut folds)
+    done = effect.runWith(mut w, stack, luts, folds, c, shape.Affine(1.0, 0.0, 0.0, 1.0, 0.0, 0.0))
+    if !done.ok { fail("stage: " + done.error) }
+}
+
+// Effects that name a place on the plate follow the camera: camera/rig2d.blood.
+fn filmedEffect(mut fx: u64[], v: stagepaint.View) {
+    z = v.k / v.scale
+    if z == 1.0 && v.dx == 0.0 && v.dy == 0.0 { return }
+    kind = fromBits(fx[0])
+    if kind == effect.SURFACE { effect.surfaceCamera(mut fx, z, v.dx, v.dy) }
+    if kind == effect.PROJECT { filmedPlane(mut fx, z, v.dx, v.dy) }
+    if kind != effect.MASK { return }
+    half = num.clamp(fromBits(fx[4]) * z, 0.0, 65536.0)
+    tall = num.clamp(fromBits(fx[5]) * z, 0.0, 65536.0)
+    fx[2] = floatBits(num.clamp(fromBits(fx[2]) * z + v.dx, -65536.0, 65536.0))
+    fx[3] = floatBits(num.clamp(fromBits(fx[3]) * z + v.dy, -65536.0, 65536.0))
+    fx[4] = floatBits(half)
+    fx[5] = floatBits(tall)
+    if fromBits(fx[1]) == 1.0 { fx[7] = floatBits(num.min(num.min(half, tall), num.clamp(fromBits(fx[7]) * z, 0.0, 65536.0))) }
+    fx[8] = floatBits(num.clamp(fromBits(fx[8]) * z, -65536.0, 65536.0))
+    fx[9] = floatBits(num.clamp(fromBits(fx[9]) * z, 0.0, 65536.0))
+    fx[10] = floatBits(num.clamp(fromBits(fx[10]) * z, 0.0, 65536.0))
+}
+
+// The plate and the frame both move by q z + t, so the map H becomes C H C^-1.
+fn filmedPlane(mut fx: u64[], z: f64, tx: f64, ty: f64) {
+    h = array(9)
+    for i in 0..3 {
+        x = fromBits(fx[1 + i * 3])
+        y = fromBits(fx[2 + i * 3])
+        w = fromBits(fx[3 + i * 3])
+        if i < 2 {
+            // The columns of x and y shrink by the zoom.
+            w = w / z
+            h[i * 3] = floatBits(x + tx * w)
+            h[i * 3 + 1] = floatBits(y + ty * w)
+            h[i * 3 + 2] = floatBits(w)
+        } else {
+            w = w - tx * fromBits(h[2]) - ty * fromBits(h[5])
+            h[6] = floatBits(z * x - tx * fromBits(fx[1]) - ty * fromBits(fx[4]) + tx * w)
+            h[7] = floatBits(z * y - tx * fromBits(fx[2]) - ty * fromBits(fx[5]) + ty * w)
+            h[8] = floatBits(w)
+        }
+    }
+    k = num.max(num.abs(fromBits(h[2])), num.max(num.abs(fromBits(h[5])), num.abs(fromBits(h[8]))))
+    if !(k > 0.0) || !stagepaint.finite(k) {
+        for i in 1..16 { fx[i] = 0 }
+        return
+    }
+    for i in 0..9 { fx[1 + i] = floatBits(fromBits(h[i]) / k) }
+    fx[10] = floatBits(fromBits(fx[10]) * z + tx)
+    fx[11] = floatBits(fromBits(fx[11]) * z + ty)
+    fx[12] = floatBits(fromBits(fx[12]) * z + tx)
+    fx[13] = floatBits(fromBits(fx[13]) * z + ty)
+    if fromBits(fx[14]) > 0.0 { fx[14] = floatBits(fromBits(fx[14]) / k) }
+}
+
+fn lookOf(s: vector, at: u64) -> layer.Look { return layer.Look(fromBits(s[at + 17]), fromBits(s[at + 18]), layer.Blend(s[at + 19])) }
+
+// From the points of a layer, filmed at rest, to those of the frame.
+fn mapOf(s: vector, at: u64, group: u64) -> shape.Affine {
+    pose = poseAt(s, at)
+    if group == 0 { pose = filmedPose(s, pose) }
+    return posed(s, at, pose)
+}
+
+// The same from its window.
+fn mapFrom(s: vector, at: u64, group: u64, w: u64[], scale: f64) -> shape.Affine {
+    return shape.compose(mapOf(s, at, group), shape.placed(fromBits(w[5]) / scale, fromBits(w[6]) / scale, 1.0, 0.0))
+}
+
+fn lay(mut c: u64[], s: vector, trunk: u64[], at: u64, group: u64, v: stagepaint.View, fixed: stagepaint.View) {
+    look = lookOf(s, at)
+    role = s[at + 21]
+    if role == 1 || !layer.visible(posed(s, at, poseAt(s, at)), look) { return }
+    w = flatten(c, s, trunk, at, group, v, fixed)
+    if w.len == 0 { return }
+    m = mapFrom(s, at, group, w, v.scale)
+    w[5] = 0
+    w[6] = 0
+    if role == 0 {
+        layer.composite(mut c, w, m, look)
+        return
+    }
+    by = 0
+    k = HEAD
+    while k < s.len {
+        if s[k] == u64(Kind.Layer) {
+            if s[k + 21] == 1 && s[k + 22] == s[at + 22] { by = k }
+        }
+        k = k + s[k + stagepaint.SIZE]
+    }
+    if by == 0 { fail("stage: no layer saved the matte " + text(s[at + 22])) }
+    q = flatten(c, s, trunk, by, group, v, fixed)
+    if q.len == 0 {
+        // Nothing in the matte hides all, or nothing if it is inverted.
+        if role & 4 != 0 { layer.composite(mut c, w, m, look) }
+        return
+    }
+    mq = mapFrom(s, by, group, q, v.scale)
+    q[5] = 0
+    q[6] = 0
+    cut = layer.matte(c, q, mq, lookOf(s, by))
+    layer.compositeMatte(mut c, w, m, look, cut, role & 1 == 1, role & 4 != 0)
+}
+
+fn adjusted(mut c: u64[], s: vector, trunk: u64[], at: u64) {
+    stack = vector()
+    for i in at + 11..at + s[at + stagepaint.SIZE] { push(mut stack, s[i]) }
+    p = layer.opaque(c)
+    runStack(mut p, stack, c, s, trunk)
+    layer.adjust(mut c, p, layer.faded(layer.plain(), fromBits(s[at + 10])))
+}
+
+fn paint(mut c: u64[], s: vector, trunk: u64[], at: u64, camera: stagepaint.View, fixed: stagepaint.View) {
+    kind = Kind(s[at])
+    if !paints(kind) { return }
+    v = camera
+    if isFull(s, at) { v = fixed }
+    r = reach(s, at, v)
+    if !(r.x1 > 0.0) || !(r.y1 > 0.0) || !(r.x0 < f64(c[0])) || !(r.y0 < f64(c[1])) { return }
+    if s[at + stagepaint.CLIP] == 0 {
+        clip = stagepaint.open()
+        paintClipped(mut c, s, trunk, at, v, clip, r)
+        return
+    }
+    by = s[at + stagepaint.CLIP]
+    soft = 0.0
+    if kind == Kind.Text { soft = fromBits(s[at + 18]) }
+    vc = camera
+    if isFull(s, by) { vc = fixed }
+    more = 0
+    up = s[by + stagepaint.CLIP]
+    while up != 0 {
+        more = more + 1
+        up = s[up + stagepaint.CLIP]
+    }
+    clipped = stagepaint.clipRoom(s, by, vc, soft, more)
+    up = s[by + stagepaint.CLIP]
+    while up != 0 {
+        if isFull(s, up) { stagepaint.narrow(mut clipped, s, up, fixed) } else { stagepaint.narrow(mut clipped, s, up, camera) }
+        up = s[up + stagepaint.CLIP]
+    }
+    paintClipped(mut c, s, trunk, at, v, clipped, r)
+}
+
+fn paintClipped(mut c: u64[], s: vector, trunk: u64[], at: u64, v: stagepaint.View, clip: u64[], r: Reach) {
+    kind = Kind(s[at])
+    how = stagepaint.meets(clip, r.x0, r.y0, r.x1, r.y1)
+    if how == 0 { return }
+    match kind {
+        Mask, Callout, Layer, Warp, Effect, Adjust, Tag, Ground { return }
+        Box { stagepaint.boxes(mut c, s, at, v, clip) }
+        Gradient { stagepaint.gradient(mut c, s, at, v, clip) }
+        Glow { stagepaint.glow(mut c, s, at, v, clip) }
+        Stroke { stagepaint.stroke(mut c, s, at, v, clip) }
+        Triangle { stagepaint.triangle(mut c, s, at, v, clip) }
+        Text { letters(mut c, s, at, trunk, v, clip) }
+        Image {
+            q = rectOf(s, at)
+            x = q.x * v.k + v.dx
+            y = q.y * v.k + v.dy
+            stagepaint.image(mut c, trunk, stagetrunk.find(trunk, s[at + 10], stagetrunk.Kind.Picture), x, y, x + q.w * v.k, y + q.h * v.k, fromBits(s[at + 11]), clip)
+        }
+        Dots { stagepaint.dots(mut c, s, at, v, clip) }
+        Path, Movie, Drawing, Stamp {
+            if how == 2 {
+                outside(mut c, s, trunk, at, v)
+            } else {
+                // Draw it beside the frame, then lay the part inside the clip over it.
+                left = stagepaint.pixel(num.floor(num.max(r.x0, fromBits(clip[1]))), c[0])
+                right = stagepaint.pixel(num.ceil(num.min(r.x1, fromBits(clip[3]))), c[0])
+                over = stagepaint.pixel(num.floor(num.max(r.y0, fromBits(clip[2]))), c[1])
+                under = stagepaint.pixel(num.ceil(num.min(r.y1, fromBits(clip[4]))), c[1])
+                if left >= right || over >= under { return }
+                w = window(c, left, over, right, under)
+                outside(mut w, s, trunk, at, stagepaint.View(v.k, v.dx - f64(left), v.dy - f64(over), v.scale))
+                stagepaint.over(mut c, w, left, over, 1.0, clip)
+            }
+        }
+    }
+}
+
+// A stamp in points of the canvas. The camera scales its lengths with its rect.
+fn pressed(mut c: u64[], s: vector, at: u64, r: stamp.Rect, k: f64) {
+    alpha = fromBits(s[at + 11])
+    seconds = fromBits(s[at + 12])
+    tint = color.Rgb(fromBits(s[at + 13]), fromBits(s[at + 14]), fromBits(s[at + 15]))
+    a = fromBits(s[at + STAMP])
+    b = fromBits(s[at + STAMP + 1])
+    d = fromBits(s[at + STAMP + 2])
+    e = fromBits(s[at + STAMP + 3])
+    f = fromBits(s[at + STAMP + 4])
+    g = fromBits(s[at + STAMP + 5])
+    h = fromBits(s[at + STAMP + 6])
+    i = fromBits(s[at + STAMP + 7])
+    match Stamping(s[at + 10]) {
+        Bar { stamp.bar(mut c, r, stamp.Bar(a, b, d, e, f, g * k, h * k, i), stamp.Ink(s[at + 16]), seconds, alpha) }
+        Drop { stamp.drop(mut c, r, stamp.Ink(s[at + 16]), a, seconds, alpha) }
+        Surface { stamp.surface(mut c, r, stamp.zoomed(stamp.Surface(a, b, d, e, f), k), stamp.Style(s[at + 16]), tint, alpha, false) }
+        Beam { stamp.beam(mut c, r, stamp.Beam(a, b, d, e * k, f * k, g, s[at + 16] == 1), tint, seconds, alpha) }
+        Hatch { stamp.hatch(mut c, r, stamp.Hatch(a, b * k, d * k, e, f, g * k, h * k), tint, alpha) }
+        Water {
+            quiet = stampink.pulses()
+            stampink.water(mut c, r, stampink.scaled(stampink.Water(a, b, d, e, f, g, h, i), k), tint, quiet, seconds, alpha, 0)
+        }
+    }
+}
+
+// The things other packages paint.
+fn outside(mut c: u64[], s: vector, trunk: u64[], at: u64, v: stagepaint.View) {
+    k = v.k / v.scale
+    m = shape.Affine(k, 0.0, 0.0, k, v.dx / v.scale, v.dy / v.scale)
+    q = rectOf(s, at)
+    if s[at] == u64(Kind.Stamp) {
+        pressed(mut c, s, at, stamp.Rect(q.x * k + m.e, q.y * k + m.f, q.w * k, q.h * k), k)
+        return
+    }
+    kind = Kind(s[at])
+    if kind == Kind.Path {
+        own = array(s[at + 18])
+        for i in 0..own.len { own[i] = s[at + 19 + i] }
+        moved = shape.transform(own, m)
+        i = inkAt(s, at + 10)
+        thick = fromBits(s[at + 14]) * k
+        if thick > 0.0 {
+            draw.stroke(mut c, moved, draw.Stroke(thick, draw.Cap(s[at + 15]), draw.Join(s[at + 16]), fromBits(s[at + 17])), rgb(i), i.a)
+        } else {
+            draw.fill(mut c, moved, rgb(i), i.a)
+        }
+        return
+    }
+    if kind == Kind.Movie {
+        movie = trunk[stagetrunk.find(trunk, s[at + 10], stagetrunk.Kind.Movie)]
+        videoin.draw(mut c, movie, s[at + 12], q.x * k + m.e, q.y * k + m.f, q.w * k, q.h * k, fromBits(s[at + 11]))
+        return
+    }
+    if kind == Kind.Drawing {
+        doc = vector()
+        stagetrunk.drawing(trunk, s[at + 10], mut doc)
+        drawn(mut c, doc, q, inkAt(s, at + 13), s[at + 17] == 1, m, fromBits(s[at + 11]))
+        return
+    }
+    fail("stage: an item of kind " + text(s[at]) + " cannot be drawn here")
+}
+
+fn drawn(mut c: u64[], doc: vector, r: Rect, toward: Ink, stretched: bool, camera: shape.Affine, alpha: f64) {
+    b = svg.viewBox(doc)
+    fitted = svg.fit(doc, r.x, r.y, r.w, r.h)
+    if stretched {
+        x = r.w / b.w
+        y = r.h / b.h
+        fitted = shape.Affine(x, 0.0, 0.0, y, r.x - b.x * x, r.y - b.y * y)
+    }
+    view = shape.compose(camera, fitted)
+    for i in 0..svg.count(doc) {
+        if toward.a <= 0.0 {
+            svg.renderPath(mut c, doc, i, view, alpha)
+        } else {
+            own = svg.path(doc, i)
+            m = shape.compose(view, svg.place(doc, i))
+            f = svg.fillOf(doc, i)
+            if f.on {
+                moved = shape.transform(own, m)
+                p = color.mix(color.Rgb(num.clamp01(f.r), num.clamp01(f.g), num.clamp01(f.b)), rgb(toward), toward.a)
+                draw.fill(mut c, moved, p, f.a * alpha)
+            }
+            e = svg.strokeOf(doc, i)
+            if e.on {
+                p = color.mix(color.Rgb(num.clamp01(e.r), num.clamp01(e.g), num.clamp01(e.b)), rgb(toward), toward.a)
+                paint = draw.solid(p, 1.0)
+                none = array(0)
+                draw.strokeThrough(mut c, own, svg.penOf(doc, i), none, 0.0, m.a, m.b, m.c, m.d, m.e, m.f, paint, e.a * alpha)
+            }
+        }
+    }
+}
+
+// ---- Letters from a case of type ----
+
+fn letters(mut c: u64[], s: vector, at: u64, trunk: u64[], v: stagepaint.View, clip: u64[]) {
+    pt = fromBits(s[at + 10])
+    face = s[at + 11]
+    i = inkAt(s, at + 12)
+    alpha = num.min(i.a, 1.0)
+    pens = vector()
+    total = stagetrunk.lineUp(trunk, face, s, at + TEXT, at + TEXT + s[at + 19], pt, fromBits(s[at + 16]), mut pens)
+    if !(total >= 0.0) { return }
+    base = stagetrunk.find(trunk, face, stagetrunk.Kind.Face)
+    r = rectOf(s, at)
+    x = r.x * v.k + v.dx
+    y = (r.y + pt * (LINE + fromBits(trunk[base + 3])) * 0.5) * v.k + v.dy
+    // At rest a line stands on whole pixels, and a moving one lets go of them.
+    loose = fromBits(s[at + 17])
+    x = num.round(x) + (x - num.round(x)) * loose
+    y = num.round(y) + (y - num.round(y)) * loose
+    unit = pt * v.k
+    m = trunk[base + 1]
+    more = 0
+    if m > 1 { more = stagetrunk.GLYPH }
+    between = stagetrunk.blend(trunk, base, pt)
+    glyphs = stagetrunk.glyphsAt(trunk, base)
+    // What the letters cover.
+    x0 = 1.0e30
+    y0 = 1.0e30
+    x1 = -1.0e30
+    y1 = -1.0e30
+    pictures = false
+    n = pens.len / 2
+    for k in 0..n {
+        o = glyphs + (pens[k * 2] * m + between.design) * stagetrunk.GLYPH
+        if trunk[trunk[o]] > 0 {
+            px = x + fromBits(pens[k * 2 + 1]) * v.k
+            for q in 0..2 {
+                g = o + q * more
+                x0 = num.min(x0, px + fromBits(trunk[g + 2]) * unit)
+                y0 = num.min(y0, y + fromBits(trunk[g + 3]) * unit)
+                x1 = num.max(x1, px + fromBits(trunk[g + 4]) * unit)
+                y1 = num.max(y1, y + fromBits(trunk[g + 5]) * unit)
+            }
+            if trunk[o + 6] & 1 == 1 { pictures = true }
+        }
+    }
+    if clip[0] > 0 {
+        x0 = num.max(x0, fromBits(clip[1]))
+        y0 = num.max(y0, fromBits(clip[2]))
+        x1 = num.min(x1, fromBits(clip[3]))
+        y1 = num.min(y1, fromBits(clip[4]))
+    }
+    if !(x1 > x0) || !(y1 > y0) { return }
+    left = stagepaint.pixel(num.floor(x0) - 1.0, c[0])
+    right = stagepaint.pixel(num.ceil(x1) + 1.0, c[0])
+    over = stagepaint.pixel(num.floor(y0) - 1.0, c[1])
+    under = stagepaint.pixel(num.ceil(y1) + 1.0, c[1])
+    if left >= right || over >= under { return }
+    w = window(c, left, over, right, under)
+    points = vector()
+    edges = vector()
+    white = color.Rgb(1.0, 1.0, 1.0)
+    for k in 0..n {
+        o = glyphs + (pens[k * 2] * m + between.design) * stagetrunk.GLYPH
+        if trunk[trunk[o]] > 0 && trunk[o + 6] & 1 == 0 {
+            outline(trunk, trunk[o], trunk[o + more], between.u, unit, x + fromBits(pens[k * 2 + 1]) * v.k - f64(left), y - f64(over), mut points)
+            stamp(mut w, mut points, white, mut edges)
+        }
+    }
+    stagepaint.pour(mut c, w, left, over, i.r, i.g, i.b, alpha, clip)
+    if !pictures { return }
+    w2 = window(c, left, over, right, under)
+    for k in 0..n {
+        o = glyphs + (pens[k * 2] * m + between.design) * stagetrunk.GLYPH
+        if trunk[o + 6] & 1 == 1 {
+            outline(trunk, trunk[o], trunk[o + more], between.u, unit, x + fromBits(pens[k * 2 + 1]) * v.k - f64(left), y - f64(over), mut points)
+            font.pictures(mut w2, points, 0.0, 0.0, -1.0e6, 1.0e6, 1.0)
+        }
+    }
+    stagepaint.over(mut c, w2, left, over, alpha, clip)
+}
+
+// A stored outline between two designs, in pixels.
+fn outline(trunk: u64[], a: u64, b: u64, u: f64, unit: f64, x: f64, y: f64, mut points: vector) {
+    clear(mut points)
+    from = a
+    n = trunk[a]
+    other = b
+    share = u
+    if trunk[b] != n {
+        // Another font may draw a sign differently at another size.
+        if u > 0.5 { from = b }
+        n = trunk[from]
+        other = from
+        share = 0.0
+    }
+    for i in 0..n {
+        p = from + 1 + i * 3
+        q = other + 1 + i * 3
+        px = fromBits(trunk[p])
+        py = fromBits(trunk[p + 1])
+        push(mut points, floatBits(draw.snap(x + (px + (fromBits(trunk[q]) - px) * share) * unit)))
+        push(mut points, floatBits(draw.snap(y + (py + (fromBits(trunk[q + 1]) - py) * share) * unit)))
+        push(mut points, trunk[p + 2])
+    }
+}
+
+// Fill an outline in pixels.
+fn stamp(mut w: u64[], mut points: vector, i: color.Rgb, mut edges: vector) {
+    x0 = 1.0e300
+    y0 = 1.0e300
+    x1 = -1.0e300
+    y1 = -1.0e300
+    n = points.len / 3
+    for k in 0..n {
+        x = fromBits(points[k * 3])
+        y = fromBits(points[k * 3 + 1])
+        x0 = num.min(x0, x)
+        y0 = num.min(y0, y)
+        x1 = num.max(x1, x)
+        y1 = num.max(y1, y)
+    }
+    if !(x1 > x0) || !(y1 > y0) || x0 >= f64(w[0]) || y0 >= f64(w[1]) || x1 <= 0.0 || y1 <= 0.0 { return }
+    left = num.floor(x0)
+    up = num.floor(y0)
+    for k in 0..n {
+        points[k * 3] = floatBits(fromBits(points[k * 3]) - left)
+        points[k * 3 + 1] = floatBits(fromBits(points[k * 3 + 1]) - up)
+    }
+    clear(mut edges)
+    font.trace(points, mut edges)
+    font.fill(mut w, edges, left, up, u64(x1 - left) + 1, u64(y1 - up) + 1, i, 1.0)
+}

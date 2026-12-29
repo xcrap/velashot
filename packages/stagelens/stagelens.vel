@@ -1,0 +1,704 @@
+// A macro lens over a finished stage, ported from Bloodshot's stage/camera/lens.blood,
+// lens_shot.blood and mac/lens_mac.m. The frame is a plane tilted in front of a pinhole
+// camera. What lies off the plane of focus melts into bokeh.
+//
+//     lens = stagelens.closeUp(0.7, 0.6, -13.0, 12.0, -7.0, 1.1, 26.0, 16.0 / 9.0)
+//     stagelens.show(mut c, s, rig, lens)
+//
+// `show` films what the stage draws and lays its overlay group on top, upright and sharp.
+// The zoom of the lens resamples pixels: to magnify text, move the stage's camera instead.
+//
+// This is the lens of upstream's Mac renderer, where sharp things keep their edge against a
+// blurred ground. `gradelens.film` is the one of its Linux renderer. It takes the same pose,
+// blurs everything alike and is several times faster, which suits drafts.
+import clock
+import num
+import stage
+
+// A pose is a list of 14 numbers. Angles are degrees: a negative pitch tilts the top away
+// and a positive yaw brings the right edge closer. The focus is a point of the frame from 0
+// to 1 that lands on `ScreenU` and `ScreenV`. `Focal` is in frame heights: 1.6 is dramatic
+// and 2.4 is long. `Bokeh` is the largest blur radius in pixels at 1080 lines. `Band` is the
+// depth that stays sharp and `Slope` how fast the blur grows past it.
+enum Field { Pitch, Yaw, Roll, Zoom, FocusU, FocusV, ScreenU, ScreenV, Focal, Bokeh, Band, Slope, Vignette, Sheen }
+
+const COVER_BLEED = 1.002
+const FOCUS_EDGE = 0.002
+const SHOT_BAND = 0.065
+const SHOT_SLOPE = 2.8
+const PULL_PITCH = -8.0
+
+fn usual(f: Field) -> f64 {
+    match f {
+        Pitch, Yaw, Roll, Bokeh, Vignette, Sheen { return 0.0 }
+        Zoom { return 1.0 }
+        FocusU, FocusV, ScreenU, ScreenV { return 0.5 }
+        Focal { return 1.9 }
+        Band { return 0.07 }
+        Slope { return 2.6 }
+    }
+}
+
+// The lens that changes nothing.
+fn flat() -> u64[] {
+    p = array(Field.len)
+    for i in 0..Field.len { p[i] = floatBits(usual(Field(i))) }
+    return move p
+}
+
+fn set(mut p: u64[], f: Field, x: f64) { p[u64(f)] = floatBits(x) }
+
+fn get(p: u64[], f: Field) -> f64 { return fromBits(p[u64(f)]) }
+
+fn finite(x: f64) -> bool { return x - x == 0.0 }
+
+// A pose inside its limits. Numbers that are not finite become the usual ones.
+fn resolved(p: u64[]) -> u64[] {
+    if p.len != Field.len { fail("a lens pose comes from stagelens.flat, closeUp or focusPull") }
+    r = array(Field.len)
+    for i in 0..Field.len {
+        f = Field(i)
+        x = fromBits(p[i])
+        if !finite(x) { x = usual(f) }
+        if f == Field.Zoom { x = num.max(x, 0.05) }
+        if f == Field.Focal { x = num.max(x, 0.2) }
+        if f == Field.Bokeh || f == Field.Band || f == Field.Slope { x = num.max(x, 0.0) }
+        if f == Field.Vignette || f == Field.Sheen { x = num.clamp01(x) }
+        r[i] = floatBits(x)
+    }
+    return move r
+}
+
+fn close(a: f64, b: f64, tolerance: f64) -> bool { return finite(a) && finite(b) && num.abs(a - b) <= tolerance }
+
+// Whether the lens changes any pixel.
+fn active(p: u64[]) -> bool {
+    e = 0.0005
+    tilt = close(get(p, Field.Pitch), 0.0, e) && close(get(p, Field.Yaw), 0.0, e) && close(get(p, Field.Roll), 0.0, e)
+    size = close(get(p, Field.Zoom), 1.0, e) && close(get(p, Field.FocusU), get(p, Field.ScreenU), 0.00001) && close(get(p, Field.FocusV), get(p, Field.ScreenV), 0.00001)
+    b = get(p, Field.Bokeh)
+    v = get(p, Field.Vignette)
+    s = get(p, Field.Sheen)
+    glass = finite(b) && b <= 0.01 && finite(v) && v <= e && finite(s) && s <= e
+    return !(tilt && size && glass)
+}
+
+// Between two poses, number by number.
+fn between(a: u64[], b: u64[], u: f64) -> u64[] {
+    k = num.clamp01(u)
+    o = array(Field.len)
+    for i in 0..Field.len {
+        x = fromBits(a[i])
+        o[i] = floatBits(x + (fromBits(b[i]) - x) * k)
+        if k <= 0.0 { o[i] = a[i] }
+        if k >= 1.0 { o[i] = b[i] }
+    }
+    return move o
+}
+
+// The axes of the plane in front of the camera: right, down and through it.
+fn basis(r: u64[]) -> u64[] {
+    k = num.pi() / 180.0
+    cx = num.cos(get(r, Field.Pitch) * k)
+    sx = num.sin(get(r, Field.Pitch) * k)
+    cy = num.cos(get(r, Field.Yaw) * k)
+    sy = num.sin(get(r, Field.Yaw) * k)
+    cz = num.cos(get(r, Field.Roll) * k)
+    sz = num.sin(get(r, Field.Roll) * k)
+    m = array(9)
+    m[0] = floatBits(cz * cy)
+    m[1] = floatBits(sz * cy)
+    m[2] = floatBits(0.0 - sy)
+    m[3] = floatBits(cz * sy * sx - sz * cx)
+    m[4] = floatBits(sz * sy * sx + cz * cx)
+    m[5] = floatBits(cy * sx)
+    m[6] = floatBits(cz * sy * cx + sz * sx)
+    m[7] = floatBits(sz * sy * cx - cz * sx)
+    m[8] = floatBits(cy * cx)
+    return move m
+}
+
+struct Spot {
+    u: f64
+    v: f64
+}
+
+// Where the lens shows a point of the frame, both from 0 to 1. Points behind the camera
+// land at -10.
+fn project(p: u64[], u: f64, v: f64, aspect: f64) -> Spot {
+    lost = Spot(-10.0, -10.0)
+    if !finite(u) || !finite(v) || !finite(aspect) || !(aspect > 0.0) { return lost }
+    r = resolved(p)
+    m = basis(r)
+    f = get(r, Field.Focal)
+    a = (u - get(r, Field.FocusU)) * aspect * get(r, Field.Zoom)
+    b = (v - get(r, Field.FocusV)) * get(r, Field.Zoom)
+    x = a * fromBits(m[0]) + b * fromBits(m[3])
+    y = a * fromBits(m[1]) + b * fromBits(m[4])
+    z = f + a * fromBits(m[2]) + b * fromBits(m[5])
+    if !finite(z) || !(z > 0.01) { return lost }
+    s = Spot(get(r, Field.ScreenU) + x * f / z / aspect, get(r, Field.ScreenV) + y * f / z)
+    if !finite(s.u) || !finite(s.v) { return lost }
+    return s
+}
+
+// The point of the frame that a point of the output shows, and how far behind the plane of
+// focus it lies. Past the horizon it is -10, -10 and 1000.
+struct Hit {
+    u: f64
+    v: f64
+    depth: f64
+}
+
+fn unproject(p: u64[], u: f64, v: f64, aspect: f64) -> Hit {
+    if !finite(u) || !finite(v) || !finite(aspect) || !(aspect > 0.0) { return Hit(-10.0, -10.0, 1000.0) }
+    r = resolved(p)
+    m = basis(r)
+    h = unit(r, m, u, v, aspect)
+    if h.depth == 1000.0 { return h }
+    z = get(r, Field.Zoom)
+    return Hit(get(r, Field.FocusU) + h.u / z, get(r, Field.FocusV) + h.v / z, h.depth)
+}
+
+// The same at a zoom of 1 and counted from the focus.
+fn unit(r: u64[], m: u64[], u: f64, v: f64, aspect: f64) -> Hit {
+    lost = Hit(-10.0, -10.0, 1000.0)
+    f = get(r, Field.Focal)
+    dx = (u - get(r, Field.ScreenU)) * aspect
+    dy = v - get(r, Field.ScreenV)
+    dn = dx * fromBits(m[6]) + dy * fromBits(m[7]) + f * fromBits(m[8])
+    if !finite(dn) || !(dn > 0.00001) { return lost }
+    t = f * fromBits(m[8]) / dn
+    x = dx * t
+    y = dy * t
+    z = f * t - f
+    a = x * fromBits(m[0]) + y * fromBits(m[1]) + z * fromBits(m[2])
+    b = x * fromBits(m[3]) + y * fromBits(m[4]) + z * fromBits(m[5])
+    if !finite(a) || !finite(b) || !finite(z) { return lost }
+    return Hit(a / aspect, b, z)
+}
+
+// The pose with just enough zoom that all four corners of the output lie inside the frame.
+fn cover(p: u64[], aspect: f64) -> u64[] {
+    r = resolved(p)
+    z = get(r, Field.Zoom)
+    o = array(Field.len)
+    for i in 0..Field.len { o[i] = p[i] }
+    if !finite(get(p, Field.Zoom)) { set(mut o, Field.Zoom, z) }
+    if !finite(aspect) || !(aspect > 0.0) { return move o }
+    m = basis(r)
+    need = z
+    for c in 0..4 {
+        h = unit(r, m, f64(c % 2), f64(c / 2), aspect)
+        if h.depth != 1000.0 {
+            need = num.max(need, wanted(h.u, get(r, Field.FocusU)))
+            need = num.max(need, wanted(h.v, get(r, Field.FocusV)))
+        }
+    }
+    if finite(need) && need > z { set(mut o, Field.Zoom, need) }
+    return move o
+}
+
+// The zoom at which something `d` from the focus lies on the edge of the frame.
+fn wanted(d: f64, focus: f64) -> f64 {
+    if d < 0.0 {
+        if focus > 0.001 { return -d / focus }
+        return 1000.0
+    }
+    if d > 0.0 {
+        if focus < 0.999 { return d / (1.0 - focus) }
+        return 1000.0
+    }
+    return 0.0
+}
+
+fn bokehAt(px: f64, height: f64) -> f64 {
+    if !finite(height) || !(height > 0.0) { return 0.0 }
+    return num.clamp(px * height / 1080.0, 0.0, 96.0)
+}
+
+// The radius of the blur in pixels at a depth, for a frame `height` pixels high.
+fn blurAt(p: u64[], depth: f64, height: f64) -> f64 {
+    if !finite(depth) { return 0.0 }
+    r = resolved(p)
+    return num.clamp01((num.abs(depth) - get(r, Field.Band)) * get(r, Field.Slope)) * bokehAt(get(r, Field.Bokeh), height)
+}
+
+// ---- Shots that always fill the frame: lens_shot.blood ----
+
+fn covered(p: u64[], aspect: f64) -> u64[] {
+    c = cover(p, aspect)
+    z = get(c, Field.Zoom)
+    if z > get(p, Field.Zoom) + 0.000001 && finite(z * COVER_BLEED) { set(mut c, Field.Zoom, z * COVER_BLEED) }
+    return move c
+}
+
+fn held(u: f64) -> f64 {
+    if !(u > FOCUS_EDGE) { return FOCUS_EDGE }
+    return num.min(u, 1.0 - FOCUS_EDGE)
+}
+
+// A tilt around a point that stays sharp where it is. The zoom grows until the frame is
+// full. `aspect` is the width of the frame over its height.
+fn closeUp(u: f64, v: f64, pitch: f64, yaw: f64, roll: f64, zoom: f64, bokeh: f64, aspect: f64) -> u64[] {
+    p = flat()
+    set(mut p, Field.Pitch, pitch)
+    set(mut p, Field.Yaw, yaw)
+    set(mut p, Field.Roll, roll)
+    set(mut p, Field.Zoom, zoom)
+    set(mut p, Field.FocusU, held(u))
+    set(mut p, Field.FocusV, held(v))
+    set(mut p, Field.ScreenU, held(u))
+    set(mut p, Field.ScreenV, held(v))
+    set(mut p, Field.Bokeh, bokeh)
+    set(mut p, Field.Band, SHOT_BAND)
+    set(mut p, Field.Slope, SHOT_SLOPE)
+    return covered(p, aspect)
+}
+
+// Rack the blur from one radius to another on a plane that leans back a little.
+fn focusPull(from: f64, to: f64, zoom: f64, roll: f64, progress: f64, aspect: f64) -> u64[] {
+    p = flat()
+    set(mut p, Field.Pitch, PULL_PITCH)
+    set(mut p, Field.Roll, roll)
+    set(mut p, Field.Zoom, zoom)
+    set(mut p, Field.Bokeh, from + (to - from) * clock.smoother(progress))
+    set(mut p, Field.Band, SHOT_BAND)
+    set(mut p, Field.Slope, SHOT_SLOPE)
+    return covered(p, aspect)
+}
+
+// Between two shots. The frame stays full on the way.
+fn blend(a: u64[], b: u64[], u: f64, aspect: f64) -> u64[] {
+    p = between(a, b, u)
+    return covered(p, aspect)
+}
+
+// A shot moved in by a further zoom, such as a slow drift.
+fn carryZoom(p: u64[], extra: f64, aspect: f64) -> u64[] {
+    o = array(Field.len)
+    for i in 0..Field.len { o[i] = p[i] }
+    k = 1.0
+    if extra > 0.0 { k = extra }
+    set(mut o, Field.Zoom, get(p, Field.Zoom) * k)
+    return covered(o, aspect)
+}
+
+// The same framing with another depth of field.
+fn depthOfField(p: u64[], band: f64, slope: f64) -> u64[] {
+    o = array(Field.len)
+    for i in 0..Field.len { o[i] = p[i] }
+    set(mut o, Field.Band, 0.0)
+    set(mut o, Field.Slope, 0.0)
+    if band > 0.0 { set(mut o, Field.Band, band) }
+    if slope > 0.0 { set(mut o, Field.Slope, slope) }
+    return move o
+}
+
+// ---- Filming: mac/lens_mac.m ----
+
+// Show a stage through the lens, with its overlay group upright on top.
+fn show(mut c: u64[], s: vector, trunk: u64[], p: u64[]) {
+    stage.check(s)
+    stage.base(mut c, s, trunk)
+    film(mut c, p)
+    stage.top(mut c, s, trunk)
+}
+
+// #0A0A0C, what lies past the edge of the frame.
+const DARK = 0.0030353
+const DARK_BLUE = 0.0036765
+const SPACING = 0.2215567
+
+// From this radius on, the blur is worked out for every other pixel and line.
+const WIDE = 6.0
+
+// Film a canvas in place.
+fn film(mut c: u64[], pose: u64[]) {
+    if c[4] != 0 { fail("stagelens.film takes a canvas") }
+    if !active(pose) { return }
+    p = resolved(pose)
+    w = c[0]
+    h = c[1]
+    bokeh = bokehAt(get(p, Field.Bokeh), f64(h))
+    // Color and blur radius of every pixel, then the same at half the size, and so on.
+    top = 0
+    while top < 6 && bokeh * SPACING > f64(1 << top) { top = top + 1 }
+    starts = array(8)
+    wide = array(8)
+    tall = array(8)
+    total = 0
+    wide[0] = w
+    tall[0] = h
+    for l in 0..top + 1 {
+        if l > 0 {
+            wide[l] = wide[l - 1] / 2
+            tall[l] = tall[l - 1] / 2
+            if wide[l] == 0 { wide[l] = 1 }
+            if tall[l] == 0 { tall[l] = 1 }
+        }
+        starts[l] = total
+        total = total + wide[l] * tall[l] * 4
+    }
+    mid = array(total)
+    warp(mut mid, c, p, bokeh)
+    if bokeh >= 0.5 {
+        for l in 1..top + 1 { halve(mut mid, starts[l - 1], wide[l - 1], tall[l - 1], starts[l], wide[l], tall[l]) }
+        gather(mut c, mid, starts, wide, tall)
+    } else {
+        for i in 0..w * h {
+            c[8 + i * 3] = mid[i * 4]
+            c[9 + i * 3] = mid[i * 4 + 1]
+            c[10 + i * 3] = mid[i * 4 + 2]
+        }
+    }
+    darken(mut c, get(p, Field.Vignette))
+}
+
+fn cubic(f: f64, k: u64) -> f64 {
+    if k == 0 { return f * (-0.5 + f * (1.0 - 0.5 * f)) }
+    if k == 1 { return 1.0 + f * f * (-2.5 + 1.5 * f) }
+    if k == 2 { return f * (0.5 + f * (2.0 - 1.5 * f)) }
+    return f * f * (-0.5 + 0.5 * f)
+}
+
+// A coordinate of a texel moved inside its picture. `x` counts from two before the first.
+fn inside(x: u64, n: u64) -> u64 {
+    if x < 2 { return 0 }
+    if x - 2 >= n { return n - 1 }
+    return x - 2
+}
+
+// Every pixel looks along its ray at the tilted frame, through a Catmull-Rom filter.
+fn warp(mut mid: u64[], c: u64[], p: u64[], bokeh: f64) {
+    w = c[0]
+    h = c[1]
+    sw = f64(w)
+    sh = f64(h)
+    aspect = sw / sh
+    m = basis(p)
+    ux = fromBits(m[0])
+    uy = fromBits(m[1])
+    uz = fromBits(m[2])
+    vx = fromBits(m[3])
+    vy = fromBits(m[4])
+    vz = fromBits(m[5])
+    nx = fromBits(m[6])
+    ny = fromBits(m[7])
+    nz = fromBits(m[8])
+    f = get(p, Field.Focal)
+    zoom = get(p, Field.Zoom)
+    fu = get(p, Field.FocusU)
+    fv = get(p, Field.FocusV)
+    su = get(p, Field.ScreenU)
+    sv = get(p, Field.ScreenV)
+    band = get(p, Field.Band)
+    slope = get(p, Field.Slope)
+    sheen = get(p, Field.Sheen)
+    for y in 0..h {
+        dy = (f64(y) + 0.5) / sh - sv
+        for x in 0..w {
+            dx = ((f64(x) + 0.5) / sw - su) * aspect
+            dn = dx * nx + dy * ny + f * nz
+            r = DARK
+            g = DARK
+            b = DARK_BLUE
+            radius = bokeh
+            if dn > 0.00001 {
+                t = f * nz / dn
+                rx = dx * t
+                ry = dy * t
+                rz = f * t - f
+                a = rx * ux + ry * uy + rz * uz
+                e = rx * vx + ry * vy + rz * vz
+                radius = num.clamp01((num.abs(rz) - band) * slope) * bokeh
+                px = (fu + a / (aspect * zoom)) * sw
+                py = (fv + e / zoom) * sh
+                room = num.min(num.min(px, sw - px), num.min(py, sh - py))
+                edge = num.clamp01(room * zoom / num.max(t, 0.05) + 0.5)
+                if edge > 0.0 {
+                    // The first of four texels each way, two higher than it is.
+                    qx = px + 0.5
+                    qy = py + 0.5
+                    ix = u64(num.max(qx, 0.0))
+                    iy = u64(num.max(qy, 0.0))
+                    fx = qx - f64(ix)
+                    fy = qy - f64(iy)
+                    sr = 0.0
+                    sg = 0.0
+                    sb = 0.0
+                    if ix >= 2 && iy >= 2 && ix + 2 <= w && iy + 2 <= h {
+                        x0 = cubic(fx, 0)
+                        x1 = cubic(fx, 1)
+                        x2 = cubic(fx, 2)
+                        x3 = cubic(fx, 3)
+                        for j in 0..4 {
+                            k = cubic(fy, j)
+                            o = 8 + ((iy + j - 2) * w + ix - 2) * 3
+                            sr = sr + (fromBits(c[o]) * x0 + fromBits(c[o + 3]) * x1 + fromBits(c[o + 6]) * x2 + fromBits(c[o + 9]) * x3) * k
+                            sg = sg + (fromBits(c[o + 1]) * x0 + fromBits(c[o + 4]) * x1 + fromBits(c[o + 7]) * x2 + fromBits(c[o + 10]) * x3) * k
+                            sb = sb + (fromBits(c[o + 2]) * x0 + fromBits(c[o + 5]) * x1 + fromBits(c[o + 8]) * x2 + fromBits(c[o + 11]) * x3) * k
+                        }
+                    } else {
+                        for j in 0..4 {
+                            row = inside(iy + j, h)
+                            for i in 0..4 {
+                                k = cubic(fy, j) * cubic(fx, i)
+                                o = 8 + (row * w + inside(ix + i, w)) * 3
+                                sr = sr + fromBits(c[o]) * k
+                                sg = sg + fromBits(c[o + 1]) * k
+                                sb = sb + fromBits(c[o + 2]) * k
+                            }
+                        }
+                    }
+                    r = DARK + (num.max(sr, 0.0) - DARK) * edge
+                    g = DARK + (num.max(sg, 0.0) - DARK) * edge
+                    b = DARK_BLUE + (num.max(sb, 0.0) - DARK_BLUE) * edge
+                    if sheen > 0.0 {
+                        s = (a * 0.62 + e * 0.78 + 0.18) / 0.34
+                        light = sheen * 0.16 * num.exp(0.0 - s * s) * edge
+                        r = r + light
+                        g = g + light
+                        b = b + light
+                    }
+                }
+            }
+            o = (y * w + x) * 4
+            mid[o] = floatBits(r)
+            mid[o + 1] = floatBits(g)
+            mid[o + 2] = floatBits(b)
+            mid[o + 3] = floatBits(radius)
+        }
+    }
+}
+
+fn halve(mut mid: u64[], from: u64, w: u64, h: u64, to: u64, w2: u64, h2: u64) {
+    right = 4
+    if w == 1 { right = 0 }
+    under = w * 4
+    if h == 1 { under = 0 }
+    for y in 0..h2 {
+        for x in 0..w2 {
+            a = from + (y * 2 * w + x * 2) * 4
+            o = to + (y * w2 + x) * 4
+            for k in 0..4 {
+                mid[o + k] = floatBits((fromBits(mid[a + k]) + fromBits(mid[a + right + k]) + fromBits(mid[a + under + k]) + fromBits(mid[a + under + right + k])) * 0.25)
+            }
+        }
+    }
+}
+
+// 64 points of a disc by the golden angle: x, y and the distance.
+fn disc() -> u64[] {
+    d = array(192)
+    turn = num.pi() * (3.0 - sqrt(5.0))
+    for i in 0..64 {
+        r = sqrt((f64(i) + 0.5) / 64.0)
+        d[i * 3] = floatBits(r * num.cos(f64(i) * turn))
+        d[i * 3 + 1] = floatBits(r * num.sin(f64(i) * turn))
+        d[i * 3 + 2] = floatBits(r)
+    }
+    return move d
+}
+
+// The color of the disc around a place in pixels, where a sample counts only if its own
+// blur reaches this place. `o` gets three numbers.
+fn soften(mut o: u64[], to: u64, mid: u64[], starts: u64[], wide: u64[], tall: u64[], d: u64[], x: f64, y: f64, radius: f64, r0: f64, g0: f64, b0: f64) {
+    spacing = radius * SPACING
+    lod = 0.0
+    if spacing > 1.0 { lod = num.min(num.log(spacing) / 0.6931471805599453, 6.0) }
+    low = u64(lod)
+    part = lod - f64(low)
+    levels = 2
+    if part == 0.0 || wide[low + 1] == 0 {
+        levels = 1
+        part = 0.0
+    }
+    r = r0
+    g = g0
+    b = b0
+    sum = 1.0
+    if spacing <= 1.0 && x - radius >= 0.5 && y - radius >= 0.5 && x + radius + 1.0 <= f64(wide[0]) && y + radius + 1.0 <= f64(tall[0]) {
+        nearby(mut o, to, mid, wide[0], d, x - 0.5, y - 0.5, radius, r0, g0, b0)
+        return
+    }
+    u = x / f64(wide[0])
+    v = y / f64(tall[0])
+    ku = radius / f64(wide[0])
+    kv = radius / f64(tall[0])
+    for i in 0..64 {
+        sr = 0.0
+        sg = 0.0
+        sb = 0.0
+        sa = 0.0
+        for q in 0..levels {
+            l = low + q
+            share = 1.0 - part
+            if q == 1 { share = part }
+            lw = wide[l]
+            lh = tall[l]
+            // One more than the texel, so that it stays above zero.
+            qx = num.clamp((u + fromBits(d[i * 3]) * ku) * f64(lw), 0.5, f64(lw) - 0.5) - 0.5
+            qy = num.clamp((v + fromBits(d[i * 3 + 1]) * kv) * f64(lh), 0.5, f64(lh) - 0.5) - 0.5
+            ix = u64(qx)
+            iy = u64(qy)
+            fx = qx - f64(ix)
+            fy = qy - f64(iy)
+            right = 4
+            if ix + 1 >= lw { right = 0 }
+            under = lw * 4
+            if iy + 1 >= lh { under = 0 }
+            a = starts[l] + (iy * lw + ix) * 4
+            e = a + right
+            m = a + under
+            n = m + right
+            k0 = (1.0 - fx) * (1.0 - fy) * share
+            k1 = fx * (1.0 - fy) * share
+            k2 = (1.0 - fx) * fy * share
+            k3 = fx * fy * share
+            sr = sr + fromBits(mid[a]) * k0 + fromBits(mid[e]) * k1 + fromBits(mid[m]) * k2 + fromBits(mid[n]) * k3
+            sg = sg + fromBits(mid[a + 1]) * k0 + fromBits(mid[e + 1]) * k1 + fromBits(mid[m + 1]) * k2 + fromBits(mid[n + 1]) * k3
+            sb = sb + fromBits(mid[a + 2]) * k0 + fromBits(mid[e + 2]) * k1 + fromBits(mid[m + 2]) * k2 + fromBits(mid[n + 2]) * k3
+            sa = sa + fromBits(mid[a + 3]) * k0 + fromBits(mid[e + 3]) * k1 + fromBits(mid[m + 3]) * k2 + fromBits(mid[n + 3]) * k3
+        }
+        far = radius * fromBits(d[i * 3 + 2])
+        t = (sa - far + 1.0) * 0.5
+        if t > 0.0 {
+            k = 1.0
+            if t < 1.0 { k = t * t * (3.0 - 2.0 * t) }
+            r = r + sr * k
+            g = g + sg * k
+            b = b + sb * k
+            sum = sum + k
+        }
+    }
+    o[to] = floatBits(r / sum)
+    o[to + 1] = floatBits(g / sum)
+    o[to + 2] = floatBits(b / sum)
+}
+
+// The same for a small blur that stays off the edges of the frame, on the full size alone.
+fn nearby(mut o: u64[], to: u64, mid: u64[], w: u64, d: u64[], x: f64, y: f64, radius: f64, r0: f64, g0: f64, b0: f64) {
+    r = r0
+    g = g0
+    b = b0
+    sum = 1.0
+    line = w * 4
+    for i in 0..64 {
+        qx = x + fromBits(d[i * 3]) * radius
+        qy = y + fromBits(d[i * 3 + 1]) * radius
+        ix = u64(qx)
+        iy = u64(qy)
+        fx = qx - f64(ix)
+        fy = qy - f64(iy)
+        a = (iy * w + ix) * 4
+        m = a + line
+        k3 = fx * fy
+        k1 = fx - k3
+        k2 = fy - k3
+        k0 = 1.0 - fx - k2
+        sa = fromBits(mid[a + 3]) * k0 + fromBits(mid[a + 7]) * k1 + fromBits(mid[m + 3]) * k2 + fromBits(mid[m + 7]) * k3
+        t = (sa - radius * fromBits(d[i * 3 + 2]) + 1.0) * 0.5
+        if t > 0.0 {
+            k = 1.0
+            if t < 1.0 { k = t * t * (3.0 - 2.0 * t) }
+            k0 = k0 * k
+            k1 = k1 * k
+            k2 = k2 * k
+            k3 = k3 * k
+            r = r + fromBits(mid[a]) * k0 + fromBits(mid[a + 4]) * k1 + fromBits(mid[m]) * k2 + fromBits(mid[m + 4]) * k3
+            g = g + fromBits(mid[a + 1]) * k0 + fromBits(mid[a + 5]) * k1 + fromBits(mid[m + 1]) * k2 + fromBits(mid[m + 5]) * k3
+            b = b + fromBits(mid[a + 2]) * k0 + fromBits(mid[a + 6]) * k1 + fromBits(mid[m + 2]) * k2 + fromBits(mid[m + 6]) * k3
+            sum = sum + k
+        }
+    }
+    o[to] = floatBits(r / sum)
+    o[to + 1] = floatBits(g / sum)
+    o[to + 2] = floatBits(b / sum)
+}
+
+fn gather(mut c: u64[], mid: u64[], starts: u64[], wide: u64[], tall: u64[]) {
+    w = wide[0]
+    h = tall[0]
+    d = disc()
+    // Where the blur is wide, the corners of every second pixel say enough.
+    gw = w / 2
+    gh = h / 2
+    grid = array(gw * gh * 4)
+    for j in 0..gh {
+        for i in 0..gw {
+            a = (j * 2 * w + i * 2) * 4
+            b = a + w * 4
+            least = num.min(num.min(fromBits(mid[a + 3]), fromBits(mid[a + 7])), num.min(fromBits(mid[b + 3]), fromBits(mid[b + 7])))
+            if least >= WIDE {
+                radius = (fromBits(mid[a + 3]) + fromBits(mid[a + 7]) + fromBits(mid[b + 3]) + fromBits(mid[b + 7])) * 0.25
+                r = (fromBits(mid[a]) + fromBits(mid[a + 4]) + fromBits(mid[b]) + fromBits(mid[b + 4])) * 0.25
+                g = (fromBits(mid[a + 1]) + fromBits(mid[a + 5]) + fromBits(mid[b + 1]) + fromBits(mid[b + 5])) * 0.25
+                e = (fromBits(mid[a + 2]) + fromBits(mid[a + 6]) + fromBits(mid[b + 2]) + fromBits(mid[b + 6])) * 0.25
+                soften(mut grid, (j * gw + i) * 4, mid, starts, wide, tall, d, f64(i * 2 + 1), f64(j * 2 + 1), radius, r, g, e)
+                grid[(j * gw + i) * 4 + 3] = 1
+            }
+        }
+    }
+    for y in 0..h {
+        // The grid cells around a pixel. It lies a quarter of a cell from the nearest.
+        j0 = 0
+        j1 = 0
+        down = false
+        if y > 0 && (y + 1) / 2 < gh {
+            j0 = (y - 1) / 2
+            j1 = j0 + 1
+            down = true
+        }
+        ky = 0.25
+        if y % 2 == 0 { ky = 0.75 }
+        for x in 0..w {
+            at = (y * w + x) * 4
+            o = 8 + (y * w + x) * 3
+            radius = fromBits(mid[at + 3])
+            done = false
+            if radius >= WIDE && down && x > 0 && (x + 1) / 2 < gw {
+                i0 = (x - 1) / 2
+                kx = 0.25
+                if x % 2 == 0 { kx = 0.75 }
+                a = (j0 * gw + i0) * 4
+                b = (j1 * gw + i0) * 4
+                if grid[a + 3] == 1 && grid[a + 7] == 1 && grid[b + 3] == 1 && grid[b + 7] == 1 {
+                    for k in 0..3 {
+                        over = fromBits(grid[a + k]) * (1.0 - kx) + fromBits(grid[a + 4 + k]) * kx
+                        under = fromBits(grid[b + k]) * (1.0 - kx) + fromBits(grid[b + 4 + k]) * kx
+                        c[o + k] = floatBits(over * (1.0 - ky) + under * ky)
+                    }
+                    done = true
+                }
+            }
+            if !done {
+                if radius >= 0.5 {
+                    soften(mut c, o, mid, starts, wide, tall, d, f64(x) + 0.5, f64(y) + 0.5, radius, fromBits(mid[at]), fromBits(mid[at + 1]), fromBits(mid[at + 2]))
+                } else {
+                    for k in 0..3 { c[o + k] = mid[at + k] }
+                }
+            }
+        }
+    }
+}
+
+fn darken(mut c: u64[], strength: f64) {
+    if !(strength > 0.0) { return }
+    w = f64(c[0])
+    h = f64(c[1])
+    aspect = w / h
+    corner = sqrt(aspect * aspect + 1.0) * 0.5
+    for y in 0..c[1] {
+        qy = (f64(y) + 0.5) / h - 0.5
+        for x in 0..c[0] {
+            qx = ((f64(x) + 0.5) / w - 0.5) * aspect
+            k = clock.smoothstep((sqrt(qx * qx + qy * qy) / corner - 0.30) / 0.78)
+            if k > 0.0 {
+                o = 8 + (y * c[0] + x) * 3
+                keep = 1.0 - strength * k * k
+                for q in 0..3 { c[o + q] = floatBits(fromBits(c[o + q]) * keep) }
+            }
+        }
+    }
+}
