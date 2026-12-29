@@ -1,6 +1,6 @@
 # Velashot architecture
 
-Velashot is a Vela port of the core of [Bloodshot](https://github.com/anomalyco/bloodshot), a code-first film studio. A film is a pure function from a time in nanoseconds to a frame. Films render on the CPU by default. `--gpu` moves path tracing to Metal.
+Velashot is a Vela port of the core of [Bloodshot](https://github.com/anomalyco/bloodshot), a code-first film studio. A film is a pure function from a time in nanoseconds to a frame. Films render on the CPU by default. With `--gpu`, 2D drawing, effects, film looks, simulations and path tracing can use Metal.
 
 ## Vela rules that shape the code
 
@@ -13,11 +13,13 @@ Velashot is a Vela port of the core of [Bloodshot](https://github.com/anomalyco/
 
 ## Shared layouts
 
-**Canvas** `u64[]`. Header of 8 words: 0 pixel width, 1 pixel height, 2 stage width in points (bits), 3 stage height in points (bits), 4–7 zero. Pixels start at word 8, three linear-light Rec.709 doubles (r, g, b) each, row by row from the top left. Values can exceed 1. Pixels per point is `width / stage width`.
+**Canvas** `u64[]`. The 8 header words hold the pixel width and height (0–1), stage width and height in points as bits (2–3), zeros (4–6) and the mark of the stage look or zero (7). Pixels start at word 8, three linear-light Rec.709 doubles (r, g, b) each, row by row from the top left. Values can exceed 1. Pixels per point is `width / stage width`.
 
 **Mesh** `u64[]`. Header of 8 words: 0 vertex count `n`, 1 triangle count `m`, 2 UV offset, 3 colour offset, 4 tangent offset, 5 joint offset, 6 weight offset, 7 bone count. `skin` sets the last three; they are zero in a mesh without a skeleton. Then `3n` position doubles, `3n` unit normal doubles and `3m` vertex indices. Optional sections follow in any order: `2n` UV doubles, `3n` linear colour doubles and `4n` tangent doubles (xyz and a sign). An offset is an absolute word index, and zero means the mesh has no such section. Every reader must accept a mesh without them.
 
 **Plate** `u64[]`. A layer with transparency. The header is the same as a canvas, except that word 4 is 4. Pixels are premultiplied linear-light doubles (r, g, b, a) from word 8. A canvas has 0 in word 4. Words 5 and 6 of a plate give its place, in pixels, in the frame it is a window of.
+
+**Canvases and plates on the GPU.** Use `canvas.make` or `canvas.plate` so that `gpucanvas` can keep the pixels on the GPU between draws. Its buffer has the same layout in 32-bit words. Doubles become floats and the look mark stays on the CPU. The first CPU access brings the pixels back. In a guarded frame, `film` waits for the GPU before releasing the result. If the frame is lost, the worker draws it again on the CPU.
 
 **Path** `u64[]`. Header of 8 words: 0 command count, 1 point count, 2 fill rule (0 nonzero, 1 even-odd), 3–7 zero. Then one word per command (0 move, 1 line, 2 quadratic, 3 cubic, 4 close), followed by x and y doubles for each point in order: one point for a move or line, two for a quadratic, three for a cubic, none for a close.
 
@@ -51,7 +53,7 @@ Velashot is a Vela port of the core of [Bloodshot](https://github.com/anomalyco/
 | `host` | Binary files, directories, `fork`, `wait`, `exit`, `run` (done) |
 | `clock` | `ms(n) -> u64`, `secs(ns) -> f64`, `beatNs(bpm: f64, beat: u64) -> u64`, `beatS(bpm, beat) -> f64`, `ramp(t, start, dur) -> f64`, `flash(t, at, decay) -> f64`, `bezier(x1, y1, x2, y2, u) -> f64`, `frameNs(frame, fps) -> u64`, `frameCount(durationNs, fps) -> u64`, plus the common upstream eases |
 | `color` | `struct Rgb { r g b }` linear, `srgb(r: u64, g: u64, b: u64) -> Rgb`, `encode(linear) -> f64`, `decode(coded) -> f64`, `mix(a, b, u) -> Rgb` with upstream's `mix_color` semantics |
-| `canvas` | `make(width, height, stageW: f64, stageH: f64) -> u64[]`, `fill(mut c, Rgb)`, `accumulate(mut sum, c, weight)`, `erase(mut c)`, `toRgb8(c) -> u8[]` (sRGB, rounded, no dither) |
+| `canvas` | `make(width, height, stageW: f64, stageH: f64) -> u64[]`, `plate(width, height, stageW: f64, stageH: f64) -> u64[]`, `fill(mut c, Rgb)`, `accumulate(mut sum, c, weight)`, `erase(mut c)`, `toRgb8(c) -> u8[]` (sRGB, rounded, no dither) |
 | `draw` | `panel(mut c, x, y, w, h, radius, Rgb, alpha)`, `disc(mut c, x, y, r, Rgb, alpha)` in points with analytic antialiasing, linear-light compositing |
 | `lettering` | `bake(mut store: vector, font, designPt, tracking) -> u64` prepares the ASCII letters of a face once. `write(mut c, book, face, s, Pen, ink)` then draws a line, part of a line or a clipped line with the pixels `font.write` gives. `width(book, face, s, size, count) -> f64` |
 | `font` | `system() -> u8[]`, `open(path) -> u8[]`, `advance(font: u8[], s, sizePt) -> f64`, `write(mut c, font: u8[], s, x, y, sizePt, Rgb, alpha)` where x, y is the top left of the line box as in upstream's `draw_text` |
@@ -94,6 +96,9 @@ Later packages document their functions in `docs/port/`:
 | [commands](docs/port/commands.md) | `commands*`, `worker*`, and the programs in `tools/`. `workercontrol` and `workersteer` steer an open viewer |
 | [farm](docs/port/farm.md) | `farm*`: the frames of a film on several Macs |
 | [oidn](docs/port/oidn.md) | `oidn`: Intel's denoiser, loaded when a film starts |
+| [gpu2d](docs/port/gpu2d.md), [gpupaint](docs/port/gpupaint.md) | `gpucanvas` shares pixels and paints runs of shapes and text, `gpustage` paints gradients, glows and windows, `gpupaint` adds shutter samples and checks for repeated frames, `gpuframe` packs pixels for the movie encoder |
+| [gpueffect](docs/port/gpueffect.md), [gpucloth](docs/port/gpucloth.md), [gpulens](docs/port/gpulens.md) | `gpueffect` handles layers, masks, effects, transitions and shading of folded sheets and cloth. `gpulens` develops and projects lens cards |
+| [gpulook](docs/port/gpulook.md), [gpustamp](docs/port/gpustamp.md) | `gpulook` runs the film looks, `gpustamp` paints built-in stamps and video effects |
 | [gpusolve](docs/port/gpusolve.md) | `gpusolve` runs the steps of a simulation on the GPU, `gpuliquid` does water and honey with it, `gpusurface` their surfaces, `gpuburst` impacts with spray and steam, `gpufire` the air of fires and plumes, `gpuflare` their detail and light, `gpusteam` the light in dense smoke and steam, `gpusprite` particle sprites, and `gpuriver` rivers |
 | [native](docs/port/native.md), [gpuwide](docs/port/gpuwide.md) | `film`, `filmparams`, `host`, `gpu`, `gpuwide`, `encode`, `exr`, `picture`, `preview*`, `capture*`, `videoin*`, `viewer*`, `media*` |
 
