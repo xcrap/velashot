@@ -49,3 +49,1024 @@ fn mix(a: Rgb, b: Rgb, u: f64) -> Rgb {
     k = num.clamp01(u)
     return Rgb(a.r + (b.r - a.r) * k, a.g + (b.g - a.g) * k, a.b + (b.b - a.b) * k)
 }
+
+// ---- core/color/rgb.blood ----
+//
+// Transfer curves are independent of primaries. Decode before changing basis or
+// grading. Every curve is odd, so negative and HDR values survive, and channels
+// that are not finite become zero. Results stop at the largest f32, as upstream.
+
+enum Transfer {
+    Linear,
+    Srgb,
+    Rec709,
+    Gamma22,
+    Gamma24,
+    // ST 2084. Linear 1 is 10,000 nits, so 0.01 is 100 nits.
+    Pq,
+    // The BT.2100 scene curve, not the display one. Linear 1/12 encodes to 0.5.
+    Hlg
+}
+
+const LARGEST = 340282346638528859811704183484516925440.0
+// Unrounded, so the two BT.709 branches meet.
+const REC_ALPHA = 1.099296826809442
+const REC_BETA = 0.018053968510807
+const HLG_A = 0.17883277
+const HLG_B = 0.28466892
+const HLG_C = 0.559910729529562
+const PQ_M1 = 0.1593017578125
+const PQ_M2 = 78.84375
+const PQ_C1 = 0.8359375
+const PQ_C2 = 18.8515625
+const PQ_C3 = 18.6875
+
+fn channel(x: f64) -> f64 {
+    if x >= -LARGEST && x <= LARGEST { return x }
+    if x > LARGEST { return LARGEST }
+    if x < -LARGEST { return -LARGEST }
+    return 0.0
+}
+
+fn clean(c: Rgb) -> Rgb {
+    r = c.r
+    g = c.g
+    b = c.b
+    if !finite(r) { r = 0.0 }
+    if !finite(g) { g = 0.0 }
+    if !finite(b) { b = 0.0 }
+    return Rgb(r, g, b)
+}
+
+fn signOf(y: f64, like: f64) -> f64 {
+    return fromBits((floatBits(y) & 0x7FFFFFFFFFFFFFFF) | (floatBits(like) & 0x8000000000000000))
+}
+
+// Linear light to a signal. PQ black is about 7.3e-7, not zero.
+fn toSignal(t: Transfer, linear: f64) -> f64 {
+    if !finite(linear) { return 0.0 }
+    x = num.min(num.abs(linear), LARGEST)
+    y = x
+    match t {
+        Linear { y = x }
+        Srgb { y = encode(x) }
+        Rec709 {
+            y = 4.5 * x
+            if x >= REC_BETA { y = REC_ALPHA * num.pow(x, 0.45) - (REC_ALPHA - 1.0) }
+        }
+        Gamma22 { y = num.pow(x, 1.0 / 2.2) }
+        Gamma24 { y = num.pow(x, 1.0 / 2.4) }
+        Pq {
+            p = num.pow(x, PQ_M1)
+            y = num.pow((PQ_C1 + PQ_C2 * p) / (1.0 + PQ_C3 * p), PQ_M2)
+        }
+        Hlg {
+            y = sqrt(3.0 * x)
+            if x > 1.0 / 12.0 { y = HLG_A * num.log(12.0 * x - HLG_B) + HLG_C }
+        }
+    }
+    return signOf(y, linear)
+}
+
+// A signal to linear light. PQ codes below black decode to zero.
+fn toLinear(t: Transfer, signal: f64) -> f64 {
+    if !finite(signal) { return 0.0 }
+    x = num.abs(signal)
+    y = x
+    match t {
+        Linear { y = x }
+        Srgb { y = decode(x) }
+        Rec709 {
+            y = x / 4.5
+            if x >= 4.5 * REC_BETA { y = num.pow((x + (REC_ALPHA - 1.0)) / REC_ALPHA, 1.0 / 0.45) }
+        }
+        Gamma22 { y = num.pow(x, 2.2) }
+        Gamma24 { y = num.pow(x, 2.4) }
+        Pq {
+            p = num.pow(x, 1.0 / PQ_M2)
+            d = PQ_C2 - PQ_C3 * p
+            y = LARGEST
+            if d > 0.0 { y = num.pow(num.max(0.0, p - PQ_C1) / d, 1.0 / PQ_M1) }
+        }
+        Hlg {
+            y = x * x / 3.0
+            if x > 0.5 { y = (num.exp((x - HLG_C) / HLG_A) + HLG_B) / 12.0 }
+        }
+    }
+    return signOf(num.min(y, LARGEST), signal)
+}
+
+fn toSignalRgb(t: Transfer, c: Rgb) -> Rgb {
+    return Rgb(toSignal(t, c.r), toSignal(t, c.g), toSignal(t, c.b))
+}
+
+fn toLinearRgb(t: Transfer, c: Rgb) -> Rgb {
+    return Rgb(toLinear(t, c.r), toLinear(t, c.g), toLinear(t, c.b))
+}
+
+// ---- core/color/primaries.blood ----
+//
+// A basis change is a `u64[]` of nine doubles in row order that acts on a column
+// of linear RGB. Build it once, then call `transform` for each pixel. Nothing is
+// clipped to a gamut. The white in XYZ has Y = 1.
+
+enum Primaries { Rec709, Srgb, DisplayP3, Rec2020, AcesAP0, AcesAP1 }
+
+struct Xyz {
+    x: f64
+    y: f64
+    z: f64
+}
+
+struct Chroma {
+    x: f64
+    y: f64
+}
+
+fn row(m: u64[], at: u64, x: f64, y: f64, z: f64) -> f64 {
+    return fromBits(m[at]) * x + fromBits(m[at + 1]) * y + fromBits(m[at + 2]) * z
+}
+
+fn transform(m: u64[], c: Rgb) -> Rgb {
+    p = clean(c)
+    return Rgb(channel(row(m, 0, p.r, p.g, p.b)), channel(row(m, 3, p.r, p.g, p.b)), channel(row(m, 6, p.r, p.g, p.b)))
+}
+
+fn diagonal(x: f64, y: f64, z: f64) -> u64[] {
+    m = array(9)
+    m[0] = floatBits(x)
+    m[4] = floatBits(y)
+    m[8] = floatBits(z)
+    return move m
+}
+
+// a times b: apply b first.
+fn times(a: u64[], b: u64[]) -> u64[] {
+    m = array(9)
+    for i in 0..9 {
+        c = i % 3
+        m[i] = floatBits(row(a, i - c, fromBits(b[c]), fromBits(b[c + 3]), fromBits(b[c + 6])))
+    }
+    return move m
+}
+
+// For matrices known to have an inverse, such as every basis below.
+fn inverse(m: u64[]) -> u64[] {
+    a = array(9)
+    out = array(9)
+    for i in 0..9 {
+        r = i / 3
+        c = i % 3
+        p = fromBits(m[(r + 1) % 3 * 3 + (c + 1) % 3]) * fromBits(m[(r + 2) % 3 * 3 + (c + 2) % 3])
+        q = fromBits(m[(r + 1) % 3 * 3 + (c + 2) % 3]) * fromBits(m[(r + 2) % 3 * 3 + (c + 1) % 3])
+        a[i] = floatBits(p - q)
+    }
+    d = 1.0 / row(m, 0, fromBits(a[0]), fromBits(a[1]), fromBits(a[2]))
+    for i in 0..9 { out[i] = floatBits(fromBits(a[i % 3 * 3 + i / 3]) * d) }
+    return move out
+}
+
+fn whiteXyz(x: f64, y: f64) -> Xyz {
+    return Xyz(x / y, 1.0, (1.0 - x - y) / y)
+}
+
+// D65 for every space except the two of ACES.
+fn whiteOf(p: Primaries) -> Xyz {
+    if p == Primaries.AcesAP0 || p == Primaries.AcesAP1 { return whiteXyz(0.32168, 0.33767) }
+    return whiteXyz(0.3127, 0.3290)
+}
+
+// Unnormalized xyz columns, because the imaginary blue of AP0 has a negative y.
+fn basis(rx: f64, ry: f64, gx: f64, gy: f64, bx: f64, by: f64) -> u64[] {
+    m = array(9)
+    m[0] = floatBits(rx)
+    m[1] = floatBits(gx)
+    m[2] = floatBits(bx)
+    m[3] = floatBits(ry)
+    m[4] = floatBits(gy)
+    m[5] = floatBits(by)
+    m[6] = floatBits(1.0 - rx - ry)
+    m[7] = floatBits(1.0 - gx - gy)
+    m[8] = floatBits(1.0 - bx - by)
+    return move m
+}
+
+fn chromaticities(p: Primaries) -> u64[] {
+    match p {
+        Rec709, Srgb { return basis(0.640, 0.330, 0.300, 0.600, 0.150, 0.060) }
+        DisplayP3 { return basis(0.680, 0.320, 0.265, 0.690, 0.150, 0.060) }
+        Rec2020 { return basis(0.708, 0.292, 0.170, 0.797, 0.131, 0.046) }
+        AcesAP0 { return basis(0.7347, 0.2653, 0.0, 1.0, 0.0001, -0.077) }
+        AcesAP1 { return basis(0.713, 0.293, 0.165, 0.830, 0.128, 0.044) }
+    }
+}
+
+// Linear RGB to XYZ with the white of the space itself.
+fn toXyz(p: Primaries) -> u64[] {
+    m = chromaticities(p)
+    n = inverse(m)
+    w = whiteOf(p)
+    s = diagonal(row(n, 0, w.x, w.y, w.z), row(n, 3, w.x, w.y, w.z), row(n, 6, w.x, w.y, w.z))
+    return times(m, s)
+}
+
+fn fromXyz(p: Primaries) -> u64[] {
+    m = toXyz(p)
+    return inverse(m)
+}
+
+// Linear Bradford adaptation from one white to another.
+fn bradford(a: Xyz, b: Xyz) -> u64[] {
+    if a.x == b.x && a.z == b.z { return diagonal(1.0, 1.0, 1.0) }
+    cones = array(9)
+    cones[0] = floatBits(0.8951)
+    cones[1] = floatBits(0.2664)
+    cones[2] = floatBits(-0.1614)
+    cones[3] = floatBits(-0.7502)
+    cones[4] = floatBits(1.7135)
+    cones[5] = floatBits(0.0367)
+    cones[6] = floatBits(0.0389)
+    cones[7] = floatBits(-0.0685)
+    cones[8] = floatBits(1.0296)
+    x = row(cones, 0, b.x, b.y, b.z) / row(cones, 0, a.x, a.y, a.z)
+    y = row(cones, 3, b.x, b.y, b.z) / row(cones, 3, a.x, a.y, a.z)
+    z = row(cones, 6, b.x, b.y, b.z) / row(cones, 6, a.x, a.y, a.z)
+    back = inverse(cones)
+    scale = diagonal(x, y, z)
+    half = times(scale, cones)
+    return times(back, half)
+}
+
+// Linear RGB of one space to linear RGB of another, with white adaptation.
+fn conversion(source: Primaries, target: Primaries) -> u64[] {
+    if source == target { return diagonal(1.0, 1.0, 1.0) }
+    into = toXyz(source)
+    adapt = bradford(whiteOf(source), whiteOf(target))
+    out = fromXyz(target)
+    half = times(adapt, into)
+    return times(out, half)
+}
+
+const PLANCKIAN_MIN = 1667.0
+const PLANCKIAN_MAX = 25000.0
+
+// The black body locus of Kang et al. (2002) between those temperatures.
+fn planckian(kelvin: f64) -> Chroma {
+    u = 1000.0 / kelvin
+    x = ((-3.0258469 * u + 2.1070379) * u + 0.2226347) * u + 0.240390
+    if kelvin <= 4000.0 { x = ((-0.2661239 * u - 0.2343589) * u + 0.8776956) * u + 0.179910 }
+    y = ((3.0817580 * x - 5.87338670) * x + 3.75112997) * x - 0.37001483
+    if kelvin <= 4000.0 { y = ((-0.9549476 * x - 1.37418593) * x + 2.09137015) * x - 0.16748867 }
+    if kelvin <= 2222.0 { y = ((-1.1063814 * x - 1.34811020) * x + 2.18555832) * x - 0.20219683 }
+    return Chroma(x, y)
+}
+
+// Camera balance on linear Rec.709. 6500 K with no tint is neutral. A higher
+// temperature warms the picture, and tint runs from green (-1) to magenta (1).
+fn whiteBalance(kelvin: f64, tint: f64) -> u64[] {
+    k = 6500.0
+    if finite(kelvin) { k = num.clamp(kelvin, PLANCKIAN_MIN, PLANCKIAN_MAX) }
+    t = 0.0
+    if finite(tint) { t = num.clamp(tint, -1.0, 1.0) }
+    if k == 6500.0 && t == 0.0 { return diagonal(1.0, 1.0, 1.0) }
+    p = planckian(k)
+    rest = planckian(6500.0)
+    // Holding x : z while y moves keeps the blue cone response positive.
+    x = 0.3127 + (p.x - rest.x)
+    y = 0.3290 + (p.y - rest.y)
+    tinted = y + 0.03 * t
+    into = toXyz(Primaries.Rec709)
+    adapt = bradford(whiteXyz(x * (1.0 - tinted) / (1.0 - y), tinted), whiteOf(Primaries.Rec709))
+    out = inverse(into)
+    half = times(adapt, into)
+    return times(out, half)
+}
+
+// ---- core/color/correction.blood ----
+//
+// Corrections on straight linear RGB. The defaults change nothing and nothing
+// is clipped. A setting that is not finite counts as neutral.
+
+fn setting(x: f64, neutral: f64) -> f64 {
+    if finite(x) { return x }
+    return neutral
+}
+
+// Two to the x, exact for whole numbers.
+fn exp2(x: f64) -> f64 {
+    k = num.floor(x)
+    if k < -1022.0 { return 0.0 }
+    if k > 1023.0 { return fromBits(0x7FF0000000000000) }
+    return num.exp((x - k) * 0.6931471805599453) * fromBits(u64(i64(k) + 1023) << 52)
+}
+
+fn cbrt(x: f64) -> f64 {
+    if x == 0.0 { return 0.0 }
+    a = num.abs(x)
+    y = num.pow(a, 0.3333333333333333)
+    return signOf(y - (y - a / (y * y)) / 3.0, x)
+}
+
+// Multiplies light by two to the stops, within 32 stops.
+fn exposure(c: Rgb, stops: f64) -> Rgb {
+    p = clean(c)
+    k = exp2(num.clamp(setting(stops, 0.0), -32.0, 32.0))
+    return Rgb(channel(k * p.r), channel(k * p.g), channel(k * p.b))
+}
+
+// A signed power of 1 / gamma. An invalid gamma is neutral.
+fn gammaPower(x: f64, gamma: f64) -> f64 {
+    if gamma == 1.0 || !(gamma > 0.0) || !finite(gamma) || x == 0.0 { return x }
+    g = num.clamp(gamma, 0.0625, 16.0)
+    return signOf(exp2(num.log2(num.abs(x)) / g), x)
+}
+
+fn wheel(x: f64, lift: f64, gamma: f64, gain: f64) -> f64 {
+    return channel(gammaPower((1.0 - x) * setting(lift, 0.0) + x * setting(gain, 1.0), gamma))
+}
+
+// Shadow and highlight wheels, then a midtone power. Before the gamma, zero lands
+// on the lift and one on the gain. Neutral is 0, 1 and 1.
+fn liftGammaGain(c: Rgb, lift: Rgb, gamma: Rgb, gain: Rgb) -> Rgb {
+    p = clean(c)
+    return Rgb(wheel(p.r, lift.r, gamma.r, gain.r), wheel(p.g, lift.g, gamma.g, gain.g), wheel(p.b, lift.b, gamma.b, gain.b))
+}
+
+// Maps the input range to the output range, with a power between and straight on
+// outside. An empty or reversed input range changes nothing, and a reversed
+// output range gives a negative.
+struct Levels {
+    inBlack: f64
+    inWhite: f64
+    gamma: f64
+    outBlack: f64
+    outWhite: f64
+}
+
+fn levels() -> Levels {
+    return Levels(0.0, 1.0, 1.0, 0.0, 1.0)
+}
+
+fn level(x: f64, l: Levels, scale: f64) -> f64 {
+    black = setting(l.outBlack, 0.0)
+    white = setting(l.outWhite, 1.0)
+    if black == white { return black }
+    return channel(black + (white - black) * gammaPower((x - l.inBlack) * scale, l.gamma))
+}
+
+fn applyLevels(l: Levels, c: Rgb) -> Rgb {
+    p = clean(c)
+    span = l.inWhite - l.inBlack
+    if !(span > 0.0) || !finite(span) { return p }
+    return Rgb(level(p.r, l, 1.0 / span), level(p.g, l, 1.0 / span), level(p.b, l, 1.0 / span))
+}
+
+// Ottosson's 2021 Oklab, from linear Rec.709.
+struct Lab {
+    l: f64
+    a: f64
+    b: f64
+}
+
+fn oklab(c: Rgb) -> Lab {
+    l = cbrt(0.4122214708 * c.r + 0.5363325363 * c.g + 0.0514459929 * c.b)
+    m = cbrt(0.2119034982 * c.r + 0.6806995451 * c.g + 0.1073969566 * c.b)
+    s = cbrt(0.0883024619 * c.r + 0.2817188376 * c.g + 0.6299787005 * c.b)
+    return Lab(0.2104542553 * l + 0.7936177850 * m - 0.0040720468 * s, 1.9779984951 * l - 2.4285922050 * m + 0.4505937099 * s, 0.0259040371 * l + 0.7827717662 * m - 0.8086757660 * s)
+}
+
+fn cubed(x: f64) -> f64 {
+    return x * x * x
+}
+
+fn fromOklab(p: Lab) -> Rgb {
+    x = cubed(p.l + 0.3963377774 * p.a + 0.2158037573 * p.b)
+    y = cubed(p.l - 0.1055613458 * p.a - 0.0638541728 * p.b)
+    z = cubed(p.l - 0.0894841775 * p.a - 1.2914855480 * p.b)
+    return Rgb(channel(4.0767416621 * x - 3.3077115913 * y + 0.2309699292 * z), channel(-1.2684380046 * x + 2.6097574011 * y - 0.3413193965 * z), channel(-0.0041960863 * x - 0.7034186147 * y + 1.7076147010 * z))
+}
+
+// Hue in degrees, a chroma multiplier from 0 to 4, added Oklab lightness from -1
+// to 1, and vibrance from -1 to 1, which acts most on muted colors.
+struct Perceptual {
+    hue: f64
+    saturation: f64
+    lightness: f64
+    vibrance: f64
+}
+
+fn perceptual() -> Perceptual {
+    return Perceptual(0.0, 1.0, 0.0, 0.0)
+}
+
+fn applyPerceptual(p: Perceptual, c: Rgb) -> Rgb {
+    q = clean(c)
+    turns = setting(p.hue, 0.0) / 360.0
+    whole = num.floor(num.abs(turns))
+    angle = signOf(num.abs(turns) - whole, turns) * num.tau()
+    saturation = num.clamp(setting(p.saturation, 1.0), 0.0, 4.0)
+    delta = num.clamp(setting(p.lightness, 0.0), -1.0, 1.0)
+    v = num.clamp(setting(p.vibrance, 0.0), -1.0, 1.0)
+    if angle == 0.0 && saturation == 1.0 && delta == 0.0 && v == 0.0 { return q }
+    if q.r == q.g && q.g == q.b {
+        if delta == 0.0 { return q }
+        gray = channel(cubed(cbrt(q.r) + delta))
+        return Rgb(gray, gray, gray)
+    }
+    lab = oklab(q)
+    l = lab.l + delta
+    scale = saturation
+    if v != 0.0 {
+        // Chroma relative to lightness does not depend on exposure. At 0.4 a
+        // color is already saturated. Neutral colors never gain a hue.
+        limit = 0.16 * l * l
+        chroma = saturation * saturation * (lab.a * lab.a + lab.b * lab.b)
+        if chroma < limit { scale = saturation * (1.0 + v * (1.0 - chroma / limit)) }
+    }
+    if angle == 0.0 {
+        if scale == 1.0 && delta == 0.0 { return q }
+        return fromOklab(Lab(l, scale * lab.a, scale * lab.b))
+    }
+    x = scale * num.cos(angle)
+    y = scale * num.sin(angle)
+    return fromOklab(Lab(l, x * lab.a - y * lab.b, y * lab.a + x * lab.b))
+}
+
+// Relative luminance with the BT.709 weights, as in core/luma.blood.
+fn luma(c: Rgb) -> f64 {
+    return 0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b
+}
+
+// Scales a color to a luminance from 0 to 1 and keeps its hue. Where a channel
+// would pass one, it moves toward gray just enough to stay inside the cube.
+fn isolum(c: Rgb, target: f64) -> Rgb {
+    if !(target > 0.0) { return Rgb(0.0, 0.0, 0.0) }
+    if target >= 1.0 { return Rgb(1.0, 1.0, 1.0) }
+    y = target
+    gray = Rgb(y, y, y)
+    p = clean(c)
+    r = num.max(0.0, p.r)
+    g = num.max(0.0, p.g)
+    b = num.max(0.0, p.b)
+    if r == g && g == b { return gray }
+    own = luma(Rgb(r, g, b))
+    if !(own > 0.0) { return gray }
+    scale = y / own
+    if !finite(scale) { return gray }
+    t = num.min(room(r * scale - y, y), num.min(room(g * scale - y, y), room(b * scale - y, y)))
+    return Rgb(num.clamp01(y + t * (r * scale - y)), num.clamp01(y + t * (g * scale - y)), num.clamp01(y + t * (b * scale - y)))
+}
+
+// How far one channel can move from gray y by d before it leaves [0, 1].
+fn room(d: f64, y: f64) -> f64 {
+    if d > 0.0 { return num.min(1.0, (1.0 - y) / d) }
+    if d < 0.0 { return num.min(1.0, y / (0.0 - d)) }
+    return 1.0
+}
+
+// ---- core/color/curve.blood ----
+//
+// Cubic Hermite curves that keep the shape of their knots (Fritsch and
+// Butland). Points are pairs of x and y doubles. The compiled curve holds x, y
+// and slope for each knot, and runs straight on past both ends.
+
+enum CurveIssue { None, TooFewKnots, NonFinite, Unordered }
+
+struct CurveError {
+    issue: CurveIssue
+    index: u64
+}
+
+// A curve needs two finite knots or more, with x strictly rising.
+fn checkCurve(points: u64[]) -> CurveError {
+    n = points.len / 2
+    if n < 2 || points.len % 2 != 0 { return CurveError(CurveIssue.TooFewKnots, n) }
+    for i in 0..n {
+        x = fromBits(points[2 * i])
+        if !finite(x) || !finite(fromBits(points[2 * i + 1])) { return CurveError(CurveIssue.NonFinite, i) }
+        if i > 0 {
+            if x <= fromBits(points[2 * i - 2]) { return CurveError(CurveIssue.Unordered, i) }
+        }
+    }
+    return CurveError(CurveIssue.None, 0)
+}
+
+fn spacing(p: u64[], i: u64) -> f64 {
+    return fromBits(p[2 * i + 2]) - fromBits(p[2 * i])
+}
+
+fn secant(p: u64[], i: u64) -> f64 {
+    return (fromBits(p[2 * i + 3]) - fromBits(p[2 * i + 1])) / spacing(p, i)
+}
+
+// A one-sided slope at an end, limited so the first piece stays monotone.
+fn endSlope(h: f64, nextH: f64, d: f64, nextD: f64) -> f64 {
+    m = ((2.0 * h + nextH) * d - h * nextD) / (h + nextH)
+    if m * d <= 0.0 { return 0.0 }
+    if num.abs(m) > 3.0 * num.abs(d) { return 3.0 * d }
+    return m
+}
+
+fn knotSlope(p: u64[], i: u64) -> f64 {
+    last = p.len / 2 - 1
+    if last == 1 { return secant(p, 0) }
+    if i == 0 { return endSlope(spacing(p, 0), spacing(p, 1), secant(p, 0), secant(p, 1)) }
+    if i == last { return endSlope(spacing(p, i - 1), spacing(p, i - 2), secant(p, i - 1), secant(p, i - 2)) }
+    before = secant(p, i - 1)
+    after = secant(p, i)
+    // A turn or a flat has a level tangent.
+    if before * after <= 0.0 { return 0.0 }
+    a = 2.0 * spacing(p, i) + spacing(p, i - 1)
+    b = spacing(p, i) + 2.0 * spacing(p, i - 1)
+    return (a + b) / (a / before + b / after)
+}
+
+fn curve(points: u64[]) -> u64[] {
+    e = checkCurve(points)
+    if e.issue != CurveIssue.None { fail("curve knot " + text(e.index) + " is missing, not finite or out of order") }
+    n = points.len / 2
+    nodes = array(3 * n)
+    for i in 0..n {
+        nodes[3 * i] = points[2 * i]
+        nodes[3 * i + 1] = points[2 * i + 1]
+        nodes[3 * i + 2] = floatBits(knotSlope(points, i))
+    }
+    return move nodes
+}
+
+fn straightOn(nodes: u64[], at: u64, x: f64) -> f64 {
+    return channel(fromBits(nodes[at + 1]) + fromBits(nodes[at + 2]) * (x - fromBits(nodes[at])))
+}
+
+fn sampleCurve(nodes: u64[], value: f64) -> f64 {
+    x = value
+    if !finite(value) { x = 0.0 }
+    low = 0
+    high = nodes.len / 3 - 1
+    if x <= fromBits(nodes[0]) { return straightOn(nodes, 0, x) }
+    if x >= fromBits(nodes[3 * high]) { return straightOn(nodes, 3 * high, x) }
+    while low + 1 < high {
+        middle = (low + high) / 2
+        if fromBits(nodes[3 * middle]) <= x { low = middle } else { high = middle }
+    }
+    ax = fromBits(nodes[3 * low])
+    ay = fromBits(nodes[3 * low + 1])
+    by = fromBits(nodes[3 * high + 1])
+    h = fromBits(nodes[3 * high]) - ax
+    t = (x - ax) / h
+    u = 1.0 - t
+    y = u * u * ((1.0 + 2.0 * t) * ay + h * t * fromBits(nodes[3 * low + 2])) + t * t * ((1.0 + 2.0 * u) * by - h * u * fromBits(nodes[3 * high + 2]))
+    return num.clamp(y, num.min(ay, by), num.max(ay, by))
+}
+
+fn applyCurve(nodes: u64[], c: Rgb) -> Rgb {
+    return Rgb(sampleCurve(nodes, c.r), sampleCurve(nodes, c.g), sampleCurve(nodes, c.b))
+}
+
+// ---- core/color/cube.blood ----
+//
+// Adobe .cube lookup tables, 1D or 3D. The text may use LF, CRLF or CR, a byte
+// order mark, and comments that start with #. Inputs clamp to the domain of the
+// file, and outputs may be negative or HDR.
+//
+// A cube is a `u64[]`. Words 0 to 2 hold the size of a side, 1 for a 3D table,
+// and the number of rows. Doubles follow: the domain's minimum at 3, its maximum
+// at 6 and the grid steps per unit at 9. From word 16 come r, g and b for each
+// row, with red changing fastest.
+
+const CUBE_HEADER = 16
+
+enum Interpolation { Trilinear, Tetrahedral }
+
+enum CubeIssue {
+    None,
+    MissingSize,
+    InvalidSize,
+    DuplicateHeader,
+    LateHeader,
+    UnknownHeader,
+    InvalidTitle,
+    ColumnCount,
+    InvalidNumber,
+    InvalidDomain,
+    TooFewRows,
+    TooManyRows
+}
+
+// Lines count from one. A file that ends early reports the first missing line.
+struct CubeError {
+    line: u64
+    issue: CubeIssue
+}
+
+struct Word {
+    start: u64
+    stop: u64
+}
+
+struct Number {
+    value: f64
+    ok: bool
+}
+
+fn blank(c: u64) -> bool {
+    return c == ' ' || (c >= 9 && c <= 13)
+}
+
+// The next run of visible characters, or an empty one at `stop`.
+fn nextWord(s: string, start: u64, stop: u64) -> Word {
+    a = start
+    while a < stop && blank(s[a]) { a = a + 1 }
+    b = a
+    while b < stop && !blank(s[b]) { b = b + 1 }
+    return Word(a, b)
+}
+
+fn findByte(s: string, start: u64, stop: u64, c: u64) -> u64 {
+    at = start
+    while at < stop && s[at] != c { at = at + 1 }
+    return at
+}
+
+fn wordIs(s: string, w: Word, want: string) -> bool {
+    if w.stop - w.start != want.len { return false }
+    for i in 0..want.len {
+        if s[w.start + i] != want[i] { return false }
+    }
+    return true
+}
+
+fn digit(c: u64) -> bool {
+    return c >= '0' && c <= '9'
+}
+
+fn ten(n: u64) -> f64 {
+    p = 1.0
+    for i in 0..n { p = p * 10.0 }
+    return p
+}
+
+// A decimal number that fills [start, stop) and fits an f32. It is correctly
+// rounded up to 15 digits and an exponent of 22, and within 1e-14 of the value
+// beyond that.
+fn number(s: string, start: u64, stop: u64) -> Number {
+    bad = Number(0.0, false)
+    at = start
+    negative = false
+    if at < stop && (s[at] == '-' || s[at] == '+') {
+        negative = s[at] == '-'
+        at = at + 1
+    }
+    mantissa = 0
+    digits = 0
+    power = i64(0)
+    while at < stop && digit(s[at]) {
+        if mantissa < 1000000000000000000 { mantissa = mantissa * 10 + (s[at] - '0') } else { power = power + 1 }
+        digits = digits + 1
+        at = at + 1
+    }
+    if at < stop && s[at] == '.' {
+        at = at + 1
+        while at < stop && digit(s[at]) {
+            if mantissa < 1000000000000000000 {
+                mantissa = mantissa * 10 + (s[at] - '0')
+                power = power - 1
+            }
+            digits = digits + 1
+            at = at + 1
+        }
+    }
+    if digits == 0 { return bad }
+    if at < stop && (s[at] == 'e' || s[at] == 'E') {
+        at = at + 1
+        down = false
+        if at < stop && (s[at] == '-' || s[at] == '+') {
+            down = s[at] == '-'
+            at = at + 1
+        }
+        if at >= stop { return bad }
+        e = i64(0)
+        while at < stop && digit(s[at]) {
+            if e < 100000 { e = e * 10 + i64(s[at] - '0') }
+            at = at + 1
+        }
+        if down { power = power - e } else { power = power + e }
+    }
+    if at != stop { return bad }
+    x = f64(mantissa)
+    if mantissa != 0 && power > 0 {
+        if power > 40 { return bad }
+        x = x * ten(u64(power))
+    }
+    if power < 0 {
+        // Anything this small is below the smallest f32.
+        if power < -70 { x = 0.0 } else { x = x / ten(u64(i64(0) - power)) }
+    }
+    // Halfway to the next f32 after the largest, which rounds to infinity.
+    if x >= 340282356779733661637539395458142568448.0 { return bad }
+    x = num.min(x, LARGEST)
+    if negative { x = 0.0 - x }
+    return Number(x, true)
+}
+
+// A value, or the reason it could not be read, for one row of three numbers.
+struct Triple {
+    r: f64
+    g: f64
+    b: f64
+    issue: CubeIssue
+}
+
+fn triple(s: string, start: u64, stop: u64) -> Triple {
+    a = nextWord(s, start, stop)
+    b = nextWord(s, a.stop, stop)
+    c = nextWord(s, b.stop, stop)
+    d = nextWord(s, c.stop, stop)
+    if c.start == c.stop || d.start != d.stop { return Triple(0.0, 0.0, 0.0, CubeIssue.ColumnCount) }
+    x = number(s, a.start, a.stop)
+    y = number(s, b.start, b.stop)
+    z = number(s, c.start, c.stop)
+    if !x.ok || !y.ok || !z.ok { return Triple(0.0, 0.0, 0.0, CubeIssue.InvalidNumber) }
+    return Triple(x.value, y.value, z.value, CubeIssue.None)
+}
+
+// The side of a table, or zero when it is not usable.
+fn sideOf(s: string, w: Word, solid: bool) -> u64 {
+    if w.start == w.stop { return 0 }
+    n = 0
+    for i in w.start..w.stop {
+        if !digit(s[i]) { return 0 }
+        if n <= 65536 { n = n * 10 + (s[i] - '0') }
+    }
+    if n < 2 || n > 65536 || (solid && n > 256) { return 0 }
+    return n
+}
+
+// The quoted name after TITLE, without its quotes. It may contain a #.
+fn titleSpan(s: string, start: u64, stop: u64) -> Word {
+    a = nextWord(s, start, stop)
+    if a.start == stop { return Word(1, 0) }
+    if s[a.start] != '"' { return Word(1, 0) }
+    end = findByte(s, a.start + 1, stop, '"')
+    if end == stop { return Word(1, 0) }
+    rest = nextWord(s, end + 1, stop)
+    if rest.start < stop {
+        if s[rest.start] != '#' { return Word(1, 0) }
+    }
+    return Word(a.start + 1, end)
+}
+
+fn storeRgb(mut out: vector, at: u64, t: Triple) {
+    out[at] = floatBits(t.r)
+    out[at + 1] = floatBits(t.g)
+    out[at + 2] = floatBits(t.b)
+}
+
+fn letter(c: u64) -> bool {
+    return ((c | 32) >= 'a') && ((c | 32) <= 'z')
+}
+
+fn lowerIs(s: string, w: Word, want: string) -> bool {
+    if w.stop - w.start != want.len { return false }
+    for i in 0..want.len {
+        if (s[w.start + i] | 32) != want[i] { return false }
+    }
+    return true
+}
+
+// Parses a table into `out`, which must be empty. A `maxSide` above zero accepts
+// only 3D tables up to that side.
+fn readCube(s: string, maxSide: u64, mut out: vector) -> CubeError {
+    for i in 0..CUBE_HEADER { push(mut out, 0) }
+    storeRgb(mut out, 6, Triple(1.0, 1.0, 1.0, CubeIssue.None))
+    line = 1
+    at = 0
+    if s.len >= 3 {
+        if s[0] == 239 && s[1] == 187 && s[2] == 191 { at = 3 }
+    }
+    titled = false
+    minimum = false
+    maximum = false
+    domainLine = 1
+    rows = 0
+    got = 0
+    while at < s.len {
+        start = at
+        while at < s.len && s[at] != 10 && s[at] != 13 { at = at + 1 }
+        end = at
+        if at < s.len && s[at] == 13 { at = at + 1 }
+        if at < s.len && s[at] == 10 { at = at + 1 }
+        first = nextWord(s, start, end)
+        kind = 0
+        if first.start < first.stop {
+            c = s[first.start]
+            kind = 1
+            if c == '#' {
+                kind = 0
+            } else if letter(c) && !lowerIs(s, first, "nan") && !lowerIs(s, first, "inf") && !lowerIs(s, first, "infinity") {
+                kind = 2
+            }
+        }
+        comment = findByte(s, first.start, end, '#')
+        if kind == 1 {
+            if out[0] == 0 { return CubeError(line, CubeIssue.MissingSize) }
+            if got >= rows { return CubeError(line, CubeIssue.TooManyRows) }
+            t = triple(s, first.start, comment)
+            if t.issue != CubeIssue.None { return CubeError(line, t.issue) }
+            push(mut out, floatBits(t.r))
+            push(mut out, floatBits(t.g))
+            push(mut out, floatBits(t.b))
+            got = got + 1
+        }
+        if kind == 2 {
+            flat = wordIs(s, first, "LUT_1D_SIZE")
+            solid = wordIs(s, first, "LUT_3D_SIZE")
+            title = wordIs(s, first, "TITLE")
+            low = wordIs(s, first, "DOMAIN_MIN")
+            high = wordIs(s, first, "DOMAIN_MAX")
+            if !flat && !solid && !title && !low && !high { return CubeError(line, CubeIssue.UnknownHeader) }
+            if got != 0 { return CubeError(line, CubeIssue.LateHeader) }
+            if (title && titled) || (low && minimum) || (high && maximum) || ((flat || solid) && out[0] != 0) {
+                return CubeError(line, CubeIssue.DuplicateHeader)
+            }
+            if title {
+                span = titleSpan(s, first.stop, end)
+                if span.start > span.stop { return CubeError(line, CubeIssue.InvalidTitle) }
+                titled = true
+            }
+            if flat || solid {
+                value = nextWord(s, first.stop, comment)
+                extra = nextWord(s, value.stop, comment)
+                side = sideOf(s, value, solid)
+                if side == 0 || extra.start != extra.stop || (maxSide > 0 && (flat || side > maxSide)) {
+                    return CubeError(line, CubeIssue.InvalidSize)
+                }
+                rows = side
+                out[0] = side
+                if solid {
+                    rows = side * side * side
+                    out[1] = 1
+                }
+                out[2] = rows
+            }
+            if low || high {
+                domainLine = line
+                t = triple(s, first.stop, comment)
+                if t.issue != CubeIssue.None { return CubeError(line, t.issue) }
+                if low {
+                    storeRgb(mut out, 3, t)
+                    minimum = true
+                } else {
+                    storeRgb(mut out, 6, t)
+                    maximum = true
+                }
+            }
+        }
+        line = line + 1
+    }
+    if out[0] == 0 { return CubeError(line, CubeIssue.MissingSize) }
+    for i in 0..3 {
+        span = fromBits(out[6 + i]) - fromBits(out[3 + i])
+        if !(span > 0.0) { return CubeError(domainLine, CubeIssue.InvalidDomain) }
+        out[9 + i] = floatBits(f64(out[0] - 1) / span)
+    }
+    if got != rows { return CubeError(line, CubeIssue.TooFewRows) }
+    return CubeError(0, CubeIssue.None)
+}
+
+fn cubeIssue(issue: CubeIssue) -> string {
+    match issue {
+        None { return "no problem" }
+        MissingSize { return "no table size" }
+        InvalidSize { return "a table size that is not allowed" }
+        DuplicateHeader { return "a repeated header" }
+        LateHeader { return "a header after the first row" }
+        UnknownHeader { return "an unknown header" }
+        InvalidTitle { return "a title without quotes" }
+        ColumnCount { return "a row without three numbers" }
+        InvalidNumber { return "a number that cannot be read" }
+        InvalidDomain { return "an empty domain" }
+        TooFewRows { return "too few rows" }
+        TooManyRows { return "too many rows" }
+    }
+}
+
+// The first problem in a table, or None. Lines count from one.
+fn checkCube(source: string) -> CubeError {
+    out = vector()
+    return readCube(source, 0, mut out)
+}
+
+fn cube(source: string) -> u64[] {
+    out = vector()
+    e = readCube(source, 0, mut out)
+    if e.issue != CubeIssue.None { fail("cube line " + text(e.line) + ": " + cubeIssue(e.issue)) }
+    data = array(out.len)
+    for i in 0..data.len { data[i] = out[i] }
+    return move data
+}
+
+// The title in a table's text, or "".
+fn cubeTitle(source: string) -> string {
+    at = 0
+    while at < source.len {
+        end = at
+        while end < source.len && source[end] != 10 && source[end] != 13 { end = end + 1 }
+        w = nextWord(source, at, end)
+        if wordIs(source, w, "TITLE") {
+            t = titleSpan(source, w.stop, end)
+            if t.start > t.stop { return "" }
+            r = slice(source, t.start, t.stop)
+            if r.ok { return r.value }
+            return ""
+        }
+        at = end + 1
+    }
+    return ""
+}
+
+// A position along one axis: the lower grid index and the fraction above it.
+struct Step {
+    i: u64
+    t: f64
+}
+
+fn gridStep(lut: u64[], axis: u64, x: f64) -> Step {
+    low = fromBits(lut[3 + axis])
+    if !(x > low) { return Step(0, 0.0) }
+    last = lut[0] - 2
+    if x >= fromBits(lut[6 + axis]) { return Step(last, 1.0) }
+    p = (x - low) * fromBits(lut[9 + axis])
+    i = u64(p)
+    if i > last { i = last }
+    t = p - f64(i)
+    if t > 1.0 { t = 1.0 }
+    return Step(i, t)
+}
+
+fn lerpAt(lut: u64[], a: u64, b: u64, t: f64) -> f64 {
+    return (1.0 - t) * fromBits(lut[a]) + t * fromBits(lut[b])
+}
+
+// The eight corners around word `at`, for one channel.
+fn trilinear(lut: u64[], at: u64, dy: u64, dz: u64, r: f64, g: f64, b: f64) -> f64 {
+    low = (1.0 - g) * lerpAt(lut, at, at + 3, r) + g * lerpAt(lut, at + dy, at + dy + 3, r)
+    high = (1.0 - g) * lerpAt(lut, at + dz, at + dz + 3, r) + g * lerpAt(lut, at + dy + dz, at + dy + dz + 3, r)
+    return (1.0 - b) * low + b * high
+}
+
+fn sampleCube(lut: u64[], c: Rgb, mode: Interpolation) -> Rgb {
+    r = gridStep(lut, 0, c.r)
+    g = gridStep(lut, 1, c.g)
+    b = gridStep(lut, 2, c.b)
+    if lut[1] == 0 {
+        x = CUBE_HEADER + 3 * r.i
+        y = CUBE_HEADER + 3 * g.i + 1
+        z = CUBE_HEADER + 3 * b.i + 2
+        return Rgb(lerpAt(lut, x, x + 3, r.t), lerpAt(lut, y, y + 3, g.t), lerpAt(lut, z, z + 3, b.t))
+    }
+    dy = 3 * lut[0]
+    dz = dy * lut[0]
+    at = CUBE_HEADER + 3 * r.i + dy * g.i + dz * b.i
+    if mode == Interpolation.Trilinear {
+        return Rgb(trilinear(lut, at, dy, dz, r.t, g.t, b.t), trilinear(lut, at + 1, dy, dz, r.t, g.t, b.t), trilinear(lut, at + 2, dy, dz, r.t, g.t, b.t))
+    }
+    // Walk from the near corner to the far one along the axes in falling order
+    // of their fractions. The four weights always add up to one.
+    one = 3
+    two = 3 + dy
+    high = r.t
+    middle = g.t
+    low = b.t
+    if r.t >= g.t {
+        if b.t > g.t {
+            middle = b.t
+            low = g.t
+            two = 3 + dz
+            if b.t > r.t {
+                high = b.t
+                middle = r.t
+                one = dz
+            }
+        }
+    } else {
+        one = dy
+        high = g.t
+        middle = r.t
+        if b.t > r.t {
+            middle = b.t
+            low = r.t
+            two = dy + dz
+            if b.t > g.t {
+                high = b.t
+                middle = g.t
+                one = dz
+            }
+        }
+    }
+    far = 3 + dy + dz
+    u = 1.0 - high
+    v = high - middle
+    w = middle - low
+    return Rgb(u * fromBits(lut[at]) + v * fromBits(lut[at + one]) + w * fromBits(lut[at + two]) + low * fromBits(lut[at + far]), u * fromBits(lut[at + 1]) + v * fromBits(lut[at + one + 1]) + w * fromBits(lut[at + two + 1]) + low * fromBits(lut[at + far + 1]), u * fromBits(lut[at + 2]) + v * fromBits(lut[at + one + 2]) + w * fromBits(lut[at + two + 2]) + low * fromBits(lut[at + far + 2]))
+}
