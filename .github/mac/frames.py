@@ -12,6 +12,14 @@ PLAIN = ("f165", "f270", "f420", "f630", "f955", "f1355", "f1650", "f2045", "f22
 SIZES = {name + ".png": (960, 540) for name in PLAIN}
 SIZES.update({"relay.png": (1920, 1080), "cup.png": (640, 360), "rd41.png": (960, 540)})
 STILLS = (("write_it_plain", 165), ("write_it_plain", 630), ("release_day", 41), ("copper_relay", 92))
+# A single worker sees both adjacent frames and jumps. The desktop sits still,
+# changes code, adds a terminal, opens a dialog and fades into the chart.
+SEQUENCES = {
+    "release_day": (40, 41, 74, 101, 103, 111, 130, 240, 318, 330),
+    "write_it_plain": (164, 165),
+    "copper_relay": (89, 90),
+}
+HD = ("--size", "1920x1080", "--samples", "8", "--jobs", "1")
 
 
 def run(root, *args, env=None):
@@ -51,12 +59,12 @@ def png(path, size):
     data = path.read_bytes()
     header = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR" + struct.pack(">II", *size) + b"\x08\x02"
     if not data.startswith(header) or not data.endswith(b"\0\0\0\0IEND\xaeB\x60\x82"):
-        raise SystemExit(f"Invalid or wrong-sized CPU frame {path}")
+        raise SystemExit(f"Invalid or wrong-sized RGB frame {path}")
     return data
 
 
 def rgb(path):
-    # film.store writes P6 with the same RGB bytes as PNG, so CI needs no decoder.
+    # film.store writes P6 with the same RGB bytes as PNG.
     data = path.read_bytes()
     header = b"P6\n1920 1080\n255\n"
     if not data.startswith(header) or len(data) != len(header) + 1920 * 1080 * 3:
@@ -67,12 +75,17 @@ def rgb(path):
 def compare_gpu(root, temp, film, frame):
     stem = f"{film}-f{frame}"
     a, b = temp / (stem + "-cpu.ppm"), temp / (stem + "-gpu.ppm")
-    flags = ("--at", f"f{frame}", "--size", "1920x1080", "--samples", "8", "--jobs", "1")
+    flags = ("--at", f"f{frame}", *HD)
     # Keep the paired reference CPU-only. Each GPU still gets its own process,
     # so film.noteGpu can flag zero dispatches or fallback for this frame alone.
     run(root, f"./.build/{film}", "--still", a, *flags, env=dict(os.environ, VELASHOT_NO_GPU="1"))
     run(root, f"./.build/{film}", "--still", b, "--gpu", *flags)
-    cpu_pixels, gpu_pixels = rgb(a), rgb(b)
+    compare_pixels(stem, rgb(a), rgb(b))
+
+
+def compare_pixels(stem, cpu_pixels, gpu_pixels):
+    if len(cpu_pixels) != 1920 * 1080 * 3 or len(gpu_pixels) != len(cpu_pixels):
+        raise RuntimeError(f"Invalid or wrong-sized RGB frame {stem}")
     peak = total = changed = over = worst = 0
     for i, (x, y) in enumerate(zip(cpu_pixels, gpu_pixels)):
         if x != y:
@@ -87,8 +100,37 @@ def compare_gpu(root, temp, film, frame):
     if peak > 1 or total * 50 >= count:
         pixel, channel = divmod(worst, 3)
         row, col = divmod(pixel, 1920)
-        raise RuntimeError(f"GPU frame outside tolerance at x={col} y={row} {'RGB'[channel]}, "
+        raise RuntimeError(f"GPU frame outside tolerance for {stem} at x={col} y={row} {'RGB'[channel]}, "
                            f"CPU={cpu_pixels[worst]} GPU={gpu_pixels[worst]}")
+    return peak
+
+
+def png_pixels(path):
+    png(path, (1920, 1080))
+    return sp.check_output(["ffmpeg", "-nostdin", "-v", "error", "-xerror", "-i", path,
+                            "-frames:v", "1", "-pix_fmt", "rgb24", "-f", "rawvideo", "-"])
+
+
+def compare_sequences(root, temp):
+    folder = temp / "sequences"
+    folder.mkdir()
+    count = peak = 0
+    for film, frames in SEQUENCES.items():
+        names = [f"f{frame}" for frame in frames]
+        flags = ("--at", ",".join(names), *HD)
+        cpu_dir, gpu_dir = folder / (film + "-cpu"), folder / (film + "-gpu")
+        # --stills gives all the frames to the same worker with --jobs 1.
+        # Its GPU warning check runs on exit, after the last frame.
+        run(root, f"./.build/{film}", "--stills", cpu_dir, *flags, env=dict(os.environ, VELASHOT_NO_GPU="1"))
+        run(root, f"./.build/{film}", "--stills", gpu_dir, "--gpu", *flags)
+        for directory in (cpu_dir, gpu_dir):
+            if {p.stem for p in directory.glob("*.png")} != set(names):
+                raise RuntimeError(f"Missing or unexpected frames in {directory}")
+        for name in names:
+            a, b = png_pixels(cpu_dir / (name + ".png")), png_pixels(gpu_dir / (name + ".png"))
+            peak = max(peak, compare_pixels(f"sequence-{film}-{name}", a, b))
+            count += 1
+    print(f"All {count} 1080p sequence frames passed. Max channel difference {peak}.", flush=True)
 
 
 def main():
@@ -127,6 +169,8 @@ def main():
             print(f"All {passed} 2D GPU frames passed.")
         else:
             print(f"{passed} of {len(STILLS)} 2D GPU frames passed.")
+        if not failures:
+            compare_sequences(root, temp)
     else:
         print("CPU only. No GPU frames were tested.")
     if failures:

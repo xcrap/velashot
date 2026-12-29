@@ -4,7 +4,7 @@
 #   sh tools/check.sh base             Draw 14 frames of the films as `main` draws them. Once, first
 #   sh tools/check.sh NAME [TEST...]   Tests, shaders and the same frames of what is staged. All
 #                                      tests, or only those named. A new NAME for each run
-# Full runs also compare four 2D CPU/GPU pairs at 1080p and qualify the build for timing.
+# Full runs also compare 2D stills and sequences at 1080p and qualify the build for timing.
 #
 # It deletes nothing. A run needs about 10 GB and 5 to 15 minutes, `base` one minute.
 # The suite needs ffmpeg and ffprobe. A complete run records the tested Git tree.
@@ -238,10 +238,11 @@ if [ "$#" -eq 0 ]; then
 from pathlib import Path
 import sys
 sys.path.insert(0, ".github/mac")
-from frames import STILLS, compare_gpu
+from frames import STILLS, compare_gpu, compare_sequences
 for film, frame in STILLS:
     compare_gpu(Path.cwd(), Path(sys.argv[1]), film, frame)
 print("All four 1080p GPU comparisons passed.")
+compare_sequences(Path.cwd(), Path(sys.argv[1]))
 PY
 fi
 cd "$R"

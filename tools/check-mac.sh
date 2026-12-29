@@ -99,6 +99,7 @@ if [ "${VELASHOT_RESUME:-0}" = 1 ] && [ -f "$clean/.build/resumed-tree" ]; then 
     [ "$(git rev-parse 'main^{commit}')" = "$main" ] || stop "The candidate or baseline changed."
 
 cp "$root/.build/check/logs_$name/"*.ppm "$report/"
+cp -R "$root/.build/check/logs_$name/sequences" "$report/"
 if [ "${1:-}" != --check-only ]; then
     python3 -B tools/bench2d.py --out "$report"
 fi

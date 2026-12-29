@@ -76,9 +76,14 @@ def summary(lines, code):
             fields["cpu"] = "12 CPU frames identical to main, 2 ray-traced frames passed"
         elif line == "All four 1080p GPU comparisons passed.":
             fields["hd"] = "4 full HD GPU comparisons passed"
+        elif m := re.fullmatch(r"All ([1-9][0-9]{0,2}) 1080p sequence frames passed\. Max channel difference ([01])\.", line):
+            fields["series"] = f"{m[1]} full HD sequence frames passed, max channel difference {m[2]}"
         elif m := re.fullmatch(r"([a-z0-9_.-]+)  max ([0-9]{1,3})  mean ([0-9]{1,3}\.[0-9]{8})  "
                                r"([0-9]{1,7})/(6220800|921600) channels changed(?:, ([0-9]{1,7}) over 1)?", line):
             name, peak, mean, changed, size, over = m.groups()
+            if m := re.fullmatch(r"sequence-([a-z_]+)-f([0-9]{1,4})", name):
+                if m[1] in FILMS and (int(peak) > 1 or float(mean) >= 0.02):
+                    fields["mismatch"] = f"Sequence mismatch in {m[1]} f{m[2]}, max {peak}, mean {mean}"
             if name in FRAMES and int(size) == (921600 if name == "gpu_fur.png" else 6220800):
                 if 0 <= float(mean) <= int(peak) <= 255 and int(over or 0) <= int(changed) <= int(size):
                     frames[name] = f"{changed}/{size} changed, max {peak}, mean {mean}"
