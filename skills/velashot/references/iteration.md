@@ -12,7 +12,7 @@ The shorter the way from a change to a picture, the better the film.
 | How does a part move? | `./velashot run copper_relay --render target/p.mp4 --preset previs` | seconds |
 | Everything at once | `./velashot run copper_relay --preview` | live |
 
-In the preview window, drag to scrub, and press `i` for the panel that lists all keys. An agent can use a window without seeing one: `./velashot view --headless` and `./velashot viewer`, see the [guide](../../../docs/guide/films.md#steer-the-window-from-a-script).
+In the preview window, drag to scrub, and press `i` for the panel that lists all keys. A 3D picture at rest gets finer step by step, and any change stops it. An agent can use a window without seeing one: `./velashot view --headless` and `./velashot viewer`, see the [guide](../../../docs/guide/films.md#steer-the-window-from-a-script).
 
 ## Turn values without editing
 
@@ -47,6 +47,24 @@ cp skills/velashot/examples/card.vel .
 ```
 
 Three versions with a clear difference teach more than ten with a small one. Change one value at a time.
+
+## Change one object
+
+A session keeps the film open and can trace only a part of the picture again. Save this as `target/edits.jsonl`:
+
+```jsonl
+{"cmd":"render","at":"f60","out":"target/before.png"}
+{"cmd":"set","name":"glaze","value":0.5}
+{"cmd":"render","at":"f60","out":"target/after.png","object":0}
+{"cmd":"render","at":"f60","out":"target/corner.png","rect":[400,150,160,120]}
+{"cmd":"quit"}
+```
+
+```sh
+./velashot run celadon --session --size 960x540 --spp 64 --gpu < target/edits.jsonl
+```
+
+`object` takes a number that `--pick` prints: `instance_id` in a film that draws with `tracewide`, and `material_id` in a plain one such as `celadon`. The first picture and another time are always traced whole, and `fallback_reason` says why. `stale_reasons` says what may be old outside the part, such as light that the object throws on the floor. Render the whole picture before you judge it.
 
 ## Look closer
 

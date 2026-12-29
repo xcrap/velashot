@@ -19,10 +19,10 @@ Most liquid in films needs no solver. Take the cheapest thing that shows what yo
 
 ```sh
 cp skills/velashot/examples/pour.vel .
-./velashot run pour --stills target/pour --at f0,f12,f30,f59 --size 480x270 --spp 24
+./velashot run pour --stills target/pour --at f0,f12,f30,f59 --size 480x270 --spp 24 --gpu
 ```
 
-[pour.vel](../examples/pour.vel) drops a ball of water into a pool, in slow motion. The first run simulates 60 frames and takes some minutes. With `--gpu` the solver runs on the GPU, which took about half as long here. The single drops then fall a little differently. The meshes stay in `target/water`, so that later runs only draw.
+[pour.vel](../examples/pour.vel) drops a ball of water into a pool, in slow motion. The first run simulates 60 frames. With `--gpu` that took 8 seconds here, and some minutes without. The single drops fall a little differently on the GPU. The meshes stay in `target/water`, so that later runs only draw.
 
 The steps, in this order:
 
@@ -47,7 +47,7 @@ Honey, blood, olive oil, milk and others are presets in `fluid.Liquid`. `liquid.
 
 ## Usual mistakes
 
-- **Fine water that goes wild.** In a box of 64 cells on each side, falling water can gain speed out of nothing after about 0.7 seconds. This is a known fault of the solver. `o[liquid.band] = floatBits(0.0)`, as in step 2, avoids it.
+- **Fine water that goes wild.** With 64 or more cells on a side and a band of particles, a splash can gain speed out of nothing. **Set `o[liquid.calm] = 1`** for such a box. The solver prints a line when it is missing. `pour` does not need it, with 28 cells and no band.
 - Water in the air above the pool looks like jelly: the cells are too large for it. Take a smaller box, not only more cells.
 - The film simulates again at every start: `fluidcache.has` is asked for another recipe or folder than the one that `save` used.
 - Clear water in front of an even background is invisible.

@@ -7,7 +7,7 @@
 ./velashot run copper_relay --lint
 ```
 
-`verify` paints every frame at a small size and measures the mix. `--lint` also reads the text and boxes of films that use a stage. Status 0 means that nothing was found. The first bad frame is the interesting one. The others often follow from it.
+`verify` paints every frame at a small size and measures the mix. 3D gets 4 samples a pixel there, and two seconds of `still_life` still took 3 minutes with 2 jobs. `./velashot run NAME --lint --no-pixels` checks only the rules, in seconds. `--lint` also reads the text and boxes of films that use a stage. Status 0 means that nothing was found. The first bad frame is the interesting one. The others often follow from it.
 
 | Message is about | Look at |
 | --- | --- |

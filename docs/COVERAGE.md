@@ -1,8 +1,8 @@
 # What of Bloodshot is here, and what is not
 
-Checked on 29 December 2026 at commit 863f75d, against Bloodshot c3226e3. Work that was finished up to commit 57e6115, and what goes in with this change, is taken out of the list of missing parts and named [at the end](#finished-since). The totals are those of 863f75d. The reports in `docs/port/` say how each part was ported. This file says what a user of Bloodshot will not find.
+Checked on 29 December 2026 at commit 863f75d, against Bloodshot c3226e3. Work that was finished up to commit 76981b7 is taken out of the list of missing parts and named [at the end](#finished-since). The totals are those of 863f75d. The reports in `docs/port/` say how each part was ported. This file says what a user of Bloodshot will not find.
 
-**In short:** the engine is here. I took 67 files from the rows marked done, and found a counterpart for every public function in them. What is missing lies around the engine: most simulations on the GPU, renders of a part of the picture, and stopping a frame in work.
+**In short:** the engine is here. I took 67 files from the rows marked done, and found a counterpart for every public function in them. What is missing lies around the engine: some simulations on the GPU, the pages of `performance` for a browser, and an installer.
 
 ## How this was checked
 
@@ -53,10 +53,8 @@ Everything here could work on this Mac. "Work" is a guess: small changes one pac
 
 | What | State | Why | What a user notices | Work |
 | --- | --- | --- | --- | --- |
-| `verify` and `--lint` on a 3D film | partial | Both path trace every frame at 480 by 270 to look for broken and popping pixels. Upstream checks the numbers of the 3D scene and paints nothing | One frame of the example `still_life` took 20 seconds with 2 jobs, and the film has 120. With `--gpu --spp 8` all of them took 95 seconds | small |
-| Part of a picture in a session or viewer: `rect`, `object` | partial | `tracecontrol.rect` and `.object` trace only that part. Sessions and the viewer do not call them yet, and answer that they cannot | Trying a material on one object costs a full frame | medium |
-| Stopping a frame in work, and light that builds up sample by sample | partial | `tracecontrol.steps` shows 1, 2, 4 and more samples and ends with the normal picture, and a waiting command stops a painting. Workers and the preview do not use it yet: the preview gets finer in three steps | With a slow scene on the CPU, a change waits until the frame is done | medium |
-| Simulations on the GPU: surfaces of liquids, impacts, sand, snow, particles, fire and smoke | replaced | These solvers run on the CPU. Only the liquid solver uses the GPU with `--gpu`, see [gpusolve.md](port/gpusolve.md) | Same kind of result, longer waits for large explosions | large |
+| `verify` and `--lint` on a 3D film | replaced | They paint every frame at 480 by 270 with 4 samples to look for broken and popping pixels. Upstream checks the numbers of the 3D scene and paints nothing. `--lint --no-pixels` and the check before a render do the same here | `verify` finds more, but takes longer: 3 minutes with 2 jobs for the 120 frames of the example `still_life` | small |
+| Simulations on the GPU: sand, snow, mud, particles, fire and smoke | replaced | These solvers run on the CPU. Liquids, their surfaces and impacts use the GPU with `--gpu`, see [gpusolve.md](port/gpusolve.md) | Same kind of result, longer waits for large fires and explosions | large |
 | `performance --viewer`, `performance verify`, the page of `performance studio` | missing | They need Three.js, esbuild and gltf-validator. Node and Bun are here, those three packages are not, and somebody has to agree to download them | A captured performance cannot be looked at in the browser. The commands refuse and say why | medium |
 | `scene3d_plume_lint` warnings | left out | They warn about upstream's other GPU backends | None | |
 | Live takes in projects: `live_take`, `take_player` | partial | Upstream's list of producers is empty, so nobody can use it there either | None | |
@@ -180,7 +178,10 @@ Six more rows were wrong, in look, bodies, mesh, vector2d, audio and edit. They 
 | The farm for macOS 13, with Intel's denoiser and layers | `farm*` | d3bc115 |
 | The check before a render, with "pre-render verify failed" and `--no-verify` | `film`, `tools/lint.vel` | 57e6115 |
 | Water, honey and other liquids solved on the GPU | `gpuliquid`, `gpusolve` | 1941ce1 |
+| Surfaces of liquids and impacts on the GPU, and `liquid.calm` for fine water | `gpusurface`, `gpuburst`, `liquid` | a9e28b2 |
+| `rect` and `object` in a session | `film`, `commandssession`, `tracecontrol` | abfacf8 |
+| Stopping a picture in work, and light that builds up in the preview and in `--view-worker` | `preview`, `worker`, `tracecontrol` | abfacf8 |
 | Render layers of any film with `--aov-dir` and `--aov`, or `BLOODSHOT_AOV_DIR` and `BLOODSHOT_AOV` | `tracecontrol`, `tracelayers`, `tracelayerswide`, `filmswitch` | d9eb1a9 |
 | Render switches: `BLOODSHOT_BOUNCES`, `ADAPTIVE_ERROR`, `FILTER_GLOSSY`, `LIGHT_TREE`, `DENOISE`, and the time of each stage with `GPU_INFO` | `tracecontrol`, `filmswitch` | d9eb1a9 |
 | No holes in bent layers. The test cases inside upstream's source files, and tests with damaged files | `docs/port/tests-host.md`, `docs/port/tests-sim.md` | f1f72a5 |
-| The guides, and the skill for agents with 18 references and 17 films | [docs/guide](guide/README.md), [skills/velashot](../skills/velashot/SKILL.md) | with this change |
+| The guides, and the skill for agents with 18 references and 17 films | [docs/guide](guide/README.md), [skills/velashot](../skills/velashot/SKILL.md) | f821bc5 |
