@@ -1,0 +1,705 @@
+// Sheet metal that crumples and stays crumpled. Ports Bloodshot's
+// src/sim/deform/cage.blood and mesh.blood.
+//
+// A cage is a lattice around an object, in the object's own space. Impacts push
+// its nodes past their yield point, fold them and harden them. Every mesh of
+// the object, outside and inside, moves through the same lattice, so an inner
+// layer never comes through an outer one.
+import mesh
+import meshops
+import num
+import rigid
+import rigidbase
+import rigidmath
+import texture
+import vec
+
+// The cage is one vector. Its header: node counts, node total, corners and the
+// settings, all but the counts and the seed as doubles.
+const NX = 0
+const NY = 1
+const NZ = 2
+const NODES = 3
+const LOW = 4
+const HIGH = 7
+const HARDENING = 10
+const MOST_CRUSH = 11
+const MOST_BUCKLE = 12
+const SEED = 13
+const FRAMES = 14
+const HEAD = 16
+
+// The nature of each node: stiffness, yield impulse, mass and buckle ratio.
+const NATURE = 4
+
+// A state is a time and STATE words per node: shift, strain, crease, scrape,
+// dirt and the direction of the crush.
+const STRAIN = 3
+const CREASE = 4
+const SCRAPE = 5
+const DIRT = 6
+const CRUSH = 7
+const STATE = 10
+
+// Damage per vertex: strain, crease, scrape and dirt from 0 to 1.
+const DAMAGE = 4
+
+const LOW32 = 0xFFFFFFFF
+
+fn real(v: vector, i: u64) -> f64 {
+    return fromBits(v[i])
+}
+
+fn at(v: vector, i: u64) -> vec.V3 {
+    return vec.V3(fromBits(v[i]), fromBits(v[i + 1]), fromBits(v[i + 2]))
+}
+
+fn put(mut v: vector, i: u64, p: vec.V3) {
+    v[i] = floatBits(p.x)
+    v[i + 1] = floatBits(p.y)
+    v[i + 2] = floatBits(p.z)
+}
+
+fn size(n: u64, most: u64) -> u64 {
+    return rigidmath.greater(rigidmath.lesser(n, most), 2)
+}
+
+// Build an undamaged cage of nx by ny by nz nodes, such as 10 by 6 by 16. The
+// yield is in N s, and a higher stiffness gives less crush.
+fn cage(mut c: vector, low: vec.V3, high: vec.V3, nx: u64, ny: u64, nz: u64, yields: f64, stiffness: f64) {
+    clear(mut c)
+    for i in 0..HEAD { push(mut c, 0) }
+    c[NX] = size(nx, 48)
+    c[NY] = size(ny, 48)
+    c[NZ] = size(nz, 64)
+    n = c[NX] * c[NY] * c[NZ]
+    c[NODES] = n
+    put(mut c, LOW, low)
+    put(mut c, HIGH, high)
+    c[HARDENING] = floatBits(1.4)
+    c[MOST_CRUSH] = floatBits(0.65)
+    c[MOST_BUCKLE] = floatBits(0.20)
+    c[SEED] = 1337
+    for i in 0..n {
+        push(mut c, floatBits(num.max(stiffness, 0.05)))
+        push(mut c, floatBits(num.max(yields, 1.0)))
+        push(mut c, floatBits(1.0))
+        push(mut c, floatBits(0.45))
+    }
+    for i in 0..1 + n * STATE { push(mut c, 0) }
+}
+
+// Set how fast metal hardens, the largest shift, the largest fold and the seed.
+fn tune(mut c: vector, hardening: f64, mostCrush: f64, mostBuckle: f64, seed: u64) {
+    c[HARDENING] = floatBits(hardening)
+    c[MOST_CRUSH] = floatBits(mostCrush)
+    c[MOST_BUCKLE] = floatBits(mostBuckle)
+    c[SEED] = seed & LOW32
+}
+
+fn rest(c: vector, i: u64) -> vec.V3 {
+    nx = c[NX]
+    ny = c[NY]
+    low = at(c, LOW)
+    span = vec.sub(at(c, HIGH), low)
+    return vec.V3(low.x + span.x * (f64(i % nx) / f64(nx - 1)), low.y + span.y * (f64(i / nx % ny) / f64(ny - 1)), low.z + span.z * (f64(i / nx / ny) / f64(c[NZ] - 1)))
+}
+
+// Give the nodes inside a box their own nature: a soft hood or a stiff cabin.
+fn zone(mut c: vector, low: vec.V3, high: vec.V3, stiffness: f64, yields: f64, mass: f64, buckle: f64) {
+    for i in 0..c[NODES] {
+        p = rest(c, i)
+        if p.x >= low.x && p.x <= high.x && p.y >= low.y && p.y <= high.y && p.z >= low.z && p.z <= high.z {
+            k = HEAD + i * NATURE
+            c[k] = floatBits(num.max(stiffness, 0.05))
+            c[k + 1] = floatBits(num.max(yields, 1.0))
+            c[k + 2] = floatBits(num.max(mass, 0.05))
+            c[k + 3] = floatBits(num.max(buckle, 0.0))
+        }
+    }
+}
+
+// The offset of the live state.
+fn live(c: vector) -> u64 {
+    return HEAD + c[NODES] * NATURE
+}
+
+fn stateSize(c: vector) -> u64 {
+    return 1 + c[NODES] * STATE
+}
+
+// -1 to 1 with sharp turns and a period of 1.
+fn zigzag(u: f64) -> f64 {
+    return 1.0 - 4.0 * num.abs(u - num.floor(u) - 0.5)
+}
+
+// Keep neighbors along an axis a small distance apart.
+fn spread(mut c: vector, i: u64, stride: u64, axis: u64, step: f64) {
+    a = live(c) + 1 + i * STATE + axis
+    b = a + stride * STATE
+    da = fromBits(c[a])
+    db = fromBits(c[b])
+    gap = step + db - da
+    least = step * 0.18
+    if gap >= least { return }
+    wa = 1.0 / fromBits(c[HEAD + i * NATURE])
+    wb = 1.0 / fromBits(c[HEAD + (i + stride) * NATURE])
+    c[a] = floatBits(da - (least - gap) * (wa / (wa + wb)))
+    c[b] = floatBits(db + (least - gap) * (wb / (wa + wb)))
+}
+
+fn untangle(mut c: vector) {
+    nx = c[NX]
+    ny = c[NY]
+    nz = c[NZ]
+    span = vec.sub(at(c, HIGH), at(c, LOW))
+    dx = num.max(span.x / f64(nx - 1), 1.0e-4)
+    dy = num.max(span.y / f64(ny - 1), 1.0e-4)
+    dz = num.max(span.z / f64(nz - 1), 1.0e-4)
+    for pass in 0..3 {
+        // From the roof down, so that a roof pushes the lining below it.
+        for iz in 0..nz {
+            for ix in 0..nx {
+                for k in 0..ny - 1 { spread(mut c, (iz * ny + ny - 2 - k) * nx + ix, nx, 1, dy) }
+            }
+        }
+        for row in 0..nz * ny {
+            for ix in 0..nx - 1 { spread(mut c, row * nx + ix, 1, 0, dx) }
+        }
+        for column in 0..nx * ny {
+            for iz in 0..nz - 1 { spread(mut c, column + iz * nx * ny, nx * ny, 2, dz) }
+        }
+    }
+}
+
+fn scrapeOf(surface: rigidbase.Surface, slip: f64, impulse: f64) -> f64 {
+    if rigidbase.isAbrasive(surface) && slip > 0.4 {
+        base = 0.75
+        if surface == rigidbase.Surface.Asphalt || surface == rigidbase.Surface.Concrete { base = 1.0 }
+        return num.clamp(base * (slip / 12.0) * (impulse / 350.0), 0.0, 1.0)
+    }
+    if surface == rigidbase.Surface.Sand && slip > 3.0 { return num.clamp(0.08 * (slip / 15.0) * (impulse / 600.0), 0.0, 0.15) }
+    return 0.0
+}
+
+fn dirtOf(surface: rigidbase.Surface, slip: f64, impulse: f64) -> f64 {
+    if surface == rigidbase.Surface.Sand { return num.clamp(impulse / 280.0 * (0.45 + 0.12 * slip), 0.0, 1.0) }
+    if surface == rigidbase.Surface.Dirt { return num.clamp(impulse / 320.0 * (0.40 + 0.10 * slip), 0.0, 1.0) }
+    if surface == rigidbase.Surface.Gravel { return num.clamp(impulse / 500.0 * (0.20 + 0.06 * slip), 0.0, 0.6) }
+    return 0.0
+}
+
+// Raise a value and tell whether it moved.
+fn raise(mut c: vector, i: u64, by: f64) -> bool {
+    old = fromBits(c[i])
+    new = num.clamp(old + by, 0.0, 1.0)
+    if new <= old + 1.0e-5 { return false }
+    c[i] = floatBits(new)
+    return true
+}
+
+// The way a node folds when it is pushed along dir: outward and a little up.
+fn foldWay(p: vec.V3, center: vec.V3, dir: vec.V3, lift: f64) -> vec.V3 {
+    out = vec.sub(p, center)
+    out = rigidmath.along(out, dir, -vec.dot(out, dir))
+    up = rigidmath.along(rigidmath.up(), dir, -dir.y)
+    return rigidmath.unitOr(rigidmath.along(out, up, lift), rigidmath.tangent(dir))
+}
+
+// Hit the cage at a point in the object's space. `dir` points into the body,
+// the impulse is in N s and the slip in m/s. Returns whether anything changed.
+fn impact(mut c: vector, point: vec.V3, dir: vec.V3, impulse: f64, radius: f64, slip: f64, surface: rigidbase.Surface) -> bool {
+    if !(impulse > 0.0) || !rigidmath.finite(impulse) || !rigidmath.finiteV(point) || !rigidmath.finiteV(dir) { return false }
+    r = num.max(radius, 0.05)
+    outer = r * 1.45
+    d = rigidmath.unitOr(dir, vec.V3(0.0, -1.0, 0.0))
+    center = vec.mul(vec.add(at(c, LOW), at(c, HIGH)), 0.5)
+    most = num.max(real(c, MOST_CRUSH), 0.01)
+    fold = num.clamp(real(c, MOST_BUCKLE), 0.0, most)
+    phase = rigidmath.unit32(c[SEED] ^ 0x2c1b3c6d)
+    scrape = scrapeOf(surface, slip, impulse)
+    dirt = dirtOf(surface, slip, impulse)
+    changed = false
+    peak = 0.0
+    for i in 0..c[NODES] {
+        p = rest(c, i)
+        rel = vec.sub(p, point)
+        dist = vec.length(rel)
+        if dist < r {
+            u = 1.0 - dist / r
+            w = u * u * (1.5 - 0.5 * u)
+            s = live(c) + 1 + i * STATE
+            k = HEAD + i * NATURE
+            if scrape > 0.0 {
+                if raise(mut c, s + SCRAPE, scrape * w) { changed = true }
+            }
+            if dirt > 0.0 {
+                if raise(mut c, s + DIRT, dirt * w) { changed = true }
+            }
+            strain = fromBits(c[s + STRAIN])
+            shove = impulse * w / fromBits(c[k + 2])
+            limit = fromBits(c[k + 1]) * (1.0 + real(c, HARDENING) * strain)
+            shift = at(c, s)
+            delta = 0.0
+            if shove > limit { delta = num.min((shove - limit) / fromBits(c[k]) * 0.00014, num.max(most - vec.length(shift), 0.0)) }
+            if delta > 1.0e-5 {
+                way = foldWay(p, center, d, 0.65)
+                wave = zigzag(vec.dot(rel, d) * 2.6 + phase)
+                out = num.max(vec.dot(shift, way), 0.0)
+                b = num.min(delta * fromBits(c[k + 3]) * (0.55 + 0.45 * wave), num.max(fold - out, 0.0))
+                put(mut c, s, rigidmath.capped(rigidmath.along(rigidmath.along(shift, d, delta), way, b), most))
+                more = delta / num.max(most * 0.55, 0.05)
+                c[s + STRAIN] = floatBits(num.clamp(strain + more, 0.0, 1.0))
+                c[s + CREASE] = floatBits(num.clamp(fromBits(c[s + CREASE]) + more * (0.4 + 0.6 * num.abs(wave)), 0.0, 1.0))
+                put(mut c, s + CRUSH, rigidmath.unitOr(rigidmath.along(vec.mul(at(c, s + CRUSH), strain), d, more), d))
+                peak = num.max(peak, delta)
+                changed = true
+            }
+        }
+    }
+    if peak <= 1.0e-4 { return changed }
+    // A sharp ridge around the dent.
+    for i in 0..c[NODES] {
+        p = rest(c, i)
+        dist = vec.length(vec.sub(p, point))
+        if dist >= r * 0.55 && dist < outer {
+            ring = num.max(1.0 - num.abs((dist - r * 0.55) / (outer - r * 0.55) - 0.45) / 0.55, 0.0)
+            way = foldWay(p, center, d, 0.55)
+            s = live(c) + 1 + i * STATE
+            k = HEAD + i * NATURE
+            shift = at(c, s)
+            out = num.max(vec.dot(shift, way), 0.0)
+            b = num.min(peak * fromBits(c[k + 3]) * 0.35 * ring / fromBits(c[k]), num.max(fold - out, 0.0))
+            if b > 1.0e-5 {
+                put(mut c, s, rigidmath.capped(rigidmath.along(shift, way, b), most))
+                c[s + CREASE] = floatBits(num.clamp(fromBits(c[s + CREASE]) + ring * 0.45 * (peak / most), 0.0, 1.0))
+            }
+        }
+    }
+    untangle(mut c)
+    return changed
+}
+
+// History ------------------------------------------------------------------
+
+fn frameAt(c: vector, i: u64) -> u64 {
+    return live(c) + (1 + i) * stateSize(c)
+}
+
+// Remember the live state at time t.
+fn record(mut c: vector, t: f64) {
+    from = live(c)
+    push(mut c, floatBits(t))
+    for i in 1..stateSize(c) { push(mut c, c[from + i]) }
+    c[FRAMES] = c[FRAMES] + 1
+}
+
+// Replay the contacts of a body from a rigid world and its baked track. The
+// shape holds until just before each hit.
+fn addContacts(mut c: vector, body: u64, track: u64[], w: vector, radius: f64) {
+    if c[FRAMES] == 0 { record(mut c, fromBits(track[3])) }
+    n = stateSize(c)
+    before = vector(n)
+    for i in 0..rigid.contacts(w) {
+        e = rigid.contact(w, i)
+        if w[e + 1] == body || w[e + 2] == body {
+            t = rigidbase.real(w, e)
+            q = rigid.trackRotation(track, body, t)
+            point = rigidmath.unrotate(q, vec.sub(rigidbase.at(w, e + 3), rigid.trackPosition(track, body, t)))
+            // The normal points from b to a.
+            normal = rigidbase.at(w, e + 6)
+            if w[e + 1] != body { normal = rigidmath.neg(normal) }
+            clear(mut before)
+            for k in 0..n { push(mut before, c[live(c) + k]) }
+            if impact(mut c, point, rigidmath.unrotate(q, normal), rigidbase.real(w, e + 9), radius, rigidbase.real(w, e + 14), rigidbase.Surface(w[e + 15])) {
+                last = frameAt(c, c[FRAMES] - 1)
+                since = t - fromBits(c[last])
+                if since < 0.008 {
+                    for k in 1..n { c[last + k] = c[live(c) + k] }
+                    c[last] = floatBits(t)
+                } else {
+                    if since > 0.024 {
+                        push(mut c, floatBits(t - 0.016))
+                        for k in 1..n { push(mut c, before[k]) }
+                        c[FRAMES] = c[FRAMES] + 1
+                    }
+                    record(mut c, t)
+                }
+            }
+        }
+    }
+}
+
+fn stateFrom(c: vector, from: u64) -> u64[] {
+    s = array(stateSize(c))
+    for i in 0..s.len { s[i] = c[from + i] }
+    return move s
+}
+
+// The state at time t. Metal gives way fast and settles slowly.
+fn sample(c: vector, t: f64) -> u64[] {
+    n = c[FRAMES]
+    if n == 0 { return stateFrom(c, live(c)) }
+    if t <= fromBits(c[frameAt(c, 0)]) { return stateFrom(c, frameAt(c, 0)) }
+    if t >= fromBits(c[frameAt(c, n - 1)]) { return stateFrom(c, frameAt(c, n - 1)) }
+    k = 0
+    while t > fromBits(c[frameAt(c, k + 1)]) { k = k + 1 }
+    a = frameAt(c, k)
+    b = frameAt(c, k + 1)
+    span = fromBits(c[b]) - fromBits(c[a])
+    u = 0.0
+    if span > 1.0e-6 { u = 1.0 - num.clamp((t - fromBits(c[a])) / span, 0.0, 1.0) }
+    u = 1.0 - u * u * u
+    s = array(stateSize(c))
+    s[0] = floatBits(t)
+    for i in 1..s.len {
+        x = fromBits(c[a + i])
+        s[i] = floatBits(x + (fromBits(c[b + i]) - x) * u)
+    }
+    for i in 0..c[NODES] {
+        j = 1 + i * STATE + CRUSH
+        vec.store(mut s, j, rigidmath.unitOr(vec.load(s, j), at(c, b + j)))
+    }
+    return move s
+}
+
+// Meshes -------------------------------------------------------------------
+
+// Read a state at a point of the undamaged object: the words of STATE. The
+// point moves to p plus the first three, which also carries lights and handles.
+fn samplePoint(c: vector, s: u64[], p: vec.V3, mut out: u64[]) {
+    for i in 0..STATE { out[i] = 0 }
+    if s.len < stateSize(c) { return }
+    nx = c[NX]
+    ny = c[NY]
+    low = at(c, LOW)
+    high = at(c, HIGH)
+    ux = num.clamp((p.x - low.x) / num.max(high.x - low.x, 1.0e-4), 0.0, 1.0) * f64(nx - 1)
+    uy = num.clamp((p.y - low.y) / num.max(high.y - low.y, 1.0e-4), 0.0, 1.0) * f64(ny - 1)
+    uz = num.clamp((p.z - low.z) / num.max(high.z - low.z, 1.0e-4), 0.0, 1.0) * f64(c[NZ] - 1)
+    x0 = rigidmath.lesser(u64(ux), nx - 2)
+    y0 = rigidmath.lesser(u64(uy), ny - 2)
+    z0 = rigidmath.lesser(u64(uz), c[NZ] - 2)
+    fx = ux - f64(x0)
+    fy = uy - f64(y0)
+    fz = uz - f64(z0)
+    for k in 0..8 {
+        w = 1.0 - fx
+        if k & 1 == 1 { w = fx }
+        if k & 2 == 0 { w = w * (1.0 - fy) } else { w = w * fy }
+        if k & 4 == 0 { w = w * (1.0 - fz) } else { w = w * fz }
+        if w > 0.0 {
+            i = 1 + (((z0 + k / 4) * ny + y0 + k / 2 % 2) * nx + x0 + k % 2) * STATE
+            for j in 0..STATE { out[j] = floatBits(fromBits(out[j]) + fromBits(s[i + j]) * w) }
+        }
+    }
+    for j in STRAIN..CRUSH { out[j] = floatBits(num.clamp(fromBits(out[j]), 0.0, 1.0)) }
+}
+
+// How `bend` folds a mesh, all doubles but the last two switches.
+// The height of the sharp folds in metres at full strain, and folds per metre.
+const FOLD = 0
+const FOLD_RATE = 1
+// The gap at open edges in metres.
+const FLARE = 2
+const CREASE_ANGLE = 3
+// Longer, stamped creases: height, creases per metre and sharpness 0.5 to 8.
+const RIDGE = 4
+const RIDGE_RATE = 5
+const RIDGE_POWER = 6
+// Split vertices along sharp edges.
+const SPLIT = 7
+// Fold by place and not by normal, so nested layers stay in order.
+const SHARED = 8
+
+fn options() -> u64[] {
+    o = array(9)
+    o[FOLD] = floatBits(0.024)
+    o[FOLD_RATE] = floatBits(6.5)
+    o[CREASE_ANGLE] = floatBits(32.0)
+    o[RIDGE_RATE] = floatBits(4.0)
+    o[RIDGE_POWER] = floatBits(2.5)
+    o[SHARED] = 1
+    return move o
+}
+
+// A saw with a steep side, -1 to 1.
+fn saw(u: f64) -> f64 {
+    f = u - num.floor(u)
+    if f < 0.32 { return 2.0 * (f / 0.32) - 1.0 }
+    return 2.0 * ((1.0 - f) / 0.68) - 1.0
+}
+
+struct Fold {
+    height: f64
+    ridge: f64
+}
+
+// The place of a point on the sheet: x along the crush and y across it.
+fn onSheet(p: vec.V3, crush: vec.V3, n: vec.V3) -> vec.V3 {
+    q = rigidmath.along(p, n, -vec.dot(p, n))
+    t = rigidmath.tangent(n)
+    x = rigidmath.unitOr(rigidmath.along(crush, n, -vec.dot(crush, n)), t)
+    y = rigidmath.unitOr(vec.cross(n, x), vec.cross(n, t))
+    return vec.V3(vec.dot(q, x), vec.dot(q, y), 0.0)
+}
+
+fn sheetFold(p: vec.V3, crush: vec.V3, n: vec.V3, rate: f64, seed: u64) -> Fold {
+    q = onSheet(p, crush, n)
+    a = rigidmath.unit32(seed ^ 0x13579bdf)
+    b = rigidmath.unit32(seed ^ 0x2468ace0)
+    c = rigidmath.unit32(seed ^ 0xdeadbeef)
+    w0 = saw(q.x * rate + 0.18 * zigzag(q.y * rate * 0.35 + b) + a)
+    w1 = saw((q.x * 0.78 + q.y * 0.62) * rate * 1.9 + b)
+    w2 = zigzag((q.x * 0.45 - q.y * 0.89) * rate * 3.7 + c)
+    sharp = num.clamp(0.65 * num.abs(w0) + 0.35 * num.abs(w1), 0.0, 1.0)
+    return Fold(0.62 * w0 + 0.26 * w1 + 0.12 * w2, sharp * sharp)
+}
+
+fn latticeHash(x: i64, y: i64, seed: u64) -> f64 {
+    h = (u64(x) * 0x27d4eb2d ^ u64(y) * 0x165667b1 ^ seed * 0x9e3779b9) & LOW32
+    h = (h ^ h >> 15) * 0x85ebca6b & LOW32
+    h = (h ^ h >> 13) * 0xc2b2ae35 & LOW32
+    h = h ^ h >> 16
+    return (f64(h & 0xFFFFFF) + 0.5) / 16777216.0
+}
+
+fn smooth(t: f64) -> f64 {
+    return t * t * t * (t * (t * 6.0 - 15.0) + 10.0)
+}
+
+fn valueNoise(x: f64, y: f64, seed: u64) -> f64 {
+    ix = i64(num.floor(x))
+    iy = i64(num.floor(y))
+    u = smooth(x - num.floor(x))
+    a = num.mix(latticeHash(ix, iy, seed), latticeHash(ix + 1, iy, seed), u)
+    b = num.mix(latticeHash(ix, iy + 1, seed), latticeHash(ix + 1, iy + 1, seed), u)
+    return num.mix(a, b, smooth(y - num.floor(y)))
+}
+
+fn pointed(x: f64, power: f64) -> f64 {
+    return num.pow(num.clamp(1.0 - num.abs(x), 0.0, 1.0), power)
+}
+
+fn limited(x: f64, low: f64, high: f64, other: f64) -> f64 {
+    if rigidmath.finite(x) { return num.clamp(x, low, high) }
+    return other
+}
+
+// Diamond creases of thin stamped steel: broad pans and sharp crests.
+fn stamped(o: u64[], p: vec.V3, crush: vec.V3, n: vec.V3, seed: u64) -> Fold {
+    q = onSheet(p, crush, n)
+    rate = limited(fromBits(o[RIDGE_RATE]), 0.05, 128.0, 4.0)
+    power = limited(fromBits(o[RIDGE_POWER]), 0.5, 8.0, 2.5)
+    u = q.x * rate
+    v = q.y * rate
+    a = rigidmath.unit32(seed ^ 0x517cc1b7)
+    b = rigidmath.unit32(seed ^ 0x9e3779b9)
+    c = rigidmath.unit32(seed ^ 0x6d2b79f5)
+    wu = (valueNoise(u * 0.55 + a * 7.0, v * 0.55, seed ^ 0x11112222) - 0.5) * 0.75
+    wv = (valueNoise(u * 0.55, v * 0.55 + b * 7.0, seed ^ 0x33334444) - 0.5) * 0.75
+    p0 = pointed(num.sin(num.pi() * (u + wu + a)), power)
+    p1 = pointed(num.sin(num.pi() * ((0.82 * u + 0.57 * v) * 1.15 + wv + b)), power)
+    p2 = pointed(num.sin(num.pi() * ((0.82 * u - 0.57 * v) * 1.15 - wv + c)), power)
+    p3 = pointed(2.0 * valueNoise(u * 1.65 + wu, v * 1.65 + wv, seed ^ 0x7f4a7c15) - 1.0, power)
+    ridge = num.clamp(0.48 * p0 + 0.22 * num.max(p1, p2) + 0.12 * (p1 * p2) + 0.18 * p3, 0.0, 1.0)
+    return Fold(num.clamp((ridge - 0.35) / 0.65, -1.0, 1.0), ridge)
+}
+
+// Mark the vertices on edges that only one triangle uses.
+fn openEdges(m: u64[]) -> u64[] {
+    n = m[0]
+    count = wordMap()
+    open = array(n)
+    for pass in 0..2 {
+        for t in 0..m[1] {
+            for k in 0..3 {
+                a = mesh.corner(m, t, k)
+                b = mesh.corner(m, t, (k + 1) % 3)
+                key = rigidmath.lesser(a, b) << 32 | rigidmath.greater(a, b)
+                if pass == 0 {
+                    count[key] = count[key] + 1
+                } else if count[key] == 1 {
+                    open[a] = 1
+                    open[b] = 1
+                }
+            }
+        }
+    }
+    return move open
+}
+
+// The face of the cage's box that a point belongs to.
+fn boxSide(rel: vec.V3, half: vec.V3) -> vec.V3 {
+    x = rel.x / half.x
+    y = rel.y / half.y
+    z = rel.z / half.z
+    if num.abs(y) >= num.abs(x) && num.abs(y) >= num.abs(z) {
+        if y >= 0.0 { return rigidmath.up() }
+        return vec.V3(0.0, -1.0, 0.0)
+    }
+    if num.abs(x) >= num.abs(z) {
+        if x >= 0.0 { return vec.V3(1.0, 0.0, 0.0) }
+        return vec.V3(-1.0, 0.0, 0.0)
+    }
+    if z >= 0.0 { return vec.V3(0.0, 0.0, 1.0) }
+    return vec.V3(0.0, 0.0, -1.0)
+}
+
+// Carry a mesh through a state. `damage` gets DAMAGE doubles per vertex.
+fn bend(c: vector, s: u64[], original: u64[], o: u64[], mut damage: vector) -> u64[] {
+    clear(mut damage)
+    m = array(original.len)
+    for i in 0..m.len { m[i] = original[i] }
+    n = m[0]
+    if n == 0 || s.len < stateSize(c) {
+        for i in 0..n * DAMAGE { push(mut damage, 0) }
+        return move m
+    }
+    center = vec.mul(vec.add(at(c, LOW), at(c, HIGH)), 0.5)
+    half = vec.mul(vec.sub(at(c, HIGH), at(c, LOW)), 0.5)
+    half = vec.V3(num.max(half.x, 1.0e-3), num.max(half.y, 1.0e-3), num.max(half.z, 1.0e-3))
+    fold = fromBits(o[FOLD])
+    ridge = fromBits(o[RIDGE])
+    flare = fromBits(o[FLARE])
+    folds = fold > 1.0e-6 && rigidmath.finite(fold)
+    ridges = ridge > 1.0e-6 && rigidmath.finite(ridge)
+    flares = flare > 1.0e-5
+    open = openEdges(m)
+    q = array(STATE)
+    f = array(STATE)
+    moved = false
+    for i in 0..n {
+        p = mesh.position(m, i)
+        samplePoint(c, s, p, mut q)
+        out = vec.add(p, vec.load(q, 0))
+        strain = fromBits(q[STRAIN])
+        crease = fromBits(q[CREASE])
+        if vec.dot(vec.load(q, 0), vec.load(q, 0)) > 0.0 { moved = true }
+        if strain > 1.0e-4 && (folds || ridges || flares) {
+            side = boxSide(vec.sub(p, center), half)
+            way = side
+            if o[SHARED] == 0 { way = rigidmath.unitOr(mesh.normalAt(m, i), side) }
+            // Nested layers share the strain of the outer face.
+            from = p
+            if o[SHARED] != 0 {
+                if side.x != 0.0 { from = vec.V3(center.x + side.x * half.x, p.y, p.z) }
+                if side.y != 0.0 { from = vec.V3(p.x, center.y + side.y * half.y, p.z) }
+                if side.z != 0.0 { from = vec.V3(p.x, p.y, center.z + side.z * half.z) }
+            }
+            samplePoint(c, s, from, mut f)
+            amount = fromBits(f[STRAIN])
+            crush = vec.load(f, CRUSH)
+            if folds {
+                h = sheetFold(p, crush, way, fromBits(o[FOLD_RATE]), c[SEED])
+                out = rigidmath.along(out, way, h.height * fold * amount)
+                crease = num.clamp(num.max(crease, h.ridge * strain), 0.0, 1.0)
+                moved = true
+            }
+            if ridges {
+                h = stamped(o, p, crush, way, c[SEED])
+                out = rigidmath.along(out, way, h.height * ridge * amount)
+                crest = num.clamp(h.ridge * num.min(1.0, strain * 1.4), 0.0, 1.0)
+                crease = num.clamp(num.max(crease * (0.4 + 0.6 * h.ridge), crest), 0.0, 1.0)
+                moved = true
+            }
+            if flares && open[i] != 0 {
+                out = rigidmath.along(out, way, flare * strain * (0.5 + 0.5 * crease))
+                moved = true
+            }
+        }
+        mesh.setPosition(mut m, i, out)
+        push(mut damage, floatBits(strain))
+        push(mut damage, floatBits(crease))
+        push(mut damage, q[SCRAPE])
+        push(mut damage, q[DIRT])
+    }
+    if o[SPLIT] != 0 { return splitCreases(m, fromBits(o[CREASE_ANGLE]), mut damage) }
+    if moved { mesh.smoothNormals(mut m) }
+    return move m
+}
+
+// Split hard edges and give each new vertex the damage of its old one.
+fn splitCreases(m: u64[], angle: f64, mut damage: vector) -> u64[] {
+    out = meshops.creased(m, angle)
+    old = vector(damage.len)
+    for x in damage { push(mut old, x) }
+    clear(mut damage)
+    for i in 0..out[0] * DAMAGE { push(mut damage, 0) }
+    for t in 0..rigidmath.lesser(m[1], out[1]) {
+        for k in 0..3 {
+            a = mesh.corner(m, t, k) * DAMAGE
+            b = mesh.corner(out, t, k) * DAMAGE
+            for j in 0..DAMAGE { damage[b + j] = old[a + j] }
+        }
+    }
+    return move out
+}
+
+// Paint the damage into the mesh's UV space as a Texture of four channels:
+// strain, crease, scrape and dirt. V runs up, and one pixel of margin is added
+// around every island.
+fn mask(m: u64[], damage: vector, width: u64, height: u64) -> u64[] {
+    out = texture.make(width, height, 4)
+    if width == 0 || height == 0 || m[2] == 0 || damage.len != m[0] * DAMAGE { return move out }
+    covered = array(width * height)
+    for t in 0..m[1] {
+        a = mesh.corner(m, t, 0)
+        b = mesh.corner(m, t, 1)
+        c = mesh.corner(m, t, 2)
+        ua = mesh.uvAt(m, a)
+        ub = mesh.uvAt(m, b)
+        uc = mesh.uvAt(m, c)
+        x0 = ua.u * f64(width)
+        y0 = (1.0 - ua.v) * f64(height)
+        x1 = ub.u * f64(width)
+        y1 = (1.0 - ub.v) * f64(height)
+        x2 = uc.u * f64(width)
+        y2 = (1.0 - uc.v) * f64(height)
+        area = (x1 - x0) * (y2 - y0) - (y1 - y0) * (x2 - x0)
+        if num.abs(area) >= 1.0e-6 {
+            left = u64(num.floor(num.min(x0, num.min(x1, x2))))
+            top = u64(num.floor(num.min(y0, num.min(y1, y2))))
+            right = i64(num.min(num.ceil(num.max(x0, num.max(x1, x2))), f64(width - 1))) + 1
+            bottom = i64(num.min(num.ceil(num.max(y0, num.max(y1, y2))), f64(height - 1))) + 1
+            for py in top..u64(num.max(f64(bottom), 0.0)) {
+                cy = f64(py) + 0.5
+                for px in left..u64(num.max(f64(right), 0.0)) {
+                    cx = f64(px) + 0.5
+                    k0 = ((x1 - cx) * (y2 - cy) - (y1 - cy) * (x2 - cx)) / area
+                    k1 = ((x2 - cx) * (y0 - cy) - (y2 - cy) * (x0 - cx)) / area
+                    k2 = 1.0 - k0 - k1
+                    if k0 >= -0.001 && k1 >= -0.001 && k2 >= -0.001 {
+                        i = py * width + px
+                        covered[i] = 1
+                        for j in 0..DAMAGE { out[8 + i * 4 + j] = floatBits(num.clamp(k0 * fromBits(damage[a * DAMAGE + j]) + k1 * fromBits(damage[b * DAMAGE + j]) + k2 * fromBits(damage[c * DAMAGE + j]), 0.0, 1.0)) }
+                    }
+                }
+            }
+        }
+    }
+    for y in 0..height {
+        for x in 0..width {
+            i = y * width + x
+            if covered[i] == 0 {
+                near = vector(4)
+                if x > 0 && covered[rigidmath.greater(i, 1) - 1] != 0 { push(mut near, i - 1) }
+                if x + 1 < width {
+                    if covered[i + 1] != 0 { push(mut near, i + 1) }
+                }
+                if y > 0 {
+                    if covered[i - width] != 0 { push(mut near, i - width) }
+                }
+                if y + 1 < height {
+                    if covered[i + width] != 0 { push(mut near, i + width) }
+                }
+                for j in 0..4 {
+                    sum = 0.0
+                    for k in near { sum = sum + fromBits(out[8 + k * 4 + j]) }
+                    if near.len > 0 { out[8 + i * 4 + j] = floatBits(sum / f64(near.len)) }
+                }
+            }
+        }
+    }
+    return move out
+}

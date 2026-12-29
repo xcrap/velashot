@@ -1,0 +1,631 @@
+// Pieces that fly, bounce and settle in a box, and recorded flights. Ports
+// Bloodshot's src/sim/fracture/tumble3d.blood and fracture3d.blood.
+//
+// A flight is worked out once and can then be read at any time in any order.
+import fracture
+import mesh
+import meshio
+import num
+import rigidmath
+import rigidpoly
+import vec
+
+// ---- Keys, from fracture3d.blood ----
+
+// A key is seven doubles: the center, then the rotation as x, y, z and w.
+const KEY = 7
+
+fn pose(center: vec.V3, v: vec.V3, w: f64) -> u64[] {
+    xf = mesh.quaternion(v, w)
+    vec.store(mut xf, 9, center)
+    return move xf
+}
+
+fn at(v: vector, i: u64) -> vec.V3 {
+    return rigidpoly.at(v, i)
+}
+
+fn keyPose(keys: vector, k: u64) -> u64[] {
+    return pose(at(keys, k), at(keys, k + 3), fromBits(keys[k + 6]))
+}
+
+// The transform part of the way between two keys, along the shorter turn.
+fn between(keys: vector, a: u64, b: u64, u: f64) -> u64[] {
+    va = at(keys, a + 3)
+    vb = at(keys, b + 3)
+    wa = fromBits(keys[a + 6])
+    wb = fromBits(keys[b + 6])
+    d = vec.dot(va, vb) + wa * wb
+    c = num.abs(d)
+    l = 1.0 - u
+    r = u
+    if c < 0.9999999 && u > 0.0 && u < 1.0 {
+        s = sqrt(1.0 - c * c)
+        angle = num.atan2(s, c)
+        l = num.sin((1.0 - u) * angle) / s
+        r = num.sin(u * angle) / s
+    }
+    if d < 0.0 { r = 0.0 - r }
+    center = vec.add(vec.mul(at(keys, a), 1.0 - u), vec.mul(at(keys, b), u))
+    return pose(center, vec.add(vec.mul(va, l), vec.mul(vb, r)), wa * l + wb * r)
+}
+
+// ---- Flight in a box, from tumble3d.blood ----
+
+// A body is 16 doubles: its center, the half sizes of its box, velocity in
+// units per second, spin in rad/s, first turn as an axis times an angle, and
+// the moment it comes loose.
+const CENTER = 0
+const HALF = 3
+const VELOCITY = 6
+const SPIN = 9
+const TURN = 12
+const RELEASE = 15
+const BODY = 16
+
+fn body(mut bodies: vector, center: vec.V3, half: vec.V3, velocity: vec.V3, spin: vec.V3, turn: vec.V3, release: f64) {
+    vec.append(mut bodies, center)
+    vec.append(mut bodies, half)
+    vec.append(mut bodies, velocity)
+    vec.append(mut bodies, spin)
+    vec.append(mut bodies, turn)
+    push(mut bodies, floatBits(release))
+}
+
+// The box: its corners, then gravity, bounce and friction.
+const BIN_LOW = 0
+const BIN_HIGH = 3
+const GRAVITY = 6
+const BOUNCE = 7
+const FRICTION = 8
+
+fn bin(low: vec.V3, high: vec.V3) -> u64[] {
+    b = array(9)
+    vec.store(mut b, BIN_LOW, low)
+    vec.store(mut b, BIN_HIGH, high)
+    b[GRAVITY] = floatBits(19.0)
+    b[BOUNCE] = floatBits(0.43)
+    b[FRICTION] = floatBits(0.245)
+    return move b
+}
+
+enum Hit {
+    Floor
+    Wall
+    Ceiling
+    Piece
+}
+
+// What a flight has heard: time, piece, kind of surface, place and closing
+// speed of every real blow. Weight at rest makes none.
+const HIT = 7
+const HIT_TIME = 0
+const HIT_PIECE = 1
+const HIT_KIND = 2
+const HIT_POINT = 3
+const HIT_SPEED = 6
+
+// Silhouettes: per body the number of its support points, then 26 points, the
+// farthest in 26 directions.
+const HULL = 79
+
+fn hulls(count: u64) -> u64[] {
+    return array(count * HULL)
+}
+
+// Widen the silhouette of a body by a mesh. `pivot` is the body's center in
+// the mesh's own axes.
+fn support(mut h: u64[], i: u64, m: u64[], pivot: vec.V3) {
+    if (i + 1) * HULL > h.len || m.len < 8 || m[0] == 0 || !rigidmath.finiteV(pivot) { return }
+    j = 0
+    for k in 0..27 {
+        if k != 13 {
+            d = vec.V3(f64(k % 3) - 1.0, f64(k / 3 % 3) - 1.0, f64(k / 9) - 1.0)
+            best = vec.mul(d, -1.0e12)
+            if h[i * HULL] == 26 { best = vec.load(h, i * HULL + 1 + j * 3) }
+            high = vec.dot(best, d)
+            for n in 0..m[0] {
+                p = vec.sub(mesh.position(m, n), pivot)
+                if vec.dot(d, p) > high {
+                    best = p
+                    high = vec.dot(d, p)
+                }
+            }
+            vec.store(mut h, i * HULL + 1 + j * 3, best)
+            j = j + 1
+        }
+    }
+    h[i * HULL] = 26
+}
+
+// A moving piece: its key, then velocity, spin, half sizes, radius of its round
+// core, mass, moment of release, inverse inertia, quiet steps and 1 when
+// something carries it.
+const M_VELOCITY = 7
+const M_SPIN = 10
+const M_HALF = 13
+const M_RADIUS = 16
+const M_MASS = 17
+const M_RELEASE = 18
+const M_INVERSE = 19
+const M_QUIET = 20
+const M_CARRIED = 21
+const MOVING = 22
+
+// A contact: two pieces, or one twice for a wall, the axis into the first, the
+// arms from both centers, the least distance, the first one's share, the
+// speed after the bounce and the width of the patch.
+const C_AXIS = 2
+const C_ARM = 5
+const C_OTHER = 8
+const C_LIMIT = 11
+const C_SHARE = 12
+const C_BOUNCE = 13
+const C_WIDTH = 14
+const CONTACT = 15
+
+fn real(v: vector, i: u64) -> f64 {
+    return fromBits(v[i])
+}
+
+fn turned(mut m: vector, a: u64, axis: vec.V3, dt: f64) {
+    speed = vec.length(axis)
+    if speed <= 1.0e-7 { return }
+    half = 0.5 * dt * speed
+    v = vec.mul(axis, num.sin(half) / speed)
+    w = num.cos(half)
+    qv = at(m, a + 3)
+    qw = real(m, a + 6)
+    x = vec.add(vec.add(vec.mul(qv, w), vec.mul(v, qw)), vec.cross(v, qv))
+    y = qw * w - vec.dot(v, qv)
+    s = 1.0 / sqrt(vec.dot(x, x) + y * y)
+    fracture.store(mut m, a + 3, vec.mul(x, s))
+    m[a + 6] = floatBits(y * s)
+}
+
+// Half the size of a turned box along the axes.
+fn span(h: vec.V3, xf: u64[]) -> vec.V3 {
+    x = vec.load(xf, 0)
+    y = vec.load(xf, 3)
+    z = vec.load(xf, 6)
+    return vec.V3(h.x * num.abs(x.x) + h.y * num.abs(y.x) + h.z * num.abs(z.x), h.x * num.abs(x.y) + h.y * num.abs(y.y) + h.z * num.abs(z.y), h.x * num.abs(x.z) + h.y * num.abs(y.z) + h.z * num.abs(z.z))
+}
+
+// Log a blow and return the speed at which it bounces.
+fn heard(mut hits: vector, time: f64, piece: u64, kind: Hit, point: vec.V3, speed: f64, b: u64[]) -> f64 {
+    if speed <= num.max(0.917, fromBits(b[GRAVITY]) / 150.0) { return 0.0 }
+    push(mut hits, floatBits(time))
+    push(mut hits, piece)
+    push(mut hits, u64(kind))
+    vec.append(mut hits, point)
+    push(mut hits, floatBits(speed))
+    return speed * fromBits(b[BOUNCE])
+}
+
+fn contact(mut list: vector, a: u64, b: u64, axis: vec.V3, arm: vec.V3, other: vec.V3, limit: f64, share: f64, bounce: f64, width: f64) {
+    push(mut list, a)
+    push(mut list, b)
+    vec.append(mut list, axis)
+    vec.append(mut list, arm)
+    vec.append(mut list, other)
+    push(mut list, floatBits(limit))
+    push(mut list, floatBits(share))
+    push(mut list, floatBits(bounce))
+    push(mut list, floatBits(width))
+}
+
+fn planeContact(mut list: vector, mut hits: vector, m: vector, i: u64, axis: vec.V3, level: f64, arm: vec.V3, time: f64, b: u64[]) {
+    a = i * MOVING
+    limit = level - vec.dot(axis, arm)
+    if vec.dot(axis, at(m, a)) > limit + 1.0e-5 { return }
+    kind = Hit.Wall
+    if axis.y > 0.5 { kind = Hit.Floor }
+    if axis.y < -0.5 { kind = Hit.Ceiling }
+    speed = 0.0 - vec.dot(axis, vec.add(at(m, a + M_VELOCITY), vec.cross(at(m, a + M_SPIN), arm)))
+    bounce = heard(mut hits, time, i, kind, vec.add(at(m, a), arm), speed, b)
+    contact(mut list, i, i, axis, arm, rigidmath.zero(), limit, 1.0, bounce, real(m, a + M_RADIUS))
+}
+
+fn sideOf(k: u64) -> vec.V3 {
+    s = 1.0
+    if k % 2 == 1 { s = -1.0 }
+    if k < 2 { return vec.V3(0.0, s, 0.0) }
+    if k < 4 { return vec.V3(s, 0.0, 0.0) }
+    return vec.V3(0.0, 0.0, s)
+}
+
+fn planes(mut list: vector, mut hits: vector, m: vector, i: u64, h: u64[], time: f64, b: u64[]) {
+    a = i * MOVING
+    xf = keyPose(m, a)
+    half = at(m, a + M_HALF)
+    r = vec.length(half)
+    for k in 0..6 {
+        n = sideOf(k)
+        corner = vec.load(b, BIN_LOW)
+        if k % 2 == 1 { corner = vec.load(b, BIN_HIGH) }
+        level = vec.dot(n, corner)
+        gap = vec.dot(n, at(m, a)) - level
+        if gap <= r + 1.0e-5 {
+            if h.len == 0 || h[i * HULL] == 0 {
+                size = span(half, xf)
+                planeContact(mut list, mut hits, m, i, n, level, vec.mul(n, 0.0 - num.abs(vec.dot(n, size))), time, b)
+            } else {
+                d = vec.V3(vec.dot(n, vec.load(xf, 0)), vec.dot(n, vec.load(xf, 3)), vec.dot(n, vec.load(xf, 6)))
+                depth = r
+                for j in 0..26 { depth = num.min(depth, vec.dot(d, vec.load(h, i * HULL + 1 + j * 3))) }
+                // A broad face rests on more than its lowest point.
+                first = list.len
+                for j in 0..26 {
+                    p = vec.load(h, i * HULL + 1 + j * 3)
+                    if gap + depth <= 1.0e-5 && vec.dot(d, p) <= depth + 0.0016 {
+                        arm = mesh.turn(xf, p)
+                        fresh = true
+                        c = first
+                        while c < list.len {
+                            if vec.length(vec.sub(arm, at(list, c + C_ARM))) < 0.006 { fresh = false }
+                            c = c + CONTACT
+                        }
+                        if fresh { planeContact(mut list, mut hits, m, i, n, level, arm, time, b) }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn pairs(mut list: vector, mut hits: vector, m: vector, b: u64[], time: f64) {
+    for i in 1..m.len / MOVING {
+        a = i * MOVING
+        for j in 0..i {
+            o = j * MOVING
+            d = vec.sub(at(m, a), at(m, o))
+            r = real(m, a + M_RADIUS) + real(m, o + M_RADIUS)
+            q = vec.dot(d, d)
+            if real(m, a + M_RELEASE) < time && real(m, o + M_RELEASE) < time && q <= (r + 0.0001) * (r + 0.0001) && q >= 1.0e-9 {
+                far = sqrt(q)
+                n = vec.mul(d, 1.0 / far)
+                closing = vec.dot(vec.sub(at(m, o + M_VELOCITY), at(m, a + M_VELOCITY)), n)
+                // The cores of neighbours overlap before they part. Do not
+                // let that push an intact pot open.
+                if closing >= 0.0 || time - num.max(real(m, a + M_RELEASE), real(m, o + M_RELEASE)) >= 0.034 {
+                    ma = real(m, a + M_MASS)
+                    mb = real(m, o + M_MASS)
+                    arm = vec.mul(n, 0.0 - real(m, a + M_RADIUS))
+                    piece = j
+                    if ma > mb { piece = i }
+                    bounce = heard(mut hits, time, piece, Hit.Piece, vec.add(at(m, a), arm), closing, b)
+                    contact(mut list, i, j, n, arm, vec.mul(n, real(m, o + M_RADIUS)), num.min(r, far + 0.012), mb / (ma + mb), bounce * 0.58, num.min(real(m, a + M_RADIUS), real(m, o + M_RADIUS)))
+                }
+            }
+        }
+    }
+}
+
+fn cost(arm: vec.V3, other: vec.V3, n: vec.V3, ia: f64, ib: f64) -> f64 {
+    a = vec.cross(arm, n)
+    b = vec.cross(other, n)
+    return 1.0 + vec.dot(a, a) * ia + vec.dot(b, b) * ib
+}
+
+fn solve(mut m: vector, list: vector, c: u64, friction: f64, first: bool) {
+    a = list[c] * MOVING
+    b = list[c + 1] * MOVING
+    wall = a == b
+    n = at(list, c + C_AXIS)
+    arm = at(list, c + C_ARM)
+    other = at(list, c + C_OTHER)
+    share = real(list, c + C_SHARE)
+    pa = at(m, a)
+    va = at(m, a + M_VELOCITY)
+    wa = at(m, a + M_SPIN)
+    pb = rigidmath.zero()
+    vb = pb
+    wb = pb
+    if !wall {
+        pb = at(m, b)
+        vb = at(m, b + M_VELOCITY)
+        wb = at(m, b + M_SPIN)
+    }
+    if n.y > 0.15 { m[a + M_CARRIED] = 1 }
+    if n.y < -0.15 && !wall { m[b + M_CARRIED] = 1 }
+    depth = real(list, c + C_LIMIT) - vec.dot(n, vec.sub(pa, pb))
+    speed = vec.dot(vec.sub(vec.add(va, vec.cross(wa, arm)), vec.add(vb, vec.cross(wb, other))), n)
+    quiet = m[a + M_QUIET] >= 18 && m[b + M_QUIET] >= 18
+    if (wall || !quiet) && depth > 0.0 {
+        amount = 0.69 * depth
+        if wall { amount = depth }
+        pa = rigidmath.along(pa, n, amount * share)
+        pb = rigidmath.along(pb, n, 0.0 - amount * (1.0 - share))
+    }
+    target = 0.0
+    if first { target = real(list, c + C_BOUNCE) }
+    if speed < target {
+        ia = real(m, a + M_INVERSE) * share
+        ib = real(m, b + M_INVERSE) * (1.0 - share)
+        load = (target - speed) / cost(arm, other, n, ia, ib)
+        push = vec.mul(n, load)
+        va = rigidmath.along(va, push, share)
+        vb = rigidmath.along(vb, push, share - 1.0)
+        wa = rigidmath.along(wa, vec.cross(arm, push), ia)
+        wb = rigidmath.along(wb, vec.cross(other, push), -ib)
+        // Friction acts on the speeds at the contact, spin included. A patch
+        // also resists twisting around the normal.
+        slip = vec.sub(vec.add(va, vec.cross(wa, arm)), vec.add(vb, vec.cross(wb, other)))
+        tangent = rigidmath.along(slip, n, 0.0 - vec.dot(n, slip))
+        way = rigidmath.unitOr(tangent, rigidmath.zero())
+        shear = num.min(friction * load, vec.length(tangent) / cost(arm, other, way, ia, ib))
+        drag = vec.mul(way, -shear)
+        va = rigidmath.along(va, drag, share)
+        vb = rigidmath.along(vb, drag, share - 1.0)
+        wa = rigidmath.along(wa, vec.cross(arm, drag), ia)
+        wb = rigidmath.along(wb, vec.cross(other, drag), -ib)
+        spin = vec.sub(wa, wb)
+        torque = num.min(1.0 / (ia + ib), 0.57 * friction * load * real(list, c + C_WIDTH) / num.max(1.0e-6, vec.length(spin)))
+        wa = rigidmath.along(wa, spin, 0.0 - torque * ia)
+        wb = rigidmath.along(wb, spin, torque * ib)
+    }
+    fracture.store(mut m, a, pa)
+    fracture.store(mut m, a + M_VELOCITY, va)
+    fracture.store(mut m, a + M_SPIN, wa)
+    if !wall {
+        fracture.store(mut m, b, pb)
+        fracture.store(mut m, b + M_VELOCITY, vb)
+        fracture.store(mut m, b + M_SPIN, wb)
+    }
+}
+
+// Keep a piece inside the box, whatever its neighbours did to it.
+fn confine(mut m: vector, i: u64, h: u64[], b: u64[]) {
+    xf = keyPose(m, i * MOVING)
+    size = span(at(m, i * MOVING + M_HALF), xf)
+    p = at(m, i * MOVING)
+    low = vec.add(vec.load(b, BIN_LOW), size)
+    high = vec.sub(vec.load(b, BIN_HIGH), size)
+    if p.x >= low.x && p.x <= high.x && p.y >= low.y && p.y <= high.y && p.z >= low.z && p.z <= high.z { return }
+    if h.len > 0 {
+        if h[i * HULL] > 0 {
+            low = vec.sub(vec.load(b, BIN_LOW), size)
+            high = vec.add(vec.load(b, BIN_HIGH), size)
+            for j in 0..26 {
+                w = mesh.turn(xf, vec.load(h, i * HULL + 1 + j * 3))
+                low = rigidmath.highest(low, vec.sub(vec.load(b, BIN_LOW), w))
+                high = rigidmath.lowest(high, vec.sub(vec.load(b, BIN_HIGH), w))
+            }
+        }
+    }
+    fracture.store(mut m, i * MOVING, rigidmath.lowest(high, rigidmath.highest(low, p)))
+}
+
+fn step(mut m: vector, h: u64[], b: u64[], time: f64, dt: f64, mut list: vector, mut hits: vector) {
+    clear(mut list)
+    gravity = fromBits(b[GRAVITY])
+    count = m.len / MOVING
+    for i in 0..count {
+        a = i * MOVING
+        if real(m, a + M_RELEASE) < time {
+            m[a + M_CARRIED] = 0
+            if m[a + M_QUIET] < 18 {
+                t = num.min(dt, time - real(m, a + M_RELEASE))
+                v = vec.mul(at(m, a + M_VELOCITY), 1.0 - 0.24 * t)
+                v = vec.V3(v.x, v.y - gravity * t, v.z)
+                fracture.store(mut m, a + M_VELOCITY, v)
+                fracture.store(mut m, a, rigidmath.along(at(m, a), v, t))
+                spin = at(m, a + M_SPIN)
+                turned(mut m, a, spin, t)
+                fracture.store(mut m, a + M_SPIN, vec.mul(spin, 1.0 - 0.169 * t))
+            }
+        }
+    }
+    pairs(mut list, mut hits, m, b, time)
+    for i in 0..count {
+        if time > real(m, i * MOVING + M_RELEASE) { planes(mut list, mut hits, m, i, h, time, b) }
+    }
+    for j in 0..8 {
+        for c in 0..list.len / CONTACT { solve(mut m, list, c * CONTACT, fromBits(b[FRICTION]), j == 0) }
+    }
+    for i in 0..count {
+        a = i * MOVING
+        if time > real(m, a + M_RELEASE) {
+            // Only a piece that is carried can fall asleep. A blow still moves
+            // it, and it wakes when its support is gone.
+            confine(mut m, i, h, b)
+            pace = vec.length(at(m, a + M_VELOCITY)) + vec.length(at(m, a + M_SPIN)) * real(m, a + M_RADIUS)
+            if m[a + M_CARRIED] == 1 && gravity > 0.0 && pace < 0.206 {
+                m[a + M_QUIET] = m[a + M_QUIET] + 1
+                if m[a + M_QUIET] >= 18 {
+                    for k in 0..6 { m[a + M_VELOCITY + k] = 0 }
+                }
+            } else {
+                m[a + M_QUIET] = 0
+            }
+        }
+    }
+}
+
+// A track is one vector: pieces, keys per piece, seconds per key, then the
+// moment of release per piece, then the keys, all pieces at a time.
+const PIECES = 0
+const FRAMES = 1
+const STEP = 2
+const TRACK = 3
+
+fn finiteSum(v: vector, from: u64, count: u64) -> bool {
+    sum = 0.0
+    for i in 0..count { sum = sum + num.abs(real(v, from + i)) }
+    return rigidmath.finite(sum)
+}
+
+// Work out a flight of up to 30 seconds and 512 pieces, 180 keys and 360 steps
+// a second. Pass `hulls(0)` to use boxes instead of silhouettes. Returns what
+// is wrong with the arguments, or nothing.
+fn toss(mut track: vector, mut hits: vector, b: u64[], bodies: vector, h: u64[], duration: f64) -> string {
+    clear(mut track)
+    clear(mut hits)
+    count = bodies.len / BODY
+    if h.len != 0 && h.len != count * HULL { return "a flight needs one silhouette per body" }
+    size = vec.sub(vec.load(b, BIN_HIGH), vec.load(b, BIN_LOW))
+    gravity = fromBits(b[GRAVITY])
+    bounce = fromBits(b[BOUNCE])
+    friction = fromBits(b[FRICTION])
+    if count == 0 || count > 512 || !rigidmath.finite(duration + size.x + size.y + size.z + gravity + friction + bounce) || !(duration > 0.0) || duration > 30.0 || !(size.x > 0.0) || !(size.y > 0.0) || !(size.z > 0.0) || bounce < 0.0 || bounce > 1.0 || friction < 0.0 || friction > 1.0 || gravity < 0.0 {
+        return "a flight has an invalid box, material, duration or body count"
+    }
+    m = vector(count * MOVING)
+    for i in 0..count {
+        a = i * BODY
+        half = at(bodies, a + HALF)
+        if !finiteSum(bodies, a, BODY) || real(bodies, a + RELEASE) < 0.0 || !(half.x > 0.0) || !(half.y > 0.0) || !(half.z > 0.0) || 2.0 * vec.length(half) >= num.min(size.x, num.min(size.y, size.z)) {
+            return "a flying piece needs a positive volume and room to turn"
+        }
+        vec.append(mut m, at(bodies, a + CENTER))
+        for k in 0..3 { push(mut m, 0) }
+        push(mut m, floatBits(1.0))
+        vec.append(mut m, at(bodies, a + VELOCITY))
+        vec.append(mut m, at(bodies, a + SPIN))
+        vec.append(mut m, half)
+        push(mut m, floatBits(0.473 * vec.length(half)))
+        push(mut m, floatBits(num.max(0.00002, half.x * half.y * half.z)))
+        push(mut m, bodies[a + RELEASE])
+        push(mut m, floatBits(2.91 / num.max(0.001, vec.dot(half, half))))
+        push(mut m, 0)
+        push(mut m, 0)
+        turned(mut m, i * MOVING, at(bodies, a + TURN), 1.0)
+    }
+    every = 1.0 / 180.0
+    frames = u64(duration / every) + 2
+    push(mut track, count)
+    push(mut track, frames)
+    push(mut track, floatBits(every))
+    for i in 0..count { push(mut track, bodies[i * BODY + RELEASE]) }
+    list = vector()
+    for frame in 0..frames {
+        for i in 0..count {
+            for k in 0..KEY { push(mut track, m[i * MOVING + k]) }
+        }
+        if frame + 1 < frames {
+            for sub in 1..3 { step(mut m, h, b, f64(2 * frame + sub) * 0.5 * every, 0.5 * every, mut list, mut hits) }
+        }
+    }
+    return ""
+}
+
+// The transform of a piece at a time. It stays at its start until its release
+// and at its end after the last key.
+fn poseAt(track: vector, piece: u64, t: f64) -> u64[] {
+    count = track[PIECES]
+    keys = TRACK + count
+    release = real(track, TRACK + piece)
+    if !(t > release) { return keyPose(track, keys + piece * KEY) }
+    every = real(track, STEP)
+    phase = num.min(num.max(0.0, t / every), f64(track[FRAMES] - 1))
+    first = rigidmath.lesser(u64(phase), track[FRAMES] - 2)
+    // A piece can come loose between two keys.
+    a = num.max(f64(first), release / every)
+    u = num.clamp01((phase - a) / num.max(1.0e-6, f64(first + 1) - a))
+    k = keys + (first * count + piece) * KEY
+    return between(track, k, k + count * KEY, u)
+}
+
+// ---- Recorded fractures, from fracture3d.blood ----
+
+// A recording is one vector: pieces, samples, seconds per sample and where the
+// keys start, then the place and length of three meshes per piece: outside,
+// cut and inside.
+const SAMPLES = 1
+const KEYS = 3
+const RECORD = 4
+
+fn word32(b: u8[], i: u64) -> u64 {
+    return u64(b[i]) | u64(b[i + 1]) << 8 | u64(b[i + 2]) << 16 | u64(b[i + 3]) << 24
+}
+
+fn real32(b: u8[], i: u64) -> f64 {
+    return meshio.wide(word32(b, i))
+}
+
+fn vec32(b: u8[], i: u64) -> vec.V3 {
+    return vec.V3(real32(b, i), real32(b, i + 4), real32(b, i + 8))
+}
+
+// Read an FRG1 file. Returns what is wrong with it, or nothing. A file that is
+// refused leaves the recording empty.
+fn load(mut r: vector, b: u8[]) -> string {
+    problem = parse(mut r, b)
+    if problem != "" { clear(mut r) }
+    return problem
+}
+
+fn parse(mut r: vector, b: u8[]) -> string {
+    clear(mut r)
+    if b.len < 16 { return "expected FRG1" }
+    if word32(b, 0) != 0x31475246 { return "expected FRG1" }
+    pieces = word32(b, 4)
+    samples = word32(b, 8)
+    every = real32(b, 12)
+    if pieces == 0 || pieces > 5592405 || samples < 2 || samples > 16777216 || !rigidmath.finite(every) || !(every > 0.0) || pieces * samples > (b.len - 16) / 28 { return "invalid pose grid" }
+    push(mut r, pieces)
+    push(mut r, samples)
+    push(mut r, floatBits(every))
+    push(mut r, 0)
+    for i in 0..pieces * 6 { push(mut r, 0) }
+    end = b.len - 28 * pieces * samples
+    p = 16
+    for group in 0..pieces * 3 {
+        if p + 8 > end { return "missing group " + text(group) }
+        nv = word32(b, p)
+        ni = word32(b, p + 4)
+        p = p + 8
+        if nv < 3 || nv > 65536 || ni == 0 || ni % 3 != 0 || p + 24 * nv + 2 * ni > end { return "invalid group " + text(group) }
+        verts = vector()
+        tris = vector()
+        for i in 0..nv {
+            place = vec32(b, p + 24 * i)
+            normal = vec32(b, p + 24 * i + 12)
+            if !rigidmath.finiteV(place) || !(num.abs(vec.dot(normal, normal) - 1.0) <= 0.001) { return "invalid corner in group " + text(group) }
+            mesh.vertex(mut verts, place, normal, 0.0, 0.0)
+        }
+        p = p + 24 * nv
+        for j in 0..ni {
+            k = u64(b[p + 2 * j]) | u64(b[p + 2 * j + 1]) << 8
+            if k >= nv { return "index outside group " + text(group) }
+            push(mut tris, k)
+        }
+        p = p + 2 * ni
+        m = mesh.finish(verts, tris)
+        r[RECORD + group * 2] = r.len
+        r[RECORD + group * 2 + 1] = m.len
+        for x in m { push(mut r, x) }
+    }
+    if p != end { return "unexpected bytes before the poses" }
+    r[KEYS] = r.len
+    for i in 0..pieces * samples {
+        center = vec32(b, end + i * 28)
+        v = vec32(b, end + i * 28 + 12)
+        w = real32(b, end + i * 28 + 24)
+        if !rigidmath.finiteV(center) || !(num.abs(vec.dot(v, v) + w * w - 1.0) <= 0.0001) { return "invalid key " + text(i) }
+        vec.append(mut r, center)
+        vec.append(mut r, v)
+        push(mut r, floatBits(w))
+    }
+    return ""
+}
+
+// Mesh 0 is the outside of a piece, 1 the cut and 2 the inside.
+fn recordedMesh(r: vector, piece: u64, group: u64) -> u64[] {
+    i = RECORD + (piece * 3 + group) * 2
+    return fracture.words(r, r[i], r[i + 1])
+}
+
+// The transform of a recorded piece, held at both ends of the recording.
+fn recorded(r: vector, piece: u64, t: f64) -> u64[] {
+    phase = 0.0
+    if t > 0.0 { phase = t / real(r, STEP) }
+    k = r[SAMPLES] - 2
+    u = 1.0
+    if phase < f64(r[SAMPLES] - 1) {
+        k = u64(phase)
+        u = phase - f64(k)
+    }
+    a = r[KEYS] + (k * r[PIECES] + piece) * KEY
+    return between(r, a, a + r[PIECES] * KEY, u)
+}

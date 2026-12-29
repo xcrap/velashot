@@ -76,6 +76,7 @@ Later packages document their functions in `docs/port/`:
 | [surface](docs/port/surface.md) | `sdf`, `texture*`, `material*` |
 | [mesh](docs/port/mesh.md) | `mesh`, `meshops`, `spline`, `meshio` |
 | [audio](docs/port/audio.md) | `sfx`, `loudness`, `wav`, `mix`, `music`, `audio*` |
+| [bodies](docs/port/bodies.md) | `rigid*`, `deform*`, `fracture*` |
 | [cloth](docs/port/cloth.md) | `xpbd*`, `avbd*`. A simulated world is one `vector` |
 | [native](docs/port/native.md) | `film`, `host`, `gpu`, `encode`, `exr`, `picture`, `preview` |
 

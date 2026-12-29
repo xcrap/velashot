@@ -1,0 +1,691 @@
+// Contacts of boxes, spheres and capsules with each other and with static
+// ground. Ports Bloodshot's src/sim/rigid/collide_shapes.blood and
+// collide_obb.blood. Hulls are in `rigidgjk`.
+//
+// Colliders are given as offsets into the world and must be posed. A contact
+// is RAW words: point, normal, depth, feature, surface of B. The normal points
+// from B to A. Functions append to `out` and may overwrite the scratch vectors
+// `t` and `pts`.
+import num
+import rigidbase
+import rigidmath
+import vec
+
+const RAW = 9
+// The flag of a contact that the manifold reduction already took.
+const TAKEN = 0x100000000
+
+fn add(mut out: vector, point: vec.V3, normal: vec.V3, depth: f64, feature: u64, surface: u64) {
+    vec.append(mut out, point)
+    vec.append(mut out, normal)
+    push(mut out, floatBits(depth))
+    push(mut out, feature)
+    push(mut out, surface)
+}
+
+// Turn the normals of the contacts from `start` on around.
+fn flip(mut out: vector, start: u64) {
+    i = start + 3
+    while i < out.len {
+        rigidbase.put(mut out, i, rigidmath.neg(rigidbase.at(out, i)))
+        i = i + RAW
+    }
+}
+
+// Boxes --------------------------------------------------------------------
+
+fn axis(w: vector, c: u64, i: u64) -> vec.V3 {
+    return rigidbase.at(w, c + rigidbase.AXES + i * 3)
+}
+
+fn half(w: vector, c: u64, i: u64) -> f64 {
+    return fromBits(w[c + rigidbase.HALF + i])
+}
+
+fn center(w: vector, c: u64) -> vec.V3 {
+    return rigidbase.at(w, c + rigidbase.CENTER)
+}
+
+fn boxReach(w: vector, c: u64, n: vec.V3) -> f64 {
+    return half(w, c, 0) * num.abs(vec.dot(axis(w, c, 0), n)) + half(w, c, 1) * num.abs(vec.dot(axis(w, c, 1), n)) + half(w, c, 2) * num.abs(vec.dot(axis(w, c, 2), n))
+}
+
+fn toLocal(w: vector, c: u64, p: vec.V3) -> vec.V3 {
+    d = vec.sub(p, center(w, c))
+    return vec.V3(vec.dot(d, axis(w, c, 0)), vec.dot(d, axis(w, c, 1)), vec.dot(d, axis(w, c, 2)))
+}
+
+fn turnOut(w: vector, c: u64, v: vec.V3) -> vec.V3 {
+    return rigidmath.along(rigidmath.along(vec.mul(axis(w, c, 0), v.x), axis(w, c, 1), v.y), axis(w, c, 2), v.z)
+}
+
+fn toWorld(w: vector, c: u64, p: vec.V3) -> vec.V3 {
+    return vec.add(center(w, c), turnOut(w, c, p))
+}
+
+fn boxCorner(w: vector, c: u64, k: u64) -> vec.V3 {
+    x = half(w, c, 0)
+    y = half(w, c, 1)
+    z = half(w, c, 2)
+    if k & 1 == 0 { x = -x }
+    if k & 2 == 0 { y = -y }
+    if k & 4 == 0 { z = -z }
+    return toWorld(w, c, vec.V3(x, y, z))
+}
+
+fn clampToBox(w: vector, c: u64, p: vec.V3) -> vec.V3 {
+    x = half(w, c, 0)
+    y = half(w, c, 1)
+    z = half(w, c, 2)
+    return vec.V3(rigidmath.clamp(p.x, -x, x), rigidmath.clamp(p.y, -y, y), rigidmath.clamp(p.z, -z, z))
+}
+
+fn nearestOnBox(w: vector, c: u64, p: vec.V3) -> vec.V3 {
+    return toWorld(w, c, clampToBox(w, c, toLocal(w, c, p)))
+}
+
+// Polygons -----------------------------------------------------------------
+// A polygon under clipping is a vector of corners with an id each, four words.
+
+fn addCorner(mut t: vector, p: vec.V3, id: u64) {
+    vec.append(mut t, p)
+    push(mut t, id)
+}
+
+// Keep the part of the polygon with n.p <= limit.
+fn clip(mut t: vector, n: vec.V3, limit: f64, tag: u64) {
+    end = t.len
+    if end == 0 { return }
+    prev = rigidbase.at(t, end - 4)
+    prevId = t[end - 1]
+    dPrev = vec.dot(n, prev) - limit
+    i = 0
+    while i < end {
+        cur = rigidbase.at(t, i)
+        id = t[i + 3]
+        d = vec.dot(n, cur) - limit
+        if (d <= 0.0) != (dPrev <= 0.0) {
+            u = 0.0
+            if num.abs(dPrev - d) > 1.0e-12 { u = dPrev / (dPrev - d) }
+            addCorner(mut t, vec.mix(prev, cur, rigidmath.clamp(u, 0.0, 1.0)), prevId ^ (id << 3 & 0xFFFFFFFF) ^ (tag << 12))
+        }
+        if d <= 0.0 { addCorner(mut t, cur, id) }
+        prev = cur
+        prevId = id
+        dPrev = d
+        i = i + 4
+    }
+    kept = t.len - end
+    for k in 0..kept { t[k] = t[end + k] }
+    while t.len > kept { gone = pop(mut t) }
+}
+
+fn take(mut pts: vector, i: u64, mut out: vector) {
+    for k in 0..RAW { push(mut out, pts[i * RAW + k]) }
+    pts[i * RAW + 8] = pts[i * RAW + 8] | TAKEN
+}
+
+// Append at most `most` contacts: the deepest, then those that spread widest.
+fn reduce(mut pts: vector, most: u64, mut out: vector) {
+    n = pts.len / RAW
+    if n <= most {
+        for x in pts { push(mut out, x) }
+        return
+    }
+    start = out.len
+    first = 0
+    for i in 1..n {
+        if fromBits(pts[i * RAW + 6]) > fromBits(pts[first * RAW + 6]) { first = i }
+    }
+    take(mut pts, first, mut out)
+    if most == 1 { return }
+    a = rigidbase.at(pts, first * RAW)
+    second = first
+    best = -1.0
+    for i in 0..n {
+        if pts[i * RAW + 8] < TAKEN {
+            d = vec.sub(rigidbase.at(pts, i * RAW), a)
+            d2 = vec.dot(d, d)
+            if d2 > best {
+                best = d2
+                second = i
+            }
+        }
+    }
+    if second != first { take(mut pts, second, mut out) }
+    if (out.len - start) / RAW >= most { return }
+    edge = vec.sub(rigidbase.at(pts, second * RAW), a)
+    third = first
+    best = -1.0
+    for i in 0..n {
+        if pts[i * RAW + 8] < TAKEN {
+            size = vec.length(vec.cross(edge, vec.sub(rigidbase.at(pts, i * RAW), a)))
+            if size > best {
+                best = size
+                third = i
+            }
+        }
+    }
+    if pts[third * RAW + 8] < TAKEN { take(mut pts, third, mut out) }
+    more = true
+    while more && (out.len - start) / RAW < most {
+        pick = n
+        best = -1.0
+        for i in 0..n {
+            if pts[i * RAW + 8] < TAKEN {
+                p = rigidbase.at(pts, i * RAW)
+                close = 1.0e30
+                k = start
+                while k < out.len {
+                    d = vec.sub(p, rigidbase.at(out, k))
+                    close = num.min(close, vec.dot(d, d))
+                    k = k + RAW
+                }
+                score = close + fromBits(pts[i * RAW + 6]) * 0.01
+                if score > best {
+                    best = score
+                    pick = i
+                }
+            }
+        }
+        if pick < n { take(mut pts, pick, mut out) } else { more = false }
+    }
+}
+
+// Clip the facing side of one box against the face of the other.
+fn boxFaces(w: vector, ref: u64, other: u64, refAxis: u64, sign: f64, flipped: bool, surface: u64, mut t: vector, mut pts: vector, mut out: vector) {
+    n = vec.mul(axis(w, ref, refAxis), sign)
+    ui = (refAxis + 1) % 3
+    vi = (refAxis + 2) % 3
+    u = axis(w, ref, ui)
+    v = axis(w, ref, vi)
+    facing = 0
+    side = 1.0
+    least = 1.0e30
+    for k in 0..3 {
+        d = vec.dot(axis(w, other, k), n)
+        if d < least {
+            least = d
+            facing = k
+            side = 1.0
+        }
+        if -d < least {
+            least = -d
+            facing = k
+            side = -1.0
+        }
+    }
+    iu = (facing + 1) % 3
+    iv = (facing + 2) % 3
+    c = rigidmath.along(center(w, other), axis(w, other, facing), side * half(w, other, facing))
+    eu = vec.mul(axis(w, other, iu), half(w, other, iu))
+    ev = vec.mul(axis(w, other, iv), half(w, other, iv))
+    id = refAxis * 2 << 8 | facing * 2 << 4
+    if sign > 0.0 { id = id | 1 << 8 }
+    if side > 0.0 { id = id | 1 << 4 }
+    if flipped { id = id | 1 << 20 }
+    clear(mut t)
+    addCorner(mut t, vec.sub(vec.sub(c, eu), ev), id | 1)
+    addCorner(mut t, vec.sub(vec.add(c, eu), ev), id | 2)
+    addCorner(mut t, vec.add(vec.add(c, eu), ev), id | 3)
+    addCorner(mut t, vec.add(vec.sub(c, eu), ev), id | 4)
+    middle = center(w, ref)
+    cu = vec.dot(u, middle)
+    cv = vec.dot(v, middle)
+    clip(mut t, u, cu + half(w, ref, ui), 1)
+    clip(mut t, rigidmath.neg(u), half(w, ref, ui) - cu, 2)
+    clip(mut t, v, cv + half(w, ref, vi), 3)
+    clip(mut t, rigidmath.neg(v), half(w, ref, vi) - cv, 4)
+    plane = vec.dot(n, middle) + half(w, ref, refAxis)
+    normal = n
+    if flipped { normal = rigidmath.neg(n) }
+    clear(mut pts)
+    i = 0
+    while i < t.len {
+        p = rigidbase.at(t, i)
+        gap = vec.dot(n, p) - plane
+        if gap <= 0.0005 { add(mut pts, rigidmath.along(p, n, -0.5 * gap), normal, num.max(-gap, 0.0), t[i + 3], surface) }
+        i = i + 4
+    }
+    reduce(mut pts, 4, mut out)
+}
+
+// The end of the box edge along `edge` that lies farthest along `dir`, at its
+// low (-1) or high (1) end.
+fn edgeEnd(w: vector, c: u64, edge: u64, dir: vec.V3, end: f64) -> vec.V3 {
+    p = center(w, c)
+    for k in 0..3 {
+        a = axis(w, c, k)
+        h = half(w, c, k)
+        if k == edge {
+            p = rigidmath.along(p, a, h * end)
+        } else {
+            if vec.dot(a, dir) < 0.0 { h = -h }
+            p = rigidmath.along(p, a, h)
+        }
+    }
+    return p
+}
+
+// Separating axis test over the 15 axes of two boxes, then a clipped manifold.
+// The dot products of the axes replace upstream's projections of world axes.
+fn boxBox(w: vector, a: u64, b: u64, mut t: vector, mut pts: vector, mut out: vector) {
+    surface = w[b + rigidbase.SURFACE]
+    d = vec.sub(center(w, b), center(w, a))
+    clear(mut t)
+    for i in 0..3 {
+        ai = axis(w, a, i)
+        for j in 0..3 { push(mut t, floatBits(vec.dot(ai, axis(w, b, j)))) }
+    }
+    facePen = 1.0e30
+    face = 0
+    faceSign = 1.0
+    for i in 0..3 {
+        gap = vec.dot(d, axis(w, a, i))
+        push(mut t, floatBits(gap))
+        pen = half(w, a, i) + half(w, b, 0) * num.abs(fromBits(t[i * 3])) + half(w, b, 1) * num.abs(fromBits(t[i * 3 + 1])) + half(w, b, 2) * num.abs(fromBits(t[i * 3 + 2])) - num.abs(gap)
+        if pen < 0.0 { return }
+        if pen < facePen {
+            facePen = pen
+            face = i
+            faceSign = 1.0
+            if gap < 0.0 { faceSign = -1.0 }
+        }
+    }
+    for j in 0..3 {
+        gap = vec.dot(d, axis(w, b, j))
+        pen = half(w, b, j) + half(w, a, 0) * num.abs(fromBits(t[j])) + half(w, a, 1) * num.abs(fromBits(t[j + 3])) + half(w, a, 2) * num.abs(fromBits(t[j + 6])) - num.abs(gap)
+        if pen < 0.0 { return }
+        // Ties keep the face of A, or stacks would flicker between the two.
+        if pen + 1.0e-4 < facePen {
+            facePen = pen
+            face = 3 + j
+            faceSign = -1.0
+            if gap < 0.0 { faceSign = 1.0 }
+        }
+    }
+    edgePen = 1.0e30
+    ea = 0
+    eb = 0
+    toA = 1.0
+    for i in 0..3 {
+        i1 = (i + 1) % 3
+        i2 = (i + 2) % 3
+        for j in 0..3 {
+            p = fromBits(t[i1 * 3 + j])
+            q = fromBits(t[i2 * 3 + j])
+            len = sqrt(p * p + q * q)
+            if len >= 1.0e-4 {
+                j1 = (j + 1) % 3
+                j2 = (j + 2) % 3
+                gap = (fromBits(t[9 + i2]) * p - fromBits(t[9 + i1]) * q) / len
+                reach = half(w, a, i1) * num.abs(q) + half(w, a, i2) * num.abs(p) + half(w, b, j1) * num.abs(fromBits(t[i * 3 + j2])) + half(w, b, j2) * num.abs(fromBits(t[i * 3 + j1]))
+                pen = reach / len - num.abs(gap)
+                if pen < 0.0 { return }
+                if pen < edgePen {
+                    edgePen = pen
+                    ea = i
+                    eb = j
+                    toA = 1.0
+                    if gap >= 0.0 { toA = -1.0 }
+                }
+            }
+        }
+    }
+    if edgePen + 0.001 < facePen * 0.95 {
+        n = vec.mul(vec.unit(vec.cross(axis(w, a, ea), axis(w, b, eb))), toA)
+        back = rigidmath.neg(n)
+        s = rigidmath.between(edgeEnd(w, a, ea, back, -1.0), edgeEnd(w, a, ea, back, 1.0), edgeEnd(w, b, eb, n, -1.0), edgeEnd(w, b, eb, n, 1.0))
+        add(mut out, vec.mul(vec.add(rigidmath.near(s), rigidmath.far(s)), 0.5), n, edgePen, 1 << 24 | ea << 4 | eb, surface)
+        return
+    }
+    if face < 3 { boxFaces(w, a, b, face, faceSign, true, surface, mut t, mut pts, mut out) } else { boxFaces(w, b, a, face - 3, faceSign, false, surface, mut t, mut pts, mut out) }
+}
+
+fn boxPlane(w: vector, a: u64, plane: u64, mut pts: vector, mut out: vector) {
+    n = rigidbase.at(w, plane)
+    offset = fromBits(w[plane + 3])
+    if vec.dot(n, center(w, a)) - offset > boxReach(w, a, n) { return }
+    clear(mut pts)
+    for k in 0..8 {
+        c = boxCorner(w, a, k)
+        gap = vec.dot(n, c) - offset
+        if gap <= 0.0 { add(mut pts, rigidmath.along(c, n, -0.5 * gap), n, -gap, k, w[plane + 4]) }
+    }
+    reduce(mut pts, 4, mut out)
+}
+
+// Spheres and capsules -----------------------------------------------------
+
+fn sphereSphere(ca: vec.V3, ra: f64, cb: vec.V3, rb: f64, surface: u64, mut out: vector) {
+    d = vec.sub(ca, cb)
+    r = ra + rb
+    d2 = vec.dot(d, d)
+    if d2 >= r * r { return }
+    dist = sqrt(d2)
+    n = rigidmath.up()
+    if dist > 1.0e-6 { n = vec.mul(d, 1.0 / dist) }
+    add(mut out, rigidmath.along(cb, n, rb - 0.5 * (r - dist)), n, r - dist, 0, surface)
+}
+
+// A sphere against box b.
+fn sphereBox(w: vector, ca: vec.V3, ra: f64, b: u64, surface: u64, feature: u64, mut out: vector) {
+    p = toLocal(w, b, ca)
+    c = clampToBox(w, b, p)
+    d = vec.sub(p, c)
+    d2 = vec.dot(d, d)
+    if d2 > ra * ra { return }
+    if d2 > 1.0e-10 {
+        dist = sqrt(d2)
+        add(mut out, toWorld(w, b, c), turnOut(w, b, vec.mul(d, 1.0 / dist)), ra - dist, feature, surface)
+        return
+    }
+    // The center is inside, so leave through the nearest face.
+    dx = half(w, b, 0) - num.abs(p.x)
+    dy = half(w, b, 1) - num.abs(p.y)
+    dz = half(w, b, 2) - num.abs(p.z)
+    k = 2
+    pen = dz
+    s = p.z
+    if dy <= dz {
+        k = 1
+        pen = dy
+        s = p.y
+    }
+    if dx <= dy && dx <= dz {
+        k = 0
+        pen = dx
+        s = p.x
+    }
+    n = axis(w, b, k)
+    if s < 0.0 { n = rigidmath.neg(n) }
+    add(mut out, rigidmath.along(ca, n, -0.5 * ra), n, pen + ra, feature | 8, surface)
+}
+
+fn spherePlane(w: vector, ca: vec.V3, ra: f64, plane: u64, feature: u64, mut out: vector) {
+    n = rigidbase.at(w, plane)
+    dist = vec.dot(n, ca) - fromBits(w[plane + 3])
+    if dist >= ra { return }
+    add(mut out, rigidmath.along(ca, n, -dist), n, ra - dist, feature, w[plane + 4])
+}
+
+fn tipA(w: vector, c: u64) -> vec.V3 {
+    return rigidbase.at(w, c + rigidbase.TIP_A)
+}
+
+fn tipB(w: vector, c: u64) -> vec.V3 {
+    return rigidbase.at(w, c + rigidbase.TIP_B)
+}
+
+fn capsuleSphere(w: vector, a: u64, cb: vec.V3, rb: f64, surface: u64, mut out: vector) {
+    sphereSphere(rigidmath.onSegment(cb, tipA(w, a), tipB(w, a)), half(w, a, 0), cb, rb, surface, mut out)
+}
+
+fn capsuleCapsule(w: vector, a: u64, b: u64, mut out: vector) {
+    s = rigidmath.between(tipA(w, a), tipB(w, a), tipA(w, b), tipB(w, b))
+    sphereSphere(rigidmath.near(s), half(w, a, 0), rigidmath.far(s), half(w, b, 0), w[b + rigidbase.SURFACE], mut out)
+}
+
+// Both ends, the closest point of the axis and the closest crossed edge.
+fn capsuleBox(w: vector, a: u64, b: u64, mut pts: vector, mut out: vector) {
+    surface = w[b + rigidbase.SURFACE]
+    p = tipA(w, a)
+    q = tipB(w, a)
+    r = half(w, a, 0)
+    clear(mut pts)
+    sphereBox(w, p, r, b, surface, 1, mut pts)
+    sphereBox(w, q, r, b, surface, 2, mut pts)
+    middle = vec.mul(vec.add(p, q), 0.5)
+    for i in 0..4 { middle = rigidmath.onSegment(nearestOnBox(w, b, middle), p, q) }
+    sphereBox(w, middle, r, b, surface, 3, mut pts)
+    best = (r + 1.0e-4) * (r + 1.0e-4)
+    found = false
+    for k in 0..3 {
+        u = (k + 1) % 3
+        v = (k + 2) % 3
+        edge = vec.mul(axis(w, b, k), half(w, b, k))
+        for s in 0..4 {
+            hu = half(w, b, u)
+            hv = half(w, b, v)
+            if s < 2 { hu = -hu }
+            if s & 1 == 0 { hv = -hv }
+            c = rigidmath.along(rigidmath.along(center(w, b), axis(w, b, u), hu), axis(w, b, v), hv)
+            span = rigidmath.between(p, q, vec.sub(c, edge), vec.add(c, edge))
+            d = vec.sub(rigidmath.near(span), rigidmath.far(span))
+            d2 = vec.dot(d, d)
+            if d2 < best {
+                best = d2
+                middle = rigidmath.near(span)
+                found = true
+            }
+        }
+    }
+    if found { sphereBox(w, middle, r, b, surface, 4, mut pts) }
+    reduce(mut pts, 2, mut out)
+}
+
+// Triangles ----------------------------------------------------------------
+
+fn sphereTriangle(ca: vec.V3, ra: f64, a: vec.V3, b: vec.V3, c: vec.V3, n: vec.V3, feature: u64, surface: u64, mut out: vector) {
+    p = rigidmath.onTriangle(ca, a, b, c)
+    d = vec.sub(ca, p)
+    d2 = vec.dot(d, d)
+    if d2 >= ra * ra { return }
+    dist = sqrt(d2)
+    normal = n
+    if dist > 1.0e-5 { normal = vec.mul(d, 1.0 / dist) }
+    if vec.dot(normal, n) < -0.2 && vec.dot(vec.sub(ca, a), n) < 0.0 { return }
+    add(mut out, p, normal, ra - dist, feature, surface)
+}
+
+// Separating axis test over 13 axes of a box and a one-sided triangle.
+fn boxTriangle(w: vector, a: u64, t0: vec.V3, t1: vec.V3, t2: vec.V3, n: vec.V3, id: u64, surface: u64, mut t: vector, mut out: vector) {
+    middle = center(w, a)
+    v0 = vec.sub(t0, middle)
+    v1 = vec.sub(t1, middle)
+    v2 = vec.sub(t2, middle)
+    side = -vec.dot(n, v0)
+    reach = boxReach(w, a, n)
+    // The box misses the plane, or its center is far behind the triangle.
+    if num.abs(side) > reach || side < reach * -0.65 { return }
+    best = reach - side
+    normal = n
+    for i in 0..3 {
+        u = axis(w, a, i)
+        p0 = vec.dot(v0, u)
+        p1 = vec.dot(v1, u)
+        p2 = vec.dot(v2, u)
+        low = num.min(p0, num.min(p1, p2))
+        high = num.max(p0, num.max(p1, p2))
+        r = half(w, a, i)
+        if low > r || high < -r { return }
+        pen = high + r
+        out1 = u
+        if r - low < pen {
+            pen = r - low
+            out1 = rigidmath.neg(u)
+        }
+        if pen + 0.004 < best * 0.85 && vec.dot(out1, n) >= -0.1 {
+            best = pen
+            normal = out1
+        }
+    }
+    for i in 0..3 {
+        for j in 0..3 {
+            edge = vec.sub(t1, t0)
+            if j == 1 { edge = vec.sub(t2, t1) }
+            if j == 2 { edge = vec.sub(t0, t2) }
+            cr = vec.cross(axis(w, a, i), edge)
+            len = vec.length(cr)
+            if len >= 1.0e-4 {
+                u = vec.mul(cr, 1.0 / len)
+                p0 = vec.dot(v0, u)
+                p1 = vec.dot(v1, u)
+                p2 = vec.dot(v2, u)
+                low = num.min(p0, num.min(p1, p2))
+                high = num.max(p0, num.max(p1, p2))
+                r = boxReach(w, a, u)
+                if low > r || high < -r { return }
+                pen = high + r
+                out1 = u
+                if r - low < pen {
+                    pen = r - low
+                    out1 = rigidmath.neg(u)
+                }
+                if pen + 0.006 < best * 0.80 && vec.dot(out1, n) >= 0.0 {
+                    best = pen
+                    normal = out1
+                }
+            }
+        }
+    }
+    base = id << 6 & 0xFFFFFFFF
+    // Box corners below the triangle that project inside it.
+    e0 = vec.cross(vec.sub(t1, t0), n)
+    e1 = vec.cross(vec.sub(t2, t1), n)
+    e2 = vec.cross(vec.sub(t0, t2), n)
+    some = false
+    for k in 0..8 {
+        c = boxCorner(w, a, k)
+        gap = vec.dot(vec.sub(c, t0), n)
+        if gap <= 0.001 && gap >= reach * -1.5 {
+            p = rigidmath.along(c, n, -gap)
+            if vec.dot(vec.sub(p, t0), e0) <= 0.002 && vec.dot(vec.sub(p, t1), e1) <= 0.002 && vec.dot(vec.sub(p, t2), e2) <= 0.002 {
+                add(mut out, p, n, num.max(-gap, 0.0), base | 16 + k, surface)
+                some = true
+            }
+        }
+    }
+    if some { return }
+    // Else the part of the triangle inside the box.
+    clear(mut t)
+    addCorner(mut t, t0, base | 1)
+    addCorner(mut t, t1, base | 2)
+    addCorner(mut t, t2, base | 3)
+    for i in 0..3 {
+        u = axis(w, a, i)
+        c = vec.dot(u, middle)
+        h = half(w, a, i) + 0.002
+        clip(mut t, u, c + h, i * 2 + 1)
+        clip(mut t, rigidmath.neg(u), h - c, i * 2 + 2)
+    }
+    if t.len == 0 {
+        add(mut out, rigidmath.onTriangle(middle, t0, t1, t2), normal, best, base | 63, surface)
+        return
+    }
+    i = 0
+    while i < t.len {
+        add(mut out, rigidbase.at(t, i), normal, best, t[i + 3], surface)
+        i = i + 4
+    }
+}
+
+// The number of a triangle from its offset.
+fn number(w: vector, m: u64, t: u64) -> u64 {
+    return (t - w[m + 3]) / rigidbase.TRIANGLE
+}
+
+fn sphereMesh(w: vector, ca: vec.V3, ra: f64, m: u64, mut t: vector, mut pts: vector, mut hits: vector, mut out: vector) {
+    r = vec.V3(ra, ra, ra)
+    rigidbase.trianglesIn(w, m, vec.sub(ca, r), vec.add(ca, r), mut t, mut hits)
+    clear(mut pts)
+    for h in hits { sphereTriangle(ca, ra, rigidbase.at(w, h), rigidbase.at(w, h + 3), rigidbase.at(w, h + 6), rigidbase.at(w, h + 9), number(w, m, h), w[m + 2], mut pts) }
+    reduce(mut pts, 4, mut out)
+}
+
+fn capsuleMesh(w: vector, a: u64, m: u64, mut t: vector, mut pts: vector, mut hits: vector, mut out: vector) {
+    rigidbase.trianglesIn(w, m, rigidbase.at(w, a + rigidbase.BOX_LOW), rigidbase.at(w, a + rigidbase.BOX_HIGH), mut t, mut hits)
+    p = tipA(w, a)
+    q = tipB(w, a)
+    r = half(w, a, 0)
+    clear(mut pts)
+    for h in hits {
+        a0 = rigidbase.at(w, h)
+        b0 = rigidbase.at(w, h + 3)
+        c0 = rigidbase.at(w, h + 6)
+        n = rigidbase.at(w, h + 9)
+        id = number(w, m, h) << 2
+        sphereTriangle(p, r, a0, b0, c0, n, id | 1, w[m + 2], mut pts)
+        sphereTriangle(q, r, a0, b0, c0, n, id | 2, w[m + 2], mut pts)
+        close = rigidmath.onTriangle(vec.mul(vec.add(p, q), 0.5), a0, b0, c0)
+        sphereTriangle(rigidmath.onSegment(close, p, q), r, a0, b0, c0, n, id | 3, w[m + 2], mut pts)
+    }
+    reduce(mut pts, 4, mut out)
+}
+
+fn boxMesh(w: vector, a: u64, m: u64, mut t: vector, mut pts: vector, mut hits: vector, mut out: vector) {
+    pad = vec.V3(0.005, 0.005, 0.005)
+    rigidbase.trianglesIn(w, m, vec.sub(rigidbase.at(w, a + rigidbase.BOX_LOW), pad), vec.add(rigidbase.at(w, a + rigidbase.BOX_HIGH), pad), mut t, mut hits)
+    clear(mut pts)
+    for h in hits { boxTriangle(w, a, rigidbase.at(w, h), rigidbase.at(w, h + 3), rigidbase.at(w, h + 6), rigidbase.at(w, h + 9), number(w, m, h), w[m + 2], mut t, mut pts) }
+    reduce(mut pts, 6, mut out)
+}
+
+// Height fields ------------------------------------------------------------
+
+fn sphereField(w: vector, ca: vec.V3, ra: f64, feature: u64, mut out: vector) {
+    if !rigidbase.overField(w, ca, ra) { return }
+    g = rigidbase.ground(w, ca.x, ca.z)
+    gap = (ca.y - g.height) * g.ny
+    if gap < ra { add(mut out, vec.V3(ca.x, g.height, ca.z), vec.V3(g.nx, g.ny, g.nz), ra - gap, feature, u64(g.surface)) }
+}
+
+fn capsuleField(w: vector, a: u64, mut out: vector) {
+    p = tipA(w, a)
+    q = tipB(w, a)
+    r = half(w, a, 0)
+    sphereField(w, p, r, 1, mut out)
+    sphereField(w, q, r, 2, mut out)
+    sphereField(w, vec.mul(vec.add(p, q), 0.5), r, 3, mut out)
+}
+
+// The cell of a coordinate, clamped to the field.
+fn cell(x: f64, low: f64, high: f64, points: u64) -> u64 {
+    last = points - 2
+    return rigidmath.lesser(u64(rigidmath.clamp((x - low) * (f64(points - 1) / (high - low)), 0.0, f64(last))), last)
+}
+
+fn boxField(w: vector, a: u64, mut t: vector, mut pts: vector, mut out: vector) {
+    f = w[rigidbase.FIELD]
+    low = rigidbase.at(w, a + rigidbase.BOX_LOW)
+    high = rigidbase.at(w, a + rigidbase.BOX_HIGH)
+    x0 = fromBits(w[f])
+    z0 = fromBits(w[f + 1])
+    x1 = fromBits(w[f + 2])
+    z1 = fromBits(w[f + 3])
+    if high.x < x0 || low.x > x1 || high.z < z0 || low.z > z1 { return }
+    nx = w[f + 4]
+    nz = w[f + 5]
+    i0 = cell(low.x, x0, x1, nx)
+    i1 = cell(high.x, x0, x1, nx) + 1
+    k0 = cell(low.z, z0, z1, nz)
+    k1 = cell(high.z, z0, z1, nz) + 1
+    clear(mut pts)
+    // Fine fields skip the cells. The corners below still stop the box.
+    if (i1 - i0) * (k1 - k0) <= 64 {
+        for iz in k0..k1 {
+            for ix in i0..i1 {
+                p00 = rigidbase.fieldPoint(w, ix, iz)
+                p10 = rigidbase.fieldPoint(w, ix + 1, iz)
+                p01 = rigidbase.fieldPoint(w, ix, iz + 1)
+                p11 = rigidbase.fieldPoint(w, ix + 1, iz + 1)
+                if low.y <= num.max(num.max(p00.y, p10.y), num.max(p01.y, p11.y)) {
+                    surface = u64(rigidbase.cellSurface(w, ix, iz))
+                    id = (iz * nx + ix) * 2
+                    n0 = rigidmath.unitOr(vec.cross(vec.sub(p01, p00), vec.sub(p10, p00)), rigidmath.up())
+                    n1 = rigidmath.unitOr(vec.cross(vec.sub(p10, p11), vec.sub(p01, p11)), rigidmath.up())
+                    boxTriangle(w, a, p00, p01, p10, n0, id, surface, mut t, mut pts)
+                    boxTriangle(w, a, p10, p01, p11, n1, id + 1, surface, mut t, mut pts)
+                }
+            }
+        }
+    }
+    for k in 0..8 {
+        c = boxCorner(w, a, k)
+        if rigidbase.overField(w, c, 0.0) {
+            g = rigidbase.ground(w, c.x, c.z)
+            if c.y <= g.height { add(mut pts, vec.V3(c.x, g.height, c.z), vec.V3(g.nx, g.ny, g.nz), (g.height - c.y) * num.max(g.ny, 0.25), 1 << 28 | k, u64(g.surface)) }
+        }
+    }
+    reduce(mut pts, 6, mut out)
+}

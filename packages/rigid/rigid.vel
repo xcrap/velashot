@@ -1,0 +1,629 @@
+// A rigid body world for films: boxes, balls, capsules and convex hulls that
+// stack, slide, break joints and drive on wheels. Ports the public side of
+// Bloodshot's src/sim/rigid/world.blood. SI units, right-handed, Y up.
+//
+// The caller owns the world as one vector. `start` fills it, `step` advances
+// it in fixed substeps and `bake` records it for a film. The same calls give
+// the same bits on every run. Handles are plain numbers.
+import mesh
+import num
+import rigidbase
+import rigidccd
+import rigidhull
+import rigidjoint
+import rigidmath
+import rigidsolver
+import rigidvehicle
+import vec
+
+const NONE = rigidbase.NONE
+// The header of a track: bodies, frames, wheels, start, seconds per frame and
+// the offsets of the poses and the wheels.
+const TRACK_HEAD = 8
+// Position, rotation, velocity and spin.
+const POSE = 13
+
+struct Snap {
+    broken: bool
+    bent: f64
+}
+
+fn start(mut w: vector) {
+    rigidbase.reset(mut w)
+}
+
+// Change a setting such as rigidbase.SUBSTEP_HZ. Switches are 0 or 1.
+fn tune(mut w: vector, setting: u64, value: f64) {
+    rigidbase.setting(mut w, setting, value)
+}
+
+fn gravity(mut w: vector, g: vec.V3) {
+    rigidbase.put(mut w, rigidbase.GRAVITY, g)
+}
+
+fn time(w: vector) -> f64 {
+    return rigidbase.real(w, rigidbase.TIME)
+}
+
+fn bodies(w: vector) -> u64 {
+    return w[rigidbase.BODIES + 1]
+}
+
+// Static ground ------------------------------------------------------------
+
+fn plane(mut w: vector, normal: vec.V3, offset: f64, surface: rigidbase.Surface) -> u64 {
+    return rigidbase.addPlane(mut w, normal, offset, surface)
+}
+
+// Use a Mesh as static ground. Its triangles collide on their front.
+fn ground(mut w: vector, m: u64[], surface: rigidbase.Surface) -> u64 {
+    return rigidbase.addMesh(mut w, m, surface)
+}
+
+// Set the height field: heights as doubles, x fastest. `surfaces` may be empty,
+// one per cell or one per height. Returns false for bad sizes.
+fn field(mut w: vector, lowX: f64, lowZ: f64, highX: f64, highZ: f64, columns: u64, rows: u64, heights: vector, surfaces: vector, surface: rigidbase.Surface) -> bool {
+    return rigidbase.setField(mut w, lowX, lowZ, highX, highZ, columns, rows, heights, surfaces, surface)
+}
+
+// Bodies -------------------------------------------------------------------
+
+// Add a moving body. Give it a shape next. A mass of zero makes it static.
+fn body(mut w: vector, pos: vec.V3, rot: rigidmath.Quat, mass: f64) -> u64 {
+    return rigidbase.addBody(mut w, pos, rot, mass)
+}
+
+fn fixed(mut w: vector, pos: vec.V3, rot: rigidmath.Quat) -> u64 {
+    return rigidbase.addBody(mut w, pos, rot, 0.0)
+}
+
+// Shapes add up on a body and share its mass by volume. Each returns a
+// collider handle.
+fn box(mut w: vector, b: u64, half: vec.V3, surface: rigidbase.Surface) -> u64 {
+    return rigidbase.addCollider(mut w, b, rigidbase.Shape.Box, half, 0, surface)
+}
+
+fn sphere(mut w: vector, b: u64, radius: f64, surface: rigidbase.Surface) -> u64 {
+    return rigidbase.addCollider(mut w, b, rigidbase.Shape.Sphere, vec.V3(radius, 0.0, 0.0), 0, surface)
+}
+
+// A capsule along Y, 2 * (halfHeight + radius) tall.
+fn capsule(mut w: vector, b: u64, radius: f64, halfHeight: f64, surface: rigidbase.Surface) -> u64 {
+    return rigidbase.addCollider(mut w, b, rigidbase.Shape.Capsule, vec.V3(radius, halfHeight, 0.0), 0, surface)
+}
+
+// Copy a hull of `rigidhull` into the world. Many bodies may share it.
+fn shareHull(mut w: vector, h: u64[]) -> u64 {
+    return rigidbase.addHull(mut w, h)
+}
+
+fn hull(mut w: vector, b: u64, shared: u64, surface: rigidbase.Surface) -> u64 {
+    return rigidbase.addCollider(mut w, b, rigidbase.Shape.Hull, rigidmath.zero(), shared, surface)
+}
+
+// Move a collider away from the origin of its body.
+fn place(mut w: vector, collider: u64, offset: vec.V3, turn: rigidmath.Quat) {
+    c = rigidbase.collider(w, collider)
+    rigidbase.put(mut w, c + rigidbase.OFFSET, offset)
+    rigidbase.putQuat(mut w, c + rigidbase.TURN, turn)
+    b = rigidbase.body(w, w[c + rigidbase.OWNER])
+    rigidbase.weigh(mut w, b)
+}
+
+// Scale the friction and the bounce of a collider.
+fn feel(mut w: vector, collider: u64, friction: f64, bounce: f64) {
+    c = rigidbase.collider(w, collider)
+    rigidbase.setting(mut w, c + rigidbase.FRICTION, friction)
+    rigidbase.setting(mut w, c + rigidbase.BOUNCE, bounce)
+}
+
+fn throw(mut w: vector, b: u64, velocity: vec.V3, spin: vec.V3) {
+    a = rigidbase.body(w, b)
+    if w[a + rigidbase.STATIC] != 0 || !rigidmath.finiteV(velocity) || !rigidmath.finiteV(spin) { return }
+    rigidbase.wake(mut w, a)
+    rigidbase.put(mut w, a + rigidbase.VEL, velocity)
+    rigidbase.put(mut w, a + rigidbase.SPIN, spin)
+}
+
+fn damping(mut w: vector, b: u64, linear: f64, angular: f64) {
+    a = rigidbase.body(w, b)
+    rigidbase.setting(mut w, a + rigidbase.LINEAR_DAMPING, num.max(linear, 0.0))
+    rigidbase.setting(mut w, a + rigidbase.ANGULAR_DAMPING, num.max(angular, 0.0))
+}
+
+fn gravityScale(mut w: vector, b: u64, k: f64) {
+    a = rigidbase.body(w, b)
+    rigidbase.setting(mut w, a + rigidbase.GRAVITY_SCALE, k)
+}
+
+// Set the inertia by hand. Later shapes no longer change it.
+fn inertia(mut w: vector, b: u64, t: rigidmath.Tensor) {
+    a = rigidbase.body(w, b)
+    if w[a + rigidbase.STATIC] != 0 { return }
+    w[a + rigidbase.FIXED_INERTIA] = 1
+    rigidbase.setInertia(mut w, a, t)
+    rigidbase.refresh(mut w, a)
+}
+
+fn canSleep(mut w: vector, b: u64, on: bool) {
+    a = rigidbase.body(w, b)
+    w[a + rigidbase.CAN_SLEEP] = 0
+    if on && w[a + rigidbase.STATIC] == 0 { w[a + rigidbase.CAN_SLEEP] = 1 }
+}
+
+// Put a body to sleep until something hits it.
+fn sleep(mut w: vector, b: u64) {
+    a = rigidbase.body(w, b)
+    if w[a + rigidbase.STATIC] != 0 { return }
+    w[a + rigidbase.ASLEEP] = 1
+    rigidbase.put(mut w, a + rigidbase.VEL, rigidmath.zero())
+    rigidbase.put(mut w, a + rigidbase.SPIN, rigidmath.zero())
+}
+
+fn isAsleep(w: vector, b: u64) -> bool {
+    return w[rigidbase.body(w, b) + rigidbase.ASLEEP] != 0
+}
+
+// Bodies of one group never collide with each other.
+fn group(mut w: vector, b: u64, id: u64) {
+    a = rigidbase.body(w, b)
+    w[a + rigidbase.GROUP] = id + 1
+}
+
+fn ignore(mut w: vector, a: u64, b: u64) {
+    if a != b { rigidbase.insert(mut w, rigidbase.IGNORED, rigidbase.pairKey(a, b), 1) }
+}
+
+// Hit a body at a point of the world, in newton seconds.
+fn impulse(mut w: vector, b: u64, j: vec.V3, point: vec.V3) {
+    a = rigidbase.body(w, b)
+    if w[a + rigidbase.STATIC] != 0 || !rigidmath.finiteV(j) { return }
+    rigidbase.wake(mut w, a)
+    r = vec.sub(point, rigidbase.at(w, a))
+    rigidbase.strike(mut w, a, rigidbase.VEL, r, j, rigidmath.zero(), 1.0)
+}
+
+fn position(w: vector, b: u64) -> vec.V3 {
+    return rigidbase.at(w, rigidbase.body(w, b))
+}
+
+fn rotation(w: vector, b: u64) -> rigidmath.Quat {
+    return rigidbase.quat(w, rigidbase.body(w, b) + rigidbase.ROT)
+}
+
+fn velocity(w: vector, b: u64) -> vec.V3 {
+    return rigidbase.at(w, rigidbase.body(w, b) + rigidbase.VEL)
+}
+
+fn spin(w: vector, b: u64) -> vec.V3 {
+    return rigidbase.at(w, rigidbase.body(w, b) + rigidbase.SPIN)
+}
+
+// A transform for `mesh.transform`.
+fn frame(p: vec.V3, q: rigidmath.Quat) -> u64[] {
+    return mesh.frame(rigidmath.column(q, 0), rigidmath.column(q, 1), rigidmath.column(q, 2), p)
+}
+
+fn transform(w: vector, b: u64) -> u64[] {
+    return frame(position(w, b), rotation(w, b))
+}
+
+// Kinetic energy, for checks.
+fn energy(w: vector, b: u64) -> f64 {
+    a = rigidbase.body(w, b)
+    v = velocity(w, b)
+    s = rigidmath.unrotate(rotation(w, b), spin(w, b))
+    return 0.5 * rigidbase.real(w, a + rigidbase.MASS) * vec.dot(v, v) + 0.5 * vec.dot(s, rigidbase.applyAt(w, a + rigidbase.INERTIA, s))
+}
+
+// Joints -------------------------------------------------------------------
+// Anchors are points in each body. Give NONE for body b to hold a to a fixed
+// point of the world. Jointed bodies do not collide with each other.
+
+fn weld(mut w: vector, a: u64, b: u64, anchorA: vec.V3, anchorB: vec.V3) -> u64 {
+    return rigidjoint.add(mut w, rigidjoint.Joint.Weld, a, b, anchorA, anchorB)
+}
+
+fn ball(mut w: vector, a: u64, b: u64, anchorA: vec.V3, anchorB: vec.V3) -> u64 {
+    return rigidjoint.add(mut w, rigidjoint.Joint.Ball, a, b, anchorA, anchorB)
+}
+
+fn hinge(mut w: vector, a: u64, b: u64, anchorA: vec.V3, anchorB: vec.V3, axisA: vec.V3, axisB: vec.V3) -> u64 {
+    i = rigidjoint.add(mut w, rigidjoint.Joint.Hinge, a, b, anchorA, anchorB)
+    j = rigidjoint.at(w, i)
+    rigidbase.put(mut w, j + rigidbase.AXIS_A, axisA)
+    rigidbase.put(mut w, j + rigidbase.AXIS_B, axisB)
+    return i
+}
+
+fn slider(mut w: vector, a: u64, b: u64, anchorA: vec.V3, anchorB: vec.V3, axisA: vec.V3) -> u64 {
+    i = rigidjoint.add(mut w, rigidjoint.Joint.Slider, a, b, anchorA, anchorB)
+    j = rigidjoint.at(w, i)
+    rigidbase.put(mut w, j + rigidbase.AXIS_A, axisA)
+    return i
+}
+
+// Every axis of a is locked until `ranges` or `free` opens it.
+fn sixDof(mut w: vector, a: u64, b: u64, anchorA: vec.V3, anchorB: vec.V3) -> u64 {
+    return rigidjoint.add(mut w, rigidjoint.Joint.SixDof, a, b, anchorA, anchorB)
+}
+
+fn ranges(mut w: vector, joint: u64, linearLow: vec.V3, linearHigh: vec.V3, angularLow: vec.V3, angularHigh: vec.V3) {
+    j = rigidjoint.at(w, joint)
+    rigidbase.put(mut w, j + rigidbase.LINEAR_LOW, linearLow)
+    rigidbase.put(mut w, j + rigidbase.LINEAR_HIGH, linearHigh)
+    rigidbase.put(mut w, j + rigidbase.ANGULAR_LOW, angularLow)
+    rigidbase.put(mut w, j + rigidbase.ANGULAR_HIGH, angularHigh)
+}
+
+// Free axes by bit: 0 to 2 move along x, y, z and 3 to 5 turn around them.
+fn free(mut w: vector, joint: u64, mask: u64) {
+    j = rigidjoint.at(w, joint)
+    w[j + rigidbase.FREE] = mask
+}
+
+// The range of a hinge in radians or of a slider in metres.
+fn limits(mut w: vector, joint: u64, low: f64, high: f64) {
+    j = rigidjoint.at(w, joint)
+    rigidbase.setting(mut w, j + rigidbase.LEAST, low)
+    rigidbase.setting(mut w, j + rigidbase.MOST, high)
+}
+
+fn jointFriction(mut w: vector, joint: u64, force: f64) {
+    j = rigidjoint.at(w, joint)
+    rigidbase.setting(mut w, j + rigidbase.JOINT_FRICTION, force)
+}
+
+// Snap at a push in N s.
+fn breakPush(mut w: vector, joint: u64, limit: f64) {
+    j = rigidjoint.at(w, joint)
+    rigidbase.setting(mut w, j + rigidbase.BREAK_PUSH, limit)
+}
+
+// Snap at a turn in N m s.
+fn breakTurn(mut w: vector, joint: u64, limit: f64) {
+    j = rigidjoint.at(w, joint)
+    rigidbase.setting(mut w, j + rigidbase.BREAK_TURN, limit)
+}
+
+// Bend for good above a turn in N m s. Upstream's rate is 0.35.
+fn yieldTurn(mut w: vector, joint: u64, limit: f64, rate: f64) {
+    j = rigidjoint.at(w, joint)
+    rigidbase.setting(mut w, j + rigidbase.YIELD_TURN, limit)
+    rigidbase.setting(mut w, j + rigidbase.YIELD_RATE, rate)
+}
+
+fn touching(mut w: vector, joint: u64, on: bool) {
+    rigidjoint.collideConnected(mut w, joint, on)
+}
+
+fn jointState(w: vector, joint: u64) -> Snap {
+    j = rigidjoint.at(w, joint)
+    return Snap(w[j + rigidbase.BROKEN] != 0, rigidbase.real(w, j + rigidbase.BENT))
+}
+
+// Vehicles -----------------------------------------------------------------
+
+fn vehicle(mut w: vector, chassis: u64, drive: f64, brake: f64) -> u64 {
+    i = rigidvehicle.add(mut w, chassis)
+    v = rigidbase.item(w, rigidbase.VEHICLES, i)
+    rigidbase.setting(mut w, v + rigidbase.DRIVE_TORQUE, drive)
+    rigidbase.setting(mut w, v + rigidbase.BRAKE_TORQUE, brake)
+    return i
+}
+
+fn wheel(mut w: vector, vehicle: u64, mount: vec.V3) -> u64 {
+    return rigidvehicle.addWheel(mut w, vehicle, mount)
+}
+
+// Change a number of a wheel, such as rigidbase.SPRING.
+fn tuneWheel(mut w: vector, wheel: u64, setting: u64, value: f64) {
+    q = rigidbase.item(w, rigidbase.WHEELS, wheel)
+    rigidbase.setting(mut w, q + setting, value)
+}
+
+fn steerable(mut w: vector, wheel: u64, steers: bool, drives: bool) {
+    q = rigidbase.item(w, rigidbase.WHEELS, wheel)
+    w[q + rigidbase.STEERABLE] = 0
+    w[q + rigidbase.DRIVEN] = 0
+    if steers { w[q + rigidbase.STEERABLE] = 1 }
+    if drives { w[q + rigidbase.DRIVEN] = 1 }
+}
+
+// Tie a wheel to a joint, so that it comes off when the joint snaps.
+fn holdWheel(mut w: vector, wheel: u64, joint: u64) {
+    q = rigidbase.item(w, rigidbase.WHEELS, wheel)
+    w[q + rigidbase.WHEEL_JOINT] = joint + 1
+}
+
+// Couple the two wheels of an axle.
+fn axle(mut w: vector, left: u64, right: u64, stiffness: f64) {
+    for i in 0..2 {
+        q = rigidbase.item(w, rigidbase.WHEELS, left)
+        w[q + rigidbase.ANTI_ROLL_PAIR] = right + 1
+        if i == 1 {
+            q = rigidbase.item(w, rigidbase.WHEELS, right)
+            w[q + rigidbase.ANTI_ROLL_PAIR] = left + 1
+        }
+        rigidbase.setting(mut w, q + rigidbase.ANTI_ROLL, stiffness)
+    }
+}
+
+// The controls from now on: throttle -1 to 1, brakes 0 to 1 and steering in
+// radians, positive to the left.
+fn drive(mut w: vector, vehicle: u64, throttle: f64, brake: f64, handbrake: f64, steer: f64) {
+    v = rigidbase.item(w, rigidbase.VEHICLES, vehicle) + rigidbase.CONTROLS
+    rigidbase.setting(mut w, v, throttle)
+    rigidbase.setting(mut w, v + 1, brake)
+    rigidbase.setting(mut w, v + 2, handbrake)
+    rigidbase.setting(mut w, v + 3, steer)
+}
+
+// Schedule the controls at a time. Keys must come in order and blend linearly.
+fn driveAt(mut w: vector, vehicle: u64, t: f64, throttle: f64, brake: f64, handbrake: f64, steer: f64) {
+    k = rigidbase.grow(mut w, rigidbase.KEYS)
+    w[k] = vehicle
+    rigidbase.setting(mut w, k + 1, t)
+    rigidbase.setting(mut w, k + 2, throttle)
+    rigidbase.setting(mut w, k + 3, brake)
+    rigidbase.setting(mut w, k + 4, handbrake)
+    rigidbase.setting(mut w, k + 5, steer)
+}
+
+// The offset of the telemetry of a wheel, see rigidbase.SAMPLE.
+fn wheelSample(w: vector, wheel: u64) -> u64 {
+    return rigidbase.item(w, rigidbase.WHEELS, wheel) + rigidbase.SAMPLE
+}
+
+// Events -------------------------------------------------------------------
+
+fn contacts(w: vector) -> u64 {
+    return w[rigidbase.CONTACTS + 1]
+}
+
+// The offset of a contact event, see rigidbase.CONTACT.
+fn contact(w: vector, i: u64) -> u64 {
+    return rigidbase.item(w, rigidbase.CONTACTS, i)
+}
+
+fn breaks(w: vector) -> u64 {
+    return w[rigidbase.BREAKS + 1]
+}
+
+// The offset of a joint break, see rigidbase.BREAK.
+fn breakEvent(w: vector, i: u64) -> u64 {
+    return rigidbase.item(w, rigidbase.BREAKS, i)
+}
+
+fn glueBreaks(w: vector) -> u64 {
+    return w[rigidbase.GLUE_BREAKS + 1]
+}
+
+// The offset of a glue break, see rigidbase.GLUE_BREAK.
+fn glueBreak(w: vector, i: u64) -> u64 {
+    return rigidbase.item(w, rigidbase.GLUE_BREAKS, i)
+}
+
+// Stepping -----------------------------------------------------------------
+
+// Gravity, forces, damping and the gyroscopic turn of one body.
+fn accelerate(mut w: vector, b: u64, dt: f64) {
+    for i in b + rigidbase.PUSH_VEL..b + rigidbase.FORCE { w[i] = 0 }
+    if rigidbase.isMoving(w, b) {
+        m = rigidbase.real(w, b + rigidbase.INV_MASS)
+        g = vec.mul(rigidbase.at(w, rigidbase.GRAVITY), rigidbase.real(w, b + rigidbase.GRAVITY_SCALE))
+        v = rigidmath.along(rigidbase.at(w, b + rigidbase.VEL), rigidmath.along(g, rigidbase.at(w, b + rigidbase.FORCE), m), dt)
+        v = vec.mul(v, 1.0 / (1.0 + rigidbase.real(w, b + rigidbase.LINEAR_DAMPING) * dt))
+        rigidbase.put(mut w, b + rigidbase.VEL, rigidmath.capped(v, rigidbase.real(w, rigidbase.MAX_SPEED)))
+        q = rigidbase.quat(w, b + rigidbase.ROT)
+        s = rigidmath.unrotate(q, rigidbase.at(w, b + rigidbase.SPIN))
+        l = rigidbase.applyAt(w, b + rigidbase.INERTIA, s)
+        old = vec.dot(s, l)
+        s = rigidmath.along(s, rigidbase.applyAt(w, b + rigidbase.INV_INERTIA, vec.cross(l, s)), dt)
+        new = vec.dot(s, rigidbase.applyAt(w, b + rigidbase.INERTIA, s))
+        // The gyroscopic turn must not add energy.
+        if new > old && new > 1.0e-12 && old >= 0.0 { s = vec.mul(s, sqrt(old / new)) }
+        s = rigidmath.along(rigidmath.rotate(q, s), rigidbase.applyAt(w, b + rigidbase.INV_WORLD, rigidbase.at(w, b + rigidbase.TORQUE)), dt)
+        s = vec.mul(s, 1.0 / (1.0 + rigidbase.real(w, b + rigidbase.ANGULAR_DAMPING) * dt))
+        rigidbase.put(mut w, b + rigidbase.SPIN, rigidmath.capped(s, rigidbase.real(w, rigidbase.MAX_SPIN)))
+    }
+    for i in b + rigidbase.FORCE..b + rigidbase.MASS { w[i] = 0 }
+}
+
+// Move one body to its next pose and see whether it came to rest.
+fn advance(mut w: vector, index: u64, dt: f64, now: f64, mut hit: vector, mut t: vector, mut pts: vector) {
+    b = rigidbase.body(w, index)
+    v = rigidmath.capped(rigidbase.at(w, b + rigidbase.VEL), rigidbase.real(w, rigidbase.MAX_SPEED))
+    s = rigidmath.capped(rigidbase.at(w, b + rigidbase.SPIN), rigidbase.real(w, rigidbase.MAX_SPIN))
+    rigidbase.put(mut w, b + rigidbase.VEL, v)
+    rigidbase.put(mut w, b + rigidbase.SPIN, s)
+    pos = vec.add(rigidbase.at(w, b), rigidmath.capped(rigidbase.at(w, b + rigidbase.SHIFT), 0.2))
+    fast = false
+    if rigidbase.real(w, rigidbase.CCD_ON) != 0.0 { fast = vec.length(v) * dt > 0.4 * rigidccd.bodyThickness(w, b) }
+    if fast {
+        rigidbase.put(mut w, b, pos)
+        rigidccd.integrate(mut w, index, dt, now, mut hit, mut t, mut pts)
+    } else {
+        pv = rigidmath.capped(rigidbase.at(w, b + rigidbase.PUSH_VEL), 12.0)
+        ps = rigidmath.capped(rigidbase.at(w, b + rigidbase.PUSH_SPIN), 16.0)
+        twist = rigidmath.capped(rigidbase.at(w, b + rigidbase.TWIST), 0.5)
+        rigidbase.put(mut w, b, rigidmath.along(pos, vec.add(v, pv), dt))
+        q = rigidmath.advance(rigidbase.quat(w, b + rigidbase.ROT), vec.add(s, ps), dt)
+        rigidbase.putQuat(mut w, b + rigidbase.ROT, rigidmath.advance(q, twist, 1.0))
+    }
+    rigidbase.refresh(mut w, b)
+    if rigidbase.real(w, rigidbase.SLEEPING_ON) != 0.0 && w[b + rigidbase.CAN_SLEEP] != 0 {
+        v = rigidbase.at(w, b + rigidbase.VEL)
+        s = rigidbase.at(w, b + rigidbase.SPIN)
+        rest = 0.0
+        if vec.dot(v, v) < 0.0025 && vec.dot(s, s) < 0.0064 { rest = rigidbase.real(w, b + rigidbase.REST_TIME) + dt }
+        rigidbase.setting(mut w, b + rigidbase.REST_TIME, rest)
+        if rest >= 0.35 {
+            w[b + rigidbase.ASLEEP] = 1
+            rigidbase.put(mut w, b + rigidbase.VEL, rigidmath.zero())
+            rigidbase.put(mut w, b + rigidbase.SPIN, rigidmath.zero())
+        }
+    }
+}
+
+fn substep(mut w: vector, dt: f64, mut rows: vector, mut raw: vector, mut t: vector, mut pts: vector, mut hits: vector) {
+    count = w[rigidbase.BODIES + 1]
+    rigidjoint.wakePairs(mut w)
+    rigidjoint.wakeClusters(mut w)
+    for i in 0..count {
+        b = rigidbase.body(w, i)
+        accelerate(mut w, b, dt)
+    }
+    rigidvehicle.step(mut w, dt, mut t, mut hits)
+    rigidsolver.gather(mut w, dt, mut rows, mut raw, mut t, mut pts, mut hits)
+    rigidjoint.wakeClusters(mut w)
+    rigidjoint.prepare(mut w)
+    rigidjoint.prepareBonds(mut w)
+    rigidsolver.warmStart(mut w, rows)
+    tgs = rigidbase.real(w, rigidbase.TGS_ON) != 0.0
+    for i in 0..rigidmath.greater(u64(rigidbase.real(w, rigidbase.VELOCITY_ITERATIONS)), 1) {
+        rigidjoint.solveSpeeds(mut w, dt)
+        rigidjoint.solveBondSpeeds(mut w)
+        rigidsolver.solveSpeeds(mut w, mut rows, tgs && i & 1 == 1)
+    }
+    beta = rigidbase.real(w, rigidbase.BAUMGARTE)
+    for i in 0..u64(rigidbase.real(w, rigidbase.POSITION_ITERATIONS)) {
+        rigidjoint.solvePlaces(mut w, dt, beta)
+        rigidjoint.solveBondPlaces(mut w, dt, beta)
+        if tgs { rigidsolver.solvePlaces(mut w, rows, beta, i & 1 == 1) } else { rigidsolver.solvePushes(mut w, mut rows) }
+    }
+    now = rigidbase.real(w, rigidbase.TIME) + dt
+    rigidsolver.finish(mut w, rows, now, dt)
+    rigidjoint.finish(mut w, now)
+    rigidjoint.finishBonds(mut w, now)
+    for i in 0..count {
+        if rigidbase.isMoving(w, rigidbase.body(w, i)) { advance(mut w, i, dt, now, mut raw, mut t, mut pts) }
+    }
+    rigidbase.setting(mut w, rigidbase.TIME, now)
+}
+
+// Advance the world. Fast bodies split the substeps further.
+fn step(mut w: vector, dt: f64) {
+    if !(dt > 0.0) || !rigidmath.finite(dt) { return }
+    rows = vector(4096)
+    raw = vector(256)
+    t = vector(256)
+    pts = vector(512)
+    hits = vector(256)
+    count = rigidmath.greater(u64(num.ceil(dt * rigidmath.clamp(rigidbase.real(w, rigidbase.SUBSTEP_HZ), 60.0, 2400.0) - 1.0e-6)), 1)
+    h = dt / f64(count)
+    for i in 0..count {
+        top = 0.0
+        for k in 0..w[rigidbase.BODIES + 1] {
+            b = rigidbase.body(w, k)
+            if rigidbase.isMoving(w, b) {
+                v = rigidbase.at(w, b + rigidbase.VEL)
+                top = num.max(top, vec.dot(v, v))
+            }
+        }
+        travel = sqrt(top) * h
+        parts = 1
+        if travel > 0.25 { parts = rigidmath.lesser(u64(num.ceil(travel / 0.25)), 4) }
+        for k in 0..parts { substep(mut w, h / f64(parts), mut rows, mut raw, mut t, mut pts, mut hits) }
+    }
+}
+
+// Tracks -------------------------------------------------------------------
+
+fn write(w: vector, mut track: u64[], frame: u64) {
+    count = track[0]
+    for i in 0..count {
+        b = rigidbase.body(w, i)
+        for k in 0..POSE { track[track[5] + (frame * count + i) * POSE + k] = w[b + k] }
+    }
+    wheels = track[2]
+    for i in 0..wheels {
+        s = wheelSample(w, i)
+        for k in 0..rigidbase.SAMPLE_WORDS { track[track[6] + (frame * wheels + i) * rigidbase.SAMPLE_WORDS + k] = w[s + k] }
+    }
+}
+
+// Simulate and record `rate` poses per second, the first one before any step.
+fn bake(mut w: vector, seconds: f64, rate: f64) -> u64[] {
+    hz = rigidmath.clamp(rate, 1.0, 480.0)
+    span = 0.0
+    if seconds > 0.0 && rigidmath.finite(seconds) { span = seconds }
+    steps = u64(num.ceil(span * hz - 1.0e-6))
+    count = bodies(w)
+    wheels = w[rigidbase.WHEELS + 1]
+    poses = (steps + 1) * count * POSE
+    data = array(TRACK_HEAD + poses + (steps + 1) * wheels * rigidbase.SAMPLE_WORDS)
+    data[0] = count
+    data[1] = steps + 1
+    data[2] = wheels
+    data[3] = w[rigidbase.TIME]
+    data[4] = floatBits(1.0 / hz)
+    data[5] = TRACK_HEAD
+    data[6] = TRACK_HEAD + poses
+    write(w, mut data, 0)
+    for i in 0..steps {
+        step(mut w, 1.0 / hz)
+        write(w, mut data, i + 1)
+    }
+    return move data
+}
+
+// The frame before t and the way to the next, clamped to the track.
+fn moment(track: u64[], t: f64) -> f64 {
+    x = (t - fromBits(track[3])) / fromBits(track[4])
+    return rigidmath.clamp(x, 0.0, f64(track[1] - 1))
+}
+
+fn trackVector(track: u64[], b: u64, t: f64, field: u64) -> vec.V3 {
+    x = moment(track, t)
+    f = u64(x)
+    g = rigidmath.lesser(f + 1, track[1] - 1)
+    at = track[5] + (f * track[0] + b) * POSE + field
+    to = track[5] + (g * track[0] + b) * POSE + field
+    return vec.mix(vec.load(track, at), vec.load(track, to), x - f64(f))
+}
+
+fn trackPosition(track: u64[], b: u64, t: f64) -> vec.V3 {
+    return trackVector(track, b, t, rigidbase.POS)
+}
+
+fn trackVelocity(track: u64[], b: u64, t: f64) -> vec.V3 {
+    return trackVector(track, b, t, rigidbase.VEL)
+}
+
+fn trackSpin(track: u64[], b: u64, t: f64) -> vec.V3 {
+    return trackVector(track, b, t, rigidbase.SPIN)
+}
+
+fn trackQuat(track: u64[], at: u64) -> rigidmath.Quat {
+    return rigidmath.Quat(fromBits(track[at]), fromBits(track[at + 1]), fromBits(track[at + 2]), fromBits(track[at + 3]))
+}
+
+fn trackRotation(track: u64[], b: u64, t: f64) -> rigidmath.Quat {
+    x = moment(track, t)
+    f = u64(x)
+    g = rigidmath.lesser(f + 1, track[1] - 1)
+    from = trackQuat(track, track[5] + (f * track[0] + b) * POSE + rigidbase.ROT)
+    if g == f { return from }
+    return rigidmath.slerp(from, trackQuat(track, track[5] + (g * track[0] + b) * POSE + rigidbase.ROT), x - f64(f))
+}
+
+// The transform of a body at a time. Sample it at shutter open and close.
+fn trackTransform(track: u64[], b: u64, t: f64) -> u64[] {
+    return frame(trackPosition(track, b, t), trackRotation(track, b, t))
+}
+
+// A number of a wheel's telemetry, blended between frames. The words that hold
+// counts, flags and surfaces come from `trackWheelWord`.
+fn trackWheel(track: u64[], wheel: u64, t: f64, field: u64) -> f64 {
+    x = moment(track, t)
+    f = u64(x)
+    g = rigidmath.lesser(f + 1, track[1] - 1)
+    a = fromBits(track[track[6] + (f * track[2] + wheel) * rigidbase.SAMPLE_WORDS + field])
+    b = fromBits(track[track[6] + (g * track[2] + wheel) * rigidbase.SAMPLE_WORDS + field])
+    return a + (b - a) * (x - f64(f))
+}
+
+fn trackWheelWord(track: u64[], wheel: u64, t: f64, field: u64) -> u64 {
+    return track[track[6] + (u64(moment(track, t)) * track[2] + wheel) * rigidbase.SAMPLE_WORDS + field]
+}

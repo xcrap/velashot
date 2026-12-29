@@ -1,0 +1,241 @@
+// One description of a solid that rigid bodies, cloth and fields all read.
+// Ports Bloodshot's src/sim/collider.blood. Distances are negative inside, in
+// metres. A shape is a u64[] of WORDS words, all doubles but the first. The
+// kind Field reads its distance from a `motionfield` program.
+import motionfield
+import num
+import rigid
+import rigidbase
+import rigidmath
+import seqhash
+import vec
+import xpbd
+
+enum Solid { Plane, Sphere, Box, Capsule, Cylinder, Field }
+
+const FRICTION = 1
+const STATIC_FRICTION = 2
+const RESTITUTION = 3
+const ADHESION = 4
+const ANGLE = 5
+// The center, or the normal of a plane.
+const PLACE = 6
+// Half sizes of a box, radius and half height of a round shape, the offset of
+// a plane or the node of a field.
+const SIZE = 9
+const TURN = 12
+const WORDS = 16
+const LEAST = 1.0e-6
+
+struct Near {
+    d: f64
+    x: f64
+    y: f64
+    z: f64
+}
+
+fn real(s: u64[], i: u64) -> f64 {
+    return fromBits(s[i])
+}
+
+fn shape(kind: Solid, at: vec.V3, size: vec.V3, turn: rigidmath.Quat) -> u64[] {
+    s = array(WORDS)
+    s[0] = u64(kind)
+    s[FRICTION] = floatBits(0.5)
+    s[STATIC_FRICTION] = floatBits(0.6)
+    s[RESTITUTION] = floatBits(0.2)
+    s[ANGLE] = floatBits(1.05)
+    vec.store(mut s, PLACE, motionfield.cleanVec(at))
+    vec.store(mut s, SIZE, size)
+    q = rigidmath.normal(turn)
+    s[TURN] = floatBits(q.x)
+    s[TURN + 1] = floatBits(q.y)
+    s[TURN + 2] = floatBits(q.z)
+    s[TURN + 3] = floatBits(q.w)
+    return move s
+}
+
+fn sized(x: f64) -> f64 {
+    if rigidmath.finite(x) { return num.max(x, LEAST) }
+    return LEAST
+}
+
+// The free side satisfies dot(normal, p) >= offset.
+fn plane(normal: vec.V3, offset: f64) -> u64[] {
+    return shape(Solid.Plane, motionfield.unitOr(normal, rigidmath.up()), vec.V3(motionfield.clean(offset), 0.0, 0.0), rigidmath.still())
+}
+
+fn sphere(center: vec.V3, radius: f64) -> u64[] {
+    return shape(Solid.Sphere, center, vec.V3(sized(radius), 0.0, 0.0), rigidmath.still())
+}
+
+fn box(center: vec.V3, half: vec.V3, turn: rigidmath.Quat) -> u64[] {
+    return shape(Solid.Box, center, vec.V3(sized(half.x), sized(half.y), sized(half.z)), turn)
+}
+
+// A capsule along Y, 2 * (half + radius) tall.
+fn capsule(center: vec.V3, radius: f64, half: f64, turn: rigidmath.Quat) -> u64[] {
+    return shape(Solid.Capsule, center, vec.V3(sized(radius), num.max(motionfield.clean(half), 0.0), 0.0), turn)
+}
+
+// A closed cylinder along Y, 2 * half tall.
+fn cylinder(center: vec.V3, radius: f64, half: f64, turn: rigidmath.Quat) -> u64[] {
+    return shape(Solid.Cylinder, center, vec.V3(sized(radius), sized(half), 0.0), turn)
+}
+
+// The solid where node `id` of a `motionfield` program is negative.
+fn field(id: u64) -> u64[] {
+    return shape(Solid.Field, rigidmath.zero(), vec.V3(f64(id), 0.0, 0.0), rigidmath.still())
+}
+
+// Set the friction, static friction and bounce.
+fn contact(mut s: u64[], friction: f64, staticFriction: f64, restitution: f64) {
+    s[FRICTION] = floatBits(friction)
+    s[STATIC_FRICTION] = floatBits(staticFriction)
+    s[RESTITUTION] = floatBits(restitution)
+}
+
+fn away(d: f64, n: vec.V3) -> Near {
+    return Near(d, n.x, n.y, n.z)
+}
+
+fn side(x: f64) -> f64 {
+    if x < 0.0 { return -1.0 }
+    return 1.0
+}
+
+fn nearBox(h: vec.V3, p: vec.V3) -> Near {
+    q = vec.V3(num.abs(p.x) - h.x, num.abs(p.y) - h.y, num.abs(p.z) - h.z)
+    out = vec.V3(side(p.x) * num.max(q.x, 0.0), side(p.y) * num.max(q.y, 0.0), side(p.z) * num.max(q.z, 0.0))
+    d = vec.length(out)
+    if d > 1.0e-8 { return away(d, vec.mul(out, 1.0 / d)) }
+    if q.x >= q.y && q.x >= q.z { return Near(q.x, side(p.x), 0.0, 0.0) }
+    if q.y >= q.z { return Near(q.y, 0.0, side(p.y), 0.0) }
+    return Near(q.z, 0.0, 0.0, side(p.z))
+}
+
+fn nearCylinder(r: f64, h: f64, p: vec.V3) -> Near {
+    round = sqrt(p.x * p.x + p.z * p.z)
+    x = 1.0
+    z = 0.0
+    if round > 1.0e-8 {
+        x = p.x / round
+        z = p.z / round
+    }
+    a = round - r
+    b = num.abs(p.y) - h
+    oa = num.max(a, 0.0)
+    ob = num.max(b, 0.0)
+    d = sqrt(oa * oa + ob * ob)
+    if d > 1.0e-8 { return Near(d, x * oa / d, side(p.y) * ob / d, z * oa / d) }
+    if a >= b { return Near(a, x, 0.0, z) }
+    return Near(b, 0.0, side(p.y), 0.0)
+}
+
+fn nearCore(p: vec.V3, r: f64, fallback: vec.V3) -> Near {
+    d = vec.length(p)
+    if d > 1.0e-8 && rigidmath.finite(d) { return away(d - r, vec.mul(p, 1.0 / d)) }
+    return away(d - r, fallback)
+}
+
+// The distance and the outward normal at a point. `f` is the program of a
+// field and may be empty for the other kinds. `t` is in nanoseconds.
+fn near(s: u64[], f: vector, point: vec.V3, t: i64) -> Near {
+    p = motionfield.cleanVec(point)
+    kind = Solid(s[0])
+    if kind == Solid.Plane {
+        n = vec.load(s, PLACE)
+        return away(vec.dot(n, p) - real(s, SIZE), n)
+    }
+    if kind == Solid.Field {
+        id = u64(real(s, SIZE))
+        e = 1.0e-4
+        x = motionfield.at(f, id, vec.V3(p.x + e, p.y, p.z), t) - motionfield.at(f, id, vec.V3(p.x - e, p.y, p.z), t)
+        y = motionfield.at(f, id, vec.V3(p.x, p.y + e, p.z), t) - motionfield.at(f, id, vec.V3(p.x, p.y - e, p.z), t)
+        z = motionfield.at(f, id, vec.V3(p.x, p.y, p.z + e), t) - motionfield.at(f, id, vec.V3(p.x, p.y, p.z - e), t)
+        return away(motionfield.at(f, id, p, t), motionfield.unitOr(vec.V3(x, y, z), rigidmath.up()))
+    }
+    p = vec.sub(p, vec.load(s, PLACE))
+    size = vec.load(s, SIZE)
+    if kind == Solid.Sphere { return nearCore(p, size.x, rigidmath.up()) }
+    q = rigidmath.Quat(real(s, TURN), real(s, TURN + 1), real(s, TURN + 2), real(s, TURN + 3))
+    p = rigidmath.unrotate(q, p)
+    hit = nearCylinder(size.x, size.y, p)
+    if kind == Solid.Box {
+        hit = nearBox(size, p)
+    } else if kind == Solid.Capsule {
+        hit = nearCore(vec.V3(p.x, p.y - num.clamp(p.y, -size.y, size.y), p.z), size.x, vec.V3(1.0, 0.0, 0.0))
+    }
+    return away(hit.d, motionfield.unitOr(rigidmath.rotate(q, vec.V3(hit.x, hit.y, hit.z)), rigidmath.up()))
+}
+
+// The distance alone. Give fields to `near`.
+fn distance(s: u64[], p: vec.V3) -> f64 {
+    none = vector()
+    hit = near(s, none, p, 0)
+    return hit.d
+}
+
+fn hash(s: u64[], mut h: byteVector) {
+    seqhash.putText(mut h, "Collider")
+    seqhash.putU64(mut h, s[0])
+    for i in 1..WORDS { seqhash.putF64(mut h, real(s, i)) }
+}
+
+// Handing a shape on -------------------------------------------------------
+
+// Give a sphere, box or capsule to a rigid body, offset by its center. Returns
+// the collider, or NONE for the other kinds.
+fn addTo(mut w: vector, body: u64, s: u64[], surface: rigidbase.Surface) -> u64 {
+    kind = Solid(s[0])
+    size = vec.load(s, SIZE)
+    c = rigid.NONE
+    if kind == Solid.Sphere {
+        c = rigid.sphere(mut w, body, size.x, surface)
+    } else if kind == Solid.Box {
+        c = rigid.box(mut w, body, size, surface)
+    } else if kind == Solid.Capsule {
+        c = rigid.capsule(mut w, body, size.x, size.y, surface)
+    } else {
+        return rigid.NONE
+    }
+    g = rigidbase.grip(surface)
+    friction = 0.0
+    bounce = 0.0
+    if g.slide > LEAST { friction = num.max(motionfield.clean(real(s, FRICTION)), 0.0) / g.slide }
+    if g.bounce > LEAST { bounce = motionfield.limit(real(s, RESTITUTION), 0.0, 1.0) / g.bounce }
+    rigid.feel(mut w, c, friction, bounce)
+    rigid.place(mut w, c, vec.load(s, PLACE), rigidmath.Quat(real(s, TURN), real(s, TURN + 1), real(s, TURN + 2), real(s, TURN + 3)))
+    return c
+}
+
+// Give a plane to a rigid world as ground. Other kinds give NONE.
+fn addGround(mut w: vector, s: u64[], surface: rigidbase.Surface) -> u64 {
+    if Solid(s[0]) != Solid.Plane { return rigid.NONE }
+    return rigid.plane(mut w, vec.load(s, PLACE), real(s, SIZE), surface)
+}
+
+fn forCloth(s: u64[]) -> u64[] {
+    size = vec.load(s, SIZE)
+    kind = Solid(s[0])
+    if kind == Solid.Plane { return xpbd.plane(vec.load(s, PLACE), size.x) }
+    if kind == Solid.Sphere { return xpbd.sphere(size.x) }
+    if kind == Solid.Box { return xpbd.box(size.x, size.y, size.z) }
+    if kind == Solid.Capsule { return xpbd.capsule(size.x, size.y) }
+    return xpbd.cylinder(size.x, size.y)
+}
+
+// Give a shape to a cloth world and return its slot. A field gives NONE.
+fn addToCloth(mut w: vector, s: u64[]) -> u64 {
+    kind = Solid(s[0])
+    at = vec.load(s, PLACE)
+    if kind == Solid.Field { return rigid.NONE }
+    friction = num.max(motionfield.clean(real(s, FRICTION)), 0.0)
+    held = num.max(motionfield.clean(real(s, STATIC_FRICTION)), friction)
+    solid = forCloth(s)
+    if kind == Solid.Plane { at = rigidmath.zero() }
+    slot = xpbd.addCollider(mut w, solid, at, friction, held)
+    xpbd.bounce(mut w, slot, motionfield.limit(real(s, RESTITUTION), 0.0, 1.0))
+    xpbd.moveCollider(mut w, slot, at, xpbd.Quat(real(s, TURN), real(s, TURN + 1), real(s, TURN + 2), real(s, TURN + 3)), rigidmath.zero(), rigidmath.zero())
+    return slot
+}

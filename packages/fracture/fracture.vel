@@ -1,0 +1,535 @@
+// Break convex solids into closed Voronoi shards. Ports Bloodshot's
+// src/sim/fracture/voronoi_solid.blood. Metres, kilograms, right handed, Y up.
+//
+// A solid is a `rigidpoly` vector: `fracturecleave.box`, `.prism` or
+// `rigidpoly.fromMesh` make one. The result is one vector: a header, one record
+// per shard and one per pair of touching shards.
+import fracturecleave
+import mesh
+import noise
+import num
+import random
+import rigidmath
+import rigidpoly
+import vec
+
+const NONE = 0xFFFFFFFFFFFFFFFF
+
+// Header words of a broken solid.
+const SHARDS = 0
+const PAIRS = 1
+const SOURCE_VOLUME = 2
+const TOTAL_VOLUME = 3
+const PAIR_START = 4
+const HEAD = 8
+
+// Words of a shard record. The mesh and the hull are centred on CENTER.
+const CELL = 0
+const SITE = 1
+const CENTER = 4
+const VOLUME = 7
+const MASS = 8
+const LOW = 9
+const HIGH = 12
+const DISTANCE = 15
+const OUTER = 16
+const INNER = 17
+const MESH = 18
+const MESH_WORDS = 19
+const HULL = 20
+const HULL_WORDS = 21
+const SHARD = 22
+
+// Words of a pair record: two shards with a < b, the area they share, its
+// middle and its normal from a to b.
+const PAIR = 9
+
+// Settings, all doubles but COUNT, SEED, IMPACT, CAP_RINGS and CAP_OCTAVES.
+const COUNT = 0
+const SEED = 1
+const DENSITY = 2
+// Scale of distance per axis: 0.125 stretches the shards along that axis.
+const STRETCH = 3
+// 1 gathers small shards around IMPACT_POINT, within IMPACT_RADIUS metres.
+const IMPACT = 6
+const IMPACT_POINT = 7
+const IMPACT_RADIUS = 10
+const IMPACT_BIAS = 11
+// Texture repeats per metre outside and on broken faces.
+const UV = 12
+const INNER_UV = 13
+// Rough broken faces: rings from 0 to 3, height in metres, waves per metre.
+const CAP_RINGS = 14
+const CAP_HEIGHT = 15
+const CAP_RATE = 16
+const CAP_OCTAVES = 17
+
+fn options(count: u64, seed: u64) -> u64[] {
+    o = array(18)
+    o[COUNT] = count
+    o[SEED] = seed
+    o[DENSITY] = floatBits(2400.0)
+    vec.store(mut o, STRETCH, vec.V3(1.0, 1.0, 1.0))
+    o[IMPACT_RADIUS] = floatBits(0.25)
+    o[IMPACT_BIAS] = floatBits(12.0)
+    o[UV] = floatBits(1.0)
+    o[INNER_UV] = floatBits(2.0)
+    o[CAP_RATE] = floatBits(6.0)
+    o[CAP_OCTAVES] = 4
+    return move o
+}
+
+fn aim(mut o: u64[], point: vec.V3, radius: f64, bias: f64) {
+    o[IMPACT] = 1
+    vec.store(mut o, IMPACT_POINT, point)
+    o[IMPACT_RADIUS] = floatBits(radius)
+    o[IMPACT_BIAS] = floatBits(bias)
+}
+
+fn real(o: u64[], i: u64) -> f64 {
+    return fromBits(o[i])
+}
+
+fn above(x: f64, other: f64) -> f64 {
+    if x > 0.0 && rigidmath.finite(x) { return x }
+    return other
+}
+
+// Sites --------------------------------------------------------------------
+
+// Choose the points that shards grow around, three doubles each.
+fn sites(solid: vector, o: u64[], mut out: vector) {
+    clear(mut out)
+    target = o[COUNT]
+    b = rigidpoly.bounds(solid)
+    if target == 0 || !b.some { return }
+    low = vec.V3(b.lx, b.ly, b.lz)
+    size = vec.sub(vec.V3(b.hx, b.hy, b.hz), low)
+    diagonal = num.max(vec.length(size), 1.0e-6)
+    apart = diagonal * 1.0e-4
+    r = random.seeded(o[SEED] ^ 0x6a09e667f3bcc909)
+    aimed = o[IMPACT] != 0 && real(o, IMPACT_BIAS) > 0.0 && real(o, IMPACT_RADIUS) > 1.0e-5
+    radius = num.max(real(o, IMPACT_RADIUS), 1.0e-5)
+    bias = num.max(real(o, IMPACT_BIAS), 0.0)
+    share = num.clamp(bias / (bias + 2.0), 0.0, 0.80)
+    tries = 0
+    while out.len / 3 < target && tries < target * 128 + 512 {
+        tries = tries + 1
+        clustered = false
+        if aimed && tries < target * 64 { clustered = random.unit(mut r) < share }
+        p = low
+        if clustered {
+            z = random.unit(mut r) * 2.0 - 1.0
+            a = random.unit(mut r) * num.tau()
+            s = sqrt(num.max(0.0, 1.0 - z * z))
+            far = 0.0 - radius * num.log(num.max(random.unit(mut r), 1.0e-6)) * 0.65
+            p = vec.add(vec.load(o, IMPACT_POINT), vec.V3(s * num.cos(a) * far, z * far, s * num.sin(a) * far))
+        } else {
+            x = random.unit(mut r)
+            y = random.unit(mut r)
+            z = random.unit(mut r)
+            p = vec.add(low, vec.V3(x * size.x, y * size.y, z * size.z))
+        }
+        keep = rigidpoly.holds(solid, p, diagonal * 1.0e-6)
+        i = 0
+        while keep && i < out.len {
+            d = vec.sub(rigidpoly.at(out, i), p)
+            keep = vec.dot(d, d) >= apart * apart
+            i = i + 3
+        }
+        if keep { vec.append(mut out, p) }
+    }
+    if out.len == 0 {
+        m = rigidpoly.measure(solid)
+        vec.append(mut out, vec.V3(m.x, m.y, m.z))
+    }
+}
+
+// Faces --------------------------------------------------------------------
+
+// A flat face as a fan. Broken faces take their UVs in their own plane.
+fn flatFace(cell: vector, face: u64, center: vec.V3, scale: f64, mut verts: vector, mut tris: vector) {
+    n = rigidpoly.at(cell, face)
+    base = verts.len / 8
+    u = rigidmath.basis(n)
+    v = vec.cross(n, u)
+    for i in 0..cell[face + 4] {
+        p = rigidpoly.at(cell, face + rigidpoly.FACE + i * 3)
+        t = mesh.Uv(vec.dot(p, u) * scale, vec.dot(p, v) * scale)
+        if cell[face + 3] == NONE { t = fracturecleave.uv(p, n, scale) }
+        mesh.vertex(mut verts, vec.sub(p, center), n, t.u, t.v)
+    }
+    for i in 2..cell[face + 4] { mesh.triangle(mut tris, base, base + i - 1, base + i) }
+}
+
+// A triangle between points i, j and k of `points`, with UVs from `flat`.
+fn roughTriangle(points: vector, flat: vector, i: u64, j: u64, k: u64, center: vec.V3, u: vec.V3, v: vec.V3, n: vec.V3, scale: f64, mut verts: vector, mut tris: vector) {
+    a = rigidpoly.at(points, i * 3)
+    normal = rigidmath.unitFine(vec.cross(vec.sub(rigidpoly.at(points, j * 3), a), vec.sub(rigidpoly.at(points, k * 3), a)), n)
+    base = verts.len / 8
+    for c in 0..3 {
+        at = i
+        if c == 1 { at = j }
+        if c == 2 { at = k }
+        f = rigidpoly.at(flat, at * 3)
+        mesh.vertex(mut verts, vec.sub(rigidpoly.at(points, at * 3), center), normal, vec.dot(f, u) * scale, vec.dot(f, v) * scale)
+    }
+    mesh.triangle(mut tris, base, base + 1, base + 2)
+}
+
+// A rough face of concentric rings, moved along the normal by noise. Both
+// shards of a break move alike and the rim stays, so they fit and stay closed.
+fn roughFace(cell: vector, face: u64, center: vec.V3, site: u64, rings: u64, height: f64, o: u64[], scale: f64, mut verts: vector, mut tris: vector) {
+    count = cell[face + 4]
+    n = rigidpoly.at(cell, face)
+    size = rigidpoly.measureFace(cell, face)
+    middle = vec.V3(size.x, size.y, size.z)
+    way = n
+    if site >= cell[face + 3] { way = rigidmath.neg(n) }
+    u = rigidmath.basis(way)
+    v = vec.cross(way, u)
+    rate = above(real(o, CAP_RATE), 6.0)
+    octaves = rigidmath.greater(rigidmath.lesser(o[CAP_OCTAVES], 8), 1)
+    seed = o[SEED] & 0xFFFFFFFF
+    points = vector()
+    flat = vector()
+    vec.append(mut flat, middle)
+    vec.append(mut points, rigidmath.along(middle, way, height * noise.fbm3(seed, middle.x * rate, middle.y * rate, middle.z * rate, octaves)))
+    for r in 1..rings + 1 {
+        t = f64(r) / f64(rings)
+        for i in 0..count {
+            p = rigidpoly.at(cell, face + rigidpoly.FACE + i * 3)
+            moved = p
+            if r < rings {
+                p = vec.add(middle, vec.mul(vec.sub(p, middle), t))
+                moved = rigidmath.along(p, way, height * (1.0 - t * t) * noise.fbm3(seed, p.x * rate, p.y * rate, p.z * rate, octaves))
+            }
+            vec.append(mut flat, p)
+            vec.append(mut points, moved)
+        }
+    }
+    for i in 0..count { roughTriangle(points, flat, 0, 1 + i, 1 + (i + 1) % count, center, u, v, n, scale, mut verts, mut tris) }
+    for r in 1..rings {
+        a = 1 + (r - 1) * count
+        b = a + count
+        for i in 0..count {
+            j = (i + 1) % count
+            roughTriangle(points, flat, a + i, b + i, b + j, center, u, v, n, scale, mut verts, mut tris)
+            roughTriangle(points, flat, a + i, b + j, a + j, center, u, v, n, scale, mut verts, mut tris)
+        }
+    }
+}
+
+// Cells --------------------------------------------------------------------
+
+// The other finite sites, nearest first by scaled distance. `far` gets the
+// distance of every site.
+fn nearest(scaled: vector, i: u64, mut order: vector, mut far: vector) {
+    clear(mut order)
+    clear(mut far)
+    for j in 0..scaled.len / 3 {
+        d = vec.length(vec.sub(rigidpoly.at(scaled, j * 3), rigidpoly.at(scaled, i * 3)))
+        push(mut far, floatBits(d))
+        // Distances are positive, so their bits sort like the numbers.
+        if j != i && rigidmath.finite(d) { push(mut order, j) }
+    }
+    sortBy(mut order, far)
+}
+
+// Sort `order` by the word it points at, then by itself.
+fn sortBy(mut order: vector, keys: vector) {
+    n = order.len
+    spare = vector(n)
+    for x in order { push(mut spare, x) }
+    width = 1
+    while width < n {
+        for i in 0..n { spare[i] = order[i] }
+        start = 0
+        while start < n {
+            middle = rigidmath.lesser(start + width, n)
+            end = rigidmath.lesser(start + width * 2, n)
+            a = start
+            b = middle
+            for k in start..end {
+                left = a < middle
+                if left && b < end { left = keys[spare[a]] < keys[spare[b]] || (keys[spare[a]] == keys[spare[b]] && spare[a] < spare[b]) }
+                if left {
+                    order[k] = spare[a]
+                    a = a + 1
+                } else {
+                    order[k] = spare[b]
+                    b = b + 1
+                }
+            }
+            start = end
+        }
+        width = width * 2
+    }
+}
+
+fn copyTo(mut out: vector, words: vector) {
+    for x in words { push(mut out, x) }
+}
+
+fn meshTo(mut f: vector, verts: vector, tris: vector) -> u64 {
+    m = mesh.finish(verts, tris)
+    for x in m { push(mut f, x) }
+    return m.len
+}
+
+// Break a solid around chosen points, three doubles each.
+fn breakAt(mut f: vector, solid: vector, points: vector, o: u64[]) {
+    clear(mut f)
+    for i in 0..HEAD { push(mut f, 0) }
+    source = rigidpoly.measure(solid)
+    b = rigidpoly.bounds(solid)
+    if !b.some || !(source.size > 1.0e-15) || points.len < 3 { return }
+    eps = 1.0e-9 * num.max(1.0, vec.length(vec.V3(b.hx - b.lx, b.hy - b.ly, b.hz - b.lz)))
+    scale = vec.load(o, STRETCH)
+    scale = vec.V3(num.max(num.abs(scale.x), 1.0e-3), num.max(num.abs(scale.y), 1.0e-3), num.max(num.abs(scale.z), 1.0e-3))
+    n = points.len / 3
+    scaled = vector(points.len)
+    for i in 0..n { vec.append(mut scaled, vec.scale(rigidpoly.at(points, i * 3), scale)) }
+
+    // Every cell follows the last in `cells`; `starts` holds where.
+    cells = vector()
+    starts = vector()
+    owners = vector()
+    sizes = vector()
+    shardOf = vector(n)
+    order = vector(n)
+    far = vector(n)
+    cell = vector()
+    spare = vector()
+    for i in 0..n {
+        push(mut shardOf, NONE)
+        site = rigidpoly.at(points, i * 3)
+        if rigidmath.finiteV(site) {
+            nearest(scaled, i, mut order, mut far)
+            clear(mut cell)
+            copyTo(mut cell, solid)
+            reach = rigidpoly.reach(cell, rigidpoly.at(scaled, i * 3), scale)
+            k = 0
+            while k < order.len && cell[0] >= 4 {
+                j = order[k]
+                k = k + 1
+                if 0.5 * fromBits(far[j]) > reach + eps * 4.0 {
+                    k = order.len
+                } else {
+                    other = rigidpoly.at(points, j * 3)
+                    g = vec.scale(vec.sub(other, site), vec.scale(scale, scale))
+                    size = vec.length(g)
+                    if size > 1.0e-14 {
+                        normal = vec.mul(g, 1.0 / size)
+                        rigidpoly.clip(mut cell, mut spare, normal, vec.dot(normal, vec.mul(vec.add(site, other), 0.5)), j, eps)
+                        reach = rigidpoly.reach(cell, rigidpoly.at(scaled, i * 3), scale)
+                    }
+                }
+            }
+            if cell[0] >= 4 {
+                m = rigidpoly.measure(cell)
+                if m.size > num.max(source.size * 1.0e-9, 1.0e-15) {
+                    shardOf[i] = owners.len
+                    push(mut owners, i)
+                    push(mut starts, cells.len)
+                    copyTo(mut cells, cell)
+                    push(mut sizes, floatBits(m.size))
+                    vec.append(mut sizes, vec.V3(m.x, m.y, m.z))
+                }
+            }
+        }
+    }
+    push(mut starts, cells.len)
+    count = owners.len
+
+    // The distance from the middle of a cell to its nearest face.
+    inside = vector(count)
+    for s in 0..count {
+        cut(cells, starts[s], starts[s + 1], mut cell)
+        least = 1.0e30
+        face = 1
+        for k in 0..cell[0] {
+            least = num.min(least, vec.dot(rigidpoly.at(cell, face), vec.sub(rigidpoly.at(cell, face + rigidpoly.FACE), rigidpoly.at(sizes, s * 4 + 1))))
+            face = rigidpoly.next(cell, face)
+        }
+        push(mut inside, floatBits(num.max(least, 0.0)))
+    }
+
+    f[SHARDS] = count
+    f[SOURCE_VOLUME] = floatBits(source.size)
+    for i in 0..count * SHARD { push(mut f, 0) }
+    outerUv = above(real(o, UV), 1.0)
+    innerUv = above(real(o, INNER_UV), outerUv)
+    rings = rigidmath.lesser(o[CAP_RINGS], 3)
+    height = above(real(o, CAP_HEIGHT), 0.0)
+    density = num.max(real(o, DENSITY), 1.0e-3)
+    index = wordMap()
+    keys = vector()
+    sums = vector()
+    total = 0.0
+    verts = vector()
+    tris = vector()
+    hull = vector()
+    hullTris = vector()
+    kinds = vector()
+    for s in 0..count {
+        cut(cells, starts[s], starts[s + 1], mut cell)
+        at = HEAD + s * SHARD
+        volume = fromBits(sizes[s * 4])
+        center = rigidpoly.at(sizes, s * 4 + 1)
+        total = total + volume
+        clear(mut verts)
+        clear(mut tris)
+        clear(mut hull)
+        clear(mut hullTris)
+        clear(mut kinds)
+        box = rigidpoly.bounds(cell)
+        face = 1
+        for k in 0..cell[0] {
+            flatFace(cell, face, center, innerUv, mut hull, mut hullTris)
+            neighbor = cell[face + 3]
+            first = tris.len / 3
+            if neighbor == NONE {
+                flatFace(cell, face, center, outerUv, mut verts, mut tris)
+                f[at + OUTER] = f[at + OUTER] + tris.len / 3 - first
+            } else {
+                other = shardOf[neighbor]
+                if rings > 0 && height > 0.0 {
+                    room = fromBits(inside[s])
+                    if other != NONE { room = num.min(room, fromBits(inside[other])) }
+                    roughFace(cell, face, center, owners[s], rings + 1, num.min(height, 0.35 * room), o, innerUv, mut verts, mut tris)
+                } else {
+                    flatFace(cell, face, center, innerUv, mut verts, mut tris)
+                }
+                f[at + INNER] = f[at + INNER] + tris.len / 3 - first
+                if other != NONE { share(cell, face, s, other, mut index, mut keys, mut sums) }
+            }
+            for t in first..tris.len / 3 {
+                if neighbor == NONE { push(mut kinds, 0) } else { push(mut kinds, 1) }
+            }
+            face = rigidpoly.next(cell, face)
+        }
+        f[at + CELL] = owners[s]
+        store(mut f, at + SITE, rigidpoly.at(points, owners[s] * 3))
+        store(mut f, at + CENTER, center)
+        f[at + VOLUME] = floatBits(volume)
+        f[at + MASS] = floatBits(volume * density)
+        store(mut f, at + LOW, vec.sub(vec.V3(box.lx, box.ly, box.lz), center))
+        store(mut f, at + HIGH, vec.sub(vec.V3(box.hx, box.hy, box.hz), center))
+        if o[IMPACT] != 0 { f[at + DISTANCE] = floatBits(vec.length(vec.sub(center, vec.load(o, IMPACT_POINT)))) }
+        f[at + MESH] = f.len
+        f[at + MESH_WORDS] = meshTo(mut f, verts, tris)
+        copyTo(mut f, kinds)
+        f[at + HULL] = f.len
+        f[at + HULL_WORDS] = meshTo(mut f, hull, hullTris)
+    }
+    f[TOTAL_VOLUME] = floatBits(total)
+    f[PAIRS] = keys.len
+    f[PAIR_START] = f.len
+    sort(mut keys)
+    for key in keys {
+        k = index[key] - 1
+        inverse = 1.0 / fromBits(sums[k + 7])
+        push(mut f, key >> 32)
+        push(mut f, key & 0xFFFFFFFF)
+        push(mut f, floatBits(fromBits(sums[k]) * inverse))
+        vec.append(mut f, vec.mul(rigidpoly.at(sums, k + 1), inverse))
+        vec.append(mut f, rigidmath.unitFine(rigidpoly.at(sums, k + 4), rigidmath.up()))
+    }
+}
+
+fn cut(cells: vector, from: u64, to: u64, mut cell: vector) {
+    clear(mut cell)
+    for i in from..to { push(mut cell, cells[i]) }
+}
+
+fn store(mut f: vector, i: u64, p: vec.V3) {
+    f[i] = floatBits(p.x)
+    f[i + 1] = floatBits(p.y)
+    f[i + 2] = floatBits(p.z)
+}
+
+// Add a shared face to the sums of its pair: area, middle, normal, count.
+fn share(cell: vector, face: u64, s: u64, other: u64, mut index: wordMap, mut keys: vector, mut sums: vector) {
+    m = rigidpoly.measureFace(cell, face)
+    if !(m.size > 1.0e-10) { return }
+    n = rigidpoly.at(cell, face)
+    if s > other { n = rigidmath.neg(n) }
+    key = rigidmath.lesser(s, other) << 32 | rigidmath.greater(s, other)
+    if index[key] == 0 {
+        index[key] = sums.len + 1
+        push(mut keys, key)
+        for i in 0..8 { push(mut sums, 0) }
+    }
+    k = index[key] - 1
+    sums[k] = floatBits(fromBits(sums[k]) + m.size)
+    store(mut sums, k + 1, vec.add(rigidpoly.at(sums, k + 1), vec.V3(m.x, m.y, m.z)))
+    store(mut sums, k + 4, vec.add(rigidpoly.at(sums, k + 4), n))
+    sums[k + 7] = floatBits(fromBits(sums[k + 7]) + 1.0)
+}
+
+// Break a solid at random points chosen from the settings.
+fn shatter(mut f: vector, solid: vector, o: u64[]) {
+    points = vector()
+    sites(solid, o, mut points)
+    breakAt(mut f, solid, points, o)
+}
+
+// Results ------------------------------------------------------------------
+
+fn shard(i: u64) -> u64 {
+    return HEAD + i * SHARD
+}
+
+fn value(f: vector, i: u64, word: u64) -> f64 {
+    return fromBits(f[shard(i) + word])
+}
+
+fn place(f: vector, i: u64, word: u64) -> vec.V3 {
+    return rigidpoly.at(f, shard(i) + word)
+}
+
+fn words(f: vector, from: u64, count: u64) -> u64[] {
+    m = array(count)
+    for i in 0..count { m[i] = f[from + i] }
+    return move m
+}
+
+// The Mesh of a shard, around its centre of mass.
+fn meshOf(f: vector, i: u64) -> u64[] {
+    return words(f, f[shard(i) + MESH], f[shard(i) + MESH_WORDS])
+}
+
+// The flat convex Mesh of a shard, for collisions.
+fn hullOf(f: vector, i: u64) -> u64[] {
+    return words(f, f[shard(i) + HULL], f[shard(i) + HULL_WORDS])
+}
+
+// Whether a triangle of the mesh of a shard lies on a broken face.
+fn broken(f: vector, i: u64, triangle: u64) -> bool {
+    return f[f[shard(i) + MESH] + f[shard(i) + MESH_WORDS] + triangle] == 1
+}
+
+// The part of a shard's mesh on broken faces, or the part of the old surface,
+// so that each can have its own material.
+fn part(f: vector, i: u64, inner: bool) -> u64[] {
+    m = meshOf(f, i)
+    v = vector()
+    t = vector()
+    for k in 0..m[1] {
+        if broken(f, i, k) == inner {
+            base = v.len / 8
+            for j in 0..3 {
+                c = mesh.corner(m, k, j)
+                uv = mesh.uvAt(m, c)
+                mesh.vertex(mut v, mesh.position(m, c), mesh.normalAt(m, c), uv.u, uv.v)
+            }
+            mesh.triangle(mut t, base, base + 1, base + 2)
+        }
+    }
+    return mesh.finish(v, t)
+}
+
+fn pair(f: vector, i: u64) -> u64 {
+    return f[PAIR_START] + i * PAIR
+}

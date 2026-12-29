@@ -1,0 +1,467 @@
+// Finds the contacts of a world and solves them. Ports Bloodshot's
+// src/sim/rigid/broadphase.blood, the contact solver of solver.blood and the
+// gathering of world.blood.
+//
+// Every contact becomes a row of ROW words with the directions, arms and
+// masses that the iterations need. Impulses start from those of the previous
+// substep. Friction acts along two tangents inside a round cone.
+import num
+import rigidbase
+import rigidcontact
+import rigidgjk
+import rigidmath
+import vec
+
+// Row fields. A direction has 15 words: itself, its arms on a and b, and the
+// spin that a unit impulse gives a and b.
+const A = 0
+const B = 1
+const INDEX_A = 2
+const INDEX_B = 3
+const POINT = 4
+const NORMAL = 7
+const TANGENT = 22
+const SIDE = 37
+const MASS_A = 52
+const MASS_B = 53
+const DEPTH = 54
+// The depth past the allowed slop.
+const ERROR = 55
+const K_NORMAL = 56
+const K_TANGENT = 57
+const K_SIDE = 58
+const BOUNCE = 59
+const PUSH = 60
+const HOLD = 61
+const SLIDE = 62
+const DRAG = 63
+const J_NORMAL = 64
+const J_TANGENT = 65
+const J_SIDE = 66
+const J_PUSH = 67
+const KEY = 68
+const SURFACE = 69
+const VELOCITY = 70
+const ROW = 73
+
+// Broad phase --------------------------------------------------------------
+
+fn boundsMeet(w: vector, a: u64, b: u64) -> bool {
+    return rigidbase.overlaps(w, a + rigidbase.LOW, rigidbase.at(w, b + rigidbase.LOW), rigidbase.at(w, b + rigidbase.HIGH))
+}
+
+fn before(w: vector, axis: u64, i: u64, j: u64) -> bool {
+    a = rigidbase.real(w, rigidbase.body(w, i) + rigidbase.LOW + axis)
+    b = rigidbase.real(w, rigidbase.body(w, j) + rigidbase.LOW + axis)
+    if a < b { return true }
+    if a > b { return false }
+    return i < j
+}
+
+// A stable merge sort of bodies by their low side on an axis.
+fn order(w: vector, axis: u64, mut list: vector) {
+    n = list.len
+    spare = vector(n)
+    for x in list { push(mut spare, x) }
+    width = 1
+    while width < n {
+        start = 0
+        while start < n {
+            i = start
+            mid = rigidmath.lesser(start + width, n)
+            j = mid
+            end = rigidmath.lesser(start + width * 2, n)
+            for k in start..end {
+                left = j >= end
+                if !left && i < mid { left = before(w, axis, list[i], list[j]) }
+                if left {
+                    spare[k] = list[i]
+                    i = i + 1
+                } else {
+                    spare[k] = list[j]
+                    j = j + 1
+                }
+            }
+            start = end
+        }
+        for k in 0..n { list[k] = spare[k] }
+        width = width * 2
+    }
+}
+
+// Collect the pairs a < b whose bounds meet and that hold a moving body, as
+// a << 32 | b in ascending order.
+fn pairs(w: vector, mut out: vector) {
+    clear(mut out)
+    n = w[rigidbase.BODIES + 1]
+    if n <= 12 {
+        for i in 0..n {
+            a = rigidbase.body(w, i)
+            for j in i + 1..n {
+                b = rigidbase.body(w, j)
+                if rigidbase.isMoving(w, a) || rigidbase.isMoving(w, b) {
+                    if boundsMeet(w, a, b) { push(mut out, i << 32 | j) }
+                }
+            }
+        }
+        return
+    }
+    // Sweep along the axis on which the bodies spread widest.
+    sum = rigidmath.zero()
+    square = rigidmath.zero()
+    list = vector(n)
+    for i in 0..n {
+        b = rigidbase.body(w, i)
+        c = vec.mul(vec.add(rigidbase.at(w, b + rigidbase.LOW), rigidbase.at(w, b + rigidbase.HIGH)), 0.5)
+        if rigidmath.finiteV(c) {
+            sum = vec.add(sum, c)
+            square = vec.add(square, vec.scale(c, c))
+            push(mut list, i)
+        }
+    }
+    spread = rigidmath.along(square, vec.scale(sum, sum), -1.0 / f64(n))
+    axis = 2
+    if spread.y >= spread.z { axis = 1 }
+    if spread.x >= spread.y && spread.x >= spread.z { axis = 0 }
+    order(w, axis, mut list)
+    for i in 0..list.len {
+        a = rigidbase.body(w, list[i])
+        end = rigidbase.real(w, a + rigidbase.HIGH + axis)
+        moving = rigidbase.isMoving(w, a)
+        j = i + 1
+        while j < list.len {
+            b = rigidbase.body(w, list[j])
+            if rigidbase.real(w, b + rigidbase.LOW + axis) > end {
+                j = list.len
+            } else {
+                if moving || rigidbase.isMoving(w, b) {
+                    if boundsMeet(w, a, b) { push(mut out, rigidbase.pairKey(list[i], list[j])) }
+                }
+                j = j + 1
+            }
+        }
+    }
+    sort(mut out)
+}
+
+// Rows ---------------------------------------------------------------------
+
+fn contactKey(a: u64, b: u64, sa: u64, sb: u64, feature: u64) -> u64 {
+    h = a * 0x9e3779b97f4a7c15
+    h = (h ^ (b + 0x517cc1b727220a95)) * 0xbf58476d1ce4e5b9
+    h = (h ^ (sa << 16 | sb)) * 0x94d049bb133111eb
+    h = h ^ feature
+    return h ^ (h >> 31)
+}
+
+// Append a direction with its arms and spins. The masses are known by then.
+fn addDirection(mut rows: vector, w: vector, a: u64, b: u64, movesA: bool, movesB: bool, ra: vec.V3, rb: vec.V3, d: vec.V3) {
+    na = vec.cross(ra, d)
+    nb = vec.cross(rb, d)
+    vec.append(mut rows, d)
+    vec.append(mut rows, na)
+    vec.append(mut rows, nb)
+    if movesA { vec.append(mut rows, rigidbase.applyAt(w, a + rigidbase.INV_WORLD, na)) } else { vec.append(mut rows, rigidmath.zero()) }
+    if movesB { vec.append(mut rows, rigidbase.applyAt(w, b + rigidbase.INV_WORLD, nb)) } else { vec.append(mut rows, rigidmath.zero()) }
+}
+
+fn effective(rows: vector, d: u64, mass: f64) -> f64 {
+    k = mass + vec.dot(rigidbase.at(rows, d + 3), rigidbase.at(rows, d + 9)) + vec.dot(rigidbase.at(rows, d + 6), rigidbase.at(rows, d + 12))
+    if k > 1.0e-10 { return 1.0 / k }
+    return 0.0
+}
+
+// Append the row of contact c in `raw` between colliders ca and cb. A static
+// ground has cb NONE.
+fn addRow(w: vector, dt: f64, ia: u64, ib: u64, ca: u64, cb: u64, key: u64, raw: vector, c: u64, mut rows: vector) {
+    a = rigidbase.body(w, ia)
+    b = rigidbase.partner(w, ib)
+    ma = rigidbase.freeMass(w, a)
+    mb = rigidbase.freeMass(w, b)
+    if ma + mb <= 0.0 { return }
+    p = rigidbase.at(raw, c)
+    n = rigidmath.unitOr(rigidbase.at(raw, c + 3), rigidmath.up())
+    depth = fromBits(raw[c + 6])
+    ra = vec.sub(p, rigidbase.at(w, a))
+    rb = vec.sub(p, rigidbase.at(w, b))
+    // Sleeping bodies have no speed, and neither has the ground.
+    rv = vec.sub(rigidbase.velocityAt(w, a, p), rigidbase.velocityAt(w, b, p))
+    r = rows.len
+    push(mut rows, a)
+    push(mut rows, b)
+    push(mut rows, ia)
+    push(mut rows, ib)
+    vec.append(mut rows, p)
+    t = rigidmath.tangent(n)
+    addDirection(mut rows, w, a, b, ma > 0.0, mb > 0.0, ra, rb, n)
+    addDirection(mut rows, w, a, b, ma > 0.0, mb > 0.0, ra, rb, t)
+    addDirection(mut rows, w, a, b, ma > 0.0, mb > 0.0, ra, rb, vec.cross(n, t))
+    ga = rigidbase.grip(rigidbase.Surface(w[ca + rigidbase.SURFACE]))
+    gb = rigidbase.grip(rigidbase.Surface(raw[c + 8]))
+    friction = rigidbase.real(w, ca + rigidbase.FRICTION)
+    bounce = rigidbase.real(w, ca + rigidbase.BOUNCE)
+    if cb != rigidbase.NONE {
+        friction = friction * rigidbase.real(w, cb + rigidbase.FRICTION)
+        bounce = bounce * rigidbase.real(w, cb + rigidbase.BOUNCE)
+    }
+    friction = num.max(friction, 0.0)
+    // Loose ground lets things sink in a little without a bounce.
+    error = depth - (rigidbase.real(w, rigidbase.SLOP) + gb.sinkage * 0.08)
+    into = vec.dot(rv, n)
+    back = 0.0
+    if into < -rigidbase.real(w, rigidbase.BOUNCE_SPEED) { back = rigidmath.clamp(num.max(ga.bounce, gb.bounce) * bounce, 0.0, 0.95) * into }
+    push(mut rows, floatBits(ma))
+    push(mut rows, floatBits(mb))
+    push(mut rows, floatBits(depth))
+    push(mut rows, floatBits(error))
+    push(mut rows, floatBits(effective(rows, r + NORMAL, ma + mb)))
+    push(mut rows, floatBits(effective(rows, r + TANGENT, ma + mb)))
+    push(mut rows, floatBits(effective(rows, r + SIDE, ma + mb)))
+    push(mut rows, floatBits(back))
+    push(mut rows, floatBits(rigidmath.clamp(rigidbase.real(w, rigidbase.BAUMGARTE) / dt * num.max(error, 0.0), 0.0, 6.0)))
+    push(mut rows, floatBits(sqrt(ga.hold * gb.hold) * friction))
+    push(mut rows, floatBits(sqrt(ga.slide * gb.slide) * friction))
+    push(mut rows, floatBits(gb.drag))
+    warm = rigidbase.lookup(w, rigidbase.WARM_MAP, key)
+    keep = rigidbase.real(w, rigidbase.WARM_START)
+    for i in 0..3 {
+        if warm == 0 { push(mut rows, 0) } else { push(mut rows, floatBits(rigidbase.real(w, w[rigidbase.WARM] + (warm - 1) * 3 + i) * keep)) }
+    }
+    push(mut rows, 0)
+    push(mut rows, key)
+    push(mut rows, raw[c + 8])
+    vec.append(mut rows, rv)
+}
+
+fn addRows(w: vector, dt: f64, ia: u64, ib: u64, tag: u64, ca: u64, cb: u64, sa: u64, sb: u64, raw: vector, mut rows: vector) {
+    c = 0
+    while c < raw.len {
+        addRow(w, dt, ia, ib, ca, cb, contactKey(ia, tag, sa, sb, raw[c + 7]), raw, c, mut rows)
+        c = c + rigidcontact.RAW
+    }
+}
+
+fn stirs(w: vector, b: u64) -> bool {
+    if !rigidbase.isMoving(w, b) { return false }
+    v = rigidbase.at(w, b + rigidbase.VEL)
+    s = rigidbase.at(w, b + rigidbase.SPIN)
+    return vec.dot(v, v) > 0.0064 || vec.dot(s, s) > 0.0144
+}
+
+// Collide everything that moves and write the rows.
+fn gather(mut w: vector, dt: f64, mut rows: vector, mut raw: vector, mut t: vector, mut pts: vector, mut hits: vector) {
+    clear(mut rows)
+    for i in 0..w[rigidbase.BODIES + 1] {
+        a = rigidbase.body(w, i)
+        next = 0
+        if rigidbase.isMoving(w, a) { next = w[a + rigidbase.FIRST] }
+        sa = 0
+        while next != 0 {
+            c = rigidbase.collider(w, next - 1)
+            next = w[c + rigidbase.NEXT]
+            kind = rigidbase.Shape(w[c + rigidbase.KIND])
+            for k in 0..w[rigidbase.PLANES + 1] {
+                clear(mut raw)
+                p = rigidbase.item(w, rigidbase.PLANES, k)
+                match kind {
+                    Box { rigidcontact.boxPlane(w, c, p, mut pts, mut raw) }
+                    Sphere { rigidcontact.spherePlane(w, rigidcontact.center(w, c), rigidcontact.half(w, c, 0), p, 0, mut raw) }
+                    Capsule {
+                        rigidcontact.spherePlane(w, rigidcontact.tipA(w, c), rigidcontact.half(w, c, 0), p, 1, mut raw)
+                        rigidcontact.spherePlane(w, rigidcontact.tipB(w, c), rigidcontact.half(w, c, 0), p, 2, mut raw)
+                    }
+                    Hull { rigidgjk.hullPlane(w, c, p, mut pts, mut raw) }
+                }
+                addRows(w, dt, i, rigidbase.NONE, 0x70000000 + k, c, rigidbase.NONE, sa, 0, raw, mut rows)
+            }
+            for k in 0..w[rigidbase.MESHES + 1] {
+                clear(mut raw)
+                m = w[w[rigidbase.MESHES] + k]
+                match kind {
+                    Box { rigidcontact.boxMesh(w, c, m, mut t, mut pts, mut hits, mut raw) }
+                    Sphere { rigidcontact.sphereMesh(w, rigidcontact.center(w, c), rigidcontact.half(w, c, 0), m, mut t, mut pts, mut hits, mut raw) }
+                    Capsule { rigidcontact.capsuleMesh(w, c, m, mut t, mut pts, mut hits, mut raw) }
+                    Hull { rigidgjk.hullMesh(w, c, m, mut t, mut pts, mut hits, mut raw) }
+                }
+                addRows(w, dt, i, rigidbase.NONE, 0x74000000 + k, c, rigidbase.NONE, sa, 0, raw, mut rows)
+            }
+            if w[rigidbase.FIELD] != 0 {
+                clear(mut raw)
+                match kind {
+                    Box { rigidcontact.boxField(w, c, mut t, mut pts, mut raw) }
+                    Sphere { rigidcontact.sphereField(w, rigidcontact.center(w, c), rigidcontact.half(w, c, 0), 0, mut raw) }
+                    Capsule { rigidcontact.capsuleField(w, c, mut raw) }
+                    Hull { rigidgjk.hullField(w, c, mut pts, mut raw) }
+                }
+                addRows(w, dt, i, rigidbase.NONE, 0x78000000, c, rigidbase.NONE, sa, 0, raw, mut rows)
+            }
+            sa = sa + 1
+        }
+    }
+    pairs(w, mut hits)
+    for pair in hits {
+        i = pair >> 32
+        j = pair & 0xFFFFFFFF
+        if !rigidbase.ignored(w, i, j) {
+            a = rigidbase.body(w, i)
+            b = rigidbase.body(w, j)
+            nextA = w[a + rigidbase.FIRST]
+            sa = 0
+            while nextA != 0 {
+                ca = rigidbase.collider(w, nextA - 1)
+                nextA = w[ca + rigidbase.NEXT]
+                nextB = w[b + rigidbase.FIRST]
+                sb = 0
+                while nextB != 0 {
+                    cb = rigidbase.collider(w, nextB - 1)
+                    nextB = w[cb + rigidbase.NEXT]
+                    clear(mut raw)
+                    rigidgjk.collide(w, ca, cb, mut t, mut pts, mut raw)
+                    if raw.len > 0 {
+                        // Only a clear push wakes a sleeper, so that resting
+                        // stacks come to an end.
+                        if w[a + rigidbase.ASLEEP] != 0 && stirs(w, b) { rigidbase.wake(mut w, a) }
+                        if w[b + rigidbase.ASLEEP] != 0 && stirs(w, a) { rigidbase.wake(mut w, b) }
+                        addRows(w, dt, i, j, j, ca, cb, sa, sb, raw, mut rows)
+                    }
+                    sb = sb + 1
+                }
+                sa = sa + 1
+            }
+        }
+    }
+}
+
+// Iterations ---------------------------------------------------------------
+
+// Add x times a direction of a row to the motion at `field` of its bodies.
+fn kick(mut w: vector, rows: vector, r: u64, d: u64, field: u64, x: f64) {
+    a = rows[r + A] + field
+    b = rows[r + B] + field
+    ma = fromBits(rows[r + MASS_A]) * x
+    mb = fromBits(rows[r + MASS_B]) * x
+    for k in 0..3 {
+        n = fromBits(rows[d + k])
+        w[a + k] = floatBits(fromBits(w[a + k]) + n * ma)
+        w[b + k] = floatBits(fromBits(w[b + k]) - n * mb)
+        w[a + 3 + k] = floatBits(fromBits(w[a + 3 + k]) + fromBits(rows[d + 9 + k]) * x)
+        w[b + 3 + k] = floatBits(fromBits(w[b + 3 + k]) - fromBits(rows[d + 12 + k]) * x)
+    }
+}
+
+// The speed at which the bodies of a row part along a direction.
+fn parting(w: vector, rows: vector, r: u64, d: u64, field: u64) -> f64 {
+    a = rows[r + A] + field
+    b = rows[r + B] + field
+    x = fromBits(rows[d]) * (fromBits(w[a]) - fromBits(w[b])) + fromBits(rows[d + 1]) * (fromBits(w[a + 1]) - fromBits(w[b + 1])) + fromBits(rows[d + 2]) * (fromBits(w[a + 2]) - fromBits(w[b + 2]))
+    y = fromBits(rows[d + 3]) * fromBits(w[a + 3]) + fromBits(rows[d + 4]) * fromBits(w[a + 4]) + fromBits(rows[d + 5]) * fromBits(w[a + 5])
+    return x + y - (fromBits(rows[d + 6]) * fromBits(w[b + 3]) + fromBits(rows[d + 7]) * fromBits(w[b + 4]) + fromBits(rows[d + 8]) * fromBits(w[b + 5]))
+}
+
+fn warmStart(mut w: vector, rows: vector) {
+    r = 0
+    while r < rows.len {
+        kick(mut w, rows, r, r + NORMAL, rigidbase.VEL, fromBits(rows[r + J_NORMAL]))
+        kick(mut w, rows, r, r + TANGENT, rigidbase.VEL, fromBits(rows[r + J_TANGENT]))
+        kick(mut w, rows, r, r + SIDE, rigidbase.VEL, fromBits(rows[r + J_SIDE]))
+        r = r + ROW
+    }
+}
+
+// One pass over the speeds of all rows, forward or backward.
+fn solveSpeeds(mut w: vector, mut rows: vector, reversed: bool) {
+    count = rows.len / ROW
+    for step in 0..count {
+        r = step * ROW
+        if reversed { r = (count - 1 - step) * ROW }
+        old = fromBits(rows[r + J_NORMAL])
+        jn = num.max(old - (parting(w, rows, r, r + NORMAL, rigidbase.VEL) + fromBits(rows[r + BOUNCE])) * fromBits(rows[r + K_NORMAL]), 0.0)
+        rows[r + J_NORMAL] = floatBits(jn)
+        kick(mut w, rows, r, r + NORMAL, rigidbase.VEL, jn - old)
+        v1 = parting(w, rows, r, r + TANGENT, rigidbase.VEL)
+        v2 = parting(w, rows, r, r + SIDE, rigidbase.VEL)
+        most = fromBits(rows[r + SLIDE]) * jn
+        if v1 * v1 + v2 * v2 < 0.0025 { most = fromBits(rows[r + HOLD]) * jn }
+        old1 = fromBits(rows[r + J_TANGENT])
+        old2 = fromBits(rows[r + J_SIDE])
+        j1 = old1 - v1 * fromBits(rows[r + K_TANGENT])
+        j2 = old2 - v2 * fromBits(rows[r + K_SIDE])
+        size = j1 * j1 + j2 * j2
+        if size > most * most {
+            k = 0.0
+            if most > 0.0 && size > 1.0e-20 { k = most / sqrt(size) }
+            j1 = j1 * k
+            j2 = j2 * k
+        }
+        rows[r + J_TANGENT] = floatBits(j1)
+        rows[r + J_SIDE] = floatBits(j2)
+        kick(mut w, rows, r, r + TANGENT, rigidbase.VEL, j1 - old1)
+        kick(mut w, rows, r, r + SIDE, rigidbase.VEL, j2 - old2)
+    }
+}
+
+// Move overlapping bodies apart by small shifts that add no speed.
+fn solvePlaces(mut w: vector, rows: vector, beta: f64, reversed: bool) {
+    gain = rigidmath.clamp(beta * 1.2, 0.05, 0.80)
+    count = rows.len / ROW
+    for step in 0..count {
+        r = step * ROW
+        if reversed { r = (count - 1 - step) * ROW }
+        error = fromBits(rows[r + ERROR])
+        if error > 0.0 {
+            left = error - parting(w, rows, r, r + NORMAL, rigidbase.SHIFT)
+            j = num.min(left * gain, 0.05) * fromBits(rows[r + K_NORMAL])
+            if left > 1.0e-6 && j > 1.0e-12 { kick(mut w, rows, r, r + NORMAL, rigidbase.SHIFT, j) }
+        }
+    }
+}
+
+// The older correction by a separate set of speeds.
+fn solvePushes(mut w: vector, mut rows: vector) {
+    r = 0
+    while r < rows.len {
+        goal = fromBits(rows[r + PUSH])
+        if goal > 0.0 {
+            old = fromBits(rows[r + J_PUSH])
+            j = num.max(old + (goal - parting(w, rows, r, r + NORMAL, rigidbase.PUSH_VEL)) * fromBits(rows[r + K_NORMAL]), 0.0)
+            rows[r + J_PUSH] = floatBits(j)
+            kick(mut w, rows, r, r + NORMAL, rigidbase.PUSH_VEL, j - old)
+        }
+        r = r + ROW
+    }
+}
+
+// Remember the impulses, brake on loose ground and log the hard contacts.
+fn finish(mut w: vector, rows: vector, now: f64, dt: f64) {
+    rigidbase.forget(mut w, rigidbase.WARM_MAP)
+    w[rigidbase.WARM + 1] = 0
+    hard = rigidbase.real(w, rigidbase.EVENT_IMPULSE)
+    quick = rigidbase.real(w, rigidbase.EVENT_SLIP)
+    r = 0
+    while r < rows.len {
+        jn = fromBits(rows[r + J_NORMAL])
+        n = rigidbase.at(rows, r + NORMAL)
+        if jn > 0.0 {
+            e = rigidbase.grow(mut w, rigidbase.WARM)
+            for k in 0..3 { w[e + k] = rows[r + J_NORMAL + k] }
+            count = w[rigidbase.WARM + 1]
+            rigidbase.insert(mut w, rigidbase.WARM_MAP, rows[r + KEY], count)
+            drag = fromBits(rows[r + DRAG])
+            a = rows[r + A]
+            if drag > 0.0 && w[a + rigidbase.INV_MASS] != 0 {
+                v = rigidbase.at(w, a + rigidbase.VEL)
+                flat = rigidmath.along(v, n, -vec.dot(v, n))
+                rigidbase.put(mut w, a + rigidbase.VEL, rigidmath.along(v, flat, -rigidmath.clamp(drag * dt * 0.15, 0.0, 0.12)))
+            }
+            rv = rigidbase.at(rows, r + VELOCITY)
+            slip = vec.length(rigidmath.along(rv, n, -vec.dot(rv, n)))
+            if jn >= hard || (jn > 1.0e-2 && slip >= quick) {
+                j1 = fromBits(rows[r + J_TANGENT])
+                j2 = fromBits(rows[r + J_SIDE])
+                rigidbase.stage(mut w, now, rows[r + INDEX_A], rows[r + INDEX_B], rigidbase.at(rows, r + POINT), n, jn, sqrt(j1 * j1 + j2 * j2))
+                rigidbase.record(mut w, rv, slip, rows[r + SURFACE], fromBits(rows[r + DEPTH]))
+            }
+        }
+        r = r + ROW
+    }
+}

@@ -1,0 +1,903 @@
+// Break thin curved shells such as windscreens, lenses and panels into bevelled
+// shards, and throw the shards. Ports Bloodshot's
+// src/sim/fracture/voronoi_shell.blood and voronoi_shell_seeds.blood. Metres,
+// kilograms and seconds, Y up.
+//
+// The source is an open Mesh. Shards keep its smooth normals and UVs on both
+// faces and are as thick as asked, inward from the surface.
+import fracture
+import mesh
+import meshops
+import num
+import random
+import rigidmath
+import rigidpoly
+import vec
+
+const NONE = 0xFFFFFFFFFFFFFFFF
+
+// ---- Source triangles ----
+
+// A usable triangle: three corners, its area, and three words that are 1 on an
+// open edge of the source, in the order 01, 12, 20.
+const TRI = 7
+
+fn at(v: vector, i: u64) -> vec.V3 {
+    return rigidpoly.at(v, i)
+}
+
+fn random01(seed: u64, lane: u64) -> f64 {
+    return (f64(random.word(seed, lane) >> 40) + 0.5) / 16777216.0
+}
+
+fn either(seed: u64, lane: u64) -> f64 {
+    return random01(seed, lane) * 2.0 - 1.0
+}
+
+fn triangles(m: u64[], mut tris: vector) {
+    clear(mut tris)
+    for t in 0..m[1] {
+        a = mesh.position(m, mesh.corner(m, t, 0))
+        b = mesh.position(m, mesh.corner(m, t, 1))
+        c = mesh.position(m, mesh.corner(m, t, 2))
+        area = 0.5 * vec.length(vec.cross(vec.sub(b, a), vec.sub(c, a)))
+        if rigidmath.finite(area) && area > 1.0e-12 {
+            for k in 0..3 { push(mut tris, mesh.corner(m, t, k)) }
+            push(mut tris, floatBits(area))
+            for k in 0..3 { push(mut tris, 0) }
+        }
+    }
+}
+
+fn box(m: u64[], tris: vector) -> mesh.Box {
+    low = vec.V3(0.0, 0.0, 0.0)
+    high = low
+    for i in 0..tris.len / TRI {
+        for k in 0..3 {
+            p = mesh.position(m, tris[i * TRI + k])
+            if i + k == 0 {
+                low = p
+                high = p
+            }
+            low = rigidmath.lowest(low, p)
+            high = rigidmath.highest(high, p)
+        }
+    }
+    return mesh.Box(low.x, low.y, low.z, high.x, high.y, high.z)
+}
+
+// A place as a word on a lattice of 2^21 steps along the longest side.
+fn key(b: mesh.Box, p: vec.V3) -> u64 {
+    span = num.max(b.hx - b.lx, num.max(b.hy - b.ly, b.hz - b.lz))
+    k = 1000000.0
+    if span > 1.0e-7 { k = 1000000.0 / span }
+    x = u64(num.clamp(num.floor((p.x - b.lx) * k + 0.5), 0.0, 2097150.0))
+    y = u64(num.clamp(num.floor((p.y - b.ly) * k + 0.5), 0.0, 2097150.0))
+    z = u64(num.clamp(num.floor((p.z - b.lz) * k + 0.5), 0.0, 2097150.0))
+    return x | y << 21 | z << 42
+}
+
+// Mark the open edges. Corners at one place count as one, so a seam in the UVs
+// is not an edge.
+fn markEdges(m: u64[], b: mesh.Box, mut tris: vector) {
+    ids = wordMap()
+    canon = array(m[0])
+    for i in 0..m[0] {
+        k = key(b, mesh.position(m, i))
+        if !hasKey(ids, k) { ids[k] = i }
+        canon[i] = ids[k]
+    }
+    edges = wordMap()
+    for i in 0..tris.len / TRI {
+        for k in 0..3 { edges[canon[tris[i * TRI + k]] << 32 | canon[tris[i * TRI + (k + 1) % 3]]] = 1 }
+    }
+    for i in 0..tris.len / TRI {
+        for k in 0..3 {
+            if edges[canon[tris[i * TRI + (k + 1) % 3]] << 32 | canon[tris[i * TRI + k]]] == 0 { tris[i * TRI + 4 + k] = 1 }
+        }
+    }
+}
+
+// ---- Seeds, from voronoi_shell_seeds.blood ----
+
+fn pick(sums: vector, target: f64) -> u64 {
+    low = 0
+    high = sums.len - 1
+    while low < high {
+        middle = low + (high - low) / 2
+        if fromBits(sums[middle]) < target { low = middle + 1 } else { high = middle }
+    }
+    return low
+}
+
+fn corners(m: u64[], tris: vector, i: u64, k: u64) -> vec.V3 {
+    return mesh.position(m, tris[i * TRI + k])
+}
+
+fn inside(m: u64[], tris: vector, i: u64, u1: f64, u2: f64) -> vec.V3 {
+    r = sqrt(u1)
+    p = vec.mul(corners(m, tris, i, 0), 1.0 - r)
+    p = rigidmath.along(p, corners(m, tris, i, 1), r * (1.0 - u2))
+    return rigidmath.along(p, corners(m, tris, i, 2), r * u2)
+}
+
+fn closest(m: u64[], tris: vector, i: u64, p: vec.V3) -> vec.V3 {
+    return rigidmath.onTriangle(p, corners(m, tris, i, 0), corners(m, tris, i, 1), corners(m, tris, i, 2))
+}
+
+// Add seeds spread evenly over the surface, as in tempered glass. Seeds are
+// three doubles each, and every pass adds to the last.
+fn even(m: u64[], count: u64, seed: u64, mut seeds: vector) {
+    tris = vector()
+    triangles(m, mut tris)
+    sums = vector()
+    total = 0.0
+    for i in 0..tris.len / TRI {
+        total = total + fromBits(tris[i * TRI + 3])
+        push(mut sums, floatBits(total))
+    }
+    if !(total > 0.0) { return }
+    for i in 0..count {
+        t = pick(sums, random01(seed, i * 3) * total)
+        vec.append(mut seeds, inside(m, tris, t, random01(seed, i * 3 + 1), random01(seed, i * 3 + 2)))
+    }
+}
+
+// Add seeds that crowd around an impact. A focus of 0 spreads them evenly and
+// 8 is the sharpest.
+fn around(m: u64[], point: vec.V3, count: u64, focus: f64, seed: u64, mut seeds: vector) {
+    if !rigidmath.finiteV(point) { return }
+    tris = vector()
+    triangles(m, mut tris)
+    if tris.len == 0 { return }
+    b = box(m, tris)
+    size = num.max(vec.length(vec.V3(b.hx - b.lx, b.hy - b.ly, b.hz - b.lz)), 1.0e-5)
+    f = 2.0
+    if rigidmath.finite(focus) { f = num.clamp(focus, 0.0, 8.0) }
+    sums = vector()
+    total = 0.0
+    for i in 0..tris.len / TRI {
+        far = vec.length(vec.sub(closest(m, tris, i, point), point)) / size + 0.04
+        total = total + fromBits(tris[i * TRI + 3]) * num.pow(1.0 / far, f)
+        push(mut sums, floatBits(total))
+    }
+    for i in 0..count {
+        t = pick(sums, random01(seed, i * 4) * total)
+        p = inside(m, tris, t, random01(seed, i * 4 + 1), random01(seed, i * 4 + 2))
+        a = corners(m, tris, t, 0)
+        span = num.max(vec.length(vec.sub(corners(m, tris, t, 1), a)), vec.length(vec.sub(corners(m, tris, t, 2), a)))
+        // Pull seeds inward on large triangles, so that a plain quad works too.
+        if f > 0.05 && span > 0.08 * size { p = vec.mix(closest(m, tris, t, point), p, num.pow(random01(seed, i * 4 + 3), 1.0 + 0.55 * f)) }
+        vec.append(mut seeds, p)
+    }
+}
+
+// Add the rays and rings of a spider web, projected onto the surface. A jitter
+// of 0.25 is usual.
+fn web(m: u64[], point: vec.V3, rays: u64, rings: u64, jitter: f64, seed: u64, mut seeds: vector) {
+    if rays == 0 || rings == 0 || !rigidmath.finiteV(point) { return }
+    tris = vector()
+    triangles(m, mut tris)
+    n = tris.len / TRI
+    if n == 0 { return }
+    middles = array(n * 3)
+    best = 1.0e300
+    origin = corners(m, tris, 0, 0)
+    normal = vec.V3(0.0, 0.0, 1.0)
+    for i in 0..n {
+        a = corners(m, tris, i, 0)
+        c = corners(m, tris, i, 1)
+        d = corners(m, tris, i, 2)
+        vec.store(mut middles, i * 3, vec.mul(vec.add(vec.add(a, c), d), 1.0 / 3.0))
+        p = rigidmath.onTriangle(point, a, c, d)
+        far = vec.length(vec.sub(p, point))
+        if far < best {
+            best = far
+            origin = p
+            normal = rigidmath.unitOr(vec.cross(vec.sub(c, a), vec.sub(d, a)), rigidmath.up())
+        }
+    }
+    tree = meshops.tree(middles)
+    x = rigidmath.basis(normal)
+    y = vec.cross(normal, x)
+    b = box(m, tris)
+    most = num.max(vec.length(vec.V3(b.hx - b.lx, b.hy - b.ly, b.hz - b.lz)) * 0.55, 1.0e-4)
+    wobble = 0.25
+    if rigidmath.finite(jitter) { wobble = num.clamp01(jitter) }
+    vec.append(mut seeds, origin)
+    hits = vector()
+    for ring in 0..rings {
+        far = most * num.pow((f64(ring) + 0.55) / f64(rings), 1.45)
+        for ray in 0..rays {
+            lane = (ring * rays + ray) * 2
+            angle = (f64(ray) + 0.5 * f64(ring % 2) + wobble * 0.38 * either(seed, lane)) * num.tau() / f64(rays)
+            r = num.max(far * (1.0 + wobble * 0.25 * either(seed, lane + 1)), most * 0.005)
+            probe = rigidmath.along(rigidmath.along(origin, x, r * num.cos(angle)), y, r * num.sin(angle))
+            clear(mut hits)
+            meshops.nearestMany(tree, probe, rigidmath.lesser(12, n), mut hits)
+            place = origin
+            best = 1.0e300
+            for k in 0..hits.len / 2 {
+                p = closest(m, tris, hits[k * 2], probe)
+                d = vec.length(vec.sub(p, probe))
+                if d < best {
+                    best = d
+                    place = p
+                }
+            }
+            vec.append(mut seeds, place)
+        }
+    }
+}
+
+fn safeScale(a: vec.V3) -> vec.V3 {
+    x = 1.0
+    y = 1.0
+    z = 1.0
+    if rigidmath.finite(a.x) && a.x > 1.0e-4 { x = a.x }
+    if rigidmath.finite(a.y) && a.y > 1.0e-4 { y = a.y }
+    if rigidmath.finite(a.z) && a.z > 1.0e-4 { z = a.z }
+    return vec.V3(x, y, z)
+}
+
+// Move seeds by up to `jitter` metres and drop those closer than `spacing` to
+// an earlier one, measured with the axes scaled by `stretch`. Usual values are
+// a spacing of 0.0005 and no jitter.
+fn settle(mut seeds: vector, spacing: f64, jitter: f64, stretch: vec.V3, seed: u64) {
+    raw = vector(seeds.len)
+    for x in seeds { push(mut raw, x) }
+    clear(mut seeds)
+    scale = safeScale(stretch)
+    least = 1.0e-6
+    if rigidmath.finite(spacing) && spacing > 0.0 { least = spacing }
+    for i in 0..raw.len / 3 {
+        p = at(raw, i * 3)
+        if rigidmath.finiteV(p) {
+            if rigidmath.finite(jitter) && jitter > 0.0 { p = vec.add(p, vec.mul(vec.V3(either(seed, i * 3), either(seed, i * 3 + 1), either(seed, i * 3 + 2)), jitter)) }
+            fresh = true
+            k = 0
+            while fresh && k < seeds.len {
+                d = vec.scale(vec.sub(p, at(seeds, k)), scale)
+                fresh = vec.dot(d, d) >= least * least
+                k = k + 3
+            }
+            if fresh { vec.append(mut seeds, p) }
+        }
+    }
+}
+
+// ---- Shards, from voronoi_shell.blood ----
+
+// Settings, all doubles but IMPACT and SEED: thickness and bevel in metres,
+// the roughness of the rim from 0 to 1, and the density in kg/m^3.
+const THICKNESS = 0
+const BEVEL = 1
+const ROUGH = 2
+const DENSITY = 3
+const STRETCH = 4
+// 1 measures the distance of every shard from IMPACT_POINT.
+const IMPACT = 7
+const IMPACT_POINT = 8
+// Bends the cuts between shards, 0 to 1.
+const JITTER = 11
+const SEED = 12
+
+fn options() -> u64[] {
+    o = array(13)
+    o[THICKNESS] = floatBits(0.004)
+    o[BEVEL] = floatBits(0.0006)
+    o[DENSITY] = floatBits(1200.0)
+    vec.store(mut o, STRETCH, vec.V3(1.0, 1.0, 1.0))
+    o[SEED] = 1
+    return move o
+}
+
+// The result is one vector: the shard count, then a record per shard. The mesh
+// is centred on CENTER.
+const HEAD = 1
+const CENTER = 0
+const NORMAL = 3
+const AREA = 6
+const VOLUME = 7
+const MASS = 8
+const DISTANCE = 9
+const RADIUS = 10
+const CELL = 11
+const MESH = 12
+const MESH_WORDS = 13
+const SHARD = 14
+
+fn shard(i: u64) -> u64 {
+    return HEAD + i * SHARD
+}
+
+fn value(f: vector, i: u64, word: u64) -> f64 {
+    return fromBits(f[shard(i) + word])
+}
+
+fn place(f: vector, i: u64, word: u64) -> vec.V3 {
+    return at(f, shard(i) + word)
+}
+
+fn meshOf(f: vector, i: u64) -> u64[] {
+    return fracture.words(f, f[shard(i) + MESH], f[shard(i) + MESH_WORDS])
+}
+
+// A corner of a clipped polygon: position, normal, UV, then 1 when the edge to
+// the next corner is an open edge or a cut, and 1 when it is a cut.
+const CORNER = 10
+
+fn addCorner(mut poly: vector, p: vec.V3, n: vec.V3, u: f64, v: f64, edge: u64, cut: u64) {
+    vec.append(mut poly, p)
+    vec.append(mut poly, n)
+    push(mut poly, floatBits(u))
+    push(mut poly, floatBits(v))
+    push(mut poly, edge)
+    push(mut poly, cut)
+}
+
+fn mixReal(poly: vector, a: u64, b: u64, t: f64) -> f64 {
+    x = fromBits(poly[a])
+    return x + (fromBits(poly[b]) - x) * t
+}
+
+fn between(poly: vector, a: u64, b: u64, t: f64, edge: u64, cut: u64, mut out: vector) {
+    for k in 0..8 { push(mut out, floatBits(mixReal(poly, a + k, b + k, t))) }
+    push(mut out, edge)
+    push(mut out, cut)
+}
+
+fn copyCorner(poly: vector, a: u64, mut out: vector) {
+    for k in 0..CORNER { push(mut out, poly[a + k]) }
+}
+
+// How much nearer a corner is to seed s than to seed o, both scaled.
+fn beyond(poly: vector, a: u64, scale: vec.V3, s: vec.V3, o: vec.V3) -> f64 {
+    p = vec.scale(at(poly, a), scale)
+    return vec.dot(vec.sub(p, vec.mul(vec.add(s, o), 0.5)), vec.sub(o, s))
+}
+
+// Keep the part of a polygon that is nearer to s than to o.
+fn clip(poly: vector, scale: vec.V3, s: vec.V3, o: vec.V3, mut out: vector) {
+    clear(mut out)
+    eps = 1.0e-12
+    outside = false
+    within = false
+    for i in 0..poly.len / CORNER {
+        if beyond(poly, i * CORNER, scale, s, o) > eps { outside = true } else { within = true }
+    }
+    if !within { return }
+    for i in 0..poly.len / CORNER {
+        a = i * CORNER
+        b = (a + CORNER) % poly.len
+        if !outside {
+            copyCorner(poly, a, mut out)
+        } else {
+            da = beyond(poly, a, scale, s, o)
+            db = beyond(poly, b, scale, s, o)
+            if da <= eps && db <= eps {
+                copyCorner(poly, a, mut out)
+                if da >= -eps && db >= -eps {
+                    out[out.len - 2] = 1
+                    out[out.len - 1] = 1
+                }
+            } else if da <= eps {
+                copyCorner(poly, a, mut out)
+                between(poly, a, b, num.clamp01(da / (da - db)), 1, 1, mut out)
+            } else if db <= eps {
+                between(poly, a, b, num.clamp01(da / (da - db)), poly[a + 8], poly[a + 9], mut out)
+            }
+        }
+    }
+}
+
+fn quad(mut verts: vector, mut tris: vector, t0: vec.V3, t1: vec.V3, b0: vec.V3, b1: vec.V3, a: mesh.Uv, b: mesh.Uv) {
+    n0 = vec.cross(vec.sub(b0, t0), vec.sub(b1, t0))
+    n = vec.add(n0, vec.cross(vec.sub(b1, t0), vec.sub(t1, t0)))
+    size = vec.length(n)
+    if !(size > 1.0e-12) || !rigidmath.finite(size) { return }
+    n = vec.mul(n, 1.0 / size)
+    base = verts.len / 8
+    mesh.vertex(mut verts, t0, n, a.u, a.v)
+    mesh.vertex(mut verts, b0, n, a.u, a.v)
+    mesh.vertex(mut verts, b1, n, b.u, b.v)
+    mesh.vertex(mut verts, t1, n, b.u, b.v)
+    mesh.triangle(mut tris, base, base + 1, base + 2)
+    mesh.triangle(mut tris, base, base + 2, base + 3)
+}
+
+// The rim along the edge from corner a to corner b.
+fn rim(poly: vector, a: u64, b: u64, center: vec.V3, thickness: f64, bevel: f64, o: u64[], lattice: mesh.Box, mut verts: vector, mut tris: vector) {
+    pa = at(poly, a)
+    pb = at(poly, b)
+    edge = vec.sub(pb, pa)
+    size = vec.length(edge)
+    if !(size > 1.0e-6) || !rigidmath.finite(size) { return }
+    na = rigidmath.unitOr(at(poly, a + 3), rigidmath.up())
+    nb = rigidmath.unitOr(at(poly, b + 3), na)
+    out = rigidmath.unitOr(vec.cross(edge, rigidmath.unitOr(vec.add(na, nb), na)), rigidmath.zero())
+    if vec.length(out) < 0.5 { return }
+    ta = mesh.Uv(fromBits(poly[a + 6]), fromBits(poly[a + 7]))
+    tb = mesh.Uv(fromBits(poly[b + 6]), fromBits(poly[b + 7]))
+    fa = vec.sub(pa, center)
+    fb = vec.sub(pb, center)
+    ba = rigidmath.along(fa, na, -thickness)
+    bb = rigidmath.along(fb, nb, -thickness)
+    if bevel <= 1.0e-7 {
+        quad(mut verts, mut tris, fa, fb, ba, bb, ta, tb)
+        return
+    }
+    flareA = bevel * 0.45
+    flareB = flareA
+    rough = num.clamp01(fromBits(o[ROUGH]))
+    if rough > 0.0 {
+        flareA = flareA + rough * 0.22 * thickness * either(o[SEED], key(lattice, pa))
+        flareB = flareB + rough * 0.22 * thickness * either(o[SEED], key(lattice, pb))
+    }
+    ua = rigidmath.along(rigidmath.along(fa, na, -bevel), out, flareA)
+    ub = rigidmath.along(rigidmath.along(fb, nb, -bevel), out, flareB)
+    la = rigidmath.along(rigidmath.along(fa, na, bevel - thickness), out, flareA)
+    lb = rigidmath.along(rigidmath.along(fb, nb, bevel - thickness), out, flareB)
+    quad(mut verts, mut tris, fa, fb, ua, ub, ta, tb)
+    quad(mut verts, mut tris, ua, ub, la, lb, ta, tb)
+    quad(mut verts, mut tris, la, lb, ba, bb, ta, tb)
+}
+
+// Bend every cut at its middle, by the same amount in both shards. The last
+// corner of the result is the centre of the polygon, which can see all of it.
+// False when nothing moved.
+fn bendCuts(poly: vector, jitter: f64, seed: u64, lattice: mesh.Box, mut out: vector) -> bool {
+    clear(mut out)
+    n = poly.len / CORNER
+    c = rigidmath.zero()
+    normal = rigidmath.zero()
+    u = 0.0
+    v = 0.0
+    for i in 0..n {
+        c = vec.add(c, at(poly, i * CORNER))
+        normal = vec.add(normal, at(poly, i * CORNER + 3))
+        u = u + fromBits(poly[i * CORNER + 6])
+        v = v + fromBits(poly[i * CORNER + 7])
+    }
+    c = vec.mul(c, 1.0 / f64(n))
+    sum = rigidmath.zero()
+    first = at(poly, 0)
+    for k in 2..n { sum = vec.add(sum, vec.cross(vec.sub(at(poly, (k - 1) * CORNER), first), vec.sub(at(poly, k * CORNER), first))) }
+    plane = rigidmath.unitOr(sum, rigidmath.unitOr(normal, rigidmath.up()))
+    changed = false
+    for i in 0..n {
+        a = i * CORNER
+        b = (a + CORNER) % poly.len
+        copyCorner(poly, a, mut out)
+        edge = vec.sub(at(poly, b), at(poly, a))
+        size = vec.length(edge)
+        if poly[a + 9] == 1 && size > 1.0e-5 && rigidmath.finite(size) {
+            way = rigidmath.unitOr(vec.cross(edge, plane), rigidmath.zero())
+            middle = vec.mul(vec.add(at(poly, a), at(poly, b)), 0.5)
+            depth = vec.dot(vec.sub(middle, c), way)
+            if vec.length(way) >= 0.5 && depth > 1.0e-5 {
+                ka = key(lattice, at(poly, a))
+                kb = key(lattice, at(poly, b))
+                sign = 1.0
+                if ka > kb { sign = -1.0 }
+                lane = random.word(rigidmath.lesser(ka, kb), rigidmath.greater(ka, kb))
+                off = num.clamp(jitter * 0.16 * size * either(seed, lane) * sign, -0.35 * depth, 0.35 * depth)
+                if num.abs(off) > 1.0e-6 {
+                    from = out.len
+                    between(poly, a, b, 0.5, 1, 1, mut out)
+                    fracture.store(mut out, from, rigidmath.along(middle, way, off))
+                    changed = true
+                }
+            }
+        }
+    }
+    addCorner(mut out, c, rigidmath.unitOr(normal, plane), u / f64(n), v / f64(n), 0, 0)
+    return changed
+}
+
+// Whether every edge of a bent polygon faces its centre.
+fn sees(poly: vector, count: u64, mean: vec.V3) -> bool {
+    o = at(poly, count * CORNER)
+    n = rigidmath.unitOr(at(poly, count * CORNER + 3), mean)
+    for i in 0..count {
+        cross = vec.cross(vec.sub(at(poly, i * CORNER), o), vec.sub(at(poly, (i + 1) % count * CORNER), o))
+        if !(vec.dot(cross, n) > 1.0e-12) { return false }
+    }
+    return true
+}
+
+// Both faces of a polygon with `count` corners. A centre is a corner after the
+// last one; without one the fan starts at the first corner. Returns the area.
+fn faces(poly: vector, count: u64, center: bool, middle: vec.V3, mean: vec.V3, thickness: f64, mut verts: vector, mut tris: vector) -> f64 {
+    total = count
+    if center { total = count + 1 }
+    base = verts.len / 8
+    for side in 0..2 {
+        for i in 0..total {
+            a = i * CORNER
+            n = rigidmath.unitOr(at(poly, a + 3), mean)
+            p = vec.sub(at(poly, a), middle)
+            if side == 1 {
+                p = rigidmath.along(p, n, -thickness)
+                n = rigidmath.neg(n)
+            }
+            mesh.vertex(mut verts, p, n, fromBits(poly[a + 6]), fromBits(poly[a + 7]))
+        }
+    }
+    area = 0.0
+    if center && !sees(poly, count, mean) {
+        // A strongly bent cut can hide a corner from the centre. Bloodshot
+        // leaves a hole there. Cut the outline into ears instead.
+        n = rigidmath.unitOr(at(poly, count * CORNER + 3), mean)
+        x = rigidmath.basis(n)
+        y = vec.cross(n, x)
+        outline = vector()
+        for i in 0..count {
+            push(mut outline, floatBits(vec.dot(at(poly, i * CORNER), x)))
+            push(mut outline, floatBits(vec.dot(at(poly, i * CORNER), y)))
+        }
+        ears = vector()
+        meshops.triangulate(outline, mut ears)
+        for t in 0..ears.len / 3 {
+            a = ears[t * 3]
+            b = ears[t * 3 + 1]
+            c = ears[t * 3 + 2]
+            mesh.triangle(mut tris, base + a, base + b, base + c)
+            mesh.triangle(mut tris, base + total + a, base + total + c, base + total + b)
+            area = area + 0.5 * vec.length(vec.cross(vec.sub(at(poly, b * CORNER), at(poly, a * CORNER)), vec.sub(at(poly, c * CORNER), at(poly, a * CORNER))))
+        }
+        return area
+    }
+    for i in 0..count {
+        hub = 0
+        next = i + 1
+        use = i >= 1 && i + 1 < count
+        if center {
+            hub = count
+            next = (i + 1) % count
+            use = true
+        }
+        if use {
+            o = at(poly, hub * CORNER)
+            cross = vec.cross(vec.sub(at(poly, i * CORNER), o), vec.sub(at(poly, next * CORNER), o))
+            size = vec.length(cross)
+            if size > 1.0e-12 {
+                mesh.triangle(mut tris, base + hub, base + i, base + next)
+                mesh.triangle(mut tris, base + total + hub, base + total + next, base + total + i)
+                area = area + 0.5 * size
+            }
+        }
+    }
+    return area
+}
+
+// Turn the polygons of a cell, each a length and its corners, into a shard.
+fn build(mut f: vector, record: u64, polys: vector, cell: u64, o: u64[], thickness: f64, bevel: f64, lattice: mesh.Box) -> bool {
+    area = 0.0
+    sum = rigidmath.zero()
+    normal = rigidmath.zero()
+    poly = vector()
+    from = 0
+    while from < polys.len {
+        cutOut(polys, from, mut poly)
+        from = from + 1 + polys[from]
+        a = at(poly, 0)
+        for k in 2..poly.len / CORNER {
+            b = at(poly, (k - 1) * CORNER)
+            c = at(poly, k * CORNER)
+            cross = vec.cross(vec.sub(b, a), vec.sub(c, a))
+            size = 0.5 * vec.length(cross)
+            if size > 1.0e-12 && rigidmath.finite(size) {
+                area = area + size
+                sum = rigidmath.along(sum, vec.add(vec.add(a, b), c), size / 3.0)
+                normal = vec.add(normal, cross)
+            }
+        }
+    }
+    if !(area > 1.0e-11) { return false }
+    mean = rigidmath.unitOr(normal, rigidmath.up())
+    surface = vec.mul(sum, 1.0 / area)
+    middle = rigidmath.along(surface, mean, -0.5 * thickness)
+    jitter = 0.0
+    if rigidmath.finite(fromBits(o[JITTER])) { jitter = num.clamp01(fromBits(o[JITTER])) }
+    verts = vector()
+    tris = vector()
+    bent = vector()
+    shown = 0.0
+    from = 0
+    while from < polys.len {
+        cutOut(polys, from, mut poly)
+        from = from + 1 + polys[from]
+        moved = false
+        if jitter > 0.0 { moved = bendCuts(poly, jitter, o[SEED], lattice, mut bent) }
+        if moved {
+            count = bent.len / CORNER - 1
+            shown = shown + faces(bent, count, true, middle, mean, thickness, mut verts, mut tris)
+            for i in 0..count {
+                if bent[i * CORNER + 8] == 1 { rim(bent, i * CORNER, (i + 1) % count * CORNER, middle, thickness, bevel, o, lattice, mut verts, mut tris) }
+            }
+        } else {
+            count = poly.len / CORNER
+            shown = shown + faces(poly, count, false, middle, mean, thickness, mut verts, mut tris)
+            for i in 0..count {
+                if poly[i * CORNER + 8] == 1 { rim(poly, i * CORNER, (i + 1) % count * CORNER, middle, thickness, bevel, o, lattice, mut verts, mut tris) }
+            }
+        }
+    }
+    if tris.len == 0 { return false }
+    if jitter > 0.0 && shown > 1.0e-11 { area = shown }
+    radius = 0.0
+    for i in 0..verts.len / 8 { radius = num.max(radius, vec.length(at(verts, i * 8))) }
+    density = 1200.0
+    if rigidmath.finite(fromBits(o[DENSITY])) && fromBits(o[DENSITY]) > 0.0 { density = fromBits(o[DENSITY]) }
+    fracture.store(mut f, record + CENTER, middle)
+    fracture.store(mut f, record + NORMAL, mean)
+    f[record + AREA] = floatBits(area)
+    f[record + VOLUME] = floatBits(area * thickness)
+    f[record + MASS] = floatBits(area * thickness * density)
+    f[record + DISTANCE] = 0
+    if o[IMPACT] != 0 && rigidmath.finiteV(vec.load(o, IMPACT_POINT)) { f[record + DISTANCE] = floatBits(vec.length(vec.sub(surface, vec.load(o, IMPACT_POINT)))) }
+    f[record + RADIUS] = floatBits(radius)
+    f[record + CELL] = cell
+    f[record + MESH] = f.len
+    m = mesh.finish(verts, tris)
+    for x in m { push(mut f, x) }
+    f[record + MESH_WORDS] = m.len
+    return true
+}
+
+fn cutOut(polys: vector, from: u64, mut poly: vector) {
+    clear(mut poly)
+    for i in 0..polys[from] { push(mut poly, polys[from + 1 + i]) }
+}
+
+// Break a mesh around seeds, three doubles each.
+fn shatter(mut f: vector, m: u64[], seeds: vector, o: u64[]) {
+    clear(mut f)
+    push(mut f, 0)
+    tris = vector()
+    triangles(m, mut tris)
+    if tris.len == 0 { return }
+    lattice = box(m, tris)
+    markEdges(m, lattice, mut tris)
+    scale = safeScale(vec.load(o, STRETCH))
+    scaled = vector()
+    cells = vector()
+    for i in 0..seeds.len / 3 {
+        s = vec.scale(at(seeds, i * 3), scale)
+        fresh = rigidmath.finiteV(s)
+        k = 0
+        while fresh && k < scaled.len {
+            d = vec.sub(s, at(scaled, k))
+            fresh = vec.dot(d, d) > 1.0e-14
+            k = k + 3
+        }
+        if fresh {
+            vec.append(mut scaled, s)
+            push(mut cells, i)
+        }
+    }
+    n = cells.len
+    if n == 0 { return }
+    thickness = 0.004
+    if rigidmath.finite(fromBits(o[THICKNESS])) && fromBits(o[THICKNESS]) > 1.0e-6 { thickness = fromBits(o[THICKNESS]) }
+    bevel = 0.0
+    if rigidmath.finite(fromBits(o[BEVEL])) { bevel = num.clamp(fromBits(o[BEVEL]), 0.0, 0.4 * thickness) }
+    points = array(scaled.len)
+    for i in 0..scaled.len { points[i] = scaled[i] }
+    tree = meshops.tree(points)
+    size = vec.length(vec.scale(vec.V3(lattice.hx - lattice.lx, lattice.hy - lattice.ly, lattice.hz - lattice.lz), scale))
+    pad = num.max(size, 1.0e-5) * 1.0e-5 + 1.0e-6
+
+    // Clip every triangle to the cells it can touch. `pieces` holds a cell, the
+    // length of a polygon and its corners, one after another.
+    pieces = vector()
+    whole = vector()
+    poly = vector()
+    spare = vector()
+    near = vector()
+    for t in 0..tris.len / TRI {
+        a = corners(m, tris, t, 0)
+        b = corners(m, tris, t, 1)
+        c = corners(m, tris, t, 2)
+        flat = rigidmath.unitOr(vec.cross(vec.sub(b, a), vec.sub(c, a)), rigidmath.up())
+        clear(mut whole)
+        for k in 0..3 {
+            i = tris[t * TRI + k]
+            uv = mesh.uvAt(m, i)
+            addCorner(mut whole, mesh.position(m, i), rigidmath.unitOr(mesh.normalAt(m, i), flat), uv.u, uv.v, tris[t * TRI + 4 + k], 0)
+        }
+        middle = vec.scale(vec.mul(vec.add(vec.add(a, b), c), 1.0 / 3.0), scale)
+        r = 0.0
+        for k in 0..3 { r = num.max(r, vec.length(vec.sub(vec.scale(corners(m, tris, t, k), scale), middle))) }
+        // A seed that owns a point of the triangle is no farther than this.
+        hit = meshops.nearest(tree, middle)
+        clear(mut near)
+        meshops.within(tree, middle, hit.distance + 2.0 * r + pad, mut near)
+        for x in 0..near.len / 2 {
+            s = at(scaled, near[x * 2] * 3)
+            clear(mut poly)
+            for w in whole { push(mut poly, w) }
+            for y in 0..near.len / 2 {
+                if x != y && poly.len >= 3 * CORNER {
+                    clip(poly, scale, s, at(scaled, near[y * 2] * 3), mut spare)
+                    clear(mut poly)
+                    for w in spare { push(mut poly, w) }
+                }
+            }
+            if poly.len >= 3 * CORNER {
+                push(mut pieces, near[x * 2])
+                push(mut pieces, poly.len)
+                for w in poly { push(mut pieces, w) }
+            }
+        }
+    }
+
+    // Gather the pieces of each cell in the order of the triangles.
+    sizes = array(n + 1)
+    p = 0
+    while p < pieces.len {
+        sizes[pieces[p]] = sizes[pieces[p]] + 1
+        p = p + 2 + pieces[p + 1]
+    }
+    total = 0
+    for i in 0..n + 1 {
+        count = sizes[i]
+        sizes[i] = total
+        total = total + count
+    }
+    starts = array(total)
+    fill = array(n)
+    p = 0
+    while p < pieces.len {
+        c = pieces[p]
+        starts[sizes[c] + fill[c]] = p + 1
+        fill[c] = fill[c] + 1
+        p = p + 2 + pieces[p + 1]
+    }
+    for i in 0..n * SHARD { push(mut f, 0) }
+    polys = vector()
+    for i in 0..n {
+        clear(mut polys)
+        for k in sizes[i]..sizes[i + 1] {
+            for w in 0..pieces[starts[k]] + 1 { push(mut polys, pieces[starts[k] + w]) }
+        }
+        if polys.len > 0 {
+            if build(mut f, shard(f[0]), polys, cells[i], o, thickness, bevel, lattice) { f[0] = f[0] + 1 }
+        }
+    }
+}
+
+// Sort the shards into those that stay and those within `hole` metres of the
+// impact, as lists of shard numbers.
+fn split(f: vector, hole: f64, mut stay: vector, mut leave: vector) {
+    clear(mut stay)
+    clear(mut leave)
+    for i in 0..f[0] {
+        if value(f, i, DISTANCE) <= hole { push(mut leave, i) } else { push(mut stay, i) }
+    }
+}
+
+// One mesh of the listed shards, where they were before the break.
+fn joined(f: vector, list: vector) -> u64[] {
+    verts = vector()
+    tris = vector()
+    for i in list {
+        m = meshOf(f, i)
+        xf = mesh.at(place(f, i, CENTER))
+        mesh.pushMesh(mut verts, mut tris, m, xf)
+    }
+    return mesh.finish(verts, tris)
+}
+
+// ---- Flight, from voronoi_shell_seeds.blood ----
+
+// How shards leave, all doubles but FLIGHT_SEED: where and which way the blow
+// lands, its speed and the speed off the surface in m/s, how far it reaches in
+// metres, spin in rad/s, the speed around the blow, gravity, drag, bounce,
+// friction and the moment they come loose.
+const POINT = 0
+const WAY = 3
+const SPEED = 6
+const LIFT = 7
+const FALLOFF = 8
+const SPIN = 9
+const CURL = 10
+const GRAVITY = 11
+const DRAG = 12
+const BOUNCE = 13
+const FRICTION = 14
+const RELEASE = 15
+const FLIGHT_SEED = 16
+// The height of the floor, and 1 when there is one.
+const FLOOR = 17
+const HAS_FLOOR = 18
+
+fn flight() -> u64[] {
+    o = array(19)
+    vec.store(mut o, WAY, vec.V3(0.0, 0.0, 1.0))
+    o[SPEED] = floatBits(6.0)
+    o[LIFT] = floatBits(2.5)
+    o[FALLOFF] = floatBits(0.5)
+    o[SPIN] = floatBits(14.0)
+    o[CURL] = floatBits(0.6)
+    o[GRAVITY] = floatBits(9.81)
+    o[DRAG] = floatBits(0.15)
+    o[BOUNCE] = floatBits(0.35)
+    o[FRICTION] = floatBits(0.45)
+    o[FLIGHT_SEED] = 1
+    o[HAS_FLOOR] = 1
+    return move o
+}
+
+// A thrown set is one vector: the settings, then place, velocity, spin and
+// radius of every shard.
+const THROWN = 10
+const THROWN_HEAD = 19
+
+// Work out how the listed shards start.
+fn launch(f: vector, list: vector, o: u64[], mut thrown: vector) {
+    clear(mut thrown)
+    for x in o { push(mut thrown, x) }
+    dir = rigidmath.unitOr(vec.load(o, WAY), vec.V3(0.0, 0.0, 1.0))
+    reach = fromBits(o[FALLOFF])
+    if !rigidmath.finite(reach) || reach <= 1.0e-4 { reach = 0.5 }
+    speed = fromBits(o[SPEED])
+    for i in 0..list.len {
+        s = list[i]
+        lane = o[FLIGHT_SEED] ^ random.word(f[shard(s) + CELL], i)
+        center = place(f, s, CENTER)
+        normal = place(f, s, NORMAL)
+        away = vec.sub(center, vec.load(o, POINT))
+        fade = 1.0 / (1.0 + vec.length(away) / reach)
+        radial = rigidmath.unitOr(away, normal)
+        curl = rigidmath.unitOr(vec.cross(dir, radial), rigidmath.up())
+        v = vec.mul(dir, speed * fade * (0.75 + 0.5 * random01(lane, 3)))
+        v = rigidmath.along(v, radial, 0.45 * speed * fade)
+        v = rigidmath.along(v, normal, fromBits(o[LIFT]) * (0.6 + 0.8 * random01(lane, 4)) * fade)
+        v = rigidmath.along(v, curl, fromBits(o[CURL]) * fade * either(lane, 5))
+        v = rigidmath.along(v, vec.V3(either(lane, 0), either(lane, 1), either(lane, 2)), 0.28 * speed * fade)
+        axis = rigidmath.unitOr(vec.V3(either(lane, 6), either(lane, 7), either(lane, 8)), rigidmath.up())
+        vec.append(mut thrown, center)
+        vec.append(mut thrown, v)
+        vec.append(mut thrown, vec.mul(axis, fromBits(o[SPIN]) * (0.35 + 0.65 * random01(lane, 9)) * (0.4 + 0.6 * fade)))
+        push(mut thrown, floatBits(num.max(value(f, s, RADIUS) * 0.35, 0.001)))
+    }
+}
+
+// The transform of shard i of the list at a time. Any time can be asked for in
+// any order.
+fn pose(thrown: vector, i: u64, time: f64) -> u64[] {
+    if i >= (thrown.len - THROWN_HEAD) / THROWN { return mesh.identity() }
+    a = THROWN_HEAD + i * THROWN
+    p = at(thrown, a)
+    left = num.min(time - fromBits(thrown[RELEASE]), 12.0)
+    if !rigidmath.finite(time) || !(left > 0.0) { return mesh.at(p) }
+    v = at(thrown, a + 3)
+    spin = at(thrown, a + 6)
+    radius = fromBits(thrown[a + 9])
+    q = rigidmath.still()
+    drag = num.max(fromBits(thrown[DRAG]), 0.0)
+    keep = 1.0 - num.clamp01(fromBits(thrown[FRICTION]))
+    while left > 1.0e-6 {
+        dt = num.min(left, 1.0 / 120.0)
+        v = vec.mul(vec.V3(v.x, v.y - fromBits(thrown[GRAVITY]) * dt, v.z), 1.0 / (1.0 + drag * dt))
+        p = rigidmath.along(p, v, dt)
+        size = vec.length(spin)
+        if size > 1.0e-5 { q = rigidmath.normal(rigidmath.times(rigidmath.turn(vec.mul(spin, 1.0 / size), size * dt), q)) }
+        left = left - dt
+        if thrown[HAS_FLOOR] != 0 && p.y < fromBits(thrown[FLOOR]) + radius {
+            p = vec.V3(p.x, fromBits(thrown[FLOOR]) + radius, p.z)
+            if v.y < 0.0 {
+                bounce = -v.y * num.clamp(fromBits(thrown[BOUNCE]), 0.0, 0.95)
+                if bounce < 0.15 { bounce = 0.0 }
+                v = vec.V3(v.x * keep, bounce, v.z * keep)
+                spin = vec.mul(spin, 0.55)
+            }
+            if v.y == 0.0 && v.x * v.x + v.z * v.z < 0.0025 { left = 0.0 }
+        }
+    }
+    xf = mesh.quaternion(vec.V3(q.x, q.y, q.z), q.w)
+    vec.store(mut xf, 9, p)
+    return move xf
+}

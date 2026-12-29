@@ -1,0 +1,518 @@
+// Lets a tailored cloth settle once: gravity, body contacts, gathers and
+// creases. Ports Bloodshot's src/sim/drape3d.blood.
+//
+// The Mesh is a grid of vertices in rows. It supplies the rest lengths and
+// the angles between the yarns. `drape` moves positions and normals in place
+// and only on success. Contacts act at vertices. There is no contact between
+// cloth and cloth.
+import mesh
+import noise
+import num
+import rigidmath
+import vec
+
+// How the end of a row meets its start. Wrap joins the last column to the
+// first. Seam does the same with one more vertex per row for the texture.
+enum Edge { Open, Wrap, Seam }
+
+enum Support { Free, Plane, Capsule }
+
+enum Fault {
+    None
+    // Load, compliance, yield or solve budget out of range.
+    Settings
+    // A guide without a positive rest length, a stay from 0 to 1, or finite
+    // values.
+    Guide
+    // Not a full grid with triangles and one guide per point.
+    Grid
+    // Points that coincide or are not finite.
+    Yarn
+    Cell
+    Seam
+    Triangle
+}
+
+// Settings, as doubles except the counts and the edge. Compliances are divided
+// by the squared time step, in units of one inner particle. Smaller is stiffer.
+// The warp runs down the piece and the weft across.
+const COLUMNS = 0
+const EDGE = 1
+const WARP = 2
+const WEFT = 3
+const SHEAR = 4
+const BEND = 5
+// The turn per yarn joint that springs back, in radians.
+const YIELD = 6
+// Acceleration times the squared time step, in mean cell sizes.
+const LOAD = 7
+const STEPS = 10
+const PASSES = 11
+const SEED = 12
+const SETTINGS = 13
+
+// A guide: pinned, pin, support kind, two vectors, a number, stay, easeU, easeV.
+const PIN = 1
+const SUPPORT = 4
+const FROM = 5
+const TO = 8
+const REACH = 11
+const STAY = 12
+const EASE_U = 13
+const EASE_V = 14
+const GUIDE = 15
+
+const YARN = 6
+const CELL = 7
+const HINGE = 6
+
+fn settings(columns: u64, edge: Edge) -> u64[] {
+    s = array(SETTINGS)
+    s[COLUMNS] = columns
+    s[EDGE] = u64(edge)
+    s[WARP] = floatBits(0.004)
+    s[WEFT] = floatBits(0.015)
+    s[SHEAR] = floatBits(0.55)
+    s[BEND] = floatBits(10.0)
+    s[YIELD] = floatBits(0.9)
+    s[LOAD + 1] = floatBits(-0.003)
+    s[STEPS] = 120
+    s[PASSES] = 8
+    return move s
+}
+
+// Guides ------------------------------------------------------------------
+
+// Add a free point. The following calls change the last one.
+fn point(mut g: vector) {
+    for i in 0..GUIDE { push(mut g, 0) }
+}
+
+// Hold the point. A target away from the pattern gathers the edge.
+fn pin(mut g: vector, target: vec.V3) {
+    p = g.len - GUIDE
+    g[p] = 1
+    put(mut g, p + PIN, target)
+}
+
+// Keep a distance from a plane with an outward normal.
+fn over(mut g: vector, at: vec.V3, normal: vec.V3, clearance: f64) {
+    p = g.len - GUIDE
+    g[p + SUPPORT] = u64(Support.Plane)
+    put(mut g, p + FROM, at)
+    put(mut g, p + TO, normal)
+    g[p + REACH] = floatBits(clearance)
+}
+
+// Keep out of a capsule, or of a sphere when both ends agree.
+fn around(mut g: vector, a: vec.V3, b: vec.V3, radius: f64) {
+    p = g.len - GUIDE
+    g[p + SUPPORT] = u64(Support.Capsule)
+    put(mut g, p + FROM, a)
+    put(mut g, p + TO, b)
+    g[p + REACH] = floatBits(radius)
+}
+
+// Pull toward the tailored pose by a part of each step, and cut the yarns
+// longer by a part of their length.
+fn ease(mut g: vector, stay: f64, easeU: f64, easeV: f64) {
+    p = g.len - GUIDE
+    g[p + STAY] = floatBits(stay)
+    g[p + EASE_U] = floatBits(easeU)
+    g[p + EASE_V] = floatBits(easeV)
+}
+
+fn put(mut v: vector, i: u64, p: vec.V3) {
+    v[i] = floatBits(p.x)
+    v[i + 1] = floatBits(p.y)
+    v[i + 2] = floatBits(p.z)
+}
+
+fn at(v: vector, i: u64) -> vec.V3 {
+    return vec.V3(fromBits(v[i]), fromBits(v[i + 1]), fromBits(v[i + 2]))
+}
+
+fn real(v: vector, i: u64) -> f64 {
+    return fromBits(v[i])
+}
+
+fn goodGuide(mut g: vector, p: u64) -> bool {
+    easeU = real(g, p + EASE_U)
+    easeV = real(g, p + EASE_V)
+    stay = real(g, p + STAY)
+    if !rigidmath.finite(easeU + easeV) || easeU <= -1.0 || easeV <= -1.0 { return false }
+    if !(stay >= 0.0 && stay <= 1.0) { return false }
+    if g[p] != 0 && !rigidmath.finiteV(at(g, p + PIN)) { return false }
+    kind = Support(g[p + SUPPORT])
+    if kind == Support.Free { return true }
+    if !rigidmath.finiteV(at(g, p + FROM)) || !rigidmath.finite(real(g, p + REACH)) { return false }
+    if kind == Support.Capsule { return rigidmath.finiteV(at(g, p + TO)) && real(g, p + REACH) > 0.0 }
+    size = vec.length(at(g, p + TO))
+    if !rigidmath.finite(size) || size < 1.0e-8 { return false }
+    put(mut g, p + TO, vec.mul(at(g, p + TO), 1.0 / size))
+    return true
+}
+
+fn pushOut(p: vec.V3, g: vector, i: u64) -> vec.V3 {
+    kind = Support(g[i + SUPPORT])
+    if kind == Support.Free { return p }
+    a = at(g, i + FROM)
+    b = at(g, i + TO)
+    reach = real(g, i + REACH)
+    if kind == Support.Plane {
+        depth = reach - vec.dot(vec.sub(p, a), b)
+        if depth > 0.0 { return rigidmath.along(p, b, depth) }
+        return p
+    }
+    axis = vec.sub(b, a)
+    size = vec.dot(axis, axis)
+    t = 0.0
+    if size > 0.0 { t = num.clamp(vec.dot(vec.sub(p, a), axis) / size, 0.0, 1.0) }
+    center = rigidmath.along(a, axis, t)
+    radial = vec.sub(p, center)
+    r2 = vec.dot(radial, radial)
+    if r2 >= reach * reach { return p }
+    if r2 > 0.0 { return rigidmath.along(center, radial, reach / sqrt(r2)) }
+    // On the axis every side is as near. Pick one.
+    side = vec.V3(1.0, 0.0, 0.0)
+    if size > 0.0 {
+        side = vec.unit(vec.V3(axis.y, -axis.x, 0.0))
+        if axis.x * axis.x < 0.5 * size { side = vec.unit(vec.V3(0.0, axis.z, -axis.y)) }
+    }
+    return rigidmath.along(center, side, reach)
+}
+
+// The net ------------------------------------------------------------------
+
+// A yarn from a to b and, if c differs from b, the hinge a, b, c.
+fn addYarn(p: vector, a: u64, b: u64, c: u64, slack: f64, give: f64, mut yarns: vector, mut hinges: vector) -> bool {
+    size = vec.length(vec.sub(at(p, b), at(p, a)))
+    if !rigidmath.finite(size) || size < 1.0e-8 { return false }
+    push(mut yarns, a)
+    push(mut yarns, b)
+    push(mut yarns, floatBits(size))
+    push(mut yarns, floatBits(size * slack))
+    push(mut yarns, floatBits(give))
+    push(mut yarns, 0)
+    if c != b {
+        next = vec.length(vec.sub(at(p, c), at(p, b)))
+        push(mut hinges, a)
+        push(mut hinges, b)
+        push(mut hinges, c)
+        push(mut hinges, floatBits(2.0 * size * next / (size + next)))
+        push(mut hinges, 0)
+        push(mut hinges, 0)
+    }
+    return true
+}
+
+// Add the cell of a, b and the two points below. Returns its area, or -1.
+fn addCell(p: vector, a: u64, b: u64, row: u64, mut cells: vector, mut weights: vector) -> f64 {
+    c = a + row
+    d = b + row
+    u = vec.mul(vec.add(vec.sub(at(p, b), at(p, a)), vec.sub(at(p, d), at(p, c))), 0.5)
+    v = vec.mul(vec.add(vec.sub(at(p, c), at(p, a)), vec.sub(at(p, d), at(p, b))), 0.5)
+    area = vec.length(vec.cross(u, v))
+    product = vec.length(u) * vec.length(v)
+    if !rigidmath.finite(area) || !(area > 0.0001 * product) { return -1.0 }
+    push(mut cells, a)
+    push(mut cells, b)
+    push(mut cells, c)
+    push(mut cells, d)
+    push(mut cells, floatBits(vec.dot(u, v) / product))
+    push(mut cells, floatBits(product / sqrt(vec.dot(u, u) + vec.dot(v, v))))
+    push(mut cells, 0)
+    for i in cells.len - CELL..cells.len - 3 {
+        k = cells[i] / 3
+        weights[k] = floatBits(fromBits(weights[k]) + area * 0.25)
+    }
+    return area
+}
+
+// Pull a yarn to its length. The multipliers build up over the passes of one
+// step.
+fn stretch(mut e: vector, j: u64, mut p: vector, w: vector, load: f64, first: bool) {
+    if first { e[j + 5] = 0 }
+    a = e[j]
+    b = e[j + 1]
+    wa = fromBits(w[a / 3])
+    wb = fromBits(w[b / 3])
+    if wa + wb == 0.0 { return }
+    v = vec.sub(at(p, b), at(p, a))
+    size = vec.length(v)
+    if size < 1.0e-9 { return }
+    give = fromBits(e[j + 4])
+    pull = fromBits(e[j + 5])
+    change = (fromBits(e[j + 2]) + load * fromBits(e[j + 3]) - size - give * pull) / (wa + wb + give)
+    e[j + 5] = floatBits(pull + change)
+    put(mut p, a, rigidmath.along(at(p, a), v, -change / size * wa))
+    put(mut p, b, rigidmath.along(at(p, b), v, change / size * wb))
+}
+
+// Turn the middle lines of a cell back to their angle.
+fn shear(mut e: vector, j: u64, mut p: vector, w: vector, give: f64, first: bool) {
+    if first { e[j + 6] = 0 }
+    a = e[j]
+    b = e[j + 1]
+    c = e[j + 2]
+    d = e[j + 3]
+    pa = at(p, a)
+    pb = at(p, b)
+    pc = at(p, c)
+    pd = at(p, d)
+    u = vec.mul(vec.add(vec.sub(pb, pa), vec.sub(pd, pc)), 0.5)
+    v = vec.mul(vec.add(vec.sub(pc, pa), vec.sub(pd, pb)), 0.5)
+    x = vec.length(u)
+    y = vec.length(v)
+    if x < 1.0e-9 || y < 1.0e-9 { return }
+    t = vec.mul(u, 1.0 / x)
+    r = vec.mul(v, 1.0 / y)
+    cosine = vec.dot(t, r)
+    scale = fromBits(e[j + 5])
+    du = vec.mul(rigidmath.along(r, t, -cosine), 0.5 * scale / x)
+    dv = vec.mul(rigidmath.along(t, r, -cosine), 0.5 * scale / y)
+    sum = vec.add(du, dv)
+    diff = vec.sub(du, dv)
+    wa = fromBits(w[a / 3])
+    wb = fromBits(w[b / 3])
+    wc = fromBits(w[c / 3])
+    wd = fromBits(w[d / 3])
+    mass = (wa + wd) * vec.dot(sum, sum) + (wb + wc) * vec.dot(diff, diff)
+    if mass <= 1.0e-12 { return }
+    turn = fromBits(e[j + 6])
+    change = (scale * (fromBits(e[j + 4]) - cosine) - give * turn) / (mass + give)
+    e[j + 6] = floatBits(turn + change)
+    put(mut p, a, rigidmath.along(pa, sum, -change * wa))
+    put(mut p, b, rigidmath.along(pb, diff, change * wb))
+    put(mut p, c, rigidmath.along(pc, diff, -change * wc))
+    put(mut p, d, rigidmath.along(pd, sum, change * wd))
+}
+
+// Straighten a joint of two yarns. The moment is bounded, and the turn past the
+// elastic one becomes the new rest angle at the end of a step.
+fn bend(mut e: vector, j: u64, mut p: vector, w: vector, give: f64, elastic: f64, first: bool, last: bool) {
+    if first { e[j + 5] = 0 }
+    a = e[j]
+    b = e[j + 1]
+    c = e[j + 2]
+    pa = at(p, a)
+    pb = at(p, b)
+    pc = at(p, c)
+    left = vec.sub(pb, pa)
+    right = vec.sub(pc, pb)
+    x = vec.length(left)
+    y = vec.length(right)
+    if x < 1.0e-9 || y < 1.0e-9 { return }
+    u = vec.mul(left, 1.0 / x)
+    v = vec.mul(right, 1.0 / y)
+    diff = vec.sub(v, u)
+    turn = vec.length(diff)
+    if turn < 1.0e-7 { return }
+    n = vec.mul(diff, 1.0 / turn)
+    scale = fromBits(e[j + 3])
+    da = vec.mul(rigidmath.along(n, u, -vec.dot(u, n)), scale / x)
+    dc = vec.mul(rigidmath.along(n, v, -vec.dot(v, n)), scale / y)
+    middle = vec.add(da, dc)
+    wa = fromBits(w[a / 3])
+    wb = fromBits(w[b / 3])
+    wc = fromBits(w[c / 3])
+    mass = wa * vec.dot(da, da) + wb * vec.dot(middle, middle) + wc * vec.dot(dc, dc)
+    old = fromBits(e[j + 5])
+    rest = fromBits(e[j + 4])
+    limit = scale * elastic / give
+    next = num.clamp(old + (scale * (rest - turn) - give * old) / (mass + give), -limit, limit)
+    change = next - old
+    e[j + 5] = floatBits(next)
+    put(mut p, a, rigidmath.along(pa, da, change * wa))
+    put(mut p, b, rigidmath.along(pb, middle, -change * wb))
+    put(mut p, c, rigidmath.along(pc, dc, change * wc))
+    if last {
+        solved = num.clamp(turn + mass * change, 0.0, 2.0)
+        e[j + 4] = floatBits(num.clamp(rest, solved - elastic, solved + elastic))
+    }
+}
+
+fn relax(mut p: vector, pattern: vector, g: vector, w: vector, mut yarns: vector, mut cells: vector, mut hinges: vector, pitch: f64, s: u64[]) {
+    previous = vector(p.len)
+    for x in p { push(mut previous, x) }
+    elastic = 2.0 * num.sin(fromBits(s[YIELD]) * 0.5)
+    pull = vec.mul(vec.load(s, LOAD), pitch)
+    give = fromBits(s[SHEAR])
+    stiff = fromBits(s[BEND])
+    turns = hinges.len / HINGE
+    many = cells.len / CELL
+    edges = yarns.len / YARN
+    passes = s[PASSES]
+    for step in 0..s[STEPS] {
+        // Bring gathers in slowly, or they freeze into small corrugations.
+        load = num.min(1.0, 4.0 * f64(step + 1) / f64(s[STEPS]))
+        for i in 0..w.len {
+            k = i * 3
+            q = i * GUIDE
+            if g[q] != 0 {
+                target = at(g, q + PIN)
+                if load < 1.0 { target = rigidmath.along(at(pattern, k), vec.sub(target, at(pattern, k)), load) }
+                put(mut p, k, target)
+            } else {
+                here = at(p, k)
+                trial = vec.add(rigidmath.along(here, vec.sub(here, at(previous, k)), 0.93), pull)
+                put(mut previous, k, here)
+                put(mut p, k, rigidmath.along(trial, vec.sub(at(pattern, k), trial), fromBits(g[q + STAY])))
+            }
+        }
+        for pass in 0..passes {
+            back = (step + pass) & 1 == 1
+            first = pass == 0
+            last = pass + 1 == passes
+            for k in 0..turns {
+                j = k
+                if back { j = turns - 1 - k }
+                bend(mut hinges, j * HINGE, mut p, w, stiff, elastic, first, last)
+            }
+            for k in 0..many {
+                j = k
+                if back { j = many - 1 - k }
+                shear(mut cells, j * CELL, mut p, w, give, first)
+            }
+            for k in 0..edges {
+                j = k
+                if back { j = edges - 1 - k }
+                stretch(mut yarns, j * YARN, mut p, w, load, first)
+            }
+            for i in 0..w.len {
+                if w[i] != 0 && g[i * GUIDE + SUPPORT] != 0 { put(mut p, i * 3, pushOut(at(p, i * 3), g, i * GUIDE)) }
+            }
+        }
+    }
+}
+
+// The offset of the particle of vertex i.
+fn particle(i: u64, stride: u64, columns: u64) -> u64 {
+    return (i / stride * columns + i % stride % columns) * 3
+}
+
+fn normals(m: u64[], p: vector, stride: u64, columns: u64, mut out: vector) -> bool {
+    clear(mut out)
+    for i in 0..p.len { push(mut out, 0) }
+    for t in 0..m[1] {
+        a = particle(mesh.corner(m, t, 0), stride, columns)
+        b = particle(mesh.corner(m, t, 1), stride, columns)
+        c = particle(mesh.corner(m, t, 2), stride, columns)
+        n = vec.cross(vec.sub(at(p, b), at(p, a)), vec.sub(at(p, c), at(p, a)))
+        if !(vec.dot(n, n) > 0.0) { return false }
+        put(mut out, a, vec.add(at(out, a), n))
+        put(mut out, b, vec.add(at(out, b), n))
+        put(mut out, c, vec.add(at(out, c), n))
+    }
+    for i in 0..p.len / 3 {
+        size = vec.length(at(out, i * 3))
+        if !rigidmath.finite(size) || size <= 0.0 { return false }
+        put(mut out, i * 3, vec.mul(at(out, i * 3), 1.0 / size))
+    }
+    return true
+}
+
+fn sane(s: u64[]) -> bool {
+    if s[STEPS] == 0 || s[STEPS] > 4096 || s[PASSES] == 0 || s[PASSES] > 64 { return false }
+    if !rigidmath.finiteV(vec.load(s, LOAD)) { return false }
+    for i in WARP..LOAD {
+        if !(fromBits(s[i]) >= 0.0) || !rigidmath.finite(fromBits(s[i])) { return false }
+    }
+    return fromBits(s[BEND]) > 0.0 && fromBits(s[YIELD]) <= num.pi()
+}
+
+// Drape a Mesh. Give one guide per grid point, without the repeated points of a
+// seam, or an empty vector for free cloth. On a fault the mesh is unchanged.
+fn drape(mut m: u64[], s: u64[], points: vector) -> Fault {
+    if !sane(s) { return Fault.Settings }
+    n = m[0]
+    columns = s[COLUMNS]
+    edge = Edge(s[EDGE])
+    open = edge == Edge.Open
+    stride = columns
+    if edge == Edge.Seam { stride = columns + 1 }
+    if columns < 2 || columns > n / 2 || (columns == 2 && !open) { return Fault.Grid }
+    count = columns * (n / stride)
+    if n % stride != 0 || n / stride < 2 || m[1] == 0 { return Fault.Grid }
+    if points.len != 0 && points.len != count * GUIDE { return Fault.Grid }
+    if !mesh.valid(m) { return Fault.Grid }
+    g = vector(count * GUIDE)
+    for x in points { push(mut g, x) }
+    while g.len < count * GUIDE { point(mut g) }
+    pattern = vector(count * 3)
+    squeezed = false
+    for i in 0..n {
+        if i % stride < columns {
+            q = pattern.len / 3 * GUIDE
+            here = mesh.position(m, i)
+            if !goodGuide(mut g, q) { return Fault.Guide }
+            if g[q] != 0 && vec.length(vec.sub(at(g, q + PIN), here)) > 0.0 { squeezed = true }
+            if fromBits(g[q + EASE_U]) > 0.0 || fromBits(g[q + EASE_V]) > 0.0 { squeezed = true }
+            vec.append(mut pattern, here)
+        }
+    }
+    // The rest lengths and angles.
+    yarns = vector()
+    cells = vector()
+    hinges = vector()
+    w = vector(count)
+    for i in 0..count { push(mut w, 0) }
+    total = 0.0
+    for i in 0..count {
+        u = i % columns
+        row = i - u
+        if !open || u + 1 < columns {
+            b = row + (u + 1) % columns
+            c = row + (u + 2) % columns
+            if open && u + 2 == columns { c = b }
+            slack = (fromBits(g[i * GUIDE + EASE_U]) + fromBits(g[b * GUIDE + EASE_U])) * 0.5
+            if !addYarn(pattern, i * 3, b * 3, c * 3, slack, fromBits(s[WEFT]), mut yarns, mut hinges) { return Fault.Yarn }
+            if i + columns < count {
+                area = addCell(pattern, i * 3, b * 3, columns * 3, mut cells, mut w)
+                if area < 0.0 { return Fault.Cell }
+                total = total + area
+            }
+        }
+        if i + columns < count {
+            b = i + columns
+            c = b
+            if b + columns < count { c = b + columns }
+            slack = (fromBits(g[i * GUIDE + EASE_V]) + fromBits(g[b * GUIDE + EASE_V])) * 0.5
+            if !addYarn(pattern, i * 3, b * 3, c * 3, slack, fromBits(s[WARP]), mut yarns, mut hinges) { return Fault.Yarn }
+        }
+    }
+    area = total / f64(cells.len / CELL)
+    if !rigidmath.finite(area) || area <= 0.0 { return Fault.Cell }
+    for i in 0..count {
+        x = 0.0
+        if g[i * GUIDE] == 0 { x = area / fromBits(w[i]) }
+        w[i] = floatBits(x)
+    }
+    pitch = sqrt(area)
+    if stride != columns {
+        for row in 0..n / stride {
+            if vec.length(vec.sub(mesh.position(m, row * stride), mesh.position(m, row * stride + columns))) > pitch * 0.001 { return Fault.Seam }
+        }
+    }
+    p = vector(count * 3)
+    for x in pattern { push(mut p, x) }
+    out = vector(count * 3)
+    if squeezed {
+        // A flat sheet that is squeezed needs a hint of where to fold.
+        if !normals(m, pattern, stride, columns, mut out) { return Fault.Triangle }
+        for i in 0..count {
+            if w[i] != 0 {
+                hint = noise.signed(s[SEED], i64(i % columns), i64(i / columns), 0, 0)
+                put(mut p, i * 3, rigidmath.along(at(p, i * 3), at(out, i * 3), 0.01 * pitch * hint))
+            }
+        }
+    }
+    relax(mut p, pattern, g, w, mut yarns, mut cells, mut hinges, pitch, s)
+    if !normals(m, p, stride, columns, mut out) { return Fault.Triangle }
+    for i in 0..n {
+        k = particle(i, stride, columns)
+        vec.store(mut m, 8 + i * 3, at(p, k))
+        vec.store(mut m, 8 + (n + i) * 3, at(out, k))
+    }
+    return Fault.None
+}

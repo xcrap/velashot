@@ -1,0 +1,190 @@
+// Convex hulls with exact mass properties. Ports Bloodshot's
+// src/sim/rigid/convex_hull.blood. Hull against world contacts are in `rigid`.
+//
+// A hull is a `u64[]` with a header of HEAD words, then 3 doubles per vertex,
+// 6 words per face (normal, plane offset, first index, index count) and the
+// face indices, counterclockwise from outside.
+import mesh
+import num
+import rigidmath
+import rigidpoly
+import vec
+
+const VERTICES = 0
+const FACES = 1
+const INDICES = 2
+const VOLUME = 3
+// Three doubles.
+const CENTROID = 4
+// xx yy zz xy xz yz about the centroid for one kilogram.
+const INERTIA = 7
+// The distance from the origin to the farthest vertex.
+const RADIUS = 13
+const LOW = 14
+const HIGH = 17
+const HEAD = 24
+const FACE = 6
+
+fn tensorAt(h: u64[], at: u64) -> rigidmath.Tensor {
+    return rigidmath.Tensor(fromBits(h[at]), fromBits(h[at + 1]), fromBits(h[at + 2]), fromBits(h[at + 3]), fromBits(h[at + 4]), fromBits(h[at + 5]))
+}
+
+fn volume(h: u64[]) -> f64 {
+    return fromBits(h[VOLUME])
+}
+
+fn centroid(h: u64[]) -> vec.V3 {
+    return vec.load(h, CENTROID)
+}
+
+// The inertia about the centroid for a mass.
+fn inertia(h: u64[], mass: f64) -> rigidmath.Tensor {
+    if !(mass > 0.0) || !rigidmath.finite(mass) { return rigidmath.diagonal(0.0, 0.0, 0.0) }
+    return rigidmath.scaled(tensorAt(h, INERTIA), mass)
+}
+
+fn setTensor(mut h: u64[], at: u64, t: rigidmath.Tensor) {
+    h[at] = floatBits(t.xx)
+    h[at + 1] = floatBits(t.yy)
+    h[at + 2] = floatBits(t.zz)
+    h[at + 3] = floatBits(t.xy)
+    h[at + 4] = floatBits(t.xz)
+    h[at + 5] = floatBits(t.yz)
+}
+
+// Volume, centroid and unit-mass inertia of a closed mesh from signed
+// tetrahedra, written to the header. Returns false for an open or flat mesh.
+fn weigh(m: u64[], mut h: u64[]) -> bool {
+    setTensor(mut h, INERTIA, rigidmath.diagonal(0.01, 0.01, 0.01))
+    n = m[0]
+    if n < 4 || m[1] < 4 { return false }
+    anchor = rigidmath.zero()
+    count = 0
+    for i in 0..n {
+        p = vec.load(m, 8 + i * 3)
+        if rigidmath.finiteV(p) {
+            anchor = vec.add(anchor, p)
+            count = count + 1
+        }
+    }
+    if count < 4 { return false }
+    anchor = vec.mul(anchor, 1.0 / f64(count))
+    volume = 0.0
+    first = rigidmath.zero()
+    c = rigidmath.diagonal(0.0, 0.0, 0.0)
+    indices = 8 + n * 6
+    for t in 0..m[1] {
+        p = vec.sub(vec.load(m, 8 + m[indices + t * 3] * 3), anchor)
+        q = vec.sub(vec.load(m, 8 + m[indices + t * 3 + 1] * 3), anchor)
+        r = vec.sub(vec.load(m, 8 + m[indices + t * 3 + 2] * 3), anchor)
+        det = vec.dot(p, vec.cross(q, r))
+        if rigidmath.finite(det) {
+            s = vec.add(vec.add(p, q), r)
+            volume = volume + det / 6.0
+            first = rigidmath.along(first, s, det / 24.0)
+            w = det / 120.0
+            c = rigidmath.plus(c, rigidmath.Tensor(w * (p.x * p.x + q.x * q.x + r.x * r.x + s.x * s.x), w * (p.y * p.y + q.y * q.y + r.y * r.y + s.y * s.y), w * (p.z * p.z + q.z * q.z + r.z * r.z + s.z * s.z), w * (p.x * p.y + q.x * q.y + r.x * r.y + s.x * s.y), w * (p.x * p.z + q.x * q.z + r.x * r.z + s.x * s.z), w * (p.y * p.z + q.y * q.z + r.y * r.z + s.y * s.z)))
+        }
+    }
+    // An inside-out mesh changes every sign, which the division undoes.
+    if !(num.abs(volume) > 1.0e-15) || !rigidmath.finite(volume) {
+        vec.store(mut h, CENTROID, anchor)
+        setTensor(mut h, INERTIA, rigidmath.diagonal(1.0e-4, 1.0e-4, 1.0e-4))
+        return false
+    }
+    k = 1.0 / volume
+    d = vec.mul(first, k)
+    xx = c.xx * k - d.x * d.x
+    yy = c.yy * k - d.y * d.y
+    zz = c.zz * k - d.z * d.z
+    h[VOLUME] = floatBits(num.abs(volume))
+    vec.store(mut h, CENTROID, vec.add(anchor, d))
+    setTensor(mut h, INERTIA, rigidmath.Tensor(num.max(yy + zz, 1.0e-7), num.max(xx + zz, 1.0e-7), num.max(xx + yy, 1.0e-7), d.x * d.y - c.xy * k, d.x * d.z - c.xz * k, d.y * d.z - c.yz * k))
+    return true
+}
+
+// The index of a point, added unless one lies within the tolerance.
+fn intern(mut points: vector, p: vec.V3, eps2: f64) -> u64 {
+    for i in 0..points.len / 3 {
+        d = vec.sub(rigidpoly.at(points, i * 3), p)
+        if vec.dot(d, d) <= eps2 { return i }
+    }
+    vec.append(mut points, p)
+    return points.len / 3 - 1
+}
+
+// A hull from a closed convex mesh. Coplanar triangles merge into faces.
+fn fromMesh(m: u64[]) -> u64[] {
+    poly = vector()
+    rigidpoly.fromMesh(m, mut poly)
+    points = vector()
+    faces = vector()
+    indices = vector()
+    face = 1
+    for f in 0..poly[0] {
+        first = indices.len
+        for i in 0..poly[face + 4] {
+            id = intern(mut points, rigidpoly.at(poly, face + rigidpoly.FACE + i * 3), 1.0e-10)
+            fresh = indices.len == first
+            if !fresh { fresh = indices[indices.len - 1] != id }
+            if fresh { push(mut indices, id) }
+        }
+        if indices.len >= first + 2 {
+            if indices[first] == indices[indices.len - 1] { gone = pop(mut indices) }
+        }
+        if indices.len >= first + 3 {
+            n = rigidmath.unitOr(rigidpoly.at(poly, face), rigidmath.up())
+            vec.append(mut faces, n)
+            push(mut faces, floatBits(vec.dot(n, rigidpoly.at(points, indices[first] * 3))))
+            push(mut faces, first)
+            push(mut faces, indices.len - first)
+        }
+        face = rigidpoly.next(poly, face)
+    }
+    if points.len == 0 {
+        for i in 0..m[0] {
+            p = vec.load(m, 8 + i * 3)
+            if rigidmath.finiteV(p) { id = intern(mut points, p, 1.0e-10) }
+        }
+    }
+    if points.len == 0 { vec.append(mut points, rigidmath.zero()) }
+    h = array(HEAD + points.len + faces.len + indices.len)
+    closed = weigh(m, mut h)
+    h[VERTICES] = points.len / 3
+    h[FACES] = faces.len / FACE
+    h[INDICES] = indices.len
+    low = rigidpoly.at(points, 0)
+    high = low
+    far = 0.0
+    at = HEAD
+    for i in 0..points.len / 3 {
+        p = rigidpoly.at(points, i * 3)
+        low = rigidmath.lowest(low, p)
+        high = rigidmath.highest(high, p)
+        far = num.max(far, vec.dot(p, p))
+        vec.store(mut h, at, p)
+        at = at + 3
+    }
+    for x in faces {
+        h[at] = x
+        at = at + 1
+    }
+    for x in indices {
+        h[at] = x
+        at = at + 1
+    }
+    h[RADIUS] = floatBits(sqrt(far))
+    vec.store(mut h, LOW, low)
+    vec.store(mut h, HIGH, high)
+    return move h
+}
+
+// A box centered on the origin, given its half extents.
+fn box(half: vec.V3) -> u64[] {
+    h = vec.V3(num.max(num.abs(half.x), 1.0e-4), num.max(num.abs(half.y), 1.0e-4), num.max(num.abs(half.z), 1.0e-4))
+    verts = vector()
+    tris = vector()
+    mesh.pushBox(mut verts, mut tris, rigidmath.neg(h), h, 1.0)
+    m = mesh.finish(verts, tris)
+    return fromMesh(m)
+}
