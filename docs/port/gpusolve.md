@@ -1,8 +1,8 @@
 # Simulations on the GPU
 
-With `--gpu` a film solves its simulations on the Mac's GPU. The CPU solvers stay the default, and without `--gpu` their results are the same to the last bit as before. So far the liquid of `packages/liquidsolver`, the surface of `packages/fluidsurface`, the impact of `packages/tracesmokeburst` and the air of fire, smoke and dust in `packages/pyrofire` and `packages/pyroair` run there. The fine detail and the light of fire and smoke, the light in coupled steam and sprites still run on the CPU.
+With `--gpu` a film solves its simulations on the Mac's GPU. The CPU solvers stay the default, and without `--gpu` their results are the same to the last bit as before. So far the liquid of `packages/liquidsolver`, the surface of `packages/fluidsurface`, the impact of `packages/tracesmokeburst` the air of fire, smoke and dust in `packages/pyrofire` and `packages/pyroair`, and their detail and light in `packages/pyroflame` and `packages/pyroflare` run there. The light grids of dense smoke, the light in coupled steam and sprites still run on the CPU.
 
-A film needs no change. `liquidsolver.step`, `fluidsurface.build`, `tracesmokeburst.advance`, `pyrofire.advance` and `pyroair.advance` look for `--gpu` themselves.
+A film needs no change. `liquidsolver.step`, `fluidsurface.build`, `tracesmokeburst.advance`, `pyrofire.advance`, `pyroair.advance`, `pyroflame.refine` and `scatter`, and `pyroflare.refine`, `steam` and `droplets` look for `--gpu` themselves.
 
 ## Coverage
 
@@ -13,7 +13,8 @@ A film needs no change. `liquidsolver.step`, `fluidsurface.build`, `tracesmokebu
 | Impact (`tracesmokeburst.advance`): exhaust, spray, steam and dust on both grids, solids, wind, vortices | GPU. The CPU finds the bricks that each interval needs and chooses the length of the steps |
 | Air of fire, smoke and dust plumes (`pyroair.advance`): flow maps, multigrid, reflection, settling dust, solids that move | GPU |
 | Air of a plain fire (`pyrofire.advance`): streams, blasts, fuel, ash, checkpoints | GPU |
-| Detail and light of fire and smoke (`pyroflare`, `pyroflame`), light in coupled steam, sprites | CPU. Bloodshot has them on the GPU |
+| Detail and light of fire and smoke (`pyroflame.refine` and `scatter`; `pyroflare.refine`, `steam` and `droplets`) | GPU |
+| Light grids of dense smoke (`tracesmokecone`, `tracesmokeorder`), light in coupled steam (`tracesmokesolve`), sprites | CPU. Bloodshot has them on the GPU |
 | Sand, snow, mud and jelly (`mpm`) | CPU, as in Bloodshot |
 | Dust of a demolition (`pyrodust`) | CPU, as in Bloodshot |
 
@@ -56,7 +57,19 @@ The CPU solver has no version for several cores. At the end of that second 1,112
 | A fuel fire (`pyro.fire`) | 548 ms | 17 ms |
 | A dust plume (`pyro.dust`) | 521 ms | 17 ms |
 
-The CPU solver has no version for several cores. The detail and light of a frame come on top, on the CPU: 0.2 s for the plain fire and 1.0 to 1.2 s for the others on one core.
+The CPU solver has no version for several cores.
+
+**The detail and light** for one moment of the same box, on a fine grid of 128 x 192 x 128 cells. A picture with motion blur needs two moments:
+
+| Detail and light of | CPU, one core | CPU, 10 processes | GPU |
+| --- | --- | --- | --- |
+| A plain fire (`pyroflame.refine`) | 0.28 s | no version | 0.014 s |
+| Light in its smoke (`pyroflame.scatter`) | 0.025 s | no version | 0.003 s |
+| A fuel fire | 2.3 s | 0.31 s | 0.050 s |
+| A dust plume | 1.3 s | 0.27 s | 0.037 s |
+| Droplets of coupled steam | 0.31 s | 0.09 s | 0.025 s |
+
+The GPU column was measured while other work kept the machine busy. The CPU columns come from a quiet machine.
 
 The first run after a change of the kernels takes about a second longer, for Metal's compiler.
 
@@ -114,6 +127,8 @@ A fire is chaotic, so a second of film differs from run to run as soon as the st
 | Mean height of the smoke, in cells | 66.71 ± 0.17 | 66.71 ± 0.13 | 0.1 |
 | Divergence | 0.4653 ± 0.0074 | 0.4635 ± 0.0071 | 0.9 |
 
+**The detail and the light** follow the CPU within single precision: over a whole grid the two are 0.0002 to 0.002% apart. Again a few cells near a rule with a limit can fall on either side of it. Of the steam's creases, 9 of 393,216 differed by more than 0.0005, all in cells without steam. `tests/gpuflare.vel` compares all channels of nine scenes at three ages each, among them jets, torn sheets, both kinds of trails, wood that burns, and steam. Of 39 numbers in the kernels that were changed by 5%, one at a time, it noticed 37. The other two are safeguards that no picture shows.
+
 The programs of `tests/pyrofire`, `pyroair`, `pyroflare` and `pyroflame` pass unchanged with `--gpu`.
 
 The programs of `tests/liquidsolver`, `liquidsheet`, `liquidviscosity`, `liquidtension`, `liquidsolid` and `casesliquid` also pass unchanged with `--gpu`.
@@ -122,10 +137,10 @@ The programs of `tests/liquidsolver`, `liquidsheet`, `liquidviscosity`, `liquidt
 
 - `packages/gpusolve` keeps the buffers and the list of kernels to run. `gpusolve.wanted()` says whether solvers should use the GPU, and `gpusolve.gone()` whether one of them had to leave it.
 - `packages/gpuliquid` drives a step of the liquid: `gpuliquid.steps(mut w, dt, n)` returns false when the CPU has to do it.
-- `packages/gpusurface` does the same for `fluidsurface.build`, `packages/gpuburst` for `tracesmokeburst.advance`, and `packages/gpufire` for `pyrofire.advance` and `pyroair.advance`.
-- `liquidsolver.stepOn(mut w, dt, gpu)`, `fluidsurface.buildOn(c, o, workers, gpu)` `tracesmokeburst.advanceOn(mut a, mut b, mut c, i, gpu)`, `pyrofire.advanceOn(mut f, age, gpu)` and `pyroair.advanceOn(mut f, age, gpu)` take the choice as an argument, for tests and tools.
+- `packages/gpusurface` does the same for `fluidsurface.build`, `packages/gpuburst` for `tracesmokeburst.advance`, `packages/gpufire` for `pyrofire.advance` and `pyroair.advance`, and `packages/gpuflare` for the detail and light of both.
+- `liquidsolver.stepOn(mut w, dt, gpu)`, `fluidsurface.buildOn(c, o, workers, gpu)`, `tracesmokeburst.advanceOn(mut a, mut b, mut c, i, gpu)`, `pyrofire.advanceOn(mut f, age, gpu)` `pyroair.advanceOn(mut f, age, gpu)`, `pyroflame.refineOn` and `scatterOn`, and `pyroflare.refineOn`, `steamOn` and `dropletsOn` take the choice as an argument, for tests and tools.
 - `native/mac/gpu_solve.m` runs the kernels.
-- `native/mac/shaders/solve.py` makes kernels from the loops of the Vela packages. 44 of the liquid's 97 kernels come from there. Sums, sorting, springs in parallel and the pressure solver are written by hand in `solve_core.metal` and `solve_liquid_core.metal`. The surface has its own part in `solve_surface_core.metal`: the index of the particles, sums in fixed point that do not depend on the order of the threads, and the numbers of vertices. For the impact, 16 loops come from the packages, and `solve_burst_core.metal` has the multigrid solver on bricks. All 20 kernels of the fire come from the packages.
+- `native/mac/shaders/solve.py` makes kernels from the loops of the Vela packages. 44 of the liquid's 97 kernels come from there. Sums, sorting, springs in parallel and the pressure solver are written by hand in `solve_core.metal` and `solve_liquid_core.metal`. The surface has its own part in `solve_surface_core.metal`: the index of the particles, sums in fixed point that do not depend on the order of the threads, and the numbers of vertices. For the impact, 16 loops come from the packages, and `solve_burst_core.metal` has the multigrid solver on bricks. All 24 kernels of the fire and its light come from the packages. By hand is only how a kernel finds the two ticks around an age, in `solve_fire_core.metal`.
 
 **When a package behind these kernels changes:** commit the `solve_*.metal` files in `native/mac/shaders` with it. The build writes them anew, and `tests/gpuliquid.py` fails if one of them is out of date. If the generator cannot follow the new code, the CPU does that part and a line says which loop is the reason.
 

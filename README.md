@@ -189,7 +189,7 @@ Bloodshot has about 293,000 lines of Blood outside its tests. Most of that has a
 
 [COVERAGE.md](docs/COVERAGE.md) has the whole list. Being built now:
 
-- **More simulations on the GPU.** Liquids, their surfaces, impacts, and the air of fires and plumes run there with `--gpu`. The fine detail of fires, the light in coupled steam and particle sprites still run on the CPU.
+- **More simulations on the GPU.** Liquids, their surfaces, impacts, fires and plumes run there with `--gpu`. The light in dense smoke and steam and particle sprites still run on the CPU.
 
 Other gaps:
 

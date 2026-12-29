@@ -1,6 +1,6 @@
 // Made by solve.py from solve_core.metal, solve_fire_core.metal and the
 // packages below. Do not edit: change those and run it again.
-// from bc8a49c706a3d98324c6cf4f7e17f97d3676ca36: fluid num pyro pyroair pyrofire pyroflame pyronoise pyrotile solve vec
+// from 20ae548e3b77106e060bb6b158690b0504eddf84: fluid light num pyro pyroair pyrofire pyroflame pyroflare pyronoise pyrotile solve vec
 // What every solver on the GPU shares: numbers, vectors, sums over all cells and
 // prefix sums. solve.py puts the kernels that it makes from the packages behind it.
 #include <metal_stdlib>
@@ -337,6 +337,16 @@ static void solve_mgBottom(device uint *a, uint at, uint size, uint nx, uint ny,
         }
 }
 
+constant uint light_areaAt = 19u;
+constant uint light_axisAt = 13u;
+constant uint light_centerAt = 4u;
+constant uint light_innerAt = 20u;
+constant uint light_kindAt = 0u;
+constant uint light_outerAt = 21u;
+constant uint light_powerAt = 16u;
+constant uint light_scatterAt = 28u;
+constant uint light_size = 48u;
+constant uint light_softAt = 24u;
 constant uint pyro_BASE = 0u;
 constant uint pyro_BREAKUP = 14u;
 constant uint pyro_BURST = 13u;
@@ -347,14 +357,22 @@ constant uint pyro_RADIANCE = 6u;
 constant uint pyro_RADIUS = 9u;
 constant uint pyro_SEED = 19u;
 constant uint pyro_SETTLING = 31u;
+constant uint pyro_SOOT = 17u;
+constant uint pyro_TRAIL_EXTINCTION = 37u;
+constant uint pyro_TRAIL_LAST = 35u;
+constant uint pyro_TRAIL_RADIUS = 36u;
+constant uint pyro_TRAIL_SLOPE = 38u;
+constant uint pyro_TRAIL_START = 34u;
 constant uint pyro_TURBULENCE = 18u;
 constant uint pyro_VELOCITY = 3u;
 constant uint pyro_advectReflect = 512u;
+constant uint pyro_billowing = 8u;
 constant uint pyro_combustion = 2048u;
 constant uint pyro_flowMap = 4u;
 constant uint pyro_openBounds = 1u;
 constant uint pyro_scaleInvariant = 16u;
 constant uint pyro_steamOnly = 32u;
+constant uint pyro_wavelets = 1024u;
 constant uint pyroair_CENTER = 9u;
 constant float pyroair_DAMP = 0.8f;
 constant uint pyroair_EARLY = 0u;
@@ -381,6 +399,7 @@ constant uint pyrofire_FLIGHT = 18u;
 constant uint pyrofire_FUEL = 11u;
 constant uint pyrofire_GAS = 4u;
 constant uint pyrofire_GUESS = 0u;
+constant uint pyrofire_HZ = 13u;
 constant uint pyrofire_JETS = 15u;
 constant uint pyrofire_LOW = 5u;
 constant uint pyrofire_MAP = 8u;
@@ -404,12 +423,79 @@ constant uint pyrofire_SURFACE = 18u;
 constant uint pyrofire_SWEEP = 12u;
 constant uint pyrofire_WIND = 0u;
 constant uint pyroflame_CELL = 0u;
+constant uint pyroflame_HEAD = 16u;
+constant uint pyroflame_HEAT = 8u;
+constant uint pyroflame_HEAT0 = 9u;
+constant uint pyroflame_LIGHT = 20u;
+constant uint pyroflame_PATTERN = 16u;
+constant uint pyroflame_RAW = 0u;
+constant uint pyroflame_REST = 10u;
+constant uint pyroflame_REST2 = 13u;
+constant uint pyroflame_ROW = 8u;
 constant uint pyroflame_STENCIL = 12u;
 constant uint pyroflame_STEP_X = 1u;
 constant uint pyroflame_STEP_Y = 2u;
 constant uint pyroflame_STEP_Z = 3u;
+constant uint pyroflame_WARPED = 4u;
+constant uint pyroflame_WORK = 24u;
+constant uint pyroflare_AFTER = 9u;
+constant uint pyroflare_BEFORE = 8u;
+constant uint pyroflare_BLEND = 21u;
+constant uint pyroflare_BRIGHT = 20u;
+constant uint pyroflare_COLORS = 24u;
+constant uint pyroflare_CREASED = 1048576u;
+constant uint pyroflare_DETAIL = 13u;
+constant uint pyroflare_ENERGY = 18u;
+constant uint pyroflare_FLAGS = 3u;
+constant uint pyroflare_FOLD = 16u;
+constant uint pyroflare_FOLD2 = 19u;
+constant uint pyroflare_GAS = 4u;
+constant uint pyroflare_GAS_Y = 1u;
+constant uint pyroflare_HEAD = 64u;
+constant uint pyroflare_LOW = 4u;
+constant uint pyroflare_MAP = 10u;
+constant uint pyroflare_MAP2 = 13u;
+constant float pyroflare_MEAN = 0.5949f;
+constant uint pyroflare_NX = 0u;
+constant uint pyroflare_NY = 1u;
+constant uint pyroflare_NZ = 2u;
+constant uint pyroflare_PEAK = 19u;
+constant uint pyroflare_PITCH = 7u;
+constant uint pyroflare_POWER = 15u;
+constant uint pyroflare_RADIUS = 10u;
+constant uint pyroflare_ROUGH = 12u;
+constant uint pyroflare_SEED = 14u;
+constant uint pyroflare_SOOT = 11u;
+constant uint pyroflare_WIND = 0u;
 constant uint pyronoise_LOW32 = 0xFFFFFFFFu;
 constant uint pyrotile_LOW32 = 0xFFFFFFFFu;
+constant uint pyrotile_WAVES = 524288u;
+
+// What the light of fire and smoke needs beside the loops of the packages.
+// solve.py puts it in front of the translated kernels.
+
+// The moment of pyroflame.instant. packages/gpuflare writes it behind the streams in the
+// head of a fire, because the GPU cannot stop a film with a message, and because the tick
+// of an age has to be found in doubles.
+constant uint moment_at = 500;
+
+struct pyroflame_Instant {
+    uint before;
+    uint now;
+    float time;
+    float blend;
+    uint step;
+};
+
+static pyroflame_Instant pyroflame_instant(const device uint *f, float age) {
+    pyroflame_Instant m;
+    m.before = f[moment_at];
+    m.now = f[moment_at + 1];
+    m.time = real_of(f[moment_at + 2]);
+    m.blend = real_of(f[moment_at + 3]);
+    m.step = f[moment_at + 4];
+    return m;
+}
 
 struct pyrofire_Push {
     float feed;
@@ -2855,6 +2941,1036 @@ static void pyroair_k_collect(F_ f, uint tick, uint index_) {
     }
 }
 
+template <typename F_, typename S_>
+static float pyroflame_one(F_ f, uint at, uint size, S_ s) {
+    uint i = at + s[pyroflame_CELL] * size;
+    uint dx = s[pyroflame_STEP_X] * size;
+    uint dy = s[pyroflame_STEP_Y] * size;
+    uint j = i + s[pyroflame_STEP_Z] * size;
+    float low = real_of(s[4u]) * real_of(f[i]) + real_of(s[5u]) * real_of(f[i + dx]) + real_of(s[6u]) * real_of(f[i + dy]) + real_of(s[7u]) * real_of(f[i + dy + dx]);
+    return low + real_of(s[8u]) * real_of(f[j]) + real_of(s[9u]) * real_of(f[j + dx]) + real_of(s[10u]) * real_of(f[j + dy]) + real_of(s[11u]) * real_of(f[j + dy + dx]);
+}
+
+template <typename F_, typename S_, typename OUT_>
+far_call static void pyroflame_tween(F_ f, uint a, uint b, uint size, uint count, float t, S_ s, OUT_ out, uint to) {
+    for (uint k = 0u, k_end = count; k < k_end; k++) {
+        float x = pyroflame_one(f, a + k, size, s);
+        out[to + k] = word_of(x + (pyroflame_one(f, b + k, size, s) - x) * t);
+    }
+}
+
+static float pyroflame_fraction(float x) {
+    return x - num_floor(x);
+}
+
+template <typename F_>
+static float pyroflame_vent(F_ f, float3 p, float3 uv, float elapsed) {
+    float drag = 0.216f;
+    float3 v0 = pyrofire_vector3(f, pyro_VELOCITY);
+    float speed = sqrt(v0.x * v0.x + v0.z * v0.z);
+    if (!(speed > 0.0f)) {
+        return 0.0f;
+    }
+    float rise = v0.y;
+    float slope = pyrofire_get(f, pyro_TRAIL_SLOPE);
+    float height = pyrofire_get(f, pyro_HEIGHT);
+    float last = pyrofire_get(f, pyro_TRAIL_LAST);
+    float r = pyrofire_get(f, pyro_TRAIL_RADIUS);
+    float rough = pyrofire_get(f, pyro_TURBULENCE);
+    float ax = v0.x / speed;
+    float az = v0.z / speed;
+    float qx = p.x * ax + p.z * az;
+    float qy = p.y;
+    float kx = speed;
+    float ky = 0.0f - (rise + speed * slope);
+    float lateral = p.z * ax - p.x * az;
+    float life = (height - drag * ky) / rise;
+    if (qx < 0.0f || qy > height || elapsed > life + last) {
+        return 0.0f;
+    }
+    float age = num_clamp((qy - qx * ky / speed) / rise, 0.0f, life);
+    float vx = 0.0f;
+    float vy = 0.0f;
+    float ex = 0.0f;
+    float ey = 0.0f;
+    for (uint j = 0u; j < 3u; j++) {
+        float e = num_exp(0.0f - age / drag);
+        vx = kx * e;
+        vy = ky * e + rise;
+        ex = qx - kx * drag * (1.0f - e);
+        ey = qy - ky * drag * (1.0f - e) - rise * age;
+        if (j < 2u) {
+            age = num_clamp(age + (ex * vx + ey * vy) / (vx * vx + vy * vy), 0.0f, life);
+        }
+    }
+    float born = elapsed - age;
+    if (age <= 0.0f || age >= life || born < -0.27f || born > last) {
+        return 0.0f;
+    }
+    float z = age / life;
+    float lifted = 1.0f - num_exp(0.0f - age / drag);
+    float opening = num_clamp01(born / last);
+    float blow = num_exp(-8.9f * opening);
+    float echo = num_exp(-136.0f * (opening - 0.364f) * (opening - 0.364f));
+    float pressure = (0.39f + 0.67f * blow + 0.428f * echo) * (1.0f - pyronoise_smooth(0.64f, 1.0f, opening));
+    float w = r * (0.82f + 1.56f * lifted + 4.54f * z) * (0.892f + 0.27f * pressure);
+    float length = sqrt(vx * vx + vy * vy);
+    float x = (ey * vx - ex * vy) / length / w;
+    float y = lateral / w;
+    if (x * x + y * y > 19.0f) {
+        return 0.0f;
+    }
+    float seed = pyroflame_fraction(float(f[pyrofire_PLUME + pyro_SEED]) * 0.618034f);
+    float sweep = num_tau() * seed + 5.71f * age - 1.897f * elapsed;
+    float swirl = lifted * rough;
+    float nose = born * length / w;
+    float head = num_exp(-0.49f * (nose - 0.87f) * (nose - 0.87f));
+    x = x - swirl * (0.73f * num_sin(sweep + 0.77f * num_sin(age * 7.2f)) - 0.69f * head);
+    y = y - swirl * (0.51f * num_cos(0.73f * sweep + 4.6f * born) + 0.34f * num_sin(2.31f * sweep));
+    float a = swirl * (0.94f * sweep + 3.57f * num_exp(-0.71f * (x * x + y * y)));
+    float ca = num_cos(a);
+    float sa = num_sin(a);
+    float yx = x * ca + y * sa;
+    float yy = y * ca - x * sa;
+    float o = seed * 37.83f;
+    float mx = 0.81f * yx + o;
+    float my = 0.81f * yy + o;
+    float mz = 3.71f * born + 0.39f * age + o;
+    float wx = pyronoise_noise(mx, my, mz) - 0.5f;
+    float wy = pyronoise_noise(mz + 47.3f, mx + 47.3f, my + 47.3f) - 0.5f;
+    float wz = pyronoise_noise(my + 13.7f, mz + 13.7f, mx + 13.7f) - 0.5f;
+    mx = mx + 1.12f * swirl * wx;
+    my = my + 1.12f * swirl * wy;
+    mz = mz + 1.12f * swirl * wz;
+    float roll = pyronoise_noise(mx * 1.41f, my * 1.41f, mz * 1.41f) - 0.5f;
+    o = 1.54f * roll;
+    float lace = pyronoise_noise(mz * 3.27f + o, mx * 3.27f + o, my * 3.27f + o) - 0.5f;
+    o = 1.43f * lace;
+    float grain = pyronoise_noise(my * 6.95f + o, mz * 6.95f + o, mx * 6.95f + o) - 0.5f;
+    yx = yx + swirl * (1.42f * wx + 0.39f * lace);
+    yy = yy + swirl * (1.42f * wy + 0.39f * roll);
+    float r2 = yx * yx + yy * yy;
+    float radius = sqrt(r2);
+    float core = num_exp(-1.18f * r2);
+    float rim = num_exp(-8.4f * (radius - 0.94f) * (radius - 0.94f));
+    float knots = 1.14f * roll + 0.72f * lace + 0.36f * grain;
+    float fog = core * (1.0f + 0.67f * knots) + rim * (0.78f * head + 0.21f * swirl);
+    float fray = pyronoise_smooth(-0.366f, 0.165f, knots + 0.31f - 0.38f * radius);
+    float mist = fog * (1.0f + (0.126f + 1.17f * fray - 1.0f) * swirl);
+    float dose = pyronoise_smooth(-0.62f, 0.66f, nose + 0.59f * wz) * pyronoise_smooth(0.0f, 0.026f, elapsed);
+    float edge = num_min(num_min(num_min(uv.x, 1.0f - uv.x), num_min(uv.y, 1.0f - uv.y)), num_min(uv.z, 1.0f - uv.z));
+    float fade = pyronoise_smooth(0.0f, 0.89f * r, qx) * (1.0f - pyronoise_smooth(0.57f, 1.0f, z)) * pyronoise_smooth(0.0f, 0.111f, edge);
+    return pyrofire_get(f, pyro_TRAIL_EXTINCTION) * pressure * dose * fade * mist * num_pow(r / w, 0.72f);
+}
+
+template <typename F_>
+far_call static float pyroflame_trail(F_ f, float cx, float cy, float cz, float time) {
+    float extinction = pyrofire_get(f, pyro_TRAIL_EXTINCTION);
+    float elapsed = time - pyrofire_get(f, pyro_TRAIL_START);
+    float last = pyrofire_get(f, pyro_TRAIL_LAST);
+    float thin = pyrofire_get(f, pyro_TRAIL_RADIUS);
+    if (!(extinction > 0.0f) || !(elapsed > 0.0f) || !(last > 0.0f) || !(thin > 0.0f)) {
+        return 0.0f;
+    }
+    float3 pitch = vec_load(f, pyrofire_PITCH);
+    float3 p = vec_sub(vec_add(vec_load(f, pyrofire_LOW), vec_scale(float3(cx, cy, cz), pitch)), pyrofire_vector3(f, pyro_BASE));
+    if (pyrofire_get(f, pyro_TRAIL_SLOPE) > 0.0f) {
+        return pyroflame_vent(f, p, float3(cx / float(f[pyrofire_NX]), cy / float(f[pyrofire_NY]), cz / float(f[pyrofire_NZ])), elapsed);
+    }
+    float h = pyrofire_get(f, pyro_HEIGHT);
+    float z = p.y / h;
+    if (z <= 0.0f || z >= 1.0f) {
+        return 0.0f;
+    }
+    float3 v = pyrofire_vector3(f, pyro_VELOCITY);
+    float travel = z * (1.0f + 0.33f * z) * h / v.y;
+    float born = (elapsed - travel) / last;
+    if (born <= 0.0f || born >= 1.0f) {
+        return 0.0f;
+    }
+    float x = p.x - travel * v.x;
+    float y = p.z - travel * v.z;
+    float bend = h * (0.037f + 0.134f * z) * pyronoise_smooth(0.0f, 0.22f, z);
+    float breadth = thin * (1.07f + 2.91f * z + 4.19f * z * z);
+    float far = bend + 3.5f * breadth;
+    if (x * x + y * y > far * far) {
+        return 0.0f;
+    }
+    float up = elapsed * v.y / h;
+    float seed = pyroflame_fraction(0.618034f * float(f[pyrofire_PLUME + pyro_SEED]));
+    float px = 4.2f * seed;
+    float py = 3.76f * z - 0.92f * up;
+    float pz = 1.17f * z;
+    float drift = pyronoise_noise(px, py, pz) - 0.5f;
+    float tangle = pyronoise_noise(pz * 3.12f + drift, px * 3.12f + drift, py * 3.12f + drift) - 0.5f;
+    float phase = 8.63f * z * (1.0f + 0.253f * z) - 2.019f * up + 2.77f + num_tau() * seed + 1.29f * drift + 0.417f * tangle;
+    x = x - bend * num_sin(phase + 0.29f * num_sin(1.86f * phase + 0.52f));
+    y = y - bend * 0.48f * num_cos(0.91f * phase);
+    float r2 = (x * x + y * y) / (breadth * breadth);
+    if (r2 > 10.0f) {
+        return 0.0f;
+    }
+    float roll = pyronoise_smooth(0.08f, 0.85f, z) * (4.71f + 1.21f * num_sin(phase * 0.71f));
+    float angle = 0.784f * phase + roll * num_exp(-0.69f * r2);
+    float ca = num_cos(angle);
+    float sa = num_sin(angle);
+    float mx = x / thin;
+    float my = y / thin;
+    float mz = (elapsed - travel) * v.y / thin;
+    float billow = pyronoise_noise(0.203f * mx, 0.203f * my, 0.203f * mz) - 0.5f;
+    float o = 1.64f * billow;
+    float fine = pyronoise_noise(0.511f * mx + o, 0.511f * my + o, 0.511f * mz + o) - 0.5f;
+    float along = (ca * x + sa * y) / breadth;
+    float across = (ca * y - sa * x) / thin;
+    float curve = 0.47f * num_sin(phase + 2.64f * along) + (0.48f + 1.83f * z) * billow + 0.62f * z * fine;
+    float fold = (across - curve) / (0.534f + 0.301f * z);
+    float split = pyronoise_smooth(0.17f, 0.62f, z);
+    float wisp = (across + curve - 2.37f * split) / 0.73f;
+    float sheets = num_exp(0.0f - along * along) * (num_exp(0.0f - fold * fold) + 0.47f * split * num_exp(0.0f - wisp * wisp));
+    float dose = pyronoise_smooth(0.0f, 0.18f, born) * (1.0f - pyronoise_smooth(0.48f, 1.0f, born));
+    float fade = pyronoise_smooth(0.0f, 0.024f, z) * (1.0f - pyronoise_smooth(0.59f, 1.0f, z));
+    return extinction * dose * fade * (sheets + 0.063f * num_exp(-0.52f * r2)) * num_clamp01(0.82f + 0.65f * billow + 0.58f * fine);
+}
+
+template <typename OUT_>
+static void pyroflame_pattern(float x, float y, float z, float share, OUT_ out, uint at) {
+    float dx = pyronoise_noise(0.179f * x, 0.179f * y, 0.179f * z) - 0.5f;
+    float dy = pyronoise_noise(0.203f * y + 27.31f, 0.203f * z + 27.31f, 0.203f * x + 27.31f) - 0.5f;
+    float dz = pyronoise_noise(0.173f * z + 1.113f, 0.173f * x + 1.113f, 0.173f * y + 1.113f) - 0.5f;
+    float e = pyronoise_noise(0.478f * x + 2.3f * dx, 0.478f * y + 2.3f * dy, 0.478f * z + 2.3f * dz) - 0.5f;
+    out[at] = word_of(real_of(out[at]) + share * dx);
+    out[at + 1u] = word_of(real_of(out[at + 1u]) + share * dy);
+    out[at + 2u] = word_of(real_of(out[at + 2u]) + share * dz);
+    out[at + 3u] = word_of(real_of(out[at + 3u]) + share * e);
+}
+
+static float3 pyroflame_carbon(float t) {
+    float x = 1.0f / (1190.0f + 1120.0f * t);
+    float red = num_exp(23587.0f * (1.0f / 2310.0f - x));
+    return float3(red, red * 2.024f * num_exp(-3757.0f * x), red * 4.12f * num_exp(-9320.0f * x));
+}
+
+static float pyroflame_noiseAt(float x, float y, float z, float scale, float ox, float oy, float oz) {
+    return pyronoise_noise(x * scale + ox, y * scale + oy, z * scale + oz);
+}
+
+template <typename F_, typename S_>
+far_call static float pyroflame_release(F_ f, pyroflame_Instant now, float x, float y, float z, S_ s) {
+    uint n = f[pyrofire_CELLS];
+    pyroflame_aim(f[pyrofire_NX], f[pyrofire_NY], f[pyrofire_NZ], x, y, z, s);
+    float a = pyroflame_one(f, now.before + n * pyrofire_GAS + 2u, 4u, s);
+    return a + (pyroflame_one(f, now.now + n * pyrofire_GAS + 2u, 4u, s) - a) * now.blend;
+}
+
+template <typename F_, typename W_, typename S_>
+static void pyroflame_sheet(F_ f, pyroflame_Instant now, float3 pos, float3 a, float3 b, float mix, W_ w, S_ s) {
+    float e = real_of(w[pyroflame_PATTERN + 3u]);
+    float lx = real_of(w[pyroflame_PATTERN]) * 1.84f + 0.77f * e;
+    float ly = real_of(w[pyroflame_PATTERN + 1u]) * 1.84f + 0.77f * e;
+    float lz = real_of(w[pyroflame_PATTERN + 2u]) * 1.84f + 0.77f * e;
+    float ridge = num_mix(pyroflame_noiseAt(b.x, b.y, b.z, 0.089f, lx, ly, lz), pyroflame_noiseAt(a.x, a.y, a.z, 0.089f, lx, ly, lz), mix) - 0.5f;
+    float k = 1.811f;
+    float fine = num_mix(pyroflame_noiseAt(b.x, b.y, b.z, 0.411f, k * lx, k * ly, k * lz), pyroflame_noiseAt(a.x, a.y, a.z, 0.411f, k * lx, k * ly, k * lz), mix) - 0.5f;
+    k = 2.433f;
+    float n = num_mix(pyroflame_noiseAt(b.x, b.y, b.z, 0.262f, k * lx, k * ly, k * lz), pyroflame_noiseAt(a.x, a.y, a.z, 0.262f, k * lx, k * ly, k * lz), mix) - 0.5f;
+    float fold = ridge * 1.09f + e * 0.923f + fine * 0.718f + 0.511f * n;
+    float gx = real_of(w[pyroflame_WARPED]);
+    float gy = real_of(w[pyroflame_WARPED + 1u]);
+    float gz = real_of(w[pyroflame_WARPED + 2u]);
+    float gw = real_of(w[pyroflame_WARPED + 3u]);
+    float raw = real_of(w[pyroflame_RAW + 2u]);
+    float heat = real_of(w[pyroflame_HEAT]);
+    float heat0 = real_of(w[pyroflame_HEAT0]);
+    float soot = pyrofire_get(f, pyro_SOOT);
+    float mixture = gz + 0.312f * gx - 0.579f * gw + fold * 0.32f + 0.129f * n;
+    float t = (mixture - 0.321f) * 13.37f;
+    float surface = num_exp(0.0f - t * t) * pyronoise_smooth(0.033f, 0.169f, gz);
+    float exposed = pyronoise_smooth(-0.28f, 0.261f, fold);
+    float intensity = num_clamp01(0.122f + 0.361f * heat + 0.385f * gz + 0.361f * fold);
+    float veil = num_clamp01(gz * 2.186f);
+    veil = veil * veil;
+    float layer = (0.027f + 0.189f * exposed) * raw * raw + surface * (0.082f + 6.485f * exposed);
+    float hot = pyronoise_smooth(0.075f, 0.371f, gz + 0.131f * heat);
+    float3 burn = vec_mul(pyroflame_carbon(0.344f + 0.656f * intensity), layer * hot);
+    t = 0.0131f * veil * exposed * hot;
+    burn = vec_add(burn, float3(t, t * 0.265f, t * 0.021f));
+    float smoke = gy * soot * (1.618f + (0.592f - 1.618f) * exposed);
+    if (f[pyrofire_JETS] > 0u) {
+        float ex = pyroflame_release(f, now, pos.x + 0.5f, pos.y, pos.z, s) - pyroflame_release(f, now, pos.x - 0.5f, pos.y, pos.z, s);
+        float ey = pyroflame_release(f, now, pos.x, pos.y + 0.5f, pos.z, s) - pyroflame_release(f, now, pos.x, pos.y - 0.5f, pos.z, s);
+        float ez = pyroflame_release(f, now, pos.x, pos.y, pos.z + 0.5f, s) - pyroflame_release(f, now, pos.x, pos.y, pos.z - 0.5f, s);
+        float vapor = real_of(w[pyroflame_RAW]);
+        float ash = real_of(w[pyroflame_RAW + 1u]);
+        float used = real_of(w[pyroflame_RAW + 3u]);
+        float oxygen = 1.0f - num_clamp01(used);
+        float grade = pyronoise_smooth(0.045f, 0.273f, sqrt(ex * ex + ey * ey + ez * ez));
+        float contact = 1.0f - pyronoise_smooth(0.043f, 0.155f, now.time);
+        exposed = pyronoise_smooth(-0.259f, 0.241f, fold);
+        float rich = num_clamp01(1.38f * vapor + 0.46f * used);
+        float seam = raw + 0.265f * vapor - 0.52f * used - 0.51f + 0.197f * fold + 0.092f * n;
+        float film = num_exp(-116.0f * seam * seam) * (0.241f + 0.921f * grade);
+        float fresh = pyronoise_smooth(0.113f, 0.491f, raw) * pyronoise_smooth(0.069f, 0.355f, heat0);
+        float quench = 1.0f - pyronoise_smooth(0.311f, 0.782f, ash * (1.081f - 0.604f * exposed));
+        float coat = grade * raw * oxygen * (1.0f - 0.65f * rich);
+        float tracer = (0.12f + 3.38f * exposed) * film + coat * (0.167f + 0.541f * exposed);
+        float mist = (0.029f + 0.119f * exposed) * raw * (1.0f - 0.893f * rich);
+        intensity = num_clamp01(0.589f + 0.19f * heat0 + 0.143f * raw + 0.266f * fold + 0.108f * ridge + 0.129f * contact);
+        float x = 1.0f / (1170.0f + 1775.0f * intensity);
+        float red = num_exp(23587.0f * (1.0f / 2945.0f - x)) * (tracer + mist) * fresh * (0.278f + 0.722f * raw) * quench * (0.974f + 4.097f * contact);
+        burn = float3(red, red * 2.024f * num_exp(-3757.0f * x), red * 4.12f * num_exp(-9320.0f * x));
+        burn = vec_add(burn, vec_mul(pyroflame_carbon(0.83f), fresh * raw * 0.017f * exposed));
+        smoke = (ash + (gy - ash) * 0.414f) * soot * (1.621f + (0.647f - 1.621f) * exposed) + (1.64f - 0.861f * contact) * raw * rich;
+        surface = film * fresh;
+    }
+    float share = pyrofire_get(f, pyro_BREAKUP);
+    vec_store(w, pyroflame_LIGHT, vec_mix(vec_load(w, pyroflame_LIGHT), vec_scale(pyrofire_vector3(f, pyro_RADIANCE), burn), share));
+    w[pyroflame_LIGHT + 3u] = word_of(num_mix(real_of(w[pyroflame_LIGHT + 3u]), smoke + 0.721f * surface, share));
+}
+
+template <typename F_, typename G_>
+static void pyroflame_k_flame(F_ f, G_ g, float age, uint index_) {
+    pyroflame_Instant now = pyroflame_instant(f, age);
+    uint nx = f[pyrofire_NX];
+    uint ny = f[pyrofire_NY];
+    uint nz = f[pyrofire_NZ];
+    uint n = f[pyrofire_CELLS];
+    float t = now.blend;
+    float w = 0.5f - 0.5f * num_cos(now.time * float(f[pyrofire_HZ]) * (num_tau() / 24.0f));
+    float ta = t;
+    if ((now.step % 24u == 0u) && t < 1.0f) {
+        ta = 0.0f;
+    }
+    float tb = t;
+    if ((now.step % 24u == 12u) && t < 1.0f) {
+        tb = 0.0f;
+    }
+    float3 pitch = vec_load(f, pyrofire_PITCH);
+    float3 low = vec_load(f, pyrofire_LOW);
+    float scale = 1.0f / pitch.y;
+    float shift = 0.267f * float(f[pyrofire_PLUME + pyro_SEED] % 257u);
+    float rough = pyrofire_get(f, pyro_TURBULENCE);
+    float soot = pyrofire_get(f, pyro_SOOT);
+    bool torn = pyrofire_get(f, pyro_BREAKUP) > 0.0f;
+    float3 radiance = pyrofire_vector3(f, pyro_RADIANCE);
+    bool threads = pyrofire_get(f, pyro_TRAIL_EXTINCTION) > 0.0f;
+    uint s[pyroflame_STENCIL] = {};
+    uint o[pyroflame_WORK] = {};
+    uint at_ = index_;
+    uint x = at_ % (nx * 2u);
+    at_ = at_ / (nx * 2u);
+    uint y = at_ % (ny * 2u);
+    at_ = at_ / (ny * 2u);
+    uint z = at_;
+    uint at = pyroflame_HEAD + ((z * 2u * ny + y) * 2u * nx + x) * 4u;
+    float px = float(x) * 0.5f - 0.25f;
+    float py = float(y) * 0.5f - 0.25f;
+    float pz = float(z) * 0.5f - 0.25f;
+    pyroflame_aim(nx, ny, nz, px, py, pz, s);
+    pyroflame_tween(f, now.before + n * pyrofire_GAS, now.now + n * pyrofire_GAS, 4u, 4u, t, s, o, pyroflame_RAW);
+    float thread_ = 0.0f;
+    if (threads) {
+        thread_ = pyroflame_trail(f, px + 0.5f, py + 0.5f, pz + 0.5f, now.time);
+    }
+    if (real_of(o[pyroflame_RAW + 1u]) + real_of(o[pyroflame_RAW + 2u]) < 0.00012f) {
+        g[at + 3u] = word_of(num_min(thread_, 65000.0f));
+    } else {
+        pyroflame_tween(f, now.before + 3u, now.now + 3u, 4u, 1u, t, s, o, pyroflame_HEAT0);
+        pyroflame_tween(f, now.before + n * pyrofire_MAP, now.now + n * pyrofire_MAP, 3u, 3u, ta, s, o, pyroflame_REST);
+        pyroflame_tween(f, now.before + n * pyrofire_MAP2, now.now + n * pyrofire_MAP2, 3u, 3u, tb, s, o, pyroflame_REST2);
+        float3 p = float3((low.x + (px + 0.5f) * pitch.x) * scale + shift, (low.y + (py + 0.5f) * pitch.y) * scale + shift, (low.z + (pz + 0.5f) * pitch.z) * scale + shift);
+        float3 a = vec_add(p, vec_mul(vec_load(o, pyroflame_REST), scale));
+        float3 b = vec_add(p, vec_mul(vec_load(o, pyroflame_REST2), scale));
+        b = float3(b.x + 29.375f, b.y + 29.375f, b.z + 29.375f);
+        for (uint k = 0u; k < 4u; k++) {
+            o[pyroflame_PATTERN + k] = 0u;
+        }
+        pyroflame_pattern(b.x, b.y, b.z, 1.0f - w, o, pyroflame_PATTERN);
+        pyroflame_pattern(a.x, a.y, a.z, w, o, pyroflame_PATTERN);
+        float e = real_of(o[pyroflame_PATTERN + 3u]);
+        pyroflame_aim(nx, ny, nz, px + rough * (2.414f * real_of(o[pyroflame_PATTERN]) + 0.929f * e), py + rough * (2.414f * real_of(o[pyroflame_PATTERN + 1u]) + 0.929f * e), pz + rough * (2.414f * real_of(o[pyroflame_PATTERN + 2u]) + 0.929f * e), s);
+        pyroflame_tween(f, now.before + n * pyrofire_GAS, now.now + n * pyrofire_GAS, 4u, 4u, t, s, o, pyroflame_WARPED);
+        pyroflame_tween(f, now.before + 3u, now.now + 3u, 4u, 1u, t, s, o, pyroflame_HEAT);
+        for (uint k = 0u; k < 4u; k++) {
+            float r = real_of(o[pyroflame_RAW + k]);
+            o[pyroflame_WARPED + k] = word_of(r + (real_of(o[pyroflame_WARPED + k]) - r) * 0.896f);
+        }
+        float raw = real_of(o[pyroflame_RAW + 2u]);
+        float gx = real_of(o[pyroflame_WARPED]);
+        float gz = real_of(o[pyroflame_WARPED + 2u]);
+        float3 glow = vec_mul(pyroflame_carbon(num_clamp01(0.306f + 0.396f * real_of(o[pyroflame_HEAT0]) + 0.226f * raw)), 2.47f * raw * raw);
+        float phi = 2.0f * num_clamp01(0.894f * gx + 0.428f * real_of(o[pyroflame_WARPED + 3u]) + 0.421f * gz + 0.248f * rough * e) - 1.0f;
+        float reaction = gz * (1.0f - phi * phi) * (1.0f - phi * phi);
+        float flame = pyronoise_smooth(0.051f, 0.427f, reaction) * (0.194f + 1.16f * reaction);
+        float theta = num_clamp01(0.223f + 0.412f * real_of(o[pyroflame_HEAT]) + 0.302f * gz + 0.271f * rough * e);
+        vec_store(o, pyroflame_LIGHT, vec_scale(radiance, vec_add(vec_mul(pyroflame_carbon(theta), 14.9f * flame), glow)));
+        o[pyroflame_LIGHT + 3u] = word_of(real_of(o[pyroflame_WARPED + 1u]) * soot + 0.748f * flame);
+        if (torn) {
+            pyroflame_sheet(f, now, float3(px, py, pz), a, b, w, o, s);
+        }
+        for (uint k = 0u; k < 3u; k++) {
+            g[at + k] = word_of(num_min(real_of(o[pyroflame_LIGHT + k]), 65000.0f));
+        }
+        g[at + 3u] = word_of(num_min(65000.0f, real_of(o[pyroflame_LIGHT + 3u]) + thread_));
+    }
+}
+
+template <typename F_, typename S_>
+far_call static float pyroflame_shadow(F_ f, uint smoke, float3 p, float3 d, float far, S_ s) {
+    float3 pitch = vec_load(f, pyrofire_PITCH);
+    float sx = d.x / pitch.x / 7.0f;
+    float sy = d.y / pitch.y / 7.0f;
+    float sz = d.z / pitch.z / 7.0f;
+    float ex = float(f[pyrofire_NX]) - 0.5f;
+    float ey = float(f[pyrofire_NY]) - 0.5f;
+    float ez = float(f[pyrofire_NZ]) - 0.5f;
+    float amount = 0.0f;
+    for (uint j = 0u; j < 7u; j++) {
+        float k = float(j) + 0.5f;
+        float x = p.x + sx * k;
+        float y = p.y + sy * k;
+        float z = p.z + sz * k;
+        if (((((x > -0.5f && y > -0.5f) && z > -0.5f) && x < ex) && y < ey) && z < ez) {
+            pyroflame_aim(f[pyrofire_NX], f[pyrofire_NY], f[pyrofire_NZ], x, y, z, s);
+            amount = amount + pyroflame_one(f, smoke, 4u, s);
+        }
+    }
+    return num_exp(0.0f - amount * pyrofire_get(f, pyro_SOOT) / 7.0f * far);
+}
+
+template <typename F_, typename CLOSE_, typename S_>
+static float pyroflame_through(F_ f, CLOSE_ close, float3 p, float3 d, S_ s) {
+    float far = vec_length(d);
+    float stop = num_min(far, 19.0f * pyrofire_get(f, pyro_TRAIL_RADIUS));
+    float3 pitch = vec_load(f, pyrofire_PITCH);
+    float k = stop / num_max(0.0001f, far);
+    float depth = 0.0f;
+    for (uint i = 0u; i < 8u; i++) {
+        float u = (float(i) + 0.5f) * 0.125f;
+        float x = p.x + d.x * k / pitch.x * u * u + 0.5f;
+        float y = p.y + d.y * k / pitch.y * u * u + 0.5f;
+        float z = p.z + d.z * k / pitch.z * u * u + 0.5f;
+        if (((((x > 0.0f && y > 0.0f) && z > 0.0f) && x < float(f[pyrofire_NX])) && y < float(f[pyrofire_NY])) && z < float(f[pyrofire_NZ])) {
+            pyroflame_aim(close[0u], close[1u], close[2u], 2.0f * x - 0.5f, 2.0f * y - 0.5f, 2.0f * z - 0.5f, s);
+            depth = depth + pyroflame_one(close, pyroflame_HEAD + 3u, 4u, s) * u * 0.25f;
+        }
+    }
+    return num_exp(0.0f - depth * stop);
+}
+
+template <typename F_, typename CLOSE_, typename LAMPS_, typename G_, typename KEYS_, typename FIRES_>
+static void pyroflame_k_scatter(F_ f, CLOSE_ close, LAMPS_ lamps, G_ g, KEYS_ keys, FIRES_ fires, float age, float3 sky, uint index_) {
+    pyroflame_Instant now = pyroflame_instant(f, age);
+    uint nx = f[pyrofire_NX];
+    uint ny = f[pyrofire_NY];
+    uint n = f[pyrofire_CELLS];
+    float torn = pyrofire_get(f, pyro_BREAKUP);
+    float soot = pyrofire_get(f, pyro_SOOT);
+    float slope = pyrofire_get(f, pyro_TRAIL_SLOPE);
+    bool threads = pyrofire_get(f, pyro_TRAIL_EXTINCTION) > 0.0f && now.time > pyrofire_get(f, pyro_TRAIL_START);
+    float strength = 0.0194f + (0.0337f - 0.0194f) * torn;
+    float round = 4.0f * num_pi();
+    float fillShare = (0.109f + (0.035f - 0.109f) * torn) / round;
+    float3 pale = float3(0.77f, 0.85f, 0.93f);
+    if (slope > 0.0f) {
+        pale = float3(0.96f, 0.97f, 0.98f);
+    }
+    pale = vec_mul(pale, 1.0f / (round * strength));
+    float3 pitch = vec_load(f, pyrofire_PITCH);
+    float3 low = vec_load(f, pyrofire_LOW);
+    uint smoke = now.now + n * pyrofire_GAS + 1u;
+    uint before = now.before + n * pyrofire_GAS + 1u;
+    uint s[pyroflame_STENCIL] = {};
+    uint at_ = index_;
+    uint i = at_;
+    uint at = pyroflame_HEAD + i * 4u;
+    uint x = i % nx;
+    uint y = i / nx % ny;
+    uint z = i / (nx * ny);
+    float a = real_of(f[before + i * 4u]);
+    float fog = soot * (a + (real_of(f[smoke + i * 4u]) - a) * now.blend);
+    if (f[pyrofire_FUEL] > 0u) {
+        a = real_of(f[now.before + n * pyrofire_SKIN + i * 4u + 1u]);
+        g[at + 3u] = word_of(a + (real_of(f[now.now + n * pyrofire_SKIN + i * 4u + 1u]) - a) * now.blend);
+    }
+    float3 q = float3(float(x), float(y), float(z));
+    float ash = 0.0f;
+    if (threads) {
+        ash = pyroflame_trail(f, q.x + 0.5f, q.y + 0.5f, q.z + 0.5f, now.time);
+    }
+    if (fog + ash > 0.00035f) {
+        float3 p = float3(low.x + (q.x + 0.5f) * pitch.x, low.y + (q.y + 0.5f) * pitch.y, low.z + (q.z + 0.5f) * pitch.z);
+        float up = pitch.y * (float(ny) - q.y - 0.5f);
+        float open = pyroflame_shadow(f, smoke, q, float3(0.0f, up, 0.0f), up, s);
+        float3 sum = vec_mul(sky, num_mix(0.22f + 0.27f * open, 0.189f + 0.741f * open, torn));
+        for (uint j = 0u, j_end = keys[8u]; j < j_end; j++) {
+            uint o = keys[j] * light_size;
+            float3 d = float3(real_of(lamps[o + light_centerAt]) - p.x, real_of(lamps[o + light_centerAt + 1u]) - p.y, real_of(lamps[o + light_centerAt + 2u]) - p.z);
+            float d2 = vec_dot(d, d);
+            float far = sqrt(num_max(d2, 1e-09f));
+            float mu = 0.0f - (real_of(lamps[o + light_axisAt]) * d.x + real_of(lamps[o + light_axisAt + 1u]) * d.y + real_of(lamps[o + light_axisAt + 2u]) * d.z) / far;
+            float inner = real_of(lamps[o + light_innerAt]);
+            float outer = real_of(lamps[o + light_outerAt]);
+            uint kind = lamps[o + light_kindAt];
+            float beam = 1.0f;
+            if (kind == 6u) {
+                beam = 1.0f / (d2 + real_of(lamps[o + light_softAt]));
+                if (outer >= 0.0f) {
+                    beam = beam * pyronoise_smooth(outer, inner, mu);
+                }
+            } else {
+                float area = real_of(lamps[o + light_areaAt]);
+                if (kind == 4u) {
+                    beam = num_max(mu, 0.0f) * pyronoise_smooth(outer, inner, mu);
+                }
+                beam = beam * area / (d2 + area);
+            }
+            beam = beam * real_of(lamps[o + light_scatterAt]) * strength;
+            if (beam > 0.0f) {
+                if (slope > 0.0f) {
+                    beam = beam * pyroflame_through(f, close, q, d, s);
+                } else {
+                    beam = beam * pyroflame_shadow(f, smoke, q, d, sqrt(d2), s);
+                }
+                sum = vec_add(sum, vec_mul(float3(real_of(lamps[o + light_powerAt]), real_of(lamps[o + light_powerAt + 1u]), real_of(lamps[o + light_powerAt + 2u])), beam));
+            }
+        }
+        for (uint j = 0u, j_end = keys[9u]; j < j_end; j++) {
+            uint o = j * pyroflame_ROW;
+            float3 d = float3(real_of(fires[o]) - p.x, real_of(fires[o + 1u]) - p.y, real_of(fires[o + 2u]) - p.z);
+            float d2 = vec_dot(d, d);
+            float k = fillShare * pyroflame_shadow(f, smoke, q, d, sqrt(d2), s) / (d2 + real_of(fires[o + 6u]) + 0.0051f);
+            sum = vec_add(sum, vec_mul(float3(real_of(fires[o + 3u]), real_of(fires[o + 4u]), real_of(fires[o + 5u])), k));
+        }
+        g[at] = word_of(num_min(65000.0f, sum.x * (fog + ash * pale.x)));
+        g[at + 1u] = word_of(num_min(65000.0f, sum.y * (fog + ash * pale.y)));
+        g[at + 2u] = word_of(num_min(65000.0f, sum.z * (fog + ash * pale.z)));
+    }
+}
+
+template <typename P_>
+static float pyroflare_real(P_ p, uint at) {
+    return real_of(p[at]);
+}
+
+template <typename P_, typename S_, typename O_>
+far_call static void pyroflare_look(P_ p, uint which, uint size, uint count, float x, float y, float z, S_ s, O_ o, uint to) {
+    pyroflame_aim(p[pyroflare_NX], p[pyroflare_NY], p[pyroflare_NZ], x, y, z, s);
+    uint at = pyroflare_HEAD + p[pyroflare_NX] * p[pyroflare_NY] * p[pyroflare_NZ] * which;
+    for (uint k = 0u, k_end = count; k < k_end; k++) {
+        o[to + k] = word_of(pyroflame_one(p, at + k, size, s));
+    }
+}
+
+template <typename P_, typename S_>
+far_call static float pyroflare_smoke(P_ p, uint which, float x, float y, float z, S_ s) {
+    pyroflame_aim(p[pyroflare_NX], p[pyroflare_NY], p[pyroflare_NZ], x, y, z, s);
+    return pyroflame_one(p, pyroflare_HEAD + p[pyroflare_NX] * p[pyroflare_NY] * p[pyroflare_NZ] * which, 1u, s);
+}
+
+template <typename P_, typename S_, typename O_>
+static float pyroflare_missing(P_ p, float x, float y, float z, S_ s, O_ o) {
+    pyroflare_look(p, pyroflare_WIND, 4u, 3u, x, y, z, s, o, 0u);
+    float3 here = vec_load(o, 0u);
+    float3 sum = float3(0.0f, 0.0f, 0.0f);
+    float shear = 0.0f;
+    for (uint k = 0u; k < 3u; k++) {
+        float a = 0.0f;
+        float b = 0.0f;
+        float c = 0.0f;
+        if (k == 0u) {
+            a = 1.0f;
+        }
+        if (k == 1u) {
+            b = 1.0f;
+        }
+        if (k == 2u) {
+            c = 1.0f;
+        }
+        pyroflare_look(p, pyroflare_WIND, 4u, 3u, x + a, y + b, z + c, s, o, 0u);
+        pyroflare_look(p, pyroflare_WIND, 4u, 3u, x - a, y - b, z - c, s, o, 3u);
+        float3 high = vec_load(o, 0u);
+        float3 low = vec_load(o, 3u);
+        sum = vec_add(sum, vec_add(high, low));
+        float3 d = vec_sub(high, low);
+        shear = shear + vec_dot(d, d);
+    }
+    float3 d = vec_sub(here, vec_mul(sum, 1.0f / 6.0f));
+    return num_clamp(sqrt((0.5f * vec_dot(d, d) + 0.035f * shear) / real_of(p[pyroflare_ENERGY])), 0.18f, 2.2f);
+}
+
+static float3 pyroflare_placed(float3 v, float size, float shift) {
+    return float3(v.x / size + shift, v.y / size + shift, v.z / size + shift);
+}
+
+template <typename T_, typename OUT_>
+far_call static void pyrotile_read(T_ t, uint at, uint size, uint count, float3 p, OUT_ out, uint to) {
+    float x = p.x * 64.0f - 0.5f;
+    float y = p.y * 64.0f - 0.5f;
+    float z = p.z * 64.0f - 0.5f;
+    int ix = pyrotile_whole(x);
+    int iy = pyrotile_whole(y);
+    int iz = pyrotile_whole(z);
+    float fx = x - float(ix);
+    float fy = y - float(iy);
+    float fz = z - float(iz);
+    uint x0 = uint(ix) & 63u;
+    uint x1 = x0 + 1u & 63u;
+    uint y0 = (uint(iy) & 63u) << 6u;
+    uint y1 = y0 + 64u & 4032u;
+    uint z0 = (uint(iz) & 63u) << 12u;
+    uint z1 = z0 + 4096u & 258048u;
+    uint a = at + (z0 + y0 + x0) * size;
+    uint b = at + (z0 + y0 + x1) * size;
+    uint c = at + (z0 + y1 + x0) * size;
+    uint d = at + (z0 + y1 + x1) * size;
+    uint e = at + (z1 + y0 + x0) * size;
+    uint f = at + (z1 + y0 + x1) * size;
+    uint g = at + (z1 + y1 + x0) * size;
+    uint h = at + (z1 + y1 + x1) * size;
+    float w0 = (1.0f - fx) * (1.0f - fy);
+    float w1 = fx * (1.0f - fy);
+    float w2 = (1.0f - fx) * fy;
+    float w3 = fx * fy;
+    for (uint k = 0u, k_end = count; k < k_end; k++) {
+        float low = w0 * real_of(t[a + k]) + w1 * real_of(t[b + k]) + w2 * real_of(t[c + k]) + w3 * real_of(t[d + k]);
+        float high = w0 * real_of(t[e + k]) + w1 * real_of(t[f + k]) + w2 * real_of(t[g + k]) + w3 * real_of(t[h + k]);
+        out[to + k] = word_of(low + (high - low) * fz);
+    }
+}
+
+static float pyroflare_gain(float apart, float cell, float w) {
+    float alike = num_exp(-2.8f * apart / num_max(cell * cell, 0.0001f));
+    return 1.0f / sqrt(num_max(w * w + (1.0f - w) * (1.0f - w) + 2.0f * w * (1.0f - w) * alike, 0.25f));
+}
+
+static float3 pyroflare_turned(float3 v) {
+    return float3(0.8f * v.x - 0.36f * v.y + 0.48f * v.z, 0.6f * v.x + 0.48f * v.y - 0.64f * v.z, 0.8f * v.y + 0.6f * v.z);
+}
+
+template <typename TILES_, typename O_>
+static void pyroflare_wavelet(TILES_ tiles, float3 a, float3 b, float w, float apart, float size, float cell, float shift, float stretch, O_ o, uint to) {
+    float tall = 0.92f - 0.46f * stretch;
+    float long_ = num_max(size, 0.001f);
+    float3 q = pyroflare_placed(float3(a.x, a.y * tall, a.z), long_, shift);
+    float3 r = pyroflare_placed(float3(b.x, b.y * tall, b.z), long_, shift);
+    float wave = size * 0.125f;
+    float level = 1.0f;
+    for (uint j = 0u; j < 4u; j++) {
+        o[to + j] = 0u;
+    }
+    for (uint k = 0u; k < 4u; k++) {
+        if (k == 1u) {
+            level = 0.5612f;
+        }
+        if (k == 2u) {
+            level = 0.315f;
+        }
+        if (k == 3u) {
+            level = 0.1768f;
+        }
+        float fine = pyronoise_smooth(2.2f * cell, 4.8f * cell, wave);
+        if (fine > 0.005f) {
+            pyrotile_read(tiles, pyrotile_WAVES, 4u, 4u, q, o, to + 4u);
+            pyrotile_read(tiles, pyrotile_WAVES, 4u, 4u, r, o, to + 8u);
+            float share = level * pyroflare_gain(apart, wave, w) * fine;
+            for (uint j = 0u; j < 4u; j++) {
+                float v = real_of(o[to + 8u + j]);
+                o[to + j] = word_of(real_of(o[to + j]) + share * (v + (real_of(o[to + 4u + j]) - v) * w));
+            }
+        }
+        q = pyroflare_turned(q);
+        q = float3(q.x * 2.03f + 0.173f, q.y * 2.03f + 0.173f, q.z * 2.03f + 0.173f);
+        r = pyroflare_turned(r);
+        r = float3(r.x * 2.03f + 0.173f, r.y * 2.03f + 0.173f, r.z * 2.03f + 0.173f);
+        wave = wave * 0.4926f;
+    }
+}
+
+template <typename P_, typename S_, typename O_>
+static float pyroflare_strain(P_ p, uint which, float x, float y, float z, S_ s, O_ o) {
+    float3 pitch = vec_load(p, pyroflare_PITCH);
+    pyroflare_look(p, which, 3u, 3u, x + 1.0f, y, z, s, o, 0u);
+    pyroflare_look(p, which, 3u, 3u, x - 1.0f, y, z, s, o, 3u);
+    float3 a = vec_mul(vec_sub(vec_load(o, 0u), vec_load(o, 3u)), 0.5f / pitch.x);
+    pyroflare_look(p, which, 3u, 3u, x, y + 1.0f, z, s, o, 0u);
+    pyroflare_look(p, which, 3u, 3u, x, y - 1.0f, z, s, o, 3u);
+    float3 b = vec_mul(vec_sub(vec_load(o, 0u), vec_load(o, 3u)), 0.5f / pitch.y);
+    pyroflare_look(p, which, 3u, 3u, x, y, z + 1.0f, s, o, 0u);
+    pyroflare_look(p, which, 3u, 3u, x, y, z - 1.0f, s, o, 3u);
+    float3 c = vec_mul(vec_sub(vec_load(o, 0u), vec_load(o, 3u)), 0.5f / pitch.z);
+    a = float3(a.x + 1.0f, a.y, a.z);
+    b = float3(b.x, b.y + 1.0f, b.z);
+    c = float3(c.x, c.y, c.z + 1.0f);
+    float xx = vec_dot(a, a) - 1.0f;
+    float yy = vec_dot(b, b) - 1.0f;
+    float zz = vec_dot(c, c) - 1.0f;
+    float xy = vec_dot(a, b);
+    float xz = vec_dot(a, c);
+    float yz = vec_dot(b, c);
+    float much = sqrt(xx * xx + yy * yy + zz * zz + 2.0f * (xy * xy + xz * xz + yz * yz));
+    return 1.0f - 0.36f * pyronoise_smooth(1.6f, 6.5f, much);
+}
+
+template <typename TILES_, typename O_>
+static float pyroflare_lobe(TILES_ tiles, float3 a, float3 b, float size, float shift, float fadeA, float fadeB, float w, float up, O_ o) {
+    pyrotile_read(tiles, 0u, 2u, 2u, pyroflare_placed(a, size, shift), o, 0u);
+    pyrotile_read(tiles, 0u, 2u, 2u, pyroflare_placed(b, size, shift), o, 2u);
+    float x = (pyroflare_MEAN - pyronoise_smooth(0.04f, 0.88f, real_of(o[0u]))) * fadeA;
+    float y = (pyroflare_MEAN - pyronoise_smooth(0.04f, 0.88f, real_of(o[2u]))) * fadeB;
+    return (y + (x - y) * w) * up + 0.55f - pyroflare_MEAN;
+}
+
+template <typename P_, typename S_>
+far_call static float pyroflare_flat(P_ p, uint channel, float x, float y, float z, S_ s) {
+    pyroflame_aim(p[pyroflare_NX], p[pyroflare_NY], p[pyroflare_NZ], x, y, z, s);
+    return pyroflame_one(p, pyroflare_HEAD + p[pyroflare_NX] * p[pyroflare_NY] * p[pyroflare_NZ] * pyroflare_GAS + channel, 4u, s);
+}
+
+template <typename P_, typename S_>
+static float pyroflare_spline(P_ p, float x, float y, float z, S_ s) {
+    float ax = num_floor(x);
+    float ay = num_floor(y);
+    float az = num_floor(z);
+    float fx = x - ax;
+    float fy = y - ay;
+    float fz = z - az;
+    float ox = 1.0f - fx;
+    float oy = 1.0f - fy;
+    float oz = 1.0f - fz;
+    float bx = (4.0f + 3.0f * fx * fx * fx - 6.0f * fx * fx) / 6.0f;
+    float by = (4.0f + 3.0f * fy * fy * fy - 6.0f * fy * fy) / 6.0f;
+    float bz = (4.0f + 3.0f * fz * fz * fz - 6.0f * fz * fz) / 6.0f;
+    float lx = ox * ox * ox / 6.0f + bx;
+    float ly = oy * oy * oy / 6.0f + by;
+    float lz = oz * oz * oz / 6.0f + bz;
+    float x0 = ax - 1.0f + bx / lx;
+    float y0 = ay - 1.0f + by / ly;
+    float z0 = az - 1.0f + bz / lz;
+    float x1 = ax + 1.0f + fx * fx * fx / 6.0f / (1.0f - lx);
+    float y1 = ay + 1.0f + fy * fy * fy / 6.0f / (1.0f - ly);
+    float z1 = az + 1.0f + fz * fz * fz / 6.0f / (1.0f - lz);
+    uint at = pyroflare_GAS_Y;
+    float a = pyroflare_flat(p, at, x0, y0, z0, s) * lx + pyroflare_flat(p, at, x1, y0, z0, s) * (1.0f - lx);
+    float b = pyroflare_flat(p, at, x0, y1, z0, s) * lx + pyroflare_flat(p, at, x1, y1, z0, s) * (1.0f - lx);
+    float c = pyroflare_flat(p, at, x0, y0, z1, s) * lx + pyroflare_flat(p, at, x1, y0, z1, s) * (1.0f - lx);
+    float d = pyroflare_flat(p, at, x0, y1, z1, s) * lx + pyroflare_flat(p, at, x1, y1, z1, s) * (1.0f - lx);
+    return (a * ly + b * (1.0f - ly)) * lz + (c * ly + d * (1.0f - ly)) * (1.0f - lz);
+}
+
+template <typename P_>
+static float3 pyroflare_planck(P_ p, uint at, float kelvin) {
+    float k = num_clamp(kelvin, 650.0f, 12000.0f);
+    float x = 0.0f;
+    float y = 0.0f;
+    float z = 0.0f;
+    for (uint j = 0u; j < 9u; j++) {
+        float um = (420.0f + float(j) * 32.5f) * 0.001f;
+        float b = 1.0f / (um * um * um * um * um * num_max(num_exp(num_min(14387.77f / (um * k), 80.0f)) - 1.0f, 1e-06f));
+        x = x + b * real_of(p[at + j * 3u]);
+        y = y + b * real_of(p[at + j * 3u + 1u]);
+        z = z + b * real_of(p[at + j * 3u + 2u]);
+    }
+    return float3(num_max(0.0f, 3.2404542f * x - 1.5371385f * y - 0.4985314f * z), num_max(0.0f, 1.8760108f * y - 0.969266f * x + 0.041556f * z), num_max(0.0f, 0.0556434f * x - 0.2040259f * y + 1.0572252f * z));
+}
+
+static float pyroflare_luma(float3 c) {
+    return 0.2126f * c.x + 0.7152f * c.y + 0.0722f * c.z;
+}
+
+template <typename P_>
+static float3 pyroflare_flame(P_ p, float kelvin) {
+    float3 raw = pyroflare_planck(p, pyroflare_COLORS, kelvin);
+    float y = pyroflare_luma(raw);
+    if (y <= 1e-20f) {
+        return float3(0.0f, 0.0f, 0.0f);
+    }
+    float strength = num_pow(num_clamp(y / real_of(p[pyroflare_BRIGHT]), 0.0f, 4.0f), 0.46f);
+    return vec_mul(raw, strength / num_max(num_max(raw.x, raw.y), num_max(raw.z, 1e-20f)));
+}
+
+template <typename P_, typename O_>
+static void pyroflare_combust(P_ p, float vapor, float used, float fuel, float heat, float rho, float wave, O_ o, uint to) {
+    float rough = real_of(p[pyroflare_ROUGH]);
+    float peak = real_of(p[pyroflare_PEAK]);
+    float r = 2.0f * num_clamp01(0.72f * vapor + 0.38f * used + 0.56f * fuel + 0.24f * rough * wave) - 1.0f;
+    float ws = num_clamp(wave, -1.2f, 1.2f);
+    float sheet = pyronoise_smooth(0.04f, 0.38f, fuel * (0.45f + 0.9f * num_max(0.0f, 1.0f - r * r)) + 0.08f * rough * ws * num_clamp01(fuel * 3.0f)) * pyronoise_smooth(0.18f, 0.62f, heat + 0.12f * ws * rough);
+    float core = pyronoise_smooth(0.28f, 0.85f, fuel) * pyronoise_smooth(0.62f, 1.35f, heat);
+    float lit = sheet * (0.48f + 1.25f * fuel) + core * 1.55f;
+    float soot = pyronoise_smooth(0.12f, 0.75f, rho) * pyronoise_smooth(0.3f, 0.88f, heat) * (1.0f - 0.6f * core) * num_clamp(0.72f + 0.38f * ws, 0.15f, 1.35f);
+    float t = num_clamp01(0.06f + 0.46f * num_clamp01(heat * 0.62f) + 0.34f * num_clamp01(fuel) + 0.24f * core + 0.1f * rough * ws);
+    float3 c = float3(0.0f, 0.0f, 0.0f);
+    if (lit > 0.0f) {
+        c = vec_mul(pyroflare_flame(p, 1300.0f + (peak - 1300.0f) * t * t * (1.3f - 0.3f * t)), lit * 4.8f);
+    }
+    if (soot > 0.0f) {
+        c = vec_add(c, vec_mul(pyroflare_flame(p, 1150.0f + (num_min(1950.0f, peak) - 1150.0f) * num_clamp01((heat - 0.28f) * 1.15f)), soot * 0.85f));
+    }
+    vec_store(o, to, vec_scale(vec_load(p, pyroflare_POWER), c));
+    o[to + 3u] = word_of((sheet * 0.32f + core * 0.22f) * num_max(0.28f * real_of(p[pyroflare_SOOT]), 0.25f));
+}
+
+template <typename P_, typename O_>
+static void pyroflare_glow(P_ p, float fuel, float heat, O_ o, uint to) {
+    float k = 1.0f / (1250.0f + 1600.0f * num_clamp01(0.18f + 0.48f * heat + 0.42f * fuel));
+    float body = num_exp(23587.0f * (1.0f / 2850.0f - k));
+    float burns = pyronoise_smooth(0.06f, 0.48f, fuel) * pyronoise_smooth(0.22f, 0.68f, heat) * fuel;
+    float3 c = vec_mul(float3(1.0f, 2.024f * num_exp(-3757.0f * k), 4.12f * num_exp(-9320.0f * k)), body * burns * 3.8f);
+    vec_store(o, to, vec_scale(vec_load(p, pyroflare_POWER), c));
+    o[to + 3u] = word_of(burns * 0.45f * real_of(p[pyroflare_SOOT]));
+}
+
+template <typename P_, typename TILES_, typename OUT_>
+static void pyroflare_k_smoke(P_ p, TILES_ tiles, OUT_ out, uint iz, uint from, uint index_) {
+    uint nx = p[pyroflare_NX];
+    uint ny = p[pyroflare_NY];
+    uint nz = p[pyroflare_NZ];
+    uint flags = p[pyroflare_FLAGS];
+    float3 low = vec_load(p, pyroflare_LOW);
+    float3 pitch = vec_load(p, pyroflare_PITCH);
+    float soot = real_of(p[pyroflare_SOOT]);
+    float detail = real_of(p[pyroflare_DETAIL]);
+    float seed = real_of(p[pyroflare_SEED]);
+    float w = real_of(p[pyroflare_BLEND]);
+    float3 power = vec_load(p, pyroflare_POWER);
+    bool billows = detail > 0.01f && (flags & pyro_billowing) > 0u;
+    bool waves = (flags & pyro_wavelets) > 0u;
+    bool burning = (flags & pyro_combustion) > 0u;
+    bool dim = (flags & pyro_steamOnly) > 0u || power.x + power.y + power.z <= 0.0001f;
+    float cell = 0.5f * pitch.y;
+    float radius = num_max(real_of(p[pyroflare_RADIUS]), pitch.y * 4.0f);
+    float reach = num_min(detail, 1.9f);
+    if (waves) {
+        reach = num_max(reach, 0.9f);
+    }
+    reach = num_min(0.55f * radius * reach, pitch.y * float(ny) * 0.14f);
+    uint s[pyroflame_STENCIL] = {};
+    uint o[16u] = {};
+    uint e[16u] = {};
+    float z = float(iz) * 0.5f - 0.25f;
+    uint at_ = index_;
+    uint ix = at_ % (nx * 2u);
+    at_ = at_ / (nx * 2u);
+    uint iy = at_;
+    uint at = from + (iy * nx * 2u + ix) * 4u;
+    for (uint k = 0u; k < 4u; k++) {
+        out[at + k] = 0u;
+    }
+    float x = float(ix) * 0.5f - 0.25f;
+    float y = float(iy) * 0.5f - 0.25f;
+    pyroflare_look(p, pyroflare_GAS, 4u, 4u, x, y, z, s, e, 0u);
+    float rho = real_of(e[1u]);
+    float fuel = real_of(e[2u]);
+    bool some = rho + fuel >= 0.0001f;
+    if (!some && (billows || waves)) {
+        for (uint k = 0u; k < 6u; k++) {
+            if (!some) {
+                float a = 0.0f;
+                float b = 0.0f;
+                float c = 0.0f;
+                float far = reach;
+                if ((k & 1u) > 0u) {
+                    far = 0.0f - reach;
+                }
+                if (k < 2u) {
+                    a = far / pitch.x;
+                } else if (k < 4u) {
+                    b = far / pitch.y;
+                } else {
+                    c = far / pitch.z;
+                }
+                some = pyroflare_smoke(p, pyroflare_BEFORE, x + a, y + b, z + c, s) >= 0.00015f;
+                if (!some) {
+                    some = pyroflare_smoke(p, pyroflare_AFTER, x + a, y + b, z + c, s) >= 0.00015f;
+                }
+            }
+        }
+    }
+    if (some) {
+        pyroflare_look(p, pyroflare_WIND, 4u, 4u, x, y, z, s, o, 0u);
+        float heat = real_of(o[3u]);
+        float vapor = real_of(e[0u]);
+        float used = real_of(e[3u]);
+        float wave = 0.0f;
+        float crease = 1.0f;
+        float sx = 0.0f;
+        float sy = 0.0f;
+        float sz = 0.0f;
+        float3 place = float3(low.x + (x + 0.5f) * pitch.x, low.y + (y + 0.5f) * pitch.y, low.z + (z + 0.5f) * pitch.z);
+        float3 rA = place;
+        float3 rB = place;
+        if (billows || waves) {
+            pyroflare_look(p, pyroflare_MAP, 3u, 3u, x, y, z, s, o, 0u);
+            pyroflare_look(p, pyroflare_MAP2, 3u, 3u, x, y, z, s, o, 3u);
+            rA = vec_load(o, 0u);
+            rB = vec_load(o, 3u);
+        }
+        if (waves) {
+            float much = pyroflare_missing(p, x, y, z, s, o);
+            float k = 1.0f;
+            if (detail > 0.01f) {
+                k = num_min(detail, 2.0f);
+            }
+            k = k * (0.45f + 0.55f * real_of(p[pyroflare_ROUGH]));
+            float3 gap = vec_sub(rA, rB);
+            pyroflare_wavelet(tiles, vec_add(place, rA), vec_add(place, rB), w, vec_dot(gap, gap), num_max(1.15f * radius, 8.0f * cell) * 8.0f, cell, seed, num_clamp01(fuel * 1.6f), o, 0u);
+            float push = 0.13f * radius * k * num_min(much, 1.5f);
+            sx = real_of(o[0u]) * push;
+            sy = real_of(o[1u]) * push;
+            sz = real_of(o[2u]) * push;
+            wave = real_of(o[3u]) * num_min(much, 1.4f);
+            pyroflare_look(p, pyroflare_GAS, 4u, 4u, x - sx / pitch.x, y - sy / pitch.y, z - sz / pitch.z, s, e, 0u);
+            pyroflare_look(p, pyroflare_WIND, 4u, 4u, x - sx / pitch.x, y - sy / pitch.y, z - sz / pitch.z, s, o, 0u);
+            heat = heat + (real_of(o[3u]) - heat) * 0.85f;
+            vapor = real_of(e[0u]);
+            used = real_of(e[3u]);
+            rho = num_max(0.0f, (rho + (real_of(e[1u]) - rho) * 0.85f) * num_clamp(1.0f + 0.34f * k * wave, 0.25f, 1.85f));
+            fuel = real_of(e[2u]);
+        }
+        if (billows) {
+            rA = float3(rA.x, num_clamp(rA.y, -0.78f * radius, 0.78f * radius), rA.z);
+            rB = float3(rB.x, num_clamp(rB.y, -0.78f * radius, 0.78f * radius), rB.z);
+            float3 gap = vec_sub(rA, rB);
+            float apart = vec_dot(gap, gap);
+            float l0 = num_max(1.65f * radius, 10.0f * cell);
+            float l1 = num_max(0.56f * radius, 5.5f * cell);
+            float l2 = num_max(0.22f * radius, 3.6f * cell);
+            float3 a0 = vec_add(place, rA);
+            float3 b0 = vec_add(place, rB);
+            float3 a1 = pyroflare_turned(a0);
+            float3 b1 = pyroflare_turned(b0);
+            float fadeA = pyroflare_strain(p, pyroflare_FOLD, x, y, z, s, o);
+            float fadeB = pyroflare_strain(p, pyroflare_FOLD2, x, y, z, s, o);
+            pyrotile_read(tiles, 0u, 2u, 1u, pyroflare_placed(a0, l0 * 17.2f, seed + 0.53f), o, 0u);
+            pyrotile_read(tiles, 0u, 2u, 1u, pyroflare_placed(b0, l0 * 17.2f, seed + 0.53f), o, 1u);
+            float patchA = 0.48f + 0.94f * pyronoise_smooth(0.18f, 0.78f, real_of(o[0u]));
+            float patchB = 0.48f + 0.94f * pyronoise_smooth(0.18f, 0.78f, real_of(o[1u]));
+            float patch = patchB + (patchA - patchB) * w;
+            float big = pyroflare_lobe(tiles, a0, b0, l0 * 8.0f, seed, fadeA, fadeB, w, pyroflare_gain(apart, l0, w), o);
+            float seamA = real_of(o[1u]);
+            float seamB = real_of(o[3u]);
+            float mid = pyroflare_lobe(tiles, a1, b1, l1 * 8.0f, seed + 0.19f, fadeA, fadeB, w, pyroflare_gain(apart, l1, w), o) * patch;
+            seamA = num_min(seamA, real_of(o[1u]) + 0.08f);
+            seamB = num_min(seamB, real_of(o[3u]) + 0.08f);
+            float small = pyroflare_lobe(tiles, pyroflare_turned(a1), pyroflare_turned(b1), l2 * 8.0f, seed + 0.31f, fadeA, fadeB, w, pyroflare_gain(apart, l2, w), o) * patch * 1.15f;
+            float xp = pyroflare_spline(p, x + 1.0f, y, z, s);
+            float xm = pyroflare_spline(p, x - 1.0f, y, z, s);
+            float yp = pyroflare_spline(p, x, y + 1.0f, z, s);
+            float ym = pyroflare_spline(p, x, y - 1.0f, z, s);
+            float zp = pyroflare_spline(p, x, y, z + 1.0f, s);
+            float zm = pyroflare_spline(p, x, y, z - 1.0f, s);
+            float3 normal = float3((xm - xp) * 0.5f / pitch.x, (ym - yp) * 0.5f / pitch.y, (zm - zp) * 0.5f / pitch.z);
+            float steep = vec_length(normal);
+            if (steep > 1e-05f) {
+                normal = vec_mul(normal, 1.0f / steep);
+            } else {
+                normal = float3(0.0f, 1.0f, 0.0f);
+            }
+            float thick = 1.0f - num_exp(0.0f - rho * soot * radius);
+            float shell = pyronoise_smooth(0.004f, 0.14f, num_max(thick, 0.08f * (xp + xm + yp + ym + zp + zm))) * (1.0f - pyronoise_smooth(0.84f, 0.995f, thick));
+            float dk = num_min(detail, 1.9f);
+            float out0 = radius * dk * (0.34f * big + 0.19f * mid + 0.085f * small);
+            float moved = pyroflare_spline(p, num_clamp(x - (sx * 0.65f + normal.x * out0) / pitch.x, -0.5f, float(nx) - 0.5f), num_clamp(y - (sy * 0.65f + normal.y * out0) / pitch.y, -0.5f, float(ny) - 0.5f), num_clamp(z - (sz * 0.65f + normal.z * out0) / pitch.z, -0.5f, float(nz) - 0.5f), s);
+            float carve = big * 0.42f + mid * 0.72f + small * 0.56f;
+            float skin = 1.0f - pyronoise_smooth(0.12f, 0.92f, moved);
+            rho = num_max(0.0f, (rho + (moved - rho) * shell) * num_clamp(1.0f + carve * dk * (0.45f + 0.85f * skin), 0.0f, 2.25f) - num_max(0.0f, 0.0f - carve) * 0.16f * dk * skin);
+            float sharp = num_clamp((detail - 0.6f) * 0.95f, 0.0f, 0.96f);
+            if (sharp > 0.001f) {
+                float edge = pyronoise_smooth(0.012f, 0.18f - 0.132f * sharp, rho);
+                rho = rho + (edge * num_max(rho, 0.34f * edge) - rho) * sharp * 0.88f;
+            }
+            float grit = num_clamp01((detail - 1.6f) / 1.4f);
+            float foldA = seamA;
+            float foldB = seamB;
+            if (grit > 0.001f && rho > 0.0f) {
+                float l3 = num_max(0.095f * radius, 2.2f * cell);
+                float dust = pyroflare_lobe(tiles, pyroflare_turned(pyroflare_turned(a1)), pyroflare_turned(pyroflare_turned(b1)), l3 * 8.0f, seed + 0.71f, fadeA, fadeB, w, pyroflare_gain(apart, l3, w), o);
+                float edge = 1.0f - pyronoise_smooth(0.06f, 0.78f, rho);
+                float a = 1.0f - pyronoise_smooth(0.01f, 0.14f, num_min(seamA, real_of(o[1u]) + 0.05f));
+                float b = 1.0f - pyronoise_smooth(0.01f, 0.14f, num_min(seamB, real_of(o[3u]) + 0.05f));
+                foldA = num_min(seamA, real_of(o[1u]) + 0.06f);
+                foldB = num_min(seamB, real_of(o[3u]) + 0.06f);
+                rho = num_max(0.0f, rho * num_clamp(1.0f + grit * dust * (0.55f + 0.75f * edge), 0.15f, 1.85f) - grit * (0.28f * num_max(0.0f, 0.0f - dust) + 0.22f * (b + (a - b) * w)) * (0.35f + 0.65f * edge));
+            }
+            fuel = num_max(0.0f, fuel * num_clamp(1.0f + (big + 0.4f * mid) * dk, 0.0f, 2.0f));
+            float a = 1.0f - pyronoise_smooth(0.01f, 0.16f, foldA);
+            float b = 1.0f - pyronoise_smooth(0.01f, 0.16f, foldB);
+            crease = 1.0f - num_mix(0.2f, 0.38f, grit) * num_max(shell, skin * 0.55f) * (b + (a - b) * w);
+        }
+        float sigma = rho * soot;
+        if (!dim) {
+            for (uint k = 0u; k < 4u; k++) {
+                o[k] = 0u;
+            }
+            if (burning) {
+                if (fuel > 0.004f || heat > 0.2f) {
+                    pyroflare_combust(p, vapor, used, fuel, heat, rho, wave, o, 0u);
+                }
+            } else if (fuel > 0.008f) {
+                pyroflare_glow(p, fuel, heat, o, 0u);
+            }
+            for (uint k = 0u; k < 3u; k++) {
+                out[at + k] = o[k];
+            }
+            sigma = sigma + real_of(o[3u]);
+        }
+        if ((flags & pyroflare_CREASED) > 0u) {
+            out[at] = word_of(crease);
+        }
+        out[at + 3u] = word_of(sigma);
+    }
+}
+
+static float pyroflare_relief(float3 p, float3 wide) {
+    float x = wide.x / sqrt(12.0f);
+    float y = wide.y / sqrt(12.0f);
+    float z = wide.z / sqrt(12.0f);
+    float a = pyrotile_grain(p.x + x, p.y + y, p.z + z) + pyrotile_grain(p.x + x, p.y - y, p.z - z);
+    return 0.25f * (a + pyrotile_grain(p.x - x, p.y + y, p.z - z) + pyrotile_grain(p.x - x, p.y - y, p.z + z));
+}
+
+template <typename P_, typename AT_, typename OUT_>
+static void pyroflare_k_droplets(P_ p, AT_ at, OUT_ out, uint iz, uint from, uint index_) {
+    uint nx = p[pyroflare_NX];
+    float3 low = vec_load(p, pyroflare_LOW);
+    float3 pitch = vec_load(p, pyroflare_PITCH);
+    float3 base = vec_load(at, 0u);
+    float soot = real_of(p[pyroflare_SOOT]);
+    float detail = num_clamp01(real_of(p[pyroflare_DETAIL]));
+    float w = real_of(p[pyroflare_BLEND]);
+    float big = num_max(pitch.x, num_max(pitch.y, pitch.z));
+    float scale = num_max(0.35f * real_of(p[pyroflare_RADIUS]), 2.0f * big);
+    float3 wide = vec_mul(pitch, 0.5f / scale);
+    uint s[pyroflame_STENCIL] = {};
+    uint o[6u] = {};
+    float z = float(iz) * 0.5f - 0.25f;
+    uint at_ = index_;
+    uint ix = at_ % (nx * 2u);
+    at_ = at_ / (nx * 2u);
+    uint iy = at_;
+    uint to = from + (iy * nx * 2u + ix) * 4u;
+    float x = float(ix) * 0.5f - 0.25f;
+    float y = float(iy) * 0.5f - 0.25f;
+    float rho = num_max(0.0f, pyroflare_flat(p, pyroflare_GAS_Y, x, y, z, s));
+    if (rho > 0.0f && detail > 0.0f) {
+        float dx = pyroflare_flat(p, pyroflare_GAS_Y, x + 1.0f, y, z, s) - pyroflare_flat(p, pyroflare_GAS_Y, x - 1.0f, y, z, s);
+        float dy = pyroflare_flat(p, pyroflare_GAS_Y, x, y + 1.0f, z, s) - pyroflare_flat(p, pyroflare_GAS_Y, x, y - 1.0f, z, s);
+        float dz = pyroflare_flat(p, pyroflare_GAS_Y, x, y, z + 1.0f, s) - pyroflare_flat(p, pyroflare_GAS_Y, x, y, z - 1.0f, s);
+        float edge = num_clamp01(sqrt(dx * dx + dy * dy + dz * dz) / (2.0f * rho + 0.01f)) * num_exp(0.0f - rho * soot * big);
+        pyroflare_look(p, pyroflare_MAP, 3u, 3u, x, y, z, s, o, 0u);
+        pyroflare_look(p, pyroflare_MAP2, 3u, 3u, x, y, z, s, o, 3u);
+        float3 q = float3((low.x + (x + 0.5f) * pitch.x - base.x) / scale, (low.y + (y + 0.5f) * pitch.y - base.y) / scale, (low.z + (z + 0.5f) * pitch.z - base.z) / scale);
+        q = vec_add(q, float3(real_of(at[3u]), real_of(at[3u]), real_of(at[3u])));
+        float a = pyroflare_relief(vec_add(q, vec_mul(vec_load(o, 0u), 1.0f / scale)), wide);
+        float b = pyroflare_relief(vec_add(q, vec_mul(vec_load(o, 3u), 1.0f / scale)), wide);
+        rho = rho * (1.0f + 0.12f * edge * detail * (b + (a - b) * w));
+    }
+    out[to] = word_of(rho * soot);
+    out[to + 1u] = 0u;
+    out[to + 2u] = 0u;
+    out[to + 3u] = out[to];
+}
+
 // kernel predict: f=buffer tick=whole
 kernel void predict(device uint *buffer0 [[buffer(0)]], constant uint *words_ [[buffer(29)]], device uint *held_ [[buffer(30)]], uint index_ [[thread_position_in_grid]], uint total_ [[threads_per_grid]]) {
     if (words_[63] && held_[words_[63] - 1u]) return;
@@ -2977,6 +4093,30 @@ kernel void ends(device uint *buffer0 [[buffer(0)]], device uint *buffer1 [[buff
 kernel void collect(device uint *buffer0 [[buffer(0)]], constant uint *words_ [[buffer(29)]], device uint *held_ [[buffer(30)]], uint index_ [[thread_position_in_grid]], uint total_ [[threads_per_grid]]) {
     if (words_[63] && held_[words_[63] - 1u]) return;
     pyroair_k_collect(buffer0, words_[0], index_);
+}
+
+// kernel flame: f=buffer g=buffer age=real
+kernel void flame(device uint *buffer0 [[buffer(0)]], device uint *buffer1 [[buffer(1)]], constant uint *words_ [[buffer(29)]], device uint *held_ [[buffer(30)]], uint index_ [[thread_position_in_grid]], uint total_ [[threads_per_grid]]) {
+    if (words_[63] && held_[words_[63] - 1u]) return;
+    pyroflame_k_flame(buffer0, buffer1, real_of(words_[0]), index_);
+}
+
+// kernel scatter: f=buffer close=buffer lamps=buffer g=buffer keys=buffer fires=buffer age=real skyX=real skyY=real skyZ=real
+kernel void scatter(device uint *buffer0 [[buffer(0)]], device uint *buffer1 [[buffer(1)]], device uint *buffer2 [[buffer(2)]], device uint *buffer3 [[buffer(3)]], device uint *buffer4 [[buffer(4)]], device uint *buffer5 [[buffer(5)]], constant uint *words_ [[buffer(29)]], device uint *held_ [[buffer(30)]], uint index_ [[thread_position_in_grid]], uint total_ [[threads_per_grid]]) {
+    if (words_[63] && held_[words_[63] - 1u]) return;
+    pyroflame_k_scatter(buffer0, buffer1, buffer2, buffer3, buffer4, buffer5, real_of(words_[0]), float3(real_of(words_[1]), real_of(words_[2]), real_of(words_[3])), index_);
+}
+
+// kernel smoke: p=buffer tiles=buffer out=buffer iz=whole from=whole
+kernel void smoke(device uint *buffer0 [[buffer(0)]], device uint *buffer1 [[buffer(1)]], device uint *buffer2 [[buffer(2)]], constant uint *words_ [[buffer(29)]], device uint *held_ [[buffer(30)]], uint index_ [[thread_position_in_grid]], uint total_ [[threads_per_grid]]) {
+    if (words_[63] && held_[words_[63] - 1u]) return;
+    pyroflare_k_smoke(buffer0, buffer1, buffer2, words_[0], words_[1], index_);
+}
+
+// kernel droplets: p=buffer at=buffer out=buffer iz=whole from=whole
+kernel void droplets(device uint *buffer0 [[buffer(0)]], device uint *buffer1 [[buffer(1)]], device uint *buffer2 [[buffer(2)]], constant uint *words_ [[buffer(29)]], device uint *held_ [[buffer(30)]], uint index_ [[thread_position_in_grid]], uint total_ [[threads_per_grid]]) {
+    if (words_[63] && held_[words_[63] - 1u]) return;
+    pyroflare_k_droplets(buffer0, buffer1, buffer2, words_[0], words_[1], index_);
 }
 
 // kernel fill: to=buffer at=whole value=whole

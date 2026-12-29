@@ -309,7 +309,7 @@ class Solve(Translator):
             if p in ('index_', 'total_') or p.startswith('push_') or p in spec.own:
                 continue
             full = self.full(spec.module, t)
-            kind = 'floats' if full == 'f64[]' else 'buffer' if full.endswith('[]') else 'real' if t == 'f64' else 'flag' if t == 'bool' else 'whole'
+            kind = 'floats' if full == 'f64[]' else 'buffer' if full.endswith('[]') else 'real' if t == 'f64' else 'flag' if t == 'bool' else 'vector' if full == 'vec.V3' else 'whole'
             listed.append((p, ('held-' if p in spec.given else '') + kind))
         return listed, [p for p, _, _ in params]
 
@@ -323,13 +323,17 @@ def wrapper(kernel, call, listed, order, extra, own={}):
             args[p] = f'buffer{buffers}' if kind == 'buffer' else f'(device float *)buffer{buffers}'
             buffers += 1
             continue
+        if kind == 'vector':
+            args[p] = f'float3({", ".join(f"real_of(words_[{words + k}])" for k in range(3))})'
+            words += 3
+            continue
         w = f'words_[{words}]'
         words += 1
         if kind.startswith('held-'):
             w = f'held_[{w}]'
         args[p] = f'real_of({w})' if kind.endswith('real') else f'{w} != 0u' if kind.endswith('flag') else w
     args |= {'index_': 'index_', 'total_': 'total_', 'held_': 'held_', **extra, **{n: f'own_{n}' for n in own}}
-    out = [f'// kernel {kernel}: ' + ' '.join(f'{p}={"buffer" if k == "floats" else k}' for p, k in listed)]
+    out = [f'// kernel {kernel}: ' + ' '.join(f'{p}X=real {p}Y=real {p}Z=real' if k == 'vector' else f'{p}={"buffer" if k == "floats" else k}' for p, k in listed)]
     top = binds + ['constant uint *words_ [[buffer(29)]]', 'device uint *held_ [[buffer(30)]]', 'uint index_ [[thread_position_in_grid]]', 'uint total_ [[threads_per_grid]]']
     out.append(f'kernel void {kernel}({", ".join(top)}) {{')
     out.append('    if (words_[63] && held_[words_[63] - 1u]) return;')
@@ -591,6 +595,11 @@ LIBRARIES = {
         'prolong': Loop('pyroair.prolong', 0, 3),
         'ends': Loop('pyroair.pressure', 4, 3),
         'collect': Loop('pyroair.collect', 0, 3),
+        # The detail and the light.
+        'flame': Loop('pyroflame.refineOn', 0, 3, 'g'),
+        'scatter': Loop('pyroflame.scatterOn', 1, 1, 'g keys fires', change=[('fires.len / pyroflame_ROW', 'keys[9u]')]),
+        'smoke': Loop('pyroflare.layer', 0, 2),
+        'droplets': Loop('pyroflare.wetLayer', 0, 2),
     },
 }
 
