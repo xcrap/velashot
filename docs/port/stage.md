@@ -1,6 +1,6 @@
 # stage
 
-The 2D stage, its camera and lens, the screen kit, compositions and the CPU tracker. Run `VELASHOT_TEST_JOBS=2 ./velashot test stage stagepaint stagetrunk stagesketch stageperformer stageparticle stagepuppet stagerich stagerise stagegrade stagespecs stagecamera stagelens stagegroup stagelayout stagelint kit kitaudio kitchart kitnote kittoken kitcode comp track2d`, which takes about a minute. `stagespecs` holds tests of upstream that belong to no package of their own. The test of `kit` also covers `kitcursor`, `kitmac`, `kitmenu` and `kitterm`. `stagelint` runs the film below and [release_day.vel](../../release_day.vel) through `--lint`.
+The 2D stage, its camera and lens, the screen kit, compositions and the CPU tracker. Run `VELASHOT_TEST_JOBS=2 ./velashot test stage stagepaint stagetrunk stagesketch stageperformer stageparticle stagepuppet stagerich stagerise stagegrade stagespecs stagecamera stagelens stagegroup stagelayout stagejoined stageflight stagelint kit kitaudio kitchart kitnote kittoken kitcode comp track2d`, which takes about a minute. `stagespecs` holds tests of upstream that belong to no package of their own. The test of `kit` also covers `kitcursor`, `kitmac`, `kitmenu` and `kitterm`. `stagelint` runs the film below and [release_day.vel](../../release_day.vel) through `--lint`.
 
 A titled card with a shadow, a picture, a line that rises into place and a camera move:
 
@@ -118,6 +118,25 @@ sizeOf(trunk, slot) -> Size   list(trunk, slot, mut out)   find(trunk, slot, kin
 
 `extra` names characters besides ASCII and common signs.
 
+#### Letters that join
+
+In many fonts "fi" and "fl" are one glyph. Core Text sets them so, and with it Bloodshot on a Mac, always. Here a film asks for it, so that films made before keep their pixels:
+
+```vela
+plain = font.openWeight("fonts/WakaSans.ttf", 540.0)
+face = font.joined(plain)
+letters = stagetrunk.addFont(mut b, face, "")
+```
+
+- `font.write` and `font.advance` join letters with such a font too, and then do the same as `font.render` and `font.measure`.
+- The system faces have nothing to join. Anton has ff, fi, fl, ffi and ffl, WakaSans has fi and fl, and IBM Plex Mono has none.
+- A style with tracking keeps its letters apart, as in Core Text. Three letters are found if two of them join as well.
+- `stagerise` and `stagetrunk.lineUp` give every character its share of a joined letter.
+- Such a face also has the kerning of older fonts, such as Helvetica, which a plain face leaves out. "AVATAR To" is 8 % narrower with it.
+- `addFont` takes 20 to 80 ms longer, once in `setup`.
+
+`stagetrunk.width(rig, letters, words, points, track)` is the true width of a line. `stage.width`, and with it `writeCentered` and `writeRight`, count with upstream's table of the system faces. For a film's own font that is a guess, so center its lines with `stagetrunk.width`.
+
 ### stage: a frame
 
 ```vela
@@ -168,7 +187,7 @@ fn finish(rig: u64[], mut c: u64[]) { stagegrade.display(film.jobs(), mut c) }  
 
 #### Groups of layers
 
-A group gives everything until its `groupEnd` one more pose, on top of the poses of its layers. Groups nest up to 64 deep. The film draws no plate for that:
+A group gives everything until its `groupEnd` one more pose, on top of the poses of its layers. Groups nest up to 64 deep, and the film makes no plate for them:
 
 ```vela
 stage.groupWhole(mut s, layer.turned(layer.about(480.0, 270.0), -6.0 * (1.0 - u)), layer.faded(layer.plain(), u))
@@ -184,7 +203,7 @@ stage.groupEnd(mut s)
 
 - `groupBegin` moves, scales and turns. Each layer goes to the frame once, through the product of all maps, so it stays as sharp as a layer outside a group.
 - `groupWhole` also fades, blurs and blends its layers as one object. Without it, two cards that overlap show through each other during a fade. A blend mode of a layer inside meets only what is in the group.
-- `groupClip` cuts the group at a rounded rect that moves with it. A group has one cut, and groups in each other cut together.
+- `groupClip` cuts the group at a rounded rect that moves with it. A group has one cut, and groups in each other cut together. The corners are circular, like those of `stagelayout.rounded`. A `card` has fuller ones, so it shows at the corners behind something cut to its size.
 - Things in no layer are fine in a group. They get layers of their own, which count towards the 64 of a frame.
 - A `matteSave` and its `matteUse` belong in the same `groupWhole`. `stage.adjust` belongs outside of one.
 - A clip from `clipTo` that is set before a group turns with what it cuts, as in a layer. `groupClip` on a group around it stays.
@@ -246,6 +265,7 @@ clip(mut v)   fade(mut v, opacity)   pose(mut v, scale, degrees, x, y)   name(mu
 trim(mut v)   leading(mut v, pitch, whole)   rise(mut v, u, lift)
 
 show(mut v, mut s, r)   place(mut v, r)   draw(v, mut s)
+showBy(mut v, mut s, r, rig)   placeBy(mut v, r, rig)   drawBy(v, mut s, rig)
 where(v, key) -> Rect   last(v)   find(v, key)   rectOf(v, at)   measure(words, st, limit) -> Extent
 ```
 
@@ -253,9 +273,12 @@ where(v, key) -> Rect   last(v)   find(v, key)   rectOf(v, at)   measure(words, 
 - A row and a column are as wide as their parent and as high as their content. A stack, a scroll and a list fill their parent. A row centers its children across. `Align.Baseline` puts lines of different sizes on one baseline.
 - A `fill` shares what `fixed` and `hug` leave, within `atLeast` and `atMost`. Where room is short, short texts of a row keep their width and the long ones share the rest and wrap.
 - To draw something of your own in a layout, leave a `room` with a `name`, and paint into `where(v, key)` after `show`.
+- `showBy` measures with the letters in the trunk. Use it for a film's own fonts, whose widths `show` can only guess.
 - `rows` picks the rows of a long list that a frame has to declare, and the header that stays at the top.
 - `pose` shows a box and all it holds larger or turned, while the layout stays. That makes it a group of the stage.
 - A box that cuts its children needs `rounded`, because a cut has circular corners.
+
+[tests/stageflight.vel](../../tests/stageflight.vel) is a film of three seconds with a layout, groups in each other and joined letters. `--lint` finds nothing in it.
 
 Left out, because a film has no use for them: text fields, focus, hover and press, springs between two layouts, terminal cells, accessibility, and the caches that keep a layout from one frame to the next.
 
@@ -336,7 +359,7 @@ pyramid   point   points   detector   detect   estimate   mask, polygon, key, co
 ## Differences
 
 - **Order.** Shapes, text and pictures land in the order they were declared. Upstream draws all quads and then all text in each layer.
-- **Text** stands at its exact place unless `stage.loosen` pulls it to whole pixels, as the camera does at rest. Letters are set one at a time without ligatures. Widths are within 0.0007 em per letter of the system's. ROUNDED is up to 0.80 pixels off, and SERIF up to 0.46.
+- **Text** stands at its exact place unless `stage.loosen` pulls it to whole pixels, as the camera does at rest. Letters join only in a font from `font.joined`, where upstream on a Mac always joins them. Core Text also raises the colon between two digits in the system faces, as in 10:42, and `font.render` does, but the stage does not. Widths are within 0.0007 em per letter of the system's. ROUNDED is up to 0.80 pixels off, and SERIF up to 0.46.
 - **Edges.** Straight sides cover pixels by area, and SVG and animated text are filled exactly. There is no tolerance and no budget of triangles for them. Shadows are within 0.0006 of the exact Gaussian.
 - **Clips** cut by every clip around them, including the round corners of the outer ones.
 - **Layers.** Upstream flattens a layer to a texture as large as the frame, so what stands outside is lost. Here it slides in whole. A layer with effects or a puppet is still cut at the frame. Layers do not nest, as upstream, but groups of them do.
@@ -351,7 +374,6 @@ pyramid   point   points   detector   detect   estimate   mask, polygon, key, co
 - **kittoken** computes every pose from the time instead of a compiled timeline, and does not round to 1/256.
 - **comp** uses `f64` but refuses the numbers that overflow upstream's `f32`. Errors are messages. A child of a parent without area stays flat also at rest. Upstream does that only for animated parents.
 - **track2d** uses `f64`, up to 3.4e-7 pixels from upstream's `f32` results. `gray` replaces ffmpeg's conversion.
-
 - **Baselines in stagelayout.** Upstream lays a row out as if a baseline were 0.923 of the size below the top of a line, and draws it at 0.993. Beside a title of 44 points a label of 14 then stands 2 points off. Here the layout uses the place where the letters are drawn. Lists add up the heights of their rows for every frame, where upstream keeps a Fenwick tree.
 
 ## Time
@@ -379,7 +401,9 @@ The tests write pictures of every kit component, of nine moments of a camera mov
 
 ## Requests
 
-- README.md: `release_day.vel` for the table of films. 7 s of screens from the kit, silent, an original film.
+- docs/COVERAGE.md: the rows for `ui.View`, for groups of layers and for letters that join are done.
+- commandscatalog: the recipe "Layer effect" ends with "Layers do not nest." It could go on with "Use stage.groupBegin to move several together."
+- docs/port/text.md: `font.write` and `font.advance` join letters with a font from `font.joined`.
 
 ## Language gaps
 
