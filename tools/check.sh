@@ -118,7 +118,10 @@ C=$H/clean
 # folder only. The launcher rebuilds each selected test in a fresh stage.
 [ ! -e "$C" ] || mv "$C" "$L/previous"
 checkout "$T" "$C"
-if [ -d "$L/previous/.build/test" ]; then
+# Keep the original stages intact during a retry. All new tests run in fresh stages.
+resume=0
+if [ "${VELASHOT_RESUME:-0}" = 1 ] && [ "$#" = 0 ]; then resume=1; fi
+if [ "$resume" = 0 ] && [ -d "$L/previous/.build/test" ]; then
     mkdir "$C/.build"
     mv "$L/previous/.build/test" "$C/.build/"
 fi
@@ -141,8 +144,17 @@ for name in names:
         raise SystemExit(f"Unknown test {name}")
     print(name)
 PY
+todo=$L/all.txt
+if [ "$resume" = 1 ]; then
+    python3 -B tools/retry-tests.py "$L" "$T"
+    todo=$L/todo.txt
+fi
+echo "Running $(awk 'END {print NR}' "$todo") tests in batches of six."
 status=0
-xargs -P 3 -n 6 sh -c 'nice -n 5 ./velashot test "$@" > "$L/$1.log" 2>&1' sh < "$L/all.txt" || status=$?
+xargs -P 3 -n 6 sh -c '
+    echo "Testing $*"
+    nice -n 5 ./velashot test "$@" > "$L/$1.log" 2>&1
+' sh < "$todo" || status=$?
 python3 - "$L" "$status" <<'PY'
 from pathlib import Path
 import re, sys
@@ -150,7 +162,9 @@ import re, sys
 logs = Path(sys.argv[1])
 manifest = logs / "all.txt"
 tests = manifest.read_text().splitlines()
-passed = []
+reuse = logs / "reused.txt"
+reused = set(reuse.read_text().splitlines()) if reuse.exists() else set()
+passed = list(reused)
 failures = []
 for log in sorted(logs.glob("*.log")):
     text = log.read_text(errors="replace")
@@ -166,14 +180,17 @@ if failures or sys.argv[2] != "0" or sorted(passed) != sorted(tests):
     raise SystemExit(f"Test failure in {logs}")
 print(f"ok: {len(passed)} of {len(tests)}")
 for name in tests:
+    root = logs / "previous" if name in reused else Path.cwd()
     stage = Path(".build/test") / name
     outputs = [stage / "out.txt", stage / "err.txt"]
     if Path("tests", name + ".py").is_file():
         outputs.append(stage / "check.txt")
     for path in outputs:
-        if not path.is_file() or path.stat().st_mtime_ns < manifest.stat().st_mtime_ns:
+        # retry-tests.py has checked reused timestamps against their original batch.
+        source = root / path
+        if not source.is_file() or (name not in reused and source.stat().st_mtime_ns < manifest.stat().st_mtime_ns):
             raise SystemExit(f"Missing or stale test output: {path}")
-        text = path.read_text(errors="replace")
+        text = source.read_text(errors="replace")
         if name.startswith("gpu") or name in ("encode", "mediacopy"):
             if re.search(r"\b(skipped|not checked)\b", text, re.I):
                 raise SystemExit(f"GPU or movie check skipped: {path}")
@@ -230,8 +247,10 @@ fi
 cd "$R"
 [ "$(git write-tree)" = "$T" ] || { echo "THE STAGED FILES CHANGED DURING THE TEST" >&2; exit 1; }
 [ "$(git rev-parse --verify 'main^{commit}')" = "$main" ] || { echo "main changed during the test" >&2; exit 1; }
-# Only a full run can qualify its binaries for local timing.
+# A resumed check can time the local build, but cannot certify a fresh full run.
 if [ "$#" -eq 0 ]; then
-    printf '%s\n' "$T" > "$C/.build/checked-tree"
+    marker=checked-tree
+    if [ -s "$L/reused.txt" ]; then marker=resumed-tree; fi
+    printf '%s\n' "$T" > "$C/.build/$marker"
 fi
 echo "the staged files are still the tested ones: $T"

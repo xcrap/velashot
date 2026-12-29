@@ -73,7 +73,7 @@ def summarize(runs):
 
 
 def benchmark(target, repeat, tree):
-    data = dict(tree=tree, size="1920x1080", samples=8, frames_end_exclusive=FILMS, jobs=JOBS,
+    data = dict(tree=tree, resumed=(WORK / ".build/resumed-tree").is_file(), size="1920x1080", samples=8, frames_end_exclusive=FILMS, jobs=JOBS,
                 repeat=repeat, runs=[])
     report = target / "timings.json"
     print(f"Keeping clips, logs and measurements in {target}", flush=True)
@@ -120,6 +120,8 @@ def main():
         except BlockingIOError:
             raise SystemExit("Another check or benchmark is running")
         mark = WORK / ".build/checked-tree"
+        if os.environ.get("VELASHOT_RESUME") == "1" and not mark.is_file():
+            mark = WORK / ".build/resumed-tree"
         if not mark.is_file():
             raise SystemExit("Run a full sh tools/check.sh NAME first")
         tree = mark.read_text().strip()

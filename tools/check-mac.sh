@@ -81,10 +81,21 @@ python3 -B native/mac/shaders/translate.py --check
 
 name="mac_$(date +%Y%m%d_%H%M%S)_$$"
 echo "Detailed logs in $root/.build/check/logs_base and $root/.build/check/logs_$name"
-sh tools/check.sh base
+check="$root/.build/check"
+if [ "${VELASHOT_RESUME:-0}" = 1 ] && [ -f "$check/logs_base/main.txt" ] &&
+    [ "$(cat "$check/logs_base/main.txt")" = "$main" ] &&
+    [ "$(awk 'END {print NR}' "$check/logs_base/frames.sha")" = 14 ] &&
+    (cd "$check/base" && shasum -c "$check/logs_base/frames.sha" >/dev/null); then
+    echo "Verified all 14 reference frames from the previous run."
+else
+    echo "Drawing 14 reference frames from main."
+    sh tools/check.sh base
+fi
 sh tools/check.sh "$name"
-clean="$root/.build/check/clean"
-[ "$(cat "$clean/.build/checked-tree")" = "$tree" ] && [ "$(git write-tree)" = "$tree" ] &&
+clean="$check/clean"
+marker=checked-tree
+if [ "${VELASHOT_RESUME:-0}" = 1 ] && [ -f "$clean/.build/resumed-tree" ]; then marker=resumed-tree; fi
+[ "$(cat "$clean/.build/$marker")" = "$tree" ] && [ "$(git write-tree)" = "$tree" ] &&
     [ "$(git rev-parse 'main^{commit}')" = "$main" ] || stop "The candidate or baseline changed."
 
 cp "$root/.build/check/logs_$name/"*.ppm "$report/"

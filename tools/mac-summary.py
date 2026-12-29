@@ -56,6 +56,9 @@ def summary(lines, code):
             fields["gpu"] = m[1] + (" with ray tracing" if m[2] == "1" else " without ray tracing")
         elif line == "Metal compute verified (21 x 2 = 42).":
             fields["probe"] = "Metal compute verified"
+        elif m := re.fullmatch(r"Resume: ([0-9]{1,4}) unchanged tests verified, ([0-9]{1,4}) to run", line):
+            if int(m[1]) + int(m[2]) == len(tests):
+                fields["resume"] = f"Resumed with {m[1]} previously passed tests, {m[2]} selected to rerun"
         elif m := re.fullmatch(r"(?:Test count|ok): ([0-9]{1,4}) of ([0-9]{1,4})", line):
             if 0 < int(m[2]) <= len(tests) and int(m[1]) <= int(m[2]):
                 fields["count"] = f"Tests reporting ok {int(m[1])}/{int(m[2])}"
