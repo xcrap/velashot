@@ -1,8 +1,8 @@
 # tracer
 
-The path tracer for scenes with every feature of upstream's CPU renderer. Run `./velashot test world trace bsdf camera light published worldcast worldwide bsdfwide lightdome tracesolid tracesurface tracelens tracewide worldgroom worldrod tracemist tracepane tracefire tracephoton tracereservoir traceprobe tracetime tracestellar traceaov tracereveal`.
+The path tracer for scenes with every feature of upstream's CPU renderer. Run `./velashot test world trace bsdf camera light published worldcast worldwide bsdfwide lightdome tracesolid tracesurface tracelens tracewide worldgroom worldrod tracemist tracepane tracefire tracephoton tracereservoir traceprobe tracetime tracestellar traceaov tracereveal tracepick scene scenemodel scenerig camerasupport cameraframe cameracrane`.
 
-This is a first version of the report. The work goes on, and "not started" below means exactly that.
+The work goes on. "Not ported" below means exactly that.
 
 Two renderers live side by side:
 
@@ -41,21 +41,27 @@ Paths are below `src/`. In the first table they start at `linux/trace/`.
 | sampling.c, sampling.h, math3.h | done | In `trace`, `tracelens`, `vec` |
 | print.h | done | The negative print of a material, in `tracepath` |
 | reveal.h | done | In `tracereveal` |
-| pick.h | not started | The probe of one pixel for `--pick` |
-| scene_validate.h | not started | `material.problems` checks materials. Lights, cameras and plans are checked where they are used |
-| chart.c | not started | A test instrument for the air estimator |
+| pick.h | done | In `tracepick`. `capturepick`, of another agent, does the `--pick` option and the reports |
+| scene_validate.h | done | `material.problems` checks materials. Lights, panes, mists, shells, transforms, cameras and plans are checked by the functions that make them |
+| chart.c | left out | An instrument for upstream's own tests of the air estimator. No picture uses it |
 | packet4.h | left out | Groups of four rays only save time with vector instructions, which Vela does not offer |
 
 | Upstream file | State | Notes |
 | --- | --- | --- |
 | scene/ies.blood | done | In `lighties` |
 | scene/daylight.blood | done | In `lightday` |
-| scene/environment3d.blood | partial | Domes, their settings and .hdr files are in `lightdome` and `lightday`. The rest was not compared line by line |
-| scene/scene3d_lights.blood | partial | Lamps, spots, silks, suns, points and stars are in `light`. Missing: bounce cards, scrims, highlights, projections |
-| scene/scene3d_surfaces.blood | partial | Panes and the surveyed ground are there. Missing: optical shells, moving glass, the helpers for terrain and regolith |
-| scene/photography.blood | partial | The lens is in `camera`, color temperature in `light.kelvin`. Missing: reframing |
-| scene/scene3d.blood, scene3d_abi.blood, scene3d_cam_abi.blood | partial | `Trace3D`, `Fog` and `Air3D` are the plan of `traceplan`. The helpers of `Scene3D` are missing. The packed records are replaced by the World |
-| scene/budget.blood, scene/assembly/*, scene/camera/* | not started | |
+| scene/environment3d.blood | done | In `lightdome`, and .hdr files in `lightday`. A dome is part of the draft, so another one for each frame needs no function |
+| scene/scene3d_lights.blood | done | In `light`, `scene` and `lightdome` |
+| scene/scene3d_surfaces.blood | done | In `tracepane`, `worldwide` and `scene` |
+| scene/photography.blood | done | In `camera`, `light`, `scene` and `cameraframe` |
+| scene/scene3d.blood | done | `Trace3D`, `Fog` and `Air3D` are the plan of `traceplan`. `Scene3D` is the draft of `worldwide` |
+| scene/scene3d_abi.blood, scene3d_cam_abi.blood | not applicable | They pack records for Metal and C. The World replaces them |
+| scene/budget.blood | not applicable | It warns before a pass goes over the 4096 triangles and 256 effects of a Metal pass. `canvas` and `draw` have no such limits |
+| scene/assembly/* | done | In `scenerig`. Rigs take materials and maps of the draft, not paths of pictures. Finishes from files are in `scenemodel` |
+| scene/camera/support.blood | done | In `camerasupport` |
+| scene/camera/viewfinder.blood | done | In `cameraframe` |
+| scene/camera/crane3d.blood | done | In `cameracrane` |
+| scene/camera/survey.blood | done by `river` | See docs/port/fluids.md |
 | geometry/mesh/point3d.blood | done | In `light.point` |
 | sim/organic/groom3d.blood, sim/xpbd/groom_rod.blood | done | In `worldgroom` and `worldrod` |
 | shading/grade/pass_reveal3d.blood | done | In `tracereveal`. It needs no GPU of its own: it works on the finished canvas and the film |
@@ -65,9 +71,9 @@ Numbers from upstream's tests in `host/tests/`:
 
 | Tests | State |
 | --- | --- |
-| pathtrace_shutter, pupil, telephoto, shadow_group, rough_glass, sss, nested, mist, history, matte, light_group, reveal | ported |
+| pathtrace_shutter, pupil, telephoto, shadow_group, rough_glass, sss, nested, mist, history, matte, light_group, reveal, studio, film, shot (`scene/assembly`), shot_install without its files | ported |
 | pathtrace_aov, pane, optics, photon, photon_spectral, pyro, restir, groom, hair, fiber, footprint, openpbr, crop_pick, sampling | partly ported |
-| pathtrace_texmaps, pom, paint, weathering, weave, cloth_shader, cloth_sheer, mat_ext, finish, spheres, swatch16, hdr16, thin, vol3d, medium, fog_air, air_box, environment, light_tree, spot_flux, studio, transport, kernel, film | not ported. The code exists, but only other checks cover it |
+| pathtrace_texmaps, pom, paint, weathering, weave, cloth_shader, cloth_sheer, mat_ext, finish, spheres, swatch16, hdr16, thin, vol3d, medium, fog_air, air_box, environment, light_tree, spot_flux, transport, kernel | not ported. The code exists, but only other checks cover it |
 
 ## Layouts
 
@@ -91,6 +97,7 @@ Words 0 to 12 follow ARCHITECTURE.md. A material takes `w[10]` = 192 words. A sc
 | 512 | `hasFiber` | hair |
 | 1024 | `hasSkin` | light under the skin |
 | 2048 | `hasMotion` | things that move while the shutter is open |
+| 4096 | `hasCards` | cards that mirrors show and shadow rays pass |
 
 | Word | Content |
 | --- | --- |
@@ -107,6 +114,14 @@ Words 0 to 12 follow ARCHITECTURE.md. A material takes `w[10]` = 192 words. A sc
 | 29 | fire, or 0 |
 
 `packages/worldwide/worldwide.vel` names the words of objects (`object...`) and triangle attributes (`extra...`). `light.vel` names those of a light (48 words, `...At`) and of the table that picks lights (`table...`). Domes, mists, panes, fires and grooms are described at the top of `lightdome`, `tracemist`, `tracepane`, `tracefire` and `worldgroom`.
+
+Three words of an object describe cards and shells:
+
+| Word | Content |
+| --- | --- |
+| 13 `objectDuty` | whole, bits: `isCard` 1 shines like a lamp but blocks nothing, `isFrontOnly` 2 shines to the front only, `isGlossOnly` 4 lights only by reflections, `isShell` 8 a clear shell with a thickness |
+| 14 `objectLoss` | the share of its light that highlights do not get |
+| 15 `objectShell` | the thickness of a shell |
 
 `worldwide.build` adds words to its copy of each material:
 
@@ -190,6 +205,7 @@ A GPU renderer that learns some of these features should read the bits of word 1
 | dome | word 24 |
 | mists, panes, fire, balls | words 26, 28, 29 and 21 |
 | instances | word 19 |
+| scrims, bounce cards, optical shells | bits 4096 and 16 of word 13, and words 13 to 15 of an object |
 | a star | a light of kind 7, and plan word 166 |
 | lights that need more than a panel | the kind, map, cone and doors in the light record |
 | lens | plan words 80 to 87 |
@@ -229,6 +245,18 @@ A scene is a draft, `d = vectors(worldwide.rows)`, that the functions below fill
 | `tracereveal.wave(pass, center, radius)`, `render(mut c, w, open, close, plan, wave, jobs)`, `over(mut c, w, plan, film, wave, jobs)` | a wave that shows wires, clay, normals, albedo, roughness or depth |
 | `tracecrew.open`, `count`, `row`, `close`, `gather` | share rows of any picture between processes |
 | `camera.view(eye, target, degrees, focus, radius)`, `camera.roll(mut cam, degrees)` | a camera from an angle, and its bank |
+| `worldwide.mark(mut d)`, `rewind(mut d, mark)` | take a draft back to an earlier state, so that a film stores its meshes once |
+| `worldwide.card(mut d, id, duty, loss)`, `shell(mut d, id, thickness)` | make an object a card or a clear shell |
+| `scene.scrim`, `scrimLight`, `bounce`, `shell`, `movingGlass` | scrims, bounce cards, optical shells and flying glass |
+| `scene.highlight`, `highlightPose`, `project`, `hazeLight`, `softboxMap` | lamps placed by the highlight they make, projectors, and the soft edge of a softbox |
+| `scene.ground`, `regolith`, `surveyed`, `detail`, `contactShadows`, `frame` | ground materials and settings of the plan |
+| `scenemodel.look`, `place` | materials and scenes of `meshio` files |
+| `scenerig.start`, `group`, `body`, `scatter`, `hang`, `scrim`, `bounce`, `shell`, `under`, `side`, `across`, `lifted` | build a machine of named parts |
+| `scenerig.set`, `dim`, `shine`, `check`, `expose`, `problem`, `idOf`, `placeOf` | pose it and place it in a frame |
+| `camerasupport.handheld`, `tripod`, `impulse`, `moved` | movements of a camera in a hand or on a tripod, and shocks |
+| `cameraframe.reframe`, `pin`, `zoomTo`, `zoomed`, `bank`, `withUp`, `fromPose`, `include` | framing |
+| `cameracrane.prime`, `over`, `ride`, `travel`, `spring` | a camera on a crane |
+| `tracepick` | what one pixel shows and which light reaches it |
 
 ## Differences
 
@@ -237,6 +265,10 @@ A scene is a draft, `d = vectors(worldwide.rows)`, that the functions below fill
 - Photons come from spots only. Caustics of the sun exist only in upstream's Metal renderer.
 - Reservoirs use at most four fields, chosen by the number of pixels.
 - The caller keeps the records of earlier frames for `tracetime`. Upstream keeps a cache of its own. A scene with sphere clouds shares no light between frames.
+- A card that blocks only reflected rays, such as a scrim before a lamp, leaves the lamp its whole light, as in upstream's Metal renderer. Its CPU renderer loses the share that it gives to the reflected ray.
+- Scrims are found by reflected rays only. Upstream's Metal renderer also samples them directly, which is less noisy.
+- `light.point` takes a softening of 0. Upstream asks for more than 0.
+- Between two poses the lamps of a rig stand still, as upstream's do.
 - Stars are exact balls, not meshes. They light no fog and no shafts, and the tree of lights stays off with a star in the scene. A sample cap for matte surfaces does not apply then either.
 - Shadows of the two-lobe scattering in hair and the pigment of single strands follow the Metal shaders, which have more than the CPU file.
 - `traceaov.render` leaves out shafts and photons. Diffuse and specular are written without the denoiser too. The motion of a mesh that changes shape counts only its placement.
