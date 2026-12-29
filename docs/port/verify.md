@@ -42,7 +42,7 @@ Paths start at `bloodshot/src`. Test files are listed with what they test.
 | verify/rules.blood, rules_tests | done | `verifyrules` |
 | verify/check.blood | done | `verify`, report in `verifyrules` |
 | verify/audit_view.blood | done | `verifytrack` |
-| verify/audit_view_tests.blood | partial | Places, clips and fades of layers are in `tests/verifytrack`. The cases about packed GPU records and allocations do not apply |
+| verify/audit_view_tests.blood | partial | Places, clips and fades of layers are in `tests/verifytrack`, layers under a turned and scaled layer in `tests/caseslayout`. The cases about packed GPU records and allocations do not apply |
 | verify/visual.blood | done | `verifyvisual`. The limits of a frame are in `stage` with upstream's numbers, and what does not fit is a `dropped_shapes` finding. Left out: the 32,768 triangles of a text mesh, which is a Metal buffer |
 | verify/audit_luminance.blood, clip_index_tests, bleed_tests, type_tests, registered_type_tests | done | `verifyvisual` |
 | verify/visual_lens.blood | done | `verifylens` |

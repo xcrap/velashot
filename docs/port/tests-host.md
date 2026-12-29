@@ -1,6 +1,6 @@
 # tests-host
 
-What the test files of Bloodshot's `src/host`, `src/project` and `tools` prove, case by case, and where Vela proves the same. [tests-sim.md](tests-sim.md) does the same for the other folders.
+What the test files of Bloodshot's `src/host`, `src/project` and `tools` prove, case by case, and where Vela proves the same. Also the checks of bad input in those folders and in `src/verify`. [tests-sim.md](tests-sim.md) does the same for the other folders.
 
 These files are not here because another report covers them:
 
@@ -33,6 +33,19 @@ These files are not here because another report covers them:
 | A camera with a bank turned level as soon as it was moved | `casesplayer` | fixed |
 | Lifting the camera of the preview ignored its distance | `casesplayer` | fixed |
 | Shortcuts of the preview also fired with Option or Control | `casesplayer` | fixed |
+| A filled path that covers nothing, such as a line there and back, was missing from a project without a word | `projecthostpath`: blanks | an error now |
+| A layer bent by a puppet had empty pixels where two triangles meet: 12 of 65,536 in upstream's case | `casespuppet` | fixed |
+
+These came from the error texts:
+
+| Input | What happened | Test | State |
+| --- | --- | --- | --- |
+| An empty word among the options of a film, as from a variable without a value | The options after it were ignored, with status 0 | `casesoptions` | an error now |
+| `--render ""`, or `--render` as the last word | Nothing was made, with status 0 | `casesoptions` | an error now |
+| `--preset print --crf 0` | An error from inside x264 | `casesoptions` | an error of ours now |
+| A font that is cut short | It stopped with "byte index out of bounds at font.vel:18", without the name of the file | `casesdamaged` | an error with the name now |
+| A damaged .hdr or .ies file | The error did not name the file | `casesdamaged` | fixed |
+| A film with clipped or overlapping text | `--render` painted it, where Bloodshot stops with "pre-render verify failed" | none yet | open, `packages/film` |
 
 ## Differences
 
@@ -43,6 +56,38 @@ No tolerance was loosened without a reason. These differ:
 - **`--trace-detail 2`** paints the whole picture at twice the size, and upstream only its 3D part.
 - **Escape** drops the selection first and then closes our window. Upstream's viewer also leaves the help, the drawing and the side panel one by one.
 - **A camera movie in a linear project** must start each picture on a frame of the project, as upstream asks. Upstream also checks how long the last picture lasts.
+
+## Error texts
+
+The 3,136 error texts of these folders were compared with ours: 1,302 in `src/project`, 895 in `src/host`, 776 in `tools` and 163 in `src/verify`. A script paired them by their words. The 682 that matched badly were read, most of them with the condition around them, and the list of those that matched only fairly was looked through. Then more than 100 faulty command lines, 30 faulty projects and 80 damaged files were tried. The table above has what was missing.
+
+Most of the 682 say the same in other words. These have no counterpart:
+
+- Errors of Metal, of windows without a screen, and of moving pictures to and from the graphics card.
+- Encoders and pipes of Linux and Windows.
+- The protocol of the project preview, which is a second program there, and starting child programs.
+- The number of triangles in a text or a filled path. This renderer fills outlines without them, so a path that is too dense for Bloodshot is painted here.
+
+`casesdamaged` opens pictures, EXR, sounds, fonts, movies, lights, lamps, models and instruments that are missing, empty, cut short or full of noise. These still open, because nothing in the file gives the damage away:
+
+- Noise in the second half of a WAV or of a flat .hdr file.
+- Noise inside the tables of a font. This can still stop a film with a raw error.
+- An instrument (.sfz) without a region, which is an empty instrument in Bloodshot too.
+
+## Tests inside other files
+
+These folders and `src/verify` have 231 more cases in 95 files that are not test files. A script compared their numbers and texts with our tests. The cases of `src/project` and about 30 of the others with few matches were read, and the rest of those were looked up by their subject. Six were missing:
+
+| Case | Here |
+| --- | --- |
+| project/host/project_path.blood: path_fill rejects empty shapes | Added `projecthostpath`: blanks |
+| project/host/project_capacity.blood: child rig peaks and resident isolation surfaces aggregate cleanly | Added `casescapacity`, through real projects |
+| host/ffi/puppet.blood: 8192 triangles without shared-edge seams or seek history | Added `casespuppet` |
+| host/ffi/gpu_host.blood: a half-pixel title stroke keeps its sharp crest until the focus pull | Added `casespicture`: stroke |
+| host/ffi/gpu_host.blood: drop shadow preserves source ink and filters across a clipped corner | Added `casespicture`: shadows |
+| host/ffi/particle_draw.blood: linear circles and trailing capsules on the camera-projected canvas | Added `casespicture`: particles |
+
+Not possible here: the cases about the hash of a frame (`frame_hash.blood`), because held frames are found by comparing their pixels, about copying lists of shapes for the graphics card (`capture_post_bounds.blood`, `shutter_snap.blood`), and about headers shared with shaders (`tools/layouts`).
 
 ## src/host
 
