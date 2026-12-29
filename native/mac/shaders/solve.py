@@ -84,6 +84,10 @@ def assigned(stmts):
     return out
 
 
+# Words of a plan of packages/particle that need 64 bits: the seed and times in nanoseconds.
+LONG = {'SEED', 'START', 'BURST', 'RATE', 'LIFE', 'SHORTEN', 'STOPS', 'FIRST', 'ELAPSED'}
+
+
 class Solve(Translator):
     def full(self, mod, n):
         return 'u64[]' if n == 'vector' else super().full(mod, n)
@@ -91,20 +95,34 @@ class Solve(Translator):
     def type_of(self, mod, env, e):
         if e[0] == 'call' and e[1][:2] == ('name', 'vector'):
             return 'u64[]'
+        if e[0] == 'call' and self.enum(mod, e[1]):
+            return 'u64'
         return super().type_of(mod, env, e)
+
+    # A case of an enum is its number, so making one from a number changes nothing.
+    def enum(self, mod, e):
+        r = self.resolve(mod, e)
+        return bool(r) and r[0] == 'enum'
 
     # A vector that a function fills is something of ours with solve_push and solve_clear.
     def call(self, key, env, e):
+        if self.enum(key[0], e[1]):
+            return f'({self.text(key, env, e[2][0])})'
         if e[1][:2] in (('name', 'push'), ('name', 'clear')) and not self.resolve(key[0], e[1]):
             return f'solve_{e[1][1]}({", ".join(self.text(key, env, a) for a in e[2])})'
         return super().call(key, env, e)
 
-    # Every array here is plain words.
+    # Every array here is plain words, but for the long numbers in the plan of sprites.
+    # packages/gpusprite puts their upper halves behind the plan.
     def element(self, key, env, e):
-        return f'{self.text(key, env, e[1], 11)}[{self.text(key, env, e[2])}]'
+        a, at = self.text(key, env, e[1], 11), self.text(key, env, e[2])
+        if self.slot(key[0], e) is None:
+            return f'{a}[{at}]'
+        behind = self.module('particle')['consts']['EVERY_WORDS'][1]
+        return f'word64({a}, {at}, {behind}u + {at})'
 
     def slot(self, mod, e):
-        return None
+        return 0 if mod == 'particle' and e[1][:2] == ('name', 'p') and names_in(e[2]) & LONG else None
 
     def apart(self):
         return {k for k in super().apart() if not k[1].startswith('k_')}
@@ -395,7 +413,9 @@ def build(library, loops, root, here):
             if n in m['fns']:
                 roots.append((mod, n))
     consts, structs, fns = t.write(roots, asked)
-    if t.notes:
+    # Of a sprite's number the kernel keeps 32 bits, and packages/gpusprite writes all of it.
+    known = [n for n in t.notes if n.startswith('particle.sample ')][:1]
+    if t.notes != known:
         raise SystemExit('; '.join(t.notes))
     texts = dict(zip(t.order, fns))
     kernels = []
@@ -628,6 +648,9 @@ LIBRARIES = {
         'scatter': Loop('pyroflame.scatterOn', 1, 1, 'g keys fires', change=[('fires.len / pyroflame_ROW', 'keys[9u]')]),
         'smoke': Loop('pyroflare.layer', 0, 2),
         'droplets': Loop('pyroflare.wetLayer', 0, 2),
+    },
+    'sprite': {
+        'every': Loop('particle.every'),
     },
     'steam': {
         # Light in dense smoke: cones, then orders.

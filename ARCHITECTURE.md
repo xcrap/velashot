@@ -94,7 +94,7 @@ Later packages document their functions in `docs/port/`:
 | [commands](docs/port/commands.md) | `commands*`, `worker*`, and the programs in `tools/`. `workercontrol` and `workersteer` steer an open viewer |
 | [farm](docs/port/farm.md) | `farm*`: the frames of a film on several Macs |
 | [oidn](docs/port/oidn.md) | `oidn`: Intel's denoiser, loaded when a film starts |
-| [gpusolve](docs/port/gpusolve.md) | `gpusolve` runs the steps of a simulation on the GPU, `gpuliquid` does water and honey with it, `gpusurface` their surfaces, `gpuburst` impacts with spray and steam, `gpufire` the air of fires and plumes, `gpuflare` their detail and light, and `gpusteam` the light in dense smoke and steam |
+| [gpusolve](docs/port/gpusolve.md) | `gpusolve` runs the steps of a simulation on the GPU, `gpuliquid` does water and honey with it, `gpusurface` their surfaces, `gpuburst` impacts with spray and steam, `gpufire` the air of fires and plumes, `gpuflare` their detail and light, `gpusteam` the light in dense smoke and steam, and `gpusprite` particle sprites |
 | [native](docs/port/native.md), [gpuwide](docs/port/gpuwide.md) | `film`, `filmparams`, `host`, `gpu`, `gpuwide`, `encode`, `exr`, `picture`, `preview*`, `capture*`, `videoin*`, `viewer*`, `media*` |
 
 ## Rules for every package

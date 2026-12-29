@@ -121,7 +121,7 @@ Not ported anywhere, so far as the code shows:
 
 | Flags | Meaning |
 | --- | --- |
-| `--gpu` | Trace paths on the GPU. A scene with an unknown feature goes to the CPU with a line that names it. No GPU is an error |
+| `--gpu` | Trace paths, solve simulations and paint sprites on the GPU, see [gpusolve.md](gpusolve.md) for the last two. A scene with an unknown feature goes to the CPU with a line that names it. No GPU is an error |
 | `--preview`, `--preview-shot FILE.png` | The window, or a picture of it. `--at`, `--size`, `--set` and `--gpu` work with both |
 | `--preview-for MS` | For checks: open behind other windows, take no focus and close by itself |
 | `--compare FILE` | A picture or movie beside the film in that window |

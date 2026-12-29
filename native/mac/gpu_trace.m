@@ -183,9 +183,9 @@ static void dispatch(id<MTLComputeCommandEncoder> encoder, id<MTLComputePipeline
     [encoder dispatchThreads:MTLSizeMake(w, h, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
 }
 
-// How many pictures this process took from the GPU.
+// How often this process took something from the GPU: pictures, steps of a simulation, sprites.
 static uint64_t pictures;
-uint64_t vx_ext_hostGpuPictures(void) { return pictures; }
+uint64_t vx_ext_hostGpuPictures(void) { return pictures + mac_solved; }
 
 // The film that the denoiser starts from, in the 18 words of trace.pixel: both
 // lobes with their variances, normal, tint, depth, roughness, second hit, id. With 26,

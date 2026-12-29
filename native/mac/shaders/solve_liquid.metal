@@ -1,6 +1,6 @@
 // Made by solve.py from solve_core.metal, solve_liquid_core.metal and the
 // packages below. Do not edit: change those and run it again.
-// from 50a2795ffdb6008c2d8dd9c50e41f3c165bdc272: fluid liquid liquidgrid liquidpressure liquidsheet liquidsolid liquidsolver liquidsystem liquidtension liquidviscosity num solve vec
+// from a4cdba7c25fa1d6bef81be5ce5df9cc26885b9ca: fluid liquid liquidgrid liquidpressure liquidsheet liquidsolid liquidsolver liquidsystem liquidtension liquidviscosity num solve vec
 // What every solver on the GPU shares: numbers, vectors, sums over all cells and
 // prefix sums. solve.py puts the kernels that it makes from the packages behind it.
 #include <metal_stdlib>

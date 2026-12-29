@@ -24,6 +24,9 @@ static const char fire_source[] = {
 static const char steam_source[] = {
 #embed "shaders/solve_steam.metal"
     , 0};
+static const char sprite_source[] = {
+#embed "shaders/solve_sprite.metal"
+    , 0};
 
 static const char *source_of(const char *library) {
     if (!strcmp(library, "liquid")) return liquid_source;
@@ -31,6 +34,7 @@ static const char *source_of(const char *library) {
     if (!strcmp(library, "burst")) return burst_source;
     if (!strcmp(library, "fire")) return fire_source;
     if (!strcmp(library, "steam")) return steam_source;
+    if (!strcmp(library, "sprite")) return sprite_source;
     return NULL;
 }
 
@@ -211,6 +215,11 @@ static VelashotSolver *solver_of(const char *library, NSString **why) {
     return solver;
 }
 
+NSString *mac_solver(const char *library, NSString **why) {
+    VelashotSolver *solver = solver_of(library, why);
+    return solver ? solver->source : nil;
+}
+
 // Arguments of the kernels: name=number. A later one hides an earlier one.
 typedef struct { char name[NAME]; uint64_t value; } Bound;
 typedef struct { Bound list[128]; int count; } Bounds;
@@ -283,6 +292,8 @@ static bool encode(id<MTLComputeCommandEncoder> work, VelashotSolver *solver, NS
     return true;
 }
 
+uint64_t mac_solved;
+
 // Run kernels in order and wait for the last one. Each line of `steps` is one of
 //
 //     NAME THREADS argument=number ...    a kernel, with a double as its bits
@@ -325,6 +336,8 @@ vx_result vx_ext_hostSolveRun(const char *library, const char *steps) {
         [encoder endEncoding];
         if (!good) return mac_fail(@"%@", why);
         [work commit];
-        return mac_wait(work, [NSString stringWithFormat:@"the solver %s", library], &why) ? mac_ok() : mac_fail(@"%@", why);
+        if (!mac_wait(work, [NSString stringWithFormat:@"the solver %s", library], &why)) return mac_fail(@"%@", why);
+        mac_solved++;
+        return mac_ok();
     }
 }

@@ -51,6 +51,10 @@ id<MTLComputePipelineState> mac_pipeline(NSString *source, NSString *name, NSStr
 id<MTLComputePipelineState> mac_pipeline_with(NSString *source, NSString *name, NSArray<NSString *> *tests, NSString **why);
 // Wait for a command buffer and turn a failure into text.
 bool mac_wait(id<MTLCommandBuffer> work, NSString *what, NSString **why);
+// The Metal source of a solver, from gpu_solve.m.
+NSString *mac_solver(const char *library, NSString **why);
+// How often this process solved or painted something on the GPU, apart from path tracing.
+extern uint64_t mac_solved;
 // A failure that leaves the scene to the CPU.
 vx_result mac_refuse(NSString *why);
 // Whether a new command waits, and the failure that says so. See hostCalled in native/pool.c.
