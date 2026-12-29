@@ -1,0 +1,176 @@
+// Who renders which batch next.
+//
+// A worker takes failed batches of others first, then its own share, then the common queue.
+// A batch that failed goes to a worker that has not failed on it yet, if there is one. After
+// three failures in a row a worker retires while others go on, and its share goes to the
+// common queue. When a worker cannot start, its batch and its share go to the others.
+//
+//   q = farmqueue.make(batches, workers, retries)
+//
+// The table starts with the counters below. Then come BATCH words for each batch, WORKER
+// words for each worker, and the numbers of the batches to do again, the next one first.
+import farmplan
+
+const BATCHES = 0
+const WORKERS = 1
+const RUNNING = 2
+const FRAMES = 3
+const RETRIES = 4
+const ABORTED = 5
+const MOST = 6
+const AGAIN = 7
+const HEAD = 8
+
+// Words of a batch: its worker or farmplan.SHARED, 1 while it waits for the first time, the
+// failed tries, and the workers that failed on it with one bit each.
+const HOME = 0
+const WAITS = 1
+const TRIES = 2
+const FAILED = 3
+const BATCH = 4
+
+const LIVE = 0
+const STREAK = 1
+const WORKER = 2
+
+const WAIT = 1000001
+const NONE = 1000002
+const STREAK_MOST = 3
+
+struct Verdict {
+    again: bool
+    retired: bool
+}
+
+// ---- tools/farm/execute.blood ----
+
+fn make(batches: vector, workers: u64, retries: u64) -> u64[] {
+    n = batches.len / farmplan.STEP
+    q = array(HEAD + n * BATCH + workers * WORKER + n)
+    q[BATCHES] = n
+    q[WORKERS] = workers
+    q[MOST] = 1 + retries
+    for b in 0..n {
+        q[HEAD + b * BATCH + HOME] = batches[b * farmplan.STEP + 2]
+        q[HEAD + b * BATCH + WAITS] = 1
+    }
+    for i in 0..workers { q[HEAD + n * BATCH + i * WORKER + LIVE] = 1 }
+    return move q
+}
+
+fn worker(q: u64[], i: u64) -> u64 {
+    return HEAD + q[BATCHES] * BATCH + i * WORKER
+}
+
+fn list(q: u64[]) -> u64 {
+    return HEAD + q[BATCHES] * BATCH + q[WORKERS] * WORKER
+}
+
+fn lives(q: u64[], i: u64) -> bool {
+    return q[worker(q, i) + LIVE] == 1
+}
+
+fn failedOn(q: u64[], b: u64, i: u64) -> bool {
+    return (q[HEAD + b * BATCH + FAILED] >> i) & 1 == 1
+}
+
+fn living(q: u64[]) -> u64 {
+    n = 0
+    for i in 0..q[WORKERS] { if lives(q, i) { n = n + 1 } }
+    return n
+}
+
+fn pending(q: u64[]) -> bool {
+    if q[AGAIN] > 0 { return true }
+    for b in 0..q[BATCHES] {
+        if q[HEAD + b * BATCH + WAITS] == 1 {
+            home = q[HEAD + b * BATCH + HOME]
+            if home == farmplan.SHARED { return true }
+            if lives(q, home) { return true }
+        }
+    }
+    return false
+}
+
+// Whether another worker is there that has not failed on the batch.
+fn fresh(q: u64[], b: u64) -> bool {
+    for i in 0..q[WORKERS] { if lives(q, i) && !failedOn(q, b, i) { return true } }
+    return false
+}
+
+// The next batch for a worker, WAIT, or NONE when it can go.
+fn next(mut q: u64[], i: u64) -> u64 {
+    if q[ABORTED] == 1 || !lives(q, i) { return NONE }
+    at = list(q)
+    for k in 0..q[AGAIN] {
+        b = q[at + k]
+        if !failedOn(q, b, i) || !fresh(q, b) {
+            for j in k + 1..q[AGAIN] { q[at + j - 1] = q[at + j] }
+            q[AGAIN] = q[AGAIN] - 1
+            q[RUNNING] = q[RUNNING] + 1
+            return b
+        }
+    }
+    for pass in 0..2 {
+        home = i
+        if pass == 1 { home = farmplan.SHARED }
+        for b in 0..q[BATCHES] {
+            if q[HEAD + b * BATCH + WAITS] == 1 && q[HEAD + b * BATCH + HOME] == home {
+                q[HEAD + b * BATCH + WAITS] = 0
+                q[RUNNING] = q[RUNNING] + 1
+                return b
+            }
+        }
+    }
+    if !pending(q) && q[RUNNING] == 0 { return NONE }
+    return WAIT
+}
+
+fn abort(mut q: u64[]) {
+    q[ABORTED] = 1
+}
+
+fn good(mut q: u64[], i: u64, frames: u64) {
+    q[RUNNING] = q[RUNNING] - 1
+    q[worker(q, i) + STREAK] = 0
+    q[FRAMES] = q[FRAMES] + frames
+}
+
+// Take a worker out and give its share to all.
+fn leave(mut q: u64[], i: u64) {
+    q[worker(q, i) + LIVE] = 0
+    for b in 0..q[BATCHES] { if q[HEAD + b * BATCH + HOME] == i { q[HEAD + b * BATCH + HOME] = farmplan.SHARED } }
+}
+
+fn bad(mut q: u64[], i: u64, b: u64) -> Verdict {
+    q[RUNNING] = q[RUNNING] - 1
+    q[HEAD + b * BATCH + TRIES] = q[HEAD + b * BATCH + TRIES] + 1
+    q[HEAD + b * BATCH + FAILED] = q[HEAD + b * BATCH + FAILED] | (1 << i)
+    w = worker(q, i)
+    q[w + STREAK] = q[w + STREAK] + 1
+    retired = living(q) > 1 && q[w + STREAK] >= STREAK_MOST
+    if retired { leave(mut q, i) }
+    again = q[HEAD + b * BATCH + TRIES] < q[MOST]
+    if again {
+        q[RETRIES] = q[RETRIES] + 1
+        q[list(q) + q[AGAIN]] = b
+        q[AGAIN] = q[AGAIN] + 1
+    } else { abort(mut q) }
+    return Verdict(again, retired)
+}
+
+// A worker is gone, and `b` is the batch it had, or NONE. That batch goes to the front, and
+// it is no failed try. True when nobody is left for the rest.
+fn dead(mut q: u64[], i: u64, b: u64) -> bool {
+    if b < q[BATCHES] {
+        q[RUNNING] = q[RUNNING] - 1
+        at = list(q)
+        for k in 0..q[AGAIN] { q[at + q[AGAIN] - k] = q[at + q[AGAIN] - k - 1] }
+        q[at] = b
+        q[AGAIN] = q[AGAIN] + 1
+    }
+    leave(mut q, i)
+    if living(q) > 0 || !pending(q) { return false }
+    abort(mut q)
+    return true
+}

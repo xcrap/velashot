@@ -1,0 +1,658 @@
+// `viewer` steers the open viewer from a script: open a film, play, pause, jump, turn the
+// camera, change parameters, take a picture, ask what is selected, close. It talks through
+// the folder of packages/workercontrol. Ported from Bloodshot's tools/viewer.blood, with
+// its commands, payloads, replies and exit statuses. `set` is new here.
+import commands
+import host
+import json
+import net
+import scan
+import workercontrol
+
+const server = "http://127.0.0.1:4096"
+const wait = 15.0
+const aside = "refused: "
+
+const names = "ping state quit open compare playlist-set playlist-load playlist-add playlist-select playlist-clear camera frame play pause set mode blind inspect caption pin highlight annotations clear-annotations reload sidebar screenshot steer"
+// The fields of something to show, in the order of the message.
+const fields = "kind target target_b title subtitle label_a label_b caption workdir frame yaw elevation distance lift mode split_pos"
+
+// How an option is read. A flag takes no value.
+enum Takes { Nothing, Flag, Words, Whole, Real, Kind, Mode }
+
+struct Parsed {
+    command: string
+    help: bool
+}
+
+// What a command comes to: a message to send, or an exit status when all is done.
+struct Action {
+    op: string
+    payload: string
+    code: u64
+}
+
+fn quoted(list: string) -> string {
+    all = stringVector()
+    commands.words(list, mut all)
+    parts = stringVector()
+    for x in all { push(mut parts, "'" + x + "'") }
+    return joinText(parts, ", ")
+}
+
+// ---- Text ----
+
+// JSON with a space after each comma and colon, as Python writes it.
+fn spaced(raw: string) -> string {
+    parts = stringVector()
+    from = 0
+    inside = false
+    skip = false
+    for i in 0..raw.len {
+        c = raw[i]
+        if skip { skip = false } else if inside && c == '\\' { skip = true } else if c == '"' { inside = !inside } else if !inside && (c == ',' || c == ':') {
+            push(mut parts, commands.cut(raw, from, i + 1))
+            from = i + 1
+        }
+    }
+    push(mut parts, commands.after(raw, from))
+    return joinText(parts, " ")
+}
+
+fn emit(mut out: stringVector, doc: string) {
+    push(mut out, spaced(doc) + "\n")
+}
+
+fn problem(mut out: stringVector, why: string, code: u64) -> u64 {
+    emit(mut out, workercontrol.no(why))
+    return code
+}
+
+// "latest.json" becomes "latest.txt".
+fn textBeside(path: string) -> string {
+    name = commands.baseName(path)
+    start = path.len - name.len
+    j = path.len
+    while j > start + 1 {
+        j = j - 1
+        if path[j] == '.' { return commands.cut(path, 0, j) + ".txt" }
+    }
+    return path + ".txt"
+}
+
+fn isFile(path: string) -> bool {
+    return path != "" && host.exists(path) && host.run("/bin/test\n-f\n" + path) == 0
+}
+
+// A failure that is no mistake in the arguments: status 1 where the others have 2.
+fn refused(why: string) -> Result {
+    return failure(aside + why)
+}
+
+fn textOf(path: string) -> Result {
+    data = host.read(path)
+    r = scan.asText(data)
+    if !r.ok { return refused(path + ": invalid UTF-8") }
+    return r
+}
+
+fn here() -> Result {
+    return host.realPath(".")
+}
+
+// A whole path without "." and "..", whether or not something is there.
+fn absolute(path: string) -> Result {
+    all = path
+    if !commands.starts(path, "/") { all = here()? + "/" + path }
+    parts = stringVector()
+    commands.split(all, "/", mut parts)
+    kept = stringVector()
+    for p in parts {
+        if p == ".." {
+            if kept.len > 0 { gone = pop(mut kept) }
+        } else if p != "" && p != "." { push(mut kept, p) }
+    }
+    return success("/" + joinText(kept, "/"))
+}
+
+// The viewer works in a folder of its own, so a file from this one needs its whole path.
+// Any other word stays: the name of a film, or a file that only the viewer finds.
+fn sent(target: string) -> string {
+    if commands.starts(target, "/") || !host.exists(target) || !contains(target, ".") && !contains(target, "/") { return target }
+    r = absolute(target)
+    if r.ok { return r.value }
+    return target
+}
+
+// JSON from a file of that name, or the words themselves.
+fn document(raw: string) -> Result {
+    doc = raw
+    if isFile(raw) { doc = textOf(raw)? }
+    good = json.parse(doc)
+    if !good.ok { return refused("invalid JSON: " + good.error) }
+    return success(commands.trim(doc))
+}
+
+// ---- Values ----
+
+// "-1", "-.5" and "-45.5" are values and no options.
+fn negative(s: string) -> bool {
+    if s.len < 2 || s[0] != '-' { return false }
+    if s[1] >= '0' && s[1] <= '9' { return true }
+    return s[1] == '.' && s.len > 2 && s[2] >= '0' && s[2] <= '9'
+}
+
+// 1 for yes, 0 for no and 2 for anything else.
+fn answer(raw: string) -> u64 {
+    v = commands.lower(commands.trim(raw))
+    if commands.listed("1 true yes on open", v) { return 1 }
+    if commands.listed("0 false no off close closed", v) { return 0 }
+    return 2
+}
+
+fn whole(flag: string, raw: string) -> Result {
+    n = commands.signed(commands.trim(raw))
+    if !n.ok { return failure("argument " + flag + ": invalid int value: '" + raw + "'") }
+    return success(text(n.value))
+}
+
+// The shortest number, as JSON has it: 30 and not 30.0.
+fn real(flag: string, raw: string) -> Result {
+    s = commands.trim(raw)
+    v = commands.number(s)
+    bad = !v.ok
+    for c in s { if c == '.' && s.len < 2 { bad = true } }
+    if bad { return failure("argument " + flag + ": invalid float value: '" + raw + "'") }
+    t = commands.decimal(v.value)
+    if commands.ends(t, ".0") { t = commands.cut(t, 0, t.len - 2) }
+    return success(t)
+}
+
+fn choice(flag: string, raw: string, list: string) -> Result {
+    if commands.listed(list, raw) { return success(raw) }
+    return failure("argument " + flag + ": invalid choice: '" + raw + "' (choose from " + quoted(list) + ")")
+}
+
+// ---- Arguments ----
+
+fn takes(command: string, key: string) -> Takes {
+    if key == "control_dir" { return Takes.Words }
+    if key == "timeout" { return Takes.Real }
+    if (command == "state" && key == "cached") || (command == "camera" && key == "reset") { return Takes.Flag }
+    if (command == "frame" && (key == "play" || key == "pause")) || (command == "highlight" && key == "clear") { return Takes.Flag }
+    if command == "set" && key == "reset" { return Takes.Flag }
+    item = command == "open" || command == "compare" || command == "playlist-add"
+    if (item || command == "camera") && commands.listed("yaw elevation distance lift", key) { return Takes.Real }
+    if (item || command == "mode") && key == "split_pos" { return Takes.Real }
+    if item {
+        if key == "kind" { return Takes.Kind }
+        if key == "mode" { return Takes.Mode }
+        if key == "frame" { return Takes.Whole }
+        if commands.listed("target_b title subtitle label_a label_b caption workdir", key) { return Takes.Words }
+    }
+    if command == "playlist-set" && key == "title" { return Takes.Words }
+    if command == "playlist-add" && key == "json" { return Takes.Words }
+    if command == "caption" && commands.listed("caption subtitle toast", key) { return Takes.Words }
+    if command == "pin" && key == "note" { return Takes.Words }
+    if command == "highlight" && key == "draw_index" { return Takes.Whole }
+    if command == "highlight" && (key == "u" || key == "v") { return Takes.Real }
+    if command == "steer" && commands.listed("session file server message", key) { return Takes.Words }
+    return Takes.Nothing
+}
+
+// An option as JSON, kept under its name.
+fn keep(mut opts: dict, mut texts: stringVector, key: string, value: string) {
+    push(mut texts, value)
+    opts[key] = texts.len
+}
+
+fn given(opts: dict, key: string) -> bool {
+    return opts[key] > 0
+}
+
+// The words of an option, or "" without it.
+fn said(opts: dict, texts: stringVector, key: string) -> string {
+    k = opts[key]
+    if k == 0 { return "" }
+    raw = texts[k - 1]
+    if raw[0] != '"' { return raw }
+    r = jsonUnquote(raw)
+    return r.value
+}
+
+fn parse(args: stringVector, mut opts: dict, mut texts: stringVector, mut words: stringVector) -> Result<Parsed> {
+    p = Parsed("", false)
+    open = true
+    i = 0
+    while i < args.len {
+        a = args[i]
+        i = i + 1
+        if open && a == "--" {
+            open = false
+            continue
+        }
+        if !open || a.len < 2 || a[0] != '-' || negative(a) {
+            if p.command == "" {
+                p.command = choice("cmd", a, names)?
+            } else {
+                // The second word of `compare` and --target-b are one thing, and the last one counts.
+                if p.command == "compare" && words.len == 1 { keep(mut opts, mut texts, "target_b", jsonQuote(sent(a))) }
+                push(mut words, a)
+            }
+            continue
+        }
+        if a == "-h" || a == "--help" {
+            p.help = true
+            return success(p)
+        }
+        eq = commands.find(a, "=", 0)
+        name = commands.cut(a, 0, eq)
+        key = ""
+        if commands.starts(name, "--") && !contains(name, "_") { key = commands.replace(commands.after(name, 2), "-", "_") }
+        kind = takes(p.command, key)
+        if kind == Takes.Nothing { return failure("unrecognized arguments: " + a) }
+        if kind == Takes.Flag {
+            if eq < a.len { return failure("argument " + name + ": ignored explicit argument") }
+            if key == "play" && given(opts, "pause") { return failure("argument --play: not allowed with argument --pause") }
+            if key == "pause" && given(opts, "play") { return failure("argument --pause: not allowed with argument --play") }
+            keep(mut opts, mut texts, key, "true")
+            continue
+        }
+        raw = commands.after(a, eq + 1)
+        if eq == a.len {
+            if i >= args.len { return failure("argument " + name + ": expected one argument") }
+            raw = args[i]
+            if raw.len > 1 && raw[0] == '-' && !negative(raw) { return failure("argument " + name + ": expected one argument") }
+            i = i + 1
+        }
+        match kind {
+            Whole { raw = whole(name, raw)? }
+            Real { raw = real(name, raw)? }
+            Kind { raw = jsonQuote(choice(name, raw, "image compare glb video film binary")?) }
+            Mode { raw = jsonQuote(choice(name, raw, "single split side_by_side")?) }
+            Words {
+                if key == "target_b" { raw = sent(raw) }
+                // The checkout of a film, which is here and not where the viewer works.
+                if key == "workdir" && host.exists(raw) { raw = absolute(raw)? }
+                raw = jsonQuote(raw)
+            }
+            Nothing, Flag { }
+        }
+        keep(mut opts, mut texts, key, raw)
+    }
+    if p.command == "" { return failure("the following arguments are required: cmd") }
+    return success(p)
+}
+
+fn counted(command: string, words: stringVector, least: u64, most: u64, what: string) -> Result<bool> {
+    if words.len < least { return failure(command + ": the following arguments are required: " + what) }
+    if words.len > most { return failure("unrecognized arguments: " + words[most]) }
+    return success(true)
+}
+
+fn usage(command: string) -> string {
+    options = "  -h, --help                show this help message and exit\n  --control-dir DIR         folder of the viewer (default: $VELASHOT_VIEWER_DIR or\n                            .build/view/control in the checkout)\n  --timeout SECONDS         how long to wait for the answer (default: 15)\n"
+    if command != "" { return "usage: velashot viewer " + command + " [-h] [--control-dir DIR] [--timeout SECONDS] " + shape(command) + "\n\n" + about(command) + "\n\noptions:\n" + views(command) + options }
+    out = "usage: velashot viewer [-h] [--control-dir DIR] [--timeout SECONDS] COMMAND ...\n\nSteer the viewer that ./velashot view opened. It answers in JSON, with status 0 when it\ndid what you asked. `velashot view COMMAND` is the same.\n\ncommands:\n"
+    all = stringVector()
+    commands.words(names, mut all)
+    for x in all {
+        line = "  " + x + " " + shape(x)
+        if line.len > 37 { out = out + line + "\n" + commands.padRight("", 38) } else { out = out + commands.padRight(line, 38) }
+        out = out + about(x) + "\n"
+    }
+    return out + "\noptions:\n" + options
+}
+
+// The options of the commands that say what to show.
+fn views(command: string) -> string {
+    if !commands.listed("open compare playlist-add", command) { return "" }
+    return "  --title --subtitle --caption TEXT\n                            words of the entry\n  --label-a --label-b TEXT  names of two pictures\n  --kind image|compare|glb|video|film|binary\n                            when the ending of the file does not tell\n  --frame N                 the first frame to show\n  --yaw --elevation --distance --lift N\n                            where the camera starts\n  --mode single|split|side_by_side\n  --split-pos N             two pictures, and where they meet, 0 to 1\n  --workdir DIR             the checkout of a film\n"
+}
+
+fn shape(command: string) -> string {
+    if command == "state" { return "[--cached]" }
+    if command == "open" { return "TARGET" }
+    if command == "compare" { return "A B" }
+    if command == "playlist-set" { return "JSON|FILE [--title TEXT]" }
+    if command == "playlist-load" { return "FILE" }
+    if command == "playlist-add" { return "TARGET | --json ITEM" }
+    if command == "playlist-select" { return "INDEX" }
+    if command == "camera" { return "[--yaw N] [--elevation N] [--distance N] [--lift N] [--reset]" }
+    if command == "frame" { return "N [--play|--pause]" }
+    if command == "set" { return "NAME=VALUE ... [--reset]" }
+    if command == "mode" { return "single|split|side_by_side [--split-pos N]" }
+    if command == "blind" || command == "inspect" || command == "sidebar" { return "on|off" }
+    if command == "caption" { return "[TEXT] [--subtitle TEXT] [--toast TEXT]" }
+    if command == "pin" { return "U V [--note TEXT]" }
+    if command == "highlight" { return "[--u N --v N] [--clear]" }
+    if command == "screenshot" { return "FILE.png" }
+    if command == "steer" { return "--session ID [--file FILE] [--server URL] [--message TEXT]" }
+    return ""
+}
+
+fn about(command: string) -> string {
+    if command == "ping" { return "Is a viewer open?" }
+    if command == "state" { return "Everything it shows, or --cached for its last note" }
+    if command == "quit" { return "Close the window" }
+    if command == "open" { return "Show a film, picture, movie or 3D file" }
+    if command == "compare" { return "Show two pictures or movies beside each other" }
+    if command == "playlist-set" { return "Replace the list" }
+    if command == "playlist-load" { return "Replace the list with the one in a file" }
+    if command == "playlist-add" { return "Add to the list and stay where it is" }
+    if command == "playlist-select" { return "Show an entry of the list, counted from 0" }
+    if command == "playlist-clear" { return "Empty the list" }
+    if command == "camera" { return "Turn in degrees, distance as a factor" }
+    if command == "frame" { return "Jump to a frame, counted from 0" }
+    if command == "play" { return "Play" }
+    if command == "pause" { return "Stop playing" }
+    if command == "set" { return "Change parameters of the film, or --reset them" }
+    if command == "mode" { return "One picture, split, or both" }
+    if command == "blind" { return "Hide the names of two pictures" }
+    if command == "inspect" { return "The panel with parameters and what is selected" }
+    if command == "caption" { return "Words under the picture, or for a moment" }
+    if command == "pin" { return "Put a numbered pin, 0 to 1 across and down" }
+    if command == "highlight" { return "Select what is at a place, 0 to 1" }
+    if command == "annotations" { return "What is selected, and the pins and strokes" }
+    if command == "clear-annotations" { return "Remove pins, strokes and the selection" }
+    if command == "reload" { return "Build the film and load it again" }
+    if command == "sidebar" { return "The library on the left" }
+    if command == "screenshot" { return "Save a picture of the whole window" }
+    return "Send the exported review to an OpenCode session"
+}
+
+// ---- Messages ----
+
+fn put(mut parts: stringVector, opts: dict, texts: stringVector, key: string) {
+    k = opts[key]
+    if k > 0 { push(mut parts, "\"" + key + "\":" + texts[k - 1]) }
+}
+
+fn putItem(mut parts: stringVector, opts: dict, texts: stringVector, kindLast: bool) {
+    all = stringVector()
+    commands.words(fields, mut all)
+    for f in all { if !kindLast || f != "kind" { put(mut parts, opts, texts, f) } }
+    if kindLast { put(mut parts, opts, texts, "kind") }
+}
+
+fn done(code: u64) -> Result<Action> {
+    return success(Action("", "", code))
+}
+
+fn build(dir: string, command: string, mut opts: dict, mut texts: stringVector, words: stringVector, seconds: f64, mut out: stringVector) -> Result<Action> {
+    if command == "steer" {
+        counted(command, words, 0, 0, "")?
+        return done(steer(dir, opts, texts, seconds, mut out)?)
+    }
+    if command == "state" && given(opts, "cached") {
+        counted(command, words, 0, 0, "")?
+        path = workercontrol.slash(dir) + "/state.json"
+        if !isFile(path) { return done(problem(mut out, "state file not found: " + path, 1)) }
+        push(mut out, commands.trim(textOf(path)?) + "\n")
+        return done(0)
+    }
+    op = commands.replace(command, "-", "_")
+    if command == "compare" { op = "open" }
+    if command == "playlist-load" { op = "playlist_set" }
+    parts = stringVector()
+    push(mut parts, "\"op\":\"" + op + "\"")
+    if commands.listed("ping state quit play pause annotations reload clear-annotations playlist-clear", command) {
+        counted(command, words, 0, 0, "")?
+    } else if command == "open" {
+        counted(command, words, 1, 1, "target")?
+        keep(mut opts, mut texts, "target", jsonQuote(sent(words[0])))
+        putItem(mut parts, opts, texts, false)
+    } else if command == "compare" {
+        counted(command, words, 2, 2, "target, target_b")?
+        had = given(opts, "kind")
+        keep(mut opts, mut texts, "target", jsonQuote(sent(words[0])))
+        keep(mut opts, mut texts, "kind", "\"compare\"")
+        putItem(mut parts, opts, texts, !had)
+    } else if command == "playlist-set" || command == "playlist-load" {
+        what = "source"
+        if command == "playlist-load" { what = "file" }
+        counted(command, words, 1, 1, what)?
+        doc = document(words[0])?
+        if doc[0] == '[' {
+            push(mut parts, "\"items\":" + doc)
+            put(mut parts, opts, texts, "title")
+        } else if doc[0] == '{' {
+            title = commands.field(doc, 0, "title")
+            if given(opts, "title") { put(mut parts, opts, texts, "title") } else if title > 0 { push(mut parts, "\"title\":" + commands.raw(doc, title)) } else { push(mut parts, "\"title\":\"\"") }
+            items = commands.field(doc, 0, "items")
+            if items > 0 { push(mut parts, "\"items\":" + commands.raw(doc, items)) } else { push(mut parts, "\"items\":[]") }
+        } else { return done(problem(mut out, "playlist JSON must be an object or array", 2)) }
+    } else if command == "playlist-add" {
+        counted(command, words, 0, 1, "target")?
+        raw = said(opts, texts, "json")
+        if raw != "" { push(mut parts, "\"item\":" + document(raw)?) } else if words.len == 1 && words[0] != "" {
+            keep(mut opts, mut texts, "target", jsonQuote(sent(words[0])))
+            inner = stringVector()
+            putItem(mut inner, opts, texts, false)
+            push(mut parts, "\"item\":{" + joinText(inner, ",") + "}")
+        } else { return done(problem(mut out, "playlist-add requires target or --json", 2)) }
+    } else if command == "playlist-select" {
+        counted(command, words, 1, 1, "index")?
+        push(mut parts, "\"index\":" + whole("index", words[0])?)
+    } else if command == "camera" {
+        counted(command, words, 0, 0, "")?
+        put(mut parts, opts, texts, "yaw")
+        put(mut parts, opts, texts, "elevation")
+        put(mut parts, opts, texts, "distance")
+        put(mut parts, opts, texts, "lift")
+        put(mut parts, opts, texts, "reset")
+    } else if command == "frame" {
+        counted(command, words, 1, 1, "frame")?
+        push(mut parts, "\"frame\":" + whole("frame", words[0])?)
+        if given(opts, "play") { push(mut parts, "\"play\":true") }
+        if given(opts, "pause") { push(mut parts, "\"play\":false") }
+    } else if command == "set" {
+        if words.len == 0 && !given(opts, "reset") { return failure("set: the following arguments are required: NAME=VALUE") }
+        for w in words { if commands.find(w, "=", 0) == 0 || !contains(w, "=") { return failure("argument " + w + ": expected NAME=VALUE") } }
+        put(mut parts, opts, texts, "reset")
+        push(mut parts, "\"values\":" + commands.quoted(words))
+    } else if command == "mode" {
+        counted(command, words, 1, 1, "mode")?
+        push(mut parts, "\"mode\":" + jsonQuote(choice("mode", words[0], "single split side_by_side")?))
+        put(mut parts, opts, texts, "split_pos")
+    } else if commands.listed("blind inspect sidebar", command) {
+        field = "enabled"
+        if command == "sidebar" { field = "open" }
+        counted(command, words, 1, 1, field)?
+        yes = answer(words[0])
+        if yes == 2 { return failure("argument " + field + ": expected boolean/on/off value, got '" + words[0] + "'") }
+        push(mut parts, "\"" + field + "\":" + commands.yes(yes == 1))
+    } else if command == "caption" {
+        counted(command, words, 0, 1, "positional")?
+        if given(opts, "caption") { put(mut parts, opts, texts, "caption") } else if words.len == 1 { push(mut parts, "\"caption\":" + jsonQuote(words[0])) }
+        put(mut parts, opts, texts, "subtitle")
+        put(mut parts, opts, texts, "toast")
+    } else if command == "pin" {
+        counted(command, words, 2, 2, "u, v")?
+        push(mut parts, "\"u\":" + real("u", words[0])?)
+        push(mut parts, "\"v\":" + real("v", words[1])?)
+        if said(opts, texts, "note") != "" { put(mut parts, opts, texts, "note") }
+    } else if command == "highlight" {
+        counted(command, words, 0, 0, "")?
+        put(mut parts, opts, texts, "clear")
+        put(mut parts, opts, texts, "draw_index")
+        if given(opts, "u") && given(opts, "v") {
+            put(mut parts, opts, texts, "u")
+            put(mut parts, opts, texts, "v")
+        }
+    } else if command == "screenshot" {
+        counted(command, words, 1, 1, "path")?
+        push(mut parts, "\"path\":" + jsonQuote(absolute(words[0])?))
+    }
+    return success(Action(op, "{" + joinText(parts, ",") + "}", 0))
+}
+
+// Give a message to the viewer and wait for its answer, which is JSON with "ok".
+fn send(dir: string, op: string, payload: string, seconds: f64) -> Result {
+    base = workercontrol.prepare(dir)?
+    // Messages are taken in the order of their names, so the time comes first.
+    stamp = text(net.now() * 1000 + host.now() / 1000 % 1000)
+    while stamp.len < 20 { stamp = "0" + stamp }
+    id = stamp + "_" + text(host.process())
+    path = base + "/cmd/" + id + ".json"
+    data = commands.letters(payload)
+    commands.publish(path, data)?
+    began = host.now()
+    limit = 0
+    if seconds > 0.0 { limit = u64(commands.even(num9(seconds) * 1.0e9)) }
+    back = base + "/reply/" + id + ".json"
+    while host.now() - began < limit {
+        if host.exists(back) { return received(back) }
+        host.run("/bin/sleep\n0.01")
+    }
+    host.hostRemove(path)
+    return success(workercontrol.no("timed out after " + commands.fixed(seconds, 1) + "s waiting for viewer reply (op=" + op + ")"))
+}
+
+// No longer than 30 years.
+fn num9(x: f64) -> f64 {
+    if x > 1.0e9 { return 1.0e9 }
+    return x
+}
+
+fn received(path: string) -> Result {
+    r = textOf(path)
+    host.hostRemove(path)
+    if !r.ok { return r }
+    doc = commands.trim(r.value)
+    good = json.parse(doc)
+    if !good.ok { return failure("invalid JSON in reply: " + good.error) }
+    if doc[0] != '{' { return success(workercontrol.no("malformed reply")) }
+    return success(doc)
+}
+
+// ---- Reviews ----
+
+// JSON with two spaces a level. Numbers and words stay as they are.
+fn pretty(doc: string, k: u64, depth: u64) -> string {
+    at = commands.skipSpace(doc, k)
+    c = doc[at]
+    if c != '{' && c != '[' { return commands.raw(doc, at) }
+    close = '}'
+    if c == '[' { close = ']' }
+    pad = "\n" + commands.padRight("", depth * 2 + 2)
+    out = commands.cut(doc, at, at + 1)
+    i = commands.skipSpace(doc, at + 1)
+    if doc[i] == close { return out + commands.cut(doc, i, i + 1) }
+    while doc[i] != close {
+        out = out + pad
+        if c == '{' {
+            out = out + commands.raw(doc, i) + ": "
+            i = commands.skipSpace(doc, commands.skipSpace(doc, json.next(doc, i)) + 1)
+        }
+        out = out + pretty(doc, i, depth + 1)
+        i = commands.skipSpace(doc, json.next(doc, i))
+        if doc[i] == ',' {
+            out = out + ","
+            i = commands.skipSpace(doc, i + 1)
+        }
+    }
+    return out + "\n" + commands.padRight("", depth * 2) + commands.cut(doc, i, i + 1)
+}
+
+// What goes to the session: a heading, your message, the text beside the review and the
+// review itself.
+fn letter(path: string, review: string, message: string, beside: string) -> string {
+    parts = stringVector()
+    push(mut parts, "From velashot viewer annotation review:")
+    if message != "" { push(mut parts, commands.trim(message)) }
+    if beside != "" { push(mut parts, commands.trim(beside)) }
+    push(mut parts, "Annotation JSON (" + path + "):\n```json\n" + pretty(review, 0, 0) + "\n```")
+    return spaced("{\"text\":" + jsonQuote(joinText(parts, "\n\n")) + ",\"delivery\":\"steer\"}")
+}
+
+fn steer(dir: string, opts: dict, texts: stringVector, seconds: f64, mut out: stringVector) -> Result<u64> {
+    session = said(opts, texts, "session")
+    if session == "" { return success(problem(mut out, "steer requires --session <id>", 2)) }
+    path = said(opts, texts, "file")
+    if path == "" { path = workercontrol.slash(dir) + "/annotations/latest.json" }
+    if !isFile(path) { return success(problem(mut out, "annotation file not found: " + path, 1)) }
+    review = textOf(path)?
+    good = json.parse(review)
+    if !good.ok { return success(problem(mut out, "invalid JSON in " + path + ": " + good.error, 1)) }
+    beside = ""
+    if isFile(textBeside(path)) { beside = textOf(textBeside(path))? }
+    body = letter(path, review, said(opts, texts, "message"), beside)
+    if !(seconds > 0.0) { return success(problem(mut out, "timed out", 1)) }
+    to = server
+    if given(opts, "server") { to = said(opts, texts, "server") }
+    while commands.ends(to, "/") { to = commands.cut(to, 0, to.len - 1) }
+    if contains(to + session, "\n") { return failure("--server and --session must be one line") }
+    most = seconds
+    if most < 0.001 { most = 0.001 }
+    // curl reads the letter from a file in the folder that only the user can read. It does
+    // not follow a redirection, because the letter would not go along.
+    base = workercontrol.prepare(dir)?
+    mail = base + "/steer-" + text(host.process()) + ".json"
+    data = commands.letters(body)
+    commands.publish(mail, data)?
+    got = host.ask("curl\n-q\n-g\n-sS\n-H\nContent-Type: application/json\n--data-binary\n@" + mail + "\n--max-time\n" + commands.fixed(most, 3) + "\n-w\n\\n%{http_code}\n--\n" + to + "/api/session/" + session + "/prompt")
+    host.hostRemove(mail)
+    if !got.ok { return success(problem(mut out, commands.trim(got.error), 1)) }
+    all = got.value
+    split = commands.findLast(all, "\n")
+    if split > all.len { split = 0 }
+    code = 0
+    n = commands.whole(commands.trim(commands.after(all, split)))
+    if n.ok { code = n.value }
+    answered = commands.cut(all, 0, split)
+    if code >= 200 && code < 300 {
+        emit(mut out, workercontrol.yes("\"status\":" + text(code) + ",\"session\":" + jsonQuote(session) + ",\"response\":" + jsonQuote(answered)))
+        return success(0)
+    }
+    if answered == "" { answered = "HTTP Error " + text(code) }
+    emit(mut out, "{\"ok\":false,\"status\":" + text(code) + ",\"error\":" + jsonQuote(answered) + "}")
+    return success(1)
+}
+
+// ---- The command ----
+
+// `root` is the checkout, whose viewer is meant without --control-dir.
+fn run(root: string, args: stringVector, mut out: stringVector, mut err: stringVector) -> u64 {
+    opts = dict()
+    texts = stringVector()
+    words = stringVector()
+    p = parse(args, mut opts, mut texts, mut words)
+    if !p.ok {
+        push(mut err, "velashot viewer: error: " + p.error + "\n")
+        return 2
+    }
+    asked = p.value
+    if asked.help {
+        push(mut out, usage(asked.command))
+        return 0
+    }
+    dir = said(opts, texts, "control_dir")
+    if dir == "" { dir = host.setting("VELASHOT_VIEWER_DIR") }
+    if dir == "" { dir = workercontrol.usual(root) }
+    seconds = wait
+    if given(opts, "timeout") {
+        n = commands.number(said(opts, texts, "timeout"))
+        seconds = n.value
+    }
+    a = build(dir, asked.command, mut opts, mut texts, words, seconds, mut out)
+    if !a.ok {
+        if commands.starts(a.error, aside) {
+            push(mut err, "velashot viewer: " + commands.after(a.error, aside.len) + "\n")
+            return 1
+        }
+        push(mut err, "velashot viewer: error: " + a.error + "\n")
+        return 2
+    }
+    action = a.value
+    if action.payload == "" { return action.code }
+    r = send(dir, action.op, action.payload, seconds)
+    if !r.ok {
+        push(mut err, "velashot viewer: " + commands.replace(r.error, aside, "") + "\n")
+        return 1
+    }
+    emit(mut out, r.value)
+    if commands.isTrue(r.value, 0, "ok") { return 0 }
+    if contains(r.value, "\"error\":\"timed out after") { push(mut err, "velashot viewer: is a viewer open? Start one with ./velashot view\n") }
+    return 1
+}

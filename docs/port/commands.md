@@ -12,8 +12,9 @@ The command-line tools, the worker that keeps a film open, tracking from a movie
 | host/commands/run_film.blood | done | By `packages/film` |
 | host/worker/viewer_worker.blood | partial | `worker`, for films with `--view-worker`. A frame in work cannot be interrupted, and the light builds up inside one render |
 | host/worker/viewer_child, viewer_child_proto, viewer_child_tests .blood | done | `workerchild` |
-| host/worker/viewer_ipc.blood | done | `workercontrol` |
-| host/worker/viewer_interrupt.blood | partial | `workercontrol`. Only the check for a waiting command |
+| host/worker/viewer_ipc.blood, host/viewer/viewer_app_input.blood (`viewer_handle_cmd`) | done | `workercontrol` carries the messages and `workersteer` obeys them, see Differences |
+| tools/viewer, viewer_tests .blood, scripts/view | done | `commandsviewer`: `velashot viewer COMMAND`, or `velashot view COMMAND` |
+| host/worker/viewer_interrupt.blood | partial | `workercontrol`. A waiting command ends the wait for a better picture. It does not stop a picture in work |
 | host/tracking/track_cli, track_cli_tests, track_mask .blood | done | `commandstrack`, `velashot track` |
 | host/tracking/track_pin, track_pin_json, track_clone .blood | done | `commandspin` |
 | host/tracking/track_decode.blood | done | Replaced by `videoin`, see Differences |
@@ -30,13 +31,13 @@ The command-line tools, the worker that keeps a film open, tracking from a movie
 | cli/qa.blood | done | `tools/qa.vel` on `packages/qa` |
 | cli/measure, sheet, probe .blood | done | `tools/measure.vel`, `tools/sheet.vel`, `tools/probe.vel` on `measurecli`, `measuresheetcli`, `measureprobecli` |
 | cli/bloodshot, bloodshot_tests .blood | done | Replaced by the launcher `velashot` and `tools/run.sh` |
-| scripts/lib/render.sh, the short film commands | done | `tools/film.sh`: `velashot list`, `params`, `inspect`, `frame`, `strip`, `beats`, `verify`, `scout`, `proof`. `render --timeout` is missing |
+| scripts/lib/render.sh, the short film commands | done | `tools/film.sh`: `velashot list`, `params`, `inspect`, `frame`, `strip`, `beats`, `verify`, `scout`, `proof`, and `render --timeout` in the launcher |
 | cli/bloodshot_install, bloodshot_release .blood | not started | They install and publish Bloodshot's own binaries, over the network |
 | cli/performance.blood | done | `tools/performance.vel` |
 | cli/sky_meter.blood | done | `commandssky`, `velashot daylight` |
 | cli/viewer.blood | done | `velashot view`, by `packages/viewer` |
 | cli/project, project_render .blood | done | `tools/project.vel` on `projectcli`, which lists what it does not do yet |
-| cli/picture_host.blood | not started | Its two path traced scenes for the picture check |
+| cli/picture_host.blood | done | `picturesolids`, by its own agent. See docs/port/finish.md, "The two path traced pictures" |
 | cli/liquid_benchmark.blood | not started | Times liquids on Metal, which the port does not have |
 | cli/trace_benchmark.blood | done | `tools/trace_benchmark.vel` on `measurebench` |
 | tools/catalog, catalog_scan, catalog_recipes, catalog_tests .blood | done | `commandscatalog`, `velashot catalog` |
@@ -47,8 +48,11 @@ The command-line tools, the worker that keeps a film open, tracking from a movie
 | tools/rolls, rolls_media, rolls_tests .blood | done | `commandsrolls`, `velashot rolls` |
 | tools/score_sync.blood | done | `commandsscore`, `velashot score_sync` |
 | tools/state_diff, state_diff_cli, state_diff_tests .blood | done | `commandsstate`, `velashot state_diff` |
-| tools/proof_slice, proof_slice_io, proof_slice_tests .blood | done | `commandsproof`, `velashot proof_slice`. With `--trace`, the counts of meshes, corners and triangles are 0, see Requests |
-| tools/picture_check.blood | partial | `commandspictures`, `velashot pictures`. All 13 pictures are approved. `text-scaled` differs from Bloodshot's on purpose, see Differences. The two path traced scenes are missing |
+| tools/proof_slice, proof_slice_io, proof_slice_tests .blood | done | `commandsproof`, `velashot proof_slice`. `--trace` tells the times and the counts that a film prints with `--stills --json` |
+| tools/picture_check.blood | done | `commandspictures`, `velashot pictures`. All 15 pictures are approved, the two path traced scenes included. `text-scaled` differs from Bloodshot's on purpose, see Differences |
+| tools/frames .blood | done | `commandsframes`, `velashot frames` |
+| tools/shot, shot_tests .blood | done | `commandsshot`, `velashot shot` |
+| scripts/performance/benchmarks | done | `tests/performance`, with the numbers of Bloodshot's README as a test |
 | tools/lexicon, lexicon_tests .blood | not started | Rules about Blood's own syntax (`pub`, `priv`, semicolons, test blocks) and Bloodshot's folders. Vela has none of them |
 
 `tools/image.vel` runs `measureimage`, `tools/golden.vel` runs `capturegolden`, and `tools/pick.vel` is the second half of `velashot run FILM --pick`.
@@ -68,6 +72,8 @@ The command-line tools, the worker that keeps a film open, tracking from a movie
 - `commandslayout.json(list, about, names, times, lens) -> string` and `commandslayout.table(list, about, lens) -> string`
 - `commandsperformance.run(root, args, mut out, mut err) -> u64`, `commandsmocap.capture(doc, asked, path) -> Result`, `commandscarry.library(...)`, `commandsgodot.check(...)`
 - `commandsstate.compare(mut d, before, after, limit, oldKnobs, newKnobs) -> string`, `commandspictures.judge(approved, drawn, proof, approve) -> Result<Verdict>`, `commandssky.meter(path) -> Result`
+- `commandsviewer.run(root, args, mut out, mut err) -> u64` sends a message, and `workersteer.obey(...) -> string` answers it in the viewer
+- `commandsframes.run(root, args, mut out, mut err) -> u64`, `commandsshot.cue`, `commandsshot.spring`, `commandsshot.lens`, `commandsshot.roll`
 - `commandstake`: motion files, and new files that never replace an old one
 - `commandssheet`: pages of tiles with labels, and pictures at another size
 - `commandsmedia`: ffmpeg, ffprobe and folders for work in progress
@@ -95,11 +101,17 @@ A tool is a function `run(args, mut out, mut err) -> u64` that gives the exit st
 - Pictures: projects come from `tests/projects`. The approved pictures are in `tests/pictures` and were drawn here, because this port smooths edges in another way than Metal. Each one was compared with Bloodshot's by eye and by numbers first. `text-scaled` differs: Bloodshot's picture cuts the large word at x 341, which is where the frame ends for a layer that is not moved first. Its current source moves such a layer inside the frame before scaling it (`project_rest_shift`), and so does this port. The word is no longer cut on the right. The tail of its last letter still is, because a layer is as high as the frame. Everything left of x 341 differs only at edges, by at most 42 of 255.
 - Daylight: numbers are doubles, so they have more digits.
 - Session and worker: `packages/film` has the loops, because a callback cannot hold the film's `draw`. It uses the functions of `commandssession` and `worker` for every request and answer. Their own `serve` is for programs that are no films, such as the tests.
+- Viewer: `velashot view` listens in `.build/view/control` below the checkout, or in `--control-dir` or `$VELASHOT_VIEWER_DIR`. Only the user may read the folder, and a folder that others can read is refused. One viewer listens in a folder. A second one says so and runs without it.
+- Viewer commands: `set NAME=VALUE` and `set --reset` are new. `set` takes parameters of every kind with the values and messages of a film's `--set`, and changes all of them or none. `highlight` takes a place and no `--draw-index`, because parts have no numbers here. `screenshot` waits up to ten seconds for the final picture and tells with `settled` whether it was. `mode split` without a second picture is an error. The state also has `parameters` (a list of `name` and `value`, where times, colors, texts and choices are text), `settled`, `fps`, `playlist_title` and `library_len`, and has no `help_open`, `part_count`, `window_w`, `window_h` nor the times inside a render. Its `selected_part` has the fields of a review file.
+- Viewer start: `velashot view` takes names and files in place of `--open`, and `--compare FILE` follows the file it belongs to. The window has one size, and `--size` is that of the pictures.
+- Viewer library: the entries of a script and the films of the project are one list, entries first. `playlist-select` takes any row of it. `camera` moves the camera of a film without a 3D scene without a visible effect.
+- Frames: any movie that macOS plays, with a changing rate too, where upstream reads H.264 only. More than two channels of sound become two. The whole sound is held in memory, so `--no-audio` helps with a long movie. Colors at hard edges differ from ffmpeg's by 1.9 codes on average.
+- Shot: numbers above a billion, rates of sound above a million and springs above a million seconds are refused, because the sums would not fit.
 - Session: control characters in JSON are written as `\u000a`.
 
 ## Requests
 
-- `packages/gpu`: the part count and the transmission of a material without a pick, and the counts of a scene for `--stills --json`.
+- `packages/gpu`: the part count and the transmission of a material without a pick.
 
 ## Language gaps
 

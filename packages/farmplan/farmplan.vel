@@ -1,0 +1,622 @@
+// The plan of a farm run: which worker gets which frames, and the exact commands.
+//
+//   conf     the settings, one string for each constant below. Lists and environments are
+//            strings from farmtext.packed, and "" is a missing value.
+//   fleet    the Macs, see packages/farmfleet
+//   assets   name on the worker and file here, see packages/farmassets
+//   frames   the frames that are still to do. A still, a crop and a pick have the frame 0.
+//   batches  STEP words for each: the first and last place in `frames`, and the worker it
+//            belongs to, or SHARED for the common queue. Its number is its place.
+import commands
+import encode
+import farmassets
+import farmcheck
+import farmfleet
+import farmspec
+import farmtext
+import host
+import projectdoc
+import projectdocnum
+import projectdocpath
+
+const RUN = 0
+const BINARY = 1
+const SHA = 2
+const JOB = 3
+const CPUS = 4
+const SYSTEM = 5
+const SCHEDULE = 6
+const BATCH = 7
+const ENV = 8
+const EXTRA = 9
+const OUT = 10
+const REMOTE = 11
+const MUX = 12
+const FPS = 13
+const CRF = 14
+const AUDIO = 15
+const MODE = 16
+const SPEC = 17
+const NAME = 18
+const FORMAT = 19
+const PREFIX = 20
+const STORE = 21
+const CACHE = 22
+const CACHE_GB = 23
+const KEY = 24
+const CONNECT = 25
+const STRICT = 26
+const TIMEOUT = 27
+const STAGE = 28
+const DISK = 29
+const HOME = 30
+const TEMP = 31
+const CONTROL = 32
+const KEEP = 33
+const RETRIES = 34
+const PREFLIGHT = 35
+const RESUME = 36
+const CHECKOUT = 37
+const FIELDS = 38
+
+const STEP = 3
+const SHARED = 1000000
+
+fn usual(mut conf: stringVector) {
+    clear(mut conf)
+    for i in 0..FIELDS { push(mut conf, "") }
+    conf[SCHEDULE] = "weighted"
+    conf[BATCH] = "0"
+    conf[CRF] = "17"
+    conf[MODE] = "stills"
+    conf[FORMAT] = "png"
+    conf[STORE] = "yes"
+    conf[CACHE] = "~/.cache/velashot/cas"
+    conf[CACHE_GB] = "40"
+    conf[CONNECT] = "10"
+    conf[STRICT] = "accept-new"
+    conf[TIMEOUT] = "3600"
+    conf[STAGE] = "600"
+    conf[DISK] = "5.0"
+    conf[RETRIES] = "1"
+    conf[PREFLIGHT] = "yes"
+}
+
+fn whole(conf: stringVector, k: u64) -> u64 {
+    n = commands.whole(conf[k])
+    return n.value
+}
+
+fn hasPng(format: string) -> bool {
+    return format != "exr"
+}
+
+fn hasExr(format: string) -> bool {
+    return format != "png"
+}
+
+// ---- tools/farm/plan.blood: shares ----
+
+// A sum that does not lose small weights beside large ones.
+fn total(xs: f64[]) -> f64 {
+    sum = 0.0
+    lost = 0.0
+    for x in xs {
+        t = sum + x
+        a = sum
+        b = x
+        if a < 0.0 { a = 0.0 - a }
+        if b < 0.0 { b = 0.0 - b }
+        if a >= b { lost = lost + ((sum - t) + x) } else { lost = lost + ((x - t) + sum) }
+        sum = t
+    }
+    return sum + lost
+}
+
+// How many of `n` frames each worker gets. Whole numbers first, then the largest rests, and
+// of equal rests the larger weight and then the earlier worker.
+fn shares(n: u64, weights: f64[], mut counts: vector) -> Result<bool> {
+    clear(mut counts)
+    if weights.len == 0 { return failure(farmtext.wrong("weights must be non-empty")) }
+    for w in weights {
+        if !projectdocnum.finite(w) || !(w > 0.0) { return failure(farmtext.wrong("all weights must be finite and > 0 (got " + projectdocnum.write(w) + ")")) }
+    }
+    all = total(weights)
+    rests = floats(weights.len)
+    sum = 0
+    for i in 0..weights.len {
+        quota = f64(n) * weights[i] / all
+        // An infinite sum of weights leaves nothing to share by.
+        if !projectdocnum.finite(quota) || !projectdocnum.finite(all) { return failure(farmtext.wrong("the weights are too large")) }
+        c = u64(quota)
+        push(mut counts, c)
+        rests[i] = quota - f64(c)
+        sum = sum + c
+    }
+    taken = array(weights.len)
+    while sum < n {
+        best = weights.len
+        for i in 0..weights.len {
+            if taken[i] == 0 {
+                if best == weights.len { best = i } else if rests[i] > rests[best] || (rests[i] == rests[best] && weights[i] > weights[best]) { best = i }
+            }
+        }
+        taken[best] = 1
+        counts[best] = counts[best] + 1
+        sum = sum + 1
+    }
+    for i in 0..taken.len { taken[i] = 0 }
+    while sum > n {
+        best = weights.len
+        for i in 0..weights.len {
+            if taken[i] == 0 {
+                if best == weights.len { best = i } else if rests[i] < rests[best] || (rests[i] == rests[best] && weights[i] <= weights[best]) { best = i }
+            }
+        }
+        taken[best] = 1
+        if counts[best] > 0 {
+            counts[best] = counts[best] - 1
+            sum = sum - 1
+        }
+    }
+    return success(true)
+}
+
+// The names of the frames of a batch are one argument, and the system allows a megabyte.
+const MOST_IN_BATCH = 50000
+
+// Frames `from` to `to` in batches of `size`, or in one with size 0.
+fn cutInto(from: u64, to: u64, size: u64, home: u64, mut batches: vector) {
+    at = from
+    most = size
+    if most == 0 || most > MOST_IN_BATCH { most = MOST_IN_BATCH }
+    while at < to {
+        end = to
+        if most < to - at { end = at + most }
+        push(mut batches, at)
+        push(mut batches, end)
+        push(mut batches, home)
+        at = end
+    }
+}
+
+// ---- what a batch leaves ----
+
+// The name on the worker, the place here and the kind of every file that a batch makes.
+fn outputs(conf: stringVector, frames: vector, from: u64, to: u64, mut out: stringVector) {
+    clear(mut out)
+    if conf[MODE] != "stills" {
+        kind = "png"
+        if commands.ends(conf[NAME], ".exr") { kind = "exr" }
+        if conf[MODE] == "pick" { kind = "raw" }
+        push(mut out, conf[NAME])
+        push(mut out, projectdocpath.joined(conf[OUT], conf[NAME]))
+        push(mut out, kind)
+        return
+    }
+    for i in from..to {
+        for k in 0..2 {
+            ending = "png"
+            wanted = hasPng(conf[FORMAT])
+            if k == 1 {
+                ending = "exr"
+                wanted = hasExr(conf[FORMAT])
+            }
+            if wanted {
+                push(mut out, farmspec.stillName(frames[i], ending))
+                push(mut out, projectdocpath.joined(conf[OUT], farmspec.frameName(frames[i], ending)))
+                push(mut out, ending)
+            }
+        }
+    }
+}
+
+fn kindOf(name: string) -> farmcheck.Kind {
+    if name == "exr" { return farmcheck.Kind.Exr }
+    if name == "raw" { return farmcheck.Kind.Raw }
+    return farmcheck.Kind.Png
+}
+
+// Split the frames into those that are there already, whole and made by the same job, and
+// those to do.
+fn resume(conf: stringVector, asked: vector, mut frames: vector, mut skipped: vector) {
+    clear(mut frames)
+    clear(mut skipped)
+    names = stringVector()
+    for i in 0..asked.len {
+        good = conf[RESUME] != ""
+        if good { outputs(conf, asked, i, i + 1, mut names) }
+        k = 0
+        while good && k < names.len {
+            good = farmcheck.hasJob(names[k + 1], conf[JOB]) && farmcheck.wholeFile(names[k + 1], kindOf(names[k + 2]))
+            k = k + 3
+        }
+        if good { push(mut skipped, asked[i]) } else { push(mut frames, asked[i]) }
+    }
+}
+
+// Fill in the checksum of the film, its fingerprint and its processors, and cut the frames
+// into batches.
+fn make(mut conf: stringVector, fleet: stringVector, asked: vector, mut frames: vector, mut skipped: vector, mut batches: vector) -> Result<bool> {
+    clear(mut batches)
+    if conf[SCHEDULE] != "weighted" && conf[SCHEDULE] != "queue" { return failure(farmtext.wrong("unsupported --schedule '" + conf[SCHEDULE] + "'")) }
+    size = whole(conf, BATCH)
+    if conf[SCHEDULE] == "queue" && size == 0 { return failure(farmtext.wrong("--schedule queue requires --batch-size N (N >= 1)")) }
+    sum = host.hashFile(conf[BINARY])
+    if !sum.ok { return failure(conf[BINARY] + ": cannot read it") }
+    conf[SHA] = sum.value
+    extra = stringVector()
+    farmtext.words(conf[EXTRA], mut extra)
+    conf[JOB] = farmcheck.fingerprint(sum.value, conf[MODE], conf[SPEC], conf[NAME], conf[FORMAT], extra)
+    cpus = stringVector()
+    farmassets.processors(conf[BINARY], mut cpus)
+    conf[CPUS] = farmtext.packed(cpus)
+    conf[SYSTEM] = farmassets.leastSystem(conf[BINARY])
+    resume(conf, asked, mut frames, mut skipped)
+    if conf[SCHEDULE] == "queue" {
+        cutInto(0, frames.len, size, SHARED, mut batches)
+        return success(true)
+    }
+    weights = floats(farmfleet.count(fleet))
+    for i in 0..weights.len { weights[i] = farmfleet.weight(fleet, i) }
+    counts = vector()
+    shares(frames.len, weights, mut counts)?
+    at = 0
+    for i in 0..counts.len {
+        cutInto(at, at + counts[i], size, i, mut batches)
+        at = at + counts[i]
+    }
+    return success(true)
+}
+
+// ---- what a worker says about itself ----
+
+struct Report {
+    system: string
+    cpu: string
+    version: string
+    free: f64
+    letters: string
+}
+
+// The answer to the questions before the first frame, checked: system, processor, version
+// and free KB, and the checksum of the fonts of macOS when there is a fifth line.
+fn readReport(said: string, least: f64, cpus: string, needs: string, place: string) -> Result<Report> {
+    lines = stringVector()
+    commands.lines(said, mut lines)
+    if lines.len < 4 { return failure("unexpected " + place + " preflight output: '" + said + "'") }
+    system = commands.trim(lines[0])
+    cpu = commands.trim(lines[1])
+    version = commands.trim(lines[2])
+    if system != "Darwin" { return failure(place + " worker is not macOS (uname -s='" + system + "')") }
+    if version == "" { return failure(place + " worker returned empty sw_vers -productVersion") }
+    if cpu != "arm64" { return failure(place + " worker architecture must be arm64 (got '" + cpu + "')") }
+    list = stringVector()
+    farmtext.words(cpus, mut list)
+    if list.len > 0 && !farmtext.has(list, cpu) { return failure("binary arch mismatch: worker is '" + cpu + "', binary supports [" + joinText(list, ", ") + "]") }
+    if needs != "" && !farmassets.atLeast(version, needs) { return failure("the film needs macOS " + needs + " or later, and the worker has " + version) }
+    kb = commands.whole(commands.trim(lines[3]))
+    if !kb.ok { return failure("could not parse " + place + " free disk space: '" + commands.trim(lines[3]) + "'") }
+    free = f64(kb.value) / 1048576.0
+    if free < least { return failure("insufficient " + place + " disk space: " + commands.fixed(free, 2) + " GiB free < " + commands.fixed(least, 2) + " GiB") }
+    fonts = ""
+    if lines.len > 4 { fonts = commands.trim(lines[4]) }
+    return success(Report(system, cpu, version, farmtext.rounded(free, 2), fonts))
+}
+
+// ---- tools/farm/plan_cmd.blood ----
+
+fn remoteRoot(conf: stringVector, fleet: stringVector, i: u64) -> string {
+    own = farmfleet.field(fleet, i, farmfleet.ROOT)
+    if own != "" { return own }
+    return conf[REMOTE]
+}
+
+// A socket for one shared connection to an account. Its name is short, because the system
+// allows about a hundred letters.
+fn controlPath(folder: string, fleet: stringVector, i: u64) -> string {
+    b = commands.letters(farmfleet.target(fleet, i))
+    return folder + "/" + commands.cut(host.sha256(b), 0, 12)
+}
+
+fn option(mut out: stringVector, words: string) {
+    push(mut out, "-o")
+    push(mut out, words)
+}
+
+// ssh and all its arguments up to the name of the Mac. Nothing after "--" is an option.
+fn sshWords(conf: stringVector, fleet: stringVector, i: u64, mut out: stringVector) {
+    clear(mut out)
+    push(mut out, "ssh")
+    option(mut out, "BatchMode=yes")
+    option(mut out, "ConnectTimeout=" + conf[CONNECT])
+    option(mut out, "StrictHostKeyChecking=" + conf[STRICT])
+    option(mut out, "ServerAliveInterval=15")
+    option(mut out, "ServerAliveCountMax=4")
+    option(mut out, "LogLevel=ERROR")
+    push(mut out, "-p")
+    push(mut out, farmfleet.field(fleet, i, farmfleet.PORT))
+    if conf[CONTROL] != "" {
+        option(mut out, "ControlMaster=auto")
+        option(mut out, "ControlPersist=60s")
+        option(mut out, "ControlPath=" + controlPath(conf[CONTROL], fleet, i))
+    }
+    if conf[STRICT] == "no" { option(mut out, "UserKnownHostsFile=/dev/null") }
+    key = farmfleet.field(fleet, i, farmfleet.KEY)
+    if key == "" { key = conf[KEY] }
+    if key != "" {
+        push(mut out, "-i")
+        push(mut out, farmspec.atHome(key, conf[HOME]))
+        option(mut out, "IdentitiesOnly=yes")
+    }
+    push(mut out, "--")
+    push(mut out, farmfleet.destination(fleet, i))
+}
+
+// The arguments of the film for frames `from` to `to`. --pick of the farm may name the time
+// after "@", which a film takes as --at.
+fn filmWords(conf: stringVector, program: string, folder: string, frames: vector, from: u64, to: u64, mut out: stringVector) {
+    clear(mut out)
+    extra = stringVector()
+    farmtext.words(conf[EXTRA], mut extra)
+    // --still of a film always writes a PNG. A linear one comes from --stills, which names it
+    // after the frame, so it gets its name of the farm from a shell around the film.
+    linear = conf[MODE] == "still" && commands.ends(conf[NAME], ".exr")
+    if linear {
+        push(mut out, "/bin/sh")
+        push(mut out, "-c")
+        push(mut out, "\"$@\" && mv -f -- " + farmtext.quote(folder) + "/f*.exr " + farmtext.quote(folder + "/" + conf[NAME]))
+        push(mut out, "sh")
+        if !farmtext.has(extra, "--negative") { push(mut extra, "--negative") }
+    }
+    push(mut out, program)
+    if conf[MODE] == "stills" {
+        times = stringVector()
+        for i in from..to { push(mut times, "f" + text(frames[i])) }
+        push(mut out, "--stills")
+        push(mut out, folder)
+        push(mut out, "--at")
+        push(mut out, joinText(times, ","))
+    } else if conf[MODE] == "still" {
+        if linear {
+            push(mut out, "--stills")
+            push(mut out, folder)
+        } else {
+            push(mut out, "--still")
+            push(mut out, folder + "/" + conf[NAME])
+        }
+        push(mut out, "--at")
+        push(mut out, conf[SPEC])
+    } else if conf[MODE] == "crop" {
+        push(mut out, "--crop")
+        push(mut out, conf[SPEC])
+        push(mut out, "--out")
+        push(mut out, folder + "/" + conf[NAME])
+    } else { pickWords(conf[SPEC], mut out) }
+    for word in extra { push(mut out, word) }
+}
+
+fn pickWords(spec: string, mut out: stringVector) {
+    at = farmtext.index(spec, '@')
+    push(mut out, "--pick")
+    push(mut out, commands.cut(spec, 0, at))
+    if at < spec.len {
+        push(mut out, "--at")
+        push(mut out, commands.after(spec, at + 1))
+    }
+}
+
+// The environment of a worker: --env, then its own from the fleet file. A film leaves the
+// scene of --pick in the file that VELASHOT_SCENE names.
+fn environment(conf: stringVector, fleet: stringVector, i: u64, folder: string, mut env: stringVector) {
+    farmtext.words(conf[ENV], mut env)
+    own = stringVector()
+    farmtext.words(farmfleet.field(fleet, i, farmfleet.ENV), mut own)
+    for k in 0..own.len / 2 { farmtext.setEnv(mut env, own[k * 2], own[k * 2 + 1]) }
+    if conf[MODE] == "pick" && folder != "" { farmtext.setEnv(mut env, "VELASHOT_SCENE", folder + "/" + conf[NAME]) }
+}
+
+// ---- commands for another Mac ----
+// The account there may have any shell, so each command goes to /bin/sh as one word.
+
+fn inShell(script: string) -> string {
+    return "exec /bin/sh -c " + farmtext.quote(script)
+}
+
+fn batchFolder(root: string, batch: u64, attempt: u64) -> string {
+    return root + "/out/b" + text(batch) + "-a" + text(attempt)
+}
+
+fn renderScript(root: string, folder: string, words: stringVector, env: stringVector) -> Result {
+    farmspec.checkRemoteRoot(root)?
+    start = "exec "
+    if env.len > 0 {
+        parts = stringVector()
+        for i in 0..env.len / 2 {
+            farmspec.checkEnvName(env[i * 2])?
+            push(mut parts, env[i * 2] + "=" + farmtext.quote(env[i * 2 + 1]))
+        }
+        start = "exec env " + joinText(parts, " ") + " "
+    }
+    return success("mkdir -p " + farmtext.quote(folder) + " && touch " + farmtext.quote(root + "/" + MARK) + " && cd " + farmtext.quote(root + "/work") + " && " + start + farmtext.packed(words))
+}
+
+// The file that marks a folder as one of the farm and names the worker that has it. Only a
+// folder with it is ever removed.
+const MARK = ".velashot-farm"
+
+fn owner(conf: stringVector, i: u64) -> string {
+    return conf[RUN] + "-w" + text(i)
+}
+
+// What finds the film of a folder and all its processes, which have the program as their
+// first word.
+fn running(root: string) -> string {
+    return "^" + commands.replace(root, ".", "[.]") + "/bin/"
+}
+
+fn stopScript(root: string) -> string {
+    pattern = farmtext.quote(running(root))
+    s = "pkill -TERM -f " + pattern + " && {\n  n=0\n  while pgrep -f " + pattern + " >/dev/null && [ \"$n\" -lt 20 ]; do sleep 0.25; n=$((n + 1)); done\n"
+    return s + "  pkill -KILL -f " + pattern + "\n}\n"
+}
+
+fn cleanupScript(root: string, owner: string) -> Result {
+    farmspec.checkRemoteRoot(root)?
+    q = farmtext.quote(root)
+    s = "if [ -L " + q + " ]; then echo 'refusing symlink cleanup' >&2; exit 2; fi\n[ -d " + q + " ] || exit 0\n"
+    s = s + "if [ \"$(cat " + q + "/" + MARK + " 2>/dev/null)\" != " + farmtext.quote(owner) + " ]; then echo 'refusing to remove a folder that this worker did not make' >&2; exit 2; fi\n"
+    return success(s + stopScript(root) + "rm -rf -- " + q)
+}
+
+// ---- tools/farm/json_out.blood: the plan of --dry-run ----
+
+fn addList(mut d: vector, mut pairs: vector, key: string, words: stringVector) {
+    items = vector()
+    for w in words { push(mut items, projectdoc.words(mut d, w)) }
+    projectdoc.add(mut d, mut pairs, key, projectdoc.listed(mut d, items))
+}
+
+fn addCount(mut d: vector, mut pairs: vector, key: string, n: u64) {
+    projectdoc.addInt(mut d, mut pairs, key, i64(n))
+}
+
+fn addMaybe(mut d: vector, mut pairs: vector, key: string, value: string) {
+    if value == "" { projectdoc.add(mut d, mut pairs, key, projectdoc.NULL) } else { projectdoc.addText(mut d, mut pairs, key, value) }
+}
+
+fn addFlag(mut d: vector, mut pairs: vector, key: string, on: bool) {
+    projectdoc.add(mut d, mut pairs, key, projectdoc.flag(on))
+}
+
+fn addReal(mut d: vector, mut pairs: vector, key: string, x: f64) {
+    projectdoc.add(mut d, mut pairs, key, projectdoc.real(mut d, x))
+}
+
+fn batchNode(mut d: vector, frames: vector, batches: vector, b: u64) -> u64 {
+    pairs = vector()
+    from = batches[b * STEP]
+    to = batches[b * STEP + 1]
+    addCount(mut d, mut pairs, "batch_id", b)
+    addCount(mut d, mut pairs, "count", to - from)
+    projectdoc.addText(mut d, mut pairs, "range", farmspec.rangeText(frames, from, to))
+    return projectdoc.made(mut d, pairs)
+}
+
+// The command of a batch as somebody would type it. Values of variables stay secret.
+fn shown(conf: stringVector, fleet: stringVector, i: u64, frames: vector, batches: vector, b: u64) -> Result {
+    env = stringVector()
+    environment(conf, fleet, i, "", mut env)
+    for k in 0..env.len / 2 { env[k * 2 + 1] = "<redacted>" }
+    words = stringVector()
+    program = "/bin/" + farmspec.programName(farmtext.base(conf[BINARY]))
+    if farmfleet.isLocal(fleet, i) {
+        filmWords(conf, "<local-stage>" + program, "<local-stage>/out/b" + text(b) + "-a0", frames, batches[b * STEP], batches[b * STEP + 1], mut words)
+        s = farmtext.packed(words)
+        for k in 0..env.len / 2 { s = env[env.len - 2 - k * 2] + "=<redacted> " + s }
+        return success(s)
+    }
+    root = remoteRoot(conf, fleet, i)
+    filmWords(conf, root + program, batchFolder(root, b, 0), frames, batches[b * STEP], batches[b * STEP + 1], mut words)
+    return renderScript(root, batchFolder(root, b, 0), words, env)
+}
+
+fn dryRun(conf: stringVector, fleet: stringVector, assets: stringVector, asked: vector, frames: vector, skipped: vector, batches: vector) -> Result {
+    d = vector()
+    projectdoc.begin(mut d)
+    top = vector()
+    list = stringVector()
+    projectdoc.addText(mut d, mut top, "run_id", conf[RUN])
+    addFlag(mut d, mut top, "dry_run", true)
+    projectdoc.addText(mut d, mut top, "binary", farmtext.base(conf[BINARY]))
+    farmtext.words(conf[CPUS], mut list)
+    if list.len == 0 { projectdoc.add(mut d, mut top, "binary_arches", projectdoc.NULL) } else { addList(mut d, mut top, "binary_arches", list) }
+    addMaybe(mut d, mut top, "macos_needed", conf[SYSTEM])
+    projectdoc.addText(mut d, mut top, "schedule", conf[SCHEDULE])
+    addCount(mut d, mut top, "batch_size", whole(conf, BATCH))
+    addCount(mut d, mut top, "requested_frames", asked.len)
+    addCount(mut d, mut top, "skipped_frames", skipped.len)
+    addCount(mut d, mut top, "remaining_frames", frames.len)
+    projectdoc.addText(mut d, mut top, "mode", conf[MODE])
+    projectdoc.addText(mut d, mut top, "format", conf[FORMAT])
+    projectdoc.addText(mut d, mut top, "out_dir", conf[OUT])
+    addFlag(mut d, mut top, "cas", conf[STORE] != "")
+    projectdoc.addText(mut d, mut top, "remote_cache", conf[CACHE])
+    addCount(mut d, mut top, "cas_max_gb", whole(conf, CACHE_GB))
+    farmtext.words(conf[PREFIX], mut list)
+    addList(mut d, mut top, "exec_prefix", list)
+    farmtext.words(conf[EXTRA], mut list)
+    addList(mut d, mut top, "extra_args", list)
+    env = stringVector()
+    farmtext.words(conf[ENV], mut env)
+    farmtext.envNames(env, mut list)
+    addList(mut d, mut top, "env_keys", list)
+
+    bytes = 0
+    clear(mut list)
+    for i in 0..assets.len / 2 {
+        size = host.size(assets[i * 2 + 1])
+        if size.ok { bytes = bytes + size.value }
+        push(mut list, assets[i * 2])
+    }
+    files = vector()
+    addCount(mut d, mut files, "count", assets.len / 2)
+    addCount(mut d, mut files, "total_bytes", bytes)
+    addList(mut d, mut files, "paths", list)
+    projectdoc.add(mut d, mut top, "assets", projectdoc.made(mut d, files))
+
+    count = batches.len / STEP
+    items = vector()
+    if conf[SCHEDULE] == "queue" { for b in 0..count { push(mut items, batchNode(mut d, frames, batches, b)) } }
+    projectdoc.add(mut d, mut top, "queue_batches", projectdoc.listed(mut d, items))
+
+    workers = vector()
+    for i in 0..farmfleet.count(fleet) {
+        w = vector()
+        projectdoc.addText(mut d, mut w, "name", farmfleet.field(fleet, i, farmfleet.NAME))
+        projectdoc.addText(mut d, mut w, "host", farmfleet.field(fleet, i, farmfleet.HOST))
+        addMaybe(mut d, mut w, "user", farmfleet.field(fleet, i, farmfleet.USER))
+        addCount(mut d, mut w, "port", farmfleet.port(fleet, i))
+        addFlag(mut d, mut w, "local", farmfleet.isLocal(fleet, i))
+        addReal(mut d, mut w, "weight", farmfleet.weight(fleet, i))
+        if farmfleet.isLocal(fleet, i) { projectdoc.add(mut d, mut w, "remote_root", projectdoc.NULL) } else { projectdoc.addText(mut d, mut w, "remote_root", remoteRoot(conf, fleet, i)) }
+        environment(conf, fleet, i, "", mut env)
+        farmtext.envNames(env, mut list)
+        addList(mut d, mut w, "env_keys", list)
+        clear(mut items)
+        clear(mut list)
+        if conf[SCHEDULE] == "weighted" {
+            mine = 0
+            for b in 0..count {
+                if batches[b * STEP + 2] == i {
+                    mine = mine + batches[b * STEP + 1] - batches[b * STEP]
+                    push(mut items, batchNode(mut d, frames, batches, b))
+                    push(mut list, shown(conf, fleet, i, frames, batches, b)?)
+                }
+            }
+            addCount(mut d, mut w, "assigned_frames", mine)
+            projectdoc.add(mut d, mut w, "batches", projectdoc.listed(mut d, items))
+        } else {
+            projectdoc.add(mut d, mut w, "assigned_frames", projectdoc.NULL)
+            projectdoc.addText(mut d, mut w, "batches", "dynamic")
+            if count > 0 { push(mut list, shown(conf, fleet, i, frames, batches, 0)?) }
+        }
+        addList(mut d, mut w, "commands", list)
+        push(mut workers, projectdoc.made(mut d, w))
+    }
+    projectdoc.add(mut d, mut top, "workers", projectdoc.listed(mut d, workers))
+
+    if conf[MUX] == "" { projectdoc.add(mut d, mut top, "mux", projectdoc.NULL) } else {
+        m = vector()
+        projectdoc.addText(mut d, mut m, "out", conf[MUX])
+        projectdoc.addText(mut d, mut m, "fps", conf[FPS])
+        addCount(mut d, mut m, "crf", whole(conf, CRF))
+        addMaybe(mut d, mut m, "audio", conf[AUDIO])
+        s = encode.usual(encode.formatOf(conf[MUX]))
+        backend = "ffmpeg"
+        if encode.apple(s) { backend = "avfoundation" }
+        projectdoc.addText(mut d, mut m, "backend", backend)
+        projectdoc.add(mut d, mut top, "mux", projectdoc.made(mut d, m))
+    }
+    return projectdoc.pretty(d, projectdoc.made(mut d, top))
+}

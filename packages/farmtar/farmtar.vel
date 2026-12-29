@@ -1,0 +1,248 @@
+// Archives in the ustar format: the headers for files that go to a worker, and a strict
+// reader for the frames that come back. The reader takes the files that were asked for, by
+// their plain names, and refuses every other entry, every link and every path.
+import commands
+import farmcheck
+import farmtext
+import host
+import scan
+
+// ---- tools/farm/tar.blood: writing ----
+
+fn putText(mut b: u8[], at: u64, most: u64, s: string) {
+    for i in 0..s.len { if i < most { b[at + i] = s[i] } }
+}
+
+// Octal digits up to one byte before the end of the field, which stays zero.
+fn putOctal(mut b: u8[], at: u64, width: u64, value: u64) {
+    v = value
+    i = width - 1
+    while i > 0 {
+        i = i - 1
+        b[at + i] = '0' + (v & 7)
+        v = v >> 3
+    }
+}
+
+// One header of 512 bytes. The checksum of a header counts its own field as spaces.
+fn header(name: string, prefix: string, mode: u64, size: u64, kind: u64) -> u8[] {
+    b = heap(512)
+    putText(mut b, 0, 100, name)
+    putOctal(mut b, 100, 8, mode)
+    putOctal(mut b, 108, 8, 0)
+    putOctal(mut b, 116, 8, 0)
+    putOctal(mut b, 124, 12, size)
+    putOctal(mut b, 136, 12, 0)
+    for i in 148..156 { b[i] = ' ' }
+    b[156] = kind
+    putText(mut b, 257, 5, "ustar")
+    b[263] = '0'
+    b[264] = '0'
+    putText(mut b, 345, 155, prefix)
+    sum = 0
+    for x in b { sum = sum + x }
+    putOctal(mut b, 148, 7, sum)
+    b[154] = 0
+    b[155] = ' '
+    return move b
+}
+
+fn pushAll(mut out: byteVector, b: u8[]) {
+    for x in b { push(mut out, x) }
+}
+
+fn padding(size: u64) -> u64 {
+    return (512 - size % 512) % 512
+}
+
+fn pushZeros(mut out: byteVector, count: u64) {
+    for i in 0..count { push(mut out, 0) }
+}
+
+// "LENGTH key=value\n", where LENGTH counts itself.
+fn record(key: string, value: string) -> string {
+    body = " " + key + "=" + value + "\n"
+    n = body.len + 1
+    going = true
+    while going {
+        whole = text(n) + body
+        going = whole.len != n
+        n = whole.len
+    }
+    return text(n) + body
+}
+
+// All that stands before the content of a file: its header, and an extra record when the
+// name is too long for one.
+fn before(name: string, mode: u64, size: u64, mut out: byteVector) {
+    if name.len <= 100 {
+        h = header(name, "", mode, size, '0')
+        pushAll(mut out, h)
+        return
+    }
+    i = name.len
+    while i > 0 {
+        i = i - 1
+        if name[i] == '/' && i <= 155 && name.len - i - 1 <= 100 && name.len - i - 1 > 0 {
+            h = header(commands.after(name, i + 1), commands.cut(name, 0, i), mode, size, '0')
+            pushAll(mut out, h)
+            return
+        }
+    }
+    long = record("path", name)
+    first = header("PaxHeader/entry", "", 420, long.len, 'x')
+    pushAll(mut out, first)
+    push(mut out, long)
+    pushZeros(mut out, padding(long.len))
+    second = header(commands.cut(name, 0, 100), "", mode, size, '0')
+    pushAll(mut out, second)
+}
+
+// ---- reading ----
+
+fn textAt(b: u8[], at: u64, most: u64) -> string {
+    v = byteVector()
+    for i in 0..most {
+        if b[at + i] == 0 { return farmtext.asText(v) }
+        push(mut v, b[at + i])
+    }
+    return farmtext.asText(v)
+}
+
+fn octalAt(b: u8[], at: u64, count: u64) -> Result<u64> {
+    n = 0
+    seen = false
+    for i in 0..count {
+        c = b[at + i]
+        if c == 0 || c == ' ' {
+            if seen { return success(n) }
+        } else {
+            if c < '0' || c > '7' { return failure("invalid octal field in worker tar header") }
+            seen = true
+            n = (n << 3) | (c - '0')
+        }
+    }
+    return success(n)
+}
+
+struct Extra {
+    path: string
+    size: u64
+    hasPath: bool
+    hasSize: bool
+}
+
+fn slot(b: u8[], from: u64, to: u64) -> Result {
+    v = heap(to - from)
+    for i in from..to { v[i - from] = b[i] }
+    return scan.asText(v)
+}
+
+// The records of an extra header that change a name or a size. Others, such as Apple's
+// attributes, may hold any bytes and are left alone.
+fn extra(b: u8[]) -> Result<Extra> {
+    found = Extra("", 0, false, false)
+    at = 0
+    while at < b.len {
+        gap = at
+        while gap < b.len && b[gap] != ' ' { gap = gap + 1 }
+        if gap == b.len { return failure("malformed PAX header in worker tar") }
+        digits = slot(b, at, gap)
+        if !digits.ok { return failure("malformed PAX length") }
+        n = commands.whole(digits.value)
+        if !n.ok { return failure("malformed PAX length") }
+        if n.value < gap - at + 2 || n.value > b.len - at { return failure("truncated PAX record in worker tar") }
+        end = at + n.value - 1
+        if b[end] != '\n' { return failure("malformed PAX record in worker tar") }
+        equal = gap + 1
+        while equal < end && b[equal] != '=' { equal = equal + 1 }
+        if equal == gap + 1 || equal >= end { return failure("malformed PAX record in worker tar") }
+        key = slot(b, gap + 1, equal)
+        if key.ok && (key.value == "path" || key.value == "linkpath") {
+            value = slot(b, equal + 1, end)
+            if !value.ok { return failure("invalid UTF-8 in PAX " + key.value + " record") }
+            if farmtext.hasNul(value.value) { return failure("NUL byte in PAX " + key.value + " record") }
+            if key.value == "path" {
+                found.path = value.value
+                found.hasPath = true
+            }
+        } else if key.ok && key.value == "size" {
+            value = slot(b, equal + 1, end)
+            if !value.ok { return failure("invalid PAX size in worker tar") }
+            size = commands.whole(value.value)
+            if !size.ok { return failure("invalid PAX size in worker tar") }
+            found.size = size.value
+            found.hasSize = true
+        }
+        at = at + n.value
+    }
+    return success(found)
+}
+
+fn isZero(b: u8[]) -> bool {
+    for x in b { if x != 0 { return false } }
+    return true
+}
+
+// Take the frames out of an archive. `wanted` has the name in the archive, the place here
+// and the kind as text for each. All of them must be there and whole.
+fn takeOut(path: string, wanted: stringVector, run: string) -> Result<bool> {
+    size = host.size(path)
+    if !size.ok { return failure("cannot read the archive of the worker") }
+    total = size.value
+    // The place of a name in `wanted`, plus 1.
+    places = dict()
+    for i in 0..wanted.len / 3 { places[wanted[i * 3]] = i * 3 + 1 }
+    got = array(wanted.len / 3)
+    at = 0
+    held = Extra("", 0, false, false)
+    going = true
+    while going && at + 512 <= total {
+        h = host.readPart(path, at, 512)
+        if h.len < 512 { return failure("truncated tar header from worker") }
+        if isZero(h) {
+            going = false
+        } else {
+            at = at + 512
+            name = textAt(h, 0, 100)
+            if commands.starts(textAt(h, 257, 6), "ustar") {
+                prefix = textAt(h, 345, 155)
+                if prefix != "" { name = prefix + "/" + name }
+            }
+            kind = h[156]
+            count = octalAt(h, 124, 12)?
+            if count > total - at { return failure("truncated tar entry from worker: '" + name + "'") }
+            if kind == 'x' || kind == 'g' {
+                if count > 1048576 { return failure("truncated PAX header from worker") }
+                more = host.readPart(path, at, count)
+                if kind == 'x' { held = extra(more)? }
+                at = at + count + padding(count)
+            } else {
+                if held.hasPath { name = held.path }
+                if held.hasSize { count = held.size }
+                held = Extra("", 0, false, false)
+                if count > total - at { return failure("truncated tar entry from worker: '" + name + "'") }
+                if kind != '0' && kind != 0 { return failure("unexpected non-file tar entry from worker: '" + name + "'") }
+                plain = name
+                if commands.starts(name, "./") { plain = commands.after(name, 2) }
+                if !hasKey(places, plain) || contains(plain, "/") { return failure("unexpected tar entry from worker: '" + name + "'") }
+                place = places[plain] - 1
+                data = host.readPart(path, at, count)
+                if data.len != count { return failure("unreadable tar entry from worker: '" + name + "'") }
+                farmcheck.deliver(data, wanted[place + 1], kindOf(wanted[place + 2]), run)?
+                got[place / 3] = 1
+                at = at + count + padding(count)
+            }
+        }
+    }
+    missing = stringVector()
+    for i in 0..got.len { if got[i] == 0 { push(mut missing, wanted[i * 3]) } }
+    if missing.len > 0 { return failure("worker output missing " + text(missing.len) + " file(s): " + joinText(missing, ", ")) }
+    return success(true)
+}
+
+fn kindOf(name: string) -> farmcheck.Kind {
+    if name == "exr" { return farmcheck.Kind.Exr }
+    if name == "raw" { return farmcheck.Kind.Raw }
+    return farmcheck.Kind.Png
+}

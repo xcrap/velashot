@@ -1,0 +1,388 @@
+// One worker of the farm: a process that sets its Mac up, renders one batch after another
+// and brings the frames home. The farm starts one for each entry of the fleet, also for
+// `local`, so a slow Mac never holds the others up.
+//
+//   box      the private folder of the worker on this Mac: <temporary>/w<number>
+//   order    three words from the coordinator: batch, failed tries, milliseconds to wait
+//            first. Four words mean the end.
+//   message  a list from farmtext.packed that starts with ready, setup, done, failed or log
+import commands
+import farmcall
+import farmcheck
+import farmfleet
+import farmplan
+import farmspec
+import farmssh
+import farmstore
+import farmtar
+import farmtext
+import host
+import projectdocnum
+import projectdocpath
+
+fn boxOf(conf: stringVector, i: u64) -> string {
+    return conf[farmplan.TEMP] + "/w" + text(i)
+}
+
+fn stageOf(conf: stringVector, i: u64) -> string {
+    return boxOf(conf, i) + "/stage"
+}
+
+fn program(conf: stringVector) -> string {
+    return farmspec.programName(farmtext.base(conf[farmplan.BINARY]))
+}
+
+fn tell(words: stringVector) {
+    data = commands.letters(farmtext.packed(words))
+    host.send(data)
+}
+
+fn say(kind: string, words: string) {
+    v = stringVector()
+    push(mut v, kind)
+    push(mut v, words)
+    tell(v)
+}
+
+// ---- tools/farm/transport.blood: questions before the first frame ----
+
+// The system, its processor, its version, the free KB at a folder and a checksum of the
+// fonts that a film takes from macOS.
+fn questions(folder: string, absent: string) -> string {
+    v = stringVector()
+    push(mut v, "uname -s && uname -m && (sw_vers -productVersion 2>/dev/null || " + absent + ") || exit 1")
+    push(mut v, "d=" + farmtext.quote(folder))
+    push(mut v, "while [ ! -d \"$d\" ] && [ \"$d\" != / ]; do d=$(dirname \"$d\"); done")
+    push(mut v, "df -kP \"$d\" | awk 'NR==2 {print $4}'")
+    push(mut v, "cat /System/Library/Fonts/SFNS.ttf /System/Library/Fonts/SFNSMono.ttf 2>/dev/null | shasum -a 256 | cut -c 1-16")
+    return joinText(v, "\n")
+}
+
+fn shell(script: string, mut out: stringVector) {
+    clear(mut out)
+    push(mut out, "/bin/sh")
+    push(mut out, "-c")
+    push(mut out, script)
+}
+
+fn examine(conf: stringVector, fleet: stringVector, i: u64, box: string) -> Result<farmplan.Report> {
+    least = commands.number(conf[farmplan.DISK])
+    if farmfleet.isLocal(fleet, i) {
+        words = stringVector()
+        shell(questions(conf[farmplan.TEMP], "uname -r"), mut words)
+        none = stringVector()
+        r = farmcall.run(words, none, farmcall.Call(box, "", "", "", 30000, true))
+        if !r.ok { return failure(r.error) }
+        d = r.value
+        if d.end != farmcall.End.Ended || d.status != 0 { return failure("local preflight failed (rc=" + text(d.status) + "): " + farmcall.complaint(box)) }
+        return farmplan.readReport(farmcall.words(box + "/out", 65536), least.value, conf[farmplan.CPUS], conf[farmplan.SYSTEM], "local")
+    }
+    limit = farmplan.whole(conf, farmplan.CONNECT) + 20
+    if limit < 30 { limit = 30 }
+    o = farmssh.order("SSH preflight", limit)
+    farmssh.run(conf, fleet, i, box, questions(projectdocpath.parent(farmplan.remoteRoot(conf, fleet, i)), "echo ''"), o)?
+    return farmplan.readReport(farmcall.words(box + "/out", 65536), least.value, conf[farmplan.CPUS], conf[farmplan.SYSTEM], "remote")
+}
+
+// ---- the film and its files on a worker ----
+
+// Lay the film and its assets out on this Mac. A copy on the same disk is a clone, which
+// takes no time and no space, and the film cannot change an original through it.
+fn layHere(conf: stringVector, assets: stringVector, i: u64, box: string) -> Result<bool> {
+    stage = stageOf(conf, i)
+    farmcall.privateFolder(stage)?
+    b = byteVector()
+    push(mut b, "set -e\ncopy() { cp -c -- \"$1\" \"$2\" 2>/dev/null || cp -- \"$1\" \"$2\"; }\n")
+    push(mut b, "cd " + farmtext.quote(stage) + "\nmkdir -p bin work/assets work/target out\n")
+    name = "bin/" + program(conf)
+    push(mut b, "copy " + farmtext.quote(conf[farmplan.BINARY]) + " " + farmtext.quote(name) + "\nchmod 755 " + farmtext.quote(name) + "\n")
+    for k in 0..assets.len / 2 {
+        to = "work/" + assets[k * 2]
+        push(mut b, "mkdir -p " + farmtext.quote(farmtext.folder(to)) + "\ncopy " + farmtext.quote(assets[k * 2 + 1]) + " " + farmtext.quote(to) + "\n")
+    }
+    script = box + "/lay"
+    if !projectdocpath.writeText(script, farmtext.asText(b)) { return failure(script + ": cannot write it. Is the disk full?") }
+    words = stringVector()
+    push(mut words, "/bin/sh")
+    push(mut words, script)
+    none = stringVector()
+    limit = farmplan.whole(conf, farmplan.STAGE)
+    r = farmcall.run(words, none, farmcall.Call(box, "", "", "", limit * 1000, true))
+    if !r.ok { return failure(r.error) }
+    d = r.value
+    if d.end == farmcall.End.Late { return failure("staging timed out after " + text(limit) + "s") }
+    if d.end == farmcall.End.Stopped { return failure("staging was stopped") }
+    if d.status != 0 { return failure("staging failed (rc=" + text(d.status) + "): " + farmcall.complaint(box)) }
+    sum = host.hashFile(stage + "/" + name)
+    if !sum.ok || sum.value != conf[farmplan.SHA] { return failure("the film changed after the plan was made") }
+    return success(true)
+}
+
+// Without the store: one archive with everything, the same for all workers.
+fn layBundle(conf: stringVector, fleet: stringVector, i: u64, box: string) -> Result<bool> {
+    root = farmplan.remoteRoot(conf, fleet, i)
+    script = farmstore.claimScript(root, farmplan.owner(conf, i))?
+    script = script + "COPYFILE_DISABLE=1 tar -xzf - -C \"$root\"\nchmod 755 " + farmtext.quote(root + "/bin/" + program(conf)) + "\nok=1\ntrap - EXIT HUP INT TERM"
+    o = farmssh.order("staging", farmplan.whole(conf, farmplan.STAGE))
+    o.input = bundleOf(conf)
+    farmssh.run(conf, fleet, i, box, script, o)?
+    return success(true)
+}
+
+fn bundleOf(conf: stringVector) -> string {
+    return conf[farmplan.TEMP] + "/bundle.tar.gz"
+}
+
+// Make that archive. `box` is the folder of the coordinator.
+fn makeBundle(conf: stringVector, files: stringVector, box: string) -> Result<bool> {
+    rows = stringVector()
+    for k in 0..files.len / farmstore.ROW {
+        push(mut rows, files[k * farmstore.ROW + 2])
+        push(mut rows, files[k * farmstore.ROW + 3])
+        push(mut rows, files[k * farmstore.ROW + 4])
+    }
+    return farmstore.archive(box, rows, bundleOf(conf), "-5")
+}
+
+// Examine the Mac and send the film there. The answer tells what the store did.
+fn setUp(conf: stringVector, fleet: stringVector, assets: stringVector, files: stringVector, i: u64, box: string) -> Result<bool> {
+    v = stringVector()
+    push(mut v, "ready")
+    if conf[farmplan.PREFLIGHT] != "" {
+        report = examine(conf, fleet, i, box)
+        if !report.ok { return failure(report.error) }
+        r = report.value
+        push(mut v, r.system)
+        push(mut v, r.cpu)
+        push(mut v, r.version)
+        push(mut v, projectdocnum.write(r.free))
+        push(mut v, r.letters)
+    } else { for k in 0..5 { push(mut v, "") } }
+    from = host.now()
+    sent = farmstore.Sent(0, 0, 0)
+    if farmfleet.isLocal(fleet, i) { layHere(conf, assets, i, box)? } else if conf[farmplan.STORE] == "" { layBundle(conf, fleet, i, box)? } else {
+        did = farmstore.stage(conf, fleet, i, box, files)
+        if !did.ok { return failure(did.error) }
+        sent = did.value
+    }
+    push(mut v, text(host.now() - from))
+    push(mut v, text(sent.all))
+    push(mut v, text(sent.sent))
+    push(mut v, text(sent.bytes))
+    if farmcall.orphaned(box) { return failure("the farm is gone") }
+    tell(v)
+    return success(true)
+}
+
+// ---- one batch ----
+
+struct Times {
+    render: u64
+    fetch: u64
+}
+
+// What the film left for --pick is a scene. The tool `pick` of this Mac answers from it.
+fn answer(conf: stringVector, scene: string, box: string) -> Result<bool> {
+    film = stringVector()
+    none = vector()
+    farmplan.filmWords(conf, "", "", none, 0, 0, mut film)
+    words = stringVector()
+    push(mut words, conf[farmplan.CHECKOUT] + "/tools/run.sh")
+    push(mut words, "pick")
+    push(mut words, scene)
+    for k in 1..film.len { push(mut words, film[k]) }
+    empty = stringVector()
+    r = farmcall.run(words, empty, farmcall.Call(box, "", "", "", farmplan.whole(conf, farmplan.TIMEOUT) * 1000, true))
+    if !r.ok { return failure(r.error) }
+    d = r.value
+    if d.end != farmcall.End.Ended { return failure("the answer to --pick did not come in time") }
+    if d.status != 0 { return failure("the answer to --pick failed (rc=" + text(d.status) + "): " + farmcall.complaint(box)) }
+    data = host.read(box + "/out")
+    return farmcheck.deliver(data, projectdocpath.joined(conf[farmplan.OUT], conf[farmplan.NAME]), farmcheck.Kind.Raw, conf[farmplan.RUN])
+}
+
+fn ended(d: farmcall.Done, conf: stringVector, start: string) -> Result<bool> {
+    if d.end == farmcall.End.Late { return failure(start + " timed out after " + conf[farmplan.TIMEOUT] + "s") }
+    if d.end == farmcall.End.Stopped { return failure(start + " was stopped") }
+    return success(true)
+}
+
+fn here(conf: stringVector, fleet: stringVector, frames: vector, from: u64, to: u64, i: u64, box: string, folder: string) -> Result<Times> {
+    farmcheck.makeFolder(folder)?
+    words = stringVector()
+    farmtext.words(conf[farmplan.PREFIX], mut words)
+    film = stringVector()
+    farmplan.filmWords(conf, stageOf(conf, i) + "/bin/" + program(conf), folder, frames, from, to, mut film)
+    for w in film { push(mut words, w) }
+    env = stringVector()
+    farmplan.environment(conf, fleet, i, folder, mut env)
+    r = farmcall.run(words, env, farmcall.Call(box, stageOf(conf, i) + "/work", "", "", farmplan.whole(conf, farmplan.TIMEOUT) * 1000, true))
+    if !r.ok { return failure("binary launch failed: " + r.error) }
+    d = r.value
+    if d.status != 0 && d.end == farmcall.End.Ended { return failure("binary exited with code " + text(d.status) + ": " + farmcall.complaint(box)) }
+    ended(d, conf, "batch")?
+    start = host.now()
+    wanted = stringVector()
+    farmplan.outputs(conf, frames, from, to, mut wanted)
+    for k in 0..wanted.len / 3 {
+        path = folder + "/" + wanted[k * 3]
+        if !projectdocpath.isThere(path) { return failure("binary did not write expected output " + wanted[k * 3]) }
+        if conf[farmplan.MODE] == "pick" { answer(conf, path, box)? } else { farmcheck.deliverFile(path, wanted[k * 3 + 1], farmplan.kindOf(wanted[k * 3 + 2]), conf[farmplan.RUN])? }
+    }
+    return success(Times(d.ns, host.now() - start))
+}
+
+// End the film on another Mac, because the end of ssh does not reach it.
+fn stopThere(conf: stringVector, fleet: stringVector, i: u64, box: string) {
+    o = farmssh.order("stop", 30)
+    o.stops = false
+    r = farmssh.start(conf, fleet, i, box, farmplan.stopScript(farmplan.remoteRoot(conf, fleet, i)), o)
+    if !r.ok { return }
+}
+
+fn dropThere(conf: stringVector, fleet: stringVector, i: u64, box: string, folder: string) {
+    if farmcall.stopping(box) { return }
+    o = farmssh.order("tidy", 30)
+    r = farmssh.start(conf, fleet, i, box, "rm -rf -- " + farmtext.quote(folder), o)
+    if !r.ok { return }
+}
+
+fn there(conf: stringVector, fleet: stringVector, frames: vector, from: u64, to: u64, i: u64, box: string, folder: string) -> Result<Times> {
+    root = farmplan.remoteRoot(conf, fleet, i)
+    film = stringVector()
+    farmplan.filmWords(conf, root + "/bin/" + program(conf), folder, frames, from, to, mut film)
+    env = stringVector()
+    farmplan.environment(conf, fleet, i, folder, mut env)
+    script = farmplan.renderScript(root, folder, film, env)?
+    o = farmssh.order("remote batch", farmplan.whole(conf, farmplan.TIMEOUT))
+    o.prefixed = true
+    r = farmssh.start(conf, fleet, i, box, script, o)
+    if !r.ok { return failure("remote batch failed: " + r.error) }
+    d = r.value
+    if d.status != 0 && d.end == farmcall.End.Ended { return failure("remote binary failed (rc=" + text(d.status) + "): " + farmcall.complaint(box)) }
+    if d.end != farmcall.End.Ended { stopThere(conf, fleet, i, box) }
+    ended(d, conf, "remote batch")?
+
+    start = host.now()
+    wanted = stringVector()
+    farmplan.outputs(conf, frames, from, to, mut wanted)
+    names = stringVector()
+    for k in 0..wanted.len / 3 { push(mut names, wanted[k * 3]) }
+    scene = box + "/scene"
+    if conf[farmplan.MODE] == "pick" { wanted[1] = scene }
+    archive = box + "/fetch.tar"
+    o = farmssh.order("output download", farmplan.whole(conf, farmplan.STAGE))
+    o.output = archive
+    got = farmssh.run(conf, fleet, i, box, "cd " + farmtext.quote(folder) + " && COPYFILE_DISABLE=1 tar --no-xattrs -cf - " + farmtext.packed(names), o)
+    if !got.ok {
+        host.remove(archive)
+        return failure(got.error)
+    }
+    taken = farmtar.takeOut(archive, wanted, conf[farmplan.RUN])
+    host.remove(archive)
+    if !taken.ok { return failure(taken.error) }
+    if conf[farmplan.MODE] == "pick" { answer(conf, scene, box)? }
+    return success(Times(d.ns, host.now() - start))
+}
+
+// Render one batch. A frame loses its mark before the work and gets it back after it, so
+// --resume never takes a frame of a broken batch.
+fn render(conf: stringVector, fleet: stringVector, frames: vector, batches: vector, i: u64, box: string, b: u64, attempt: u64) -> Result<Times> {
+    from = batches[b * farmplan.STEP]
+    to = batches[b * farmplan.STEP + 1]
+    wanted = stringVector()
+    farmplan.outputs(conf, frames, from, to, mut wanted)
+    for k in 0..wanted.len / 3 { farmcheck.dropJob(wanted[k * 3 + 1])? }
+    if farmfleet.isLocal(fleet, i) {
+        folder = farmplan.batchFolder(stageOf(conf, i), b, attempt)
+        r = here(conf, fleet, frames, from, to, i, box, folder)
+        farmcall.removeTree(folder)
+        if !r.ok { return failure(r.error) }
+        for k in 0..wanted.len / 3 { farmcheck.writeJob(wanted[k * 3 + 1], conf[farmplan.JOB], conf[farmplan.RUN])? }
+        return r
+    }
+    folder = farmplan.batchFolder(farmplan.remoteRoot(conf, fleet, i), b, attempt)
+    r = there(conf, fleet, frames, from, to, i, box, folder)
+    dropThere(conf, fleet, i, box, folder)
+    if !r.ok { return failure(r.error) }
+    for k in 0..wanted.len / 3 { farmcheck.writeJob(wanted[k * 3 + 1], conf[farmplan.JOB], conf[farmplan.RUN])? }
+    return r
+}
+
+// ---- the end ----
+
+// Remove what the farm put on a Mac, and end what still runs there.
+fn cleanUp(conf: stringVector, fleet: stringVector, i: u64, box: string) -> Result<bool> {
+    if farmfleet.isLocal(fleet, i) {
+        farmcall.removeTree(stageOf(conf, i))
+        return success(true)
+    }
+    o = farmssh.order("cleanup", 60)
+    o.stops = false
+    r = farmssh.run(conf, fleet, i, box, farmplan.cleanupScript(farmplan.remoteRoot(conf, fleet, i), farmplan.owner(conf, i))?, o)
+    hangUp(conf, fleet, i, box)
+    if !r.ok { return failure(r.error) }
+    return success(true)
+}
+
+// Close the shared connection once nobody uses it any more.
+fn hangUp(conf: stringVector, fleet: stringVector, i: u64, box: string) {
+    if conf[farmplan.CONTROL] == "" { return }
+    ssh = stringVector()
+    farmplan.sshWords(conf, fleet, i, mut ssh)
+    words = stringVector()
+    for k in 0..ssh.len - 2 { push(mut words, ssh[k]) }
+    push(mut words, "-O")
+    push(mut words, "stop")
+    push(mut words, "--")
+    push(mut words, ssh[ssh.len - 1])
+    none = stringVector()
+    r = farmcall.run(words, none, farmcall.Call(box, "", "", "", 5000, false))
+    if !r.ok { return }
+}
+
+// The farm is gone. The last of its workers removes the folders on this Mac.
+fn sweep(conf: stringVector, fleet: stringVector, box: string) {
+    if conf[farmplan.KEEP] != "" { return }
+    farmcall.removeTree(box)
+    for k in 0..farmfleet.count(fleet) { if projectdocpath.isThere(boxOf(conf, k)) { return } }
+    farmcall.removeTree(conf[farmplan.TEMP])
+    if conf[farmplan.CONTROL] != "" { farmcall.removeTree(conf[farmplan.CONTROL]) }
+}
+
+fn serve(conf: stringVector, fleet: stringVector, assets: stringVector, files: stringVector, frames: vector, batches: vector, i: u64) {
+    box = boxOf(conf, i)
+    ready = false
+    touched = false
+    alone = false
+    order = array(4)
+    while !alone && host.told(mut order) == 3 {
+        if !ready {
+            touched = true
+            up = setUp(conf, fleet, assets, files, i, box)
+            alone = farmcall.orphaned(box)
+            if up.ok { ready = true } else if !alone { say("setup", up.error) }
+        }
+        if ready && !alone {
+            if order[2] > 0 { farmcall.pause(order[2]) }
+            r = render(conf, fleet, frames, batches, i, box, order[0], order[1])
+            // A message to a farm that is gone would end this process before it cleans up.
+            alone = farmcall.orphaned(box)
+            if alone { farmcall.log("[" + farmfleet.field(fleet, i, farmfleet.NAME) + "] the farm is gone, so this worker cleans up and ends") } else if r.ok {
+                t = r.value
+                v = stringVector()
+                push(mut v, "done")
+                push(mut v, text(t.render))
+                push(mut v, text(t.fetch))
+                tell(v)
+            } else { say("failed", r.error) }
+        }
+    }
+    if touched && conf[farmplan.KEEP] == "" {
+        clean = cleanUp(conf, fleet, i, box)
+        alone = farmcall.orphaned(box)
+        if !clean.ok && ready && !alone { say("log", "cleanup warning: " + clean.error) }
+    }
+    if farmcall.orphaned(box) { sweep(conf, fleet, box) }
+    host.exit(0)
+}

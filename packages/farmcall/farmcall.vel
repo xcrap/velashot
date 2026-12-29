@@ -1,0 +1,218 @@
+// Starting other programs for the render farm.
+//
+// Every program runs from a small script in a folder that only this user can open. The
+// script is written with farmtext.quote alone, so names with spaces, quotes, semicolons or
+// line feeds reach the program as they are. What the program prints goes to files, which
+// also keeps a shared ssh connection from holding this program back after the end.
+//
+// The program leads its own process group. So Ctrl-C in the terminal reaches the farm and
+// not the film, and the farm can end the film with all that it started.
+import commands
+import farmcheck
+import farmtext
+import host
+import projectdocpath
+
+// How a program ended. A status from 129 on is a signal, 128 lower.
+enum End { Ended, Late, Stopped }
+
+struct Done {
+    end: End
+    status: u64
+    ns: u64
+}
+
+// `box` is the private folder and `work` the folder to start in, "" for this one. Standard
+// input comes from the file `input`, "" for nothing. Standard output goes to `output`, ""
+// for the file "out" in the box. With `stops` the program ends when the farm is told to.
+struct Call {
+    box: string
+    work: string
+    input: string
+    output: string
+    ms: u64
+    stops: bool
+}
+
+const LANE = 63
+
+// ---- folders ----
+
+// A new folder that only this user can open, or a reason.
+fn privateFolder(path: string) -> Result<bool> {
+    if farmtext.hasControl(path) { return failure("a temporary folder with a line feed in its name does not work: '" + path + "'") }
+    code = host.hostFolderMake(-1, path)
+    if code < 0 { return failure(path + ": cannot make the folder") }
+    if !projectdocpath.setMode(path, "700") { return failure(path + ": cannot close the folder to others") }
+    return success(true)
+}
+
+// A new private folder with a name of its own in `base`.
+fn newFolder(base: string, start: string) -> Result {
+    farmcheck.makeFolder(base)?
+    for i in 0..32 {
+        path = projectdocpath.joined(base, start + farmcheck.token(6))
+        made = privateFolder(path)
+        if made.ok { return success(path) }
+        if !projectdocpath.isThere(path) { return failure(made.error) }
+    }
+    return failure("failed to create unique temporary directory in " + base)
+}
+
+// Remove a folder that the farm made, with everything in it. Links are not followed.
+fn removeTree(path: string) {
+    if path == "" || path == "/" || farmtext.hasControl(path) { return }
+    code = host.run("/bin/rm\n-rf\n--\n" + path)
+}
+
+fn temporary() -> string {
+    path = host.setting("TMPDIR")
+    if path == "" { path = "/tmp" }
+    return projectdocpath.realOr(projectdocpath.clean(path))
+}
+
+// ---- time ----
+
+fn pause(ms: u64) {
+    code = host.run("/bin/sleep\n" + text(ms / 1000) + "." + farmtext.zeros(ms % 1000, 3))
+}
+
+fn stamp(form: string) -> string {
+    now = host.ask("/bin/date\n" + form)
+    if !now.ok { return "" }
+    return commands.trim(now.value)
+}
+
+// ---- tools/farm/sys.blood: a name for this run, and the log ----
+
+fn runName() -> string {
+    now = host.ask("/bin/date\n-u\n+%Y%m%dT%H%M%SZ")
+    if !now.ok { fail("farm: " + now.error) }
+    return commands.trim(now.value) + "-" + farmcheck.token(4)
+}
+
+// Without letters that could move the cursor, because a line may come from another Mac.
+fn harmless(s: string) -> string {
+    b = byteVector()
+    for c in s {
+        if (c < 32 && c != '\n' && c != '\t') || c == 127 { push(mut b, '?') } else { push(mut b, c) }
+    }
+    return farmtext.asText(b)
+}
+
+fn log(message: string) {
+    host.say("[" + stamp("+%H:%M:%S") + "] " + harmless(message))
+}
+
+// ---- one program ----
+
+fn script(argv: stringVector, env: stringVector, c: Call) -> string {
+    b = byteVector()
+    // The two pipes of packages/host stay out of the program.
+    push(mut b, "exec 3>&- 4<&-\n")
+    input = c.input
+    if input == "" { input = "/dev/null" }
+    output = c.output
+    if output == "" { output = c.box + "/out" }
+    push(mut b, "exec 2>" + farmtext.quote(c.box + "/err") + "\n")
+    push(mut b, "exec <" + farmtext.quote(input) + " >" + farmtext.quote(output) + " || exit 126\n")
+    if c.work != "" { push(mut b, "cd " + farmtext.quote(c.work) + " || exit 126\n") }
+    for i in 0..env.len / 2 { push(mut b, "export " + env[i * 2] + "=" + farmtext.quote(env[i * 2 + 1]) + "\n") }
+    push(mut b, farmtext.packed(argv))
+    push(mut b, "\n")
+    return farmtext.asText(b)
+}
+
+// Whether the farm has to stop: this process got a signal, or the one that leads the farm
+// left a file for the others.
+fn stopping(box: string) -> bool {
+    return host.hostStopped() > 0 || host.exists(projectdocpath.parent(box) + "/stop")
+}
+
+// Whether the process that leads the farm is gone without a word, killed or with its
+// terminal. It leaves its number in the file "farm" of its folder.
+fn orphaned(box: string) -> bool {
+    pid = commands.whole(farmcheck.smallText(projectdocpath.parent(box) + "/farm"))
+    if !pid.ok || pid.value < 2 { return false }
+    // A dead process stays in the table as a zombie, Z, until its parent asks for it.
+    return host.run("/bin/sh\n-c\ncase \"$(/bin/ps -o stat= -p " + text(pid.value) + ")\" in ''|Z*) exit 1 ;; esac") != 0
+}
+
+// Send a signal to a program and all that it started. It may be gone already.
+fn signalGroup(name: string, pid: u64) {
+    code = host.run("/bin/sh\n-c\nkill -" + name + " -" + text(pid) + " 2>/dev/null")
+}
+
+fn endGroup(pid: i64) {
+    signalGroup("TERM", u64(pid))
+    if host.hostWaitWithin(pid, 5000) == 256 {
+        signalGroup("KILL", u64(pid))
+        code = host.hostWaitWithin(pid, 60000)
+    }
+}
+
+// Run a program to its end, to its time limit or until the farm stops.
+fn run(argv: stringVector, env: stringVector, c: Call) -> Result<Done> {
+    path = c.box + "/run"
+    words = commands.letters(script(argv, env, c))
+    done = host.tryWrite(path, words)
+    if !done.ok { return failure(path + ": cannot write it. Is the disk full?") }
+    from = host.now()
+    pid = host.hostWorkerRun(LANE, "/bin/sh\n" + path, "")
+    if pid < 0 { return failure("cannot start /bin/sh") }
+    // Whoever finds this process dead can still end the program.
+    note = commands.letters(text(pid))
+    done = host.tryWrite(c.box + "/pid", note)
+    status = 256
+    end = End.Ended
+    looked = from
+    while status == 256 && end == End.Ended {
+        spent = (host.now() - from) / 1000000
+        if spent >= c.ms { end = End.Late } else {
+            wait = c.ms - spent
+            if wait > 100 { wait = 100 }
+            status = host.hostWaitWithin(pid, wait)
+            if status == 256 && c.stops && host.now() - looked > 2000000000 {
+                looked = host.now()
+                if orphaned(c.box) { done = host.tryWrite(projectdocpath.parent(c.box) + "/stop", note) }
+            }
+            if status == 256 && c.stops && stopping(c.box) { end = End.Stopped }
+        }
+    }
+    if end != End.Ended { endGroup(pid) }
+    host.remove(c.box + "/pid")
+    // Give the pipes back.
+    while host.hostWorkerReady(LANE) == 1 { left = host.receive(LANE) }
+    return success(Done(end, status, host.now() - from))
+}
+
+// End the program that a process left behind when somebody killed it.
+fn endOrphan(box: string) {
+    pid = commands.whole(farmcheck.smallText(box + "/pid"))
+    if !pid.ok || pid.value < 2 { return }
+    signalGroup("TERM", pid.value)
+    pause(1000)
+    signalGroup("KILL", pid.value)
+    host.remove(box + "/pid")
+}
+
+// ---- what it printed ----
+
+// The last `most` bytes of a file as text, without white space around them.
+fn words(path: string, most: u64) -> string {
+    size = host.size(path)
+    if !size.ok || size.value == 0 { return "" }
+    from = 0
+    if size.value > most { from = size.value - most }
+    b = host.readPart(path, from, size.value - from)
+    v = byteVector()
+    for x in b { push(mut v, x) }
+    return commands.trim(farmtext.asText(v))
+}
+
+// The end of the error output, or of the normal output when that is empty.
+fn complaint(box: string) -> string {
+    s = words(box + "/err", 1000)
+    if s == "" { s = words(box + "/out", 1000) }
+    return farmtext.tail(s, 1000)
+}

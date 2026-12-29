@@ -40,6 +40,12 @@ for name in names:
     assert code == 0 and 'usage: velashot ' + name in out + err, (name, code, out[:200], err[:300])
     code, out, err = run(os.path.join(tools, 'run.sh'), name, '--no-such-option')
     assert code == 2 and (out or err), (name, code, out[:200], err[:300])
+# The launcher lists each of them, except the ones that it starts itself for the flag of a
+# film and the scenes that `velashot pictures` draws.
+code, listed, err = run(os.path.join(root, 'velashot'), 'help')
+for name in names:
+    if name not in ('pick', 'layout', 'glb', 'lint', 'solids'):
+        assert '\n  ' + name + ' ' in listed, name + ' has no line in velashot help'
 # The three commands of tools/review.vel, with their own names.
 for name in ('lab', 'diff', 'review'):
     code, out, err = run(os.path.join(tools, 'run.sh'), name, 'one.png', '--help')

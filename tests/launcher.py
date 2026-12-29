@@ -127,6 +127,27 @@ assert (p.returncode, p.stdout) == (7, 'lint ' + at('.build/demo') + ' --size 64
 scene = open(os.path.join(stage, 'scene')).read()
 assert scene.startswith(at('.build/pick/scene.')) and os.listdir(at('.build/pick')) == [], scene
 run('stage a b\n', 0, 'the same film without --lint')
-left = [f for f in os.listdir(at('.build')) if f.startswith('build.')]
+# render --timeout: other flags go to the film, a film that is quicker keeps its status, and
+# a slower one ends with 124 without the half of its movie.
+run('stage --render\n', 0, 'in time', 'render', 'demo', 'out.mp4', '--timeout', '60')
+
+
+def render(*args, **more):
+    return subprocess.run([at('velashot'), 'render', 'demo', *args], capture_output=True, text=True, timeout=60, env={**env, **more}, cwd=stage)
+
+
+write(at('demo.vel'), '// Slow.\nfn main() {\n    print(arg(1) + arg(2) + arg(3) + arg(4))\n    while arg(3) == "--slow" { }\n    if arg(3) == "--bad" { fail("bad") }\n}\n')
+p = render('out.mp4', '--timeout=60', '--bad', 'x')
+assert (p.returncode, p.stdout) == (1, '--renderout.mp4--badx\n'), p
+p = render('out.mp4', '--slow', '--timeout', '1', 'x')
+assert p.returncode == 124 and p.stderr == 'velashot render: timed out after 1s rendering demo -> out.mp4\n', p
+p = render('out.mp4', '--slow', VELASHOT_RENDER_TIMEOUT='1')
+assert p.returncode == 124, p
+for word in ('0.5', '-1', 'x', '01'):
+    p = render('out.mp4', '--timeout', word)
+    assert p.returncode == 2 and p.stderr == f"velashot render: invalid --timeout '{word}' (expected integer seconds >= 1)\n", p
+assert render('out.mp4', '--timeout').returncode == 2
+assert subprocess.run(['pgrep', '-f', at('.build/demo')], capture_output=True).returncode == 1, 'a film goes on'
+left = [f for f in os.listdir(at('.build')) if f.startswith('build.') or f.startswith('.late.')]
 assert not left, left
 print('the launcher builds when it has to')

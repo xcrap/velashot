@@ -1,0 +1,438 @@
+// The render farm: it shares the frames of a film between Macs, checks every frame that
+// comes back, tries again elsewhere when one fails, and joins the movie.
+//
+// This package is the coordinator. packages/farmplan has made the plan. Each worker is a
+// process from packages/farmwork, and packages/farmqueue decides who gets which batch.
+import commands
+import farmcall
+import farmcheck
+import farmfleet
+import farmmux
+import farmplan
+import farmqueue
+import farmspec
+import farmstore
+import farmtext
+import farmwork
+import host
+import projectdoc
+import projectdocnum
+
+struct Outcome {
+    ok: bool
+    json: string
+}
+
+// What the coordinator knows about a worker, as numbers.
+const STATE = 0
+const STAGED = 1
+const GOOD = 2
+const BAD = 3
+const FRAMES = 4
+const STAGE = 5
+const RENDER = 6
+const MOVE = 7
+const FROM = 8
+const TO = 9
+const ALL = 10
+const SENT = 11
+const BYTES = 12
+// The batch it has, or farmqueue.NONE.
+const BATCH = 13
+const PID = 14
+// 0 while it works, 1 when it was told to go, 2 when it is gone.
+const GONE = 15
+// The batches of its own share, and the ones it had so far.
+const SHARE = 16
+const COUNT = 17
+const COLUMNS = 18
+
+// And as text.
+const SYSTEM = 0
+const CPU = 1
+const VERSION = 2
+const FREE = 3
+const FONTS = 4
+const ERROR = 5
+const TEXTS = 6
+
+const IDLE = 0
+const OK = 1
+const FAILED = 2
+const RETIRED = 3
+
+fn stateName(k: u64) -> string {
+    if k == OK { return "ok" }
+    if k == FAILED { return "failed" }
+    if k == RETIRED { return "retired" }
+    return "idle"
+}
+
+// Errors are a flat list of worker, phase, batch and message.
+fn addError(mut errors: stringVector, name: string, phase: string, batch: string, message: string) {
+    push(mut errors, name)
+    push(mut errors, phase)
+    push(mut errors, batch)
+    push(mut errors, message)
+}
+
+fn seconds(ns: u64) -> f64 {
+    return farmtext.rounded(f64(ns) / 1.0e9, 3)
+}
+
+// ---- tools/farm/json_out.blood: manifest.json ----
+
+fn manifest(conf: stringVector, fleet: stringVector, asked: u64, skipped: u64, pending: u64, q: u64[], w: u64[], facts: stringVector, errors: stringVector, good: bool, muxed: bool, wall: u64) -> Result {
+    d = vector()
+    projectdoc.begin(mut d)
+    top = vector()
+    list = stringVector()
+    farmplan.addCount(mut d, mut top, "version", 1)
+    projectdoc.addText(mut d, mut top, "run_id", conf[farmplan.RUN])
+    farmplan.addFlag(mut d, mut top, "ok", good)
+    projectdoc.addText(mut d, mut top, "binary", farmtext.base(conf[farmplan.BINARY]))
+    projectdoc.addText(mut d, mut top, "binary_sha256", conf[farmplan.SHA])
+    projectdoc.addText(mut d, mut top, "schedule", conf[farmplan.SCHEDULE])
+    farmplan.addCount(mut d, mut top, "batch_size", farmplan.whole(conf, farmplan.BATCH))
+    farmplan.addCount(mut d, mut top, "requested_frames", asked)
+    farmplan.addCount(mut d, mut top, "skipped_frames", skipped)
+    farmplan.addCount(mut d, mut top, "rendered_frames", q[farmqueue.FRAMES])
+    farmplan.addCount(mut d, mut top, "failed_frames", pending - q[farmqueue.FRAMES])
+    farmplan.addCount(mut d, mut top, "retries", q[farmqueue.RETRIES])
+    work = 0
+    render = 0
+    lanes = w.len / COLUMNS
+    for i in 0..lanes {
+        at = i * COLUMNS
+        if w[at + STAGED] == 1 { work = work + w[at + RENDER] + w[at + MOVE] + w[at + STAGE] }
+        render = render + w[at + RENDER]
+    }
+    speed = 0.0
+    if wall > 0 && work > 0 { speed = farmtext.rounded(f64(work) / f64(wall), 3) }
+    farmplan.addReal(mut d, mut top, "wall_s", seconds(wall))
+    farmplan.addReal(mut d, mut top, "worker_sum_s", seconds(work))
+    farmplan.addReal(mut d, mut top, "render_sum_s", seconds(render))
+    farmplan.addReal(mut d, mut top, "speedup", speed)
+    projectdoc.addText(mut d, mut top, "out_dir", conf[farmplan.OUT])
+    movie = ""
+    if muxed { movie = conf[farmplan.MUX] }
+    farmplan.addMaybe(mut d, mut top, "mux", movie)
+    farmtext.words(conf[farmplan.EXTRA], mut list)
+    farmplan.addList(mut d, mut top, "extra_args", list)
+    env = stringVector()
+    farmtext.words(conf[farmplan.ENV], mut env)
+    farmtext.envNames(env, mut list)
+    farmplan.addList(mut d, mut top, "env_keys", list)
+    items = vector()
+    for i in 0..lanes {
+        p = vector()
+        at = i * COLUMNS
+        projectdoc.addText(mut d, mut p, "name", farmfleet.field(fleet, i, farmfleet.NAME))
+        projectdoc.addText(mut d, mut p, "host", farmfleet.field(fleet, i, farmfleet.HOST))
+        farmplan.addMaybe(mut d, mut p, "user", farmfleet.field(fleet, i, farmfleet.USER))
+        farmplan.addCount(mut d, mut p, "port", farmfleet.port(fleet, i))
+        farmplan.addFlag(mut d, mut p, "local", farmfleet.isLocal(fleet, i))
+        farmplan.addReal(mut d, mut p, "weight", farmfleet.weight(fleet, i))
+        farmplan.addMaybe(mut d, mut p, "os", facts[i * TEXTS + SYSTEM])
+        farmplan.addMaybe(mut d, mut p, "arch", facts[i * TEXTS + CPU])
+        farmplan.addMaybe(mut d, mut p, "macos_version", facts[i * TEXTS + VERSION])
+        if facts[i * TEXTS + FREE] == "" { projectdoc.add(mut d, mut p, "free_disk_gib", projectdoc.NULL) } else {
+            farmplan.addReal(mut d, mut p, "free_disk_gib", projectdocnum.read(facts[i * TEXTS + FREE]))
+        }
+        projectdoc.addText(mut d, mut p, "status", stateName(w[at + STATE]))
+        farmplan.addFlag(mut d, mut p, "staged", w[at + STAGED] == 1)
+        farmplan.addCount(mut d, mut p, "batches_completed", w[at + GOOD])
+        farmplan.addCount(mut d, mut p, "batches_failed", w[at + BAD])
+        farmplan.addCount(mut d, mut p, "frames", w[at + FRAMES])
+        farmplan.addReal(mut d, mut p, "stage_s", seconds(w[at + STAGE]))
+        farmplan.addReal(mut d, mut p, "render_s", seconds(w[at + RENDER]))
+        farmplan.addReal(mut d, mut p, "transfer_s", seconds(w[at + MOVE]))
+        spent = 0
+        if w[at + FROM] > 0 && w[at + TO] > w[at + FROM] { spent = w[at + TO] - w[at + FROM] }
+        farmplan.addReal(mut d, mut p, "elapsed_s", seconds(spent))
+        farmplan.addCount(mut d, mut p, "cas_uploaded_blobs", w[at + SENT])
+        farmplan.addCount(mut d, mut p, "cas_reused_blobs", w[at + ALL] - w[at + SENT])
+        farmplan.addCount(mut d, mut p, "cas_uploaded_bytes", w[at + BYTES])
+        farmplan.addMaybe(mut d, mut p, "error", facts[i * TEXTS + ERROR])
+        push(mut items, projectdoc.made(mut d, p))
+    }
+    projectdoc.add(mut d, mut top, "workers", projectdoc.listed(mut d, items))
+    clear(mut items)
+    for k in 0..errors.len / 4 {
+        p = vector()
+        if errors[k * 4] != "" { projectdoc.addText(mut d, mut p, "worker", errors[k * 4]) }
+        projectdoc.addText(mut d, mut p, "phase", errors[k * 4 + 1])
+        if errors[k * 4 + 2] != "" {
+            n = commands.whole(errors[k * 4 + 2])
+            farmplan.addCount(mut d, mut p, "batch_id", n.value)
+        }
+        projectdoc.addText(mut d, mut p, "error", errors[k * 4 + 3])
+        push(mut items, projectdoc.made(mut d, p))
+    }
+    projectdoc.add(mut d, mut top, "errors", projectdoc.listed(mut d, items))
+    return projectdoc.pretty(d, projectdoc.made(mut d, top))
+}
+
+// ---- tools/farm/execute.blood ----
+
+fn number(s: string) -> u64 {
+    n = commands.whole(s)
+    if !n.ok { fail("farm: a worker sent a damaged message") }
+    return n.value
+}
+
+fn asText(data: u8[]) -> string {
+    v = byteVector()
+    for x in data { push(mut v, x) }
+    return farmtext.asText(v)
+}
+
+// Take a message of worker `i`.
+fn hear(message: string, i: u64, conf: stringVector, fleet: stringVector, frames: vector, batches: vector, mut q: u64[], mut w: u64[], mut facts: stringVector, mut errors: stringVector) {
+    words = stringVector()
+    farmtext.words(message, mut words)
+    name = "[" + farmfleet.field(fleet, i, farmfleet.NAME) + "] "
+    at = i * COLUMNS
+    b = w[at + BATCH]
+    stopped = q[farmqueue.ABORTED] == 1 && host.hostStopped() > 0
+    if words[0] == "log" {
+        farmcall.log(name + words[1])
+        return
+    }
+    if words[0] == "ready" {
+        for k in 0..5 { facts[i * TEXTS + k] = words[1 + k] }
+        w[at + STATE] = OK
+        w[at + STAGED] = 1
+        w[at + STAGE] = number(words[6])
+        w[at + ALL] = number(words[7])
+        w[at + SENT] = number(words[8])
+        w[at + BYTES] = number(words[9])
+        return
+    }
+    w[at + BATCH] = farmqueue.NONE
+    if words[0] == "setup" {
+        if stopped {
+            q[farmqueue.RUNNING] = q[farmqueue.RUNNING] - 1
+            return
+        }
+        w[at + STATE] = FAILED
+        facts[i * TEXTS + ERROR] = words[1]
+        farmcall.log(name + "setup failed: " + words[1])
+        addError(mut errors, farmfleet.field(fleet, i, farmfleet.NAME), "setup", "", words[1])
+        if farmqueue.dead(mut q, i, b) { giveUp(mut facts, "all workers failed: " + words[1]) }
+        return
+    }
+    from = batches[b * farmplan.STEP]
+    to = batches[b * farmplan.STEP + 1]
+    range = farmspec.rangeText(frames, from, to)
+    if words[0] == "done" {
+        farmqueue.good(mut q, i, to - from)
+        spent = number(words[1])
+        w[at + GOOD] = w[at + GOOD] + 1
+        w[at + FRAMES] = w[at + FRAMES] + to - from
+        w[at + RENDER] = w[at + RENDER] + spent
+        w[at + MOVE] = w[at + MOVE] + number(words[2])
+        rate = 0.0
+        if spent > 0 { rate = f64(to - from) * 1.0e9 / f64(spent) }
+        label = "batch #" + text(b + 1) + "/" + text(q[farmqueue.BATCHES])
+        if w[at + SHARE] > 0 && w[at + COUNT] <= w[at + SHARE] { label = "batch " + text(w[at + COUNT]) + "/" + text(w[at + SHARE]) }
+        farmcall.log(name + label + " (" + range + "): " + commands.fixed(f64(spent) / 1.0e9, 1) + "s (" + commands.fixed(rate, 2) + " fps)")
+        return
+    }
+    if stopped {
+        q[farmqueue.RUNNING] = q[farmqueue.RUNNING] - 1
+        return
+    }
+    w[at + BAD] = w[at + BAD] + 1
+    told = farmqueue.bad(mut q, i, b)
+    end = " (retrying)"
+    if !told.again {
+        end = " (permanent)"
+        addError(mut errors, farmfleet.field(fleet, i, farmfleet.NAME), "render", text(b), words[1])
+    }
+    if told.retired {
+        end = end + " [worker retired]"
+        w[at + STATE] = RETIRED
+        facts[i * TEXTS + ERROR] = words[1]
+    }
+    farmcall.log(name + "batch #" + text(b) + " (" + range + ") failed: " + words[1] + end)
+}
+
+// The last text of `facts` is the reason why the farm gave up.
+fn giveUp(mut facts: stringVector, reason: string) {
+    if facts[facts.len - 1] == "" { facts[facts.len - 1] = reason }
+}
+
+// A worker process is gone though nobody told it to go. End its film and give its batch
+// to another one.
+fn lost(i: u64, conf: stringVector, fleet: stringVector, mut q: u64[], mut w: u64[], mut facts: stringVector, mut errors: stringVector) {
+    at = i * COLUMNS
+    farmcall.endOrphan(farmwork.boxOf(conf, i))
+    name = farmfleet.field(fleet, i, farmfleet.NAME)
+    message = "the worker process ended unexpectedly"
+    farmcall.log("[" + name + "] " + message)
+    w[at + STATE] = FAILED
+    facts[i * TEXTS + ERROR] = message
+    addError(mut errors, name, "worker", "", message)
+    b = w[at + BATCH]
+    w[at + BATCH] = farmqueue.NONE
+    if farmqueue.dead(mut q, i, b) { giveUp(mut facts, "all workers failed: " + message) }
+}
+
+fn warn(fleet: stringVector, facts: stringVector) {
+    versions = stringVector()
+    fonts = stringVector()
+    for i in 0..farmfleet.count(fleet) {
+        version = facts[i * TEXTS + VERSION]
+        if version != "" {
+            major = commands.cut(version, 0, farmtext.index(version, '.'))
+            if !farmtext.has(versions, major) { push(mut versions, major) }
+            if !farmtext.has(fonts, facts[i * TEXTS + FONTS]) { push(mut fonts, facts[i * TEXTS + FONTS]) }
+        }
+    }
+    sort(mut versions)
+    if versions.len > 1 { farmcall.log("warning: fleet mixes macOS major versions (" + joinText(versions, ", ") + "); verify rendered output consistency") }
+    if fonts.len > 1 { farmcall.log("warning: the Macs have different versions of the fonts of macOS; text in those fonts can differ between frames") }
+}
+
+// Start a process for each worker, hand out the batches and wait for the end.
+fn work(conf: stringVector, fleet: stringVector, assets: stringVector, files: stringVector, frames: vector, batches: vector, mut q: u64[], mut w: u64[], mut facts: stringVector, mut errors: stringVector) -> Result<bool> {
+    lanes = farmfleet.count(fleet)
+    for i in 0..lanes {
+        farmcall.privateFolder(farmwork.boxOf(conf, i))?
+        for b in 0..q[farmqueue.BATCHES] { if batches[b * farmplan.STEP + 2] == i { w[i * COLUMNS + SHARE] = w[i * COLUMNS + SHARE] + 1 } }
+    }
+    // The workers look whether this process still lives.
+    here = commands.letters(text(host.hostProcess()))
+    done = host.tryWrite(conf[farmplan.TEMP] + "/farm", here)
+    host.hostStopWatch()
+    for i in 0..lanes {
+        pid = host.worker(i, "")
+        if pid == i64(0) { farmwork.serve(conf, fleet, assets, files, frames, batches, i) }
+        w[i * COLUMNS + PID] = u64(pid)
+        w[i * COLUMNS + BATCH] = farmqueue.NONE
+    }
+    open = lanes
+    noted = false
+    while open > 0 {
+        signal = host.hostStopped()
+        if signal > 0 && !noted {
+            noted = true
+            farmcall.log("signal " + text(signal) + " received; stopping dispatch and cleaning up workers...")
+            farmqueue.abort(mut q)
+            giveUp(mut facts, "interrupted by signal " + text(signal))
+            note = commands.letters("stop\n")
+            done = host.tryWrite(conf[farmplan.TEMP] + "/stop", note)
+        }
+        nap = 0
+        for i in 0..lanes {
+            at = i * COLUMNS
+            while host.hostWorkerReady(i) == 1 {
+                data = host.receive(i)
+                hear(asText(data), i, conf, fleet, frames, batches, mut q, mut w, mut facts, mut errors)
+            }
+            if w[at + GONE] != 2 && host.hostWorkerReady(i) == 2 {
+                if w[at + GONE] == 0 { lost(i, conf, fleet, mut q, mut w, mut facts, mut errors) }
+                code = host.hostWaitWithin(i64(w[at + PID]), 5000)
+                w[at + GONE] = 2
+                w[at + TO] = host.now()
+                open = open - 1
+            }
+        }
+        for i in 0..lanes {
+            at = i * COLUMNS
+            if w[at + GONE] == 0 && w[at + BATCH] == farmqueue.NONE {
+                b = farmqueue.next(mut q, i)
+                if b == farmqueue.NONE {
+                    end = array(4)
+                    sent = host.order(i, end)
+                    w[at + GONE] = 1
+                } else if b != farmqueue.WAIT {
+                    order = array(3)
+                    order[0] = b
+                    order[1] = q[farmqueue.HEAD + b * farmqueue.BATCH + farmqueue.TRIES]
+                    if farmqueue.failedOn(q, b, i) { order[2] = 1000 }
+                    if w[at + FROM] == 0 { w[at + FROM] = host.now() }
+                    w[at + BATCH] = b
+                    w[at + COUNT] = w[at + COUNT] + 1
+                    sent = host.order(i, order)
+                }
+            }
+            if w[at + GONE] != 2 { nap = w[at + PID] }
+        }
+        // Wait a moment. The worker is asked again above, so its end is not lost.
+        if nap > 0 { code = host.hostWaitWithin(i64(nap), 20) }
+    }
+    host.hostWorkersEnd()
+    // A lost worker could not clean up after itself.
+    for i in 0..lanes {
+        if facts[i * TEXTS + ERROR] == "the worker process ended unexpectedly" && conf[farmplan.KEEP] == "" {
+            box = farmwork.boxOf(conf, i)
+            clean = farmwork.cleanUp(conf, fleet, i, box)
+            if !clean.ok { farmcall.log("[" + farmfleet.field(fleet, i, farmfleet.NAME) + "] cleanup warning: " + clean.error) }
+        }
+    }
+    return success(true)
+}
+
+// Carry a plan out. The answer has the text of manifest.json, which also stands in the
+// output folder.
+fn run(mut conf: stringVector, fleet: stringVector, assets: stringVector, asked: vector, frames: vector, skipped: vector, batches: vector) -> Result<Outcome> {
+    started = host.now()
+    farmcheck.makeFolder(conf[farmplan.OUT])?
+    temp = farmcall.newFolder(conf[farmplan.TEMP], "velashot-farm-")?
+    conf[farmplan.TEMP] = temp
+    lanes = farmfleet.count(fleet)
+    q = farmqueue.make(batches, lanes, farmplan.whole(conf, farmplan.RETRIES))
+    w = array(lanes * COLUMNS)
+    facts = stringVector()
+    for k in 0..lanes * TEXTS + 1 { push(mut facts, "") }
+    errors = stringVector()
+    if skipped.len > 0 { farmcall.log("resume: " + text(skipped.len) + " frame(s) present, " + text(frames.len) + " remaining") }
+    if frames.len > 0 {
+        done = prepared(conf, fleet, assets, frames, batches, mut q, mut w, mut facts, mut errors)
+        if !done.ok {
+            farmcall.removeTree(temp)
+            if conf[farmplan.CONTROL] != "" { farmcall.removeTree(conf[farmplan.CONTROL]) }
+            return failure(done.error)
+        }
+    }
+    warn(fleet, facts)
+    reason = facts[facts.len - 1]
+    if reason != "" && errors.len == 0 { addError(mut errors, "", "coordinator", "", reason) }
+    good = frames.len == q[farmqueue.FRAMES] && q[farmqueue.ABORTED] == 0
+    muxed = false
+    if good && conf[farmplan.MUX] != "" {
+        host.hostStopWatch()
+        joined = farmmux.join(conf, asked)
+        if joined.ok {
+            muxed = true
+            farmcall.log("muxed " + text(asked.len) + " frame(s) -> " + conf[farmplan.MUX])
+        } else {
+            good = false
+            addError(mut errors, "", "mux", "", joined.error)
+            farmcall.log("mux failed: " + joined.error)
+        }
+    }
+    if conf[farmplan.CONTROL] != "" { farmcall.removeTree(conf[farmplan.CONTROL]) }
+    if conf[farmplan.KEEP] == "" { farmcall.removeTree(temp) } else if frames.len > 0 { farmcall.log("kept the local stages in " + temp) }
+    json = manifest(conf, fleet, asked.len, skipped.len, frames.len, q, w, facts, errors, good, muxed, host.now() - started)?
+    farmcheck.placedText(conf[farmplan.OUT] + "/manifest.json", json, conf[farmplan.RUN])?
+    return success(Outcome(good, json))
+}
+
+fn prepared(conf: stringVector, fleet: stringVector, assets: stringVector, frames: vector, batches: vector, mut q: u64[], mut w: u64[], mut facts: stringVector, mut errors: stringVector) -> Result<bool> {
+    files = stringVector()
+    remote = false
+    for i in 0..farmfleet.count(fleet) { if !farmfleet.isLocal(fleet, i) { remote = true } }
+    if remote {
+        farmstore.list(conf[farmplan.BINARY], farmwork.program(conf), assets, mut files)?
+        if files[0] != conf[farmplan.SHA] { return failure("the film changed after the plan was made") }
+        if conf[farmplan.STORE] == "" {
+            box = conf[farmplan.TEMP] + "/main"
+            farmcall.privateFolder(box)?
+            farmwork.makeBundle(conf, files, box)?
+        }
+    }
+    return work(conf, fleet, assets, files, frames, batches, mut q, mut w, mut facts, mut errors)
+}

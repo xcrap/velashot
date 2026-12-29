@@ -1,0 +1,449 @@
+// A store of files by content on every worker, so that a second run sends only what
+// changed. The film and its assets get the SHA-256 of their content as a name:
+//
+//     ~/.cache/velashot/cas/<64 letters>
+//
+// Three commands on the worker do the work, and each reads the list of files from its
+// standard input. The first tells which files are missing, the second takes them, checks
+// each one against its name and keeps it. The third checks the ones that this run needs
+// and lays them out as bin/ and work/ below the folder of the run.
+//
+// Files stand in one stringVector: checksum, size, name on the worker, mode, file here.
+import commands
+import farmassets
+import farmcall
+import farmplan
+import farmspec
+import farmssh
+import farmtar
+import farmtext
+import host
+import projectdocpath
+
+// ---- tools/farm/cas.blood ----
+
+const PACKED = ".png .jpg .jpeg .exr .hdr .mp4 .mov .gz .zst .zip .webp .flac .ogg"
+const ROW = 5
+// A folder of a run that is older than a day belongs to a farm that was killed.
+const STALE_MINUTES = 1440
+
+fn isPacked(path: string) -> bool {
+    return farmtext.among(commands.lower(farmtext.ending(farmtext.base(path))), PACKED)
+}
+
+// Whether gzip pays for these files. Pictures and movies are packed already.
+fn worthPacking(files: stringVector) -> bool {
+    loose = 0
+    tight = 0
+    for i in 0..files.len / ROW {
+        n = commands.whole(files[i * ROW + 1])
+        if isPacked(files[i * ROW + 2]) { tight = tight + n.value } else { loose = loose + n.value }
+    }
+    return loose >= 4096 && loose > tight
+}
+
+fn safePart(part: string) -> bool {
+    if part == "" || part == "." || part == ".." || !(farmtext.letter(part[0]) || farmtext.digit(part[0]) || part[0] == '.') { return false }
+    for c in part { if !farmtext.letter(c) && !farmtext.digit(c) && c != '.' && c != '_' && c != '-' { return false } }
+    return true
+}
+
+// A folder for the store: ~/NAME or an absolute path that belongs to nobody else.
+fn checkCache(raw: string) -> Result {
+    if raw == "" { return failure(farmtext.wrong("remote cache must be a non-empty path")) }
+    if farmtext.hasNul(raw) || farmtext.hasSpace(raw) { return failure(farmtext.wrong("remote cache must not contain whitespace or NUL: '" + raw + "'")) }
+    if commands.ends(raw, "/") || contains(raw, "//") { return failure(farmtext.wrong("remote cache must be normalized with no trailing slash: '" + raw + "'")) }
+    home = commands.starts(raw, "~/")
+    if !home && raw[0] != '/' { return failure(farmtext.wrong("remote cache must start with '/' or '~/': '" + raw + "'")) }
+    parts = stringVector()
+    farmspec.pathParts(raw, mut parts)
+    if home { farmspec.pathParts(commands.after(raw, 1), mut parts) }
+    if !home && (farmtext.has(parts, ".") || farmtext.has(parts, "..")) { return failure(farmtext.wrong("remote cache must be normalized with no '..': '" + raw + "'")) }
+    for p in parts { if !safePart(p) { return failure(farmtext.wrong("remote cache contains unsafe path segment: '" + raw + "'")) } }
+    if home { return success(raw) }
+    if farmspec.ofSystem(parts) { return failure(farmtext.wrong("remote cache may not point inside system directory: '" + raw + "'")) }
+    n = farmspec.temporary(parts)
+    if n > 0 {
+        if parts.len < n + 1 { return failure(farmtext.wrong("remote cache must be a subdirectory of " + raw)) }
+    } else if parts.len < 3 { return failure(farmtext.wrong("remote cache outside /tmp must have depth >= 3: '" + raw + "'")) }
+    return success(raw)
+}
+
+// The same folder as a word of a shell, which puts in the home folder of the account.
+fn cacheWord(cache: string) -> string {
+    if commands.starts(cache, "~/") { return "\"$HOME\"/" + farmtext.quote(commands.after(cache, 2)) }
+    return farmtext.quote(cache)
+}
+
+// ---- the list of files ----
+
+fn add(mut files: stringVector, name: string, path: string, mode: string) -> Result<bool> {
+    sum = host.hashFile(path)
+    size = host.size(path)
+    if !sum.ok || !size.ok { return failure("asset missing during CAS manifest build: " + name) }
+    push(mut files, sum.value)
+    push(mut files, text(size.value))
+    push(mut files, name)
+    push(mut files, mode)
+    push(mut files, path)
+    return success(true)
+}
+
+// The film as bin/NAME and every asset below work/.
+fn list(binary: string, name: string, assets: stringVector, mut files: stringVector) -> Result<bool> {
+    clear(mut files)
+    if !projectdocpath.isFile(binary) { return failure("binary missing during CAS manifest build: " + binary) }
+    add(mut files, "bin/" + name, binary, "0755")?
+    for i in 0..assets.len / 2 {
+        mode = "0644"
+        if farmassets.isProgram(assets[i * 2 + 1]) { mode = "0755" }
+        add(mut files, "work/" + assets[i * 2], assets[i * 2 + 1], mode)?
+    }
+    return success(true)
+}
+
+// One line for each file with a tab between checksum, size, name and mode.
+fn listText(files: stringVector) -> Result {
+    b = byteVector()
+    for i in 0..files.len / ROW {
+        sum = files[i * ROW]
+        name = files[i * ROW + 2]
+        if sum.len != 64 || !farmtext.hex(sum) { return failure("invalid sha256 in CAS manifest for '" + name + "'") }
+        if farmtext.hasControl(name) { return failure(farmtext.wrong("asset path contains tab/newline/NUL unsupported by CAS: '" + name + "'")) }
+        push(mut b, sum + "\t" + files[i * ROW + 1] + "\t" + name + "\t" + files[i * ROW + 3] + "\n")
+    }
+    return success(farmtext.asText(b))
+}
+
+fn different(files: stringVector) -> u64 {
+    seen = dict()
+    n = 0
+    for i in 0..files.len / ROW {
+        if !hasKey(seen, files[i * ROW]) { n = n + 1 }
+        seen[files[i * ROW]] = 1
+    }
+    return n
+}
+
+// The files that a worker asked for, each content once. An answer that names anything else
+// is refused.
+fn missing(said: string, files: stringVector, mut out: stringVector) -> Result<bool> {
+    clear(mut out)
+    place = dict()
+    for i in 0..files.len / ROW { if !hasKey(place, files[i * ROW]) { place[files[i * ROW]] = i + 1 } }
+    lines = stringVector()
+    commands.lines(said, mut lines)
+    wanted = array(files.len / ROW)
+    for line in lines {
+        sum = commands.trim(line)
+        if sum != "" {
+            if sum.len != 64 || !farmtext.hex(sum) { return failure("remote CAS probe returned invalid hash: '" + sum + "'") }
+            if !hasKey(place, sum) { return failure("remote CAS probe requested unknown hash: '" + sum + "'") }
+            wanted[place[sum] - 1] = 1
+        }
+    }
+    for i in 0..wanted.len { if wanted[i] == 1 { for k in 0..ROW { push(mut out, files[i * ROW + k]) } } }
+    return success(true)
+}
+
+// ---- archives ----
+
+// Write an archive of files: `rows` has the name in it, the mode as digits and the file for
+// each. The system's `cat` moves the content, so a large file never fills the memory.
+fn archive(box: string, rows: stringVector, path: string, level: string) -> Result<bool> {
+    folder = box + "/pieces"
+    farmcall.removeTree(folder)
+    farmcall.privateFolder(folder)?
+    raw = path
+    if level != "" { raw = path + ".raw" }
+    script = byteVector()
+    push(mut script, "set -e\nexec >" + farmtext.quote(raw) + "\n")
+    piece = byteVector()
+    total = 0
+    for i in 0..rows.len / 3 {
+        size = host.size(rows[i * 3 + 2])
+        if !size.ok { return failure(rows[i * 3 + 2] + ": cannot read it") }
+        mode = 420
+        if rows[i * 3 + 1] == "0755" { mode = 493 }
+        farmtar.before(rows[i * 3], mode, size.value, mut piece)
+        total = total + piece.len + size.value
+        data = heap(piece.len)
+        for k in 0..piece.len { data[k] = piece[k] }
+        done = host.tryWrite(folder + "/" + text(i), data)
+        if !done.ok { return failure(folder + ": cannot write there. Is the disk full?") }
+        push(mut script, "cat -- " + farmtext.quote(folder + "/" + text(i)) + " " + farmtext.quote(rows[i * 3 + 2]) + "\n")
+        clear(mut piece)
+        farmtar.pushZeros(mut piece, farmtar.padding(size.value))
+    }
+    farmtar.pushZeros(mut piece, 1024)
+    total = total + piece.len
+    data = heap(piece.len)
+    done = host.tryWrite(folder + "/end", data)
+    if !done.ok { return failure(folder + ": cannot write there. Is the disk full?") }
+    push(mut script, "cat -- " + farmtext.quote(folder + "/end") + "\n")
+    if level != "" {
+        push(mut script, "exec >" + farmtext.quote(path) + "\ngzip " + level + " -n -c -- " + farmtext.quote(raw) + "\n")
+    }
+    if !projectdocpath.writeText(folder + "/script", farmtext.asText(script)) { return failure(folder + ": cannot write there. Is the disk full?") }
+    words = stringVector()
+    push(mut words, "/bin/sh")
+    push(mut words, folder + "/script")
+    none = stringVector()
+    r = farmcall.run(words, none, farmcall.Call(box, "", "", "", 3600000, true))
+    size = host.size(raw)
+    if level != "" { host.remove(raw) }
+    farmcall.removeTree(folder)
+    if !r.ok { return failure(r.error) }
+    d = r.value
+    if d.end != farmcall.End.Ended { return failure("the archive for the workers was stopped") }
+    if d.status != 0 { return failure("gzip failed (rc=" + text(d.status) + "): " + farmcall.complaint(box)) }
+    if !size.ok || size.value != total { return failure("a file changed while it was read for the workers") }
+    return success(true)
+}
+
+// ---- the three commands ----
+
+fn probeWords() -> string {
+    v = stringVector()
+    push(mut v, "set -eu")
+    push(mut v, "mkdir -p \"$cas\"")
+    push(mut v, "tab=$(printf '\\t')")
+    push(mut v, "while IFS=\"$tab\" read -r h sz rel mode; do")
+    push(mut v, "  [ -n \"$h\" ] || continue")
+    push(mut v, "  case \"$h\" in *[!0-9a-f]*) echo 'bad hash' >&2; exit 2 ;; esac")
+    push(mut v, "  [ \"${#h}\" -eq 64 ] || { echo 'bad hash len' >&2; exit 2; }")
+    push(mut v, "  p=\"$cas/$h\"")
+    push(mut v, "  if [ -f \"$p\" ] && [ ! -L \"$p\" ]; then")
+    push(mut v, "    actual=$(wc -c < \"$p\" | tr -d ' ')")
+    push(mut v, "    if [ \"$actual\" = \"$sz\" ]; then")
+    push(mut v, "      touch \"$p\" 2>/dev/null || true")
+    push(mut v, "      continue")
+    push(mut v, "    fi")
+    push(mut v, "  fi")
+    push(mut v, "  printf '%s\\n' \"$h\"")
+    push(mut v, "done")
+    return joinText(v, "\n")
+}
+
+fn uploadWords() -> string {
+    v = stringVector()
+    push(mut v, "set -eu")
+    push(mut v, "umask 077")
+    push(mut v, "mkdir -p \"$cas\"")
+    push(mut v, "stage=\"$cas/.incoming.$$\"")
+    push(mut v, "rm -rf -- \"$stage\"")
+    push(mut v, "mkdir -p \"$stage\"")
+    push(mut v, "trap 'rm -rf -- \"$stage\"' EXIT")
+    push(mut v, "trap 'exit 130' HUP INT TERM")
+    push(mut v, "COPYFILE_DISABLE=1 tar \"$tar_flag\" - -C \"$stage\"")
+    push(mut v, "for f in \"$stage\"/*; do")
+    push(mut v, "  [ -e \"$f\" ] || continue")
+    push(mut v, "  h=$(basename \"$f\")")
+    push(mut v, "  case \"$h\" in *[!0-9a-f]*) echo \"invalid blob name: $h\" >&2; exit 2 ;; esac")
+    push(mut v, "  [ \"${#h}\" -eq 64 ] || { echo \"invalid blob len: $h\" >&2; exit 2; }")
+    push(mut v, "  if [ ! -f \"$f\" ] || [ -L \"$f\" ]; then echo \"non-regular blob: $h\" >&2; exit 2; fi")
+    push(mut v, "  got=$(shasum -a 256 \"$f\" | awk '{print $1}')")
+    push(mut v, "  if [ \"$got\" != \"$h\" ]; then")
+    push(mut v, "    echo \"sha256 mismatch for $h: got $got\" >&2")
+    push(mut v, "    exit 3")
+    push(mut v, "  fi")
+    // The archive has no dates, and the oldest files are the first to go.
+    push(mut v, "  touch \"$f\"")
+    push(mut v, "  chmod 0444 \"$f\"")
+    push(mut v, "  mv -f -- \"$f\" \"$cas/$h\"")
+    push(mut v, "done")
+    return joinText(v, "\n")
+}
+
+// A worker may use the folder when nobody has it, when it is empty, or when an earlier farm
+// made it. The mark tells which worker of which run has it.
+fn claimWords() -> string {
+    v = stringVector()
+    push(mut v, "if [ -L \"$root\" ]; then echo 'remote root is a symlink' >&2; exit 2; fi")
+    push(mut v, "if [ -e \"$root\" ]; then")
+    push(mut v, "  if [ ! -d \"$root\" ] || [ ! -O \"$root\" ]; then echo 'remote root belongs to somebody else' >&2; exit 2; fi")
+    push(mut v, "fi")
+    push(mut v, "mkdir -p \"$root\"")
+    // The list comes before the look for the mark, because another worker may write both now.
+    push(mut v, "other=$(ls -A \"$root\" | grep -v \"^$mark\" || true)")
+    push(mut v, "if [ -n \"$other\" ] && [ ! -f \"$root/$mark\" ]; then echo 'remote root has files that the farm did not put there' >&2; exit 2; fi")
+    push(mut v, "chmod 0700 \"$root\"")
+    // A link is there with its words or not at all.
+    push(mut v, "echo \"$owner\" > \"$root/$mark.$$\"")
+    push(mut v, "if ! ln -- \"$root/$mark.$$\" \"$root/$mark\" 2>/dev/null; then")
+    push(mut v, "  was=$(cat \"$root/$mark\" 2>/dev/null) || was=")
+    push(mut v, "  if [ \"$was\" != \"$owner\" ]; then")
+    push(mut v, "    why=")
+    push(mut v, "    if [ \"${was%-w*}\" = \"${owner%-w*}\" ]; then why='another worker of this farm uses the remote root. Is this Mac in the fleet twice?'")
+    push(mut v, "    elif pgrep -f \"$running\" >/dev/null; then why='a film of another farm still runs in the remote root'")
+    push(mut v, "    fi")
+    push(mut v, "    if [ -n \"$why\" ]; then rm -f -- \"$root/$mark.$$\"; echo \"$why\" >&2; exit 2; fi")
+    push(mut v, "    mv -f -- \"$root/$mark.$$\" \"$root/$mark\"")
+    push(mut v, "  fi")
+    push(mut v, "fi")
+    push(mut v, "rm -f -- \"$root/$mark.$$\"")
+    push(mut v, "ok=0")
+    push(mut v, "cleanup_fail() { if [ \"$ok\" -eq 0 ]; then rm -rf -- \"$root\"; fi; }")
+    push(mut v, "trap cleanup_fail EXIT")
+    push(mut v, "trap 'exit 130' HUP INT TERM")
+    push(mut v, "mkdir -p \"$root/bin\" \"$root/work/assets\" \"$root/work/target\" \"$root/out\"")
+    return joinText(v, "\n")
+}
+
+fn layWords() -> string {
+    v = stringVector()
+    push(mut v, "tab=$(printf '\\t')")
+    push(mut v, "list=\"$root/list\"")
+    push(mut v, "cat > \"$list\"")
+    push(mut v, "while IFS=\"$tab\" read -r h sz rel mode; do")
+    push(mut v, "  [ -n \"$h\" ] || continue")
+    push(mut v, "  case \"$h\" in *[!0-9a-f]*) echo 'bad hash' >&2; exit 2 ;; esac")
+    push(mut v, "  [ \"${#h}\" -eq 64 ] || { echo 'bad hash len' >&2; exit 2; }")
+    push(mut v, "  if [ ! -f \"$cas/$h\" ] || [ -L \"$cas/$h\" ]; then echo \"missing CAS blob: $h\" >&2; exit 3; fi")
+    push(mut v, "  echo \"$h  $h\"")
+    push(mut v, "done < \"$list\" | sort -u > \"$root/sums\"")
+    push(mut v, "[ \"$(wc -l < \"$root/sums\")\" -gt 0 ] || { echo 'missing CAS blob' >&2; exit 3; }")
+    push(mut v, "if ! bad=$(cd \"$cas\" && shasum -a 256 -c \"$root/sums\" 2>/dev/null); then")
+    push(mut v, "  printf '%s\\n' \"$bad\" | while IFS=: read -r h state; do")
+    push(mut v, "    [ \"$state\" = ' OK' ] && continue")
+    push(mut v, "    case \"$h\" in ''|*[!0-9a-f]*) continue ;; esac")
+    push(mut v, "    rm -f -- \"$cas/$h\"")
+    push(mut v, "  done")
+    push(mut v, "  echo 'missing CAS blob: a stored file was damaged' >&2")
+    push(mut v, "  exit 3")
+    push(mut v, "fi")
+    push(mut v, "while IFS=\"$tab\" read -r h sz rel mode; do")
+    push(mut v, "  [ -n \"$h\" ] || continue")
+    push(mut v, "  case \"$rel\" in")
+    push(mut v, "    bin/*|work/*) ;;")
+    push(mut v, "    *) echo \"bad relpath: $rel\" >&2; exit 2 ;;")
+    push(mut v, "  esac")
+    push(mut v, "  case \"/$rel/\" in")
+    push(mut v, "    */../*) echo \"traversal relpath: $rel\" >&2; exit 2 ;;")
+    push(mut v, "  esac")
+    push(mut v, "  src=\"$cas/$h\"")
+    push(mut v, "  dst=\"$root/$rel\"")
+    push(mut v, "  mkdir -p \"$(dirname \"$dst\")\"")
+    push(mut v, "  rm -f -- \"$dst\"")
+    push(mut v, "  if [ \"$mode\" = 0755 ]; then")
+    push(mut v, "    cp -c -- \"$src\" \"$dst\" 2>/dev/null || cp -- \"$src\" \"$dst\"")
+    push(mut v, "    chmod 0755 \"$dst\"")
+    push(mut v, "  else")
+    push(mut v, "    cp -c -- \"$src\" \"$dst\" 2>/dev/null || ln -- \"$src\" \"$dst\" 2>/dev/null || cp -- \"$src\" \"$dst\"")
+    push(mut v, "  fi")
+    push(mut v, "done < \"$list\"")
+    push(mut v, "rm -f -- \"$list\" \"$root/sums\"")
+    push(mut v, "ok=1")
+    push(mut v, "trap - EXIT HUP INT TERM")
+    return joinText(v, "\n")
+}
+
+fn tidyWords() -> string {
+    v = stringVector()
+    push(mut v, "find \"$cas\" -maxdepth 1 -name '.incoming.*' -mmin +120 -exec rm -rf -- {} + 2>/dev/null || true")
+    push(mut v, "if [ \"$max_kib\" -gt 0 ]; then")
+    push(mut v, "  total_kib=$(du -sk \"$cas\" 2>/dev/null | awk '{print $1}')")
+    push(mut v, "  total_kib=${total_kib:-0}")
+    push(mut v, "  if [ \"$total_kib\" -gt \"$max_kib\" ]; then")
+    push(mut v, "    ls -1tr \"$cas\" 2>/dev/null | while read -r name; do")
+    push(mut v, "      [ \"$total_kib\" -gt \"$max_kib\" ] || break")
+    push(mut v, "      [ \"${#name}\" -eq 64 ] || continue")
+    push(mut v, "      case \"$name\" in *[!0-9a-f]*) continue ;; esac")
+    push(mut v, "      p=\"$cas/$name\"")
+    push(mut v, "      { [ -f \"$p\" ] && [ ! -L \"$p\" ]; } || continue")
+    push(mut v, "      sz_kib=$(du -sk \"$p\" 2>/dev/null | awk '{print $1}')")
+    push(mut v, "      sz_kib=${sz_kib:-0}")
+    push(mut v, "      rm -f -- \"$p\"")
+    push(mut v, "      if [ \"$total_kib\" -ge \"$sz_kib\" ]; then total_kib=$((total_kib - sz_kib)); else total_kib=0; fi")
+    push(mut v, "    done")
+    push(mut v, "  fi")
+    push(mut v, "fi")
+    push(mut v, "case \"$(basename \"$root\")\" in")
+    push(mut v, "  velashot-farm-*)")
+    push(mut v, "    for old in \"$(dirname \"$root\")\"/velashot-farm-*; do")
+    push(mut v, "      { [ -d \"$old\" ] && [ ! -L \"$old\" ] && [ -O \"$old\" ] && [ \"$old\" != \"$root\" ] && [ -f \"$old/$mark\" ]; } || continue")
+    push(mut v, "      [ -n \"$(find \"$old/$mark\" -mmin \"+$stale_min\" 2>/dev/null)\" ] || continue")
+    push(mut v, "      rm -rf -- \"$old\" 2>/dev/null || true")
+    push(mut v, "    done")
+    push(mut v, "    ;;")
+    push(mut v, "esac")
+    return joinText(v, "\n")
+}
+
+fn probeScript(cache: string) -> Result {
+    checkCache(cache)?
+    return success("cas=" + cacheWord(cache) + "\n" + probeWords())
+}
+
+fn uploadScript(cache: string, packed: bool) -> Result {
+    checkCache(cache)?
+    flag = "-xf"
+    if packed { flag = "-xzf" }
+    return success("cas=" + cacheWord(cache) + "\ntar_flag=" + flag + "\n" + uploadWords())
+}
+
+// `owner` is the name of the run, "-w" and the number of the worker.
+fn claimScript(root: string, owner: string) -> Result {
+    farmspec.checkRemoteRoot(root)?
+    return success("set -eu\nroot=" + farmtext.quote(root) + "\nmark=" + farmplan.MARK + "\nowner=" + farmtext.quote(owner) + "\nrunning=" + farmtext.quote(farmplan.running(root)) + "\n" + claimWords() + "\n")
+}
+
+fn layScript(cache: string, root: string, owner: string, most: u64, stale: u64) -> Result {
+    checkCache(cache)?
+    claim = claimScript(root, owner)?
+    s = "cas=" + cacheWord(cache) + "\nmax_kib=" + text(most * 1048576) + "\nstale_min=" + text(stale) + "\n"
+    return success(s + claim + layWords() + "\n" + tidyWords())
+}
+
+// ---- one worker ----
+
+struct Sent {
+    all: u64
+    sent: u64
+    bytes: u64
+}
+
+fn once(conf: stringVector, fleet: stringVector, i: u64, box: string, files: stringVector) -> Result<Sent> {
+    names = box + "/files"
+    words = listText(files)?
+    if !projectdocpath.writeText(names, words) { return failure(names + ": cannot write it. Is the disk full?") }
+    limit = farmplan.whole(conf, farmplan.STAGE)
+    o = farmssh.order("CAS probe", limit)
+    o.input = names
+    farmssh.run(conf, fleet, i, box, probeScript(conf[farmplan.CACHE])?, o)?
+    wanted = stringVector()
+    missing(farmcall.words(box + "/out", 16777216), files, mut wanted)?
+    bytes = 0
+    if wanted.len > 0 {
+        packed = worthPacking(wanted)
+        rows = stringVector()
+        for k in 0..wanted.len / ROW {
+            push(mut rows, wanted[k * ROW])
+            push(mut rows, "0644")
+            push(mut rows, wanted[k * ROW + 4])
+        }
+        level = ""
+        if packed { level = "-1" }
+        path = box + "/upload.tar"
+        archive(box, rows, path, level)?
+        size = host.size(path)
+        if size.ok { bytes = size.value }
+        o.label = "CAS upload"
+        o.input = path
+        done = farmssh.run(conf, fleet, i, box, uploadScript(conf[farmplan.CACHE], packed)?, o)
+        host.remove(path)
+        if !done.ok { return failure(done.error) }
+    }
+    o.label = "CAS materialize"
+    o.input = names
+    farmssh.run(conf, fleet, i, box, layScript(conf[farmplan.CACHE], farmplan.remoteRoot(conf, fleet, i), farmplan.owner(conf, i), farmplan.whole(conf, farmplan.CACHE_GB), STALE_MINUTES)?, o)?
+    return success(Sent(different(files), wanted.len / ROW, bytes))
+}
+
+// Send what is missing and lay out the run. Another farm can throw a file out of the store
+// between the first command and the last, so that failure gets a second try.
+fn stage(conf: stringVector, fleet: stringVector, i: u64, box: string, files: stringVector) -> Result<Sent> {
+    first = once(conf, fleet, i, box, files)
+    if first.ok || !contains(first.error, "missing CAS blob") { return first }
+    return once(conf, fleet, i, box, files)
+}
