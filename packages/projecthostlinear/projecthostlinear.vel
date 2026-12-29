@@ -1,0 +1,733 @@
+import exr
+import host
+import linalg
+import mediaexr
+import num
+import projectdoc
+import projectdocfx
+import projectdocpath
+import projectdocscene
+import projecthostclock
+import projecthostcurve
+import projecthostoptical
+import projecthostplayer
+import projectmediareel
+import projectrenderscene
+import shape
+import videoin
+
+// The linear engine: stacks camera movies and EXR pictures in scene-linear light, and never
+// turns them into display colors on the way. For `--engine linear`.
+//
+//     scene = projecthostlinear.scene(mut d, p, start, end, "prores", clear)?
+//     s = vector()
+//     reel = vector()
+//     at = projecthostlinear.open(mut d, scene, p.summary, mut s, mut reel)?
+//     c = projecthostlinear.plateOf(s, at)
+//     projecthostlinear.draw(d, s, at, mut reel, frame, mut c)?
+//     projecthostlinear.close(mut reel)
+//
+// `p` is a projectrenderscene.Project. For one picture:
+//
+//     projecthostlinear.still(mut d, p, frame, clear, mut c)?
+//
+// `c` is a plate: u64[] of 8 + width * height * 4 words, with the pixels, the points as f64
+// bits, 4 and zeros in front, then associated linear Rec. 709 RGBA as f64 bits, rows from
+// the top. Every value is finite, one that a HALF can hold, and within 65504 of zero. The
+// alpha is 0 to 1, and exactly 1 everywhere unless the output is `clear`. A color without
+// any alpha is light that is added.
+//
+// A layer covers the whole canvas. It is a movie, an EXR still or an EXR sequence, with an
+// opacity, an exposure in stops and one of four ways to mix: normal, add, multiply and
+// matte. A frame depends on nothing but its number.
+//
+// A camera is read through packages/videoin, which takes the Rec. 709 curve for sRGB and
+// clips to 0..1. `scene709` puts the right curve back. What lies outside 0..1 is lost, where
+// upstream keeps it.
+
+const MOST_PIXELS = 8847360
+const MOST_PLATES = 8
+const MOST_FRAMES = 10000
+const BROKEN = "linear plate contains nonfinite pixels or invalid alpha"
+
+// ---- src/mac/linear_stack.h: how a layer mixes ----
+
+const OVER = 0
+const EMIT = 1
+const MULTIPLY = 2
+const MATTE = 3
+
+// ---- an open scene ----
+//
+// Words of a scene in `s`.
+const WIDTH = 0
+const HEIGHT = 1
+const START = 2
+const STOP = 3
+const CLEAR = 4
+const LAYERS = 5
+const PLATES = 6
+const GLOW = 7
+const PEAK = 13
+const CAMERAS = 14
+const SCENE = 15
+
+// Words of an EXR source: 0 a still, 1 a pattern, 2 a list, 3 a live one that has no files
+// yet; the number of its first picture, how many there are, and the nodes of its path and
+// its layer.
+const PLATE = 5
+
+// Words of a layer.
+const INDEX = 0
+const AT = 1
+const END = 2
+const FROM = 3
+const SOURCE = 4
+const CLOCK = 5
+const BY_PICTURE = 11
+const RAMP = 12
+const OPACITY = 13
+const MOVES = 14
+const STOPS = 15
+const MODE = 16
+const LAYER = 17
+
+// Where the pictures of a layer come from.
+const CAMERA = 0
+const FILES = 1
+
+// ---- project/host/project_linear.blood: the checks ----
+
+fn scene(mut d: vector, p: projectrenderscene.Project, start: i64, end: i64, codec: string, clear: bool) -> Result<u64> {
+    made = projectrenderscene.scene(mut d, p, projectdocscene.Scene(start, end, codec, 17, true))?
+    return success(projectdoc.with(mut d, made, "transparent", projectdoc.flag(clear)))
+}
+
+fn sized(d: vector, p: u64, key: string) -> u64 { return projecthostplayer.size(d, projectdoc.get(d, p, key)) }
+
+fn natural(d: vector, v: u64, key: string) -> u64 { return projecthostclock.natural(d, v, key, 0) }
+
+fn checkScene(d: vector, p: u64) -> Result<bool> {
+    projecthostplayer.checkSpec(d, p)?
+    w = natural(d, p, "width")
+    h = natural(d, p, "height")
+    count = projectdoc.getInt(d, p, "end", 0) - projectdoc.getInt(d, p, "start", 0)
+    if natural(d, p, "rate_num") > 2147483647 || natural(d, p, "rate_den") > 2147483647 || count > 4294967295 || w > 4096 || h > 4096 || w * h > MOST_PIXELS {
+        return failure("linear: expected a 32-bit movie clock and up to 4096 x 2160 pixels by area")
+    }
+    codec = projectdoc.getText(d, p, "codec")
+    sequence = codec == "exr_sequence"
+    if sequence && count > i64(MOST_FRAMES) { return failure("linear: an EXR sequence requires 1..10000 frames") }
+    known = sequence || codec == "prores" || codec == "exr" && count == 1
+    // The proof picture and the preview draw one frame after another themselves.
+    known = known || codec == "png"
+    shutter = projectdoc.getInt(d, p, "shutter_deg", 0) > 0 && projectdoc.getInt(d, p, "shutter_samples", 1) > 1
+    if !known || projectdoc.getFlag(d, p, "draft", false) || projectdoc.getInt(d, p, "video_bitrate_kbps", 0) != 0 || projecthostclock.filled(d, p, "proof_rgb") || shutter {
+        return failure("linear: expected ProRes, one EXR or an EXR sequence, without shutter, draft, bitrate or proof background")
+    }
+    more = sized(d, p, "comps") + sized(d, p, "groups") + sized(d, p, "luts") + sized(d, p, "surfaces")
+    if sized(d, p, "files") > 2 || sized(d, p, "images") + sized(d, p, "exr_sequences") > 16 || more > 0 {
+        return failure("linear: at most two cameras and sixteen EXR sources, without groups or LUTs")
+    }
+    return success(true)
+}
+
+fn modeOf(blend: string) -> Result<u64> {
+    if blend == "normal" { return success(OVER) }
+    if blend == "add" { return success(EMIT) }
+    if blend == "multiply" { return success(MULTIPLY) }
+    if blend == "matte" { return success(MATTE) }
+    return failure("expected normal, add, multiply or matte blending")
+}
+
+// The opacity and exposure of clip `i`, and how it mixes.
+fn styleInto(d: vector, c: u64, i: u64, mut w: u64[], mut s: vector) -> Result<bool> {
+    name = projecthostclock.clipName(i)
+    if natural(d, c, "comp") != 0 { return failure(name + ".comp: precomps require the Metal renderer") }
+    if projectdoc.getFlag(d, c, "picture_clock", false) && natural(d, c, "exr_seq") == 0 { return failure(name + ": picture clock requires an EXR sequence") }
+    other = projectdoc.getInt(d, c, "parent", -1) != -1 || projectdoc.getInt(d, c, "matte_route", 0) != 0 || projectdoc.getFlag(d, c, "adjustment", false)
+    other = other || projecthostclock.filled(d, c, "pan") || projecthostclock.filled(d, c, "generator") || projecthostclock.filled(d, c, "gradient") || projecthostclock.filled(d, c, "particles")
+    other = other || projecthostclock.filled(d, c, "glyph") || projecthostclock.filled(d, c, "pin") || projecthostclock.filled(d, c, "path")
+    if other { return failure(name + ": linear rendering requires an independent camera or EXR plate") }
+    opacity = projecthostplayer.real(d, projectdoc.get(d, c, "opacity"))
+    if !(opacity >= 0.0 && opacity <= 1.0) { return failure(name + ": expected opacity in 0..1") }
+    mode = modeOf(projectdoc.getText(d, c, "blend"))
+    if !mode.ok { return failure(name + ": " + mode.error) }
+    curves = projectdoc.get(d, c, "curves")
+    for j in 0..projecthostplayer.size(d, curves) {
+        if projectdoc.getText(d, projectdoc.item(d, curves, j), "name") != "opacity" { return failure(name + ": linear plates only animate opacity and exposure") }
+    }
+    effects = projectdoc.get(d, c, "effects")
+    stops = 0
+    n = projecthostplayer.size(d, effects)
+    if n > 0 {
+        fx = projectdoc.item(d, effects, 0)
+        args = projectdoc.get(d, fx, "args")
+        tracks = projectdoc.get(d, fx, "curves")
+        good = n == 1 && projectdoc.getText(d, fx, "kind") == "exposure" && projecthostplayer.size(d, args) == 1 && projecthostplayer.size(d, tracks) == 1
+        if good { good = projectdoc.number(d, projectdoc.item(d, args, 0), 1.0) == 0.0 && projectdoc.getText(d, projectdoc.item(d, tracks, 0), "name") == "stops" }
+        if !good { return failure(name + ": expected a single exposure track") }
+        keys = projectdoc.get(d, projectdoc.item(d, tracks, 0), "keys")
+        count = projecthostplayer.size(d, keys)
+        if count == 0 || count > 65536 { return failure(name + ": expected 1..65536 exposure keys") }
+        stops = projecthostcurve.keysInto(d, keys, "stops", -16.0, 16.0, mut s)?
+    }
+    w[OPACITY] = floatBits(opacity)
+    w[MOVES] = projecthostcurve.transformInto(d, curves, mut s)?
+    w[STOPS] = stops
+    w[MODE] = mode.value
+    return success(true)
+}
+
+// The last tick of a clip that must exist in its source.
+fn lastPicture(c: projecthostclock.Clock, long: u64) -> u64 {
+    if c.reverse { return projecthostclock.ticks(c, 0) / c.scale }
+    return projecthostclock.ticks(c, long - 1) / c.scale
+}
+
+// Compiles clip `i`. `cams` and `plates` say how many pictures each source has; the stills
+// are the first of the plates.
+fn layerInto(d: vector, p: u64, c: u64, i: u64, cams: vector, plates: vector, mut s: vector) -> Result<u64> {
+    name = projecthostclock.clipName(i)
+    long = natural(d, c, "duration")
+    at = natural(d, c, "at")
+    if long == 0 || at + long < at || at >= natural(d, p, "end") || at + long <= natural(d, p, "start") { return failure(name + ": expected a positive overlapping interval") }
+    r = projecthostplayer.boxOf(d, c, i, "rect")?
+    crop = projecthostplayer.boxOf(d, c, i, "crop")?
+    if r.x != 0.0 || r.y != 0.0 || r.w != f64(natural(d, p, "width")) || r.h != f64(natural(d, p, "height")) || crop.w != 0.0 || crop.h != 0.0 {
+        return failure(name + ": linear rendering requires uncropped canvas-size plates")
+    }
+    clock = projecthostclock.clockOf(d, p, c, i)?
+    w = array(LAYER)
+    styleInto(d, c, i, mut w, mut s)?
+    w[INDEX] = i
+    w[AT] = at
+    w[END] = at + long
+    w[CLOCK] = clock.first
+    w[CLOCK + 1] = clock.step
+    if clock.reverse { w[CLOCK + 2] = 1 }
+    w[CLOCK + 3] = clock.scale
+    w[CLOCK + 4] = clock.nsNum
+    w[CLOCK + 5] = clock.nsDen
+    image = natural(d, c, "image")
+    series = natural(d, c, "exr_seq")
+    file = natural(d, c, "file")
+    bent = projecthostclock.filled(d, c, "ramp")
+    byPicture = projectdoc.getFlag(d, c, "picture_clock", false)
+    normal = natural(d, c, "speed_num") == 1 && natural(d, c, "speed_den") == 1
+    stills = sized(d, p, "images")
+    w[FROM] = FILES
+    if image != 0 {
+        if series != 0 || image > stills || file != 0 || bent { return failure(name + ": invalid linear EXR source") }
+        w[SOURCE] = image - 1
+        // A still shows picture 0 for ever.
+        w[CLOCK] = 0
+        w[CLOCK + 1] = 0
+        w[CLOCK + 2] = 0
+        return success(kept(mut s, w))
+    }
+    frames = 0
+    which = "camera"
+    if series != 0 {
+        which = "EXR sequence"
+        if file != 0 || series > sized(d, p, "exr_sequences") { return failure(name + ": invalid linear EXR sequence") }
+        w[SOURCE] = stills + series - 1
+        if w[SOURCE] >= plates.len { return failure(name + ": invalid linear EXR sequence slot") }
+        frames = plates[w[SOURCE]]
+    } else {
+        w[FROM] = CAMERA
+        w[SOURCE] = file
+        if file >= cams.len { return failure(name + ": invalid camera slot") }
+        frames = cams[file]
+    }
+    past = name + ": source picture past " + which + " end"
+    if byPicture {
+        if bent || clock.reverse || !normal { return failure(name + ".picture_clock: expected a 1x EXR sequence without a ramp") }
+        if clock.first >= frames { return failure(past) }
+        if long > frames - clock.first { return failure(past) }
+        w[BY_PICTURE] = 1
+    } else if bent {
+        spec = projectdoc.get(d, c, "ramp")
+        if !normal || natural(d, spec, "source_frames") != frames { return failure(name + ": invalid " + which + " ramp clock") }
+        w[RAMP] = projecthostclock.rampInto(d, spec, i, clock, long, frames, mut s)?
+    } else if lastPicture(clock, long) >= frames { return failure(past) }
+    return success(kept(mut s, w))
+}
+
+fn kept(mut s: vector, w: u64[]) -> u64 {
+    at = s.len
+    for x in w { push(mut s, x) }
+    return at
+}
+
+// The most plates on one frame. A frame can only have more than the one before it where a
+// layer starts.
+fn peakOf(s: vector, layers: vector, start: u64) -> Result<u64> {
+    peak = 0
+    frame = 0
+    for l in layers {
+        at = s[l + AT]
+        if at < start { at = start }
+        n = 0
+        for k in layers { if s[k + AT] <= at && s[k + END] > at { n = n + 1 } }
+        if n > MOST_PLATES && (peak <= MOST_PLATES || at < frame) { frame = at }
+        if n > peak { peak = n }
+    }
+    if peak > MOST_PLATES { return failure("frame " + text(frame) + ": more than eight linear plates") }
+    return success(peak)
+}
+
+// ---- src/mac/linear_camera_mac.m: which movies are cameras ----
+
+// The movie of file `path`, with the checks of upstream. The answer is its number in the reel.
+fn camera(d: vector, media: u64, path: string, p: u64, mut reel: vector) -> Result<u64> {
+    source = projecthostplayer.sourceOf(d, media, path, false)
+    if source == projecthostplayer.NOWHERE { return failure("no media record for " + path) }
+    json = projectdoc.get(d, projectdoc.item(d, media, source), "json")
+    if projectdoc.getText(d, json, "video_codec") != "hevc" || projectdoc.truthy(d, projectdoc.get(d, json, "alpha_capable")) { return failure("expected an opaque HEVC camera track") }
+    movie = projectmediareel.movieOf(d, mut reel, source)?
+    tags = videoin.tags(movie)
+    if tags.primaries != 1 || tags.transfer != 1 || tags.matrix != 1 { return failure("expected tagged Rec.709 primaries, transfer and matrix") }
+    pixels = projectdoc.getText(d, json, "pixel_format")
+    if pixels != "yuv420p10le" && pixels != "yuv422p10le" { return failure("expected 10-bit HEVC 4:2:0 or 4:2:2") }
+    if tags.turn >= videoin.sheared { return failure("unsupported camera rotation or scale") }
+    size = projectmediareel.size(reel, source)
+    if size.width != natural(d, p, "width") || size.height != natural(d, p, "height") { return failure("camera size differs from canvas") }
+    onGrid(d, p, source, mut reel)?
+    return success(source)
+}
+
+// Whether every picture starts where the project has a frame. The starts are whole
+// nanoseconds, so they may be one off.
+fn onGrid(d: vector, p: u64, source: u64, mut reel: vector) -> Result<bool> {
+    n = projectmediareel.count(d, mut reel, source)?
+    if n == 0 { return failure("no visible camera pictures") }
+    top = natural(d, p, "rate_num")
+    bottom = natural(d, p, "rate_den")
+    first = projectmediareel.startOf(d, mut reel, source, 0)?
+    for i in 1..n {
+        start = projectmediareel.startOf(d, mut reel, source, i)? - first
+        want = linalg.wideDivide(linalg.wideProduct(i * bottom, projecthostclock.SECOND), top)
+        if start > want.quotient + 1 || start + 1 < want.quotient { return failure("camera picture " + text(i) + " starts off the requested frame grid") }
+    }
+    return success(true)
+}
+
+// ---- opening ----
+
+// Words of the EXR sources, the stills first, and how many pictures each has.
+fn platesInto(d: vector, p: u64, mut s: vector, mut counts: vector) -> Result<u64> {
+    at = s.len
+    images = projectdoc.get(d, p, "images")
+    for i in 0..projecthostplayer.size(d, images) {
+        push(mut s, 0)
+        push(mut s, 0)
+        push(mut s, 1)
+        push(mut s, projectdoc.item(d, images, i))
+        push(mut s, projectdoc.NONE)
+        push(mut counts, 1)
+    }
+    rows = projectdoc.get(d, p, "exr_sequences")
+    for i in 0..projecthostplayer.size(d, rows) {
+        row = projectdoc.item(d, rows, i)
+        kind = natural(d, row, "kind")
+        n = natural(d, row, "count")
+        if n == 0 { return failure("linear sequence bound no frames") }
+        origin = projectdoc.getInt(d, row, "frame_origin", 0)
+        if kind == 1 {
+            spec = projectdoc.getText(d, row, "spec")
+            numbered(spec, origin)?
+            numbered(spec, origin + i64(n) - 1)?
+        }
+        push(mut s, kind)
+        push(mut s, u64(origin))
+        push(mut s, n)
+        push(mut s, projectdoc.get(d, row, "spec"))
+        push(mut s, projectdoc.get(d, row, "layer"))
+        push(mut counts, n)
+    }
+    return success(at)
+}
+
+fn glowInto(d: vector, p: u64, mut s: vector) -> Result<u64> {
+    v = projectdoc.get(d, p, "optical_glow")
+    if projectdoc.isNothing(v) { return success(0) }
+    tint = projectdoc.get(d, v, "tint")
+    if projecthostplayer.size(d, tint) != 3 { return failure("tint requires exactly three RGB fractions") }
+    at = s.len
+    push(mut s, floatBits(projecthostplayer.real(d, projectdoc.get(d, v, "strength"))))
+    push(mut s, floatBits(projecthostplayer.real(d, projectdoc.get(d, v, "radius"))))
+    push(mut s, floatBits(projecthostplayer.real(d, projectdoc.get(d, v, "threshold"))))
+    push(mut s, floatBits(projecthostplayer.real(d, projectdoc.get(d, v, "knee"))))
+    for i in 0..3 { push(mut s, floatBits(projecthostplayer.real(d, projectdoc.item(d, tint, i)))) }
+    if !projecthostoptical.valid(glowAt(s, at)) { return failure("expected strength and RGB tint in 0..1, radius in 0..256 px, threshold in 0..65504 and knee in 0..threshold") }
+    return success(at)
+}
+
+fn glowAt(s: vector, at: u64) -> projecthostoptical.Glow {
+    return projecthostoptical.Glow(fromBits(s[at]), fromBits(s[at + 1]), fromBits(s[at + 2]), fromBits(s[at + 3]), fromBits(s[at + 4]), fromBits(s[at + 5]), fromBits(s[at + 6]))
+}
+
+// Checks the scene, opens its movies and compiles its clips into `s`. A reel that is open
+// already stays, so that a preview can open a changed scene with warm movies.
+fn open(mut d: vector, p: u64, summary: u64, mut s: vector, mut reel: vector) -> Result<u64> {
+    if s.len == 0 { push(mut s, 0) }
+    checkScene(d, p)?
+    if reel.len == 0 { projectmediareel.open(mut d, summary, 0, "", mut reel)? }
+    media = projectdoc.get(d, summary, "media")
+    glow = glowInto(d, p, mut s)?
+    cams = vector()
+    sources = vector()
+    files = projectdoc.get(d, p, "files")
+    for i in 0..projecthostplayer.size(d, files) {
+        source = camera(d, media, projectdoc.textOf(d, projectdoc.item(d, files, i)), p, mut reel)?
+        push(mut sources, source)
+        push(mut cams, projectmediareel.count(d, mut reel, source)?)
+    }
+    plates = vector()
+    table = platesInto(d, p, mut s, mut plates)?
+    layers = vector()
+    clips = projectdoc.get(d, p, "clips")
+    for i in 0..projecthostplayer.size(d, clips) { push(mut layers, layerInto(d, p, projectdoc.item(d, clips, i), i, cams, plates, mut s)?) }
+    peak = peakOf(s, layers, natural(d, p, "start"))?
+    list = s.len
+    push(mut s, layers.len)
+    for l in layers { push(mut s, l) }
+    movies = s.len
+    push(mut s, sources.len)
+    for x in sources { push(mut s, x) }
+    w = array(SCENE)
+    w[WIDTH] = natural(d, p, "width")
+    w[HEIGHT] = natural(d, p, "height")
+    w[START] = natural(d, p, "start")
+    w[STOP] = natural(d, p, "end")
+    if projectdoc.getFlag(d, p, "transparent", false) { w[CLEAR] = 1 }
+    w[LAYERS] = list
+    w[PLATES] = table
+    w[GLOW] = glow
+    w[PEAK] = peak
+    w[CAMERAS] = movies
+    return success(kept(mut s, w))
+}
+
+fn close(mut reel: vector) { projectmediareel.close(mut reel) }
+
+// What the scene needs, for a preflight.
+fn capacity(mut d: vector, s: vector, at: u64, p: u64) -> u64 {
+    e = vector()
+    projectdoc.addInt(mut d, mut e, "video_sources", i64(s[s[at + CAMERAS]]))
+    projectdoc.addInt(mut d, mut e, "image_sources", i64(sized(d, p, "images") + sized(d, p, "exr_sequences")))
+    projectdoc.addInt(mut d, mut e, "custom_fonts", 0)
+    projectdoc.addInt(mut d, mut e, "peak_layers", i64(s[at + PEAK]))
+    projectdoc.addInt(mut d, mut e, "peak_triangles", 0)
+    return projectdoc.made(mut d, e)
+}
+
+fn plate(width: u64, height: u64) -> u64[] {
+    c = array(8 + width * height * 4)
+    c[0] = width
+    c[1] = height
+    c[2] = floatBits(f64(width))
+    c[3] = floatBits(f64(height))
+    c[4] = 4
+    return move c
+}
+
+fn plateOf(s: vector, at: u64) -> u64[] { return plate(s[at + WIDTH], s[at + HEIGHT]) }
+
+// ---- reading a picture ----
+
+fn finite(x: u64) -> bool { return x >> 52 & 0x7FF != 0x7FF }
+
+// Rounds to HALF, as a file with whole floats is read, and says whether all is well.
+fn sound(mut p: u64[], wide: bool) -> bool {
+    one = floatBits(1.0)
+    i = 8
+    while i < p.len {
+        for k in 0..4 {
+            x = p[i + k]
+            if !finite(x) { return false }
+            if wide {
+                if num.abs(fromBits(x)) >= 65520.0 { return false }
+                p[i + k] = floatBits(projecthostoptical.half(fromBits(x)))
+            }
+        }
+        a = p[i + 3]
+        if a > one && a != 1 << 63 { return false }
+        i = i + 4
+    }
+    return true
+}
+
+// The file of frame `v`. A plain %d or %04d puts the sign in front of all the digits, as in
+// -0003, where C has -003.
+fn numbered(spec: string, v: i64) -> Result {
+    if v >= 0 || !mediaexr.anyOf('%', spec) { return mediaexr.numbered(spec, v) }
+    at = mediaexr.conversion(spec, false)?
+    end = mediaexr.conversion(spec, true)?
+    plain = mediaexr.anyOf(spec[end], "di")
+    for i in at + 1..end { if (spec[i] < '0' || spec[i] > '9') && !mediaexr.anyOf(spec[i], "hljztL") { plain = false } }
+    if spec[at + 1] > '0' && spec[at + 1] <= '9' { plain = false }
+    if !plain { return mediaexr.numbered(spec, v) }
+    head = mediaexr.plain(projectdocpath.cut(spec, 0, at))
+    all = mediaexr.numbered(spec, i64(0) - v)?
+    return success(head + "-" + projectdocpath.cut(all, head.len, all.len))
+}
+
+// The file of picture `number` of the EXR source at `r`.
+fn fileOf(d: vector, s: vector, r: u64, number: u64) -> Result {
+    spec = projectdoc.textOf(d, s[r + 3])
+    if number >= s[r + 2] { return failure("the sequence holds " + text(s[r + 2]) + " frames, picture " + text(number) + " is past the end") }
+    if s[r] == 0 { return success(spec) }
+    if s[r] == 1 { return numbered(spec, i64(s[r + 1]) + i64(number)) }
+    if s[r] == 3 { return failure("a live source needs its frames first") }
+    path = mediaexr.line(spec, number)
+    if path == "" { return failure("the sequence has no file for picture " + text(number)) }
+    return success(path)
+}
+
+// What the shelf of the process calls layer `name` of an EXR file, as it is on disk now.
+fn keyOf(path: string, name: string, mut key: u64[]) -> bool {
+    if host.hostIdentity(path, mut key) == 0 { return false }
+    mark = 0x6c696e656172
+    for c in name { mark = num.hash2(mark, c) }
+    key[7] = mark
+    return true
+}
+
+// Reads an EXR file of the size of the canvas. The process keeps the last few, and reads a
+// file again when it has changed.
+fn exrInto(path: string, name: string, mut p: u64[]) -> Result<bool> {
+    key = array(8)
+    if !keyOf(path, name, mut key) { return failure("missing EXR plate: " + path) }
+    if host.hostShelfSize(key) == p.len { if host.hostShelfTake(key, mut p) == 1 { return success(true) } }
+    data = host.read(path)
+    good = exr.rec709(data, name)
+    if !good.ok { return failure(path + ": " + good.error) }
+    found = exr.probe(data, name)
+    if !found.ok { return failure(path + ": " + found.error) }
+    info = found.value
+    if info.width != p[0] || info.height != p[1] {
+        part = "top level"
+        if name != "" { part = name }
+        return failure("EXR plate " + part + " is " + text(info.width) + "x" + text(info.height) + ", expected " + text(p[0]) + "x" + text(p[1]))
+    }
+    done = exr.decode(data, name, mut p)
+    if !done.ok { return failure(path + ": " + done.error) }
+    if !sound(mut p, info.kind == exr.floatKind) { return failure(BROKEN) }
+    host.hostShelfKeep(key, p)
+    return success(true)
+}
+
+// The light of a Rec. 709 signal that was read as sRGB. Exact at 4097 places, straight
+// lines between them, spaced by the square root of the light.
+fn curve709() -> f64[] {
+    t = floats(4098)
+    for i in 0..4098 {
+        r = f64(i) / 4096.0
+        light = r * r
+        v = 12.92 * light
+        if light > 0.0031308 { v = 1.055 * num.pow(light, 1.0 / 2.4) - 0.055 }
+        t[i] = v / 4.5
+        if v >= 0.081242858 { t[i] = num.pow((v + 0.099296827) / 1.099296827, 1.0 / 0.45) }
+    }
+    return move t
+}
+
+fn scene709(mut p: u64[]) {
+    t = curve709()
+    i = 8
+    while i < p.len {
+        for k in 0..3 {
+            x = sqrt(num.clamp01(fromBits(p[i + k]))) * 4096.0
+            n = u64(x)
+            part = x - f64(n)
+            p[i + k] = floatBits(projecthostoptical.half(t[n] + (t[n + 1] - t[n]) * part))
+        }
+        p[i + 3] = floatBits(1.0)
+        i = i + 4
+    }
+}
+
+fn nameOf(d: vector, s: vector, r: u64) -> string {
+    if s[r + 4] == projectdoc.NONE { return "" }
+    return projectdoc.textOf(d, s[r + 4])
+}
+
+// The EXR files that a frame shows, each with its layer and only once.
+fn filesOf(d: vector, s: vector, at: u64, frame: u64, mut paths: stringVector, mut names: stringVector) -> Result<bool> {
+    layers = s[at + LAYERS]
+    for i in 0..s[layers] {
+        l = s[layers + 1 + i]
+        if !shows(s, l, frame) || s[l + FROM] != FILES { continue }
+        r = s[at + PLATES] + s[l + SOURCE] * PLATE
+        path = fileOf(d, s, r, pictureOf(s, l, frame - s[l + AT]))
+        if !path.ok { return failure(path.error) }
+        name = nameOf(d, s, r)
+        known = false
+        for k in 0..paths.len { if paths[k] == path.value && names[k] == name { known = true } }
+        if known { continue }
+        push(mut paths, path.value)
+        push(mut names, name)
+    }
+    return success(true)
+}
+
+fn read(d: vector, s: vector, at: u64, l: u64, mut reel: vector, number: u64, mut p: u64[]) -> Result<bool> {
+    if s[l + FROM] == FILES {
+        r = s[at + PLATES] + s[l + SOURCE] * PLATE
+        return exrInto(fileOf(d, s, r, number)?, nameOf(d, s, r), mut p)
+    }
+    projectmediareel.read(d, mut reel, s[s[at + CAMERAS] + 1 + s[l + SOURCE]], i64(number), mut p)?
+    scene709(mut p)
+    return success(true)
+}
+
+// ---- src/mac/shaders/linear_stack.metal: mixing ----
+//
+// Upstream carries two floats for every number, and rounds once at the end. A double has as
+// many digits as those two.
+
+struct Gain {
+    // What the light is multiplied by, and what the alpha is.
+    light: f64
+    cover: f64
+    mode: u64
+}
+
+fn isZero(x: u64) -> bool { return x << 1 == 0 }
+
+// Mixes the plate `q` into `p` and says whether `p` needs rounding.
+fn mix(mut p: u64[], q: u64[], g: Gain) -> bool {
+    if g.mode == MULTIPLY {
+        shaded(mut p, q, g)
+        return true
+    }
+    if g.mode == MATTE {
+        cut(mut p, q, g)
+        return true
+    }
+    unit = g.cover == 1.0 && g.light == 1.0
+    one = floatBits(1.0)
+    rough = false
+    i = 8
+    while i < p.len {
+        if unit && (q[i + 3] == one || isZero(p[i]) && isZero(p[i + 1]) && isZero(p[i + 2]) && isZero(p[i + 3])) {
+            // Kept bit by bit.
+            for k in 0..4 { p[i + k] = q[i + k] }
+        } else {
+            a = fromBits(q[i + 3]) * g.cover
+            if a != 0.0 || g.light != 0.0 && !(isZero(q[i]) && isZero(q[i + 1]) && isZero(q[i + 2])) {
+                keep = 1.0 - a
+                for k in 0..3 { p[i + k] = floatBits(fromBits(p[i + k]) * keep + fromBits(q[i + k]) * g.light) }
+                p[i + 3] = floatBits(fromBits(p[i + 3]) * keep + a)
+                rough = true
+            }
+        }
+        i = i + 4
+    }
+    return rough
+}
+
+// The plate is the shadow that the picture lies in. The alpha stays.
+fn shaded(mut p: u64[], q: u64[], g: Gain) {
+    i = 8
+    while i < p.len {
+        open = 1.0 - fromBits(q[i + 3]) * g.cover
+        for k in 0..3 {
+            f = open + fromBits(q[i + k]) * g.light
+            if f != 1.0 { p[i + k] = floatBits(fromBits(p[i + k]) * f) }
+        }
+        i = i + 4
+    }
+}
+
+// The alpha of the plate cuts everything below it.
+fn cut(mut p: u64[], q: u64[], g: Gain) {
+    i = 8
+    while i < p.len {
+        m = 1.0 + (fromBits(q[i + 3]) - 1.0) * g.cover
+        if m != 1.0 { for k in 0..4 { p[i + k] = floatBits(fromBits(p[i + k]) * m) } }
+        i = i + 4
+    }
+}
+
+// ---- a frame ----
+
+fn clockAt(s: vector, l: u64) -> projecthostclock.Clock {
+    k = l + CLOCK
+    return projecthostclock.Clock(s[k], s[k + 1], s[k + 2] == 1, s[k + 3], s[k + 4], s[k + 5])
+}
+
+fn pictureOf(s: vector, l: u64, local: u64) -> u64 {
+    if s[l + BY_PICTURE] == 1 { return s[l + CLOCK] + local }
+    return projecthostclock.picture(s, clockAt(s, l), s[l + RAMP], local)
+}
+
+fn gainOf(s: vector, l: u64, local: u64) -> Gain {
+    x = projecthostcurve.at(s, s[l + MOVES], f64(local))
+    alpha = projectdocfx.single(fromBits(s[l + OPACITY]) * x.opacity)
+    stops = 0.0
+    if s[l + STOPS] != 0 { stops = projecthostcurve.sample(s, s[l + STOPS], f64(local)) }
+    g = Gain(alpha * num.pow(2.0, stops), alpha, s[l + MODE])
+    // Added light covers nothing.
+    if g.mode == EMIT { g.cover = 0.0 }
+    return g
+}
+
+// Whether a layer is there and lets anything through. A hidden one is not even read.
+fn shows(s: vector, l: u64, frame: u64) -> bool {
+    if frame < s[l + AT] || frame >= s[l + END] { return false }
+    g = gainOf(s, l, frame - s[l + AT])
+    return g.light > 0.0
+}
+
+fn draw(d: vector, s: vector, at: u64, mut reel: vector, frame: u64, mut p: u64[]) -> Result<bool> {
+    return drawBy(1, d, s, at, mut reel, frame, mut p)
+}
+
+// The same with up to `jobs` workers. The frame does not depend on their number.
+fn drawBy(jobs: u64, d: vector, s: vector, at: u64, mut reel: vector, frame: u64, mut p: u64[]) -> Result<bool> {
+    if p.len != 8 + s[at + WIDTH] * s[at + HEIGHT] * 4 || p[0] != s[at + WIDTH] || p[1] != s[at + HEIGHT] { return failure("expected a plate of " + text(s[at + WIDTH]) + "x" + text(s[at + HEIGHT]) + " pixels") }
+    for i in 8..p.len { p[i] = 0 }
+    if s[at + CLEAR] == 0 {
+        one = floatBits(1.0)
+        i = 11
+        while i < p.len {
+            p[i] = one
+            i = i + 4
+        }
+    }
+    rough = false
+    layers = s[at + LAYERS]
+    seen = false
+    for i in 0..s[layers] { if shows(s, s[layers + 1 + i], frame) { seen = true } }
+    if !seen { return success(true) }
+    q = plateOf(s, at)
+    for i in 0..s[layers] {
+        l = s[layers + 1 + i]
+        if !shows(s, l, frame) { continue }
+        local = frame - s[l + AT]
+        g = gainOf(s, l, local)
+        read(d, s, at, l, mut reel, pictureOf(s, l, local), mut q)?
+        if mix(mut p, q, g) { rough = true }
+    }
+    if rough { for i in 8..p.len { p[i] = floatBits(projecthostoptical.half(fromBits(p[i]))) } }
+    if s[at + GLOW] != 0 { projecthostoptical.spreadBy(jobs, glowAt(s, s[at + GLOW]), mut p) }
+    return success(true)
+}
+
+// Opens the project for a single frame.
+fn still(mut d: vector, p: projectrenderscene.Project, frame: i64, clear: bool, mut c: u64[]) -> Result<bool> {
+    made = scene(mut d, p, frame, frame + 1, "png", clear)?
+    s = vector()
+    reel = vector()
+    opened = open(mut d, made, p.summary, mut s, mut reel)
+    if !opened.ok {
+        close(mut reel)
+        return failure(opened.error)
+    }
+    done = draw(d, s, opened.value, mut reel, u64(frame), mut c)
+    close(mut reel)
+    return done
+}

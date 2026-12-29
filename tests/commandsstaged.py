@@ -54,7 +54,10 @@ with tempfile.TemporaryDirectory() as home:
     run('proof', '.build/staged', 'proof', '--at', '30,0', '--replay', '30', *small)
     first = json.load(open(os.path.join(home, 'proof.json')))
     assert first['replay_sha256'] == first['rgb_sha256']['30'] != first['rgb_sha256']['0'] and first['errors'] == [], first
-    run('proof', '.build/staged', 'again', '--at', '30,0', '--against', 'proof.json', *small)
+    run('proof', '.build/staged', 'again', '--at', '30,0', '--against', 'proof.json', '--trace', *small)
+    times = json.load(open(os.path.join(home, 'again.json')))['reader']['batch']
+    assert times['elapsed_ns'] > 0 and [x['frame'] for x in times['pictures']] == [30, 0], times
+    assert all(x['read_ns'] > 0 and x['png_ns'] > 0 for x in times['pictures']), times
 
     # rolls: two pieces of the film, joined with a score.
     os.mkdir(os.path.join(home, 'looks'))

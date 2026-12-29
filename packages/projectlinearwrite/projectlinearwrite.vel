@@ -1,0 +1,444 @@
+import audio
+import encode
+import exr
+import host
+import net
+import num
+import platelive
+import platesequence
+import platewire
+import projectdoc
+import projectdoccheck
+import projectdocpath
+import projecthostlinear
+import projectlinearlive
+import projectmediaout
+import projectmediapcm
+import projectrenderaudio
+import projectrenderscene
+import projectrendersound
+
+// What `--engine linear` writes: one EXR file, a folder of them or a ProRes 4444 movie.
+//
+//     how = projectlinearwrite.How(start, end, projectlinearwrite.AUDIO)
+//     stats = projectlinearwrite.render(mut d, p, staged, "prores", how, 10)?
+//     reply = platesequence.render(mut d, path, doc, summary, out, revision, how, projectlinearwrite.sequence)?
+//
+// `staged` must be a private file, as in packages/projectrender: the caller checks it and
+// gives it its name. The codec "exr" takes exactly one frame. `stats` is a map with the
+// "frame_hashes" when they are asked for, and with the numbers of the live plates when the
+// project has some. Those are rendered first, all of them.
+//
+// Frames are drawn by up to 64 processes, which start this program again with "--worker
+// SHARE" behind its arguments. So a program that renders begins with
+//
+//     if projectlinearwrite.helps() { return }
+//
+// The files are the same for any number of processes.
+
+const AUDIO = 1
+const CLEAR = 4
+const HASHES = 8
+const PROGRESS = 16
+
+const JOBS = 10
+
+struct How {
+    start: i64
+    end: i64
+    // The four above, added up. The same numbers as in packages/projectrender.
+    flags: u64
+}
+
+fn has(how: How, flag: u64) -> bool { return how.flags & flag != 0 }
+
+fn refused(message: string) -> string {
+    if contains(message, "\t") { return message }
+    return projectdoc.trouble("metal_render", "render", message, "")
+}
+
+// ---- src/mac/linear_plate_mac.m: the bytes of a plate ----
+
+const ONE = 0x3FF0000000000000
+const BROKEN = 0xFFFFFFFFFFFFFFFF
+// 1.0 as a HALF.
+const TOP = 0x3C00
+
+// The HALF word of a number that is one exactly, or BROKEN.
+fn wordOf(x: u64) -> u64 {
+    power = x >> 52 & 0x7FF
+    if power >= 1009 {
+        if power > 1038 || x << 22 != 0 { return BROKEN }
+        return (x >> 63 << 15) | (x >> 42 & 0x1FFFFF) - 1032192
+    }
+    // The smallest ones are whole multiples of 2^-24.
+    k = fromBits(x << 1 >> 1) * 16777216.0
+    n = u64(k)
+    if f64(n) != k { return BROKEN }
+    return (x >> 63 << 15) | n
+}
+
+// RGBA as HALF words, rows from the top, the low byte first. This is what a frame hash is
+// made of: 8 bytes for a pixel. False when a value is no HALF.
+fn halves(c: u64[], mut out: u8[]) -> bool {
+    for i in 0..c[0] * c[1] * 4 {
+        w = wordOf(c[8 + i])
+        if w == BROKEN { return false }
+        out[2 * i] = w & 255
+        out[2 * i + 1] = w >> 8
+    }
+    return true
+}
+
+// ---- src/mac/shaders/linear_writer_pack.metal: the pictures for ProRes ----
+
+fn curve709(x: f64) -> f64 {
+    if x <= 0.0 { return 0.0 }
+    if x >= 1.0 { return 1.0 }
+    if x < 0.0180539685 { return 4.5 * x }
+    return 1.099296827 * num.pow(x, 0.45) - 0.099296827
+}
+
+// The curve for every HALF from 0 to 1.
+fn curve() -> f64[] {
+    t = floats(TOP + 1)
+    for i in 0..t.len { t[i] = curve709(exr.fromHalf(i)) }
+    return move t
+}
+
+fn shown(x: u64, t: f64[]) -> f64 {
+    if x >> 63 == 1 { return 0.0 }
+    if x >= ONE { return 1.0 }
+    return t[wordOf(x)]
+}
+
+fn put16(mut out: u8[], at: u64, x: f64) {
+    v = 0
+    if x > 0.0 { v = u64(x + 0.5) }
+    if v > 65535 { v = 65535 }
+    out[at] = v & 255
+    out[at + 1] = v >> 8
+}
+
+// Alpha, Y', Cb and Cr of 16 bits, 8 bytes for a pixel. The color loses its alpha and is clipped before the
+// curve, because clipping Y' and the chroma would shift the hue of a bright light. The alpha
+// has the full range and the color the one of video. False for a plate with a value that is
+// no HALF or an alpha outside of 0..1. `t` is what `curve` made.
+fn y416(c: u64[], t: f64[], mut out: u8[]) -> bool {
+    for i in 0..c[0] * c[1] {
+        p = 8 + 4 * i
+        a = c[p + 3]
+        for k in 0..4 { if wordOf(c[p + k]) == BROKEN { return false } }
+        // As words the numbers from 0 to 1 have their own order, and a negative one is larger.
+        if a > ONE && a != 0x8000000000000000 { return false }
+        r = 0.0
+        g = 0.0
+        b = 0.0
+        alpha = 1.0
+        if a == ONE {
+            r = shown(c[p], t)
+            g = shown(c[p + 1], t)
+            b = shown(c[p + 2], t)
+        } else {
+            alpha = fromBits(a)
+            if alpha * 65535.0 > 0.5 {
+                r = curve709(fromBits(c[p]) / alpha)
+                g = curve709(fromBits(c[p + 1]) / alpha)
+                b = curve709(fromBits(c[p + 2]) / alpha)
+            }
+        }
+        y = 0.2126 * r + 0.7152 * g + 0.0722 * b
+        put16(mut out, 8 * i, alpha * 65535.0)
+        put16(mut out, 8 * i + 2, 4096.0 + 56064.0 * y)
+        put16(mut out, 8 * i + 4, 32768.0 + 57344.0 * (b - y) / 1.8556)
+        put16(mut out, 8 * i + 6, 32768.0 + 57344.0 * (r - y) / 1.5748)
+    }
+    return true
+}
+
+const INVALID = "expected finite linear RGBA with alpha in 0..1"
+
+// ---- the processes that draw ----
+
+const FLAG = "--worker"
+const NAME = "linear"
+
+fn share(lane: u64, job: string) -> string { return NAME + ":" + text(lane) + ":" + job }
+
+// Does the work of a helper and says true when this process is one of ours.
+fn helps() -> bool {
+    n = host.args()
+    if n < 3 { return false }
+    if arg(n - 2) != FLAG { return false }
+    word = arg(n - 1)
+    if !projectdoc.starts(word, 0, NAME + ":") { return false }
+    at = NAME.len + 1
+    lane = 0
+    while at < word.len && word[at] != ':' {
+        lane = lane * 10 + word[at] - '0'
+        at = at + 1
+    }
+    host.workerJoin()
+    done = draws(lane, projectdocpath.cut(word, at + 1, word.len))
+    if !done.ok { complain(done.error) }
+    return true
+}
+
+// Everything else that a process sends has an even length, so an odd one is an error.
+fn complain(message: string) {
+    b = byteVector()
+    push(mut b, message)
+    if message.len % 2 == 0 { push(mut b, ' ') }
+    data = heap(b.len)
+    for i in 0..b.len { data[i] = b[i] }
+    host.send(data)
+}
+
+fn messageOf(data: u8[]) -> string {
+    n = data.len
+    if n > 1 { if data[n - 1] == ' ' { n = n - 1 } }
+    b = byteVector()
+    for i in 0..n { push(mut b, data[i]) }
+    return projectdoc.asString(b)
+}
+
+// Draws the frames `lane`, `lane` + jobs, ... of the range. For each it sends the hash, when
+// that is asked for, and then the picture of the movie, or two bytes for a file in the
+// folder.
+fn draws(lane: u64, path: string) -> Result<bool> {
+    d = vector()
+    projectdoc.begin(mut d)
+    r = readFile(path)
+    if !r.ok { return failure("cannot read " + path) }
+    job = projectdoc.parse(mut d, r.value)?
+    s = vector()
+    reel = vector()
+    at = projecthostlinear.open(mut d, projectdoc.get(d, job, "scene"), projectdoc.get(d, job, "summary"), mut s, mut reel)?
+    done = drawn(d, job, lane, s, at, mut reel)
+    projecthostlinear.close(mut reel)
+    return done
+}
+
+fn drawn(d: vector, job: u64, lane: u64, s: vector, at: u64, mut reel: vector) -> Result<bool> {
+    c = projecthostlinear.plateOf(s, at)
+    last = array(c.len)
+    folder = projectdoc.getText(d, job, "folder")
+    marks = projectdoc.getFlag(d, job, "hashes", false)
+    stop = projectdoc.getInt(d, job, "stop", 0)
+    f = projectdoc.getInt(d, job, "first", 0) + i64(lane)
+    t = curve()
+    size = 2
+    if folder == "" { size = c[0] * c[1] * 8 }
+    held = heap(size)
+    mark = heap(64)
+    fresh = true
+    while f < stop {
+        projecthostlinear.draw(d, s, at, mut reel, u64(f), mut c)?
+        // A frame that did not change needs no conversion.
+        if fresh || !host.same(c, last) {
+            for i in 0..c.len { last[i] = c[i] }
+            if marks {
+                word = hashOf(c)?
+                for i in 0..mark.len { mark[i] = word[i] }
+            }
+            if folder == "" { if !y416(c, t, mut held) { return failure(INVALID) } }
+            fresh = false
+        }
+        if folder != "" { platesequence.write(folder, f, c)? }
+        if marks { host.send(mark) }
+        host.send(held)
+        f = f + projectdoc.getInt(d, job, "jobs", 1)
+    }
+    return success(true)
+}
+
+fn hashOf(c: u64[]) -> Result {
+    data = heap(c[0] * c[1] * 8)
+    if !halves(c, mut data) { return failure(INVALID) }
+    return success(host.sha256(data))
+}
+
+// ---- the process that writes ----
+
+// The next message of a process: `size` bytes, or why there is none.
+fn heard(lane: u64, size: u64) -> Result<Blob> {
+    data = host.receive(lane)
+    if data.len == size { return success(freeze(data)) }
+    if data.len % 2 == 1 { return failure(refused(messageOf(data))) }
+    return failure(refused("a render process stopped"))
+}
+
+fn helpers(asked: u64, total: u64) -> u64 {
+    n = asked
+    if n < 1 { n = 1 }
+    if n > 64 { n = 64 }
+    if n > total { n = total }
+    return n
+}
+
+// Takes all frames in their order. A movie gets their pictures, and for a folder the
+// processes write them. `marks` gets a hash of each when it is asked for.
+fn fed(m: encode.Movie, movie: bool, how: How, jobs: u64, size: u64, mut marks: stringVector) -> Result<bool> {
+    total = how.end - how.start
+    said = net.now()
+    for i in 0..u64(total) {
+        if has(how, HASHES) {
+            mark = heard(i % jobs, 64)?
+            push(mut marks, messageOf(mark))
+        }
+        data = heard(i % jobs, size)?
+        if movie {
+            added = encode.add(m, data)
+            if !added.ok { return failure(refused(added.error)) }
+        }
+        now = net.now()
+        if has(how, PROGRESS) && i + 1 < u64(total) && now - said >= 500 {
+            projectrenderaudio.say(i64(i) + 1, total)
+            said = now
+        }
+    }
+    return success(true)
+}
+
+// Starts the processes and takes their frames. `folder` is "" for a movie.
+fn crewed(mut d: vector, scene: u64, summary: u64, folder: string, how: How, asked: u64, m: encode.Movie, size: u64, mut marks: stringVector) -> Result<bool> {
+    jobs = helpers(asked, u64(how.end - how.start))
+    pairs = vector()
+    projectdoc.add(mut d, mut pairs, "scene", scene)
+    projectdoc.add(mut d, mut pairs, "summary", summary)
+    projectdoc.addText(mut d, mut pairs, "folder", folder)
+    projectdoc.add(mut d, mut pairs, "hashes", projectdoc.flag(has(how, HASHES)))
+    projectdoc.addInt(mut d, mut pairs, "first", how.start)
+    projectdoc.addInt(mut d, mut pairs, "stop", how.end)
+    projectdoc.addInt(mut d, mut pairs, "jobs", i64(jobs))
+    words = projectdoc.encode(d, projectdoc.made(mut d, pairs))?
+    stage = projectmediaout.begin(projectdocpath.joined(projectmediapcm.temporary(), "scene.json"))?
+    if !projectdocpath.writeText(stage.path, words) {
+        projectmediaout.drop(stage)
+        return failure(projectdoc.broken("cannot write " + stage.path))
+    }
+    pids = array(jobs)
+    for w in 0..jobs { pids[w] = u64(host.worker(w, share(w, stage.path))) }
+    done = fed(m, folder == "", how, jobs, size, mut marks)
+    // Nobody listens any more, which ends those that still draw.
+    if !done.ok { host.hostWorkersEnd() }
+    good = true
+    for w in 0..jobs { if !host.wait(i64(pids[w])) { good = false } }
+    projectmediaout.drop(stage)
+    if done.ok && !good { return failure(refused("a render process failed")) }
+    return done
+}
+
+// ---- src/mac/linear_writer_mac.m: the movie ----
+
+fn movie(mut d: vector, p: projectrenderscene.Project, scene: u64, staged: string, how: How, jobs: u64, track: u64[], mut marks: stringVector) -> Result<bool> {
+    rate = projectdoccheck.rateOf(d, p.doc)?
+    width = u64(projectdoc.getInt(d, p.summary, "width", 0))
+    height = u64(projectdoc.getInt(d, p.summary, "height", 0))
+    s = encode.usual(encode.Format.ProRes4444)
+    s.backend = encode.Backend.AVFoundation
+    opened = encode.openRated(staged, width, height, u64(rate.top), u64(rate.bottom), s, track)
+    if !opened.ok { return failure(refused(opened.error)) }
+    done = crewed(mut d, scene, p.summary, "", how, jobs, opened.value, host.hostFrameSize(width, height, encode.layoutOf(s)), mut marks)
+    if !done.ok {
+        encode.abort(opened.value)
+        return done
+    }
+    closed = encode.close(opened.value)
+    if !closed.ok { return failure(refused(closed.error)) }
+    return success(true)
+}
+
+// ---- one EXR file ----
+
+fn picture(mut d: vector, p: projectrenderscene.Project, scene: u64, staged: string, how: How, mut marks: stringVector) -> Result<bool> {
+    s = vector()
+    reel = vector()
+    opened = projecthostlinear.open(mut d, scene, p.summary, mut s, mut reel)
+    if !opened.ok { return failure(refused(opened.error)) }
+    c = projecthostlinear.plateOf(s, opened.value)
+    done = projecthostlinear.draw(d, s, opened.value, mut reel, u64(how.start), mut c)
+    projecthostlinear.close(mut reel)
+    if !done.ok { return failure(refused(done.error)) }
+    if has(how, HASHES) {
+        mark = hashOf(c)
+        if !mark.ok { return failure(refused(mark.error)) }
+        push(mut marks, mark.value)
+    }
+    data = exr.encode(c, exr.halfKind, exr.Packing.None)
+    wrote = host.tryWrite(staged, data)
+    if !wrote.ok { return failure(projectdoc.broken("cannot write " + staged)) }
+    return success(true)
+}
+
+// ---- project/render/metal_exec.blood: a project with the linear engine ----
+
+fn receipt(mut d: vector, how: How, marks: stringVector, plates: u64) -> u64 {
+    top = vector()
+    projectdoc.pairsOf(d, plates, mut top)
+    if has(how, HASHES) {
+        items = vector()
+        for m in marks { push(mut items, projectdoc.words(mut d, m)) }
+        e = vector()
+        projectdoc.addInt(mut d, mut e, "start", how.start)
+        projectdoc.addText(mut d, mut e, "format", "rgba16f")
+        if has(how, CLEAR) { projectdoc.addText(mut d, mut e, "alpha", "associated") } else { projectdoc.addText(mut d, mut e, "alpha", "opaque") }
+        projectdoc.add(mut d, mut e, "sha256", projectdoc.listed(mut d, items))
+        projectdoc.add(mut d, mut top, "frame_hashes", projectdoc.made(mut d, e))
+    }
+    return projectdoc.made(mut d, top)
+}
+
+fn render(mut d: vector, p: projectrenderscene.Project, staged: string, codec: string, how: How, jobs: u64) -> Result<u64> {
+    return renderWith(mut d, p, staged, codec, how, jobs, platewire.ask)
+}
+
+// The same with something else in the place of Blender.
+fn renderWith(mut d: vector, p: projectrenderscene.Project, staged: string, codec: string, how: How, jobs: u64, ask: scoped fn(mut vector, platelive.Call, string, u64, f64) -> Result<u64>) -> Result<u64> {
+    if codec != "exr" && codec != "prores" { return failure(refused("linear: expected ProRes or one EXR")) }
+    if codec == "exr" && how.end - how.start != 1 { return failure(refused("exr requires exactly one frame: end = start + 1")) }
+    plan = projecthostlinear.scene(mut d, p, how.start, how.end, codec, has(how, CLEAR))?
+    own = vector()
+    live = dict()
+    projectlinearlive.begin(mut own, mut live, true)
+    scene = projectlinearlive.rendered(mut d, mut own, mut live, plan, p.doc, p.summary, how.start, how.end, ask)?
+    marks = stringVector()
+    if codec == "exr" { picture(mut d, p, scene, staged, how, mut marks)? } else if has(how, AUDIO) {
+        track = audio.silent(48000, projectrendersound.count(d, p.doc, how.start, how.end)?)
+        projectrendersound.mix(mut d, p.doc, p.summary, how.start, how.end, "", mut track)?
+        movie(mut d, p, scene, staged, how, jobs, track, mut marks)?
+    } else {
+        none = array(0)
+        movie(mut d, p, scene, staged, how, jobs, none, mut marks)?
+    }
+    still = projectlinearlive.settled(mut own, live, ask)
+    if !still.ok {
+        host.remove(staged)
+        return failure(still.error)
+    }
+    if has(how, PROGRESS) { projectrenderaudio.say(how.end - how.start, how.end - how.start) }
+    return success(receipt(mut d, how, marks, projectlinearlive.stats(mut d, own, live)))
+}
+
+// ---- project/plate/exr_sequence.blood: the pictures of a folder ----
+
+// The `draw` of platesequence.render.
+fn sequence(mut d: vector, doc: u64, summary: u64, folder: string, how: platesequence.How) -> Result<u64> {
+    return sequenceWith(mut d, doc, summary, folder, how, JOBS, platewire.ask)
+}
+
+fn sequenceWith(mut d: vector, doc: u64, summary: u64, folder: string, how: platesequence.How, jobs: u64, ask: scoped fn(mut vector, platelive.Call, string, u64, f64) -> Result<u64>) -> Result<u64> {
+    p = projectrenderscene.Project(doc, summary, projectdoccheck.extent(d, doc))
+    plan = projecthostlinear.scene(mut d, p, how.start, how.end, "exr_sequence", how.transparent)?
+    own = vector()
+    live = dict()
+    projectlinearlive.begin(mut own, mut live, true)
+    scene = projectlinearlive.rendered(mut d, mut own, mut live, plan, doc, summary, how.start, how.end, ask)?
+    flags = 0
+    if how.progress { flags = PROGRESS }
+    marks = stringVector()
+    crewed(mut d, scene, summary, folder, How(how.start, how.end, flags), jobs, encode.Movie("", "", "", 0, 0), 2, mut marks)?
+    projectlinearlive.settled(mut own, live, ask)?
+    if how.progress { projectrenderaudio.say(how.end - how.start, how.end - how.start) }
+    return success(projectlinearlive.stats(mut d, own, live))
+}

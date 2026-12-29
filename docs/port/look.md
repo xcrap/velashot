@@ -73,7 +73,8 @@ A look is a `u64[]` of 64 words named in `gradelook`, one for every field of Cin
 | `gradeaperture.stop(c, p, stars)`, `flare(mut c, s, p, bend)` | iris, spikes, ghosts and glints |
 | `gradeprint.expose(mut c, p)`, `prism(mut c, reach)` | print optics: eight wavelengths, halation at three depths, diffraction |
 | `gradelens.identity()`, `put`, `resolved`, `blend`, `project`, `unproject`, `cover`, `confusion`, `film(mut c, pose)` | the macro lens: a tilted sheet with bokeh |
-| `gradelens.scatter(mut c, strength, spread, threshold, knee, r, g, b)` | the optical glow of a plate |
+| `gradelens.scatter(mut c, strength, spread, threshold, knee, r, g, b)` | the optical glow of a canvas |
+| `gradelens.octaves(jobs, c, spread, threshold, knee)`, `widen`, `donor` | the spread light alone, of a canvas or a plate, for a glow that is mixed elsewhere (`projecthostoptical`) |
 
 ### Stamps
 

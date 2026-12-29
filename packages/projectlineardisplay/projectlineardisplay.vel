@@ -1,0 +1,166 @@
+import grade
+import host
+import num
+import projectdoc
+
+// ---- src/mac/shaders/linear_stack_bgra.metal and bs_linux_linear_to_bgra8 ----
+//
+// A linear picture as display colors for a preview: a window of it at any size, on the
+// Rec. 709 curve, as packed BGRA of 8 bits.
+//
+//     raw = heap(toW * toH * 4)
+//     projectlineardisplay.bgra(jobs, c, clear, x, y, w, h, toW, toH, mut raw)?
+//
+// `c` is a plate with associated linear RGBA. With `clear` the bytes keep the alpha, and
+// the colors are not multiplied by it. Without it the alpha is 255. Nothing here maps bright
+// light into the range: what lies above 1 is cut, as in the file that the picture becomes.
+//
+// A window of the same size takes each pixel as it is. Any other size mixes the four
+// nearest pixels in linear light. The bytes are the same for any number of workers.
+
+const BOUNDS = "invalid BGRA8 conversion bounds"
+const SMALL = "BGRA8 buffer too small"
+
+// Linear light on the curve of upstream's shader, 0 to 1.
+fn curve(x: f64) -> f64 {
+    if !(x > 0.0) { return 0.0 }
+    if x >= 1.0 { return 1.0 }
+    if x < 0.0180539685 { return 4.5 * x }
+    return 1.0992968268 * num.pow(x, 0.45) - 0.0992968268
+}
+
+fn code(x: f64) -> u64 { return u64(curve(x) * 255.0 + 0.5) }
+
+const STEPS = 4096
+
+// For each of 4096 steps the code at its start, and the first number with the next code. No
+// step has more than one change.
+fn table() -> u64[] {
+    t = array((STEPS + 1) * 2)
+    for i in 0..STEPS + 1 {
+        low = f64(i) / f64(STEPS)
+        high = f64(i + 1) / f64(STEPS)
+        k = code(low)
+        t[i * 2] = k
+        t[i * 2 + 1] = floatBits(2.0)
+        if code(high) > k {
+            a = floatBits(low)
+            b = floatBits(high)
+            while b - a > 1 {
+                m = a + (b - a) / 2
+                if code(fromBits(m)) > k { b = m } else { a = m }
+            }
+            t[i * 2 + 1] = b
+        }
+    }
+    return move t
+}
+
+// The same as `code`, faster.
+fn coded(x: f64, t: u64[]) -> u64 {
+    if !(x > 0.0) { return 0 }
+    if x >= 1.0 { return 255 }
+    i = u64(x * f64(STEPS)) * 2
+    if x >= fromBits(t[i + 1]) { return t[i] + 1 }
+    return t[i]
+}
+
+// Where a row or a column of the result reads from: two places and the share of the second.
+fn places(from: u64, count: u64, to: u64, mut near: u64[], mut far: u64[], mut share: f64[]) {
+    last = i64(from + count - 1)
+    first = i64(from)
+    for i in 0..to {
+        p = (f64(i) + 0.5) * f64(count) / f64(to) + f64(from) - 0.5
+        low = num.floor(p)
+        a = i64(low)
+        b = a + 1
+        if a < first { a = first }
+        if a > last { a = last }
+        if b < first { b = first }
+        if b > last { b = last }
+        near[i] = u64(a)
+        far[i] = u64(b)
+        share[i] = p - low
+    }
+}
+
+fn bgra(jobs: u64, c: u64[], clear: bool, x: u64, y: u64, w: u64, h: u64, toW: u64, toH: u64, mut raw: u8[]) -> Result<bool> {
+    inside = w > 0 && h > 0 && x < c[0] && w <= c[0] - x && y < c[1] && h <= c[1] - y
+    if !inside || toW == 0 || toH == 0 { return failure(projectdoc.broken(BOUNDS)) }
+    if toW > raw.len / 4 / toH { return failure(projectdoc.broken(SMALL)) }
+    t = table()
+    left = array(toW)
+    right = array(toW)
+    across = floats(toW)
+    top = array(toH)
+    bottom = array(toH)
+    down = floats(toH)
+    places(x, w, toW, mut left, mut right, mut across)
+    places(y, h, toH, mut top, mut bottom, mut down)
+    plain = w == toW && h == toH
+    // Two pixels in a word.
+    span = (toW + 1) / 2
+    out = array(span * toH)
+    v = floats(4)
+    cost = 14.0
+    if !plain { cost = 34.0 }
+    crew = host.crew(grade.workers(jobs, toW, toH, cost), 0, toH, span)
+    j = host.crewRow(crew)
+    while j < toH {
+        above = 8 + top[j] * c[0] * 4
+        under = 8 + bottom[j] * c[0] * 4
+        ty = down[j]
+        for i in 0..toW {
+            a = above + left[i] * 4
+            if plain { for k in 0..4 { v[k] = fromBits(c[a + k]) } } else {
+                b = above + right[i] * 4
+                e = under + left[i] * 4
+                f = under + right[i] * 4
+                tx = across[i]
+                for k in 0..4 {
+                    over = fromBits(c[a + k]) * (1.0 - tx) + fromBits(c[b + k]) * tx
+                    low = fromBits(c[e + k]) * (1.0 - tx) + fromBits(c[f + k]) * tx
+                    v[k] = over * (1.0 - ty) + low * ty
+                }
+            }
+            at = j * span + i / 2
+            out[at] = out[at] | pixel(v[0], v[1], v[2], v[3], clear, t) << (i & 1) * 32
+        }
+        j = host.crewRow(crew)
+    }
+    host.crewJoin(crew, mut out, 0, span)
+    at = 0
+    for row in 0..toH {
+        for i in 0..toW {
+            n = out[row * span + i / 2] >> (i & 1) * 32
+            raw[at] = n & 255
+            raw[at + 1] = n >> 8 & 255
+            raw[at + 2] = n >> 16 & 255
+            raw[at + 3] = n >> 24 & 255
+            at = at + 4
+        }
+    }
+    return success(true)
+}
+
+fn finite(x: f64) -> f64 {
+    if x - x == 0.0 { return x }
+    return 0.0
+}
+
+// Blue in the lowest byte, then green, red and alpha.
+fn pixel(r: f64, g: f64, b: f64, cover: f64, clear: bool, t: u64[]) -> u64 {
+    red = finite(r)
+    green = finite(g)
+    blue = finite(b)
+    alpha = 255
+    if clear {
+        a = finite(cover)
+        if !(a > 0.0) { return 0 }
+        red = red / a
+        green = green / a
+        blue = blue / a
+        if a < 1.0 { alpha = u64(a * 255.0 + 0.5) }
+    }
+    return coded(blue, t) | coded(green, t) << 8 | coded(red, t) << 16 | alpha << 24
+}

@@ -1,75 +1,196 @@
 # Velashot
 
-A port of the core of [Bloodshot](https://github.com/anomalyco/bloodshot), the code-first film studio written in Blood, to [Vela](../vela). A film is a Vela program that turns a time into a picture. The same program renders stills, writes a movie with sound and checks every frame.
+Velashot makes films from code. A film is a program that turns a time into a picture. The same program renders stills, writes the movie with its sound and checks every frame.
+
+It is a port of [Bloodshot](https://github.com/anomalyco/bloodshot) (MIT, © 2026 Anomaly), a film studio written in the Blood language. Here the films and the studio are written in [Vela](https://github.com/xcrap/vela). A thin layer in C, Objective-C and Metal calls Apple's frameworks.
+
+## What you need
+
+- A Mac with Apple Silicon. Velashot has only run on an M4 Pro with macOS 27.2.
+- Xcode or its command line tools, for `clang`.
+- The Vela compiler, version 0.8.0-dev, in a folder named `vela` beside this one. `VELA=/path/to/vela` names another place. Vela builds itself the first time and needs Rust for that.
+- `ffmpeg` and `ffprobe` for `velashot project`, for tools that read movies, and for GIF, WebM and AV1. Films render to H.264, HEVC and ProRes without them.
+- `python3` for the tests. It comes with the command line tools.
+
+## Render a film
 
 ```sh
-./velashot build copper_relay
-./.build/copper_relay --still target/contact.png --at f92
+mkdir -p target
+./velashot list
+./velashot frame copper_relay f92 target/contact.png
 ./velashot render copper_relay target/copper_relay.mp4
 ```
 
-It needs an Apple Silicon Mac, the Vela checkout in `../vela` (or set `VELA`) and the Xcode command line tools. Movies also need `ffmpeg`.
-
-## Films
+The first command that needs a film builds it, which takes a few seconds. `f92` is a frame. `1.5s` and `300ms` are times. Run the commands in this folder, because films look for `fonts/` there.
 
 | Film | What it shows |
 | --- | --- |
-| [copper_relay.vel](copper_relay.vel) | 2.5 s of 2D motion. One contact drives a lamp and the soundtrack. |
-| [celadon.vel](celadon.vel) | 2 s of path-traced 3D. A camera rises over a glazed cup. |
-| [write_it_plain.vel](write_it_plain.vel) | 40 s about the Vela language, with its real code, diagnostics, assembly and benchmark results. An original film, not a port. |
+| [copper_relay.vel](copper_relay.vel) | 2.5 s of 2D motion. One contact drives a lamp and the sound. The best one to read first. |
+| [celadon.vel](celadon.vel) | 2 s of path-traced 3D without sound. A camera rises over a glazed cup. |
+| [fur_detail.vel](fur_detail.vel) | 1 s, a test picture of 12,288 hairs on a ball. Made for `--size 320x240`. |
+| [release_day.vel](release_day.vel) | 7 s made from ready parts: a code window, a terminal, a dialog and a chart. `verify` runs the layout checks on it. |
+| [write_it_plain.vel](write_it_plain.vel) | 40 s about the Vela language, with sound. An original film. The other three are ports. |
+
+## Look at it and check it
 
 ```sh
-./.build/celadon --params
-./.build/celadon --stills target/look --at f0,f57,f119 --size 640x360 --spp 16
-./.build/celadon --still target/wide.png --at f57 --size 640x360 --spp 16 --set key_width=4.8
-./.build/copper_relay --lint
-./.build/copper_relay --audio-out target/relay.wav
+./velashot strip copper_relay target/strip.png    # a contact sheet
+./velashot verify copper_relay                    # every frame, then the sound
+./velashot scout celadon                          # where the subject is and how fast it moves
+./velashot params celadon                         # what can be changed with --set
+./velashot frame celadon f57 target/wide.png --size 640x360 --spp 16 --set key_width=4.8
+./velashot run copper_relay --preview             # a window to play, scrub and change the film
+./velashot view                                   # all films, and pictures, movies and 3D files
 ```
 
-`f57` is a frame. `1.5s`, `300ms` and a bare `300` are times. `--help` lists every option. Run `write_it_plain` from this directory, because it reads its typefaces from `fonts/`. Its full render keeps about 15 GB of temporary frames beside the output until the movie is encoded.
+- `verify` finds broken pixels, one-frame pops and sound that clips. In films that draw with `packages/stage` it also finds text that is cut off, overlaps or is hard to read. The four films here do not use a stage. It ends with status 1 when it finds something.
+- `scout` needs a film that marks its subject with `film.subject`. Of these films, only Celadon does.
+- `--preview-shot FILE.png` in place of `--preview` saves a picture of the window without opening it.
+- `./velashot help` lists all commands, and `./velashot run FILM --help` all flags of a film.
 
-## What is ported
-
-Bloodshot is about 427,000 lines of Blood plus its native hosts. This is a small part of it.
-
-| Area | Here | Not ported |
-| --- | --- | --- |
-| Time | Beat grid, ramps, eases, Hann shutter over 180° | Springs, keyframe tracks, sequences, adaptive shutter |
-| 2D | Panels, discs, system font at the medium weight, linear-light blending | Layers, masks, strokes, SVG, type effects, tracking |
-| 3D | Lathe, ring, cyclorama, BVH, path tracing with depth of field and motion blur | glTF, SDFs, textures, hair, subsurface, dispersion |
-| Look | Bloom, vignette, AgX, the `apple_dark` finish | LUTs, film stocks, EXR |
-| Sound | Six synthesized voices, BS.1770 loudness, true-peak limiter | Samples, music, speech, reverb |
-| Delivery | PNG, H.264 through `ffmpeg`, 16-bit WAV | HEVC, ProRes, HDR |
-| Tools | Stills, ranges, `--set`, `--lint` | Preview window, project editor, layout checks, GPU rendering |
-| Simulation | None | Fluids, cloth, smoke, fracture, characters |
-
-All rendering runs on the CPU, split between processes. Pictures do not depend on the number of processes.
+`--gpu` traces 3D scenes on the Mac's GPU, such as Celadon and Fur Detail. A scene with something that the GPU does not draw yet goes to the CPU, and a line says why. [tracer.md](docs/port/tracer.md) and [native.md](docs/port/native.md) have the details.
 
 ## Write a film
 
-Copy [copper_relay.vel](copper_relay.vel) to a new name. A film passes six functions to `film.run`:
+Save this as `hello.vel` in this folder:
 
-- `controls` declares parameters for `--set`.
-- `assets` loads one file into bytes, such as a font.
-- `setup` builds the rig, a flat array that every frame reads.
-- `paint` draws the picture at `shot.ns`.
-- `finish` applies the grade once, after the shutter.
-- `sound` returns the finished mix, or `array(0)` for a silent film.
+```vela
+// Hello. A card slides in and stops.
+import canvas
+import clock
+import color
+import draw
+import film
+import font
 
-[ARCHITECTURE.md](ARCHITECTURE.md) lists the packages and data layouts.
+fn controls(mut knobs: dict, mut notes: stringVector) {
+    film.control(mut knobs, mut notes, "reach", 300.0, 0.0, 600.0, "How far the card goes, in points")
+}
+
+fn assets() -> u8[] { return font.system() }
+
+fn setup(knobs: dict, face: u8[]) -> u64[] {
+    rig = array(1)
+    rig[0] = floatBits(film.knob(knobs, "reach"))
+    return move rig
+}
+
+fn paint(rig: u64[], face: u8[], shot: film.Shot, mut c: u64[]) {
+    u = clock.ramp(shot.ns, 0, clock.ms(1000))
+    x = 80.0 + fromBits(rig[0]) * u * (2.0 - u)
+    canvas.fill(mut c, color.srgb(16, 18, 21))
+    draw.panel(mut c, x, 220.0, 200.0, 100.0, 20.0, color.srgb(255, 151, 76), 1.0)
+    font.write(mut c, face, "Hello", x + 55.0, 250.0, 34.0, color.srgb(16, 18, 21), 1.0)
+}
+
+fn finish(rig: u64[], mut c: u64[]) {}
+
+fn sound(knobs: dict) -> u64[] { return array(0) }
+
+fn main() {
+    film.run("Hello", clock.ms(1500), 60, 4, controls, assets, setup, paint, finish, sound)
+}
+```
+
+```sh
+./velashot check hello
+./velashot frame hello 500ms target/hello.png --set reach=500
+./velashot render hello target/hello.mp4
+```
+
+`setup` runs once and returns numbers that every frame reads. `paint` draws the picture at `shot.ns` on a stage of 960 by 540 points, whatever the size of the movie. `finish` grades the frame, and `sound` returns the mix, or nothing as here. The `4` is the number of moments mixed into each frame for motion blur.
+
+To find a function, search for it. The answer has the signature, the comment above it and an example:
+
+```sh
+./velashot catalog soft shadow
+./velashot catalog draw.panel
+```
+
+[ARCHITECTURE.md](ARCHITECTURE.md) explains how the packages fit together and how pictures, meshes and sound lie in memory.
+
+## Edit with `velashot project`
+
+A project is a JSON file with clips on tracks. This joins the two movies from above. It needs `ffmpeg`.
+
+```sh
+./velashot project init target/copper_relay.mp4 target/hello.mp4 --rate 60 -o target/cut.json
+```
+
+Save the edits as `target/title.json`. They shorten the first clip, mark the cut and add a title:
+
+```json
+[
+  {"op": "trim", "id": "clip1", "start": 0, "end": 120, "ripple": true},
+  {"op": "marker", "name": "cut", "clip": "clip2", "edge": "start", "offset": 0},
+  {"op": "generate", "id": "words", "source": {"type": "text", "text": "One cut", "size": 96, "font": "../fonts/Anton.ttf"}},
+  {"op": "add", "clip": {"id": "title", "src": "words", "track": 1, "at": 0, "in": 0, "duration": 120, "rect": [160, 90, 1600, 160]}}
+]
+```
+
+```sh
+./velashot project apply target/cut.json --ops target/title.json -o target/titled.json
+./velashot project still target/titled.json --at f60 -o target/title.png
+./velashot review target/titled.json --around @cut --span 6 --out target/around-the-cut.png
+./velashot project render target/titled.json -o target/titled.mp4
+```
+
+Every answer is one line of JSON. No command changes a source movie. `./velashot project --help` lists the other commands, such as captions, stabilizing, matching two shots and removing an object. `./velashot project schema --section ops --pretty` shows an example of every edit. For EXR frames, `--engine linear` works in linear light and writes EXR or ProRes.
+
+## What is ported
+
+Bloodshot has about 293,000 lines of Blood outside its tests. Most of that has a counterpart here. Each report lists the original files one by one as done, partial or not started, and says where results differ.
+
+| Area | Report |
+| --- | --- |
+| Time, easing, springs, keyframes, sequences | [motion](docs/port/motion.md) |
+| Color, noise, linear algebra | [fields](docs/port/fields.md) |
+| Shapes, SVG, layers, masks, effects, transitions | [vector2d](docs/port/vector2d.md) |
+| Fonts, type styles, animated text, captions | [text](docs/port/text.md) |
+| The 2D stage, its camera, interface parts, compositions | [stage](docs/port/stage.md) |
+| Film looks, lenses, grain, stamps | [look](docs/port/look.md) |
+| Meshes, curves, modeling, OBJ and glTF | [mesh](docs/port/mesh.md) |
+| Sculpting, textures, skies, materials | [surface](docs/port/surface.md) |
+| Path tracing: hair, skin, glass, fog, many kinds of light | [tracer](docs/port/tracer.md) |
+| Rigid bodies, crumpling, breaking | [bodies](docs/port/bodies.md) |
+| Cloth, soft bodies, rods | [cloth](docs/port/cloth.md) |
+| Seas, splashes, liquids, rivers | [fluids](docs/port/fluids.md) |
+| Particles, smoke, fire, frost, trees, sand, snow | [matter](docs/port/matter.md) |
+| Rigs, walking, skinning | [character](docs/port/character.md) |
+| Instruments, voices, effects, mixing, loudness | [audio](docs/port/audio.md) |
+| Checks for layout, pictures, sound and 3D scenes | [verify](docs/port/verify.md) |
+| Movie formats, EXR, preview window, GPU | [native](docs/port/native.md) |
+| Timeline and project files | [edit](docs/port/edit.md) |
+| Media files in projects, plates from Blender | [media](docs/port/media.md) |
+| Project titles, tracking, stabilizing, cleanup | [finish](docs/port/finish.md) |
+| The project renderer and the `project` command | [project](docs/port/project.md) |
+| Projects in linear light: glow, scopes, preview | [linearview](docs/port/linearview.md) |
+| Command-line tools, background worker, motion capture | [commands](docs/port/commands.md) |
+
+## What is missing
+
+- **Refused with a message:** `velashot performance verify`, which needs Node with Three.js.
+- **Left out:** Bloodshot for Linux and Windows, its installer, `lexicon` (rules for the Blood language), Intel's denoiser and the benchmark for liquids on the GPU.
+
+These parts have tests, but have never been used for real:
+
+- **Blender.** Live plates talk to a stand-in that the tests run. No real Blender has answered.
+- **Godot.** `velashot performance godot-check` has only met scripts that play Godot.
+- **Sound.** It is measured for loudness, spectrum and clicks. Nobody has listened to it.
+- **The windows.** Tests feed them events and compare pictures of them. Nobody has worked with `--preview` or `view` by hand.
+- **Bloodshot beside it.** Bloodshot was never built or run on this Mac. The tests use numbers from its own tests, the numbers it publishes for two films, and pictures of small projects that it ships. No film has been compared with a frame that Bloodshot rendered here.
 
 ## Tests
 
 ```sh
-./velashot test
+./velashot test clock published    # some
+./velashot test                    # all, which takes long: there are hundreds
 ```
 
-[tests/published.vel](tests/published.vel) checks both films against the numbers Bloodshot publishes for them. The other tests port upstream's expectations or compare with an independent calculation. Bloodshot itself was not built or run, so no picture has been compared with an upstream frame pixel by pixel.
+Each test is a small program that gets built first. Six run at the same time, and `VELASHOT_TEST_JOBS=2` makes it two.
 
-## Where Vela falls short
-
-[docs/LANGUAGE_GAPS.md](docs/LANGUAGE_GAPS.md) ranks the language features this port needed and did not find.
+[docs/PORT.md](docs/PORT.md) has the rules of the port, and [docs/LANGUAGE_GAPS.md](docs/LANGUAGE_GAPS.md) what Vela lacked for it.
 
 ## License
 
-MIT, like Bloodshot and Blood. Their notices are in [LICENSE.bloodshot](LICENSE.bloodshot) and [LICENSE.blood](LICENSE.blood). The fonts in `fonts/` are under the SIL Open Font License, with their notices beside them. [LICENSE.third-party.md](LICENSE.third-party.md) has the notices of other work that Bloodshot includes, such as the Apache-licensed cloth sheen table.
+MIT, as Bloodshot and Blood. Their notices are in [LICENSE.bloodshot](LICENSE.bloodshot) and [LICENSE.blood](LICENSE.blood). The fonts in `fonts/` are under the SIL Open Font License, with the notices beside them. [LICENSE.third-party.md](LICENSE.third-party.md) covers other work that came with Bloodshot, such as a table for the sheen of cloth under the Apache License 2.0.
