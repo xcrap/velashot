@@ -128,8 +128,8 @@ Frames of 1920 x 1080 on a Mac with 14 cores that was busy with other builds (lo
 | one process, one clip that fills the frame | 35 to 47 |
 | one process, dissolve, titles and glow | 65 to 104 |
 | the movie `reel` as H.264, 10 processes | 21 to 28 |
-| a linear ProRes from a graded 10-bit HEVC camera, 10 processes | 31 to 38 |
-| the same with an optical glow, load 60 | 89 |
+| a linear ProRes from a graded 10-bit HEVC camera, 10 processes, load 40 | 44 to 58 |
+| the same with an optical glow, load 40 | 45 to 83 |
 | a preview request at full size, load 60 | 140 to 530 |
 | a preview request of the linear engine with glow, load 60 | 520 to 840 |
 
@@ -165,7 +165,7 @@ Upstream approved pictures for 13 of its samples. All of ours were compared with
 
 ### Movies
 
-- Hardware H.264 and HEVC, and Apple's AAC decoder, differ in the last bits from run to run. The painted pictures and `--frame-hashes` do not. ProRes from uncompressed sound is identical byte by byte.
+- Hardware H.264 and HEVC differ in the last bits from run to run. The painted pictures, `--frame-hashes` and ProRes do not, sound included. Only sound from an HE-AAC version 2 source can still vary, by about 5e-5.
 - `--engine metal` names the painter, so that scripts and receipts keep working. `auto` uses it too when there is no ffmpeg.
 - An export that fails, or that is refused because the file exists, leaves neither a file nor a staged one, and the old movie stays.
 - ffmpeg's progress is read after it ends. There is no time limit on it, and an error quotes the end of its log.
@@ -182,7 +182,7 @@ Upstream approved pictures for 13 of its samples. All of ours were compared with
 
 ### The linear engine
 
-- **Clipped cameras:** a camera is read through Apple's sRGB pictures and turned back, so values below black and above white are lost. Upstream keeps them. See the first request.
+- A camera is read with `videoin.readScene`, in floats of 32 bits, and rounded to HALF. Light below black and above white is kept, as upstream.
 - Its rules for cameras use what the probe found and starts in nanoseconds, so a start may be off by 1 ns.
 - Live Blender sources also work in `still`, `render`, `scopes` and `validate`. Upstream answers `not_implemented`. A scene that changed is opened again for every frame.
 - `cache_stats` counts our own shelf of four plates, and `resident_bytes` counts plates of 64-bit floats.
@@ -191,9 +191,7 @@ Upstream approved pictures for 13 of its samples. All of ours were compared with
 
 ## Requests
 
-1. **`videoin`:** `readScene(movie, ns, upright, mut plate)`, which reads a camera with the signed Rec. 709 curve and without clipping. The linear engine then keeps what is brighter than white.
-2. **`host`:** a decoder for AAC that gives the same bits each time. Exports with AAC in the source could then be compared byte by byte.
-3. **`host`:** a write to stdout without a line feed, for raw replies.
+- **`host`:** a write to stdout without a line feed, for raw replies.
 
 ## Language gaps
 
