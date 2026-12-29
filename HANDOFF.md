@@ -14,27 +14,23 @@ The [hosted Mac results](docs/port/gpu2d.md#mac-validation) cover Metal compute 
 
 Use a native Apple Silicon terminal in a logged-in desktop session. Have Git, Python 3, Rust, Xcode with the Metal compiler, FFmpeg and ffprobe available. FFmpeg needs libx264, libx264rgb, libx265 with 10-bit support, libsvtav1, libvpx-vp9 and libopus. Allow at least 25 GiB free on the project volume at each check, plus room for the Desktop output.
 
-For a clean `gpu2d-mac-ci` checkout with local `main` and a Codex SSH profile named `velashot`, run:
+The launcher is in Git. From the `gpu2d-mac-ci` branch, with a Codex SSH profile named `velashot`, run:
 
 ```sh
-git pull --ff-only && ./mac-check --ssh velashot
+git pull --ff-only && ./Velashot.command --ssh velashot
 ```
 
-Use the profile for the intended cloud workspace. Run `./mac-check` to keep the report local. Each run creates a new Desktop folder. Only the short `summary.txt` goes over SSH, including on failure. It contains selected check results, frame differences, timings and test names. Paths, full logs, source and movies stay on the Mac. The workspace receives each report under `/workspace/velashot-reports/`, outside Git. Tell the agent when the transfer finishes. To retry just the transfer, append `--send` and the report folder to the same command.
-
-The private launcher for a particular workspace uses the Codex CLI tunnel with the SSH host key pinned. Keep that launcher outside the repository. It manages a separate checkout under `~/Velashot-Mac-check`.
-
-Start in a new directory. Clone the default branch first so the local `main` reference exists.
+From any other branch, read the launcher from Git without switching branches or touching local edits:
 
 ```sh
-parent=$(mktemp -d "$HOME/Velashot-Mac-XXXXXX") &&
-cd "$parent" &&
-git clone https://github.com/xcrap/velashot.git &&
-cd velashot &&
-git switch gpu2d-mac-ci &&
-git config --local user.email 828596+xcrap@users.noreply.github.com &&
-bash tools/check-mac.sh
+git fetch origin gpu2d-mac-ci && git show FETCH_HEAD:Velashot.command | bash -s -- --ssh velashot
 ```
+
+Use the profile for the intended workspace. To use the signed-in Codex CLI directly, replace `--ssh velashot` with `--cloud ENV_ID ED25519_BASE64`, using the environment ID and verified public host key from that workspace. Keep both out of Git. Omit the arguments to keep results local.
+
+The launcher manages its own checkout in `~/Velashot-Mac-check/velashot`. It clones on `main` for reference, switches to `gpu2d-mac-ci` and pulls fast-forward updates only. It stops if the dedicated checkout has edits. Each run creates a new Desktop folder. Only the short `summary.txt` goes over SSH, including on failure. Paths, full logs, source and movies stay on the Mac. Reports arrive under `/workspace/velashot-reports/`, outside Git. Tell the agent when the transfer finishes. To retry just the transfer, append `--send` and the report folder to the same command.
+
+For an existing clean test checkout with local `main`, use `./mac-check` directly. It runs `bash tools/check-mac.sh` and prepares the same summary.
 
 The script verifies Metal compute and ray tracing. It clones `https://github.com/xcrap/vela.git` from `dev/0.8` into a new sibling folder, checks out `b79c94c54eda233a4d210d2919b6ad81de41c09b` and initializes the submodules recursively. An existing sibling must already have this revision and all 14 pinned submodules. It installs no system software, changes no branches and publishes nothing.
 
