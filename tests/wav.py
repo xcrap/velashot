@@ -46,4 +46,15 @@ assert max(map(abs, error)) <= 1.5 and abs(sum(error) / len(error)) < 0.02
 quiet = read("silence", 48000, 44100)
 assert set(quiet) == {-1, 0, 1} and quiet == tuple(quantize([0.0] * 96000))
 read("empty", 0, 48000)
+
+# 24-bit samples against the same dither stream with upstream's other seed.
+raw = open(sys.argv[1] + "/stereo24.wav", "rb").read()
+assert struct.unpack("<IHHIIHH", raw[16:36]) == (16, 1, 2, 48000, 288000, 6, 24)
+draw = splitmix(0x24B177DF5004D5A1)
+for i in range(480):
+    s = 0.5 * math.sin(2 * math.pi * (i // 2) * 0.025) * (0.25 if i & 1 else 1.0)
+    a, b = next(draw), next(draw)
+    want = math.floor(s * 8388607.0 + (a - b) + 0.5)
+    got = int.from_bytes(raw[44 + 3 * i:47 + 3 * i], "little", signed=True)
+    assert abs(got - want) <= (1 if abs(s * 8388607.0 + a - b + 0.5 - round(s * 8388607.0 + a - b + 0.5)) < 1e-6 else 0), (i, got, want)
 print("wav ok")

@@ -75,6 +75,7 @@ Later packages document their functions in `docs/port/`:
 | [fields](docs/port/fields.md) | `color`, `linalg`, `noise`, `space` |
 | [surface](docs/port/surface.md) | `sdf`, `texture*`, `material*` |
 | [mesh](docs/port/mesh.md) | `mesh`, `meshops`, `spline`, `meshio` |
+| [audio](docs/port/audio.md) | `sfx`, `loudness`, `wav`, `mix`, `music`, `audio*` |
 | [native](docs/port/native.md) | `film`, `host`, `gpu`, `encode`, `exr`, `picture`, `preview` |
 
 ## Rules for every package

@@ -1,0 +1,1160 @@
+// Shared tools of the sound packages, ported from Blood's pkg/audio/core and
+// pkg/audio/dsp/level.blood: clocks, gains, fast math, noise, resampling, the
+// Fourier transform, harmony, groove, transient detection and a ring buffer.
+//
+// A track is a u64[]: frame count, sample rate, six zero words, then
+// interleaved stereo doubles. A signal is a u64[] of doubles for one channel
+// without a header. Its rate travels separately.
+import loudness
+import num
+
+const golden = 0x9E3779B97F4A7C15
+const second = 1000000000
+const top64 = 0xFFFFFFFFFFFFFFFF
+
+struct Frame {
+    l: f64
+    r: f64
+}
+
+// ---- Tracks and clocks: core/buffer.blood ----
+
+// A silent track of an exact length, which may be zero. Rate 0 means 48 kHz.
+fn silent(rate: u64, frames: u64) -> u64[] {
+    t = array(8 + 2 * frames)
+    t[0] = frames
+    t[1] = rate
+    if rate == 0 { t[1] = 48000 }
+    return move t
+}
+
+// Frames from `first` up to `end` as a new track, clipped to what exists.
+fn cut(t: u64[], first: u64, end: u64) -> u64[] {
+    stop = end
+    if stop > t[0] { stop = t[0] }
+    count = 0
+    if stop > first { count = stop - first }
+    out = silent(t[1], count)
+    for i in 0..2 * count { out[8 + i] = t[8 + 2 * first + i] }
+    return move out
+}
+
+// Both channels averaged into a signal.
+fn mono(t: u64[]) -> u64[] {
+    x = array(t[0])
+    for i in 0..t[0] { x[i] = floatBits(0.5 * (fromBits(t[8 + 2 * i]) + fromBits(t[9 + 2 * i]))) }
+    return move x
+}
+
+// One channel, 0 for left and 1 for right.
+fn channel(t: u64[], c: u64) -> u64[] {
+    x = array(t[0])
+    for i in 0..t[0] { x[i] = t[8 + 2 * i + c] }
+    return move x
+}
+
+// A signal on both channels.
+fn stereo(x: u64[], rate: u64) -> u64[] {
+    t = silent(rate, x.len)
+    for i in 0..x.len {
+        t[8 + 2 * i] = x[i]
+        t[9 + 2 * i] = x[i]
+    }
+    return move t
+}
+
+fn allFinite(t: u64[]) -> bool {
+    for i in 8..t.len { if !loudness.finite(fromBits(t[i])) { return false } }
+    return true
+}
+
+fn finiteOr0(x: f64) -> f64 {
+    if x - x == 0.0 { return x }
+    return 0.0
+}
+
+// Frames after converting `frames` from one rate to another, rounded to the
+// nearest. Zero for a zero rate, the largest u64 on overflow.
+fn resampled(frames: u64, from: u64, to: u64) -> u64 {
+    if from == 0 || to == 0 { return 0 }
+    if from == to { return frames }
+    q = frames / from
+    extra = (frames % from * to + from / 2) / from
+    if q > top64 / to { return top64 }
+    whole = q * to
+    if extra > top64 - whole { return top64 }
+    return whole + extra
+}
+
+fn rateOr(rate: u64, other: u64) -> u64 {
+    if rate == 0 { return other }
+    return rate
+}
+
+fn nsToFrame(ns: u64, rate: u64) -> u64 {
+    return resampled(ns, second, rateOr(rate, 48000))
+}
+
+fn frameToNs(frame: u64, rate: u64) -> u64 {
+    return u64(f64(frame) * 1.0e9 / f64(rateOr(rate, 48000)) + 0.5)
+}
+
+fn msToNs(ms: f64) -> u64 {
+    if ms > 0.0 { return u64(ms * 1.0e6 + 0.5) }
+    return 0
+}
+
+// The first frame that reaches a tenth of the track's peak, which skips the
+// silence ahead of a transient.
+fn onsetFrame(t: u64[]) -> u64 {
+    peak = 0.0
+    for i in 8..8 + 2 * t[0] { peak = num.max(peak, num.abs(fromBits(t[i]))) }
+    if peak <= 1.0e-6 { return 0 }
+    for i in 0..2 * t[0] { if num.abs(fromBits(t[8 + i])) >= peak * 0.1 { return i / 2 } }
+    return 0
+}
+
+// ---- Fast math: core/fast_math.blood, in doubles ----
+
+// Numbers separated by one space each, as doubles: "0.5 -12 3.25".
+fn table(numbers: string) -> u64[] {
+    count = 1
+    for c in numbers { if c == ' ' { count = count + 1 } }
+    out = array(count)
+    k = 0
+    digits = 0
+    scale = 1
+    fraction = false
+    negative = false
+    for i in 0..numbers.len + 1 {
+        c = ' '
+        if i < numbers.len { c = numbers[i] }
+        if c >= '0' && c <= '9' {
+            digits = digits * 10 + c - '0'
+            if fraction { scale = scale * 10 }
+        }
+        if c == '.' { fraction = true }
+        if c == '-' { negative = true }
+        if c == ' ' {
+            x = f64(digits) / f64(scale)
+            if negative { x = 0.0 - x }
+            out[k] = floatBits(x)
+            k = k + 1
+            digits = 0
+            scale = 1
+            fraction = false
+            negative = false
+        }
+    }
+    return move out
+}
+
+// clamp() that sends NaN to the low end, as upstream's does.
+fn clamp(x: f64, low: f64, high: f64) -> f64 {
+    if !(x > low) { return low }
+    if x > high { return high }
+    return x
+}
+
+// clamp() that replaces an undefined or infinite value first.
+fn clampOr(x: f64, low: f64, high: f64, other: f64) -> f64 {
+    if x - x != 0.0 { return clamp(other, low, high) }
+    return clamp(x, low, high)
+}
+
+// Values too small to hear become zero before they slow the arithmetic down.
+fn settle(x: f64) -> f64 {
+    if x < 1.0e-18 && x > -1.0e-18 { return 0.0 }
+    return x
+}
+
+// The fractional part of a phase in [0, 1). Undefined phases give 0.
+fn wrap01(u: f64) -> f64 {
+    if u >= 0.0 && u < 1.0 { return u }
+    if u - u != 0.0 { return 0.0 }
+    f = u - num.floor(u)
+    if f >= 1.0 { return 0.0 }
+    return f
+}
+
+// sin(2 pi u) within 3e-7, from upstream's ninth-order polynomial.
+fn sin01(u: f64) -> f64 {
+    t = u
+    if !(t >= 0.0 && t < 1.0) { t = wrap01(u) }
+    y = 4.0 * t
+    if t >= 0.25 { y = 4.0 * num.abs(t - 0.75) - 1.0 }
+    y2 = y * y
+    return y * ((((0.0001515 * y2 - 0.0046738) * y2 + 0.0796897) * y2 - 0.6459637) * y2 + 1.5707963)
+}
+
+fn cos01(u: f64) -> f64 {
+    return sin01(u + 0.25)
+}
+
+// tanh within 1e-4. The input saturates at 4.97.
+fn tanh7(x: f64) -> f64 {
+    c = x
+    if !(c > -4.97) { c = -4.97 }
+    if c > 4.97 { c = 4.97 }
+    s = c * c
+    return c * (135135.0 + s * (17325.0 + s * (378.0 + s))) / (135135.0 + s * (62370.0 + s * (3150.0 + s * 28.0)))
+}
+
+// 2^x within 4e-6, for x clamped to 60 either way.
+fn exp2(x: f64) -> f64 {
+    c = clamp(x, -60.0, 60.0)
+    whole = num.floor(c + 0.5)
+    f = c - whole
+    p = 1.0 + f * (0.69314718 + f * (0.24022651 + f * (0.05550411 + f * (0.00961813 + f * 0.00133336))))
+    return p * fromBits(u64(i64(whole) + i64(1023)) << 52)
+}
+
+fn exp(x: f64) -> f64 {
+    return exp2(x * 1.44269504)
+}
+
+// Decibels to gain. -120 dB and less is silence.
+fn gain(db: f64) -> f64 {
+    if db <= -120.0 { return 0.0 }
+    return exp2(db * 0.16609640)
+}
+
+// Amplitude to decibels with a floor of -120.
+fn level(amplitude: f64) -> f64 {
+    return loudness.level(amplitude)
+}
+
+// Constant-power pan with a gain of 1 on both sides at the center.
+fn pan(where: f64) -> Frame {
+    u = (clamp(where, -1.0, 1.0) + 1.0) * 0.125
+    return Frame(sin01(u + 0.25) * 1.41421356, sin01(u) * 1.41421356)
+}
+
+// Catmull-Rom between y0 and y1.
+fn hermite(before: f64, y0: f64, y1: f64, after: f64, t: f64) -> f64 {
+    c1 = 0.5 * (y1 - before)
+    c2 = before - 2.5 * y0 + 2.0 * y1 - 0.5 * after
+    c3 = 0.5 * (after - before) + 1.5 * (y0 - y1)
+    return ((c3 * t + c2) * t + c1) * t + y0
+}
+
+// Read a delay line of `cap` words, a power of two, that starts at `base`. The
+// newest sample is at `head`. Keep the delay between 2 and cap - 2.
+fn tap(ring: u64[], base: u64, cap: u64, head: u64, delay: f64) -> f64 {
+    whole = u64(delay)
+    at = head + cap - whole
+    mask = cap - 1
+    a = fromBits(ring[base + ((at + 1) & mask)])
+    b = fromBits(ring[base + (at & mask)])
+    c = fromBits(ring[base + ((at - 1) & mask)])
+    d = fromBits(ring[base + ((at - 2) & mask)])
+    return hermite(a, b, c, d, delay - f64(whole))
+}
+
+// Seconds until 1% remains, as an exponential time constant in milliseconds.
+fn settleToTau(seconds: f64) -> f64 {
+    if !(seconds > 0.0) || seconds - seconds != 0.0 { return 0.0 }
+    return seconds * 1000.0 / 4.605170185988091
+}
+
+fn tauToSettle(ms: f64) -> f64 {
+    if !(ms > 0.0) || ms - ms != 0.0 { return 0.0 }
+    return ms * 0.001 * 4.605170185988091
+}
+
+// The share of the remaining distance that y += c * (target - y) covers on each
+// sample for a time constant in milliseconds.
+fn smoothing(ms: f64, rate: f64) -> f64 {
+    hz = rate
+    if !(rate > 0.0) || rate - rate != 0.0 { hz = 48000.0 }
+    if !(ms > 0.0) { return 1.0 }
+    if ms - ms != 0.0 { return 0.0 }
+    return 1.0 - exp(-1.0 / (ms * 0.001 * hz))
+}
+
+// A rate that filters can use, between 8 and 768 kHz.
+fn soundRate(hz: f64) -> f64 {
+    if !(hz > 0.0) || hz - hz != 0.0 { return 48000.0 }
+    return clamp(hz, 8000.0, 768000.0)
+}
+
+// Noise. A SplitMix64 stream is a u64 that grows by `golden` with every draw:
+//     x = audio.unit(state)
+//     state = state + audio.golden
+fn unit(state: u64) -> f64 {
+    return f64(num.hash(state) >> 40) * 5.9604644775390625e-8
+}
+
+fn bipolar(state: u64) -> f64 {
+    return f64(num.hash(state) >> 40) * 1.1920928955078125e-7 - 1.0
+}
+
+// A seed for one event of one track that does not depend on order.
+fn eventSeed(base: u64, track: u64, event: u64) -> u64 {
+    return num.hash(base ^ (track * 0xD6E8FEB86659FD93) ^ (event * 0xA0761D6478BD642F))
+}
+
+// ---- Resampling: core/resample.blood ----
+
+fn blackmanSinc(x: f64, cutoff: f64, invRadius: f64) -> f64 {
+    a = num.pi() * x * cutoff
+    sinc = 1.0
+    if num.abs(a) >= 1.0e-10 { sinc = num.sin(a) / a }
+    c = num.cos(num.pi() * x * invRadius)
+    return sinc * (0.42 + 0.5 * c + 0.08 * (2.0 * c * c - 1.0))
+}
+
+fn gcd(a: u64, b: u64) -> u64 {
+    x = a
+    y = b
+    while y != 0 {
+        rest = x % y
+        x = y
+        y = rest
+    }
+    return x
+}
+
+// Taps on each side of the center for a stride in source frames.
+fn sincRadius(step: f64, lobes: f64, least: u64, most: u64) -> u64 {
+    if step <= 1.0 { return least }
+    want = lobes * step
+    if want - want != 0.0 || want >= f64(most) { return most }
+    r = u64(num.ceil(want))
+    if r < least { return least }
+    return r
+}
+
+// Windowed sinc filters for one ratio. Words: 0 radius, 1 phases, 2 input rate,
+// 3 output rate, then phases + 1 filters of 2 * radius taps each. The radius is
+// zero when a rate is zero or both are equal.
+fn bank(from: u64, to: u64) -> u64[] {
+    radius = 0
+    phases = 0
+    if from != 0 && to != 0 && from != to {
+        phases = to / gcd(from, to)
+        if phases > 256 { phases = 256 }
+        radius = sincRadius(f64(from) / f64(to), 48.0, 32, 768)
+    }
+    width = 2 * radius
+    b = array(4 + (phases + 1) * width)
+    b[0] = radius
+    b[1] = phases
+    b[2] = from
+    b[3] = to
+    if radius == 0 { return move b }
+    step = f64(from) / f64(to)
+    cutoff = 1.0
+    if step > 1.0 { cutoff = 0.92 / step }
+    inv = 1.0 / f64(radius)
+    for p in 0..phases + 1 {
+        offset = f64(p) / f64(phases)
+        total = 0.0
+        row = 4 + p * width
+        for j in 0..width {
+            w = blackmanSinc(f64(j + 1) - f64(radius) - offset, cutoff, inv)
+            b[row + j] = floatBits(loudness.single(w))
+            total = total + w
+        }
+        norm = 0.0
+        if num.abs(total) > 1.0e-12 { norm = loudness.single(1.0 / total) }
+        for j in 0..width { b[row + j] = floatBits(loudness.single(fromBits(b[row + j]) * norm)) }
+    }
+    return move b
+}
+
+// Output frame `index` of the source frames from `first` up to `end`. Samples
+// outside that range never ring in and undefined ones count as silence.
+fn bankFrame(b: u64[], t: u64[], first: u64, end: u64, index: u64) -> Frame {
+    none = Frame(0.0, 0.0)
+    if b[2] == 0 || b[3] == 0 { return none }
+    hi = end
+    if hi > t[0] { hi = t[0] }
+    if hi <= first { return none }
+    span = hi - first
+    if b[0] == 0 {
+        if index >= span { return none }
+        at = 8 + 2 * (first + index)
+        return Frame(finiteOr0(fromBits(t[at])), finiteOr0(fromBits(t[at + 1])))
+    }
+    radius = b[0]
+    den = b[3]
+    q = index / den
+    if q > top64 / b[2] { return none }
+    rest = index % den * b[2]
+    offset = q * b[2] + rest / den
+    if offset < rest / den || offset >= span { return none }
+    phase = rest % den * b[1]
+    row = 4 + phase / den * (2 * radius)
+    blend = f64(phase % den) / f64(den)
+    width = 2 * radius
+    l = 0.0
+    r = 0.0
+    if offset + 1 >= radius && offset + radius < span {
+        // Every tap lies inside the range.
+        at = 8 + 2 * (first + offset + 1 - radius)
+        if blend > 0.0 {
+            for j in 0..width {
+                w = fromBits(b[row + j])
+                w = w + blend * (fromBits(b[row + width + j]) - w)
+                l = l + w * fromBits(t[at + 2 * j])
+                r = r + w * fromBits(t[at + 2 * j + 1])
+            }
+        } else {
+            for j in 0..width {
+                w = fromBits(b[row + j])
+                l = l + w * fromBits(t[at + 2 * j])
+                r = r + w * fromBits(t[at + 2 * j + 1])
+            }
+        }
+        if (l + r) - (l + r) == 0.0 { return Frame(loudness.single(l), loudness.single(r)) }
+        l = 0.0
+        r = 0.0
+    }
+    for j in 0..width {
+        k = first
+        if offset + j + 1 >= radius {
+            d = offset + j + 1 - radius
+            if d >= span { k = hi - 1 } else { k = first + d }
+        }
+        w = fromBits(b[row + j])
+        if blend > 0.0 { w = w + blend * (fromBits(b[row + width + j]) - w) }
+        l = l + w * finiteOr0(fromBits(t[8 + 2 * k]))
+        r = r + w * finiteOr0(fromBits(t[9 + 2 * k]))
+    }
+    return Frame(finiteOr0(loudness.single(l)), finiteOr0(loudness.single(r)))
+}
+
+// Frames in a fade of `ms`, zero for a length that is not positive and finite.
+fn fadeFrames(ms: f64, rate: u64) -> u64 {
+    if !(ms > 0.0) || ms - ms != 0.0 { return 0 }
+    return u64(num.min(ms * 0.001 * f64(rate) + 0.5, 9007199254740992.0))
+}
+
+// Raised cosine from 0 at frame 0 to 1 at frame `length`.
+fn edge(i: u64, length: u64) -> f64 {
+    if i >= length { return 1.0 }
+    return 0.5 - 0.5 * num.cos(num.pi() * f64(i) / f64(length))
+}
+
+fn mixIn(mut t: u64[], frame: u64, l: f64, r: f64) {
+    a = loudness.single(fromBits(t[8 + 2 * frame]) + loudness.single(l))
+    b = loudness.single(fromBits(t[9 + 2 * frame]) + loudness.single(r))
+    if a - a == 0.0 { t[8 + 2 * frame] = floatBits(a) }
+    if b - b == 0.0 { t[9 + 2 * frame] = floatBits(b) }
+}
+
+// Add source frames from `first` up to `end` at `startNs`, converted to the
+// rate of `t`, with raised-cosine fades. An empty range, an undefined gain or a
+// start past the end does nothing.
+fn mixResampled(mut t: u64[], source: u64[], startNs: u64, first: u64, end: u64, db: f64, inMs: f64, outMs: f64) {
+    if t[1] == 0 || db - db != 0.0 { return }
+    start = resampled(startNs, second, t[1])
+    hi = end
+    if hi > source[0] { hi = source[0] }
+    if start >= t[0] || hi <= first { return }
+    g = gain(db)
+    if !(g > 0.0) { return }
+    rate = rateOr(source[1], t[1])
+    want = resampled(hi - first, rate, t[1])
+    if want == 0 { return }
+    fadeIn = fadeFrames(inMs, t[1])
+    fadeOut = fadeFrames(outMs, t[1])
+    count = want
+    if count > t[0] - start { count = t[0] - start }
+    filters = bank(rate, t[1])
+    for i in 0..count {
+        level = g
+        if i < fadeIn { level = level * edge(i, fadeIn) }
+        if want - 1 - i < fadeOut { level = level * edge(want - 1 - i, fadeOut) }
+        f = bankFrame(filters, source, first, hi, i)
+        mixIn(mut t, start + i, f.l * level, f.r * level)
+    }
+}
+
+// A whole track at another rate.
+fn convert(t: u64[], rate: u64) -> u64[] {
+    out = silent(rate, resampled(t[0], t[1], rate))
+    filters = bank(t[1], out[1])
+    for i in 0..out[0] {
+        f = bankFrame(filters, t, 0, t[0], i)
+        out[8 + 2 * i] = floatBits(f.l)
+        out[9 + 2 * i] = floatBits(f.r)
+    }
+    return move out
+}
+
+// Read between frames for playback that advances `step` source frames at a
+// time. Pitching up lowers the cutoff to 0.92 / step and widens the filter to
+// 16 lobes on each side, up to 256 frames.
+fn sincFrame(t: u64[], position: f64, step: f64) -> Frame {
+    return sincPart(t, 8, t[0], position, step)
+}
+
+// The same in `frames` frames of a buffer whose samples start at word `from`.
+fn sincPart(t: u64[], from: u64, frames: u64, position: f64, step: f64) -> Frame {
+    none = Frame(0.0, 0.0)
+    if frames == 0 || !(position >= 0.0 && position < f64(frames)) { return none }
+    if !(step > 0.0) || step - step != 0.0 { return none }
+    center = u64(position)
+    part = position - f64(center)
+    if step <= 1.0 && part < 1.0e-7 {
+        return Frame(finiteOr0(fromBits(t[from + 2 * center])), finiteOr0(fromBits(t[from + 1 + 2 * center])))
+    }
+    cutoff = 1.0
+    if step > 1.0 { cutoff = 0.92 / step }
+    radius = sincRadius(step, 16.0, 16, 256)
+    // Neighboring taps lie one frame apart, so both sines turn by fixed angles.
+    x = 1.0 - f64(radius) - part
+    wave = num.pi() * cutoff
+    s = num.sin(wave * x)
+    c = num.cos(wave * x)
+    ds = num.sin(wave)
+    dc = num.cos(wave)
+    slow = num.pi() / f64(radius)
+    ws = num.sin(slow * x)
+    wc = num.cos(slow * x)
+    dws = num.sin(slow)
+    dwc = num.cos(slow)
+    l = 0.0
+    r = 0.0
+    total = 0.0
+    for j in 0..2 * radius {
+        k = 0
+        if center + j + 1 >= radius {
+            k = center + j + 1 - radius
+            if k >= frames { k = frames - 1 }
+        }
+        a = wave * x
+        w = 1.0
+        if a > 1.0e-10 || a < -1.0e-10 { w = s / a }
+        w = w * (0.42 + 0.5 * wc + 0.08 * (2.0 * wc * wc - 1.0))
+        l = l + w * finiteOr0(fromBits(t[from + 2 * k]))
+        r = r + w * finiteOr0(fromBits(t[from + 1 + 2 * k]))
+        total = total + w
+        turned = s * dc + c * ds
+        c = c * dc - s * ds
+        s = turned
+        turned = ws * dwc + wc * dws
+        wc = wc * dwc - ws * dws
+        ws = turned
+        x = x + 1.0
+    }
+    if num.abs(total) <= 1.0e-12 { return none }
+    return Frame(loudness.single(l / total), loudness.single(r / total))
+}
+
+// A resampler for one channel that takes its input in pieces of any size. Words:
+// 0 input rate, 1 output rate, 2 radius, 3 phases, 4 history head, 5 whole part
+// of the step, 6 rest of the step, 7 step denominator, 8 phase, 9 samples it
+// needs before the next output, 10 zeros left to flush, 11 offset of the
+// history, then the filters of bank().
+fn resampler(from: u64, to: u64) -> u64[] {
+    filters = bank(from, to)
+    radius = filters[0]
+    taps = filters.len - 4
+    r = array(12 + taps + 2 * radius)
+    r[0] = from
+    r[1] = to
+    r[2] = radius
+    r[3] = filters[1]
+    r[7] = 1
+    if radius > 0 {
+        d = gcd(from, to)
+        r[5] = from / d / (to / d)
+        r[6] = from / d % (to / d)
+        r[7] = to / d
+        r[9] = radius + 1
+    }
+    r[11] = 12 + taps
+    for i in 0..taps { r[12 + i] = filters[4 + i] }
+    return move r
+}
+
+fn resetResampler(mut r: u64[]) {
+    for i in r[11]..r.len { r[i] = 0 }
+    r[4] = 0
+    r[8] = 0
+    r[9] = 0
+    r[10] = 0
+    if r[2] > 0 { r[9] = r[2] + 1 }
+}
+
+struct Counts {
+    consumed: u64
+    written: u64
+}
+
+fn nextResampled(mut r: u64[]) -> f64 {
+    width = 2 * r[2]
+    phase = r[8] * r[3]
+    row = 12 + phase / r[7] * width
+    blend = f64(phase % r[7]) / f64(r[7])
+    k = r[4]
+    past = r[11]
+    sum = 0.0
+    for j in 0..width {
+        w = fromBits(r[row + j])
+        if blend > 0.0 { w = w + blend * (fromBits(r[row + width + j]) - w) }
+        sum = sum + w * fromBits(r[past + k])
+        k = k + 1
+        if k == width { k = 0 }
+    }
+    r[8] = r[8] + r[6]
+    r[9] = r[5]
+    if r[8] >= r[7] {
+        r[8] = r[8] - r[7]
+        r[9] = r[9] + 1
+    }
+    return finiteOr0(loudness.single(sum))
+}
+
+fn remember(mut r: u64[], x: f64) {
+    r[r[11] + r[4]] = floatBits(x)
+    r[4] = r[4] + 1
+    if r[4] == 2 * r[2] { r[4] = 0 }
+}
+
+// Convert up to `count` samples of x from `at` into up to `room` words of `out`
+// from `to`. Call it again with the rest when the output is full.
+fn stream(mut r: u64[], x: u64[], at: u64, count: u64, mut out: u64[], to: u64, room: u64) -> Counts {
+    n = Counts(0, 0)
+    if r[0] == 0 || r[1] == 0 || room == 0 { return n }
+    if r[0] == r[1] {
+        many = count
+        if many > room { many = room }
+        for i in 0..many { out[to + i] = floatBits(finiteOr0(fromBits(x[at + i]))) }
+        return Counts(many, many)
+    }
+    waiting = false
+    while n.written < room && !waiting {
+        while r[9] > 0 && n.consumed < count {
+            remember(mut r, finiteOr0(fromBits(x[at + n.consumed])))
+            n.consumed = n.consumed + 1
+            r[9] = r[9] - 1
+        }
+        waiting = r[9] > 0
+        if !waiting {
+            out[to + n.written] = floatBits(nextResampled(mut r))
+            n.written = n.written + 1
+        }
+    }
+    if n.consumed > 0 { r[10] = r[2] }
+    return n
+}
+
+// The samples that remain after the last input. Call it until it returns zero.
+fn drain(mut r: u64[], mut out: u64[], to: u64, room: u64) -> u64 {
+    if r[2] == 0 { return 0 }
+    written = 0
+    while written < room {
+        while r[9] > 0 && r[10] > 0 {
+            remember(mut r, 0.0)
+            r[10] = r[10] - 1
+            r[9] = r[9] - 1
+        }
+        if r[9] > 0 { return written }
+        out[to + written] = floatBits(nextResampled(mut r))
+        written = written + 1
+    }
+    return written
+}
+
+// A whole signal at another rate.
+fn convertMono(x: u64[], from: u64, to: u64) -> u64[] {
+    r = resampler(from, to)
+    if from == 0 || to == 0 { return array(0) }
+    count = (x.len / from) * to + (x.len % from * to + from - 1) / from
+    out = array(count)
+    n = stream(mut r, x, 0, x.len, mut out, 0, count)
+    rest = drain(mut r, mut out, n.written, count - n.written)
+    if n.written + rest != count { fail("the resampler lost samples") }
+    return move out
+}
+
+// ---- The Fourier transform: core/fft.blood ----
+
+// Tables for transforms of `n` samples, a power of two from 2. Words: 0 n,
+// 1 swap count, the swaps as pairs packed into one word, then n cosines and n
+// sines in which entry half + k serves the pass that joins blocks of `half`.
+fn plan(n: u64) -> u64[] {
+    if n < 2 || (n & (n - 1)) != 0 || n > 1 << 30 { fail("a transform needs a power of two") }
+    swaps = vector(n / 2)
+    j = 0
+    for i in 1..n {
+        bit = n >> 1
+        while (j & bit) != 0 {
+            j = j ^ bit
+            bit = bit >> 1
+        }
+        j = j ^ bit
+        if i < j { push(mut swaps, (i << 32) | j) }
+    }
+    p = array(2 + swaps.len + 2 * n)
+    p[0] = n
+    p[1] = swaps.len
+    for i in 0..swaps.len { p[2 + i] = swaps[i] }
+    c = 2 + swaps.len
+    half = 1
+    while half < n {
+        for k in 0..half {
+            a = num.pi() * f64(k) / f64(half)
+            p[c + half + k] = floatBits(num.cos(a))
+            p[c + n + half + k] = floatBits(0.0 - num.sin(a))
+        }
+        half = half * 2
+    }
+    return move p
+}
+
+// Transform re and im in place.
+fn forward(p: u64[], mut re: u64[], mut im: u64[]) {
+    n = p[0]
+    if re.len < n || im.len < n { fail("the transform is longer than its buffers") }
+    for i in 0..p[1] {
+        a = p[2 + i] >> 32
+        b = p[2 + i] & 0xFFFFFFFF
+        held = re[a]
+        re[a] = re[b]
+        re[b] = held
+        held = im[a]
+        im[a] = im[b]
+        im[b] = held
+    }
+    at = 0
+    while at < n {
+        r0 = fromBits(re[at])
+        r1 = fromBits(re[at + 1])
+        i0 = fromBits(im[at])
+        i1 = fromBits(im[at + 1])
+        re[at] = floatBits(r0 + r1)
+        re[at + 1] = floatBits(r0 - r1)
+        im[at] = floatBits(i0 + i1)
+        im[at + 1] = floatBits(i0 - i1)
+        at = at + 2
+    }
+    half = 2
+    while half < n {
+        c = 2 + p[1] + half
+        s = c + n
+        base = 0
+        while base < n {
+            for k in base..base + half {
+                wr = fromBits(p[c + k - base])
+                wi = fromBits(p[s + k - base])
+                r1 = fromBits(re[k + half])
+                i1 = fromBits(im[k + half])
+                tr = wr * r1 - wi * i1
+                ti = wr * i1 + wi * r1
+                r0 = fromBits(re[k])
+                i0 = fromBits(im[k])
+                re[k] = floatBits(r0 + tr)
+                im[k] = floatBits(i0 + ti)
+                re[k + half] = floatBits(r0 - tr)
+                im[k + half] = floatBits(i0 - ti)
+            }
+            base = base + 2 * half
+        }
+        half = half * 2
+    }
+}
+
+// The inverse, scaled so that forward and inverse cancel.
+fn inverse(p: u64[], mut re: u64[], mut im: u64[]) {
+    // Swapping the parts conjugates the transform.
+    forward(p, mut im, mut re)
+    scale = 1.0 / f64(p[0])
+    for i in 0..p[0] {
+        re[i] = floatBits(fromBits(re[i]) * scale)
+        im[i] = floatBits(fromBits(im[i]) * scale)
+    }
+}
+
+// Hann window whose copies n / 4 apart add up to 2 and their squares to 1.5.
+fn hann(n: u64) -> u64[] {
+    w = array(n)
+    for i in 0..n { w[i] = floatBits(0.5 - 0.5 * num.cos(num.tau() * f64(i) / f64(n))) }
+    return move w
+}
+
+// ---- Harmony: core/harmony.blood ----
+
+enum Scale { Minor, Major, Dorian, Pentatonic, Phrygian, Locrian, HarmonicMinor, Diminished }
+
+// A pitch class from 0 for C to 11 for B, and a scale on it.
+struct Key {
+    root: u64
+    scale: Scale
+}
+
+fn scaleSteps(scale: Scale) -> u64[] {
+    text = "023578:"
+    match scale {
+        Minor { text = "023578:" }
+        Major { text = "024579;" }
+        Dorian { text = "023579:" }
+        Pentatonic { text = "0357:" }
+        Phrygian { text = "013578:" }
+        Locrian { text = "013568:" }
+        HarmonicMinor { text = "023578;" }
+        Diminished { text = "0134679:" }
+    }
+    steps = array(text.len)
+    for i in 0..text.len { steps[i] = text[i] - '0' }
+    return move steps
+}
+
+fn clampMidi(note: i64) -> u64 {
+    if note < 12 { return 12 }
+    if note > 120 { return 120 }
+    return u64(note)
+}
+
+// The note of a scale degree, 1 for the root. Octave 4 on C starts at 60.
+fn degreeMidi(key: Key, degree: i64, octave: i64) -> u64 {
+    steps = scaleSteps(key.scale)
+    d = 0
+    if degree >= 1 { d = u64(degree - 1) }
+    base = (octave + 1 + i64(d / steps.len)) * 12
+    return clampMidi(base + i64(key.root % 12) + i64(steps[d % steps.len]))
+}
+
+// Fractional MIDI note to hertz, 69 for 440 Hz.
+fn midiToHz(note: f64) -> f64 {
+    return 440.0 * exp2(clamp((note - 69.0) / 12.0, -126.0, 119.0))
+}
+
+// Up to four notes. `count` says how many belong to the chord.
+struct Chord {
+    a: u64
+    b: u64
+    c: u64
+    d: u64
+    count: u64
+}
+
+fn chordNote(c: Chord, i: u64) -> u64 {
+    if i == 0 { return c.a }
+    if i == 1 { return c.b }
+    if i == 2 { return c.c }
+    return c.d
+}
+
+// Root and fifth with the third and seventh an octave up, which keeps the low
+// end clear.
+fn openChord(key: Key, degree: i64, octave: i64) -> Chord {
+    fifth = i64(4)
+    third = i64(2)
+    color = i64(6)
+    if key.scale == Scale.Pentatonic {
+        fifth = i64(3)
+        third = i64(1)
+        color = i64(4)
+    }
+    if key.scale == Scale.Diminished {
+        fifth = i64(5)
+        color = i64(7)
+    }
+    d = degree
+    if d < 1 { d = i64(1) }
+    a = degreeMidi(key, d, octave)
+    b = degreeMidi(key, d + fifth, octave)
+    return Chord(a, b, degreeMidi(key, d + third, octave + 1), degreeMidi(key, d + color, octave + 1), 4)
+}
+
+// A root and up to three offsets in semitones.
+fn chordOf(root: u64, a: i64, b: i64, c: i64, count: u64) -> Chord {
+    n = count
+    if n < 1 { n = 1 }
+    if n > 4 { n = 4 }
+    r = clampMidi(i64(root))
+    return Chord(r, clampMidi(i64(r) + a), clampMidi(i64(r) + b), clampMidi(i64(r) + c), n)
+}
+
+fn rubChord(root: u64) -> Chord {
+    return chordOf(root, 1, 0, 0, 2)
+}
+
+fn tritoneChord(root: u64) -> Chord {
+    return chordOf(root, 6, 0, 0, 2)
+}
+
+fn clusterChord(root: u64) -> Chord {
+    return chordOf(root, 1, 7, 0, 3)
+}
+
+// Detune in cents for voice i of a stack, so its partials beat slowly.
+fn clusterCents(i: u64, spread: f64) -> f64 {
+    c = clamp(spread, 0.0, 50.0)
+    if i >= 2 { c = c * 0.6 }
+    if (i & 1) == 1 { return 0.0 - c }
+    return c
+}
+
+// ---- Beats and swing: core/groove.blood ----
+
+// A tempo, its grid, MPC swing in percent (50 is straight) and random timing in
+// milliseconds.
+struct Groove {
+    bpm: f64
+    beats: u64
+    steps: u64
+    swing: f64
+    humanize: f64
+    seed: u64
+}
+
+fn straight(bpm: f64) -> Groove {
+    return mpc(bpm, 50.0)
+}
+
+fn mpc(bpm: f64, swing: f64) -> Groove {
+    return Groove(gridBpm(bpm), 4, 4, clamp(swing, 50.0, 75.0), 0.0, 0x5004D501)
+}
+
+fn humanized(g: Groove, ms: f64) -> Groove {
+    h = g
+    h.humanize = clamp(ms, 0.0, 8.0)
+    return h
+}
+
+fn gridBpm(bpm: f64) -> f64 {
+    if bpm > 1.0 && bpm - bpm == 0.0 { return bpm }
+    return 120.0
+}
+
+fn beatNs(g: Groove) -> u64 {
+    return u64(6.0e10 / gridBpm(g.bpm) + 0.5)
+}
+
+fn stepNs(g: Groove) -> u64 {
+    parts = 4.0
+    if g.steps > 0 { parts = f64(g.steps) }
+    return u64(6.0e10 / gridBpm(g.bpm) / parts + 0.5)
+}
+
+// A product and a sum that stop at the largest u64.
+fn times(a: u64, b: u64) -> u64 {
+    if a != 0 && b > top64 / a { return top64 }
+    return a * b
+}
+
+fn plus(a: u64, b: u64) -> u64 {
+    if a > top64 - b { return top64 }
+    return a + b
+}
+
+fn barNs(g: Groove) -> u64 {
+    return times(beatNs(g), g.beats)
+}
+
+fn barsNs(g: Groove, count: u64) -> u64 {
+    return times(barNs(g), count)
+}
+
+// The time of a bar and a beat, both counted from 1. Beats can be fractional.
+fn barBeatNs(g: Groove, bar: u64, beat: f64) -> u64 {
+    beats = 0.0
+    if bar > 0 { beats = f64(bar - 1) * f64(g.beats) }
+    if beat > 1.0 { beats = beats + (beat - 1.0) }
+    return u64(beats * (6.0e10 / gridBpm(g.bpm)) + 0.5)
+}
+
+// The time of a bar counted from 1 and a step counted from 0.
+fn barStepNs(g: Groove, bar: u64, step: u64) -> u64 {
+    b = 0
+    if bar > 0 { b = bar - 1 }
+    return times(plus(times(b, times(g.beats, g.steps)), step), stepNs(g))
+}
+
+fn swungNs(g: Groove, step: u64) -> u64 {
+    each = stepNs(g)
+    late = 0
+    if (step & 1) == 1 && g.swing > 50.0 { late = u64(f64(each) * ((g.swing - 50.0) / 50.0) + 0.5) }
+    return plus(times(step, each), late)
+}
+
+// The swung time of a step with the random timing of one track. Step zero stays
+// fixed and the first step of a bar moves by a fifth of the range.
+fn stepTimeNs(g: Groove, step: u64, track: u64) -> u64 {
+    at = swungNs(g, step)
+    bar = times(g.beats, g.steps)
+    if bar == 0 || !(g.humanize > 0.001) || step == 0 { return at }
+    weight = 1.0
+    if step % bar == 0 { weight = 0.2 }
+    shift = bipolar(eventSeed(g.seed, track, step)) * g.humanize * weight * 1.0e6
+    if shift >= 0.0 { return plus(at, u64(shift)) }
+    back = u64(0.0 - shift)
+    if back > at { return 0 }
+    return at - back
+}
+
+// ---- Landing a sound on a beat: core/foley_sync.blood ----
+
+enum Anchor { Onset, Peak }
+
+fn frameSize(t: u64[], i: u64) -> f64 {
+    return num.max(num.abs(fromBits(t[8 + 2 * i])), num.abs(fromBits(t[9 + 2 * i])))
+}
+
+// RMS of one block. A short block at the end is measured against a whole one.
+fn blockRms(t: u64[], b: u64, size: u64) -> f64 {
+    stop = (b + 1) * size
+    if stop > t[0] { stop = t[0] }
+    sum = 0.0
+    for i in b * size..stop {
+        m = frameSize(t, i)
+        sum = sum + m * m
+    }
+    if t[0] < size { return sqrt(sum / f64(t[0])) }
+    return sqrt(sum / f64(size))
+}
+
+// The frame of the loudest transient: its largest sample, or where it first
+// reaches a tenth of that. The loudest millisecond is widened over neighbors
+// within 20 dB. A silent or undefined track has none.
+fn syncFrame(t: u64[], anchor: Anchor) -> Result<u64> {
+    if t[0] == 0 || !allFinite(t) { return failure("no transient in an empty or undefined track") }
+    size = rateOr(t[1], 48000) / 1000
+    if size == 0 { size = 1 }
+    blocks = (t[0] + size - 1) / size
+    loud = 0.0
+    first = 0
+    for b in 0..blocks {
+        e = blockRms(t, b, size)
+        if e > loud {
+            loud = e
+            first = b
+        }
+    }
+    if loud <= 1.0e-6 { return failure("no transient in a silent track") }
+    last = first
+    while first > 0 && blockRms(t, first - 1, size) >= loud * 0.1 { first = first - 1 }
+    while last + 1 < blocks && blockRms(t, last + 1, size) >= loud * 0.1 { last = last + 1 }
+    // The block before the rise can hold the first quiet samples of the attack.
+    from = 0
+    if first > 0 { from = (first - 1) * size }
+    stop = (last + 1) * size
+    if stop > t[0] { stop = t[0] }
+    peak = from
+    for i in from..stop { if frameSize(t, i) > frameSize(t, peak) { peak = i } }
+    if anchor == Anchor.Peak { return success(peak) }
+    for i in from..peak { if frameSize(t, i) >= frameSize(t, peak) * 0.1 { return success(i) } }
+    return success(peak)
+}
+
+// Wait, then play from `skip` into the sound. At most one of them is not zero.
+struct Start {
+    waitMs: f64
+    skipMs: f64
+}
+
+// When to start a sound whose transient sits `offsetS` seconds in so that it
+// lands on a beat `beatMs` from now.
+fn startFor(beatMs: f64, offsetS: f64) -> Start {
+    lead = beatMs - offsetS * 1000.0
+    if lead - lead != 0.0 { return Start(0.0, 0.0) }
+    if lead >= 0.0 { return Start(lead, 0.0) }
+    return Start(0.0, 0.0 - lead)
+}
+
+// ---- A chunk's level around its mean: dsp/level.blood ----
+
+struct Level {
+    mean: f64
+    peak: f64
+    rms: f64
+    db: f64
+}
+
+// Mean, peak and RMS around the mean, and the RMS in dBFS with a floor of -180.
+// Undefined samples are ignored.
+fn measure(x: u64[], from: u64, count: u64) -> Level {
+    sum = 0.0
+    n = 0
+    for i in from..from + count {
+        v = fromBits(x[i])
+        if v - v == 0.0 {
+            sum = sum + v
+            n = n + 1
+        }
+    }
+    if n == 0 { return Level(0.0, 0.0, 0.0, -180.0) }
+    mean = sum / f64(n)
+    power = 0.0
+    peak = 0.0
+    for i in from..from + count {
+        v = fromBits(x[i])
+        if v - v == 0.0 {
+            power = power + (v - mean) * (v - mean)
+            peak = num.max(peak, num.abs(v - mean))
+        }
+    }
+    power = power / f64(n)
+    if power - power != 0.0 { return Level(mean, peak, 0.0, 0.0) }
+    return Level(mean, peak, sqrt(power), 4.342944819032518 * num.log(num.max(power, 1.0e-18)))
+}
+
+// ---- A ring for live input: core/ring.blood ----
+
+// Words: 0 capacity, a power of two, 1 head, 2 count, 3 dropped samples, then
+// the samples.
+fn ring(least: u64) -> u64[] {
+    cap = 1
+    while cap < least { cap = cap * 2 }
+    r = array(4 + cap)
+    r[0] = cap
+    return move r
+}
+
+fn clearRing(mut r: u64[]) {
+    r[1] = 0
+    r[2] = 0
+    r[3] = 0
+}
+
+// Add samples while there is room. Returns how many fit and counts the rest as
+// dropped.
+fn ringPush(mut r: u64[], x: u64[], at: u64, count: u64) -> u64 {
+    take = count
+    if take > r[0] - r[2] { take = r[0] - r[2] }
+    for i in 0..take { r[4 + ((r[1] + r[2] + i) & (r[0] - 1))] = x[at + i] }
+    r[2] = r[2] + take
+    r[3] = r[3] + count - take
+    return take
+}
+
+// Add every sample and overwrite the oldest ones.
+fn ringOverwrite(mut r: u64[], x: u64[], at: u64, count: u64) {
+    skip = 0
+    if count > r[0] { skip = count - r[0] }
+    r[3] = r[3] + skip
+    for i in skip..count {
+        if r[2] == r[0] {
+            r[1] = (r[1] + 1) & (r[0] - 1)
+            r[2] = r[2] - 1
+            r[3] = r[3] + 1
+        }
+        r[4 + ((r[1] + r[2]) & (r[0] - 1))] = x[at + i]
+        r[2] = r[2] + 1
+    }
+}
+
+// Take the oldest samples out.
+fn ringDrain(mut r: u64[], mut out: u64[], at: u64, room: u64) -> u64 {
+    take = room
+    if take > r[2] { take = r[2] }
+    for i in 0..take { out[at + i] = r[4 + ((r[1] + i) & (r[0] - 1))] }
+    r[1] = (r[1] + take) & (r[0] - 1)
+    r[2] = r[2] - take
+    return take
+}
+
+// Copy the newest samples, oldest first, and keep them.
+fn ringTail(r: u64[], want: u64, mut out: u64[]) -> u64 {
+    take = want
+    if take > r[2] { take = r[2] }
+    if take > out.len { take = out.len }
+    for i in 0..take { out[i] = r[4 + ((r[1] + r[2] - take + i) & (r[0] - 1))] }
+    return take
+}

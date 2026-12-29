@@ -1,0 +1,880 @@
+// Tools for recorded speech: repairing mouth clicks, finding pauses and speech,
+// reading and moving pitch, and changing length. Ported from Blood's
+// pkg/audio/dsp/speech: declick, pause, vad and vocoder.
+//
+// A signal is a u64[] of doubles without a header, one channel, and its rate is
+// passed beside it.
+import audio
+import num
+
+// ---- Mouth clicks: declick.blood ----
+
+enum Strength { Gentle, Balanced, Strong }
+
+// How far a click must stand above its floor and its neighbors, and how much of
+// the repair replaces it.
+struct ClickRules {
+    floor: f64
+    peak: f64
+    mix: f64
+}
+
+struct Gap {
+    found: bool
+    first: u64
+    end: u64
+    cutoff: f64
+}
+
+fn clickRules(s: Strength) -> ClickRules {
+    match s {
+        Gentle { return ClickRules(100.0, 20.0, 0.65) }
+        Balanced { return ClickRules(36.0, 8.0, 0.9) }
+        Strong { return ClickRules(16.0, 4.0, 0.99) }
+    }
+}
+
+// Three words per half millisecond: the energy of the second difference, of the
+// first difference and of the signal.
+fn clickBands(x: u64[], stride: u64) -> u64[] {
+    hop = 8 * stride
+    n = (x.len - 2 * stride) / hop
+    b = array(3 * n)
+    for j in 0..n {
+        high = 0.0
+        slope = 0.0
+        full = 0.0
+        for k in 0..hop {
+            i = j * hop + k + stride
+            v = fromBits(x[i])
+            a = v - fromBits(x[i - stride])
+            d = a + (v - fromBits(x[i + stride]))
+            high = high + d * d
+            slope = slope + a * a
+            full = full + v * v
+            if stride == 3 {
+                hf = 2.0 * v - fromBits(x[i - 1]) - fromBits(x[i + 1])
+                high = high + hf * hf
+            }
+        }
+        b[3 * j] = floatBits(high)
+        b[3 * j + 1] = floatBits(slope)
+        b[3 * j + 2] = floatBits(full / f64(stride))
+    }
+    return move b
+}
+
+fn larger(a: u64, b: u64) -> u64 {
+    if a > b { return a }
+    return b
+}
+
+fn smaller(a: u64, b: u64) -> u64 {
+    if a < b { return a }
+    return b
+}
+
+fn undefined(x: f64) -> bool {
+    return x - x != 0.0
+}
+
+// Both sides of a click must be quieter, including their loudest pitch pulse. A
+// large step in the noise, or energy that stays, belongs to a consonant.
+fn clickGap(b: u64[], i: u64, r: ClickRules) -> Gap {
+    none = Gap(false, 0, 0, 0.0)
+    peak = fromBits(b[3 * i])
+    if undefined(peak) { return none }
+    for j in 1..9 {
+        if !(fromBits(b[3 * (i - j)]) < peak) || !(fromBits(b[3 * (i + j)]) <= peak) { return none }
+    }
+    l = 0.0
+    right = 0.0
+    before = 0.0
+    after = 0.0
+    neighbor = 0.0
+    for j in 9..31 {
+        a = fromBits(b[3 * (i - j)])
+        z = fromBits(b[3 * (i + j)])
+        l = l + a
+        right = right + z
+        before = before + fromBits(b[3 * (i - j) + 2])
+        after = after + fromBits(b[3 * (i + j) + 2])
+        neighbor = num.max(neighbor, num.max(a, z))
+    }
+    if undefined(l) || undefined(right) { return none }
+    floor = num.max(l, right) / 22.0
+    if peak < r.floor * floor || peak < r.peak * neighbor { return none }
+    high = fromBits(b[3 * i - 3]) + peak + fromBits(b[3 * i + 3])
+    slope = fromBits(b[3 * i - 2]) + fromBits(b[3 * i + 1]) + fromBits(b[3 * i + 4])
+    if undefined(high) || undefined(slope) { return none }
+    brightness = high / num.max(slope, 1.0e-12)
+    // Low, hollow pops resemble the attack of a vowel, so they count only when
+    // they stand well above a quiet and steady floor.
+    if brightness < 1.7 && (brightness < 0.4 || peak < 100.0 * floor || before + after > 0.08) { return none }
+    if after > 100.0 * before && brightness < 2.5 { return none }
+    if l > 8.0 * right + peak * 0.01 || right > 8.0 * l + peak * 0.01 { return none }
+    shoulders = 0.0
+    for j in 4..8 { shoulders = shoulders + fromBits(b[3 * (i - j)]) + fromBits(b[3 * (i + j)]) }
+    limit = 0.45
+    if brightness > 2.5 && peak > 64.0 * floor { limit = 0.6 }
+    if !(shoulders <= limit * peak) { return none }
+
+    // Follow the burst down to its own floor. Two quiet steps end it.
+    gate = num.max(floor * 4.0, peak * 0.006)
+    first = 0
+    last = 0
+    for j in 1..10 {
+        if j <= first + 2 && fromBits(b[3 * (i - j)]) > gate { first = j }
+        if j <= last + 2 && fromBits(b[3 * (i + j)]) > gate { last = j }
+    }
+    if first + last > 10 || first >= 9 || last >= 9 { return none }
+    cutoff = 2500.0
+    if brightness < 1.9 { cutoff = 1550.0 }
+    if brightness < 1.0 { cutoff = 850.0 }
+    return Gap(true, i - first - 2, i + last + 3, cutoff)
+}
+
+fn eased(t: f64) -> f64 {
+    return t * t * (3.0 - 2.0 * t)
+}
+
+// One side of a symmetric low-pass filter, one millisecond long.
+fn clickKernel(cutoff: f64, rate: u64) -> u64[] {
+    radius = rate / 1000
+    w = num.tau() * cutoff / f64(rate)
+    k = array(radius + 1)
+    sum = w
+    k[0] = floatBits(w)
+    for j in 1..radius + 1 {
+        t = f64(j)
+        v = num.sin(w * t) / t * (0.5 + 0.5 * num.cos(num.pi() * t / f64(radius)))
+        k[j] = floatBits(v)
+        sum = sum + 2.0 * v
+    }
+    for j in 0..radius + 1 { k[j] = floatBits(fromBits(k[j]) / sum) }
+    return move k
+}
+
+fn lowAt(x: u64[], i: u64, k: u64[]) -> f64 {
+    y = fromBits(k[0]) * fromBits(x[i])
+    for j in 1..k.len { y = y + fromBits(k[j]) * (fromBits(x[i - j]) + fromBits(x[i + j])) }
+    return y
+}
+
+// Keep the low part of the sound and fade its high part between the two sides.
+fn repair(mut x: u64[], g: Gap, rate: u64, mix: f64) -> bool {
+    stride = rate / 16000
+    hop = stride * 8
+    start = g.first * hop + stride
+    n = (g.end - g.first) * hop
+    offset = n + 2 * hop
+    guard = offset + rate / 1000
+    if start < guard || start + n + guard > x.len { return false }
+    k = clickKernel(g.cutoff, rate)
+    patch = array(n)
+    for j in 0..n {
+        i = start + j
+        a = fromBits(x[i - offset]) - lowAt(x, i - offset, k)
+        z = fromBits(x[i + offset]) - lowAt(x, i + offset, k)
+        u = eased(f64(j) / f64(n - 1))
+        clean = lowAt(x, i, k) + (1.0 - u) * a + u * z
+        side = j
+        if j >= n / 2 { side = n - 1 - j }
+        wet = mix
+        if side < 2 * hop { wet = mix * eased(f64(side) / f64(2 * hop)) }
+        v = fromBits(x[i])
+        patch[j] = floatBits(audio.clamp(v + wet * (clean - v), -1.0, 1.0))
+    }
+    for j in 0..n { x[start + j] = patch[j] }
+    return true
+}
+
+// Remove mouth clicks in place from speech at 16 or 48 kHz. Answers how many
+// were repaired. The first and last 15 ms are not searched. Another rate fails
+// and changes nothing.
+fn declick(mut x: u64[], rate: u64, strength: Strength) -> Result<u64> {
+    if rate != 16000 && rate != 48000 { return failure("declick needs a rate of 16000 or 48000") }
+    stride = rate / 16000
+    if x.len < 61 * 8 * stride + 2 * stride { return success(0) }
+    b = clickBands(x, stride)
+    r = clickRules(strength)
+    count = 0
+    next = 0
+    for i in 30..b.len / 3 - 30 {
+        if fromBits(b[3 * i]) >= 8.0e-6 * f64(stride) {
+            g = clickGap(b, i, r)
+            if g.found && g.first >= next {
+                if repair(mut x, g, rate, r.mix) {
+                    count = count + 1
+                    next = g.end
+                }
+            }
+        }
+    }
+    return success(count)
+}
+
+// ---- Pauses: pause.blood ----
+
+// Speech is judged 20 ms at a time at 16 kHz.
+const frameSamples = 320
+
+// When to cut: after `pauseMs` of silence once a piece is `leastMs` long, and
+// after `longPauseMs` once it is `longMs` long.
+struct Pauses {
+    leastMs: u64
+    pauseMs: u64
+    longMs: u64
+    longPauseMs: u64
+}
+
+fn pauses() -> Pauses {
+    return Pauses(3000, 600, 8000, 300)
+}
+
+// Clips under 12 seconds stay whole.
+fn dictation() -> Pauses {
+    return Pauses(12000, 650, 18000, 480)
+}
+
+fn meeting() -> Pauses {
+    return Pauses(3000, 600, 8000, 480)
+}
+
+fn msToSamples(ms: u64) -> u64 {
+    return ms * 16000 / 1000
+}
+
+// What 20 ms hold. A frame between the two limits is neither quiet nor speech.
+struct Heard {
+    db: f64
+    floor: f64
+    quiet: bool
+    speech: bool
+}
+
+// A listener for live sound. Words: 0 floor in decibels, 1 whether there is a
+// floor, 2 samples waiting, 3 whether the last frame was speech, 4 position,
+// 5 where the piece starts, 6 silent frames, 7 whether the piece has speech,
+// 8 to 11 the pauses, then the waiting samples.
+fn listener(p: Pauses) -> u64[] {
+    s = array(12 + frameSamples)
+    s[8] = p.leastMs
+    s[9] = p.pauseMs
+    s[10] = p.longMs
+    s[11] = p.longPauseMs
+    return move s
+}
+
+fn quietAt(db: f64, floor: f64) -> bool {
+    return db <= num.max(num.max(floor, -90.0) + 4.0, -70.0)
+}
+
+// Judge the 320 samples of x from `at`. The noise floor falls at once and rises
+// by 3 dB per second.
+fn listen(mut s: u64[], x: u64[], at: u64) -> Heard {
+    v = audio.measure(x, at, frameSamples)
+    floor = num.max(v.db, -90.0)
+    if s[1] != 0 && v.db >= fromBits(s[0]) { floor = fromBits(s[0]) + 0.06 }
+    s[0] = floatBits(floor)
+    s[1] = 1
+    return Heard(v.db, floor, quietAt(v.db, floor), v.db > num.max(floor + 12.0, -55.0))
+}
+
+// Judge the waiting samples of the listener itself.
+fn listenHeld(mut s: u64[]) -> bool {
+    x = array(frameSamples)
+    for i in 0..frameSamples { x[i] = s[12 + i] }
+    s[2] = 0
+    v = listen(mut s, x, 0)
+    return v.speech
+}
+
+// Forget the waiting samples and keep the noise floor.
+fn resetListener(mut s: u64[]) {
+    s[2] = 0
+    s[3] = 0
+}
+
+// Feed any number of samples. True when a completed frame holds speech, or when
+// none was completed and the last one did.
+fn hearSpeech(mut s: u64[], x: u64[], from: u64, count: u64) -> bool {
+    any = false
+    completed = false
+    for i in from..from + count {
+        s[12 + s[2]] = x[i]
+        s[2] = s[2] + 1
+        if s[2] == frameSamples {
+            speech = listenHeld(mut s)
+            s[3] = 0
+            if speech {
+                s[3] = 1
+                any = true
+            }
+            completed = true
+        }
+    }
+    if completed { return any }
+    return s[3] == 1
+}
+
+// Start a new piece, no later than what has been heard.
+fn startPiece(mut s: u64[], at: u64) {
+    s[5] = at
+    if at > s[4] { s[5] = s[4] }
+    s[6] = 0
+    s[7] = 0
+}
+
+fn endFrame(mut s: u64[]) -> Result<u64> {
+    s[4] = s[4] + frameSamples
+    speech = listenHeld(mut s)
+    if speech {
+        s[6] = 0
+        s[7] = 1
+        return failure("speech")
+    }
+    s[6] = s[6] + 1
+    piece = s[4] - s[5]
+    pause = s[9]
+    if piece >= msToSamples(s[10]) { pause = s[11] }
+    silence = s[6] * frameSamples
+    if s[7] == 0 || piece < msToSamples(s[8]) || silence < msToSamples(pause) { return failure("no cut yet") }
+    back = silence / 2
+    if back > piece / 2 { back = piece / 2 }
+    at = s[4] - back
+    startPiece(mut s, at)
+    return success(at)
+}
+
+// Feed samples from `from` and write the middle of each pause into `out`, in
+// samples since the start. Answers how many it wrote. It stops when `out` is
+// full: listened(s) tells how far it came.
+fn findCuts(mut s: u64[], x: u64[], from: u64, count: u64, mut out: u64[], room: u64) -> u64 {
+    written = 0
+    i = from
+    while i < from + count && written < room {
+        s[12 + s[2]] = x[i]
+        s[2] = s[2] + 1
+        i = i + 1
+        if s[2] == frameSamples {
+            at = endFrame(mut s)
+            if at.ok {
+                out[written] = at.value
+                written = written + 1
+            }
+        }
+    }
+    return written
+}
+
+// How many samples findCuts has taken so far.
+fn listened(s: u64[]) -> u64 {
+    return s[4] + s[2]
+}
+
+// ---- Speech from a detector's probabilities: vad.blood ----
+
+// `negative` below 0 means threshold - 0.15. A `mostMs` of 0 sets no limit to a
+// segment. With `longest`, a segment that is too long ends at its longest pause.
+struct Detection {
+    threshold: f64
+    negative: f64
+    leastSpeechMs: u64
+    leastSilenceMs: u64
+    padMs: u64
+    mostMs: u64
+    splitSilenceMs: u64
+    longest: bool
+}
+
+fn detection() -> Detection {
+    return Detection(0.5, -1.0, 250, 100, 30, 0, 98, true)
+}
+
+// Why these values cannot be used, or nothing.
+fn detectionProblem(probs: u64[], samples: u64, frame: u64, d: Detection) -> string {
+    if frame == 0 { return "a frame needs samples" }
+    if probs.len > 0 && (samples == 0 || probs.len - 1 > (samples - 1) / frame) { return "there are more probabilities than frames" }
+    if !(d.threshold >= 0.0 && d.threshold <= 1.0) { return "the threshold must be from 0 to 1" }
+    if undefined(d.negative) || d.negative > d.threshold { return "the negative threshold must not exceed the threshold" }
+    return ""
+}
+
+fn negativeOf(threshold: f64, negative: f64) -> f64 {
+    if negative < 0.0 { return num.min(num.max(threshold - 0.15, 0.01), threshold) }
+    return negative
+}
+
+// The segments of speech as pairs of first and end sample at 16 kHz, from one
+// probability per `frame` samples.
+fn speech(probs: u64[], samples: u64, frame: u64, d: Detection) -> u64[] {
+    why = detectionProblem(probs, samples, frame, d)
+    if why != "" { fail(why) }
+    out = vector(32)
+    // Pauses in the segment so far: where each starts and how long it is.
+    ends = vector(8)
+    lengths = vector(8)
+    negative = negativeOf(d.threshold, d.negative)
+    least = 16.0 * f64(d.leastSpeechMs)
+    pad = 16 * d.padMs
+    most = 1.0e300
+    if d.mostMs > 0 { most = 16.0 * f64(d.mostMs) - f64(frame) - 2.0 * f64(pad) }
+    silence = 16.0 * f64(d.leastSilenceMs)
+    split = 16.0 * f64(d.splitSilenceMs)
+    inside = false
+    open = false
+    start = 0
+    quietFrom = 0
+    lastEnd = 0
+    nextStart = 0
+    for i in 0..probs.len {
+        p = fromBits(probs[i])
+        at = frame * i
+        if p >= d.threshold && quietFrom != 0 {
+            if f64(at - quietFrom) > split {
+                push(mut ends, quietFrom)
+                push(mut lengths, at - quietFrom)
+            }
+            quietFrom = 0
+            if nextStart < lastEnd { nextStart = at }
+        }
+        done = false
+        if p >= d.threshold && !inside {
+            inside = true
+            start = at
+            open = true
+            done = true
+        }
+        if !done && inside && d.mostMs > 0 && f64(at - start) > most {
+            push(mut out, start)
+            if d.longest && ends.len > 0 {
+                best = 0
+                for k in 1..ends.len {
+                    if lengths[k] > lengths[best] { best = k }
+                }
+                push(mut out, ends[best])
+                nextStart = ends[best] + lengths[best]
+                open = nextStart < at
+                if open { start = nextStart } else { inside = false }
+            } else {
+                if lastEnd != 0 {
+                    push(mut out, lastEnd)
+                    open = nextStart >= lastEnd
+                    if open { start = nextStart } else { inside = false }
+                } else {
+                    push(mut out, at)
+                    open = false
+                    inside = false
+                    done = true
+                }
+            }
+            lastEnd = 0
+            nextStart = 0
+            quietFrom = 0
+            clear(mut ends)
+            clear(mut lengths)
+        }
+        if !done && p < negative && inside {
+            if quietFrom == 0 { quietFrom = at }
+            now = f64(at - quietFrom)
+            if !d.longest && now > split { lastEnd = quietFrom }
+            if now >= silence {
+                if quietFrom > start && f64(quietFrom - start) > least {
+                    push(mut out, start)
+                    push(mut out, quietFrom)
+                }
+                open = false
+                lastEnd = 0
+                nextStart = 0
+                quietFrom = 0
+                inside = false
+                clear(mut ends)
+                clear(mut lengths)
+            }
+        }
+    }
+    if open && f64(samples - start) > least {
+        push(mut out, start)
+        push(mut out, samples)
+    }
+
+    // Widen each segment, and meet halfway where two are close.
+    n = out.len / 2
+    r = array(2 * n)
+    for i in 0..2 * n { r[i] = out[i] }
+    for i in 0..n {
+        if i == 0 { r[0] = less(r[0], pad) }
+        if i + 1 < n {
+            half = (r[2 * i + 2] - r[2 * i + 1]) / 2
+            if half > pad { half = pad }
+            r[2 * i + 1] = r[2 * i + 1] + half
+            r[2 * i + 2] = less(r[2 * i + 2], half)
+        } else {
+            if samples - r[2 * i + 1] > pad { r[2 * i + 1] = r[2 * i + 1] + pad } else { r[2 * i + 1] = samples }
+        }
+    }
+    return move r
+}
+
+fn less(a: u64, b: u64) -> u64 {
+    if a > b { return a - b }
+    return 0
+}
+
+// Live detection of the end of speech, one probability at a time.
+struct Endpoint {
+    threshold: f64
+    negative: f64
+    frameMs: u64
+    inside: bool
+    spoke: bool
+    speechMs: u64
+    silenceMs: u64
+}
+
+// A negative threshold below 0 means threshold - 0.15 and a frame of 0 means 32 ms.
+fn endpoint(threshold: f64, negative: f64, frameMs: u64) -> Endpoint {
+    t = audio.clampOr(threshold, 0.0, 1.0, 0.5)
+    n = t
+    if !undefined(negative) { n = num.min(negativeOf(t, negative), t) }
+    ms = frameMs
+    if ms == 0 { ms = 32 }
+    return Endpoint(t, n, ms, false, false, 0, 0)
+}
+
+// The endpoint after one more frame. An undefined probability changes nothing.
+fn next(e: Endpoint, p: f64) -> Endpoint {
+    if undefined(p) { return e }
+    inside = p >= e.threshold
+    if e.inside { inside = p >= e.negative }
+    if inside { return Endpoint(e.threshold, e.negative, e.frameMs, true, true, e.speechMs + e.frameMs, 0) }
+    silence = e.frameMs
+    if !e.inside { silence = e.silenceMs + e.frameMs }
+    return Endpoint(e.threshold, e.negative, e.frameMs, false, e.spoke, e.speechMs, silence)
+}
+
+// Whether speech was heard and at least `graceMs` of silence followed.
+fn settled(e: Endpoint, graceMs: u64) -> bool {
+    return e.spoke && !e.inside && e.silenceMs >= graceMs
+}
+
+// ---- Pitch: vocoder.blood ----
+
+// The YIN estimator (de Cheveigne and Kawahara, 2002) for pitches from lowHz to
+// highHz, over `window` samples and at least one period of the lowest.
+struct Yin {
+    rate: f64
+    window: u64
+    least: u64
+    most: u64
+}
+
+fn yin(rate: u64, lowHz: f64, highHz: f64, window: u64) -> Yin {
+    r = f64(rate)
+    if rate == 0 { r = 48000.0 }
+    low = audio.clamp(lowHz, 20.0, num.max(r * 0.125, 20.0))
+    high = audio.clamp(highHz, low * 1.5, num.max(r * 0.25, low * 1.5))
+    least = larger(2, u64(r / high))
+    most = larger(least + 1, u64(r / low) + 1)
+    return Yin(r, larger(window, most), least, most)
+}
+
+// How many samples one reading needs.
+fn span(y: Yin) -> u64 {
+    return y.window + y.most
+}
+
+// A pitch in hertz and how periodic the sound is, up to 1.
+struct Pitch {
+    hz: f64
+    clarity: f64
+}
+
+// The pitch of x from sample `at`. Fails for silence, noise, undefined samples
+// and signals that are too short.
+fn pitch(x: u64[], at: u64, y: Yin) -> Result<Pitch> {
+    if at > x.len || x.len - at < span(y) { return failure("the signal is too short") }
+    energy = 0.0
+    for j in at..at + y.window { energy = energy + fromBits(x[j]) * fromBits(x[j]) }
+    if !(energy >= f64(y.window) * 1.0e-8) || undefined(energy) { return failure("there is no sound") }
+    d = array(y.most + 1)
+    d[0] = floatBits(1.0)
+    running = 0.0
+    for tau in 1..y.most + 1 {
+        sum = 0.0
+        for j in at..at + y.window {
+            v = fromBits(x[j]) - fromBits(x[j + tau])
+            sum = sum + v * v
+        }
+        running = running + sum
+        if undefined(running) { return failure("the signal is undefined") }
+        d[tau] = floatBits(1.0)
+        if running > 1.0e-12 { d[tau] = floatBits(sum * f64(tau) / running) }
+    }
+
+    // The first dip below 0.15, followed to its bottom, or the lowest point.
+    best = y.least
+    found = false
+    tau = y.least
+    while tau < y.most && !found {
+        if fromBits(d[tau]) < 0.15 {
+            found = true
+            best = tau
+            while best + 1 < y.most && fromBits(d[best + 1]) < fromBits(d[best]) { best = best + 1 }
+        } else {
+            if fromBits(d[tau]) < fromBits(d[best]) { best = tau }
+            tau = tau + 1
+        }
+    }
+    low = fromBits(d[best])
+    if !(low <= 0.35) { return failure("the sound has no pitch") }
+    lag = f64(best)
+    if best > 1 && best < y.most {
+        y0 = fromBits(d[best - 1])
+        y2 = fromBits(d[best + 1])
+        bend = 2.0 * (2.0 * low - y0 - y2)
+        if bend < -1.0e-6 { lag = lag + audio.clamp((y2 - y0) / bend, -0.5, 0.5) }
+    }
+    return success(Pitch(y.rate / lag, audio.clamp(1.0 - low, 0.0, 1.0)))
+}
+
+// x between two samples, and silence outside.
+fn between(x: u64[], at: f64) -> f64 {
+    base = num.floor(at)
+    if base < -2.0 || base > f64(x.len) { return 0.0 }
+    // One word more on the left keeps the index positive.
+    i = u64(base + 3.0)
+    return audio.hermite(past(x, i - 1), past(x, i), past(x, i + 1), past(x, i + 2), at - base)
+}
+
+// Sample i - 3 of x.
+fn past(x: u64[], i: u64) -> f64 {
+    if i < 3 || i - 3 >= x.len { return 0.0 }
+    return fromBits(x[i - 3])
+}
+
+fn highest(x: u64[], from: u64, to: u64) -> u64 {
+    best = from
+    for i in from..to {
+        if fromBits(x[i]) > fromBits(x[best]) { best = i }
+    }
+    return best
+}
+
+// One mark per period of a voice whose period is known, each on its highest
+// sample within a quarter of a period.
+fn marks(x: u64[], period: f64) -> u64[] {
+    found = vector(64)
+    if x.len > 0 && period >= 2.0 && !undefined(period) {
+        end = x.len
+        if num.ceil(period) < f64(end) { end = u64(num.ceil(period)) }
+        last = highest(x, 0, end)
+        push(mut found, last)
+        going = true
+        while going {
+            guess = f64(last) + period
+            going = false
+            if guess < f64(x.len) {
+                low = u64(num.max(0.0, num.ceil(guess - period * 0.25)))
+                high = smaller(x.len, u64(num.floor(guess + period * 0.25)) + 1)
+                if low < high {
+                    last = highest(x, low, high)
+                    push(mut found, last)
+                    going = true
+                }
+            }
+        }
+    }
+    out = array(found.len)
+    for i in 0..found.len { out[i] = found[i] }
+    return move out
+}
+
+// Move the pitch of a voice by `ratio`, from half to double, and keep its length
+// and its vowels (TD-PSOLA). The marks come from marks(x, period).
+fn repitched(x: u64[], at: u64[], period: f64, ratio: f64) -> u64[] {
+    out = array(x.len)
+    if at.len == 0 || !(period >= 2.0) || undefined(period) {
+        for i in 0..x.len { out[i] = x[i] }
+        return move out
+    }
+    r = audio.clamp(ratio, 0.5, 2.0)
+    step = period / r
+    gain = 1.0
+    if r > 1.0 { gain = 1.0 / r }
+    t = f64(at[0])
+    k = 0
+    while t < f64(x.len) {
+        while k + 1 < at.len && num.abs(f64(at[k + 1]) - t) <= num.abs(f64(at[k]) - t) { k = k + 1 }
+        low = u64(num.max(0.0, num.floor(t - period) + 1.0))
+        high = smaller(x.len, u64(num.ceil(t + period)))
+        for i in low..high {
+            off = f64(i) - t
+            w = 0.5 + 0.5 * audio.cos01(off * 0.5 / period)
+            out[i] = floatBits(fromBits(out[i]) + gain * w * between(x, f64(at[k]) + off))
+        }
+        t = t + step
+    }
+    return move out
+}
+
+// A phase in (-pi, pi], or undefined when it was.
+fn wrapPi(a: f64) -> f64 {
+    if a > -3.141592653589793 && a < 3.141592653589793 { return a }
+    t = a / num.tau()
+    if undefined(t) { return a - a }
+    r = num.floor(num.abs(t) + 0.5)
+    if t < 0.0 { return a + num.tau() * r }
+    return a - num.tau() * r
+}
+
+fn isPeak(mag: u64[], k: u64) -> bool {
+    m = fromBits(mag[k])
+    if !(m > 1.0e-9) { return false }
+    l = 0.0
+    r = 0.0
+    if k > 0 { l = fromBits(mag[k - 1]) }
+    if k + 1 < mag.len { r = fromBits(mag[k + 1]) }
+    return m > l && m >= r
+}
+
+// Identity phase locking (Laroche and Dolson, 1999): each peak advances at its
+// measured frequency and the bins around it keep their distance in phase.
+// `held` is the phase of each bin so far.
+fn lockPhases(mag: u64[], phase: u64[], change: u64[], bins: u64, read: f64, hop: f64, mut held: u64[]) {
+    n = f64((mag.len - 1) * 2)
+    for k in 0..bins {
+        if isPeak(mag, k) {
+            speed = num.tau() * f64(k) / n
+            if read > 0.0 { speed = speed + fromBits(change[k]) / read }
+            held[k] = floatBits(wrapPi(fromBits(held[k]) + speed * hop))
+        }
+    }
+    before = 0
+    any = false
+    k = 0
+    while k < bins {
+        if isPeak(mag, k) {
+            before = k
+            any = true
+            k = k + 1
+        } else {
+            next = k + 1
+            while next < bins && !isPeak(mag, next) { next = next + 1 }
+            middle = k
+            if any {
+                middle = next
+                if next < bins { middle = before + (next - before) / 2 + 1 }
+                if middle < k { middle = k }
+                if middle > next { middle = next }
+                follow(phase, mut held, before, k, middle)
+            }
+            if next < bins { follow(phase, mut held, next, middle, next) }
+            if next >= bins && !any {
+                for j in k..next { held[j] = phase[j] }
+            }
+            k = next
+        }
+    }
+}
+
+fn follow(phase: u64[], mut held: u64[], owner: u64, from: u64, to: u64) {
+    delta = wrapPi(fromBits(held[owner]) - fromBits(phase[owner]))
+    for j in from..to { held[j] = floatBits(wrapPi(delta + fromBits(phase[j]))) }
+}
+
+const vocoderSize = 2048
+const vocoderHop = 512
+
+// A phase vocoder: windows are read `hop / amount` apart and written `hop`
+// apart. Bins above `keep` are dropped.
+fn stretchBins(x: u64[], amount: f64, keep: u64) -> u64[] {
+    count = u64(f64(x.len) * amount + 0.5)
+    out = array(count)
+    if x.len == 0 { return move out }
+    n = vocoderSize
+    half = n / 2
+    bins = half + 1
+    if keep < half { bins = keep + 1 }
+    window = audio.hann(n)
+    p = audio.plan(n)
+    re = array(n)
+    im = array(n)
+    phase = array(half + 1)
+    held = array(half + 1)
+    mag = array(half + 1)
+    change = array(half + 1)
+    sum = array(count + half + n)
+    weight = array(count + half + n)
+    last = 0
+    m = 0
+    while m * vocoderHop < count + half {
+        // Window m is centered on input sample `at` and output sample m * hop.
+        at = u64(f64(m) * f64(vocoderHop) / amount + 0.5)
+        for i in 0..n {
+            v = 0.0
+            if at + i >= half && at + i - half < x.len { v = fromBits(x[at + i - half]) }
+            re[i] = floatBits(v * fromBits(window[i]))
+            im[i] = 0
+        }
+        audio.forward(p, mut re, mut im)
+        read = f64(at) - f64(last)
+        for k in 0..bins {
+            a = fromBits(re[k])
+            b = fromBits(im[k])
+            mag[k] = floatBits(sqrt(a * a + b * b))
+            now = num.atan2(b, a)
+            if m > 0 { change[k] = floatBits(wrapPi(now - fromBits(phase[k]) - num.tau() * read * f64(k) / f64(n))) }
+            phase[k] = floatBits(now)
+        }
+        if m == 0 {
+            for k in 0..bins { held[k] = phase[k] }
+        } else {
+            lockPhases(mag, phase, change, bins, read, f64(vocoderHop), mut held)
+        }
+        for k in 0..half + 1 {
+            re[k] = 0
+            im[k] = 0
+            if k < bins {
+                turn = fromBits(held[k]) / num.tau()
+                re[k] = floatBits(fromBits(mag[k]) * audio.cos01(turn))
+                im[k] = floatBits(fromBits(mag[k]) * audio.sin01(turn))
+            }
+        }
+        for k in 1..half {
+            re[n - k] = re[k]
+            im[n - k] = floatBits(0.0 - fromBits(im[k]))
+        }
+        audio.inverse(p, mut re, mut im)
+        base = m * vocoderHop
+        for i in 0..n {
+            w = fromBits(window[i])
+            sum[base + i] = floatBits(fromBits(sum[base + i]) + fromBits(re[i]) * w)
+            weight[base + i] = floatBits(fromBits(weight[base + i]) + w * w)
+        }
+        last = at
+        m = m + 1
+    }
+    for i in 0..count {
+        w = fromBits(weight[i + half])
+        if w > 1.0e-3 { out[i] = floatBits(fromBits(sum[i + half]) / w) }
+    }
+    return move out
+}
+
+// Change the length by `amount`, from a quarter to four times, at the same pitch.
+fn stretched(x: u64[], amount: f64) -> u64[] {
+    return stretchBins(x, audio.clamp(amount, 0.25, 4.0), vocoderSize / 2)
+}
+
+// Move the pitch by up to 24 semitones at the same length.
+fn transposed(x: u64[], semitones: f64) -> u64[] {
+    ratio = num.pow(2.0, audio.clamp(semitones, -24.0, 24.0) / 12.0)
+    keep = vocoderSize / 2
+    if ratio > 1.0 { keep = u64(f64(keep) / ratio) }
+    long = stretchBins(x, ratio, keep)
+    out = array(x.len)
+    for i in 0..x.len { out[i] = floatBits(between(long, f64(i) * ratio)) }
+    return move out
+}

@@ -7,6 +7,7 @@
 //
 // Noise comes from an explicit xorshift state. Seed 0 stands for upstream's
 // default seed, so a cue sounds as it does first on a fresh upstream track.
+import audio
 import num
 import loudness
 
@@ -601,4 +602,955 @@ fn chime(mut t: u64[], atS: f64, freq: f64, ms: f64, overtone: f64, pan: f64, ga
 // at or under a ceiling in dBTP. Call it once, after the last cue.
 fn masterClean(mut t: u64[], lufs: f64, ceilingDbtp: f64) {
     loudness.master(mut t, lufs, ceilingDbtp)
+}
+
+// ---- Mixing and filters: sfx/track.blood ----
+
+// A sample between two frames through eight taps of a windowed sinc. Upstream
+// has it in dsp/synth/drums.blood.
+fn sinc8(t: u64[], position: f64) -> audio.Frame {
+    frames = t[0]
+    if !(position >= 0.0 && position < f64(frames)) { return audio.Frame(0.0, 0.0) }
+    center = u64(position)
+    part = position - f64(center)
+    if part < 0.00001 { return audio.Frame(fromBits(t[8 + 2 * center]), fromBits(t[9 + 2 * center])) }
+    l = 0.0
+    r = 0.0
+    total = 0.0
+    for i in 0..8 {
+        at = 0
+        if center + i >= 3 { at = center + i - 3 }
+        if at >= frames { at = frames - 1 }
+        x = part - (f64(i) - 3.0)
+        w = 1.0
+        if num.abs(x) >= 0.00001 { w = audio.sin01(audio.wrap01(0.5 * x)) / (num.pi() * x) }
+        w = w * (0.5 - 0.5 * audio.sin01(audio.wrap01(audio.clamp((x + 4.0) * 0.125, 0.0, 1.0) + 0.25)))
+        l = l + fromBits(t[8 + 2 * at]) * w
+        r = r + fromBits(t[9 + 2 * at]) * w
+        total = total + w
+    }
+    scale = 1.0
+    if num.abs(total) > 0.000001 { scale = 1.0 / total }
+    return audio.Frame(l * scale, r * scale)
+}
+
+// Add a whole track from `atS` on at `db` decibels, whatever its rate.
+fn mixTrack(mut t: u64[], source: u64[], atS: f64, db: f64) {
+    start = frameAt(t, atS)
+    g = decibelGain(db)
+    if start >= t[0] || source[0] == 0 || !(g > 0.0) { return }
+    from = audio.rateOr(source[1], t[1])
+    if from == t[1] {
+        for i in 0..room(t, start, source[0]) {
+            add(mut t, start + i, fromBits(source[8 + 2 * i]) * g, fromBits(source[9 + 2 * i]) * g)
+        }
+        return
+    }
+    step = f64(from) / f64(t[1])
+    for i in 0..room(t, start, (source[0] * t[1] + from / 2) / from) {
+        f = sinc8(source, f64(i) * step)
+        add(mut t, start + i, f.l * g, f.r * g)
+    }
+}
+
+// Two poles and two zeros from the Audio EQ Cookbook.
+struct Biquad {
+    b0: f64
+    b1: f64
+    b2: f64
+    a1: f64
+    a2: f64
+}
+
+fn highpass(rate: f64, hz: f64, q: f64) -> Biquad {
+    high = rate * 0.45
+    low = num.min(20.0, high * 0.5)
+    if high > 20.0 { low = 20.0 }
+    w = num.tau() * audio.clamp(hz, low, high) / rate
+    alpha = num.sin(w) / (2.0 * audio.clampOr(q, 0.1, 1000.0, 0.1))
+    a0 = 1.0 + alpha
+    h = (1.0 + num.cos(w)) * 0.5
+    return Biquad(h / a0, -2.0 * h / a0, h / a0, -2.0 * num.cos(w) / a0, (1.0 - alpha) / a0)
+}
+
+// One sample through a filter whose memory is z[at] and z[at + 1].
+fn biquadStep(f: Biquad, mut z: u64[], at: u64, x: f64) -> f64 {
+    y = f.b0 * x + fromBits(z[at])
+    z[at] = floatBits(f.b1 * x - f.a1 * y + fromBits(z[at + 1]))
+    z[at + 1] = floatBits(f.b2 * x - f.a2 * y)
+    return y
+}
+
+fn bandStep(f: Band, mut z: u64[], at: u64, x: f64) -> f64 {
+    y = f.b * x + fromBits(z[at])
+    z[at] = floatBits(fromBits(z[at + 1]) - f.a1 * y)
+    z[at + 1] = floatBits(-f.b * x - f.a2 * y)
+    return y
+}
+
+// Damping of the two-integrator band-pass that sweep() and brush() use.
+fn damping(q: f64) -> f64 {
+    if !loudness.finite(q) || !(q > 0.5) { return 0.5 }
+    return num.max(1.0 / q, 0.001)
+}
+
+// Its tuning, kept 10% inside the stable range.
+fn tuning(hz: f64, rate: f64, damp: f64) -> f64 {
+    if !loudness.finite(hz) || !(hz > 0.0) { return 0.0 }
+    return num.min(2.0 * num.sin(num.pi() * num.min(hz, rate * 0.22) / rate), 0.9 * (sqrt(damp * damp + 4.0) - damp))
+}
+
+fn audible(hz: f64) -> bool {
+    return hz > 0.0 && loudness.finite(hz)
+}
+
+// ---- Primitives: sfx/synth.blood ----
+
+// A soft knock: a sine that falls from `freq` to `freq * drop` and up to 1.8 ms
+// of noise at level `click`.
+fn tap(mut t: u64[], atS: f64, freq: f64, drop: f64, ms: f64, click: f64, pan: f64, gain: f64, seed: u64) -> u64 {
+    g = clampGain(gain)
+    start = frameAt(t, atS)
+    want = framesFor(t, ms)
+    count = room(t, start, want)
+    if g == 0.0 || count == 0 || !audible(freq) || !loudness.finite(drop) { return seed }
+    rate = f64(t[1])
+    hz = num.min(freq, rate * 0.45)
+    low = num.clamp(drop, 0.0, 16.0)
+    noisy = 0.0
+    if loudness.finite(click) { noisy = num.clamp(click, 0.0, 1.0) }
+    sides = panned(pan)
+    phase = 0.0
+    state = seed
+    for i in 0..count {
+        u = f64(i) / f64(want)
+        phase = phase + num.tau() * hz * (low + (1.0 - low) * num.exp(-9.0 * u)) / rate
+        s = num.sin(phase) * num.min(f64(i) / rate / 0.0012, 1.0) * num.exp(-6.8 * u) * (1.0 - u)
+        c = f64(i) / (rate * 0.0018)
+        if c < 1.0 && noisy > 0.0 {
+            w = num.sin(num.pi() * c)
+            state = noise(state)
+            s = s + bipolar(state) * w * w * noisy
+        }
+        add(mut t, start + i, s * g * sides.l, s * g * sides.r)
+    }
+    return state
+}
+
+// Air through a band that glides from `f0` to `f1` hertz with resonance `q`
+// while the pan moves. whoosh() is the same sound with q = 2.2.
+fn sweep(mut t: u64[], atS: f64, ms: f64, f0: f64, f1: f64, q: f64, pan0: f64, pan1: f64, gain: f64, seed: u64) -> u64 {
+    g = clampGain(gain)
+    start = frameAt(t, atS)
+    want = framesFor(t, ms)
+    count = room(t, start, want)
+    if g == 0.0 || count == 0 || !audible(f0) || !audible(f1) { return seed }
+    rate = f64(t[1])
+    limit = num.max(1.0, rate * 0.45)
+    from = num.clamp(f0, 1.0, limit)
+    octaves = num.log2(num.clamp(f1, 1.0, limit) / from)
+    left = loudness.single(pan0)
+    right = loudness.single(pan1)
+    damp = damping(q)
+    low = 0.0
+    band = 0.0
+    state = seed
+    for i in 0..count {
+        u = f64(i) / f64(want)
+        f = tuning(from * num.pow(2.0, octaves * u), rate, damp)
+        state = noise(state)
+        band = band + f * (bipolar(state) - low - damp * band)
+        low = low + f * band
+        arc = num.max(num.sin(num.pi() * u), 0.0)
+        sides = panned(left + (right - left) * u)
+        s = band * arc * sqrt(arc) * g
+        add(mut t, start + i, s * sides.l, s * sides.r)
+    }
+    return state
+}
+
+// A short stroke of a pencil or brush.
+fn brush(mut t: u64[], atS: f64, ms: f64, hz: f64, pan: f64, gain: f64, seed: u64) -> u64 {
+    g = clampGain(gain)
+    start = frameAt(t, atS)
+    want = framesFor(t, ms)
+    count = room(t, start, want)
+    if g == 0.0 || count == 0 { return seed }
+    sides = panned(pan)
+    f = tuning(hz, f64(t[1]), 0.45)
+    low = 0.0
+    band = 0.0
+    state = seed
+    for i in 0..count {
+        u = f64(i) / f64(want)
+        state = noise(state)
+        band = band + f * (bipolar(state) - low - 0.45 * band)
+        low = low + f * band
+        s = band * num.min(u / 0.15, 1.0) * (1.0 - u) * (1.0 - u) * g
+        add(mut t, start + i, s * sides.l, s * sides.r)
+    }
+    return state
+}
+
+// A tone with a quiet octave that eases from `f0` to `f1` hertz.
+fn glideTone(mut t: u64[], atS: f64, ms: f64, f0: f64, f1: f64, pan0: f64, pan1: f64, gain: f64) {
+    g = clampGain(gain)
+    start = frameAt(t, atS)
+    want = framesFor(t, ms)
+    count = room(t, start, want)
+    if g == 0.0 || count == 0 || !audible(f0) || !audible(f1) { return }
+    rate = f64(t[1])
+    limit = num.max(1.0, rate * 0.45)
+    from = num.clamp(f0, 1.0, limit)
+    octaves = num.log2(num.clamp(f1, 1.0, limit) / from)
+    left = loudness.single(pan0)
+    right = loudness.single(pan1)
+    phase = 0.0
+    for i in 0..count {
+        u = f64(i) / f64(want)
+        phase = phase + num.tau() * from * num.pow(2.0, u * u * (3.0 - 2.0 * u) * octaves) / rate
+        arc = num.sin(num.pi() * u)
+        sides = panned(left + (right - left) * u)
+        s = (num.sin(phase) + 0.18 * num.sin(phase * 2.0)) * arc * arc * g
+        add(mut t, start + i, s * sides.l, s * sides.r)
+    }
+}
+
+// A low thump in the center whose pitch falls from `f0` to `f1` hertz.
+fn subLock(mut t: u64[], atS: f64, f0: f64, f1: f64, ms: f64, gain: f64) {
+    g = clampGain(gain)
+    start = frameAt(t, atS)
+    want = framesFor(t, ms)
+    count = room(t, start, want)
+    if g == 0.0 || count == 0 || !audible(f0) || !audible(f1) { return }
+    rate = f64(t[1])
+    limit = num.max(1.0, rate * 0.45)
+    from = num.clamp(f0, 1.0, limit)
+    to = num.clamp(f1, 1.0, limit)
+    phase = 0.0
+    for i in 0..count {
+        u = f64(i) / f64(want)
+        phase = phase + num.tau() * (to + (from - to) * num.exp(-8.0 * u)) / rate
+        s = num.sin(phase) * num.min(f64(i) / rate / 0.0025, 1.0) * num.exp(-5.8 * u) * (1.0 - u) * g * 0.70710678
+        add(mut t, start + i, s, s)
+    }
+}
+
+// ---- Clacks and friction: sfx/modal.blood ----
+
+// Strike by time instead of by frame.
+fn hit(mut t: u64[], atS: f64, kind: u64, hz: f64, ms: f64, brightness: f64, pan: f64, gain: f64, seed: u64) -> u64 {
+    return strike(mut t, frameAt(t, atS), kind, hz, ms, brightness, pan, gain, seed)
+}
+
+// A split-flap roll: `count` wooden clacks over `spanMs` that slow down and end
+// on a lower one. At most 512.
+fn clack(mut t: u64[], atS: f64, count: u64, spanMs: f64, pan: f64, gain: f64, seed: u64) -> u64 {
+    g = clampGain(gain)
+    if count == 0 || g == 0.0 { return seed }
+    if count == 1 { return hit(mut t, atS, wood(), 385.0, 42.0, 0.72, pan, g, seed) }
+    start = frameAt(t, atS)
+    span = 0.0
+    if spanMs > 0.0 && loudness.finite(spanMs) { span = spanMs }
+    n = count
+    if n > 512 { n = 512 }
+    state = seed
+    for k in 0..n {
+        u = f64(k) / f64(n - 1)
+        after = span * num.pow(u, 1.7) * 0.001 * f64(t[1])
+        if start < t[0] && after <= f64(t[0] - start) {
+            state = noise(state)
+            hz = 445.0 - 52.0 * u + bipolar(state) * 18.0
+            ms = 28.0 + 10.0 * u
+            bright = 0.62 + 0.14 * (1.0 - u)
+            level = g * (0.64 + 0.24 * u)
+            if k + 1 == n {
+                hz = 338.0
+                ms = 58.0
+                bright = 0.78
+                level = g * 1.15
+            }
+            side = 0.04
+            if (k & 1) == 0 { side = -0.04 }
+            state = strike(mut t, start + u64(after + 0.5), wood(), hz, ms, bright, num.clamp(pan + side, -1.0, 1.0), level, state)
+        }
+    }
+    return state
+}
+
+// A marker or a sheet of paper dragged over a surface, from `low` to `high`
+// hertz.
+fn friction(mut t: u64[], atS: f64, ms: f64, low: f64, high: f64, pan0: f64, pan1: f64, gain: f64, seed: u64) -> u64 {
+    g = clampGain(gain)
+    start = frameAt(t, atS)
+    want = framesFor(t, ms)
+    count = room(t, start, want)
+    if g == 0.0 || count == 0 { return seed }
+    rate = f64(t[1])
+    from = audio.clamp(low, 80.0, rate * 0.40)
+    span = audio.clamp(high, 80.0, rate * 0.40) / from
+    left = loudness.single(pan0)
+    right = loudness.single(pan1)
+    z = array(8)
+    body = bandpass(rate, from, 2.2)
+    grain = bandpass(rate, from, 1.5)
+    speed = num.clamp(num.tau() * 55.0 / rate, 0.0005, 0.15)
+    slip = 0.0
+    state = seed
+    for i in 0..count {
+        u = f64(i) / f64(want)
+        if (i & 15) == 0 {
+            hz = from * num.pow(span, u * u * (3.0 - 2.0 * u))
+            body = bandpass(rate, hz, 2.2)
+            grain = bandpass(rate, audio.clamp(hz * 2.35, 200.0, rate * 0.44), 1.5)
+        }
+        state = noise(state)
+        nl = bipolar(state)
+        state = noise(state)
+        nr = nl * 0.65 + bipolar(state) * 0.76
+        state = noise(state)
+        slip = slip + speed * (bipolar(state) - slip)
+        envelope = ramp(u / 0.08) * ramp((1.0 - u) / 0.16) * (0.78 + 0.42 * num.clamp(slip * 3.2, -0.5, 0.75)) * g
+        l = bandStep(body, mut z, 0, nl) + bandStep(grain, mut z, 2, nl) * 0.42
+        r = bandStep(body, mut z, 4, nr) + bandStep(grain, mut z, 6, nr) * 0.42
+        sides = panned(left + (right - left) * u)
+        add(mut t, start + i, l * envelope * sides.l, r * envelope * sides.r)
+    }
+    return state
+}
+
+// ---- Interface and paper sounds: sfx/synth.blood ----
+
+fn keyTick(mut t: u64[], atS: f64, pan: f64, gain: f64, seed: u64) -> u64 {
+    state = noise(seed)
+    hz = 640.0 + bipolar(state) * 28.0
+    state = hit(mut t, atS, wood(), hz, 26.0, 0.86, pan, gain * 0.85, state)
+    return hit(mut t, atS, felt(), 210.0, 18.0, 0.35, pan, gain * 0.42, state)
+}
+
+fn stampThunk(mut t: u64[], atS: f64, pan: f64, gain: f64, seed: u64) -> u64 {
+    subLock(mut t, atS, 128.0, 48.0, 92.0, gain * 0.72)
+    state = hit(mut t, atS, felt(), 165.0, 74.0, 0.45, pan, gain * 0.88, seed)
+    return hit(mut t, atS + 0.002, wood(), 240.0, 52.0, 0.60, pan, gain * 0.48, state)
+}
+
+// A bar that wipes across for `ms` milliseconds.
+fn wipeZip(mut t: u64[], atS: f64, ms: f64, pan: f64, gain: f64, seed: u64) -> u64 {
+    span = num.max(ms, 24.0)
+    left = audio.clamp(pan - 0.22, -1.0, 1.0)
+    right = audio.clamp(pan + 0.22, -1.0, 1.0)
+    state = hit(mut t, atS, felt(), 310.0, 18.0, 0.55, left, gain * 0.42, seed)
+    state = friction(mut t, atS, span, 1100.0, 3400.0, left, right, gain * 0.90, state)
+    if !loudness.finite(span) { return state }
+    return hit(mut t, atS + span * 0.00092, wood(), 520.0, 24.0, 0.72, right, gain * 0.48, state)
+}
+
+// A dialog that opens.
+fn modalPop(mut t: u64[], atS: f64, gain: f64, seed: u64) -> u64 {
+    state = hit(mut t, atS, wood(), 360.0, 58.0, 0.62, -0.06, gain * 0.78, seed)
+    return hit(mut t, atS + 0.006, glass(), 740.0, 82.0, 0.68, 0.06, gain * 0.42, state)
+}
+
+fn tabSwitch(mut t: u64[], atS: f64, pan: f64, gain: f64, seed: u64) -> u64 {
+    state = hit(mut t, atS, glass(), 980.0, 32.0, 0.78, pan, gain * 0.52, seed)
+    return hit(mut t, atS, wood(), 510.0, 24.0, 0.70, pan, gain * 0.62, state)
+}
+
+// One step of a counter. `pitch` runs from 0.25 to 4.
+fn tickerTick(mut t: u64[], atS: f64, pitch: f64, gain: f64, seed: u64) -> u64 {
+    return hit(mut t, atS, wood(), 460.0 * audio.clamp(pitch, 0.25, 4.0), 24.0, 0.80, 0.0, gain * 0.86, seed)
+}
+
+// A cash register: a latch and two bells.
+fn chaChing(mut t: u64[], atS: f64, gain: f64, seed: u64) -> u64 {
+    state = hit(mut t, atS, metal(), 1240.0, 52.0, 0.90, -0.18, gain * 0.58, seed)
+    state = hit(mut t, atS + 0.078, bell(), 1567.98, 420.0, 0.88, -0.10, gain * 0.66, state)
+    return hit(mut t, atS + 0.086, bell(), 2093.0, 520.0, 0.94, 0.14, gain * 0.76, state)
+}
+
+fn pageFlip(mut t: u64[], atS: f64, pan: f64, gain: f64, seed: u64) -> u64 {
+    right = audio.clamp(pan + 0.30, -1.0, 1.0)
+    state = friction(mut t, atS, 135.0, 720.0, 2650.0, audio.clamp(pan - 0.30, -1.0, 1.0), right, gain * 0.88, seed)
+    return hit(mut t, atS + 0.118, felt(), 195.0, 48.0, 0.38, right, gain * 0.40, state)
+}
+
+fn highlighterSwipe(mut t: u64[], atS: f64, ms: f64, pan0: f64, pan1: f64, gain: f64, seed: u64) -> u64 {
+    state = hit(mut t, atS, felt(), 260.0, 22.0, 0.42, pan0, gain * 0.30, seed)
+    return friction(mut t, atS, num.max(ms, 30.0), 920.0, 2380.0, pan0, pan1, gain * 0.86, state)
+}
+
+// ---- Calibrated foley: sfx/foley.blood ----
+
+// What a sound does in the mix, from the main hit to the room.
+enum Role { Hero, Accent, Tactile, Shimmer, Bed }
+
+// Its linear gain. Anything under 0.08 tends to vanish once a film is mastered.
+fn roleGain(role: Role) -> f64 {
+    match role {
+        Hero { return 0.30 }
+        Accent { return 0.22 }
+        Tactile { return 0.16 }
+        Shimmer { return 0.12 }
+        Bed { return 0.08 }
+    }
+}
+
+// Something locks into place: metal at `hz`, glass an octave below and wood.
+fn lockHit(mut t: u64[], atS: f64, hz: f64, pan: f64, gain: f64, seed: u64) -> u64 {
+    state = hit(mut t, atS, metal(), hz, 26.0, 0.95, pan, gain, seed)
+    state = hit(mut t, atS, glass(), hz * 0.5, 90.0, 0.6, pan, gain * 0.42, state)
+    return hit(mut t, atS, wood(), 520.0, 30.0, 0.75, pan, gain * 0.8, state)
+}
+
+// Step `step` of a cascade that climbs an A minor pentatonic scale.
+fn cascadeTick(mut t: u64[], atS: f64, step: u64, pan: f64, gain: f64, seed: u64) -> u64 {
+    scale = audio.table("440 523.25 587.33 659.25 783.99")
+    hz = 3520.0
+    if step < 20 { hz = num.min(fromBits(scale[step % 5]) * f64(1 << (step / 5)), 3520.0) }
+    return hit(mut t, atS, wood(), hz, 110.0, 0.72, pan, gain, seed)
+}
+
+// A heavy stamp: a low thump under felt and wood.
+fn proofStamp(mut t: u64[], atS: f64, gain: f64, seed: u64) -> u64 {
+    subLock(mut t, atS, 96.0, 48.0, 240.0, gain * 1.4)
+    state = hit(mut t, atS, felt(), 165.0, 80.0, 0.5, 0.0, gain, seed)
+    return hit(mut t, atS, wood(), 262.0, 70.0, 0.6, -0.1, gain * 0.8, state)
+}
+
+// All clear: G5, then D6.
+fn verifyChime(mut t: u64[], atS: f64, gain: f64) {
+    chime(mut t, atS, 783.99, 900.0, 0.10, -0.08, gain)
+    chime(mut t, atS + 0.08, 1174.66, 820.0, 0.07, 0.08, gain * 0.8)
+}
+
+fn keyPress(mut t: u64[], atS: f64, pan: f64, gain: f64, seed: u64) -> u64 {
+    state = keyTick(mut t, atS, pan, gain, seed)
+    return hit(mut t, atS, metal(), 2400.0, 12.0, 0.9, pan, gain * 0.25, state)
+}
+
+// ---- Room: sfx/synth.blood ----
+
+// Paul Kellet's three-pole pink noise. Its memory is p[at..at + 3].
+fn pink(mut p: u64[], at: u64, white: f64) -> f64 {
+    a = 0.99765 * fromBits(p[at]) + white * 0.0990460
+    b = 0.96300 * fromBits(p[at + 1]) + white * 0.2965164
+    c = 0.57000 * fromBits(p[at + 2]) + white * 1.0526913
+    p[at] = floatBits(a)
+    p[at + 1] = floatBits(b)
+    p[at + 2] = floatBits(c)
+    return a + b + c + white * 0.1848
+}
+
+// Quiet pink noise at `dbfs` RMS under the whole track, so that no sample is
+// exactly zero.
+fn roomTone(mut t: u64[], dbfs: f64, seed: u64) -> u64 {
+    target = decibelGain(dbfs)
+    frames = t[0]
+    if frames == 0 || !(target > 0.0) { return seed }
+    p = array(6)
+    bed = array(2 * frames)
+    state = seed
+    for i in 0..256 {
+        state = noise(state)
+        l = pink(mut p, 0, bipolar(state))
+        state = noise(state)
+        r = pink(mut p, 3, bipolar(state))
+    }
+    meanL = 0.0
+    meanR = 0.0
+    for i in 0..frames {
+        state = noise(state)
+        l = pink(mut p, 0, bipolar(state))
+        state = noise(state)
+        r = pink(mut p, 3, bipolar(state))
+        bed[2 * i] = floatBits(l)
+        bed[2 * i + 1] = floatBits(r)
+        meanL = meanL + l
+        meanR = meanR + r
+    }
+    meanL = meanL / f64(frames)
+    meanR = meanR / f64(frames)
+    sum = 0.0
+    for i in 0..frames {
+        l = fromBits(bed[2 * i]) - meanL
+        r = fromBits(bed[2 * i + 1]) - meanR
+        bed[2 * i] = floatBits(l)
+        bed[2 * i + 1] = floatBits(r)
+        sum = sum + l * l + r * r
+    }
+    now = sqrt(sum / f64(2 * frames))
+    scale = 0.0
+    if now > 1.0e-12 { scale = target / now }
+    tiny = loudness.single(num.max(target * 0.0001, 1.0e-9))
+    for i in 0..2 * frames {
+        x = loudness.single(audio.finiteOr0(fromBits(t[8 + i])) + loudness.single(fromBits(bed[i]) * scale))
+        if x == 0.0 {
+            x = tiny
+            if (i & 1) == 1 { x = -tiny }
+        }
+        t[8 + i] = floatBits(x)
+    }
+    return state
+}
+
+// One step of a comb with a low-pass in its loop. The ring is d[at + 2..at + 2 +
+// size]; d[at] is the position and d[at + 1] the filter.
+fn comb(mut d: u64[], at: u64, size: u64, feedback: f64, damp: f64, x: f64) -> f64 {
+    p = at + 2 + d[at]
+    y = fromBits(d[p])
+    low = y * (1.0 - damp) + fromBits(d[at + 1]) * damp
+    d[at + 1] = floatBits(low)
+    d[p] = floatBits(x + low * feedback)
+    d[at] = d[at] + 1
+    if d[at] >= size { d[at] = 0 }
+    return y
+}
+
+fn allpass(mut d: u64[], at: u64, size: u64, g: f64, x: f64) -> f64 {
+    p = at + 2 + d[at]
+    y = fromBits(d[p])
+    w = x + g * y
+    d[p] = floatBits(w)
+    d[at] = d[at] + 1
+    if d[at] >= size { d[at] = 0 }
+    return y - g * w
+}
+
+// Short reflections that widen the track, from 0 to 1.
+fn earlyReflections(mut t: u64[], mix: f64) {
+    m = audio.clamp(mix, 0.0, 1.0)
+    if !(m > 0.0) || t[0] == 0 { return }
+    base = audio.table("1557 1617 227 557 1583 1651 241 577")
+    size = array(8)
+    at = array(9)
+    for k in 0..8 {
+        n = u64(fromBits(base[k]) * f64(t[1]) / 48000.0 + 0.5)
+        if n > t[0] { n = t[0] }
+        if n == 0 { n = 1 }
+        size[k] = n
+        at[k + 1] = at[k] + 2 + n
+    }
+    d = array(at[8])
+    dry = 1.0 - m * 0.25
+    wet = m * 0.72
+    for i in 0..t[0] {
+        l = audio.finiteOr0(fromBits(t[8 + 2 * i]))
+        r = audio.finiteOr0(fromBits(t[9 + 2 * i]))
+        a = l * 0.85 + r * 0.15
+        b = r * 0.85 + l * 0.15
+        wl = (comb(mut d, at[0], size[0], 0.36, 0.38, a) + comb(mut d, at[1], size[1], 0.34, 0.42, a)) * 0.5
+        wr = (comb(mut d, at[4], size[4], 0.36, 0.38, b) + comb(mut d, at[5], size[5], 0.34, 0.42, b)) * 0.5
+        wl = allpass(mut d, at[3], size[3], 0.42, allpass(mut d, at[2], size[2], 0.48, wl))
+        wr = allpass(mut d, at[7], size[7], 0.42, allpass(mut d, at[6], size[6], 0.48, wr))
+        t[8 + 2 * i] = floatBits(loudness.single(l * dry + wl * wet))
+        t[9 + 2 * i] = floatBits(loudness.single(r * dry + wr * wet))
+    }
+}
+
+// ---- Grains: sfx/grains.blood ----
+
+// Where a scan reads its source, in seconds, how long it sounds and its level.
+// Swap `from` and `to` to play backwards or repeat one to hold a moment.
+struct Scan {
+    from: f64
+    to: f64
+    seconds: f64
+    db: f64
+}
+
+// The grains of a scan: pitch and its change in semitones, length and scatter
+// in milliseconds, detuning in cents, pan and its spread.
+struct Grain {
+    pitch: f64
+    glide: f64
+    ms: f64
+    scatter: f64
+    cents: f64
+    pan: f64
+    width: f64
+}
+
+fn grain() -> Grain {
+    return Grain(0.0, 0.0, 94.0, 26.0, 13.0, 0.0, 0.56)
+}
+
+// Four overlapping streams of grains read from `source`. Its rate may differ.
+fn grains(mut t: u64[], source: u64[], atS: f64, scan: Scan, grain: Grain, seed: u64) -> u64 {
+    rate = f64(t[1])
+    input = source[0]
+    start = frameAt(t, atS)
+    if start >= t[0] || input == 0 || source[1] == 0 { return seed }
+    if !(scan.seconds > 0.0) || !loudness.finite(scan.seconds) || !(grain.ms > 0.0) || !loudness.finite(grain.ms) { return seed }
+    if !loudness.finite(scan.from + scan.to + grain.pitch + grain.glide + grain.scatter + grain.cents + grain.pan + grain.width) { return seed }
+    level = decibelGain(scan.db)
+    if !(level > 0.0) { return seed }
+    span = num.floor(scan.seconds * rate + 0.5)
+    count = t[0] - start
+    if span < f64(count) { count = u64(span) }
+    if count < 2 { return seed }
+    hop = num.max(1.0, num.floor(0.00025 * grain.ms * rate + 0.5))
+    way = 1.0
+    if scan.to < scan.from { way = -1.0 }
+    edge = num.max(1.0, num.min(0.009 * rate, span * 0.25))
+    state = seed
+    for i in 0..u64(f64(count) / hop) + 3 {
+        center = (f64(i) - 1.0) * hop
+        u = num.clamp(center / span, 0.0, 1.0)
+        state = noise(state)
+        pitch = num.clamp(grain.pitch + u * grain.glide + 0.01 * grain.cents * bipolar(state), -96.0, 96.0)
+        step = way * num.pow(2.0, pitch / 12.0) * (f64(source[1]) / rate)
+        state = noise(state)
+        head = (scan.from + u * (scan.to - scan.from) + 0.001 * grain.scatter * bipolar(state)) * f64(source[1])
+        state = noise(state)
+        sides = panned(grain.pan + grain.width * bipolar(state))
+        first = num.max(0.0, center - 2.0 * hop)
+        end = num.min(f64(count), center + 2.0 * hop)
+        if end > first {
+            for k in u64(first)..u64(end) {
+                offset = f64(k) - center
+                position = head + offset * step
+                if position >= 0.0 && position < f64(input) {
+                    fade = ramp(num.min(f64(k), span - 1.0 - f64(k)) / edge)
+                    g = level * fade * 0.25 * (1.0 + num.cos(num.pi() * offset / (2.0 * hop)))
+                    f = sinc8(source, position)
+                    add(mut t, start + k, f.l * g * sides.l, f.r * g * sides.r)
+                }
+            }
+        }
+    }
+    return state
+}
+
+// ---- Production cues: sfx/cinema_sfx.blood ----
+
+// Step `step` of a D major pentatonic scale from D5, for harmonicTick().
+fn harmonicHz(step: u64) -> f64 {
+    scale = audio.table("587.33 659.25 739.99 880 987.77")
+    octave = 1.0
+    if step >= 5 { octave = 2.0 }
+    if step >= 10 { octave = 4.0 }
+    return fromBits(scale[step % 5]) * octave
+}
+
+// Four words of p from 4 * k: a sine and its cosine at `cycles` turns per frame,
+// and the turn from one frame to the next.
+fn spin(mut p: u64[], k: u64, cycles: f64, frame: f64) {
+    now = num.tau() * cycles * frame
+    each = num.tau() * cycles
+    p[4 * k] = floatBits(num.sin(now))
+    p[4 * k + 1] = floatBits(num.cos(now))
+    p[4 * k + 2] = floatBits(num.sin(each))
+    p[4 * k + 3] = floatBits(num.cos(each))
+}
+
+fn advance(mut p: u64[], count: u64) {
+    for k in 0..count {
+        s = fromBits(p[4 * k])
+        c = fromBits(p[4 * k + 1])
+        ds = fromBits(p[4 * k + 2])
+        dc = fromBits(p[4 * k + 3])
+        p[4 * k] = floatBits(s * dc + c * ds)
+        p[4 * k + 1] = floatBits(c * dc - s * ds)
+    }
+}
+
+fn airBand(rate: f64, turns: f64, frame: u64) -> Band {
+    return bandpass(rate, 170.0 + 260.0 * (0.5 - 0.5 * num.cos(turns * f64(frame))), 0.7)
+}
+
+// A quiet drone on `root` hertz with breathing harmonics and air, at `db` RMS.
+// It repeats after `seconds` without a seam, so a loop can play under it.
+fn studioBed(mut t: u64[], seconds: f64, root: f64, db: f64) {
+    level = decibelGain(db)
+    if t[0] == 0 || !(seconds > 0.0) || !loudness.finite(seconds) || !(level > 0.0) { return }
+    rate = f64(t[1])
+    span = num.floor(seconds * rate + 0.5)
+    n = t[0]
+    loop = f64(t[0]) / rate
+    if span <= f64(t[0]) {
+        n = u64(span)
+        loop = seconds
+    }
+    if n < 64 { return }
+    size = f64(n)
+    hz = audio.clamp(root, 24.0, 220.0)
+    slow = num.max(num.round(loop / 7.0), 1.0)
+    // Ratio to the root, level, depth of the breath, and how many cycles per loop
+    // the second tone of each pair is away.
+    partials = audio.table("1 1 0.12 1 2 0.4 0.6 -2 3 0.2 0.75 3 4 0.1 0.85 -1 5 0.05 0.9 2")
+    bed = array(2 * n)
+    p = array(16)
+    for k in 0..5 {
+        cycles = num.max(num.round(fromBits(partials[4 * k]) * hz * loop), 2.0)
+        amp = fromBits(partials[4 * k + 1])
+        depth = fromBits(partials[4 * k + 2])
+        beat = fromBits(partials[4 * k + 3])
+        away = num.abs(beat)
+        sign = 0.5
+        if beat < 0.0 { sign = -0.5 }
+        other = cycles - away
+        if k == 0 || other < 1.0 { other = cycles + away }
+        breaths = slow
+        swing = -0.5
+        if (k & 1) == 1 {
+            breaths = slow + 1.0
+            swing = 0.5
+        }
+        for i in 0..n {
+            if i % refresh() == 0 {
+                spin(mut p, 0, cycles / size, f64(i))
+                spin(mut p, 1, (cycles + away) / size, f64(i))
+                spin(mut p, 2, other / size, f64(i))
+                spin(mut p, 3, breaths / size, f64(i))
+            }
+            g = amp * (1.0 - depth + depth * (0.5 + swing * fromBits(p[13])))
+            main = fromBits(p[0])
+            bed[2 * i] = floatBits(fromBits(bed[2 * i]) + g * (main + sign * fromBits(p[4])))
+            bed[2 * i + 1] = floatBits(fromBits(bed[2 * i + 1]) + g * (main + sign * fromBits(p[8])))
+            advance(mut p, 4)
+        }
+    }
+    drone = 0.0
+    for i in 0..2 * n { drone = drone + fromBits(bed[i]) * fromBits(bed[i]) }
+
+    // The air repeats too: its filters run through the last quarter second first.
+    warm = u64(0.25 * rate)
+    if warm > n { warm = n }
+    turns = num.tau() * slow / size
+    state = 0xC1AE5EED0B5E55ED
+    for i in 0..2 * (n - warm) { state = noise(state) }
+    z = array(4)
+    first = n - warm
+    band = airBand(rate, turns, first - (first & 31))
+    for i in first..n {
+        if (i & 31) == 0 { band = airBand(rate, turns, i) }
+        state = noise(state)
+        l = bandStep(band, mut z, 0, bipolar(state))
+        state = noise(state)
+        r = bandStep(band, mut z, 2, bipolar(state))
+    }
+    air = array(2 * n)
+    state = 0xC1AE5EED0B5E55ED
+    breeze = 0.0
+    for i in 0..n {
+        if (i & 31) == 0 { band = airBand(rate, turns, i) }
+        for c in 0..2 {
+            state = noise(state)
+            x = bandStep(band, mut z, 2 * c, bipolar(state))
+            air[2 * i + c] = floatBits(x)
+            breeze = breeze + x * x
+        }
+    }
+    mix = 0.0
+    if breeze > 0.0 { mix = 0.2 * sqrt(drone / breeze) }
+    sum = 0.0
+    for i in 0..2 * n {
+        x = fromBits(bed[i]) + fromBits(air[i]) * mix
+        bed[i] = floatBits(x)
+        sum = sum + x * x
+    }
+    now = sqrt(sum / (2.0 * size))
+    if !(now > 1.0e-12) { return }
+    g = level / now
+    for i in 0..t[0] { add(mut t, i, fromBits(bed[2 * (i % n)]) * g, fromBits(bed[2 * (i % n) + 1]) * g) }
+}
+
+// The loudest hit of a clip on frame `hit`, scaled to a peak of `gain`. Only
+// `lead` milliseconds before it and `hold` plus `decay` after it sound, so a
+// click at the end of a recording does not.
+fn shaped(mut t: u64[], clip: u64[], at: u64, gain: f64, pitch: f64, lead: f64, hold: f64, decay: f64) {
+    if clip[0] < 2 { return }
+    peak = 0.0
+    for i in 8..8 + 2 * clip[0] { peak = num.max(peak, num.abs(fromBits(clip[i]))) }
+    if !(peak > 0.0) { return }
+    first = 0
+    while num.max(num.abs(fromBits(clip[8 + 2 * first])), num.abs(fromBits(clip[9 + 2 * first]))) < peak * 0.5 { first = first + 1 }
+    rate = f64(t[1])
+    step = pitch * f64(audio.rateOr(clip[1], t[1])) / rate
+    ms = pitch * 1000.0 / rate
+    g = gain / peak
+    for i in 0..t[0] {
+        away = f64(i) - f64(at)
+        when = away * ms
+        position = f64(first) + away * step
+        if when >= 0.0 - lead && when <= hold + decay && position >= 0.0 && position < f64(clip[0]) {
+            a = u64(position)
+            b = a
+            if a + 1 < clip[0] { b = a + 1 }
+            part = position - f64(a)
+            w = ramp((hold + decay - when) / decay)
+            if when < 0.0 { w = ramp(1.0 + when / lead) }
+            l = fromBits(clip[8 + 2 * a]) * (1.0 - part) + fromBits(clip[8 + 2 * b]) * part
+            r = fromBits(clip[9 + 2 * a]) * (1.0 - part) + fromBits(clip[9 + 2 * b]) * part
+            add(mut t, i, l * g * w, r * g * w)
+        }
+    }
+}
+
+// cinemaImpact() with recordings for its body and its edge. A track without
+// frames leaves a layer out.
+fn cinemaImpactWith(mut t: u64[], body: u64[], edge: u64[], hitS: f64, pitch: f64, db: f64) {
+    p = num.clamp(pitch, 0.5, 2.0)
+    cue = track(420_000_000, t[1])
+    rate = f64(cue[1])
+    lead = u64(0.02 * rate + 0.5)
+    count = room(cue, lead, framesFor(cue, 135.0))
+    scale = 1.0 / tanh(1.6)
+    phase = 0.0
+    for i in 0..count {
+        at = f64(i) / rate
+        envelope = ramp(at / 0.002) * num.exp(-at / 0.06) * ramp(f64(count - i) / (0.025 * rate))
+        s = tanh(1.6 * num.sin(phase) * envelope) * scale
+        phase = phase + num.tau() * (36.0 + 56.0 * num.exp(-at / 0.028)) * p / rate
+        add(mut cue, lead + i, s, s)
+    }
+    shaped(mut cue, body, lead, 0.85, p, 1.5, 38.0, 52.0)
+    shaped(mut cue, edge, lead, 0.32, p * 1.12, 0.5, 7.0, 18.0)
+    place(mut t, cue, lead, frameAt(t, hitS), db)
+}
+
+// ---- Bowed bass and gong: sfx/velvet.blood ----
+
+fn gongTones(mut p: u64[], from: u64, rate: f64, at: f64) {
+    hz = audio.table("97.6 142.8 207.3 293.8 438.6 713 1058 145.1 144.3")
+    for k in 0..9 { spin(mut p, from + k, fromBits(hz[k]) / rate, at * rate) }
+}
+
+// The gong `at` seconds after it was struck, from tones that start at `from`.
+fn gongFrame(p: u64[], from: u64, at: f64) -> audio.Frame {
+    b = 4 * from
+    body = 0.51 * fromBits(p[b]) + 0.28 * fromBits(p[b + 4]) + 0.15 * fromBits(p[b + 8])
+    air = 0.095 * fromBits(p[b + 12]) + 0.052 * fromBits(p[b + 16]) + 0.024 * fromBits(p[b + 20]) + 0.013 * fromBits(p[b + 24])
+    ring = ramp(at / 0.083) * num.exp(-0.73 * at) * ramp((5.5 - at) / 1.05)
+    mid = body + air * num.exp(-1.27 * at)
+    return audio.Frame(ring * (mid + 0.20 * fromBits(p[b + 28])), ring * (mid + 0.20 * fromBits(p[b + 32])))
+}
+
+// A bronze gong that rings for 5.5 s.
+fn bronzeGong(mut t: u64[], atS: f64, gain: f64) {
+    g = clampGain(gain)
+    rate = f64(t[1])
+    start = frameAt(t, atS)
+    count = room(t, start, u64(5.5 * rate + 0.5))
+    if g == 0.0 || count == 0 { return }
+    p = array(36)
+    for i in 0..count {
+        at = f64(i) / rate
+        if i % refresh() == 0 { gongTones(mut p, 0, rate, at) }
+        f = gongFrame(p, 0, at)
+        add(mut t, start + i, f.l * g, f.r * g)
+        advance(mut p, 9)
+    }
+}
+
+// Length, time of the hit in seconds, and the levels of the bass, the falling
+// low tone and the gong.
+struct Swell {
+    seconds: f64
+    hit: f64
+    bass: f64
+    sub: f64
+    gong: f64
+}
+
+// A bowed bass that swells into a hit with a low drop and a gong.
+fn velvetSwell(mut t: u64[], atS: f64, cue: Swell) {
+    if !(cue.seconds > 0.0) || !loudness.finite(cue.seconds + cue.hit + cue.bass + cue.sub + cue.gong) { return }
+    bassGain = clampGain(cue.bass)
+    subGain = clampGain(cue.sub)
+    gongGain = clampGain(cue.gong)
+    rate = f64(t[1])
+    start = frameAt(t, atS)
+    if start >= t[0] { return }
+    count = t[0] - start
+    if cue.seconds * rate + 0.5 < f64(count) { count = u64(cue.seconds * rate + 0.5) }
+    at = num.clamp(cue.hit, num.min(0.01, cue.seconds), cue.seconds)
+    end = cue.seconds - num.min(0.18, num.min(cue.seconds * 0.2, (cue.seconds - at) * 0.5))
+    fade = num.min(1.63, cue.seconds * 0.4)
+    rise = num.min(0.94, cue.seconds * 0.4)
+    hz = audio.table("32.7 65.4 49 69.296 130.8 196.2 261.6 327 0.19 130.53 131.07")
+    p = array(80)
+    bow = 0.0
+    struck = false
+    for i in 0..count {
+        now = f64(i) / rate
+        after = now - at
+        fresh = i % refresh() == 0
+        if fresh { for k in 0..11 { spin(mut p, k, fromBits(hz[k]) / rate, f64(i)) } }
+        open = ramp(now / at)
+        tail = ramp((end - now) / fade)
+        lift = open * ramp((0.58 - after) / 0.77)
+        g = bassGain * tail * ramp(now / rise) * (0.73 + 0.25 * open - 0.32 * ramp(after / 0.85))
+        low = 0.52 * fromBits(p[0]) + 0.51 * fromBits(p[4]) + 0.28 * fromBits(p[8]) + 0.115 * lift * fromBits(p[12])
+        upper = 0.31 * fromBits(p[16]) + 0.15 * fromBits(p[20]) + 0.08 * fromBits(p[24]) + 0.042 * fromBits(p[28])
+        bow = bow + (1.0 - num.exp(-num.tau() * (115.0 + 245.0 * lift) / rate)) * (upper - bow)
+        bass = g * (low + bow * (0.88 + 0.12 * fromBits(p[32])))
+        width = g * 0.062 * (fromBits(p[36]) - fromBits(p[40]))
+        l = bass + width
+        r = bass - width
+        advance(mut p, 11)
+        if after > 0.0 {
+            if !struck || fresh { gongTones(mut p, 11, rate, after) }
+            struck = true
+            f = gongFrame(p, 11, after)
+            for k in 11..20 {
+                s = fromBits(p[4 * k])
+                c = fromBits(p[4 * k + 1])
+                p[4 * k] = floatBits(s * fromBits(p[4 * k + 3]) + c * fromBits(p[4 * k + 2]))
+                p[4 * k + 1] = floatBits(c * fromBits(p[4 * k + 3]) - s * fromBits(p[4 * k + 2]))
+            }
+            drop = subGain * ramp(after / 0.078) * num.exp(-1.41 * after) * tail
+            drop = drop * num.sin(num.tau() * 32.7 * (now + 0.033 * (1.0 - num.exp(-9.0 * after))))
+            l = l + gongGain * tail * f.l + drop
+            r = r + gongGain * tail * f.r + drop
+        }
+        add(mut t, start + i, l, r)
+    }
+}
+
+// ---- Recorded clips: sfx/sampler.blood ----
+
+// Frames from `skip` on of a clip played `pitch` times faster, starting on frame
+// `start`. The ends fade over 3 ms, wherever the playback begins.
+fn playFrom(mut t: u64[], clip: u64[], start: u64, skip: u64, db: f64, pan: f64, pitch: f64) {
+    if t[1] == 0 || clip[0] < 2 || !(pitch > 0.01) || !loudness.finite(pitch + db + pan) { return }
+    rate = f64(t[1])
+    step = pitch * f64(audio.rateOr(clip[1], t[1])) / rate
+    g = num.pow(10.0, db / 20.0) * sqrt(2.0)
+    if !loudness.finite(step) || !loudness.finite(g) || !(g > 0.0) { return }
+    span = num.min(f64(clip[0] - 1) / step, 9007199254740991.0)
+    n = u64(span) + 1
+    if start >= t[0] || skip >= n { return }
+    fade = framesFor(t, 3.0)
+    sides = panned(pan)
+    for i in 0..room(t, start, n - skip) {
+        at = skip + i
+        near = at
+        if n - 1 - at < near { near = n - 1 - at }
+        e = 1.0
+        if near < fade {
+            s = num.sin((f64(near) + 0.5) / f64(fade) * 0.5 * num.pi())
+            e = s * s
+        }
+        f = audio.sincFrame(clip, f64(at) * step, step)
+        l = loudness.single(f.l * sides.l * g * e)
+        r = loudness.single(f.r * sides.r * g * e)
+        k = 8 + 2 * (start + i)
+        if loudness.finite(l) { t[k] = floatBits(loudness.single(fromBits(t[k]) + l)) }
+        if loudness.finite(r) { t[k + 1] = floatBits(loudness.single(fromBits(t[k + 1]) + r)) }
+    }
+}
+
+// Play a recording from `atS` at `db` decibels and `pitch` times its speed.
+fn sample(mut t: u64[], clip: u64[], atS: f64, db: f64, pan: f64, pitch: f64) {
+    playFrom(mut t, clip, frameAt(t, atS), 0, db, pan, pitch)
+}
+
+// Play a recording so that its first loud moment falls on `hitS`.
+fn sampleHit(mut t: u64[], clip: u64[], hitS: f64, db: f64, pan: f64, pitch: f64) {
+    if t[1] == 0 || !(pitch > 0.01) || !loudness.finite(pitch) { return }
+    lead = f64(audio.onsetFrame(clip)) / f64(audio.rateOr(clip[1], t[1])) / pitch
+    if lead > hitS { playFrom(mut t, clip, 0, frameAt(t, lead - num.max(hitS, 0.0)), db, pan, pitch) } else {
+        playFrom(mut t, clip, frameAt(t, hitS - lead), 0, db, pan, pitch)
+    }
 }

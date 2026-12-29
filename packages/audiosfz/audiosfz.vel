@@ -1,0 +1,1294 @@
+// Sampled instruments in the SFZ format: a parser, a bank of samples and a player
+// for up to 256 voices. Ported from Blood's pkg/audio/sample/sfz.blood and
+// voice.blood and Bloodshot's src/host/io/sfz_loader.blood.
+//
+//     def = vector()
+//     names = stringVector()
+//     refused = audiosfz.parse(source, mut def, mut names)
+import audio
+import audiodsp
+import host
+import mix
+import num
+
+// ---- Regions: sample/sfz.blood ----
+
+// The words of a region. Numbers that can have a fraction are the bits of a
+// double. Sample is the position of the file in the list of names. LoopEnd and
+// End are the last frame that plays.
+enum Field {
+    Sample, LowKey, HighKey, Center, Transpose, Tune, Tracking
+    LowVelocity, HighVelocity, VelocityTracking, LowCc1, HighCc1
+    VelocityCurve, Cc1Curve
+    InLowVelocity, InHighVelocity, OutLowVelocity, OutHighVelocity
+    InLowCc1, InHighCc1, OutLowCc1, OutHighCc1
+    LowRandom, HighRandom, SequenceLength, SequencePosition
+    LoopMode, LoopStart, LoopEnd, LoopCrossfade, Offset, HasEnd, End
+    Delay, Attack, Hold, Decay, Sustain, Release
+    Volume, Pan, Cutoff, Resonance, Group, OffBy, OffMode
+    HasSample, TooLong, Disabled
+}
+
+enum Loop { None, OneShot, Continuous, Sustain }
+
+// Power keeps the loudness of two sounds that fade into each other and Gain adds
+// their levels to 1.
+enum Curve { Power, Gain }
+
+// Fast fades a silenced note in 5 ms and Normal takes its release.
+enum Off { Fast, Normal }
+
+const sequences = 1024
+
+fn regions(def: vector) -> u64 {
+    return def.len / Field.len
+}
+
+fn word(def: vector, region: u64, f: Field) -> u64 {
+    return def[region * Field.len + u64(f)]
+}
+
+fn value(def: vector, region: u64, f: Field) -> f64 {
+    return fromBits(def[region * Field.len + u64(f)])
+}
+
+// ---- Text ----
+
+fn blank(c: u64) -> bool {
+    return c == ' ' || c == '\t'
+}
+
+fn space(c: u64) -> bool {
+    return blank(c) || c == '\n' || c == '\r' || c == 11 || c == 12
+}
+
+fn letter(c: u64) -> bool {
+    return c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z'
+}
+
+fn digit(c: u64) -> bool {
+    return c >= '0' && c <= '9'
+}
+
+fn naming(c: u64) -> bool {
+    return letter(c) || digit(c) || c == '_'
+}
+
+fn low(c: u64) -> u64 {
+    if c >= 'A' && c <= 'Z' { return c + 32 }
+    return c
+}
+
+// The bytes from a to b. Both ends always lie beside an ASCII character.
+fn part(s: string, a: u64, b: u64) -> string {
+    if b <= a { return "" }
+    r = slice(s, a, b)
+    if !r.ok { fail(r.error) }
+    return r.value
+}
+
+fn trimmed(s: string) -> string {
+    a = 0
+    b = s.len
+    while a < b && space(s[a]) { a = a + 1 }
+    while b > a && space(s[b - 1]) { b = b - 1 }
+    return part(s, a, b)
+}
+
+fn trimmedEnd(s: string) -> string {
+    b = s.len
+    while b > 0 && space(s[b - 1]) { b = b - 1 }
+    return part(s, 0, b)
+}
+
+fn lowered(s: string) -> string {
+    letters = "abcdefghijklmnopqrstuvwxyz"
+    out = ""
+    from = 0
+    for i in 0..s.len {
+        if s[i] >= 'A' && s[i] <= 'Z' {
+            k = u64(s[i]) - 'A'
+            out = out + part(s, from, i) + part(letters, k, k + 1)
+            from = i + 1
+        }
+    }
+    if from == 0 { return s }
+    return out + part(s, from, s.len)
+}
+
+fn same(s: string, want: string) -> bool {
+    return s.len == want.len && lowered(s) == want
+}
+
+struct Whole {
+    ok: bool
+    n: i64
+}
+
+// A whole number of at most 18 digits with an optional sign.
+fn whole(s: string) -> Whole {
+    none = Whole(false, 0)
+    at = 0
+    if s.len > 0 && (s[0] == '-' || s[0] == '+') { at = 1 }
+    while at + 1 < s.len && s[at] == '0' { at = at + 1 }
+    if at >= s.len || s.len - at > 18 { return none }
+    n = i64(0)
+    for i in at..s.len {
+        if !digit(s[i]) { return none }
+        n = n * 10 + i64(u64(s[i]) - '0')
+    }
+    if s[0] == '-' { n = i64(0) - n }
+    return Whole(true, n)
+}
+
+struct Real {
+    ok: bool
+    x: f64
+}
+
+// A decimal number with an optional exponent, within the range of an f32.
+fn real(s: string) -> Real {
+    none = Real(false, 0.0)
+    at = 0
+    if s.len > 0 && (s[0] == '-' || s[0] == '+') { at = 1 }
+    x = 0.0
+    power = i64(0)
+    seen = false
+    point = false
+    going = true
+    while going && at < s.len {
+        c = u64(s[at])
+        if digit(c) {
+            seen = true
+            x = x * 10.0 + f64(c - '0')
+            if point { power = power - 1 }
+        } else {
+            if c == '.' && !point { point = true } else { going = false }
+        }
+        if going { at = at + 1 }
+    }
+    if !seen { return none }
+    if at < s.len {
+        if low(s[at]) != 'e' { return none }
+        e = whole(part(s, at + 1, s.len))
+        if !e.ok || e.n > 1000 || e.n < -1000 { return none }
+        power = power + e.n
+    }
+    // Powers of ten up to 22 are exact, so short decimals round only once.
+    scale = 1.0
+    for i in 0..u64(num.abs(f64(power))) { scale = num.min(scale * 10.0, 1.0e300) }
+    if power < 0 { x = x / scale } else { x = x * scale }
+    if x - x != 0.0 || x > 3.4028235e38 { return none }
+    if s[0] == '-' { x = 0.0 - x }
+    return Real(true, x)
+}
+
+const noNote = 255
+
+// A note from 0 to 127, or noNote: a number, or a name such as c4 for 60, f#3 for
+// 54, bb2 for 46 and c-1 for 0.
+fn note(raw: string) -> u64 {
+    s = trimmed(raw)
+    if s.len == 0 { return noNote }
+    c = low(s[0])
+    if digit(c) || c == '-' || c == '+' {
+        n = whole(s)
+        if n.ok && n.n >= 0 && n.n <= 127 { return u64(n.n) }
+        return noNote
+    }
+    if c < 'a' || c > 'g' { return noNote }
+    // Semitones above C, as letters from a: 9 11 0 2 4 5 7.
+    steps = "jlacefh"
+    semi = i64(u64(steps[c - 'a']) - 'a')
+    at = 1
+    if at < s.len {
+        if s[at] == '#' {
+            semi = semi + 1
+            at = 2
+        } else {
+            if low(s[at]) == 'b' {
+                semi = semi - 1
+                at = 2
+            }
+        }
+    }
+    octave = whole(part(s, at, s.len))
+    if !octave.ok || octave.n < -2 || octave.n > 10 { return noNote }
+    midi = (octave.n + 1) * 12 + semi
+    if midi < 0 || midi > 127 { return noNote }
+    return u64(midi)
+}
+
+// ---- Paths ----
+
+fn unsafeStart(p: string) -> bool {
+    if p.len == 0 { return false }
+    if p[0] == '/' || p[0] == '\\' || p[0] == '~' { return true }
+    return p.len > 1 && letter(p[0]) && p[1] == ':'
+}
+
+// Join a folder and a file name with forward slashes. Fails for a path that could
+// leave the folder of the instrument.
+fn normal(folder: string, name: string) -> Result {
+    refused = "refused the path '" + name + "'"
+    a = trimmed(folder)
+    b = trimmed(name)
+    if b.len == 0 || unsafeStart(a) || unsafeStart(b) { return failure(refused) }
+    all = b
+    if a.len > 0 { all = a + "/" + b }
+    parts = stringVector()
+    from = 0
+    for i in 0..all.len + 1 {
+        end = i == all.len
+        if !end {
+            if all[i] == ':' || all[i] == 0 { return failure(refused) }
+            end = all[i] == '/' || all[i] == '\\'
+        }
+        if end {
+            piece = part(all, from, i)
+            if piece == ".." { return failure(refused) }
+            if piece.len > 0 && piece != "." { push(mut parts, piece) }
+            from = i + 1
+        }
+    }
+    joined = joinText(parts, "/")
+    if joined.len == 0 || unsafeStart(joined) { return failure(refused) }
+    return success(joined)
+}
+
+// ---- Comments and definitions ----
+
+// The end of the text of a line before a comment, given its last byte.
+fn codeEnd(s: string, a: u64, b: u64) -> u64 {
+    for i in a..b { if i + 1 < b && s[i] == '/' && s[i + 1] == '/' { return i } }
+    return b
+}
+
+fn wordEnd(s: string, from: u64, end: u64) -> u64 {
+    i = from + 1
+    while i < end && naming(s[i]) { i = i + 1 }
+    return i
+}
+
+// Keep `#define $NAME value`.
+fn define(line: string, mut names: dict, mut values: stringVector) {
+    if values.len >= 512 || line.len < 9 { return }
+    if !blank(line[7]) || !same(part(line, 0, 7), "#define") { return }
+    at = 7
+    while at < line.len && blank(line[at]) { at = at + 1 }
+    if at >= line.len || line[at] != '$' { return }
+    end = wordEnd(line, at, line.len)
+    if end < at + 2 { return }
+    name = part(line, at, end)
+    while end < line.len && blank(line[end]) { end = end + 1 }
+    v = trimmedEnd(part(line, end, line.len))
+    if v.len > 4096 { return }
+    push(mut values, v)
+    names[name] = values.len
+}
+
+// A line with its names replaced, or failure when it gets longer than `most`.
+fn expanded(line: string, names: dict, values: stringVector, most: u64) -> Result {
+    out = stringVector()
+    size = 0
+    from = 0
+    i = 0
+    while i < line.len {
+        next = i + 1
+        if line[i] == '$' && next < line.len && naming(line[next]) {
+            end = wordEnd(line, i, line.len)
+            name = part(line, i, end)
+            if hasKey(names, name) {
+                v = values[names[name] - 1]
+                push(mut out, part(line, from, i))
+                push(mut out, v)
+                size = size + i - from + v.len
+                if size > most { return failure("too long") }
+                from = end
+                next = end
+            }
+        }
+        i = next
+    }
+    push(mut out, part(line, from, line.len))
+    if size + line.len - from >= most { return failure("too long") }
+    return success(joinText(out, ""))
+}
+
+// The text without comments and with every definition replaced. It ends early
+// where definitions would make it longer than four times its length and 64 KiB,
+// or 16 MiB.
+fn prepared(source: string) -> string {
+    most = source.len * 4 + 65536
+    if most > 16777216 { most = 16777216 }
+    names = dict()
+    values = stringVector()
+    out = stringVector()
+    size = 0
+    at = 0
+    while at < source.len {
+        end = at
+        while end < source.len && source[end] != '\n' { end = end + 1 }
+        next = end + 1
+        if end > at && source[end - 1] == '\r' { end = end - 1 }
+        end = codeEnd(source, at, end)
+        while at < end && blank(source[at]) { at = at + 1 }
+        if at < end {
+            line = part(source, at, end)
+            if line[0] == '#' { define(line, mut names, mut values) } else {
+                r = expanded(line, names, values, most - size)
+                if r.ok {
+                    done = r.value
+                    push(mut out, done)
+                    push(mut out, "\n")
+                    size = size + done.len + 1
+                } else { next = source.len }
+                if size >= most { next = source.len }
+            }
+        }
+        at = next
+    }
+    return joinText(out, "")
+}
+
+// ---- Opcodes ----
+
+fn setWord(mut scopes: u64[], b: u64, f: Field, x: u64) {
+    scopes[b + u64(f)] = x
+}
+
+fn fresh(mut scopes: u64[], b: u64) {
+    for i in b..b + Field.len { scopes[i] = 0 }
+    for i in 0..8 {
+        f = Field.HighKey
+        if i == 1 { f = Field.HighVelocity }
+        if i == 2 { f = Field.HighCc1 }
+        if i == 3 { f = Field.OutLowVelocity }
+        if i == 4 { f = Field.OutHighVelocity }
+        if i == 5 { f = Field.OutLowCc1 }
+        if i == 6 { f = Field.OutHighCc1 }
+        if i < 7 { setWord(mut scopes, b, f, 127) }
+    }
+    setWord(mut scopes, b, Field.Center, 60)
+    setWord(mut scopes, b, Field.SequenceLength, 1)
+    setWord(mut scopes, b, Field.SequencePosition, 1)
+    setWord(mut scopes, b, Field.Tracking, floatBits(100.0))
+    setWord(mut scopes, b, Field.VelocityTracking, floatBits(100.0))
+    setWord(mut scopes, b, Field.HighRandom, floatBits(1.0))
+    setWord(mut scopes, b, Field.Sustain, floatBits(100.0))
+    setWord(mut scopes, b, Field.Release, floatBits(0.01))
+}
+
+// How an opcode reads its value: a note, a whole number from 0 to 127 or in
+// another range, a place in frames, or a number with a fraction.
+enum How { Unknown, Note, Small, Count, Place, Number }
+
+struct Opcode {
+    how: How
+    field: Field
+    low: f64
+    high: f64
+}
+
+fn small(f: Field) -> Opcode {
+    return Opcode(How.Small, f, 0.0, 127.0)
+}
+
+fn between(f: Field, a: f64, b: f64) -> Opcode {
+    return Opcode(How.Number, f, a, b)
+}
+
+fn seconds(f: Field) -> Opcode {
+    return Opcode(How.Number, f, 0.0, 3.5e38)
+}
+
+fn opcode(key: string) -> Opcode {
+    if key == "lokey" { return Opcode(How.Note, Field.LowKey, 0.0, 0.0) }
+    if key == "hikey" { return Opcode(How.Note, Field.HighKey, 0.0, 0.0) }
+    if key == "pitch_keycenter" { return Opcode(How.Note, Field.Center, 0.0, 0.0) }
+    if key == "lovel" { return small(Field.LowVelocity) }
+    if key == "hivel" { return small(Field.HighVelocity) }
+    if key == "locc1" { return small(Field.LowCc1) }
+    if key == "hicc1" { return small(Field.HighCc1) }
+    if key == "xfin_lovel" { return small(Field.InLowVelocity) }
+    if key == "xfin_hivel" { return small(Field.InHighVelocity) }
+    if key == "xfout_lovel" { return small(Field.OutLowVelocity) }
+    if key == "xfout_hivel" { return small(Field.OutHighVelocity) }
+    if key == "xfin_locc1" { return small(Field.InLowCc1) }
+    if key == "xfin_hicc1" { return small(Field.InHighCc1) }
+    if key == "xfout_locc1" { return small(Field.OutLowCc1) }
+    if key == "xfout_hicc1" { return small(Field.OutHighCc1) }
+    if key == "group" { return Opcode(How.Count, Field.Group, 0.0, 0.0) }
+    if key == "off_by" { return Opcode(How.Count, Field.OffBy, 0.0, 0.0) }
+    if key == "seq_length" { return Opcode(How.Count, Field.SequenceLength, 1.0, 0.0) }
+    if key == "seq_position" { return Opcode(How.Count, Field.SequencePosition, 1.0, 0.0) }
+    if key == "offset" { return Opcode(How.Place, Field.Offset, 0.0, 0.0) }
+    if key == "loop_start" { return Opcode(How.Place, Field.LoopStart, 0.0, 0.0) }
+    if key == "loop_end" { return Opcode(How.Place, Field.LoopEnd, 0.0, 0.0) }
+    if key == "pan" { return between(Field.Pan, -100.0, 100.0) }
+    if key == "tune" { return between(Field.Tune, -4800.0, 4800.0) }
+    if key == "lorand" { return between(Field.LowRandom, 0.0, 1.0) }
+    if key == "hirand" { return between(Field.HighRandom, 0.0, 1.0) }
+    if key == "volume" { return between(Field.Volume, -144.0, 48.0) }
+    if key == "resonance" { return between(Field.Resonance, 0.0, 40.0) }
+    if key == "amp_veltrack" { return between(Field.VelocityTracking, -100.0, 100.0) }
+    if key == "ampeg_sustain" { return between(Field.Sustain, 0.0, 100.0) }
+    if key == "pitch_keytrack" { return between(Field.Tracking, -1200.0, 1200.0) }
+    if key == "cutoff" { return seconds(Field.Cutoff) }
+    if key == "ampeg_delay" { return seconds(Field.Delay) }
+    if key == "ampeg_attack" { return seconds(Field.Attack) }
+    if key == "ampeg_hold" { return seconds(Field.Hold) }
+    if key == "ampeg_decay" { return seconds(Field.Decay) }
+    if key == "ampeg_release" { return seconds(Field.Release) }
+    if key == "loop_crossfade" { return seconds(Field.LoopCrossfade) }
+    return Opcode(How.Unknown, Field.Sample, 0.0, 0.0)
+}
+
+fn setCurve(mut scopes: u64[], b: u64, f: Field, v: string) {
+    if same(v, "power") { setWord(mut scopes, b, f, u64(Curve.Power)) }
+    if same(v, "gain") { setWord(mut scopes, b, f, u64(Curve.Gain)) }
+}
+
+// Apply one opcode to a scope. Unknown opcodes and values that cannot be read
+// change nothing.
+fn apply(mut scopes: u64[], b: u64, key: string, v: string, mut samples: stringVector) {
+    if key == "sample" {
+        name = trimmedEnd(v)
+        setWord(mut scopes, b, Field.HasSample, 0)
+        setWord(mut scopes, b, Field.TooLong, 0)
+        if name.len > 0 { setWord(mut scopes, b, Field.HasSample, 1) }
+        if name.len > 4096 { setWord(mut scopes, b, Field.TooLong, 1) }
+        setWord(mut scopes, b, Field.Sample, samples.len)
+        push(mut samples, name)
+        return
+    }
+    if key == "key" {
+        n = note(v)
+        if n != noNote {
+            setWord(mut scopes, b, Field.LowKey, n)
+            setWord(mut scopes, b, Field.HighKey, n)
+            setWord(mut scopes, b, Field.Center, n)
+        }
+        return
+    }
+    if key == "end" {
+        n = whole(v)
+        if n.ok {
+            if n.n < 0 { setWord(mut scopes, b, Field.Disabled, 1) } else {
+                setWord(mut scopes, b, Field.Disabled, 0)
+                setWord(mut scopes, b, Field.HasEnd, 1)
+                setWord(mut scopes, b, Field.End, u64(n.n))
+            }
+        }
+        return
+    }
+    if key == "transpose" {
+        n = whole(v)
+        if n.ok { setWord(mut scopes, b, Field.Transpose, floatBits(audio.clamp(f64(n.n), -127.0, 127.0))) }
+        return
+    }
+    if key == "loop_mode" {
+        if same(v, "no_loop") { setWord(mut scopes, b, Field.LoopMode, u64(Loop.None)) }
+        if same(v, "one_shot") { setWord(mut scopes, b, Field.LoopMode, u64(Loop.OneShot)) }
+        if same(v, "loop_continuous") { setWord(mut scopes, b, Field.LoopMode, u64(Loop.Continuous)) }
+        if same(v, "loop_sustain") { setWord(mut scopes, b, Field.LoopMode, u64(Loop.Sustain)) }
+        return
+    }
+    if key == "off_mode" {
+        if same(v, "fast") { setWord(mut scopes, b, Field.OffMode, u64(Off.Fast)) }
+        if same(v, "normal") { setWord(mut scopes, b, Field.OffMode, u64(Off.Normal)) }
+        return
+    }
+    if key == "xf_velcurve" { setCurve(mut scopes, b, Field.VelocityCurve, v) }
+    if key == "xf_cccurve" { setCurve(mut scopes, b, Field.Cc1Curve, v) }
+    o = opcode(key)
+    match o.how {
+        Unknown { return }
+        Note {
+            n = note(v)
+            if n != noNote { setWord(mut scopes, b, o.field, n) }
+        }
+        Small {
+            n = whole(v)
+            if n.ok { setWord(mut scopes, b, o.field, u64(audio.clamp(f64(n.n), o.low, o.high))) }
+        }
+        Count {
+            n = whole(v)
+            if n.ok && n.n >= 0 { setWord(mut scopes, b, o.field, u64(audio.clamp(f64(n.n), o.low, 4294967295.0))) }
+        }
+        Place {
+            n = whole(v)
+            if n.ok && n.n >= 0 { setWord(mut scopes, b, o.field, u64(n.n)) }
+        }
+        Number {
+            x = real(v)
+            if x.ok { setWord(mut scopes, b, o.field, floatBits(audio.clamp(x.x, o.low, o.high))) }
+        }
+    }
+}
+
+// ---- The document ----
+
+enum Section { None, Control, Global, Master, Group, Region, Other }
+
+fn sectionOf(name: string) -> Section {
+    if same(name, "control") { return Section.Control }
+    if same(name, "global") { return Section.Global }
+    if same(name, "master") { return Section.Master }
+    if same(name, "group") { return Section.Group }
+    if same(name, "region") { return Section.Region }
+    return Section.Other
+}
+
+fn inherit(mut scopes: u64[], to: u64, from: u64) {
+    for i in 0..Field.len { scopes[to + i] = scopes[from + i] }
+}
+
+// Whether `name=` starts here. One capital or one letter does not count, so that
+// "Strings A=440Hz.wav" stays one path.
+fn opcodeAt(s: string, at: u64, end: u64) -> bool {
+    if at >= end || s[at] < 'a' || s[at] > 'z' { return false }
+    for i in at + 1..end {
+        c = u64(s[i])
+        if c == '=' { return i - at >= 2 }
+        if !(c >= 'a' && c <= 'z') && !digit(c) && c != '_' { return false }
+    }
+    return false
+}
+
+// A path may hold spaces. It ends with its line, at a header or at the next
+// opcode.
+fn pathEnd(s: string, from: u64) -> u64 {
+    end = from
+    while end < s.len && s[end] != '\n' && s[end] != '\r' && s[end] != '<' { end = end + 1 }
+    for i in from + 1..end { if blank(s[i - 1]) && opcodeAt(s, i, end) { return i } }
+    return end
+}
+
+// Add the region of a scope and its file. Returns 1 for a path that is refused.
+fn flush(scopes: u64[], b: u64, folder: string, samples: stringVector, mut places: dict, mut def: vector, mut names: stringVector) -> u64 {
+    if scopes[b + u64(Field.HasSample)] == 0 || scopes[b + u64(Field.Disabled)] == 1 { return 0 }
+    if folder.len > 4096 || scopes[b + u64(Field.TooLong)] == 1 { return 1 }
+    path = normal(folder, samples[scopes[b + u64(Field.Sample)]])
+    if !path.ok { return 1 }
+    if !hasKey(places, path.value) {
+        places[path.value] = names.len
+        push(mut names, path.value)
+    }
+    at = def.len
+    for i in 0..Field.len { push(mut def, scopes[b + i]) }
+    def[at + u64(Field.Sample)] = places[path.value]
+    return 0
+}
+
+// Read a document. Regions go to `def` and the files they play to `names`, each
+// file once. Returns how many regions were left out because their path is unsafe.
+// Lines with #include are skipped: open() expands them.
+fn parse(source: string, mut def: vector, mut names: stringVector) -> u64 {
+    if def.len > 0 || names.len > 0 { fail("an instrument is read into empty lists") }
+    s = prepared(source)
+    n = Field.len
+    // The scopes of the whole file, of a master, of a group and of a region.
+    scopes = array(4 * n)
+    for i in 0..4 { fresh(mut scopes, i * n) }
+    samples = stringVector()
+    places = dict()
+    folder = ""
+    section = Section.None
+    masterOld = false
+    groupOld = false
+    refused = 0
+    i = 0
+    while i < s.len {
+        if space(s[i]) {
+            i = i + 1
+        } else {
+            if s[i] == '<' {
+                end = i + 1
+                while end < s.len && s[end] != '>' && s[end] != '\n' { end = end + 1 }
+                if end < s.len && s[end] == '>' {
+                    if section == Section.Region { refused = refused + flush(scopes, 3 * n, folder, samples, mut places, mut def, mut names) }
+                    section = sectionOf(trimmed(part(s, i + 1, end)))
+                    if section == Section.Global {
+                        fresh(mut scopes, 0)
+                        masterOld = true
+                        groupOld = true
+                    }
+                    if section == Section.Master {
+                        inherit(mut scopes, n, 0)
+                        masterOld = false
+                        groupOld = true
+                    }
+                    if section == Section.Group || section == Section.Region && groupOld {
+                        if masterOld { inherit(mut scopes, n, 0) }
+                        masterOld = false
+                        inherit(mut scopes, 2 * n, n)
+                        groupOld = false
+                    }
+                    if section == Section.Region { inherit(mut scopes, 3 * n, 2 * n) }
+                    end = end + 1
+                }
+                i = end
+            } else {
+                from = i
+                while i < s.len && s[i] != '=' && s[i] != '<' && !space(s[i]) { i = i + 1 }
+                if i < s.len && s[i] == '=' {
+                    key = lowered(part(s, from, i))
+                    start = i + 1
+                    i = start
+                    if key == "sample" || key == "default_path" { i = pathEnd(s, start) } else {
+                        while i < s.len && s[i] != '<' && !space(s[i]) { i = i + 1 }
+                    }
+                    v = part(s, start, i)
+                    match section {
+                        None { }
+                        Other { }
+                        Control { if key == "default_path" { folder = trimmedEnd(v) } }
+                        Global {
+                            apply(mut scopes, 0, key, v, mut samples)
+                            masterOld = true
+                            groupOld = true
+                        }
+                        Master {
+                            apply(mut scopes, n, key, v, mut samples)
+                            groupOld = true
+                        }
+                        Group { apply(mut scopes, 2 * n, key, v, mut samples) }
+                        Region { apply(mut scopes, 3 * n, key, v, mut samples) }
+                    }
+                }
+            }
+        }
+    }
+    if section == Section.Region { refused = refused + flush(scopes, 3 * n, folder, samples, mut places, mut def, mut names) }
+    return refused
+}
+
+// ---- Which regions play ----
+
+fn curved(u: f64, curve: Curve) -> f64 {
+    if curve == Curve.Gain { return u }
+    return audio.sin01(u * 0.25)
+}
+
+// The level of a value from 0 to 127 between a fade in and a fade out.
+fn fade(x: f64, inLow: u64, inHigh: u64, outLow: u64, outHigh: u64, curve: Curve) -> f64 {
+    a = 1.0
+    if inLow >= inHigh {
+        if x < f64(inLow) { a = 0.0 }
+    } else {
+        if x <= f64(inLow) { a = 0.0 } else { if x < f64(inHigh) { a = curved((x - f64(inLow)) / f64(inHigh - inLow), curve) } }
+    }
+    b = 1.0
+    if outLow >= outHigh {
+        if x > f64(outHigh) { b = 0.0 }
+    } else {
+        if x >= f64(outHigh) { b = 0.0 } else { if x > f64(outLow) { b = curved((f64(outHigh) - x) / f64(outHigh - outLow), curve) } }
+    }
+    return a * b
+}
+
+fn velocityFade(def: vector, r: u64, velocity: u64) -> f64 {
+    return fade(f64(velocity), word(def, r, Field.InLowVelocity), word(def, r, Field.InHighVelocity), word(def, r, Field.OutLowVelocity), word(def, r, Field.OutHighVelocity), Curve(word(def, r, Field.VelocityCurve)))
+}
+
+// The level that controller 1, from 0 to 1, gives a region.
+fn cc1Fade(def: vector, r: u64, cc1: f64) -> f64 {
+    return fade(audio.clamp(cc1, 0.0, 1.0) * 127.0, word(def, r, Field.InLowCc1), word(def, r, Field.InHighCc1), word(def, r, Field.OutLowCc1), word(def, r, Field.OutHighCc1), Curve(word(def, r, Field.Cc1Curve)))
+}
+
+fn followsCc1(def: vector, r: u64) -> bool {
+    return word(def, r, Field.InLowCc1) > 0 || word(def, r, Field.InHighCc1) > 0 || word(def, r, Field.OutLowCc1) < 127 || word(def, r, Field.OutHighCc1) < 127
+}
+
+fn velocityGain(def: vector, r: u64, velocity: u64) -> f64 {
+    v = audio.clamp(f64(velocity), 0.0, 127.0) / 127.0
+    depth = audio.clamp(value(def, r, Field.VelocityTracking), -100.0, 100.0) * 0.01
+    if depth >= 0.0 { return 1.0 - depth + depth * v * v }
+    return 1.0 + depth - depth * (1.0 - v) * (1.0 - v)
+}
+
+// Whether key, velocity, controller and chance, each from its range, select a
+// region.
+fn selects(def: vector, r: u64, key: u64, velocity: u64, cc1: f64, chance: f64) -> bool {
+    if key < word(def, r, Field.LowKey) || key > word(def, r, Field.HighKey) { return false }
+    if velocity < word(def, r, Field.LowVelocity) || velocity > word(def, r, Field.HighVelocity) { return false }
+    c = u64(audio.clamp(cc1, 0.0, 1.0) * 127.0 + 0.5)
+    if c < word(def, r, Field.LowCc1) || c > word(def, r, Field.HighCc1) { return false }
+    u = audio.clamp(chance, 0.0, 1.0)
+    return u >= value(def, r, Field.LowRandom) && (u < value(def, r, Field.HighRandom) || value(def, r, Field.HighRandom) >= 1.0)
+}
+
+// Whether it is a region's turn after `count` notes.
+fn turn(def: vector, r: u64, count: u64) -> bool {
+    length = word(def, r, Field.SequenceLength)
+    position = word(def, r, Field.SequencePosition)
+    if length <= 1 { return position <= 1 }
+    return count % length + 1 == position
+}
+
+// ---- Samples ----
+
+// Samples are collected in a vector, then packed: a bank starts with their number
+// and where each begins, followed by every sample as a track.
+fn addSample(mut samples: vector, clip: u64[]) {
+    push(mut samples, 8 + 2 * clip[0])
+    for i in 0..8 + 2 * clip[0] { push(mut samples, clip[i]) }
+}
+
+fn bankOf(samples: vector) -> u64[] {
+    n = 0
+    at = 0
+    while at < samples.len {
+        n = n + 1
+        at = at + 1 + samples[at]
+    }
+    bank = array(1 + samples.len)
+    bank[0] = n
+    to = 1 + n
+    at = 0
+    for i in 0..n {
+        bank[1 + i] = to
+        for k in 0..samples[at] { bank[to + k] = samples[at + 1 + k] }
+        to = to + samples[at]
+        at = at + 1 + samples[at]
+    }
+    return move bank
+}
+
+// The frames of a region that can play.
+fn endOf(def: vector, r: u64, frames: u64) -> u64 {
+    if word(def, r, Field.HasEnd) == 1 && word(def, r, Field.End) < frames { return word(def, r, Field.End) + 1 }
+    return frames
+}
+
+fn playable(def: vector, r: u64, bank: u64[]) -> bool {
+    id = word(def, r, Field.Sample)
+    if id >= bank[0] { return false }
+    return word(def, r, Field.Offset) < endOf(def, r, bank[bank[1 + id]])
+}
+
+// ---- The player: sample/voice.blood ----
+// Words: 0 rate, 1 voices, 2 noise state, 3 controller 1, 4 its smoothed value, 5
+// its smoothing, 6 whether it was set, 7 bend in semitones, 8 notes so far, 9
+// free, 10 controller 1 for 64 frames, 74 counters of round robins (used, key,
+// group, count), then the voices.
+const cc1Words = 10
+const counters = 74
+const firstVoice = 4170
+
+enum Stage { Delay, Attack, Hold, Decay, Sustain, Release }
+
+// Words of a voice: 0 playing, 1 released, 2 silenced, 3 region, 4 sample, 5
+// place, 6 key, 7 what silences it, 8 whether that is fast, 9 loop, 10 whether it
+// follows controller 1, 11 stage, 12 level, 13 frames left of a stage, 14 attack,
+// 15 decay, 16 sustain, 17 release, 18 fall when silenced, 19 and 20 gains, 21
+// pitch, 22 whether it has a filter, 23 and 30 filters, 37 when it started, 38 to
+// 40 frames of attack, hold and decay.
+const voiceWords = 41
+
+// A player at a rate for up to 256 notes. `seed` decides between random regions.
+fn player(rate: u64, voices: u64, seed: u64) -> u64[] {
+    n = voices
+    if n > 256 { n = 256 }
+    p = array(firstVoice + n * voiceWords)
+    p[0] = rate
+    p[1] = n
+    p[2] = seed
+    p[3] = floatBits(1.0)
+    p[4] = floatBits(1.0)
+    p[5] = floatBits(audio.smoothing(8.0, f64(rate)))
+    return move p
+}
+
+fn voiceAt(i: u64) -> u64 {
+    return firstVoice + i * voiceWords
+}
+
+fn playing(p: u64[]) -> u64 {
+    n = 0
+    for i in 0..p[1] { n = n + p[voiceAt(i)] }
+    return n
+}
+
+// Controller 1, from 0 to 1. It glides while notes sound.
+fn setCc1(mut p: u64[], x: f64) {
+    p[3] = floatBits(audio.clamp(x, 0.0, 1.0))
+    if playing(p) == 0 { p[4] = p[3] }
+    p[6] = 1
+}
+
+fn setBend(mut p: u64[], semitones: f64) {
+    p[7] = floatBits(audio.clampOr(semitones, -48.0, 48.0, 0.0))
+}
+
+// ---- Round robins ----
+
+fn slotOf(key: u64, group: u64) -> u64 {
+    h = (key << 32 | group) * audio.golden
+    return (h ^ (h >> 32)) & (sequences - 1)
+}
+
+// Where the counter of a key and group is or would go, or `sequences` when every
+// place is taken.
+fn counterOf(p: u64[], key: u64, group: u64) -> u64 {
+    at = slotOf(key, group)
+    for i in 0..sequences {
+        c = counters + 4 * at
+        if p[c] == 0 || p[c + 1] == key && p[c + 2] == group { return at }
+        at = (at + 1) & (sequences - 1)
+    }
+    return sequences
+}
+
+// How many notes a key and group have played.
+fn countOf(p: u64[], key: u64, group: u64) -> u64 {
+    at = counterOf(p, key, group)
+    if at == sequences { return 0 }
+    return p[counters + 4 * at + 3]
+}
+
+fn count(mut p: u64[], key: u64, group: u64) {
+    at = counterOf(p, key, group)
+    if at == sequences {
+        at = slotOf(key, group)
+        p[counters + 4 * at + 3] = 0
+    }
+    c = counters + 4 * at
+    p[c] = 1
+    p[c + 1] = key
+    p[c + 2] = group
+    p[c + 3] = (p[c + 3] + 1) & 0xFFFFFFFF
+}
+
+// ---- Envelopes ----
+
+fn framesOf(seconds: f64, rate: u64) -> u64 {
+    if !(seconds > 0.0) || seconds - seconds != 0.0 { return 0 }
+    return u64(num.min(seconds, 100.0) * f64(rate) + 0.5)
+}
+
+fn approach(seconds: f64, rate: u64) -> f64 {
+    if framesOf(seconds, rate) == 0 { return 1.0 }
+    return audio.clamp(audio.smoothing(audio.settleToTau(num.min(seconds, 100.0)), f64(rate)), 1.0e-7, 1.0)
+}
+
+fn stage(mut p: u64[], v: u64, s: Stage, level: f64, frames: u64) {
+    p[v + 11] = u64(s)
+    p[v + 12] = floatBits(level)
+    p[v + 13] = frames
+}
+
+fn afterAttack(mut p: u64[], v: u64, hold: u64) {
+    if hold > 0 { stage(mut p, v, Stage.Hold, 1.0, hold) } else {
+        if p[v + 40] > 0 && fromBits(p[v + 16]) < 1.0 { stage(mut p, v, Stage.Decay, 1.0, 0) } else { stage(mut p, v, Stage.Sustain, fromBits(p[v + 16]), 0) }
+    }
+}
+
+// The level of a voice for one frame, or -1 before its delay has passed.
+fn envelope(mut p: u64[], v: u64) -> f64 {
+    level = fromBits(p[v + 12])
+    match Stage(p[v + 11]) {
+        Delay {
+            if p[v + 13] > 0 { p[v + 13] = p[v + 13] - 1 }
+            if p[v + 13] == 0 {
+                if p[v + 38] > 0 { stage(mut p, v, Stage.Attack, level, 0) } else { afterAttack(mut p, v, p[v + 39]) }
+            }
+            return -1.0
+        }
+        Attack {
+            p[v + 12] = floatBits(level + fromBits(p[v + 14]))
+            if level + fromBits(p[v + 14]) >= 1.0 { afterAttack(mut p, v, p[v + 39]) }
+            return level
+        }
+        Hold {
+            if p[v + 13] > 0 { p[v + 13] = p[v + 13] - 1 }
+            if p[v + 13] == 0 { afterAttack(mut p, v, 0) }
+            return 1.0
+        }
+        Decay {
+            end = fromBits(p[v + 16])
+            next = level + fromBits(p[v + 15]) * (end - level)
+            if num.abs(next - end) <= 0.00001 { stage(mut p, v, Stage.Sustain, end, 0) } else { p[v + 12] = floatBits(next) }
+            return level
+        }
+        Sustain { return fromBits(p[v + 16]) }
+        Release {
+            next = level * (1.0 - fromBits(p[v + 17]))
+            least = 0.00001
+            if p[v + 2] == 1 {
+                next = level - fromBits(p[v + 18])
+                least = 0.0
+                if next >= level { next = 0.0 }
+            }
+            if next <= least {
+                next = 0.0
+                p[v] = 0
+            }
+            p[v + 12] = floatBits(next)
+            return level
+        }
+    }
+}
+
+fn release(mut p: u64[], v: u64) {
+    p[v + 1] = 1
+    p[v + 11] = u64(Stage.Release)
+    if fromBits(p[v + 12]) <= 0.00001 {
+        p[v] = 0
+        p[v + 12] = 0
+    }
+}
+
+// Let go of a key. One-shots play to their end.
+fn noteOff(mut p: u64[], key: u64) {
+    for i in 0..p[1] {
+        v = voiceAt(i)
+        if p[v] == 1 && p[v + 1] == 0 && p[v + 6] == key && Loop(p[v + 9]) != Loop.OneShot { release(mut p, v) }
+    }
+}
+
+fn allOff(mut p: u64[]) {
+    for i in 0..p[1] { if p[voiceAt(i)] == 1 { release(mut p, voiceAt(i)) } }
+}
+
+// ---- Notes ----
+
+// A free voice, else the quietest that is released, else the oldest.
+fn freeVoice(p: u64[]) -> u64 {
+    for i in 0..p[1] { if p[voiceAt(i)] == 0 { return i } }
+    best = p[1]
+    for i in 0..p[1] {
+        if p[voiceAt(i) + 1] == 1 {
+            if best == p[1] { best = i } else {
+                a = fromBits(p[voiceAt(i) + 12])
+                b = fromBits(p[voiceAt(best) + 12])
+                if a < b || a == b && p[voiceAt(i) + 37] < p[voiceAt(best) + 37] { best = i }
+            }
+        }
+    }
+    if best < p[1] { return best }
+    best = 0
+    for i in 1..p[1] { if p[voiceAt(i) + 37] < p[voiceAt(best) + 37] { best = i } }
+    return best
+}
+
+// Silence the voices that a group turns off.
+fn silence(mut p: u64[], group: u64) {
+    frames = framesOf(0.005, p[0])
+    if frames == 0 { frames = 1 }
+    for i in 0..p[1] {
+        v = voiceAt(i)
+        if p[v] == 1 && p[v + 7] == group {
+            level = fromBits(p[v + 12])
+            release(mut p, v)
+            if p[v] == 1 && Off(p[v + 8]) == Off.Fast {
+                fall = audio.clamp(level / f64(frames), level * 1.0e-7, level)
+                if p[v + 2] == 0 || fall > fromBits(p[v + 18]) { p[v + 18] = floatBits(fall) }
+                p[v + 2] = 1
+            }
+        }
+    }
+}
+
+// A key and velocity from 0 to 127 with a level in dB, a pan from -1 to 1,
+// controller 1 for a player where it was not set, and a detune in cents.
+struct Note {
+    key: u64
+    velocity: u64
+    db: f64
+    pan: f64
+    cc1: f64
+    cents: f64
+}
+
+fn plain(key: u64, velocity: u64) -> Note {
+    return Note(key, velocity, 0.0, 0.0, 1.0, 0.0)
+}
+
+fn startVoice(mut p: u64[], v: u64, def: vector, r: u64, bank: u64[], n: Note, fade: f64) {
+    for i in v..v + voiceWords { p[i] = 0 }
+    rate = p[0]
+    g = audio.gain(value(def, r, Field.Volume) + audio.clampOr(n.db, -144.0, 48.0, 0.0)) * velocityGain(def, r, n.velocity) * fade
+    sides = audio.pan(audio.clamp(value(def, r, Field.Pan) * 0.01 + audio.clampOr(n.pan, -1.0, 1.0, 0.0), -1.0, 1.0))
+    semitones = (f64(n.key) - f64(word(def, r, Field.Center))) * value(def, r, Field.Tracking) * 0.01 + value(def, r, Field.Transpose) + (value(def, r, Field.Tune) + audio.clampOr(n.cents, -4800.0, 4800.0, 0.0)) * 0.01
+    p[v] = 1
+    p[v + 3] = r
+    p[v + 4] = bank[1 + word(def, r, Field.Sample)]
+    p[v + 5] = floatBits(f64(word(def, r, Field.Offset)))
+    p[v + 6] = n.key
+    p[v + 7] = word(def, r, Field.OffBy)
+    p[v + 8] = word(def, r, Field.OffMode)
+    p[v + 9] = word(def, r, Field.LoopMode)
+    if followsCc1(def, r) { p[v + 10] = 1 }
+    p[v + 38] = framesOf(value(def, r, Field.Attack), rate)
+    p[v + 39] = framesOf(value(def, r, Field.Hold), rate)
+    p[v + 40] = framesOf(value(def, r, Field.Decay), rate)
+    rise = 1.0
+    if p[v + 38] > 0 { rise = audio.clamp(1.0 / f64(p[v + 38]), 1.0e-7, 1.0) }
+    p[v + 14] = floatBits(rise)
+    p[v + 15] = floatBits(approach(value(def, r, Field.Decay), rate))
+    p[v + 16] = floatBits(audio.clamp(value(def, r, Field.Sustain), 0.0, 100.0) * 0.01)
+    p[v + 17] = floatBits(approach(value(def, r, Field.Release), rate))
+    p[v + 18] = floatBits(1.0)
+    wait = framesOf(value(def, r, Field.Delay), rate)
+    if wait > 0 { stage(mut p, v, Stage.Delay, 0.0, wait) } else {
+        if p[v + 38] > 0 { stage(mut p, v, Stage.Attack, 0.0, 0) } else { afterAttack(mut p, v, p[v + 39]) }
+    }
+    p[v + 19] = floatBits(g * sides.l)
+    p[v + 20] = floatBits(g * sides.r)
+    p[v + 21] = floatBits(num.pow(2.0, audio.clamp(semitones / 12.0, -8.0, 8.0)))
+    cutoff = value(def, r, Field.Cutoff)
+    if cutoff > 0.0 {
+        q = 0.70710678 * audio.gain(audio.clamp(value(def, r, Field.Resonance), 0.0, 40.0))
+        p[v + 22] = 1
+        audiodsp.svfSet(mut p, v + 23, cutoff, q, f64(rate))
+        audiodsp.svfSet(mut p, v + 30, cutoff, q, f64(rate))
+    }
+    p[v + 37] = p[8]
+    p[8] = p[8] + 1
+}
+
+fn known(list: vector, x: u64) -> bool {
+    for v in list { if v == x { return true } }
+    return list.len >= 32
+}
+
+// Start every region that a note selects. Returns how many voices started.
+fn noteOn(mut p: u64[], def: vector, bank: u64[], n: Note) -> u64 {
+    if p[0] == 0 || p[1] == 0 || def.len == 0 { return 0 }
+    if p[6] == 0 {
+        p[3] = floatBits(audio.clamp(n.cc1, 0.0, 1.0))
+        if playing(p) == 0 { p[4] = p[3] }
+    }
+    cc1 = fromBits(p[3])
+    chance = audio.unit(p[2])
+    p[2] = p[2] + audio.golden
+    // Groups that this note turns off, once for each, and round robins to count.
+    offs = vector()
+    turns = vector()
+    ready = vector()
+    for r in 0..regions(def) {
+        if selects(def, r, n.key, n.velocity, cc1, chance) {
+            group = word(def, r, Field.Group)
+            if word(def, r, Field.SequenceLength) > 1 && !known(turns, group) { push(mut turns, group) }
+            if turn(def, r, countOf(p, n.key, group)) && velocityFade(def, r, n.velocity) > 0.0 && playable(def, r, bank) {
+                push(mut ready, r)
+                if group != 0 && !known(offs, group) { push(mut offs, group) }
+            }
+        }
+    }
+    for g in offs { silence(mut p, g) }
+    for r in ready { startVoice(mut p, voiceAt(freeVoice(p)), def, r, bank, n, velocityFade(def, r, n.velocity)) }
+    for g in turns { count(mut p, n.key, g) }
+    return ready.len
+}
+
+// ---- Rendering ----
+
+fn readAt(bank: u64[], at: u64, frames: u64, place: f64, step: f64) -> audio.Frame {
+    if num.abs(step - 1.0) < 1.0e-12 {
+        i = u64(place)
+        if i < frames && place - f64(i) < 1.0e-7 { return audio.Frame(audio.finiteOr0(fromBits(bank[at + 8 + 2 * i])), audio.finiteOr0(fromBits(bank[at + 9 + 2 * i]))) }
+    }
+    return audio.sincPart(bank, at + 8, frames, place, step)
+}
+
+// Up to 64 frames of one voice.
+fn renderVoice(mut p: u64[], v: u64, def: vector, bank: u64[], bend: f64, mut t: u64[], from: u64, frames: u64) {
+    r = p[v + 3]
+    at = p[v + 4]
+    end = endOf(def, r, bank[at])
+    rate = bank[at + 1]
+    if rate == 0 { rate = p[0] }
+    step = fromBits(p[v + 21]) * bend * (f64(rate) / f64(p[0]))
+    kind = Loop(p[v + 9])
+    start = word(def, r, Field.LoopStart)
+    last = word(def, r, Field.LoopEnd)
+    stop = end
+    if last < end { stop = last + 1 }
+    looping = (kind == Loop.Continuous || kind == Loop.Sustain && p[v + 1] == 0) && start < last && start < end && stop > start
+    // The end of a loop fades into the frames before its start. Without enough of
+    // them it fades into the start itself, which the next round then skips.
+    cross = 0
+    if looping && value(def, r, Field.LoopCrossfade) > 0.0 {
+        cross = (stop - start) / 2
+        want = num.floor(value(def, r, Field.LoopCrossfade) * f64(rate) + 0.5)
+        if want < f64(cross) { cross = u64(want) }
+    }
+    inside = cross > 0 && start < cross
+    fadeAt = f64(stop) - f64(cross)
+    again = f64(start)
+    if inside { again = f64(start) + f64(cross) }
+    k = 0
+    while k < frames && p[v] == 1 {
+        level = envelope(mut p, v)
+        if level >= 0.0 {
+            place = fromBits(p[v + 5])
+            if place >= f64(end) { p[v] = 0 } else {
+                f = readAt(bank, at, end, place, step)
+                l = f.l
+                right = f.r
+                if cross > 0 && place >= fadeAt && place < f64(stop) {
+                    u = audio.clamp((place - fadeAt) / f64(cross), 0.0, 1.0)
+                    other = f64(start) - (f64(stop) - place)
+                    if inside { other = f64(start) + place - fadeAt }
+                    g = readAt(bank, at, end, other, step)
+                    a = audio.sin01((1.0 - u) * 0.25)
+                    b = audio.sin01(u * 0.25)
+                    l = l * a + g.l * b
+                    right = right * a + g.r * b
+                }
+                if p[v + 22] == 1 {
+                    l = audiodsp.svfLow(mut p, v + 23, l)
+                    right = audiodsp.svfLow(mut p, v + 30, right)
+                }
+                if p[v + 10] == 1 { level = level * cc1Fade(def, r, fromBits(p[cc1Words + k])) }
+                audio.mixIn(mut t, from + k, l * level * fromBits(p[v + 19]), right * level * fromBits(p[v + 20]))
+                place = place + step
+                if looping {
+                    if place >= f64(stop) {
+                        period = f64(stop) - again
+                        over = place - f64(stop)
+                        place = again + over - num.floor(over / period) * period
+                    }
+                } else { if place >= f64(end) { p[v] = 0 } }
+                p[v + 5] = floatBits(place)
+            }
+        }
+        k = k + 1
+    }
+}
+
+// Add the next frames of every voice to a track, from a frame on. The track needs
+// the rate of the player.
+fn render(mut p: u64[], def: vector, bank: u64[], mut t: u64[], from: u64, frames: u64) {
+    if p[0] == 0 || from >= t[0] { return }
+    total = frames
+    if total > t[0] - from { total = t[0] - from }
+    bend = 1.0
+    if fromBits(p[7]) != 0.0 { bend = num.pow(2.0, fromBits(p[7]) / 12.0) }
+    done = 0
+    while done < total {
+        take = 64
+        if total - done < take { take = total - done }
+        for k in 0..take {
+            gap = fromBits(p[3]) - fromBits(p[4])
+            if num.abs(gap) <= 0.000001 { p[4] = p[3] } else { p[4] = floatBits(fromBits(p[4]) + fromBits(p[5]) * gap) }
+            p[cc1Words + k] = p[4]
+        }
+        for i in 0..p[1] { if p[voiceAt(i)] == 1 { renderVoice(mut p, voiceAt(i), def, bank, bend, mut t, from + done, take) } }
+        done = done + take
+    }
+}
+
+// ---- Files: src/host/io/sfz_loader.blood ----
+
+// The folder of a path, "" for the current one.
+fn folderOf(path: string) -> string {
+    end = 0
+    for i in 0..path.len { if path[i] == '/' { end = i + 1 } }
+    if end < 2 { return part(path, 0, end) }
+    return part(path, 0, end - 1)
+}
+
+fn under(folder: string, path: string) -> string {
+    if folder.len == 0 { return path }
+    if folder[folder.len - 1] == '/' { return folder + path }
+    return folder + "/" + path
+}
+
+// The file that an #include line names, or failure for any other line.
+fn included(line: string) -> Result {
+    other = "not an include"
+    if line.len < 9 || !same(part(line, 0, 8), "#include") { return failure(other) }
+    if !blank(line[8]) && line[8] != '"' && line[8] != 39 { return failure(other) }
+    at = 8
+    while at < line.len && blank(line[at]) { at = at + 1 }
+    if at >= line.len { return success("") }
+    if line[at] == '"' || line[at] == 39 {
+        for i in at + 1..line.len { if line[i] == line[at] { return success(part(line, at + 1, i)) } }
+        return success("")
+    }
+    return success(trimmedEnd(part(line, at, line.len)))
+}
+
+// Copy a file to `out` line by line, with every file it includes in place.
+fn copyIn(root: string, inner: string, path: string, depth: u64, strict: bool, mut open: stringVector, mut refused: stringVector, mut missing: stringVector, mut out: stringVector) -> Result {
+    source = readFile(path)?
+    at = 0
+    while at < source.len {
+        end = at
+        while end < source.len && source[end] != '\n' { end = end + 1 }
+        next = end + 1
+        if end > at && source[end - 1] == '\r' { end = end - 1 }
+        code = codeEnd(source, at, end)
+        from = at
+        while from < code && blank(source[from]) { from = from + 1 }
+        target = included(part(source, from, code))
+        if target.ok {
+            name = normal(inner, target.value)
+            if name.ok {
+                for i in 0..depth + 1 { if open[i] == name.value { return failure("the instrument includes '" + name.value + "' in itself") } }
+                if depth >= 8 { return failure("the instrument includes files more than 8 deep at '" + name.value + "'") }
+                file = under(root, name.value)
+                if strict || host.exists(file) {
+                    if open.len > depth + 1 { open[depth + 1] = name.value } else { push(mut open, name.value) }
+                    done = copyIn(root, folderOf(name.value), file, depth + 1, strict, mut open, mut refused, mut missing, mut out)?
+                } else { push(mut missing, name.value) }
+            } else {
+                if strict { return failure(name.error) }
+                push(mut refused, target.value)
+            }
+        } else {
+            push(mut out, part(source, at, end))
+            push(mut out, "\n")
+        }
+        at = next
+    }
+    return success("")
+}
+
+// Read an instrument and the files it includes. When strict, a path that leaves
+// the folder and a file that is missing or damaged are errors. Otherwise unsafe
+// paths go to `refused` and missing files to `missing`, and the rest still plays.
+fn open(path: string, strict: bool, mut def: vector, mut names: stringVector, mut refused: stringVector, mut missing: stringVector) -> Result {
+    root = folderOf(path)
+    stack = stringVector()
+    name = part(path, root.len, path.len)
+    if name.len > 0 && name[0] == '/' { name = part(name, 1, name.len) }
+    push(mut stack, name)
+    out = stringVector()
+    done = copyIn(root, "", path, 0, strict, mut stack, mut refused, mut missing, mut out)?
+    left = parse(joinText(out, ""), mut def, mut names)
+    if left > 0 && strict { return failure(path + " plays " + text(left) + " files outside its folder") }
+    for i in 0..left { push(mut refused, "a sample") }
+    for file in names {
+        why = mix.problem(under(root, file))
+        if why.len > 0 {
+            if strict { return failure(why) }
+            push(mut missing, file)
+        }
+    }
+    return success("")
+}
+
+// The samples of an instrument that open() has read. A missing file becomes an
+// empty sample.
+fn load(path: string, names: stringVector) -> u64[] {
+    samples = vector()
+    for name in names {
+        file = under(folderOf(path), name)
+        why = mix.problem(file)
+        if why.len == 0 { collect(mut samples, file) } else {
+            none = audio.silent(48000, 0)
+            addSample(mut samples, none)
+        }
+    }
+    return bankOf(samples)
+}
+
+fn collect(mut samples: vector, file: string) {
+    clip = mix.load(file)
+    addSample(mut samples, clip)
+}

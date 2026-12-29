@@ -1,0 +1,640 @@
+// The studio mix: voice, music and effects on three buses, automatic ducking, a
+// reverb send, a master, and the clips of a film's soundtrack. Ported from
+// Bloodshot's src/audio (mix, mix_duck, mix_reverb, clip_mix, sampler) and
+// src/host/io/audio_files.blood.
+//
+// Every track is a u64[] as in the other audio packages. Times are nanoseconds
+// where a clip is placed and milliseconds in the settings of an effect.
+import audio
+import audiofx
+import host
+import loudness
+import num
+import sfx
+import wav
+
+// ---- Ducking and levels: mix_duck.blood ----
+
+// How far to turn a bed down while another track speaks. The sign of `depth`
+// does not matter.
+struct Duck {
+    depth: f64
+    lookahead: f64
+    attack: f64
+    release: f64
+    threshold: f64
+}
+
+fn duck() -> Duck {
+    return Duck(-8.0, 8.0, 6.0, 130.0, -34.0)
+}
+
+fn noDuck() -> Duck {
+    return Duck(0.0, 8.0, 6.0, 130.0, -34.0)
+}
+
+fn msOr(ms: f64, least: f64) -> f64 {
+    if ms > least && ms - ms == 0.0 { return ms }
+    return least
+}
+
+// Mean power of the side track over the span of one frame at a lower rate, so
+// that a short spike between two frames still counts. Past the end is silence.
+fn boxPower(side: u64[], probe: u64, ratio: f64) -> f64 {
+    start = f64(probe) * ratio
+    if !(start < f64(side[0])) { return 0.0 }
+    stop = start + ratio
+    last = side[0]
+    if stop < f64(side[0]) { last = u64(num.ceil(stop)) }
+    sum = 0.0
+    for i in u64(start)..last {
+        width = num.min(f64(i + 1), stop) - num.max(f64(i), start)
+        if width > 0.0 { sum = sum + framePower(side, i) * width }
+    }
+    return audio.finiteOr0(sum / ratio)
+}
+
+// Half the sum of both squares. Undefined samples count as silence.
+fn framePower(t: u64[], i: u64) -> f64 {
+    l = audio.finiteOr0(fromBits(t[8 + 2 * i]))
+    r = audio.finiteOr0(fromBits(t[9 + 2 * i]))
+    return audio.finiteOr0((l * l + r * r) * 0.5)
+}
+
+// Power of the side track at a frame of another rate.
+fn sidePower(side: u64[], probe: u64, rate: u64) -> f64 {
+    if side[1] == rate {
+        if probe >= side[0] { return 0.0 }
+        return framePower(side, probe)
+    }
+    ratio = f64(side[1]) / f64(rate)
+    if side[1] > rate { return boxPower(side, probe, ratio) }
+    place = f64(probe) * ratio
+    if !(place < f64(side[0])) { return 0.0 }
+    i = u64(place)
+    part = place - f64(i)
+    next = i + 1
+    if next >= side[0] { next = i }
+    l = audio.finiteOr0(fromBits(side[8 + 2 * i]))
+    r = audio.finiteOr0(fromBits(side[9 + 2 * i]))
+    l = l + (audio.finiteOr0(fromBits(side[8 + 2 * next])) - l) * part
+    r = r + (audio.finiteOr0(fromBits(side[9 + 2 * next])) - r) * part
+    return audio.finiteOr0((l * l + r * r) * 0.5)
+}
+
+// Turn `t` down where `side` is louder than about `threshold`. The knee is 9 dB
+// wide, from 3 dB under the threshold to 6 dB over it. `detector` is the attack
+// of the level meter in milliseconds.
+fn duckWith(mut t: u64[], side: u64[], d: Duck, detector: f64) {
+    depth = num.abs(d.depth)
+    if !(depth > 0.0) || depth - depth != 0.0 || d.threshold - d.threshold != 0.0 { return }
+    if t[0] == 0 || side[0] == 0 { return }
+    rate = f64(t[1])
+    ahead = 0
+    if d.lookahead > 0.0 {
+        // Past the end of any track, which reads as silence.
+        if !(d.lookahead * 0.001 * rate < 1.0e15) { return }
+        ahead = u64(d.lookahead * 0.001 * rate + 0.5)
+    }
+    meterUp = num.exp(-1.0 / num.max(msOr(detector, 0.0) * 0.001 * rate, 1.0))
+    meterDown = num.exp(-1.0 / num.max(0.018 * rate, 1.0))
+    down = num.exp(-1.0 / num.max(msOr(d.attack, 0.1) * 0.001 * rate, 1.0))
+    up = num.exp(-1.0 / num.max(msOr(d.release, 1.0) * 0.001 * rate, 1.0))
+    power = 0.0
+    cut = 0.0
+    for i in 0..t[0] {
+        now = sidePower(side, i + ahead, t[1])
+        c = meterDown
+        if now > power { c = meterUp }
+        power = now + c * (power - now)
+        over = loudness.level(sqrt(power)) - (d.threshold - 3.0)
+        want = 0.0
+        if over > 0.0 {
+            u = num.min(over / 9.0, 1.0)
+            want = depth * u * u * (3.0 - 2.0 * u)
+        }
+        c = up
+        if want > cut { c = down }
+        cut = want + c * (cut - want)
+        if cut > 0.0001 {
+            g = audio.gain(-cut)
+            t[8 + 2 * i] = floatBits(loudness.single(fromBits(t[8 + 2 * i]) * g))
+            t[9 + 2 * i] = floatBits(loudness.single(fromBits(t[9 + 2 * i]) * g))
+        }
+    }
+}
+
+// Duck without lookahead, for a side track that is only known as it plays.
+fn duckBy(mut t: u64[], side: u64[], d: Duck) {
+    duckWith(mut t, side, Duck(d.depth, 0.0, d.attack, d.release, d.threshold), 3.0)
+}
+
+// Duck early by `lookahead`, so the bed is already down at the first consonant.
+fn duckAhead(mut t: u64[], side: u64[], d: Duck) {
+    duckWith(mut t, side, d, 2.5)
+}
+
+// RMS in dBFS of the frames louder than -45 dBFS, -120 when there are none.
+fn activeRms(t: u64[]) -> f64 {
+    sum = 0.0
+    count = 0
+    for i in 0..t[0] {
+        p = framePower(t, i)
+        if p >= 3.16227766e-5 {
+            sum = sum + p
+            count = count + 1
+        }
+    }
+    if count == 0 || sum - sum != 0.0 { return -120.0 }
+    return loudness.level(sqrt(sum / f64(count)))
+}
+
+// Bring the active RMS to `target` dBFS, by at most 18 dB either way.
+fn levelActive(mut t: u64[], target: f64) {
+    if target - target != 0.0 { return }
+    now = activeRms(t)
+    if now <= -90.0 { return }
+    g = audio.gain(num.clamp(target - now, -18.0, 18.0))
+    for i in 8..8 + 2 * t[0] { t[i] = floatBits(loudness.single(fromBits(t[i]) * g)) }
+}
+
+// ---- The reverb send: mix_reverb.blood ----
+
+// The room behind the send. `cutHz` keeps bass out of it. Below `lowHz` the
+// decay is `lowRatio` times as long.
+struct Room {
+    decay: f64
+    predelay: f64
+    damp: f64
+    size: f64
+    early: f64
+    cutHz: f64
+    lowRatio: f64
+    lowHz: f64
+}
+
+fn room() -> Room {
+    return Room(1.8, 24.0, 0.58, 1.0, 0.22, 80.0, 1.0, 250.0)
+}
+
+// How much of each bus goes to the room, from 0 to 1, and how it comes back at
+// `db`. The tail is `tailS` seconds, or the decay and predelay when that is 0.
+// `motion` below 0 keeps the default of the room size. Without `ring` the mix
+// keeps its length.
+struct Sends {
+    voice: f64
+    music: f64
+    effects: f64
+    db: f64
+    tailS: f64
+    motion: f64
+    ring: bool
+}
+
+fn sends(voice: f64, music: f64, effects: f64) -> Sends {
+    return Sends(voice, music, effects, 0.0, 0.0, -1.0, true)
+}
+
+fn noSends() -> Sends {
+    return sends(0.0, 0.0, 0.0)
+}
+
+// Fade the last 20 ms of a tail to zero.
+fn fadeEnd(mut t: u64[], tail: u64) {
+    count = u64(0.02 * f64(t[1]) + 0.5)
+    if tail < count { count = tail }
+    if t[0] < count { count = t[0] }
+    if count <= 1 { return }
+    for k in 0..count {
+        g = 0.5 + 0.5 * num.cos(num.pi() * f64(k) / f64(count - 1))
+        at = 8 + 2 * (t[0] - count + k)
+        t[at] = floatBits(loudness.single(fromBits(t[at]) * g))
+        t[at + 1] = floatBits(loudness.single(fromBits(t[at + 1]) * g))
+    }
+}
+
+// Tail of a room in frames at 48 kHz.
+fn roomTail(r: Room, s: Sends) -> u64 {
+    if !s.ring { return 0 }
+    seconds = audio.clamp(r.decay, 0.2, 12.0) + audio.clamp(r.predelay, 0.0, 150.0) * 0.001
+    if s.tailS > 0.0 && s.tailS - s.tailS == 0.0 { seconds = s.tailS }
+    return u64(num.min(seconds, 12.0) * 48000.0 + 0.5)
+}
+
+// Only the reverberation of a 48 kHz track.
+fn wet48(t: u64[], r: Room, s: Sends) -> u64[] {
+    v = audiofx.reverb(r.decay, r.predelay, r.damp)
+    audiofx.setSize(mut v, r.size)
+    audiofx.setInputCut(mut v, r.cutHz)
+    audiofx.setEarly(mut v, r.early)
+    if num.abs(r.lowRatio - 1.0) > 1.0e-4 { audiofx.setLowDecay(mut v, r.lowRatio, r.lowHz) }
+    if s.motion >= 0.0 { audiofx.setMotion(mut v, s.motion) }
+    tail = roomTail(r, s)
+    out = audio.silent(48000, t[0] + tail)
+    for i in 0..out[0] {
+        l = 0.0
+        right = 0.0
+        if i < t[0] {
+            l = fromBits(t[8 + 2 * i])
+            right = fromBits(t[9 + 2 * i])
+        }
+        f = audiofx.reverbStep(mut v, l, right)
+        out[8 + 2 * i] = floatBits(loudness.single(f.l))
+        out[9 + 2 * i] = floatBits(loudness.single(f.r))
+    }
+    fadeEnd(mut out, tail)
+    return move out
+}
+
+// Only the reverberation of a track, at its own rate. The room runs at 48 kHz.
+fn reverberate(t: u64[], r: Room, s: Sends) -> u64[] {
+    if t[0] == 0 { return audio.silent(t[1], 0) }
+    if t[1] == 48000 { return wet48(t, r, s) }
+    up = audio.convert(t, 48000)
+    wet = wet48(up, r, s)
+    back = audio.convert(wet, t[1])
+    if s.ring { return move back }
+    return audio.cut(back, 0, t[0])
+}
+
+// Only the reverberation of a track in a recorded room, left with left and right
+// with right. With `tail` the result is longer by the response less one frame.
+fn convolved(t: u64[], response: u64[], tail: bool) -> u64[] {
+    if t[0] == 0 || response[0] == 0 { return audio.silent(t[1], t[0]) }
+    if response[1] == t[1] { return audiofx.convolveTrack(t, response, tail) }
+    same = audio.convert(response, t[1])
+    return audiofx.convolveTrack(t, same, tail)
+}
+
+// ---- Buses: mix.blood ----
+
+struct Span {
+    first: u64
+    end: u64
+}
+
+// Source frames from `inNs` up to `outNs`, none for a reversed or empty range.
+fn spanOf(source: u64[], inNs: u64, outNs: u64) -> Span {
+    if outNs <= inNs { return Span(0, 0) }
+    first = audio.nsToFrame(inNs, source[1])
+    end = audio.nsToFrame(outNs, source[1])
+    if end > source[0] { end = source[0] }
+    if end <= first { return Span(0, 0) }
+    return Span(first, end)
+}
+
+// Where a part of a recording goes, how loud, and its fades in milliseconds.
+struct Region {
+    startNs: u64
+    inNs: u64
+    outNs: u64
+    db: f64
+    fadeIn: f64
+    fadeOut: f64
+}
+
+fn region(startNs: u64, inNs: u64, outNs: u64) -> Region {
+    return Region(startNs, inNs, outNs, 0.0, 0.0, 0.0)
+}
+
+// Add part of `source` to `t` at the rate of `t`.
+fn addRegion(mut t: u64[], source: u64[], r: Region) {
+    s = spanOf(source, r.inNs, r.outNs)
+    if s.end <= s.first { return }
+    audio.mixResampled(mut t, source, r.startNs, s.first, s.end, r.db, r.fadeIn, r.fadeOut)
+}
+
+// Add a line of speech to the voice bus. The part used is levelled to an active
+// RMS of -18 dBFS before `trim` applies.
+fn addVoice(mut bus: u64[], clip: u64[], atNs: u64, inNs: u64, outNs: u64, trim: f64) {
+    s = spanOf(clip, inNs, outNs)
+    if s.end <= s.first { return }
+    line = audio.cut(clip, s.first, s.end)
+    levelActive(mut line, -18.0)
+    audio.mixResampled(mut bus, line, atNs, 0, line[0], trim, 12.0, 50.0)
+}
+
+// Add music to its bus with its dynamics untouched and 10 ms fades.
+fn addMusic(mut bus: u64[], clip: u64[], atNs: u64, inNs: u64, outNs: u64, db: f64) {
+    addRegion(mut bus, clip, Region(atNs, inNs, outNs, db, 10.0, 10.0))
+}
+
+// The master. Room tone is off at -90 dBFS and below. `reflections` puts short
+// reflections on the effects, from 0 to 1.
+struct Master {
+    lufs: f64
+    ceiling: f64
+    roomTone: f64
+    reflections: f64
+}
+
+fn cinema() -> Master {
+    return Master(-16.5, -1.6, -120.0, 0.12)
+}
+
+// Levels of the buses before ducking, active RMS in dBFS.
+struct Stems {
+    voice: f64
+    music: f64
+    effects: f64
+}
+
+fn heard(t: u64[]) -> bool {
+    for i in 8..8 + 2 * t[0] { if fromBits(t[i]) != 0.0 { return true } }
+    return false
+}
+
+fn addBus(mut t: u64[], bus: u64[], gain: f64) {
+    if bus[0] == 0 || !(gain > 1.0e-6) { return }
+    if bus[1] != t[1] {
+        audio.mixResampled(mut t, bus, 0, 0, bus[0], loudness.level(gain), 0.0, 0.0)
+        return
+    }
+    count = t[0]
+    if bus[0] < count { count = bus[0] }
+    for i in 8..8 + 2 * count {
+        t[i] = floatBits(loudness.single(fromBits(t[i]) + loudness.single(fromBits(bus[i]) * gain)))
+    }
+}
+
+fn sendLevel(x: f64) -> f64 {
+    if x - x != 0.0 { return 0.0 }
+    return num.clamp01(x)
+}
+
+fn longest(frames: u64, bus: u64[], rate: u64) -> u64 {
+    if !heard(bus) { return frames }
+    n = audio.resampled(bus[0], bus[1], rate)
+    if n > frames { return n }
+    return frames
+}
+
+// The effects bus with its reflections.
+fn placed(effects: u64[], m: Master) -> u64[] {
+    t = audio.cut(effects, 0, effects[0])
+    if m.reflections > 0.001 { sfx.earlyReflections(mut t, m.reflections) }
+    return move t
+}
+
+fn measureStems(voice: u64[], music: u64[], effects: u64[], m: Master) -> Stems {
+    wide = placed(effects, m)
+    return Stems(activeRms(voice), activeRms(music), activeRms(wide))
+}
+
+// Mix three buses into one mastered track. The buses may have different rates
+// and lengths. Effects and music duck under the voice, sends are taken after
+// that, and a recorded `response` replaces the room unless it has no frames.
+// `seed` is the state of the room tone. The result is at least `durationNs`
+// long, plus the tail of the reverb.
+//
+// Without music or sends the result has the rate and length of the effects bus.
+fn bounce(voice: u64[], music: u64[], effects: u64[], response: u64[], durationNs: u64, rate: u64, over: Duck, under: Duck, r: Room, s: Sends, m: Master, seed: u64) -> u64[] {
+    bed = placed(effects, m)
+    loud = activeRms(voice)
+    if loud > -90.0 && num.abs(over.depth) > 0.01 { duckAhead(mut bed, voice, over) }
+    v = sendLevel(s.voice)
+    mu = sendLevel(s.music)
+    e = sendLevel(s.effects)
+    sending = v > 1.0e-6 || mu > 1.0e-6 || e > 1.0e-6
+    if !heard(music) && !sending {
+        audio.mixResampled(mut bed, voice, 0, 0, voice[0], 0.0, 0.0, 0.0)
+        return finished(bed, m, seed)
+    }
+    score = audio.cut(music, 0, music[0])
+    if loud > -90.0 && num.abs(under.depth) > 0.01 { duckAhead(mut score, voice, under) }
+    frames = audio.nsToFrame(durationNs, rate)
+    size = audio.resampled(bed[0], bed[1], rate)
+    if size > frames { frames = size }
+    frames = longest(frames, score, rate)
+    frames = longest(frames, voice, rate)
+    sum = audio.silent(rate, frames)
+    addBus(mut sum, bed, 1.0)
+    addBus(mut sum, score, 1.0)
+    addBus(mut sum, voice, 1.0)
+    if !sending { return finished(sum, m, seed) }
+    send = audio.silent(rate, frames)
+    addBus(mut send, voice, v)
+    addBus(mut send, score, mu)
+    addBus(mut send, bed, e)
+    if !heard(send) { return finished(sum, m, seed) }
+    if response[0] > 0 {
+        wet = convolved(send, response, s.ring)
+        both = withReturn(sum, wet, s.db)
+        return finished(both, m, seed)
+    }
+    wet = reverberate(send, r, s)
+    both = withReturn(sum, wet, s.db)
+    return finished(both, m, seed)
+}
+
+fn withReturn(dry: u64[], wet: u64[], db: f64) -> u64[] {
+    frames = dry[0]
+    if wet[0] > frames { frames = wet[0] }
+    t = audio.silent(dry[1], frames)
+    for i in 8..8 + 2 * dry[0] { t[i] = dry[i] }
+    g = audio.gain(db)
+    for i in 8..8 + 2 * wet[0] { t[i] = floatBits(loudness.single(fromBits(t[i]) + loudness.single(fromBits(wet[i]) * g))) }
+    return move t
+}
+
+fn finished(t: u64[], m: Master, seed: u64) -> u64[] {
+    out = audio.cut(t, 0, t[0])
+    if m.roomTone > -90.0 && m.roomTone - m.roomTone == 0.0 { sfx.roomTone(mut out, m.roomTone, seed) }
+    sfx.masterClean(mut out, m.lufs, m.ceiling)
+    return move out
+}
+
+// The voice over ducked effects, without music or a reverb send.
+fn bounceTwo(voice: u64[], effects: u64[], over: Duck, m: Master, seed: u64) -> u64[] {
+    none = audio.silent(effects[1], 0)
+    ns = audio.frameToNs(effects[0], effects[1])
+    return bounce(voice, none, effects, none, ns, effects[1], over, noDuck(), room(), noSends(), m, seed)
+}
+
+// ---- Clips of a film: clip_mix.blood and audio_files.blood ----
+
+const toEnd = 0xFFFFFFFFFFFFFFFF
+
+// A recording on the timeline. It plays from `inNs` up to `outNs`, or to its end
+// with `toEnd`. Fades are raised cosines.
+struct Clip {
+    startNs: u64
+    db: f64
+    inNs: u64
+    outNs: u64
+    fadeInNs: u64
+    fadeOutNs: u64
+}
+
+fn clip(startNs: u64, db: f64) -> Clip {
+    return Clip(startNs, db, 0, toEnd, 0, 0)
+}
+
+// Gain keys are pairs of nanoseconds from the start of the clip and decibels as
+// bits. The gain between two keys is linear in decibels. An empty buffer means
+// none.
+fn putKey(mut keys: u64[], i: u64, atNs: u64, db: f64) {
+    keys[2 * i] = atNs
+    keys[2 * i + 1] = floatBits(db)
+}
+
+// Whether a clip is trimmed, faded or automated, so that it cannot be handed to
+// an encoder as a plain file.
+fn shaped(c: Clip, keys: u64[]) -> bool {
+    if c.db - c.db != 0.0 || keys.len > 0 { return true }
+    return c.inNs > 0 || c.outNs != toEnd || c.fadeInNs > 0 || c.fadeOutNs > 0
+}
+
+fn clipSpan(source: u64[], c: Clip) -> Span {
+    first = audio.nsToFrame(c.inNs, source[1])
+    if first >= source[0] { return Span(0, 0) }
+    if c.outNs == toEnd { return Span(first, source[0]) }
+    return spanOf(source, c.inNs, c.outNs)
+}
+
+// Fades in frames. Two that overlap shrink in proportion until they meet.
+fn fades(inNs: u64, outNs: u64, rate: u64, frames: u64) -> Span {
+    if frames == 0 || rate == 0 { return Span(0, 0) }
+    a = audio.nsToFrame(inNs, rate)
+    b = audio.nsToFrame(outNs, rate)
+    if a <= frames && b <= frames - a { return Span(a, b) }
+    if a == 0 { return Span(0, frames) }
+    if b == 0 { return Span(frames, 0) }
+    if frames == 1 { return Span(1, 1) }
+    first = u64(f64(frames) * (f64(a) / (f64(a) + f64(b))) + 0.5)
+    if first < 1 { first = 1 }
+    if first > frames - 1 { first = frames - 1 }
+    return Span(first, frames - first)
+}
+
+// Keys in order of time. Keys at the same time keep their order.
+fn inOrder(keys: u64[]) -> u64[] {
+    out = array(keys.len)
+    n = keys.len / 2
+    for i in 0..n {
+        at = i
+        while at > 0 && out[2 * at - 2] > keys[2 * i] {
+            out[2 * at] = out[2 * at - 2]
+            out[2 * at + 1] = out[2 * at - 1]
+            at = at - 1
+        }
+        out[2 * at] = keys[2 * i]
+        out[2 * at + 1] = keys[2 * i + 1]
+    }
+    return move out
+}
+
+// The last of the ordered keys at or before `ns`, starting from key `from`.
+fn lastKey(keys: u64[], from: u64, ns: f64) -> u64 {
+    k = from
+    while 2 * k + 2 < keys.len && f64(keys[2 * k + 2]) <= ns { k = k + 1 }
+    return k
+}
+
+// Decibels of ordered keys at `ns`, where k is lastKey() for that time.
+fn keyGain(keys: u64[], k: u64, ns: f64) -> f64 {
+    start = f64(keys[2 * k])
+    here = fromBits(keys[2 * k + 1])
+    if ns < start || 2 * k + 2 >= keys.len { return here }
+    u = num.clamp01((ns - start) / f64(keys[2 * k + 2] - keys[2 * k]))
+    return here + (fromBits(keys[2 * k + 3]) - here) * u
+}
+
+fn totalGain(db: f64) -> f64 {
+    if db - db != 0.0 || db <= -120.0 { return 0.0 }
+    return audio.gain(num.min(db, 400.0))
+}
+
+// Add a clip to a track that starts at frame `window` of the film. Each frame
+// depends only on its distance from the start of the clip, so an excerpt equals
+// the same part of the whole. An undefined gain silences the clip.
+fn addClip(mut t: u64[], source: u64[], c: Clip, keys: u64[], window: u64) {
+    rate = t[1]
+    if t[0] == 0 || rate == 0 || c.db - c.db != 0.0 { return }
+    s = clipSpan(source, c)
+    if s.end <= s.first { return }
+    frames = audio.resampled(s.end - s.first, source[1], rate)
+    start = audio.nsToFrame(c.startNs, rate)
+    if frames == 0 || start >= window + t[0] { return }
+    first = 0
+    if window > start { first = window - start }
+    if first >= frames { return }
+    last = window + t[0] - start
+    if last > frames { last = frames }
+    for i in 0..keys.len / 2 {
+        db = fromBits(keys[2 * i + 1])
+        if db - db != 0.0 { return }
+    }
+    ordered = inOrder(keys)
+    level = totalGain(c.db)
+    if keys.len == 0 && !(level > 0.0) { return }
+    fade = fades(c.fadeInNs, c.fadeOutNs, rate, frames)
+    bank = audio.bank(source[1], rate)
+    k = 0
+    for i in first..last {
+        g = level
+        if keys.len > 0 {
+            ns = f64(i) * 1.0e9 / f64(rate)
+            k = lastKey(ordered, k, ns)
+            g = totalGain(c.db + keyGain(ordered, k, ns))
+        }
+        if i < fade.first { g = g * audio.edge(i, fade.first) }
+        if frames - 1 - i < fade.end { g = g * audio.edge(frames - 1 - i, fade.end) }
+        if g > 0.0 {
+            f = audio.bankFrame(bank, source, s.first, s.end, i)
+            audio.mixIn(mut t, start + i - window, f.l * g, f.r * g)
+        }
+    }
+}
+
+// The frame after the end of a clip on a timeline at `rate`, 0 for a clip that
+// plays nothing.
+fn clipEnd(source: u64[], c: Clip, rate: u64) -> u64 {
+    s = clipSpan(source, c)
+    if s.end <= s.first { return 0 }
+    return audio.nsToFrame(c.startNs, rate) + audio.resampled(s.end - s.first, source[1], rate)
+}
+
+// A WAV file as a track, or the reason it cannot be read as text in `why`.
+fn problem(path: string) -> string {
+    if !host.exists(path) { return "cannot read " + path }
+    data = host.read(path)
+    found = wav.inspect(data)
+    if !found.ok { return path + ": " + found.error }
+    w = found.value
+    if w.channels > 2 { return path + ": expected one or two channels" }
+    return ""
+}
+
+// Read a WAV file. A missing or damaged file stops the program. Ask problem()
+// first to handle it.
+fn load(path: string) -> u64[] {
+    why = problem(path)
+    if why.len > 0 { fail(why) }
+    data = host.read(path)
+    return wav.decode(data)
+}
+
+// Bloodshot's six recorded sounds. `folder` holds NAME.wav for each.
+enum Sound { Thock, Click, Shutter, Swoosh, Confirm, Send }
+
+fn soundName(which: Sound) -> string {
+    match which {
+        Thock { return "thock" }
+        Click { return "click" }
+        Shutter { return "shutter" }
+        Swoosh { return "swoosh" }
+        Confirm { return "confirm" }
+        Send { return "send" }
+    }
+}
+
+fn sound(folder: string, which: Sound) -> u64[] {
+    return load(folder + "/" + soundName(which) + ".wav")
+}
+
+// A cinema impact with the recorded thock as its body and the click as its edge.
+fn impact(mut t: u64[], thock: u64[], click: u64[], hitS: f64, pitch: f64, db: f64) {
+    if hitS - hitS != 0.0 || pitch - pitch != 0.0 || db - db != 0.0 { return }
+    sfx.cinemaImpactWith(mut t, thock, click, hitS, pitch, db)
+}

@@ -199,6 +199,128 @@ def compare(name, want):
     return got
 
 
+
+# ---- Families ported later ----
+
+def later():
+    def cue(seconds):
+        return blank(int(seconds * 48000 + 0.5))
+
+    def both(out, i, value, sides):
+        out[0][i] += value * sides[0]
+        out[1][i] += value * sides[1]
+
+    out, noise, phase = cue(0.4), Noise(), 0.0
+    for i in range(16800):
+        u, t = i / 16800, i / 48000
+        phase += tau * 880 * (0.8 + 0.2 * exp(-9 * u)) / 48000
+        s = sin(phase) * min(t / 0.0012, 1) * exp(-6.8 * u) * (1 - u)
+        if i < 86.4:
+            s += noise.next() * sin(pi * i / 86.4) ** 2 * 0.4
+        both(out, 480 + i, s * 0.45, pan(0.5))
+    compare("tap", out)
+
+    out, noise, low, band = cue(0.6), Noise(), 0.0, 0.0
+    for i in range(24000):
+        u = i / 24000
+        f = 2 * sin(pi * min(400 * 10 ** u, 0.22 * 48000) / 48000)
+        band += f * (noise.next() - low - 0.4 * band)
+        low += f * band
+        both(out, 480 + i, band * sin(pi * u) ** 1.5 * 0.35, pan(-0.6 + 1.2 * u))
+    compare("sweep", out)
+
+    out, phase = cue(0.6), 0.0
+    for i in range(24000):
+        u = i / 24000
+        phase += tau * 220 * 4 ** (u * u * (3 - 2 * u)) / 48000
+        both(out, 480 + i, (sin(phase) + 0.18 * sin(2 * phase)) * sin(pi * u) ** 2 * 0.35, pan(-0.4 + 0.8 * u))
+    compare("glide", out)
+
+    out, phase = cue(0.6), 0.0
+    for i in range(19200):
+        u, t = i / 19200, i / 48000
+        phase += tau * (42 + 118 * exp(-8 * u)) / 48000
+        both(out, 480 + i, sin(phase) * min(t / 0.0025, 1) * exp(-5.8 * u) * (1 - u) * 0.5 * 0.70710678, (1, 1))
+    compare("sub", out)
+
+    out, noise, low, band = cue(0.2), Noise(), 0.0, 0.0
+    f = 2 * sin(pi * 1800 / 48000)
+    for i in range(5760):
+        u = i / 5760
+        band += f * (noise.next() - low - 0.45 * band)
+        low += f * band
+        both(out, 480 + i, band * min(u / 0.15, 1) * (1 - u) ** 2 * 0.6, pan(0.2))
+    compare("brush", out)
+
+    out, noise, slip = cue(0.4), Noise(), 0.0
+    bands = [Moving() for _ in range(4)]
+    for i in range(14400):
+        u = i / 14400
+        if i % 16 == 0:
+            hz = 800 * 3.5 ** (u * u * (3 - 2 * u))
+            for k, b in enumerate(bands):
+                b.tune(48000, hz * 2.35 if k & 1 else hz, 1.5 if k & 1 else 2.2)
+        nl = noise.next()
+        nr = 0.65 * nl + 0.76 * noise.next()
+        slip += tau * 55 / 48000 * (noise.next() - slip)
+        env = ramp(u / 0.08) * ramp((1 - u) / 0.16) * (0.78 + 0.42 * clamp(slip * 3.2, -0.5, 0.75)) * 0.4
+        left, right = pan(-0.4 + 0.8 * u)
+        out[0][480 + i] = (bands[0].step(nl) + 0.42 * bands[1].step(nl)) * env * left
+        out[1][480 + i] = (bands[2].step(nr) + 0.42 * bands[3].step(nr)) * env * right
+    compare("friction", out)
+
+    out, noise = cue(0.3), Noise()
+    for k in range(5):
+        u, jitter = k / 4, noise.next() * 18
+        at = 480 + int(160 * u ** 1.7 * 48 + 0.5)
+        where = 0.14 if k & 1 else 0.06
+        if k == 4:
+            strike(out, at, WOOD, 338, 58, 0.78, where, 0.45 * 1.15, noise)
+        else:
+            strike(out, at, WOOD, 445 - 52 * u + jitter, 28 + 10 * u, 0.62 + 0.14 * (1 - u), where,
+                   0.45 * (0.64 + 0.24 * u), noise)
+    compare("clack", out)
+
+    wave_at = lambda hz, t: sin(tau * hz * t)
+
+    def bronze(t):
+        body = 0.51 * wave_at(97.6, t) + 0.28 * wave_at(142.8, t) + 0.15 * wave_at(207.3, t)
+        air = (0.095 * wave_at(293.8, t) + 0.052 * wave_at(438.6, t) + 0.024 * wave_at(713, t)
+               + 0.013 * wave_at(1058, t))
+        ring = ramp(t / 0.083) * exp(-0.73 * t) * ramp((5.5 - t) / 1.05)
+        mid = body + air * exp(-1.27 * t)
+        return ring * (mid + 0.2 * wave_at(145.1, t)), ring * (mid + 0.2 * wave_at(144.3, t))
+
+    out = cue(2)
+    for i in range(96000):
+        l, r = bronze(i / 48000)
+        out[0][i], out[1][i] = 0.8 * l, 0.8 * r
+    compare("gong", out)
+
+    out, bow = cue(2), 0.0
+    for i in range(96000):
+        t = i / 48000
+        dt = t - 0.35
+        open_, tail = ramp(t / 0.35), ramp((1.82 - t) / 0.8)
+        rise = open_ * ramp((0.58 - dt) / 0.77)
+        g = 0.8 * tail * ramp(t / 0.8) * (0.73 + 0.25 * open_ - 0.32 * ramp(dt / 0.85))
+        root = (0.52 * wave_at(32.7, t) + 0.51 * wave_at(65.4, t) + 0.28 * wave_at(49, t)
+                + 0.115 * rise * wave_at(69.296, t))
+        upper = 0.31 * wave_at(130.8, t) + 0.15 * wave_at(196.2, t) + 0.08 * wave_at(261.6, t) + 0.042 * wave_at(327, t)
+        bow += (1 - exp(-tau * (115 + 245 * rise) / 48000)) * (upper - bow)
+        bass = g * (root + bow * (0.88 + 0.12 * wave_at(0.19, t)))
+        width = g * 0.062 * (wave_at(130.53, t) - wave_at(131.07, t))
+        l = r = drop = 0.0
+        if dt > 0:
+            l, r = bronze(dt)
+            drop = 0.6 * ramp(dt / 0.078) * exp(-1.41 * dt) * tail * wave_at(32.7, t + 0.033 * (1 - exp(-9 * dt)))
+        out[0][i] = bass + width + 0.5 * tail * l + drop
+        out[1][i] = bass - width + 0.5 * tail * r + drop
+    compare("swell", out)
+
+
+later()
+
 out = blank(72000)
 riser(out, 72000, 72000, -12)
 compare("riser", out)

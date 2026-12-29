@@ -1,5 +1,6 @@
-// 16-bit stereo WAV files, ported from encode_wav_i16 in Blood's
-// pkg/audio/core/buffer.blood.
+// WAV files as bytes, ported from Blood's
+// pkg/audio/core/buffer.blood. The first part writes a track as 16-bit steps.
+import loudness
 import num
 
 fn put(mut out: u8[], at: u64, value: u64, size: u64) {
@@ -50,4 +51,308 @@ fn encode16(t: u64[]) -> u8[] {
         out[45 + 2 * i] = (level >> 8) & 0xFF
     }
     return move out
+}
+
+// Every other encoder and the decoder, from the same upstream file. A signal is
+// a u64[] of doubles for one channel without a header.
+
+const seed24 = 0x24B177DF5004D5A1
+const seed16 = 0xD17E5F3A9C124B8D
+
+fn dithered(seed: u64, i: u64) -> f64 {
+    state = seed + 2 * i * 0x9E3779B97F4A7C15
+    a = num.hash(state) >> 40
+    b = num.hash(state + 0x9E3779B97F4A7C15) >> 40
+    return (f64(a) - f64(b)) / 16777216.0
+}
+
+// Why a header cannot describe such a file, or "" when it can.
+fn refusal(rate: u64, channels: u64, frames: u64, bits: u64) -> string {
+    if rate == 0 || channels == 0 || bits == 0 || (bits & 7) != 0 { return "invalid WAV header parameters" }
+    block = channels * (bits / 8)
+    if block > 65535 { return "the WAV frame exceeds the header limit" }
+    if frames > (0xFFFFFFFF - 37) / block { return "the payload does not fit a WAV file" }
+    if rate > 0xFFFFFFFF / block { return "the WAV byte rate exceeds the header limit" }
+    return ""
+}
+
+// A canonical 44-byte header with room for the samples and the pad byte that
+// RIFF wants after an odd number of them. Format 1 is integer, 3 is float.
+fn header(rate: u64, channels: u64, frames: u64, bits: u64, format: u64) -> u8[] {
+    hz = rate
+    if hz == 0 { hz = 48000 }
+    why = refusal(hz, channels, frames, bits)
+    if why != "" { fail(why) }
+    block = channels * (bits / 8)
+    size = frames * block
+    padded = size + (size & 1)
+    out = heap(44 + padded)
+    tag(mut out, 0, "RIFF")
+    put(mut out, 4, 36 + padded, 4)
+    tag(mut out, 8, "WAVE")
+    tag(mut out, 12, "fmt ")
+    put(mut out, 16, 16, 4)
+    put(mut out, 20, format, 2)
+    put(mut out, 22, channels, 2)
+    put(mut out, 24, hz, 4)
+    put(mut out, 28, hz * block, 4)
+    put(mut out, 32, block, 2)
+    put(mut out, 34, bits, 2)
+    tag(mut out, 36, "data")
+    put(mut out, 40, size, 4)
+    return move out
+}
+
+// Write `count` samples from word `from` of x as dithered 16 or 24-bit steps.
+fn putSteps(mut out: u8[], x: u64[], from: u64, count: u64, bits: u64) {
+    seed = seed16
+    limit = 0.99996
+    top = 32767.0
+    if bits == 24 {
+        seed = seed24
+        limit = 0.9999998
+        top = 8388607.0
+    }
+    size = bits / 8
+    for i in 0..count {
+        v = fromBits(x[from + i])
+        if v - v != 0.0 { fail("the track holds a sample that is not finite") }
+        q = num.floor(num.clamp(v, 0.0 - limit, limit) * top + dithered(seed, i) + 0.5)
+        level = u64(i64(num.clamp(q, 0.0 - top, top)))
+        at = 44 + size * i
+        out[at] = level & 0xFF
+        out[at + 1] = (level >> 8) & 0xFF
+        if size == 3 { out[at + 2] = (level >> 16) & 0xFF }
+    }
+}
+
+// The bits of the f32 nearest to x.
+fn floatWord(x: f64) -> u64 {
+    bits = floatBits(x)
+    sign = (bits >> 32) & 0x80000000
+    a = num.abs(x)
+    if a < 1.1754943508222875e-38 {
+        // Below the normal range f32 counts in steps of 2^-149.
+        steps = a * 7.136238463529799e44
+        whole = num.floor(steps)
+        rest = steps - whole
+        n = u64(whole)
+        if rest > 0.5 || (rest == 0.5 && (n & 1) == 1) { n = n + 1 }
+        return sign | n
+    }
+    m = bits & 0x7FFFFFFFFFFFFFFF
+    n = (m >> 29) - (896 << 23)
+    rest = m & 0x1FFFFFFF
+    if rest > 0x10000000 || (rest == 0x10000000 && (n & 1) == 1) { n = n + 1 }
+    return sign | n
+}
+
+fn wordFloat(word: u64) -> f64 {
+    sign = (word & 0x80000000) << 32
+    e = (word >> 23) & 0xFF
+    m = word & 0x7FFFFF
+    if e == 0 {
+        small = f64(m) * 1.401298464324817e-45
+        return fromBits(sign | floatBits(small))
+    }
+    if e == 255 { return fromBits(sign | 0x7FF0000000000000 | (m << 29)) }
+    return fromBits(sign | ((e + 896) << 52) | (m << 29))
+}
+
+fn putFloats(mut out: u8[], x: u64[], from: u64, count: u64) {
+    for i in 0..count {
+        v = fromBits(x[from + i])
+        if v - v != 0.0 { fail("the track holds a sample that is not finite") }
+        put(mut out, 44 + 4 * i, floatWord(v), 4)
+    }
+}
+
+// A track as 24-bit samples with triangular dither.
+fn encode24(t: u64[]) -> u8[] {
+    out = header(t[1], 2, t[0], 24, 1)
+    putSteps(mut out, t, 8, 2 * t[0], 24)
+    return move out
+}
+
+// A track as 32-bit floats. Values beyond full scale keep their size.
+fn encodeFloat(t: u64[]) -> u8[] {
+    out = header(t[1], 2, t[0], 32, 3)
+    putFloats(mut out, t, 8, 2 * t[0])
+    return move out
+}
+
+fn encodeMono16(x: u64[], rate: u64) -> u8[] {
+    out = header(rate, 1, x.len, 16, 1)
+    putSteps(mut out, x, 0, x.len, 16)
+    return move out
+}
+
+fn encodeMono24(x: u64[], rate: u64) -> u8[] {
+    out = header(rate, 1, x.len, 24, 1)
+    putSteps(mut out, x, 0, x.len, 24)
+    return move out
+}
+
+fn encodeMonoFloat(x: u64[], rate: u64) -> u8[] {
+    out = header(rate, 1, x.len, 32, 3)
+    putFloats(mut out, x, 0, x.len)
+    return move out
+}
+
+// Interleaved 16-bit steps copied without conversion, clipping or dither. Only
+// the low 16 bits of each word count.
+fn encodePcm16(steps: u64[], rate: u64, channels: u64) -> u8[] {
+    if channels == 0 { fail("invalid WAV header parameters") }
+    if steps.len % channels != 0 { fail("the sample count is not a multiple of the channel count") }
+    out = header(rate, channels, steps.len / channels, 16, 1)
+    for i in 0..steps.len {
+        out[44 + 2 * i] = steps[i] & 0xFF
+        out[45 + 2 * i] = (steps[i] >> 8) & 0xFF
+    }
+    return move out
+}
+
+// What a file holds. Format 1 is integer and 3 is float, `at` is the offset of
+// the first sample.
+struct Wave {
+    format: u64
+    channels: u64
+    rate: u64
+    bits: u64
+    at: u64
+    frames: u64
+}
+
+fn little(data: u8[], at: u64, size: u64) -> u64 {
+    value = 0
+    for i in 0..size { value = value | (data[at + i] << (8 * i)) }
+    return value
+}
+
+fn tagged(data: u8[], at: u64, name: string) -> bool {
+    if at + 4 > data.len { return false }
+    for i in 0..4 { if data[at + i] != name[i] { return false } }
+    return true
+}
+
+// The end of the GUID that marks an extensible file as integer or float:
+// 00 00 00 00 10 00 80 00 00 AA 00 38 9B 71.
+fn knownGuid(data: u8[], at: u64) -> bool {
+    if at + 14 > data.len { return false }
+    return little(data, at, 8) == 0x0080001000000000 && little(data, at + 8, 6) == 0x719B3800AA00
+}
+
+// Read and validate a whole file. A file that passes can be decoded without an
+// error, except that decode() wants one or two channels.
+fn inspect(data: u8[]) -> Result<Wave> {
+    if data.len < 44 || !tagged(data, 0, "RIFF") || !tagged(data, 8, "WAVE") { return failure("invalid RIFF/WAVE header") }
+    end = 8 + little(data, 4, 4)
+    if end < 44 || end > data.len { return failure("invalid RIFF/WAVE size") }
+    w = Wave(0, 0, 0, 0, 0, 0)
+    size = 0
+    described = false
+    found = false
+    at = 12
+    while at < end {
+        if end - at < 8 { return failure("truncated WAV chunk header") }
+        length = little(data, at + 4, 4)
+        body = at + 8
+        rest = end - body
+        if tagged(data, at, "fmt ") {
+            if length < 16 || length > rest { return failure("truncated WAV fmt chunk") }
+            w.format = little(data, body, 2)
+            w.channels = little(data, body + 2, 2)
+            w.rate = little(data, body + 4, 4)
+            w.bits = little(data, body + 14, 2)
+            if w.format == 0xFFFE {
+                if length < 40 { return failure("truncated WAV extensible fmt chunk") }
+                if !knownGuid(data, body + 26) { return failure("unsupported WAV extensible subformat") }
+                w.format = little(data, body + 24, 2)
+            }
+            described = true
+        } else if tagged(data, at, "data") {
+            if length > rest { return failure("truncated WAV data chunk") }
+            w.at = body
+            size = length
+            found = true
+        }
+        step = length + (length & 1)
+        if step > rest { return failure("truncated WAV chunk") }
+        at = body + step
+    }
+    if !described || !found { return failure("WAV missing fmt or data chunk") }
+    if w.rate == 0 || w.channels == 0 { return failure("WAV requires channels and a sample rate") }
+    whole = w.format == 1 && (w.bits == 8 || w.bits == 16 || w.bits == 24 || w.bits == 32)
+    if !whole && !(w.format == 3 && w.bits == 32) {
+        return failure("unsupported WAV format (need 8/16/24/32-bit PCM or 32-bit float)")
+    }
+    block = w.channels * (w.bits / 8)
+    if size % block != 0 { return failure("incomplete WAV frame") }
+    w.frames = size / block
+    if w.format == 3 {
+        for i in 0..w.frames * w.channels {
+            if (little(data, w.at + 4 * i, 4) & 0x7F800000) == 0x7F800000 { return failure("non-finite WAV sample") }
+        }
+    }
+    return success(w)
+}
+
+// The sample at a byte offset on the scale where full range is 1.
+fn sampleAt(data: u8[], at: u64, format: u64, bits: u64) -> f64 {
+    if bits == 16 {
+        raw = data[at] | (data[at + 1] << 8)
+        return f64(i64(raw ^ 0x8000) - i64(0x8000)) / 32768.0
+    }
+    if bits == 24 {
+        raw = data[at] | (data[at + 1] << 8) | (data[at + 2] << 16)
+        return f64(i64(raw ^ 0x800000) - i64(0x800000)) / 8388608.0
+    }
+    if bits == 8 { return (f64(data[at]) - 128.0) / 128.0 }
+    word = little(data, at, 4)
+    if format == 3 { return wordFloat(word) }
+    return loudness.single(f64(i64(word ^ 0x80000000) - i64(0x80000000)) / 2147483648.0)
+}
+
+// A mono or stereo file as a track at its own rate. Mono fills both channels. A
+// file that inspect() refuses stops the program.
+fn decode(data: u8[]) -> u64[] {
+    r = inspect(data)
+    if !r.ok { fail(r.error) }
+    w = r.value
+    if w.channels > 2 { fail("WAV requires mono or stereo") }
+    t = array(8 + 2 * w.frames)
+    t[0] = w.frames
+    t[1] = w.rate
+    size = w.bits / 8
+    if w.channels == 2 {
+        for i in 0..2 * w.frames { t[8 + i] = floatBits(sampleAt(data, w.at + size * i, w.format, w.bits)) }
+    } else {
+        for i in 0..w.frames {
+            v = floatBits(sampleAt(data, w.at + size * i, w.format, w.bits))
+            t[8 + 2 * i] = v
+            t[9 + 2 * i] = v
+        }
+    }
+    return move t
+}
+
+// Any number of channels averaged into one signal at the file's own rate, which
+// inspect() reports.
+fn decodeMono(data: u8[]) -> u64[] {
+    r = inspect(data)
+    if !r.ok { fail(r.error) }
+    w = r.value
+    x = array(w.frames)
+    size = w.bits / 8
+    for i in 0..w.frames {
+        if w.channels == 1 {
+            // Copied as it is, so minus zero keeps its sign.
+            x[i] = floatBits(sampleAt(data, w.at + size * i, w.format, w.bits))
+        } else {
+            sum = 0.0
+            for c in 0..w.channels { sum = sum + sampleAt(data, w.at + size * (i * w.channels + c), w.format, w.bits) }
+            x[i] = floatBits(loudness.single(sum / f64(w.channels)))
+        }
+    }
+    return move x
 }

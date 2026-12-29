@@ -1,0 +1,683 @@
+// What a film can read from a soundtrack: spectra, levels, beats, pitch and the
+// partials of a note. Ported from Bloodshot's src/audio: audio_analysis,
+// audio_analysis_levels, audio_analysis_beats and partial_tracker.
+//
+// A track is a u64[] as in the other audio packages and a signal is a u64[] of
+// doubles without a header. Every answer depends only on the sound and the time
+// asked for, so a film can jump to any frame.
+import audio
+import num
+
+// Undefined samples read as silence and loud ones stop at full scale.
+fn pcm(bits: u64) -> f64 {
+    x = fromBits(bits)
+    if x - x != 0.0 { return 0.0 }
+    return num.clamp(x, -1.0, 1.0)
+}
+
+// ---- Spectra: audio_analysis.blood ----
+
+// The transform size for at least `n` points: a power of two from 64 to 32768.
+fn points(n: u64) -> u64 {
+    p = 64
+    while p < n && p < 32768 { p = p * 2 }
+    return p
+}
+
+// Width of one bin in hertz.
+fn binHz(t: u64[], n: u64) -> f64 {
+    return f64(t[1]) / f64(n)
+}
+
+// Mean-square energy in each bin around frame `centre`, both channels averaged.
+// `plan` and `window` come from audio.plan(n) and audio.hann(n). With `changes`
+// the transform sees the steps between samples, as the beat finder wants.
+fn spectrum(t: u64[], centre: u64, changes: bool, plan: u64[], window: u64[]) -> u64[] {
+    n = plan[0]
+    half = n / 2
+    re = array(n)
+    im = array(n)
+    first = 0
+    start = 0
+    if centre < half { first = half - centre } else { start = centre - half }
+    if start < t[0] {
+        last = first + t[0] - start
+        if last > n { last = n }
+        beforeL = 0.0
+        beforeR = 0.0
+        if changes {
+            k = start
+            if k > 0 { k = k - 1 }
+            beforeL = pcm(t[8 + 2 * k])
+            beforeR = pcm(t[9 + 2 * k])
+        }
+        for i in first..last {
+            at = 8 + 2 * (start + i - first)
+            l = pcm(t[at])
+            r = pcm(t[at + 1])
+            w = fromBits(window[i])
+            re[i] = floatBits((l - beforeL) * w)
+            im[i] = floatBits((r - beforeR) * w)
+            if changes {
+                beforeL = l
+                beforeR = r
+            }
+        }
+    }
+    // Left and right travel as one complex signal. The mirrored bins cancel
+    // their cross terms, so the sum of both powers holds in any phase.
+    audio.forward(plan, mut re, mut im)
+    out = array(half + 1)
+    scale = 1.0 / (0.75 * f64(n) * f64(n))
+    for k in 0..half + 1 {
+        energy = fromBits(re[k]) * fromBits(re[k]) + fromBits(im[k]) * fromBits(im[k])
+        if k > 0 && k < half {
+            j = n - k
+            energy = energy + fromBits(re[j]) * fromBits(re[j]) + fromBits(im[j]) * fromBits(im[j])
+        }
+        out[k] = floatBits(energy * scale)
+    }
+    return move out
+}
+
+// The same around a time, for a picture of the sound.
+fn spectrumAt(t: u64[], ns: u64, plan: u64[], window: u64[]) -> u64[] {
+    return spectrum(t, audio.nsToFrame(ns, t[1]), false, plan, window)
+}
+
+// Energy between bin positions `low` and `high`. A bin k covers k - 0.5 to
+// k + 0.5 and shares its energy by overlap. The last bin covers half as much.
+fn between(power: u64[], low: f64, high: f64) -> f64 {
+    half = power.len - 1
+    k = u64(low + 0.5)
+    if k == 0 { k = 1 }
+    sum = 0.0
+    while k <= half && f64(k) - 0.5 < high {
+        left = f64(k) - 0.5
+        right = left + 1.0
+        weight = 1.0
+        if k == half {
+            right = left + 0.5
+            weight = 2.0
+        }
+        part = num.min(high, right) - num.max(low, left)
+        if part > 0.0 { sum = sum + fromBits(power[k]) * part * weight }
+        k = k + 1
+    }
+    return sum
+}
+
+// Split a spectrum into `count` bands of equal ratio from `lowHz` to `highHz`,
+// at most half the sample rate. An empty or undefined range is silent.
+fn logBands(power: u64[], binHz: f64, lowHz: f64, highHz: f64, count: u64) -> u64[] {
+    out = array(count)
+    if count == 0 || power.len < 2 || !(binHz > 0.0) || binHz - binHz != 0.0 || highHz - highHz != 0.0 { return move out }
+    high = num.min(highHz, f64(power.len - 1) * binHz)
+    if !(lowHz > 0.0 && high > lowHz) { return move out }
+    ratio = num.pow(high / lowHz, 1.0 / f64(count))
+    edge = lowHz / binHz
+    for i in 0..count {
+        end = edge * ratio
+        if i + 1 == count { end = high / binHz }
+        out[i] = floatBits(between(power, edge, end))
+        edge = end
+    }
+    return move out
+}
+
+// ---- Level followers: audio_analysis_levels.blood ----
+
+// RMS over both channels and the larger sample peak, from 0 to 1.
+struct Loud {
+    rms: f64
+    peak: f64
+}
+
+const stride = 128
+
+// Share of an old value that remains after one frame.
+fn pole(ms: f64, rate: u64) -> f64 {
+    if !(ms > 0.0) || ms - ms != 0.0 { return 0.0 }
+    return num.exp(-1000.0 / (ms * f64(rate)))
+}
+
+// Run the followers over frames `first` up to `end`.
+fn feed(t: u64[], first: u64, end: u64, attack: f64, release: f64, power: f64, peak: f64) -> Loud {
+    p = power
+    k = peak
+    for i in first..end {
+        l = pcm(t[8 + 2 * i])
+        r = pcm(t[9 + 2 * i])
+        now = 0.5 * (l * l + r * r)
+        top = num.max(num.abs(l), num.abs(r))
+        c = release
+        if now > p { c = attack }
+        p = now + c * (p - now)
+        c = release
+        if top > k { c = attack }
+        k = top + c * (k - top)
+    }
+    return Loud(p, k)
+}
+
+// An index for level(). Words: 0 frames, 1 rate, 2 and 3 the coefficients, then
+// power and peak after every 128 frames. Times are milliseconds, 0 for no delay.
+fn envelope(t: u64[], attackMs: f64, releaseMs: f64) -> u64[] {
+    blocks = t[0] / stride
+    e = array(4 + 2 * (blocks + 1))
+    e[0] = t[0]
+    e[1] = t[1]
+    attack = pole(attackMs, t[1])
+    release = pole(releaseMs, t[1])
+    e[2] = floatBits(attack)
+    e[3] = floatBits(release)
+    state = Loud(0.0, 0.0)
+    for b in 0..blocks {
+        state = feed(t, b * stride, (b + 1) * stride, attack, release, state.rms, state.peak)
+        e[6 + 2 * b] = floatBits(state.rms)
+        e[7 + 2 * b] = floatBits(state.peak)
+    }
+    return move e
+}
+
+// The level at a time, the same for any order of questions. `e` must come from
+// envelope() with this track. After the end the level falls as in silence.
+fn level(e: u64[], t: u64[], ns: u64) -> Loud {
+    if e[0] == 0 || e[0] != t[0] || e[1] != t[1] { return Loud(0.0, 0.0) }
+    count = audio.nsToFrame(ns, t[1]) + 1
+    end = count
+    if end > t[0] { end = t[0] }
+    b = end / stride
+    if 5 + 2 * b >= e.len { return Loud(0.0, 0.0) }
+    s = feed(t, b * stride, end, fromBits(e[2]), fromBits(e[3]), fromBits(e[4 + 2 * b]), fromBits(e[5 + 2 * b]))
+    fall = 1.0
+    if count > end { fall = num.pow(fromBits(e[3]), f64(count - end)) }
+    return Loud(sqrt(s.rms * fall), s.peak * fall)
+}
+
+// ---- Levels for each picture: convert_audio_to_keyframes ----
+
+// ceil(index * step / divisor) without leaving 64 bits.
+fn ceilRatio(index: u64, step: u64, divisor: u64) -> u64 {
+    rest = index % divisor * step
+    whole = index / divisor * step + rest / divisor
+    if rest % divisor > 0 { return whole + 1 }
+    return whole
+}
+
+// The start of a picture in nanoseconds, rounded down.
+fn pictureNs(frame: u64, fps: u64, over: u64) -> u64 {
+    g = audio.gcd(fps, over)
+    n = fps / g
+    d = over / g * audio.second
+    return frame / n * d + frame % n * d / n
+}
+
+// RMS of the left, the right and both channels in percent of full scale during
+// every picture at fps / over pictures a second (24000 / 1001). Four words for
+// each picture: its start in nanoseconds and the three levels. A rate outside 1
+// to 240, or above the sample rate, gives none.
+fn pictureLevels(t: u64[], fps: u64, over: u64) -> u64[] {
+    if over == 0 || fps < over || fps > 240 * over || fps > t[1] * over { return array(0) }
+    g = audio.gcd(fps, over)
+    n = fps / g
+    step = t[1] * (over / g)
+    frames = ceilRatio(t[0], n, step)
+    out = array(4 * frames)
+    for f in 0..frames {
+        first = ceilRatio(f, step, n)
+        end = ceilRatio(f + 1, step, n)
+        if end > t[0] { end = t[0] }
+        l = 0.0
+        r = 0.0
+        for i in first..end {
+            a = pcm(t[8 + 2 * i])
+            b = pcm(t[9 + 2 * i])
+            l = l + a * a
+            r = r + b * b
+        }
+        out[4 * f] = pictureNs(f, fps, over)
+        if end > first {
+            scale = 10000.0 / f64(end - first)
+            out[4 * f + 1] = floatBits(sqrt(l * scale))
+            out[4 * f + 2] = floatBits(sqrt(r * scale))
+            out[4 * f + 3] = floatBits(sqrt(0.5 * (l + r) * scale))
+        }
+    }
+    return move out
+}
+
+// ---- Beats: audio_analysis_beats.blood ----
+
+// How much the magnitudes rise from `previous`, which takes the new ones. The
+// tail of a note cut off by the end of the track does not count.
+fn flux(t: u64[], centre: u64, mut previous: u64[], plan: u64[], window: u64[]) -> f64 {
+    power = spectrum(t, centre, true, plan, window)
+    rise = 0.0
+    change = 0.0
+    for k in 1..power.len {
+        m = sqrt(fromBits(power[k]))
+        old = fromBits(previous[k])
+        if m > old { rise = rise + m - old }
+        change = change + (m - old) * (m + old)
+        previous[k] = floatBits(m)
+    }
+    if centre + plan[0] / 2 > t[0] && change <= 0.0 { return 0.0 }
+    return rise
+}
+
+// The steepest step between samples near a hop, the first of equal ones.
+fn attackFrame(t: u64[], centre: u64, hop: u64) -> u64 {
+    first = 0
+    if centre > hop { first = centre - hop }
+    end = centre + 2 * hop + 1
+    if end > t[0] { end = t[0] }
+    best = 0.0
+    found = first
+    for i in first..end {
+        l = pcm(t[8 + 2 * i])
+        r = pcm(t[9 + 2 * i])
+        if i > 0 {
+            l = l - pcm(t[6 + 2 * i])
+            r = r - pcm(t[7 + 2 * i])
+        }
+        step = num.max(num.abs(l), num.abs(r))
+        if step > best {
+            best = step
+            found = i
+        }
+    }
+    return found
+}
+
+// The time of every attack in nanoseconds, at least 40 ms apart. An attack is a
+// peak of the spectral change above its recent mean and deviation.
+fn onsets(t: u64[]) -> u64[] {
+    if t[0] == 0 { return array(0) }
+    if t[0] == 1 {
+        if pcm(t[8]) != 0.0 || pcm(t[9]) != 0.0 { return array(1) }
+        return array(0)
+    }
+    n = points(t[1] / 100)
+    hop = n / 4
+    plan = audio.plan(n)
+    window = audio.hann(n)
+    alpha = 1.0 - num.exp(-f64(hop) / (0.080 * f64(t[1])))
+    previous = array(n / 2 + 1)
+    found = vector(16)
+    mean = 0.0
+    variance = 0.0
+    before = 0.0
+    peak = 0.0
+    threshold = 0.0
+    strength = 0.0
+    centre = 0
+    while centre < t[0] + hop {
+        now = 0.0
+        if centre < t[0] { now = flux(t, centre, mut previous, plan, window) }
+        if peak > threshold && peak > before && peak >= now {
+            ns = audio.frameToNs(attackFrame(t, centre - hop, hop), t[1])
+            if found.len == 0 {
+                push(mut found, ns)
+                strength = peak
+            } else {
+                last = found[found.len - 1]
+                if ns > last && ns - last >= 40000000 {
+                    push(mut found, ns)
+                    strength = peak
+                } else if ns >= last && peak > strength {
+                    found[found.len - 1] = ns
+                    strength = peak
+                }
+            }
+        }
+        before = peak
+        peak = now
+        threshold = mean + 2.0 * sqrt(variance) + 0.0001
+        delta = now - mean
+        mean = mean + alpha * delta
+        variance = (1.0 - alpha) * (variance + alpha * delta * delta)
+        centre = centre + hop
+    }
+    out = array(found.len)
+    for i in 0..out.len { out[i] = found[i] }
+    return move out
+}
+
+// A steady pulse. `bpm` is 0 when there is none.
+struct Grid {
+    bpm: f64
+    phaseS: f64
+}
+
+fn beatNs(g: Grid, beat: u64) -> u64 {
+    if !(g.bpm > 0.0) { return 0 }
+    return u64((g.phaseS + f64(beat) * 60.0 / g.bpm) * 1.0e9 + 0.5)
+}
+
+// The pulse behind a list of attacks, from 40 to 240 beats a minute. Pairs up to
+// four apart vote for a tempo and the winners then measure it exactly.
+fn grid(times: u64[]) -> Grid {
+    none = Grid(0.0, 0.0)
+    if times.len < 2 { return none }
+    votes = array(242)
+    for i in 1..times.len {
+        first = 0
+        if i > 4 { first = i - 4 }
+        for j in first..i {
+            dt = times[i] - times[j]
+            if dt >= 250000000 && dt <= 1500000000 {
+                bpm = (60 * audio.second + dt / 2) / dt
+                votes[bpm] = votes[bpm] + 1
+                if j + 1 == i { votes[bpm] = votes[bpm] + 2 }
+            }
+        }
+    }
+    winner = 0
+    best = 0
+    for bpm in 40..241 {
+        score = votes[bpm - 1] + 2 * votes[bpm] + votes[bpm + 1]
+        if score > best {
+            best = score
+            winner = bpm
+        }
+    }
+    if winner == 0 { return none }
+    period = 60.0e9 / f64(winner)
+    phase = 0
+    sum = 0.0
+    hits = 0
+    for i in 1..times.len {
+        first = 0
+        if i > 4 { first = i - 4 }
+        for j in first..i {
+            dt = f64(times[i] - times[j])
+            if dt >= 2.5e8 && dt <= 1.5e9 && num.abs(dt - period) <= 0.04 * period {
+                if hits == 0 { phase = times[j] }
+                sum = sum + dt
+                hits = hits + 1
+            }
+        }
+    }
+    if hits == 0 || hits * 4 < times.len - 1 { return none }
+    return Grid(60.0e9 * f64(hits) / sum, f64(phase) / 1.0e9)
+}
+
+// ---- Pitch and partials: partial_tracker.blood ----
+
+// The fundamental of a signal between two frequencies, or 0 without a pitch. It
+// compares the loudest stretch with delayed copies of itself (YIN).
+fn pitch(x: u64[], rate: u64, lowHz: f64, highHz: f64) -> f64 {
+    if x.len < 8 || lowHz - lowHz != 0.0 || highHz - highHz != 0.0 { return 0.0 }
+    top = num.min(highHz, f64(rate) * 0.45)
+    if !(lowHz > 0.0) || !(top > lowHz) { return 0.0 }
+    least = u64(num.min(f64(rate) / top, 1.0e15))
+    if least < 2 { least = 2 }
+    most = u64(num.min(f64(rate) / lowHz + 0.999999, 1.0e15))
+    if most > x.len / 2 - 1 { most = x.len / 2 - 1 }
+    if most <= least { return 0.0 }
+    width = 2 * most
+    if width < 1024 { width = 1024 }
+    if width > 4096 { width = 4096 }
+    if width > x.len - most { width = x.len - most }
+    if width < 16 { return 0.0 }
+    from = 0
+    energy = -1.0
+    at = 0
+    while at <= x.len - width - most {
+        sum = 0.0
+        for j in at..at + width {
+            v = audio.finiteOr0(fromBits(x[j]))
+            sum = sum + v * v
+        }
+        if sum > energy {
+            energy = sum
+            from = at
+        }
+        at = at + width / 4
+    }
+    if !(energy > 1.0e-12 * f64(width)) { return 0.0 }
+    d = array(most + 1)
+    d[0] = floatBits(1.0)
+    running = 0.0
+    for lag in 1..most + 1 {
+        sum = 0.0
+        for j in from..from + width {
+            v = audio.finiteOr0(fromBits(x[j])) - audio.finiteOr0(fromBits(x[j + lag]))
+            sum = sum + v * v
+        }
+        running = running + sum
+        d[lag] = floatBits(1.0)
+        if running > 1.0e-18 { d[lag] = floatBits(sum * f64(lag) / running) }
+    }
+    // The first dip under the threshold, down to its bottom, or the lowest.
+    chosen = 0
+    lag = least
+    while chosen == 0 && lag <= most {
+        if fromBits(d[lag]) < 0.15 {
+            while lag + 1 <= most && fromBits(d[lag + 1]) < fromBits(d[lag]) { lag = lag + 1 }
+            chosen = lag
+        }
+        lag = lag + 1
+    }
+    if chosen == 0 {
+        chosen = least
+        for k in least + 1..most + 1 { if fromBits(d[k]) < fromBits(d[chosen]) { chosen = k } }
+        if fromBits(d[chosen]) > 0.65 { return 0.0 }
+    }
+    shift = 0.0
+    if chosen > 1 && chosen < most {
+        a = fromBits(d[chosen - 1])
+        c = fromBits(d[chosen + 1])
+        bend = a - 2.0 * fromBits(d[chosen]) + c
+        if bend > 1.0e-12 { shift = num.clamp(0.5 * (a - c) / bend, -0.5, 0.5) }
+    }
+    return f64(rate) / (f64(chosen) + shift)
+}
+
+// One harmonic of a decaying note: amp * exp(-t / decay). `fit` is 1 when the
+// level falls in a perfect line.
+struct Partial {
+    harmonic: u64
+    hz: f64
+    ratio: f64
+    amp: f64
+    decay: f64
+    fit: f64
+}
+
+// Settings of partials(). `stretch` is the stiffness of a string and `tolerance`
+// the share of a frequency to search around it. Levels under `floorDb`, or
+// `rangeDb` under the loudest of a partial, do not count.
+struct Tracking {
+    size: u64
+    hop: u64
+    stretch: f64
+    tolerance: f64
+    floorDb: f64
+    rangeDb: f64
+    least: u64
+    longest: f64
+}
+
+fn tracking() -> Tracking {
+    return Tracking(4096, 1024, 0.0004, 0.02, -60.0, 45.0, 4, 30.0)
+}
+
+fn orElse(x: f64, least: f64, other: f64) -> f64 {
+    if x > least && x - x == 0.0 { return x }
+    return other
+}
+
+struct Peak {
+    hz: f64
+    amp: f64
+}
+
+// The strongest peak between two bins, placed between bins by its neighbors.
+fn peakIn(mag: u64[], low: u64, high: u64, hzPerBin: f64, scale: f64) -> Peak {
+    best = 0
+    top = 0.0
+    hi = high
+    if hi > mag.len - 2 { hi = mag.len - 2 }
+    for k in low..hi + 1 {
+        m = fromBits(mag[k])
+        if m > top && m >= fromBits(mag[k - 1]) && m >= fromBits(mag[k + 1]) {
+            top = m
+            best = k
+        }
+    }
+    if best == 0 { return Peak(0.0, 0.0) }
+    left = fromBits(mag[best - 1])
+    right = fromBits(mag[best + 1])
+    d = 0.0
+    if right >= left { d = num.clamp((2.0 * right - top) / (top + right), 0.0, 0.5) } else { d = num.clamp((top - 2.0 * left) / (top + left), -0.5, 0.0) }
+    lobe = 1.0
+    a = num.abs(d)
+    if a >= 1.0e-6 { lobe = num.max(num.sin(num.pi() * a) / (num.pi() * a * (1.0 - a * a)), 0.1) }
+    return Peak((f64(best) + d) * hzPerBin, top * scale / lobe)
+}
+
+// Fit a line through the logarithm of one partial's level from its peak on.
+// Two frames in a row under the floor end it. `amp` is 0 when there is too little.
+fn decayOf(hz: u64[], amp: u64[], frames: u64, many: u64, k: u64, f0: f64, hopS: f64, floor: f64, s: Tracking, halfS: f64) -> Partial {
+    none = Partial(0, 0.0, 0.0, 0.0, 0.0, 0.0)
+    from = 0
+    top = 0.0
+    for f in 0..frames {
+        a = fromBits(amp[f * many + k])
+        if a > top {
+            top = a
+            from = f
+        }
+    }
+    if !(top > floor) { return none }
+    least = num.max(floor, top * num.pow(10.0, -orElse(s.rangeDb, 0.0, 45.0) / 20.0))
+    count = 0
+    misses = 0
+    sumT = 0.0
+    sumY = 0.0
+    sumF = 0.0
+    sumA = 0.0
+    end = from
+    while end < frames && misses < 2 {
+        a = fromBits(amp[end * many + k])
+        if a >= least {
+            misses = 0
+            sumT = sumT + f64(end - from) * hopS + halfS
+            sumY = sumY + num.log(a)
+            sumF = sumF + fromBits(hz[end * many + k]) * a
+            sumA = sumA + a
+            count = count + 1
+        } else {
+            misses = misses + 1
+        }
+        end = end + 1
+    }
+    need = s.least
+    if need < 2 { need = 2 }
+    if count < need { return none }
+    meanT = sumT / f64(count)
+    meanY = sumY / f64(count)
+    xx = 0.0
+    xy = 0.0
+    yy = 0.0
+    for f in from..end {
+        a = fromBits(amp[f * many + k])
+        if a >= least {
+            dt = f64(f - from) * hopS + halfS - meanT
+            dy = num.log(a) - meanY
+            xx = xx + dt * dt
+            xy = xy + dt * dy
+            yy = yy + dy * dy
+        }
+    }
+    slope = xy / xx
+    fit = 1.0
+    if yy > 1.0e-18 { fit = num.clamp01(xy * xy / (xx * yy)) }
+    longest = orElse(s.longest, 0.01, 30.0)
+    decay = longest
+    if slope < -1.0 / longest { decay = -1.0 / slope }
+    f = sumF / sumA
+    return Partial(k + 1, f, f / f0, num.exp(meanY - slope * meanT), decay, fit)
+}
+
+// The harmonics of a note at `f0`, at most `most`, six words each in the order of
+// Partial. Read them with partialAt(). A harmonic that is not there is left out.
+fn partials(x: u64[], rate: u64, f0: f64, most: u64, s: Tracking) -> u64[] {
+    n = points(s.size)
+    if n < 256 { n = 256 }
+    if most == 0 || f0 - f0 != 0.0 || !(f0 > 0.0) || x.len < n { return array(0) }
+    hop = s.hop
+    if hop < 1 { hop = 1 }
+    if hop > n { hop = n }
+    frames = (x.len - n) / hop + 1
+    if frames < 2 || frames < s.least { return array(0) }
+    limit = f64(rate) * 0.48
+    bin = f64(rate) / f64(n)
+    stretch = orElse(s.stretch, 0.0, 0.0)
+    tolerance = orElse(s.tolerance, 0.0, 0.02)
+    many = 0
+    while many < most && f64(many + 1) * f0 < limit { many = many + 1 }
+    if many == 0 { return array(0) }
+    low = array(many)
+    high = array(many)
+    for k in 0..many {
+        order = f64(k + 1)
+        base = order * f0
+        more = sqrt(1.0 + stretch * order * order) - 1.0
+        from = num.max(bin, base - num.min(base * tolerance, 0.45 * f0))
+        to = num.min(limit, base + num.min(base * (tolerance + more), 0.45 * f0))
+        low[k] = u64(from / bin)
+        if low[k] < 1 { low[k] = 1 }
+        high[k] = u64(to / bin + 0.999999)
+        if high[k] > n / 2 - 1 { high[k] = n / 2 - 1 }
+        if high[k] < low[k] { high[k] = low[k] }
+    }
+    plan = audio.plan(n)
+    window = audio.hann(n)
+    scale = 0.0
+    for w in window { scale = scale + fromBits(w) }
+    scale = 2.0 / scale
+    hz = array(frames * many)
+    amp = array(frames * many)
+    mag = array(n / 2 + 1)
+    re = array(n)
+    im = array(n)
+    for f in 0..frames {
+        for i in 0..n {
+            re[i] = floatBits(audio.finiteOr0(fromBits(x[f * hop + i])) * fromBits(window[i]))
+            im[i] = 0
+        }
+        audio.forward(plan, mut re, mut im)
+        for k in 0..mag.len { mag[k] = floatBits(sqrt(fromBits(re[k]) * fromBits(re[k]) + fromBits(im[k]) * fromBits(im[k]))) }
+        for k in 0..many {
+            p = peakIn(mag, low[k], high[k], bin, scale)
+            hz[f * many + k] = floatBits(p.hz)
+            amp[f * many + k] = floatBits(p.amp)
+        }
+    }
+    floorDb = -60.0
+    if s.floorDb - s.floorDb == 0.0 { floorDb = s.floorDb }
+    floor = num.pow(10.0, floorDb / 20.0)
+    out = vector(6 * many)
+    for k in 0..many {
+        p = decayOf(hz, amp, frames, many, k, f0, f64(hop) / f64(rate), floor, s, 0.5 * f64(n) / f64(rate))
+        if p.harmonic > 0 {
+            push(mut out, p.harmonic)
+            push(mut out, floatBits(p.hz))
+            push(mut out, floatBits(p.ratio))
+            push(mut out, floatBits(p.amp))
+            push(mut out, floatBits(p.decay))
+            push(mut out, floatBits(p.fit))
+        }
+    }
+    list = array(out.len)
+    for i in 0..out.len { list[i] = out[i] }
+    return move list
+}
+
+fn partialAt(p: u64[], i: u64) -> Partial {
+    at = 6 * i
+    return Partial(p[at], fromBits(p[at + 1]), fromBits(p[at + 2]), fromBits(p[at + 3]), fromBits(p[at + 4]), fromBits(p[at + 5]))
+}

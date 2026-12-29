@@ -1,0 +1,924 @@
+// Filters, oscillators, saturation, dynamics and automation, ported from Blood's
+// pkg/audio/dsp. Each processor keeps its state in a few words of a u64[] from a
+// base index, so a voice can hold all its parts in one array. Every step takes
+// that array and the base first.
+import audio
+import num
+
+const rate = 48000.0
+const tau = 6.283185307179586
+
+struct Split {
+    low: f64
+    high: f64
+}
+
+// ---- State-variable filter: dsp/filters.blood ----
+// Words: 0 and 1 integrators, 2 to 4 gains, 5 damping, 6 warped cutoff.
+const svfWords = 7
+
+// tan(pi hz / rate) within 0.15% up to 16 kHz.
+fn warp(hz: f64, hzRate: f64) -> f64 {
+    w = num.pi() * audio.clamp(hz, 12.0, hzRate * 0.42) / hzRate
+    return w * (15.0 - w * w) / (15.0 - 6.0 * w * w)
+}
+
+fn svfSet(mut s: u64[], b: u64, hz: f64, q: f64, hzRate: f64) {
+    g = warp(hz, audio.soundRate(hzRate))
+    k = audio.clamp(1.0 / audio.clampOr(q, 0.5, 200.0, 0.5), 0.005, 2.0)
+    a1 = 1.0 / (1.0 + g * (g + k))
+    s[b + 2] = floatBits(a1)
+    s[b + 3] = floatBits(g * a1)
+    s[b + 4] = floatBits(g * g * a1)
+    s[b + 5] = floatBits(k)
+    s[b + 6] = floatBits(g)
+}
+
+fn svf(hz: f64, q: f64) -> u64[] {
+    s = array(svfWords)
+    svfSet(mut s, 0, hz, q, rate)
+    return move s
+}
+
+fn svfClear(mut s: u64[], b: u64) {
+    s[b] = 0
+    s[b + 1] = 0
+}
+
+fn svfLow(mut s: u64[], b: u64, x: f64) -> f64 {
+    ic1 = fromBits(s[b])
+    ic2 = fromBits(s[b + 1])
+    a2 = fromBits(s[b + 3])
+    v3 = x - ic2
+    v1 = fromBits(s[b + 2]) * ic1 + a2 * v3
+    v2 = ic2 + a2 * ic1 + fromBits(s[b + 4]) * v3
+    s[b] = floatBits(2.0 * v1 - ic1)
+    s[b + 1] = floatBits(2.0 * v2 - ic2)
+    return v2
+}
+
+fn svfBand(mut s: u64[], b: u64, x: f64) -> f64 {
+    ic1 = fromBits(s[b])
+    ic2 = fromBits(s[b + 1])
+    a2 = fromBits(s[b + 3])
+    v3 = x - ic2
+    v1 = fromBits(s[b + 2]) * ic1 + a2 * v3
+    v2 = ic2 + a2 * ic1 + fromBits(s[b + 4]) * v3
+    s[b] = floatBits(2.0 * v1 - ic1)
+    s[b + 1] = floatBits(2.0 * v2 - ic2)
+    return v1
+}
+
+fn svfHigh(mut s: u64[], b: u64, x: f64) -> f64 {
+    ic1 = fromBits(s[b])
+    ic2 = fromBits(s[b + 1])
+    a2 = fromBits(s[b + 3])
+    v3 = x - ic2
+    v1 = fromBits(s[b + 2]) * ic1 + a2 * v3
+    v2 = ic2 + a2 * ic1 + fromBits(s[b + 4]) * v3
+    s[b] = floatBits(2.0 * v1 - ic1)
+    s[b + 1] = floatBits(2.0 * v2 - ic2)
+    return x - fromBits(s[b + 5]) * v1 - v2
+}
+
+fn svfNotch(mut s: u64[], b: u64, x: f64) -> f64 {
+    return x - fromBits(s[b + 5]) * svfBand(mut s, b, x)
+}
+
+fn svfSplit(mut s: u64[], b: u64, x: f64) -> Split {
+    ic1 = fromBits(s[b])
+    ic2 = fromBits(s[b + 1])
+    a2 = fromBits(s[b + 3])
+    v3 = x - ic2
+    v1 = fromBits(s[b + 2]) * ic1 + a2 * v3
+    v2 = ic2 + a2 * ic1 + fromBits(s[b + 4]) * v3
+    s[b] = floatBits(2.0 * v1 - ic1)
+    s[b + 1] = floatBits(2.0 * v2 - ic2)
+    return Split(v2, x - fromBits(s[b + 5]) * v1 - v2)
+}
+
+// ---- Complex numbers for phase responses: dsp/fx/saturate.blood ----
+
+struct Complex {
+    re: f64
+    im: f64
+}
+
+fn times(a: Complex, b: Complex) -> Complex {
+    return Complex(a.re * b.re - a.im * b.im, a.re * b.im + a.im * b.re)
+}
+
+fn over(a: Complex, b: Complex) -> Complex {
+    d = b.re * b.re + b.im * b.im
+    if d < 1.0e-300 { return Complex(0.0, 0.0) }
+    return Complex((a.re * b.re + a.im * b.im) / d, (a.im * b.re - a.re * b.im) / d)
+}
+
+// ---- Four-pole ladder: dsp/filters.blood ----
+// Words: 0 to 3 stages, 4 cutoff, 5 feedback, 6 drive, 7 and 8 ramp steps, 9 and
+// 10 ramp targets, 11 samples left in the ramp.
+const ladderWords = 12
+
+fn ladderRate(hz: f64) -> f64 {
+    if !(hz > 0.0) || hz - hz != 0.0 { return rate }
+    return audio.clamp(hz, 8000.0, 1536000.0)
+}
+
+fn coreSet(mut s: u64[], b: u64, hz: f64, resonance: f64, drive: f64, hzRate: f64) {
+    s[b + 4] = floatBits(warp(hz, ladderRate(hzRate)))
+    s[b + 5] = floatBits(audio.clamp(resonance, 0.0, 1.0) * 3.99)
+    s[b + 6] = floatBits(audio.clamp(drive, 0.5, 4.0))
+    s[b + 9] = s[b + 4]
+    s[b + 10] = s[b + 5]
+    s[b + 11] = 0
+}
+
+fn coreRamp(mut s: u64[], b: u64, hz: f64, resonance: f64, drive: f64, frames: u64, hzRate: f64) {
+    n = frames
+    if n == 0 { n = 1 }
+    g = warp(hz, ladderRate(hzRate))
+    k = audio.clamp(resonance, 0.0, 1.0) * 3.99
+    s[b + 7] = floatBits((g - fromBits(s[b + 4])) / f64(n))
+    s[b + 8] = floatBits((k - fromBits(s[b + 5])) / f64(n))
+    s[b + 9] = floatBits(g)
+    s[b + 10] = floatBits(k)
+    s[b + 11] = n
+    s[b + 6] = floatBits(audio.clamp(drive, 0.5, 4.0))
+}
+
+// Cutoff in hertz, resonance from 0 to 1 and drive from 0.5 to 4.
+fn ladderSet(mut s: u64[], b: u64, hz: f64, resonance: f64, drive: f64, hzRate: f64) {
+    coreSet(mut s, b, hz, resonance, drive, audio.soundRate(hzRate))
+}
+
+// The same, reached over `frames` samples.
+fn ladderRamp(mut s: u64[], b: u64, hz: f64, resonance: f64, drive: f64, frames: u64, hzRate: f64) {
+    coreRamp(mut s, b, hz, resonance, drive, frames, audio.soundRate(hzRate))
+}
+
+fn ladder(hz: f64, resonance: f64, drive: f64) -> u64[] {
+    s = array(ladderWords)
+    ladderSet(mut s, 0, hz, resonance, drive, rate)
+    return move s
+}
+
+fn toward(now: f64, step: f64, goal: f64) -> f64 {
+    next = now + step
+    if step < 0.0 {
+        if next < goal { return goal }
+        return next
+    }
+    if next > goal { return goal }
+    return next
+}
+
+fn secant(x: f64) -> f64 {
+    if num.abs(x) < 1.0e-5 { return 1.0 }
+    return audio.tanh7(x) / x
+}
+
+fn ladderStep(mut s: u64[], b: u64, x: f64) -> f64 {
+    if s[b + 11] > 0 {
+        s[b + 11] = s[b + 11] - 1
+        if s[b + 11] == 0 {
+            s[b + 4] = s[b + 9]
+            s[b + 5] = s[b + 10]
+        } else {
+            s[b + 4] = floatBits(toward(fromBits(s[b + 4]), fromBits(s[b + 7]), fromBits(s[b + 9])))
+            s[b + 5] = floatBits(toward(fromBits(s[b + 5]), fromBits(s[b + 8]), fromBits(s[b + 10])))
+        }
+    }
+    g = fromBits(s[b + 4])
+    k = fromBits(s[b + 5])
+    s0 = fromBits(s[b])
+    s1 = fromBits(s[b + 1])
+    s2 = fromBits(s[b + 2])
+    s3 = fromBits(s[b + 3])
+    drive = fromBits(s[b + 6])
+    xin = audio.clamp(audio.finiteOr0(x), -1.0e6, 1.0e6) * drive
+    // Mystran's predictor: each stage is linear around its current state.
+    a0 = secant(s0)
+    a1 = secant(s1)
+    a2 = secant(s2)
+    d0 = 1.0 / (1.0 + g * a0)
+    d1 = 1.0 / (1.0 + g * a1)
+    d2 = 1.0 / (1.0 + g * a2)
+    d3 = 1.0 / (1.0 + g * secant(s3))
+    b0 = a0 * g * d1
+    b1 = a1 * g * d2
+    b2 = a2 * g * d3
+    gain = g * d0 * b0 * b1 * b2
+    held = ((s0 * d0 * b0 + s1 * d1) * b1 + s2 * d2) * b2 + s3 * d3
+    ain = secant((xin - k * held) / (1.0 + k * gain))
+    guess = (held + gain * ain * xin) / (1.0 + k * gain * ain)
+    y0 = (s0 + g * audio.tanh7(xin - k * guess)) * d0
+    y1 = (s1 + g * a0 * y0) * d1
+    y2 = (s2 + g * a1 * y1) * d2
+    y3 = (s3 + g * a2 * y2) * d3
+    // Two Newton passes on y[i] = s[i] + g (tanh(y[i - 1]) - tanh(y[i])).
+    for pass in 0..2 {
+        tu = audio.tanh7(xin - k * y3)
+        t0 = audio.tanh7(y0)
+        t1 = audio.tanh7(y1)
+        t2 = audio.tanh7(y2)
+        t3 = audio.tanh7(y3)
+        c0 = g * (1.0 - t0 * t0)
+        c1 = g * (1.0 - t1 * t1)
+        c2 = g * (1.0 - t2 * t2)
+        c3 = g * (1.0 - t3 * t3)
+        q0 = 1.0 / (1.0 + c0)
+        e0 = (0.0 - g * k * (1.0 - tu * tu)) * q0
+        f0 = (s0 + g * (tu - t0) - y0) * q0
+        q1 = 1.0 / (1.0 + c1)
+        e1 = c0 * e0 * q1
+        f1 = (s1 + g * (t0 - t1) - y1 + c0 * f0) * q1
+        q2 = 1.0 / (1.0 + c2)
+        e2 = c1 * e1 * q2
+        f2 = (s2 + g * (t1 - t2) - y2 + c1 * f1) * q2
+        move3 = (s3 + g * (t2 - t3) - y3 + c2 * f2) / (1.0 + c3 - c2 * e2)
+        y0 = y0 + f0 + e0 * move3
+        y1 = y1 + f1 + e1 * move3
+        y2 = y2 + f2 + e2 * move3
+        y3 = y3 + move3
+    }
+    s[b] = floatBits(audio.settle(2.0 * y0 - s0))
+    s[b + 1] = floatBits(audio.settle(2.0 * y1 - s1))
+    s[b + 2] = floatBits(audio.settle(2.0 * y2 - s2))
+    s[b + 3] = floatBits(audio.settle(2.0 * y3 - s3))
+    // Resonance thins the bass, and this gain puts it back.
+    return y3 * (1.0 + 0.42 * k) / audio.clamp(drive, 1.0, 2.5)
+}
+
+// Phase of the small-signal response at a frequency, in turns.
+fn ladderPhase(s: u64[], b: u64, hz: f64, hzRate: f64) -> f64 {
+    sr = audio.soundRate(hzRate)
+    w = tau * audio.clamp(hz, 0.0, 0.5 * sr) / sr
+    zr = num.cos(w)
+    zi = 0.0 - num.sin(w)
+    g = fromBits(s[b + 4])
+    k = fromBits(s[b + 5])
+    pole = over(Complex(g * (1.0 + zr), g * zi), Complex(1.0 + g - (1.0 - g) * zr, 0.0 - (1.0 - g) * zi))
+    two = times(pole, pole)
+    four = times(two, two)
+    h = over(four, Complex(1.0 + k * four.re, k * four.im))
+    return num.atan2(h.im, h.re) / tau
+}
+
+// ---- Halfband filter for twice the rate: dsp/fx/saturate.blood ----
+// Words: 0 to 7 input and output of four allpass stages, 8 a delayed sample.
+const halfWords = 9
+
+// One sample at the base rate becomes two: l comes first.
+fn up(mut s: u64[], b: u64, x: f64) -> audio.Frame {
+    a = 0.07986643 * (x - fromBits(s[b + 1])) + fromBits(s[b])
+    s[b] = floatBits(x)
+    s[b + 1] = floatBits(a)
+    first = 0.54535365 * (a - fromBits(s[b + 3])) + fromBits(s[b + 2])
+    s[b + 2] = floatBits(a)
+    s[b + 3] = floatBits(first)
+    c = 0.28382934 * (x - fromBits(s[b + 5])) + fromBits(s[b + 4])
+    s[b + 4] = floatBits(x)
+    s[b + 5] = floatBits(c)
+    last = 0.83441189 * (c - fromBits(s[b + 7])) + fromBits(s[b + 6])
+    s[b + 6] = floatBits(c)
+    s[b + 7] = floatBits(last)
+    return audio.Frame(first, last)
+}
+
+// Two samples at twice the rate become one.
+fn down(mut s: u64[], b: u64, x0: f64, x1: f64) -> f64 {
+    a = 0.07986643 * (x0 - fromBits(s[b + 1])) + fromBits(s[b])
+    s[b] = floatBits(x0)
+    s[b + 1] = floatBits(a)
+    first = 0.54535365 * (a - fromBits(s[b + 3])) + fromBits(s[b + 2])
+    s[b + 2] = floatBits(a)
+    s[b + 3] = floatBits(first)
+    late = fromBits(s[b + 8])
+    c = 0.28382934 * (late - fromBits(s[b + 5])) + fromBits(s[b + 4])
+    s[b + 4] = floatBits(late)
+    s[b + 5] = floatBits(c)
+    last = 0.83441189 * (c - fromBits(s[b + 7])) + fromBits(s[b + 6])
+    s[b + 6] = floatBits(c)
+    s[b + 7] = floatBits(last)
+    s[b + 8] = floatBits(x1)
+    return 0.5 * (first + last)
+}
+
+// ---- Ladder at twice the rate: dsp/filters.blood ----
+// Words: a ladder, a halfband up and a halfband down.
+const ladder2Words = 30
+
+fn ladder2Set(mut s: u64[], b: u64, hz: f64, resonance: f64, drive: f64, hzRate: f64) {
+    sr = audio.soundRate(hzRate)
+    coreSet(mut s, b, audio.clamp(hz, 12.0, sr * 0.42), resonance, drive, sr * 2.0)
+}
+
+fn ladder2Ramp(mut s: u64[], b: u64, hz: f64, resonance: f64, drive: f64, frames: u64, hzRate: f64) {
+    sr = audio.soundRate(hzRate)
+    coreRamp(mut s, b, audio.clamp(hz, 12.0, sr * 0.42), resonance, drive, frames * 2, sr * 2.0)
+}
+
+fn ladder2(hz: f64, resonance: f64, drive: f64) -> u64[] {
+    s = array(ladder2Words)
+    ladder2Set(mut s, 0, hz, resonance, drive, rate)
+    return move s
+}
+
+fn ladder2Step(mut s: u64[], b: u64, x: f64) -> f64 {
+    f = up(mut s, b + 12, audio.finiteOr0(x))
+    y0 = ladderStep(mut s, b, f.l)
+    y1 = ladderStep(mut s, b, f.r)
+    return down(mut s, b + 21, y0, y1)
+}
+
+// ---- Steep splits and low cuts: dsp/filters.blood ----
+
+// 48 dB per octave Linkwitz-Riley split that sums flat. Words: seven filters.
+const splitWords = 49
+
+fn splitSet(mut s: u64[], b: u64, hz: f64) {
+    for i in 0..7 {
+        q = 1.306563
+        if i == 0 || i == 2 || i == 5 { q = 0.541196 }
+        svfSet(mut s, b + 7 * i, hz, q, rate)
+    }
+}
+
+fn splitStep(mut s: u64[], b: u64, x: f64) -> Split {
+    a = svfSplit(mut s, b, x)
+    low = svfLow(mut s, b + 7, a.low)
+    low = svfLow(mut s, b + 14, low)
+    low = svfLow(mut s, b + 21, low)
+    high = svfHigh(mut s, b + 28, a.high)
+    high = svfHigh(mut s, b + 35, high)
+    high = svfHigh(mut s, b + 42, high)
+    return Split(low, high)
+}
+
+// 24 dB per octave high-pass. Words: two filters.
+const cutWords = 14
+
+fn cutSet(mut s: u64[], b: u64, hz: f64, hzRate: f64) {
+    svfSet(mut s, b, hz, 0.541196, hzRate)
+    svfSet(mut s, b + 7, hz, 1.306563, hzRate)
+}
+
+fn cutStep(mut s: u64[], b: u64, x: f64) -> f64 {
+    return svfHigh(mut s, b + 7, svfHigh(mut s, b, x))
+}
+
+// Separate low cuts for middle and side. Takes left and right and returns the
+// middle in l and the side in r. Words: two cuts.
+const sideCutWords = 28
+
+fn sideCutSet(mut s: u64[], b: u64, middleHz: f64, sideHz: f64, hzRate: f64) {
+    cutSet(mut s, b, middleHz, hzRate)
+    cutSet(mut s, b + 14, sideHz, hzRate)
+}
+
+fn sideCutStep(mut s: u64[], b: u64, l: f64, r: f64) -> audio.Frame {
+    return audio.Frame(cutStep(mut s, b, 0.5 * (l + r)), cutStep(mut s, b + 14, 0.5 * (l - r)))
+}
+
+// Makes everything below a frequency mono and keeps its power. Words: two
+// splits, then the smoothed low power of middle and side.
+const monoLowWords = 100
+
+fn monoLow(hz: f64) -> u64[] {
+    s = array(monoLowWords)
+    monoLowSet(mut s, 0, hz)
+    return move s
+}
+
+fn monoLowSet(mut s: u64[], b: u64, hz: f64) {
+    for i in b..b + monoLowWords { s[i] = 0 }
+    fc = audio.clamp(hz, 40.0, 250.0)
+    splitSet(mut s, b, fc)
+    splitSet(mut s, b + 49, fc)
+}
+
+fn monoLowStep(mut s: u64[], b: u64, l: f64, r: f64) -> audio.Frame {
+    m = splitStep(mut s, b, 0.5 * (l + r))
+    d = splitStep(mut s, b + 49, 0.5 * (l - r))
+    middle = fromBits(s[b + 98])
+    side = fromBits(s[b + 99])
+    middle = audio.settle(middle + 0.000138882 * (m.low * m.low - middle))
+    side = audio.settle(side + 0.000138882 * (d.low * d.low - side))
+    s[b + 98] = floatBits(middle)
+    s[b + 99] = floatBits(side)
+    ratio = audio.clamp(side / (middle + 1.0e-12), 0.0, 1.0)
+    both = m.low * sqrt(1.0 + ratio) + m.high
+    return audio.Frame(both + d.high, both - d.high)
+}
+
+// ---- Oscillators: dsp/osc.blood ----
+
+// The residual that smooths the step of a saw or pulse at phase t, where the
+// phase moves by dt on each sample.
+fn blep(t: f64, dt: f64) -> f64 {
+    if dt <= 1.0e-7 { return 0.0 }
+    if t < dt {
+        u = t / dt
+        return u + u - u * u - 1.0
+    }
+    if t > 1.0 - dt {
+        u = (t - 1.0) / dt
+        return u * u + u + u + 1.0
+    }
+    return 0.0
+}
+
+enum Shape { Sine, Saw, Pulse, Triangle }
+
+// Words: 0 phase, 1 the triangle's integrator.
+const oscWords = 2
+
+fn oscStep(mut s: u64[], b: u64, shape: Shape, hz: f64, width: f64) -> f64 {
+    dt = audio.clamp(hz / rate, 0.00001, 0.45)
+    t = fromBits(s[b])
+    next = t + dt
+    if next >= 1.0 { next = next - 1.0 }
+    s[b] = floatBits(next)
+    match shape {
+        Sine { return audio.sin01(t) }
+        Saw { return 2.0 * t - 1.0 - blep(t, dt) }
+        Pulse {
+            w = audio.clamp(width, 0.05, 0.95)
+            if t < w { return 1.0 + blep(t, dt) - blep(t - w + 1.0, dt) }
+            return blep(t, dt) - blep(t - w, dt) - 1.0
+        }
+        Triangle {
+            square = 0.0
+            if t < 0.5 { square = 1.0 + blep(t, dt) - blep(t + 0.5, dt) } else { square = blep(t, dt) - blep(t - 0.5, dt) - 1.0 }
+            leak = 1.0 - audio.clamp(dt * 0.5, 0.0002, 0.05)
+            y = audio.settle(leak * fromBits(s[b + 1]) + 4.0 * dt * square)
+            s[b + 1] = floatBits(y)
+            return audio.clamp(y, -1.2, 1.2)
+        }
+    }
+}
+
+// Eight detuned saws in stereo. Words: eight phases.
+const superWords = 8
+
+fn superSet(mut s: u64[], b: u64, seed: u64) {
+    state = seed
+    for i in 0..8 {
+        s[b + i] = floatBits(audio.unit(state))
+        state = state + audio.golden
+    }
+}
+
+fn detuned(mut s: u64[], at: u64, dt: f64) -> f64 {
+    t = fromBits(s[at])
+    next = t + dt
+    if next >= 1.0 { next = next - 1.0 }
+    s[at] = floatBits(next)
+    if t < dt || t > 1.0 - dt { return 2.0 * t - 1.0 - blep(t, dt) }
+    return 2.0 * t - 1.0
+}
+
+fn superStep(mut s: u64[], b: u64, hz: f64, cents: f64, width: f64) -> audio.Frame {
+    dt = audio.clamp(hz / rate, 0.00002, 0.42)
+    p = audio.clamp(cents, 0.0, 60.0) * 0.6931472 / 1200.0
+    w = audio.clamp(width, 0.0, 1.0)
+    a = detuned(mut s, b, dt * (1.0 - p))
+    c = detuned(mut s, b + 1, dt * (1.0 - 0.58 * p))
+    d = detuned(mut s, b + 2, dt * (1.0 - 0.26 * p))
+    e = detuned(mut s, b + 3, dt * (1.0 - 0.07 * p))
+    f = detuned(mut s, b + 4, dt * (1.0 + 0.07 * p))
+    g = detuned(mut s, b + 5, dt * (1.0 + 0.26 * p))
+    h = detuned(mut s, b + 6, dt * (1.0 + 0.58 * p))
+    i = detuned(mut s, b + 7, dt * (1.0 + p))
+    middle = 0.5 * (a + c + d + e + f + g + h + i)
+    side = w * (0.42 * (a - i) - 0.30 * (c - h) + 0.20 * (d - g) + 0.02 * (e - f))
+    return audio.Frame((middle + side) * 0.36, (middle - side) * 0.36)
+}
+
+// A sub bass with two harmonics, a little saw and a pitch knock. Words: 0 phase,
+// 1 pitch, 2 target pitch, 3 glide, 4 knock, 5 level, 6 held, 7 velocity, 8
+// frames left, 9 release.
+const subWords = 10
+
+fn subSet(mut s: u64[], b: u64) {
+    for i in b..b + subWords { s[i] = 0 }
+    s[b + 1] = floatBits(55.0)
+    s[b + 2] = floatBits(55.0)
+    s[b + 3] = floatBits(0.005)
+    s[b + 7] = floatBits(0.8)
+    subTight(mut s, b, 0.75)
+}
+
+// From 678 ms of release at 0 to 38 ms at 1.
+fn subTight(mut s: u64[], b: u64, tight: f64) {
+    loose = 1.0 - audio.clamp(tight, 0.0, 1.0)
+    s[b + 9] = floatBits(1.0 - audio.exp(-1.0 / ((38.0 + loose * loose * 640.0) * 0.001 * rate)))
+}
+
+fn subNote(mut s: u64[], b: u64, hz: f64, velocity: f64, frames: u64, glideMs: f64, punch: f64) {
+    if frames == 0 { return }
+    goal = audio.clamp(hz, 16.0, 400.0)
+    if s[b + 6] == 0 || glideMs <= 0.5 {
+        s[b + 1] = floatBits(goal)
+        if fromBits(s[b + 5]) < 0.02 { s[b] = 0 }
+    }
+    s[b + 2] = floatBits(goal)
+    s[b + 3] = floatBits(1.0 - audio.exp(-1.0 / audio.clamp(glideMs * 0.001 * rate, 1.0, 24000.0)))
+    s[b + 4] = floatBits(audio.clamp(punch, 0.0, 1.0))
+    s[b + 7] = floatBits(audio.clamp(velocity, 0.0, 1.0))
+    s[b + 6] = 1
+    s[b + 8] = frames
+}
+
+fn subStep(mut s: u64[], b: u64, warm: f64) -> f64 {
+    level = fromBits(s[b + 5])
+    if s[b + 6] == 0 && level < 1.0e-5 {
+        s[b + 5] = 0
+        return 0.0
+    }
+    punch = fromBits(s[b + 4])
+    if s[b + 6] == 1 {
+        goal = 0.78
+        if punch > 0.08 { goal = 1.0 }
+        c = 0.00008
+        if goal > level { c = 0.012 }
+        level = level + c * (goal - level)
+    } else {
+        level = level * (1.0 - fromBits(s[b + 9]))
+    }
+    s[b + 5] = floatBits(level)
+    if s[b + 8] > 0 {
+        s[b + 8] = s[b + 8] - 1
+        if s[b + 8] == 0 { s[b + 6] = 0 }
+    }
+    hz = fromBits(s[b + 1])
+    hz = hz + fromBits(s[b + 3]) * (fromBits(s[b + 2]) - hz)
+    s[b + 1] = floatBits(hz)
+    punch = audio.settle(punch * 0.9982)
+    s[b + 4] = floatBits(punch)
+    dt = audio.clamp(hz * (1.0 + punch * 0.95) / rate, 0.0002, 0.20)
+    t = fromBits(s[b])
+    s[b] = floatBits(audio.wrap01(t + dt))
+    w = audio.clamp(warm, 0.0, 1.0)
+    y = 0.62 * audio.sin01(t) + (0.20 + 0.22 * w) * audio.sin01(t * 2.0 + 0.25) + (0.10 + 0.15 * w) * audio.sin01(t * 3.0)
+    y = y + (2.0 * t - 1.0 - blep(t, dt)) * (0.08 + 0.15 * w)
+    return y * level * fromBits(s[b + 7])
+}
+
+// The pitch it moves at right now.
+fn subHz(s: u64[], b: u64) -> f64 {
+    return fromBits(s[b + 1]) * (1.0 + fromBits(s[b + 4]) * 0.95)
+}
+
+// ---- Tape and tube saturation: dsp/fx/saturate.blood ----
+// Words: 0 to 35 halfbands for left up, right up, left down and right down, 36 to
+// 39 DC blocker, 40 its pole, then a curve.
+const tapeWords = 48
+
+// Words of a curve: 0 set, 1 grit, 2 warmth, 3 drive, 4 asymmetry, 5 makeup,
+// 6 wet share.
+fn curveSet(mut s: u64[], c: u64, grit: f64, warm: f64) {
+    if s[c] == 1 && fromBits(s[c + 1]) == grit && fromBits(s[c + 2]) == warm { return }
+    drive = 1.0 + grit * 3.4 + warm * 0.85
+    s[c] = 1
+    s[c + 1] = floatBits(grit)
+    s[c + 2] = floatBits(warm)
+    s[c + 3] = floatBits(drive)
+    s[c + 4] = floatBits(0.06 * warm + 0.14 * grit)
+    s[c + 5] = floatBits(1.0 / sqrt(1.0 + 0.62 * (drive - 1.0)))
+    s[c + 6] = floatBits(audio.clamp(0.35 * warm + 0.85 * grit, 0.0, 1.0))
+}
+
+// The dry and shaped sample at twice the rate. The even term adds a second
+// harmonic without a runaway offset.
+fn curve(s: u64[], c: u64, x: f64) -> f64 {
+    d = audio.clamp(x * fromBits(s[c + 3]), -6.0, 6.0)
+    d = d + fromBits(s[c + 4]) * (d * d / (d * d + 1.0))
+    wet = fromBits(s[c + 6])
+    return x * (1.0 - wet) + audio.tanh7(d) * fromBits(s[c + 5]) * wet
+}
+
+// The pole of the 10 Hz DC blocker.
+fn blockerPole(hzRate: f64) -> f64 {
+    sr = audio.soundRate(hzRate)
+    if sr == rate { return 0.99869 }
+    return audio.clamp(1.0 - tau * 10.0 / sr, 0.95, 0.99995)
+}
+
+// Words: 0 last input, 1 last output.
+fn block(mut s: u64[], b: u64, pole: f64, x: f64) -> f64 {
+    y = audio.settle(x - fromBits(s[b]) + pole * fromBits(s[b + 1]))
+    s[b] = floatBits(x)
+    s[b + 1] = floatBits(y)
+    return y
+}
+
+fn tapeSet(mut s: u64[], b: u64, hzRate: f64) {
+    for i in b..b + tapeWords { s[i] = 0 }
+    tapeRate(mut s, b, hzRate)
+}
+
+// Another sample rate for a tape that keeps running.
+fn tapeRate(mut s: u64[], b: u64, hzRate: f64) {
+    s[b + 40] = floatBits(blockerPole(hzRate))
+}
+
+fn tape() -> u64[] {
+    s = array(tapeWords)
+    tapeSet(mut s, 0, rate)
+    return move s
+}
+
+fn tameInput(x: f64) -> f64 {
+    return audio.clamp(audio.finiteOr0(x), -1.0e18, 1.0e18)
+}
+
+// Grit and warmth from 0 to 1. At zero the filters still run, so moving in and
+// out of bypass does not click.
+fn tapeStep(mut s: u64[], b: u64, l: f64, r: f64, grit: f64, warm: f64) -> audio.Frame {
+    g = audio.clamp(grit, 0.0, 1.0)
+    w = audio.clamp(warm, 0.0, 1.0)
+    a = up(mut s, b, tameInput(l))
+    c = up(mut s, b + 9, tameInput(r))
+    if g >= 0.005 || w >= 0.005 {
+        curveSet(mut s, b + 41, g, w)
+        a = audio.Frame(curve(s, b + 41, a.l), curve(s, b + 41, a.r))
+        c = audio.Frame(curve(s, b + 41, c.l), curve(s, b + 41, c.r))
+    }
+    pole = fromBits(s[b + 40])
+    outL = down(mut s, b + 18, a.l, a.r)
+    outR = down(mut s, b + 27, c.l, c.r)
+    outL = block(mut s, b + 36, pole, outL)
+    outR = block(mut s, b + 38, pole, outR)
+    return audio.Frame(outL, outR)
+}
+
+// The same at four times the rate. Words: per channel up, up again, down, down
+// again, then the DC blocker, its pole and a curve.
+const tape4Words = 84
+
+fn tape4() -> u64[] {
+    s = array(tape4Words)
+    s[76] = floatBits(blockerPole(rate))
+    return move s
+}
+
+fn tape4Side(mut s: u64[], b: u64, c: u64, x: f64, shaped: bool) -> f64 {
+    a = up(mut s, b, tameInput(x))
+    first = up(mut s, b + 9, a.l)
+    last = up(mut s, b + 9, a.r)
+    if shaped {
+        first = audio.Frame(curve(s, c, first.l), curve(s, c, first.r))
+        last = audio.Frame(curve(s, c, last.l), curve(s, c, last.r))
+    }
+    y0 = down(mut s, b + 18, first.l, first.r)
+    y1 = down(mut s, b + 18, last.l, last.r)
+    return down(mut s, b + 27, y0, y1)
+}
+
+fn tape4Step(mut s: u64[], b: u64, l: f64, r: f64, grit: f64, warm: f64) -> audio.Frame {
+    g = audio.clamp(grit, 0.0, 1.0)
+    w = audio.clamp(warm, 0.0, 1.0)
+    shaped = g >= 0.005 || w >= 0.005
+    if shaped { curveSet(mut s, b + 77, g, w) }
+    outL = tape4Side(mut s, b, b + 77, l, shaped)
+    outR = tape4Side(mut s, b + 36, b + 77, r, shaped)
+    pole = fromBits(s[b + 76])
+    outL = block(mut s, b + 72, pole, outL)
+    outR = block(mut s, b + 74, pole, outR)
+    return audio.Frame(outL, outR)
+}
+
+fn allpassAt(a: f64, z: Complex) -> Complex {
+    return over(Complex(a + z.re, z.im), Complex(1.0 + a * z.re, a * z.im))
+}
+
+// Phase in turns of the halfband pair and DC blocker of tapeStep() at 48 kHz.
+fn tapePhase(hz: f64) -> f64 {
+    w = tau * audio.clamp(hz, 0.0, 20000.0) / rate
+    z = Complex(num.cos(w), 0.0 - num.sin(w))
+    a = times(allpassAt(0.07986643, z), allpassAt(0.54535365, z))
+    b = times(allpassAt(0.28382934, z), allpassAt(0.83441189, z))
+    p = times(a, a)
+    q = times(times(b, b), z)
+    dc = over(Complex(1.0 - z.re, 0.0 - z.im), Complex(1.0 - 0.99869 * z.re, -0.99869 * z.im))
+    h = times(Complex(p.re + q.re, p.im + q.im), dc)
+    return num.atan2(h.im, h.re) / tau
+}
+
+// ---- Dynamics: dsp/dynamics.blood ----
+
+// A duck that a kick sets off. Words: 0 gain, 1 deepest gain, 2 deepest gain of
+// this hit, 3 hold, 4 ducking, 5 attack, 6 release.
+const duckerWords = 7
+
+fn pumpDb(db: f64) -> f64 {
+    return audio.clamp(0.0 - num.abs(db), -18.0, 0.0)
+}
+
+fn duckerSet(mut s: u64[], b: u64, db: f64) {
+    s[b] = floatBits(1.0)
+    s[b + 2] = floatBits(0.53)
+    s[b + 3] = 0
+    s[b + 4] = 0
+    duckerDepth(mut s, b, db)
+}
+
+fn duckerDepth(mut s: u64[], b: u64, db: f64) {
+    s[b + 1] = floatBits(audio.gain(pumpDb(db)))
+    s[b + 5] = floatBits(1.0 - audio.exp(-1.0 / (0.0026 * rate)))
+    s[b + 6] = floatBits(1.0 - audio.exp(-1.0 / (0.135 * rate)))
+}
+
+fn duckerHit(mut s: u64[], b: u64, velocity: f64) {
+    deepest = fromBits(s[b + 1])
+    if deepest >= 0.995 || velocity <= 0.15 { return }
+    goal = 1.0 - (1.0 - deepest) * audio.clamp(velocity, 0.0, 1.0)
+    if s[b + 4] == 0 || fromBits(s[b + 2]) >= goal { s[b + 2] = floatBits(goal) }
+    s[b + 4] = 1
+    s[b + 3] = 768
+}
+
+// The gain for the next frame.
+fn duckerStep(mut s: u64[], b: u64) -> f64 {
+    gain = fromBits(s[b])
+    if s[b + 4] == 1 {
+        low = fromBits(s[b + 2])
+        gain = gain + fromBits(s[b + 5]) * (low - gain)
+        if num.abs(gain - low) < 0.015 {
+            if s[b + 3] > 0 { s[b + 3] = s[b + 3] - 1 } else { s[b + 4] = 0 }
+        }
+    } else {
+        if gain < 0.9999 { gain = gain + fromBits(s[b + 6]) * (1.0 - gain) } else { gain = 1.0 }
+    }
+    s[b] = floatBits(gain)
+    return gain
+}
+
+// Raises or lowers attacks and tails. Words: a fast and a slow envelope.
+const shaperWords = 2
+
+// The gain for this frame.
+fn shaperStep(mut s: u64[], b: u64, l: f64, r: f64, punch: f64, tight: f64) -> f64 {
+    peak = num.max(num.abs(l), num.abs(r))
+    fast = fromBits(s[b])
+    slow = fromBits(s[b + 1])
+    c = 0.0017
+    if peak > fast { c = 0.026 }
+    fast = audio.settle(fast + c * (peak - fast))
+    c = 0.00032
+    if peak > slow { c = 0.0011 }
+    slow = audio.settle(slow + c * (peak - slow))
+    s[b] = floatBits(fast)
+    s[b + 1] = floatBits(slow)
+    rise = (fast - slow) / (slow + 0.025)
+    change = 0.0
+    if rise >= 0.0 {
+        change = audio.clamp(rise, 0.0, 1.4) * (audio.clamp(punch, 0.0, 1.0) - 0.35) * 0.75
+    } else {
+        change = audio.clamp(0.0 - rise, 0.0, 1.0) * (0.5 - audio.clamp(tight, 0.0, 1.0)) * 0.30
+    }
+    return audio.clamp(1.0 + change, 0.45, 1.85)
+}
+
+// A bus compressor that does not hear the bass below 110 Hz. Words: 0 to 13 two
+// filters, 14 envelope, 15 threshold, 16 ratio, 17 makeup, 18 wet share.
+const glueWords = 19
+
+fn glueSet(mut s: u64[], b: u64, thresholdDb: f64, ratio: f64, makeupDb: f64, mix: f64) {
+    for i in b..b + glueWords { s[i] = 0 }
+    svfSet(mut s, b, 110.0, 0.707, rate)
+    svfSet(mut s, b + 7, 110.0, 0.707, rate)
+    s[b + 15] = floatBits(thresholdDb)
+    s[b + 16] = floatBits(audio.clamp(ratio, 1.2, 12.0))
+    s[b + 17] = floatBits(audio.gain(makeupDb))
+    s[b + 18] = floatBits(audio.clamp(mix, 0.0, 1.0))
+}
+
+fn glue(thresholdDb: f64, ratio: f64, makeupDb: f64, mix: f64) -> u64[] {
+    s = array(glueWords)
+    glueSet(mut s, 0, thresholdDb, ratio, makeupDb, mix)
+    return move s
+}
+
+// The gain of the wet path at the current level, makeup included.
+fn glueGain(s: u64[], b: u64) -> f64 {
+    env = fromBits(s[b + 14])
+    over = 0.0 - 120.0 - fromBits(s[b + 15])
+    if env > 1.0e-6 { over = 8.685889638065037 * num.log(env) - fromBits(s[b + 15]) }
+    if over <= -2.0 { return fromBits(s[b + 17]) }
+    slope = 1.0 - 1.0 / fromBits(s[b + 16])
+    db = 0.0 - slope * over
+    if over < 2.0 { db = 0.0 - slope * (over + 2.0) * (over + 2.0) * 0.125 }
+    return audio.gain(db) * fromBits(s[b + 17])
+}
+
+fn glueStep(mut s: u64[], b: u64, l: f64, r: f64) -> audio.Frame {
+    hl = svfHigh(mut s, b, l)
+    hr = svfHigh(mut s, b + 7, r)
+    level = sqrt(0.5 * (hl * hl + hr * hr))
+    env = fromBits(s[b + 14])
+    c = 0.00018
+    if level > env { c = 0.0021 }
+    env = audio.settle(env + c * (level - env))
+    s[b + 14] = floatBits(env)
+    mix = fromBits(s[b + 18])
+    gain = 1.0 - mix + glueGain(s, b) * mix
+    return audio.Frame(l * gain, r * gain)
+}
+
+// ---- Automation: dsp/automation.blood ----
+
+enum Param { ReeseCutoff, ReeseResonance, ReeseGrit, ReeseMix, ReverbSend, PitchBend, BassRelease, DuckDepth, GlassGain }
+
+enum Curve { Linear, Exp, EaseIn, EaseOut, Step }
+
+fn shape(curve: Curve, from: f64, to: f64, u: f64) -> f64 {
+    x = audio.clamp(u, 0.0, 1.0)
+    match curve {
+        Linear { return from + (to - from) * x }
+        EaseIn { return from + (to - from) * x * x }
+        EaseOut { return from + (to - from) * (1.0 - (1.0 - x) * (1.0 - x)) }
+        Step { return to }
+        Exp {
+            if from > 1.0e-6 && to > 1.0e-6 { return audio.exp2(num.log2(from) + (num.log2(to) - num.log2(from)) * x) }
+            return from + (to - from) * x
+        }
+    }
+}
+
+// One ramp per parameter. Words of a lane: 0 moving, 1 from, 2 to, 3 position,
+// 4 length, 5 curve, 6 frames to skip first, 7 value, 8 used.
+fn lanes() -> u64[] {
+    return array(9 * Param.len)
+}
+
+// Start a ramp over `frames`, 0 for at once. With `current` it starts from the
+// lane's present value and `from` counts only on first use. `late` frames of the
+// next advance() pass before the ramp moves.
+fn ramp(mut a: u64[], p: Param, from: f64, to: f64, frames: u64, curve: Curve, current: bool, late: u64) {
+    b = 9 * u64(p)
+    start = from
+    if current { start = laneOr(a, p, from) }
+    a[b + 8] = 1
+    a[b + 2] = floatBits(to)
+    a[b + 3] = 0
+    a[b + 5] = u64(curve)
+    if frames == 0 || curve == Curve.Step {
+        a[b] = 0
+        a[b + 7] = floatBits(to)
+        return
+    }
+    a[b] = 1
+    a[b + 1] = floatBits(start)
+    a[b + 4] = frames
+    a[b + 6] = late
+    a[b + 7] = floatBits(start)
+}
+
+fn advance(mut a: u64[], frames: u64) {
+    for p in 0..Param.len {
+        b = 9 * p
+        if a[b] == 1 {
+            if frames <= a[b + 6] {
+                a[b + 6] = a[b + 6] - frames
+            } else {
+                at = a[b + 3] + frames - a[b + 6]
+                a[b + 6] = 0
+                if at >= a[b + 4] {
+                    a[b] = 0
+                    a[b + 7] = a[b + 2]
+                    at = a[b + 4]
+                } else {
+                    a[b + 7] = floatBits(shape(Curve(a[b + 5]), fromBits(a[b + 1]), fromBits(a[b + 2]), f64(at) / f64(a[b + 4])))
+                }
+                a[b + 3] = at
+            }
+        }
+    }
+}
+
+// The value of a lane, or `other` before its first use.
+fn laneOr(a: u64[], p: Param, other: f64) -> f64 {
+    b = 9 * u64(p)
+    if a[b + 8] == 1 { return fromBits(a[b + 7]) }
+    return other
+}
+
+// ---- Voice pools: dsp/voice_pick.blood ----
+
+// The first idle voice, or the oldest. A pool holds `count` voices of `words`
+// words, each with 1 at `active` while it plays and its age at `age`.
+fn pickVoice(pool: u64[], from: u64, words: u64, count: u64, active: u64, age: u64) -> u64 {
+    best = 0
+    oldest = 0
+    for i in 0..count {
+        b = from + i * words
+        if pool[b + active] == 0 { return i }
+        if pool[b + age] > oldest {
+            oldest = pool[b + age]
+            best = i
+        }
+    }
+    return best
+}
