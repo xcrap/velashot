@@ -77,3 +77,7 @@ result = subprocess.run([program[0], made, 'compile', made / 'score.json', '--vi
 assert result.returncode == 1 and not missing.exists()
 assert 'viewer.html' in json.loads(result.stderr)['message']
 print('embedded takes, studio socket, contact mismatch, atomic publication: ok')
+
+# Upstream's split-footstep, split-grip and blended-skin regression assets.
+subprocess.run(['node', '--test', Path(program[1]) / 'tools/performance/verify.test.mjs'],
+               check=True, timeout=30)

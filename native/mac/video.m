@@ -42,6 +42,9 @@ typedef struct {
     AVSampleBufferGenerator *generator;
     AVSampleBufferRequest *request;
     VTDecompressionSessionRef decoder;
+    CVPixelBufferPoolRef png_pool;
+    OSType png_format;
+    bool png;
     CMVideoFormatDescriptionRef format;
     Shown *pictures;
     uint32_t *shown;   // sample number to picture, or NONE for a trimmed one
@@ -63,6 +66,7 @@ typedef struct {
     }
     for (int i = 0; i < STORE; i++) CVPixelBufferRelease(kept[i].pixels);
     if (format) CFRelease(format);
+    if (png_pool) CVPixelBufferPoolRelease(png_pool);
     free(pictures);
     free(shown);
 }
@@ -85,6 +89,8 @@ static bool no_status(NSString **why, const char *what, OSStatus status) {
     *why = [NSString stringWithFormat:@"%s (VideoToolbox status %d)", what, (int)status];
     return false;
 }
+
+#include "video_png.h"
 
 // ---- Bitstream of lossless RGB, from video_reader_index_mac.m ----
 
@@ -236,12 +242,13 @@ static uint64_t gcd(uint64_t a, uint64_t b) {
 // must not be subtracted, and nominalFrameRate is only a float.
 static bool make_index(VelashotVideo *v, AVAssetTrack *track, AVSampleCursor *first, uint64_t bytes, uint64_t *info, NSString **why) {
     CMTimeRange range = kCMTimeRangeInvalid;
-    CMTime placed = kCMTimeZero;
+    CMTime placed = kCMTimeZero, edit = kCMTimeInvalid;
     for (AVAssetTrackSegment *s in track.segments) {
         if (s.isEmpty) continue;
         if (CMTIMERANGE_IS_VALID(range) || CMTimeCompare(s.timeMapping.source.duration, s.timeMapping.target.duration)) return no(why, @"a movie with several edits or a changed speed is not supported");
         range = s.timeMapping.source;
         placed = s.timeMapping.target.start;
+        edit = s.timeMapping.target.duration;
     }
     const CMTime end = CMTimeRangeGetEnd(range), length = CMTimeConvertScale(range.duration, NSEC_PER_SEC, kCMTimeRoundingMethod_RoundTowardZero);
     if (!CMTIME_IS_NUMERIC(range.start) || !CMTIME_IS_NUMERIC(end) || !CMTIME_IS_NUMERIC(length) || length.value <= 0) return no(why, @"the movie has no valid length");
@@ -254,13 +261,20 @@ static bool make_index(VelashotVideo *v, AVAssetTrack *track, AVSampleCursor *fi
     if (!v->pictures || !v->shown) return no(why, @"no memory for the index of the movie");
     Shown *p = v->pictures;
     const int32_t scale = first.presentationTimeStamp.timescale;
+    const CMTime sample = first.currentSampleDuration;
+    bool uniform = CMTIME_IS_NUMERIC(sample) && sample.value > 0;
+
     for (uint32_t i = 0; i < v->samples; i++) {
         if (i && [cursor stepInDecodeOrderByCount:1] != 1) return no(why, @"the table of pictures is incomplete");
         const AVSampleCursorStorageRange at = cursor.currentSampleStorageRange;
         if (at.offset < 0 || at.length <= 0 || (uint64_t)at.offset + (uint64_t)at.length > bytes) return no(why, @"the movie is damaged or cut short");
         const CMTime pts = cursor.presentationTimeStamp;
+        if (uniform) {
+            const CMTime duration = cursor.currentSampleDuration;
+            uniform = CMTIME_IS_NUMERIC(duration) && CMTimeCompare(duration, sample) == 0;
+        }
         if (!CMTIME_IS_NUMERIC(pts) || pts.timescale != scale || scale <= 0) return no(why, @"a picture has no valid time");
-        p[i] = (Shown){.pts = pts.value, .decode = i, .sync = cursor.currentSampleSyncInfo.sampleIsFullSync ? i : NONE};
+        p[i] = (Shown){.pts = pts.value, .decode = i, .sync = (v->png || cursor.currentSampleSyncInfo.sampleIsFullSync) ? i : NONE};
         v->shown[i] = NONE;
     }
     // A picture that shows before a sync sample but comes after it in the file
@@ -290,14 +304,28 @@ static bool make_index(VelashotVideo *v, AVAssetTrack *track, AVSampleCursor *fi
     bool varies = false;
     for (uint32_t i = 2; i < v->count && !varies; i++) varies = p[i].pts - p[i - 1].pts != p[1].pts - p[0].pts;
     uint64_t num = (uint64_t)v->count * (uint64_t)range.duration.timescale, den = (uint64_t)range.duration.value;
+    info[4] = (uint64_t)length.value;
     if (!varies && v->count > 1) {
         num = (uint64_t)scale;
         den = (uint64_t)(p[1].pts - p[0].pts);
+        // For a full CFR edit the movie header can be a tick coarser
+        // than the samples (e.g. 1202 ms for 72 frames at 60000/1001).
+        // Correct sub-tick rounding only when the edit clock can resolve
+        // at least half a frame. Keep true cuts and stretched holds.
+        if (uniform && v->count == v->samples && CMTimeCompare(origin, range.start) == 0 &&
+            den <= INT64_MAX / v->count && CMTimeCompare(sample, CMTimeMake(den, scale)) == 0 &&
+            CMTIME_IS_NUMERIC(edit) && edit.timescale > 0) {
+            const int64_t span = (int64_t)(den * v->count);
+            const __int128 diff = (__int128)edit.value * scale - (__int128)span * edit.timescale;
+            if (diff > -scale && diff < scale && (__int128)den * edit.timescale >= 2LL * scale) {
+                CMTime exact = CMTimeConvertScale(CMTimeMake(span, scale), NSEC_PER_SEC, kCMTimeRoundingMethod_RoundTowardZero);
+                if (CMTIME_IS_NUMERIC(exact) && exact.value > 0) info[4] = (uint64_t)exact.value;
+            }
+        }
     }
     const uint64_t shared = gcd(num, den);
     info[2] = num / shared;
     info[3] = den / shared;
-    info[4] = (uint64_t)length.value;
     info[5] = v->count;
     info[8] = varies;
     const CMTime begins = CMTimeConvertScale(CMTimeAdd(placed, CMTimeSubtract(origin, range.start)), NSEC_PER_SEC, kCMTimeRoundingMethod_RoundTowardNegativeInfinity);
@@ -368,6 +396,11 @@ static bool submit(VelashotVideo *v, uint32_t decode, Kept *slot, NSString **why
         if (sample) CFRelease(sample);
         return no(why, [NSString stringWithFormat:@"a sample could not be read: %@", mac_reason(error)]);
     }
+    if (v->png) {
+        if (slot) slot->pixels = png_decode(v, sample);
+        CFRelease(sample);
+        return !slot || slot->pixels || no(why, @(png_problem ?: "invalid PNG sample"));
+    }
     OSStatus status = VTDecompressionSessionDecodeFrame(v->decoder, sample, flags, slot, NULL);
     CFRelease(sample);
     return !status || no_status(why, "a sample was refused", status);
@@ -424,7 +457,7 @@ static CVPixelBufferRef picture(VelashotVideo *v, uint32_t index, NSString **why
             if (!sent) break;
         }
     } @finally {
-        OSStatus status = VTDecompressionSessionWaitForAsynchronousFrames(v->decoder);
+        OSStatus status = v->decoder ? VTDecompressionSessionWaitForAsynchronousFrames(v->decoder) : 0;
         if (status) atomic_store(&v->trouble, status);
     }
     if (!sent) return NULL;
@@ -460,10 +493,13 @@ static bool open_video(VelashotVideo *v, const char *path, uint64_t *info, NSStr
     }];
     if (dispatch_semaphore_wait(loaded, dispatch_time(DISPATCH_TIME_NOW, 10 * (int64_t)NSEC_PER_SEC))) return no(why, @"the movie did not open in 10 seconds");
     if (!track) return no(why, trouble ? mac_reason(trouble) : @"the file has no video");
-    if (!track.isDecodable || !track.canProvideSampleCursors || track.formatDescriptions.count != 1) return no(why, @"macOS cannot decode this kind of video");
+    if (!track.canProvideSampleCursors || track.formatDescriptions.count != 1) return no(why, @"macOS cannot decode this kind of video");
     AVSampleCursor *first = [track makeSampleCursorAtFirstSampleInDecodeOrder];
     if (!first) return no(why, @"the video has no pictures");
     v->format = (CMVideoFormatDescriptionRef)CFRetain((__bridge CFTypeRef)track.formatDescriptions.firstObject);
+    // AVFoundation indexes PNG-in-MOV but VideoToolbox has no PNG decoder.
+    v->png = CMFormatDescriptionGetMediaSubType(v->format) == 'png ';
+    if (!v->png && !track.isDecodable) return no(why, @"macOS cannot decode this kind of video");
     const CMVideoDimensions size = CMVideoFormatDescriptionGetDimensions(v->format);
     if (size.width <= 0 || size.height <= 0 || size.width > 16384 || size.height > 16384) return no(why, @"a movie has 1 to 16384 pixels on each side");
     v->width = (uint32_t)size.width;
@@ -480,11 +516,14 @@ static bool open_video(VelashotVideo *v, const char *path, uint64_t *info, NSStr
     v->primaries = named ? CVColorPrimariesGetIntegerCodePointForString(named) : 2;
     // Take the decoder's own pixels when `convert` reads them, then the nearest
     // ones without packing, then 16 bits for each part.
-    if (!open_decoder(v, v->gbr ? kCVPixelFormatType_444YpCbCr8BiPlanarFullRange : 0, why)) return false;
+    if (v->png) {
+        v->premultiplied = false;
+        v->last = NONE;
+    } else if (!open_decoder(v, v->gbr ? kCVPixelFormatType_444YpCbCr8BiPlanarFullRange : 0, why)) return false;
     CVPixelBufferRef sample = picture(v, 0, why);
     if (!sample) return false;
     OSType type = CVPixelBufferGetPixelFormatType(sample), nearest = kCVPixelFormatType_4444AYpCbCr16;
-    if (!readable(type)) {
+    if (!v->png && !readable(type)) {
         if (type == 'p420' || type == 'P420') nearest = kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange;
         if (type == 'pf20') nearest = kCVPixelFormatType_420YpCbCr10BiPlanarFullRange;
         if (type == 'p422') nearest = kCVPixelFormatType_422YpCbCr10BiPlanarVideoRange;
@@ -516,8 +555,8 @@ static bool open_video(VelashotVideo *v, const char *path, uint64_t *info, NSStr
     info[11] = v->orientation;
     info[12] = (uint64_t)v->primaries;
     info[13] = curve ? (uint64_t)CVTransferFunctionGetIntegerCodePointForString(curve) : 2;
-    info[14] = v->gbr ? 0 : matrix ? (uint64_t)CVYCbCrMatrixGetIntegerCodePointForString(matrix) : 2;
-    info[15] = v->gbr || (range && CFEqual(range, kCFBooleanTrue));
+    info[14] = v->gbr || v->png ? 0 : matrix ? (uint64_t)CVYCbCrMatrixGetIntegerCodePointForString(matrix) : 2;
+    info[15] = v->gbr || v->png || (range && CFEqual(range, kCFBooleanTrue));
     info[16] = v->alpha && v->premultiplied;
     info[17] = type;
     return true;
@@ -777,45 +816,61 @@ static bool convert(VelashotVideo *v, CVPixelBufferRef from, uint64_t *canvas, u
         if (canvas) canvas[8] = 0;   // Wakes it, see mac_wake_mut.
         for (size_t x = 0; x < w; x++) alpha[x] = 1;
         for (size_t y = 0; y < h; y++) {
-            read_luma(&s, y, luma, alpha);
-            size_t a = y, b = y;
-            float u = 0;
-            if (s.down == 2) between(y, downMid, ch, &a, &b, &u);
-            // Neighboring rows share their color, so keep two of them.
-            for (int k = 0; k < 2; k++) {
-                const size_t want = k ? b : a;
-                if (held[want & 1] == want) continue;
-                read_chroma(&s, want, rows[want & 1][0], rows[want & 1][1]);
-                held[want & 1] = want;
-            }
-            const float *b0 = rows[a & 1][0], *r0 = rows[a & 1][1], *b1 = rows[b & 1][0], *r1 = rows[b & 1][1];
-            for (size_t x = 0; x < cw; x++) {
-                mb[x] = b0[x] + (b1[x] - b0[x]) * u;
-                mr[x] = r0[x] + (r1[x] - r0[x]) * u;
-            }
-            if (s.across == 2) {
-                for (size_t x = 0; x < w; x++) {
-                    size_t p, q;
-                    float t;
-                    between(x, acrossMid, cw, &p, &q, &t);
-                    blue[x] = mb[p] + (mb[q] - mb[p]) * t;
-                    redd[x] = mr[p] + (mr[q] - mr[p]) * t;
+            if (v->png) {
+                const uint8_t *row = s.base[0] + y * s.stride[0];
+                if (s.type == kCVPixelFormatType_64RGBALE) {
+                    const uint16_t *p = (const uint16_t *)row;
+                    for (size_t x = 0; x < w; ++x, p += 4) {
+                        for (int k = 0; k < 3; ++k) rgb[3*x+k] = p[k] / 65535.0f;
+                        alpha[x] = p[3] / 65535.0f;
+                    }
+                } else {
+                    for (size_t x = 0; x < w; ++x, row += 4) {
+                        for (int k = 0; k < 3; ++k) rgb[3*x+k] = row[2-k] / 255.0f;
+                        alpha[x] = row[3] / 255.0f;
+                    }
                 }
             } else {
-                memcpy(blue, mb, w * sizeof(float));
-                memcpy(redd, mr, w * sizeof(float));
-            }
-            for (size_t x = 0; x < w; x++) {
-                float *to = rgb + x * 3;
-                if (v->gbr) {
-                    // Brightness is green, and the other two carry an offset.
-                    to[0] = redd[x] + 128 / 255.0f;
-                    to[1] = luma[x];
-                    to[2] = blue[x] + 128 / 255.0f;
+                read_luma(&s, y, luma, alpha);
+                size_t a = y, b = y;
+                float u = 0;
+                if (s.down == 2) between(y, downMid, ch, &a, &b, &u);
+                // Neighboring rows share their color, so keep two of them.
+                for (int k = 0; k < 2; k++) {
+                    const size_t want = k ? b : a;
+                    if (held[want & 1] == want) continue;
+                    read_chroma(&s, want, rows[want & 1][0], rows[want & 1][1]);
+                    held[want & 1] = want;
+                }
+                const float *b0 = rows[a & 1][0], *r0 = rows[a & 1][1], *b1 = rows[b & 1][0], *r1 = rows[b & 1][1];
+                for (size_t x = 0; x < cw; x++) {
+                    mb[x] = b0[x] + (b1[x] - b0[x]) * u;
+                    mr[x] = r0[x] + (r1[x] - r0[x]) * u;
+                }
+                if (s.across == 2) {
+                    for (size_t x = 0; x < w; x++) {
+                        size_t p, q;
+                        float t;
+                        between(x, acrossMid, cw, &p, &q, &t);
+                        blue[x] = mb[p] + (mb[q] - mb[p]) * t;
+                        redd[x] = mr[p] + (mr[q] - mr[p]) * t;
+                    }
                 } else {
-                    to[0] = luma[x] + 2 * (1 - kr) * redd[x];
-                    to[2] = luma[x] + 2 * (1 - kb) * blue[x];
-                    to[1] = (luma[x] - kr * to[0] - kb * to[2]) / kg;
+                    memcpy(blue, mb, w * sizeof(float));
+                    memcpy(redd, mr, w * sizeof(float));
+                }
+                for (size_t x = 0; x < w; x++) {
+                    float *to = rgb + x * 3;
+                    if (v->gbr) {
+                        // Brightness is green, and the other two carry an offset.
+                        to[0] = redd[x] + 128 / 255.0f;
+                        to[1] = luma[x];
+                        to[2] = blue[x] + 128 / 255.0f;
+                    } else {
+                        to[0] = luma[x] + 2 * (1 - kr) * redd[x];
+                        to[2] = luma[x] + 2 * (1 - kb) * blue[x];
+                        to[1] = (luma[x] - kr * to[0] - kb * to[2]) / kg;
+                    }
                 }
             }
             if (bytes) {

@@ -5,10 +5,16 @@
 ## How it works
 
 1. `tracewide.exposeBy` prepares the plan, the tables of lights, probes and reservoirs, and the sample points. Probe and reservoir records are built on Metal and read back for reuse. Then it asks `gpuwide.expose` for the film.
-2. `native/mac/gpu_wide.m` copies the arrays to the GPU with 32-bit words, builds Metal's ray tracing structures from the meshes and objects of the World, and runs the shader in tiles of 512 by 512 pixels.
+2. `native/mac/gpu_wide.m` copies the arrays to the GPU with 32-bit words, builds Metal's ray tracing structures from the meshes and objects of the World, and runs the shader in tiles of up to 512 by 512 pixels.
 3. The film comes back in the layout of `tracewide.spread`. With `--gpu`, the built-in denoiser runs the translated `trace.denoise` passes. Optional caustics and light shafts then use the same scene on Metal.
 
 The shader `native/mac/shaders/wide.metal` is made by a program. `translate.py` reads the Vela source of `tracewide.pixel` and of every function that it calls, and writes the same code in Metal. So a feature of the CPU tracer cannot be missing on the GPU, and both follow the same random numbers. `wide_core.metal` holds what is written by hand: numbers and vectors, ray casts through Metal's structures, holes and balls, and the kernel.
+
+### Metal path pacing
+
+Velashot tests alpha coverage during triangle intersection. A rejected hit continues traversal within that cast. The scheduler counts cutout objects and instances and divides a ray-segment budget by the bounce limit. At 1,024 cutouts this drops to 1 Mi segments on Apple GPU family 9 or later and 64 Ki on earlier devices. Measured GPU time still adjusts the sample count toward 160 ms per submission. Slow single-sample batches shrink subsequent tiles, and the cached scene retains the cap for matching sample and bounce counts.
+
+Only the two path passes can retry a Metal timeout or interactivity preemption. The dispatcher waits for each command, clears the affected rectangle, halves its longer edge and restarts each child at sample zero with the original frame coordinates. This discards partial sums and preserves absolute sample order. The dispatcher stops after 64 retry splits or when both edges are at most 16 pixels. Auxiliary passes including atomic photon accumulation fail immediately. The native harness in `tests/gpuwide.py` exercises coverage, reset boundaries, timing and retry limits without triggering a driver watchdog.
 
 ### After a change in a traced package
 

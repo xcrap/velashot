@@ -55,6 +55,8 @@ gradelook.grainFrame(mut look, frame, 0)
 gradefilm.develop(mut c, look)
 ```
 
+`color.cube` accepts a uniform `LUT_3D_INPUT_RANGE lo hi` before the first row. Both numbers must be finite and `lo` must be smaller than `hi`. Use `DOMAIN_MIN` and `DOMAIN_MAX` for separate channel limits. Combining the two forms produces a duplicate-header error. Project LUT diagnostics include the line number and the exact spelling of an unknown keyword.
+
 A look is a `u64[]` of 64 words named in `gradelook`, one for every field of CinemaGrade with its default.
 
 | Function | Does |

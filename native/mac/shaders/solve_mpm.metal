@@ -1,6 +1,6 @@
 // Made by solve.py from solve_core.metal, solve_mpm_core.metal and the
 // packages below. Do not edit: change those and run it again.
-// from 879102c431b2603ec182d433ac64e6ca1032fe83: fluid liquid mesh mpm mpmmatter mpmsvd num solve vec
+// from 75be05e1561457529c8a6df4e05911de9b1f6df0: fluid liquid mesh mpm mpmmatter mpmsvd num solve vec
 // What every solver on the GPU shares: numbers, vectors, sums over all cells and
 // prefix sums. solve.py puts the kernels that it makes from the packages behind it.
 #include <metal_stdlib>
@@ -725,6 +725,12 @@ static float mpmmatter_settle(S_ s, W_ w, uint at, float before, float dt) {
     x = num_log(num_clamp(x, least, 100.0f));
     y = num_log(num_clamp(y, least, 100.0f));
     z = num_log(num_clamp(z, least, 100.0f));
+    if (((kind == 0u) && before > 1.0f) && mesh_finite(before)) {
+        float shift = num_log(num_min(before, 10000.0f)) / 3.0f;
+        x = x + shift;
+        y = y + shift;
+        z = z + shift;
+    }
     float sum = x + y + z;
     float mean = sum / 3.0f;
     float hx = x - mean;
@@ -773,6 +779,9 @@ static float mpmmatter_settle(S_ s, W_ w, uint at, float before, float dt) {
     float v = lambda * after;
     mpmsvd_even(s, mpmsvd_U, 2.0f * mu * x + v, 2.0f * mu * y + v, 2.0f * mu * z + v, mpmmatter_TAU);
     mpmsvd_join(s, num_exp(x), num_exp(y), num_exp(z), mpmsvd_F);
+    if (kind == 0u) {
+        return num_exp(num_clamp(sum - after, 0.0f, num_log(10000.0f)));
+    }
     return num_clamp(jp * num_exp(num_clamp(sum - after, -2.0f, 2.0f)), 0.1f, 10.0f);
 }
 
@@ -940,6 +949,10 @@ far_call static float liquid_distance(W_ w, uint at, float3 p) {
     float d = real_of(w[at + liquid_solidSizes + 3u]);
     if (shape == 0u) {
         return sqrt(p.x * p.x + p.y * p.y + p.z * p.z) - a;
+    }
+    if (shape == 6u) {
+        float y = num_max(0.0f, num_abs(p.y) - b);
+        return sqrt(p.x * p.x + y * y + p.z * p.z) - a;
     }
     if (shape == 1u) {
         float x = num_abs(p.x) - a;

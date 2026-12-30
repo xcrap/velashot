@@ -20,7 +20,7 @@ Files are in `src/stage/text` unless a folder is given.
 | odometer.blood | done | The caller mixes the flash color, see Functions |
 | type_passes.blood | done | With its own glow and ripple, see Differences |
 | reveal.blood, reveal_painters.blood | done | |
-| captions.blood | done | Upstream writes SRT and WebVTT and does not read them. A plate is a color, not a `Surface` |
+| captions.blood | done | WebVTT text escapes ampersands and angle brackets. The project SRT reader drops recognized style tags and ASS overrides, turns line breaks into newlines and keeps literal comparisons. A plate is a color, not a `Surface` |
 | stage/draw.blood | done | `draw_masked_rise` and `draw_slot_roll` here. The rest is in `stage`, see [stage.md](stage.md) |
 | stage/effects/glow.blood, turbulent_displace.blood | done | In `effect`, see [vector2d.md](vector2d.md). The type passes keep their own short versions: their ripple has one octave and a clear edge |
 | captions_tests, captions_ext_tests, display_tests, font_collection_tests, metrics_tests, raster_tests, reveal_tests, settle_tests, type_style_tests | done | Checks of view nodes, draw bands and packed effect words became checks of pixels and geometry |
@@ -70,6 +70,8 @@ font.measure(d, s, pt)  caret(run, i)  metrics(d, pt)  ink(d, s, pt)
 font.render(mut c, d, s, x, y, pt, ink, alpha)   // x, y is the top left of the line box
 font.path(d, s, x, y, pt) -> u64[]               // a Path to fill, stroke or warp
 ```
+
+`typeset` estimates accented Latin letters from their base glyphs and uses proportional widths for ligatures and common punctuation. Combining marks take no advance and retain kerning between the surrounding base letters. `tableCovers` still reports exact membership in the measured 99-glyph set.
 
 `font.write` and `font.advance` keep their old results, without ligatures or fallback. With a font from `font.joined(d)` they join letters such as "fi" and do as `font.render` and `font.measure`. The stage joins them in every font of the film's own but one from `font.plain(d)`.
 

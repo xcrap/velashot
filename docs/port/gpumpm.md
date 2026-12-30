@@ -22,7 +22,9 @@ can select a processor with `mpm.stepOn(mut w, dt, gpu)` or
 entry points.
 
 The MPM solver uses temporary [solver buffers](gpusolve.md) 0–5, scratch
-62 and register 0. First each particle writes the quantities it would add
+62 and register 0. Moving solids use buffer 40 for interpolated poses.
+See [deformable bodies](elastic.md) for the updated sand volume correction
+and collider sweep. First each particle writes the quantities it would add
 to a node. A prefix sum and a sort put particles in cell order, then in
 particle order within each cell. Each node gathers those quantities from
 the surrounding cells. This keeps additions in a fixed order even when GPU
@@ -48,7 +50,7 @@ nested loops the Metal compiler on an M4 Pro lost the last row written by
 The first dry sand comparison failed with 6,259 active nodes against 2,198
 on the CPU.
 
-Run `./velashot test gpumpm gpusand mpm mpmmatter mpmsvd mpmshape sand sandsheet`.
+Run `./velashot test gpumpm gpusand mpm mpmvolume sweep mpmmatter mpmsvd mpmshape sand sandsheet`.
 The GPU tests check actual submissions, the command-line switch and forced
 CPU fallback. They also compare two runs bit for bit, check MPM positions,
 velocities, deformation, angular momentum, gravity and sticky contact,
@@ -57,6 +59,8 @@ depth difference after three sweeps of the 131 × 79 slope on this M4 Pro
 was 0.000000503 m.
 
 ## Measurements
+
+These measurements predate the 3ee755a sand volume and collider update.
 
 One M4 Pro run, including transfers. The large case drops a block of
 116,160 particles onto a ball in a 72 × 56 × 72 grid. Times cover the

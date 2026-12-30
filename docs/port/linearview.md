@@ -4,13 +4,15 @@ What the linear engine does with a finished frame: the glow, the bytes of the pr
 
 All functions take a plate `c`: 8 words (width, height, both as f64 bits, 4, zeros), then associated linear Rec. 709 RGBA as f64 bits, rows from the top. Its values are ones that a HALF can hold.
 
-## Metal preview
+## Metal compositing and preview
 
-`./velashot project preview PROJECT --engine linear --gpu` uses Metal to scale a crop in linear light, remove premultiplication for transparent previews, apply the Rec. 709 curve and pack BGRA bytes. This covers the display step of PNG, JPEG and raw previews. It leaves the original plate alone. Layer blending, glow, scopes, 16-bit proofs and EXR exports keep their CPU precision.
+`--engine linear --gpu` composites up to eight visible layers in a single Metal dispatch for preview, stills and movies. The supported modes are normal, add, multiply and matte. `native/mac/gpu_linear_stack.m` stages the decoded plates in a shared HALF buffer. `gpu_linear_stack.metal` tracks residuals when adding signed light and rounds to HALF at the end. Failed dispatches leave the destination clear for a CPU retry. The CPU still handles glow, scopes, 16-bit proof conversion and EXR encoding.
+
+`./velashot project preview PROJECT --engine linear --gpu` uses Metal to scale a crop in linear light, remove premultiplication for transparent previews, apply the Rec. 709 curve and pack BGRA bytes. This covers the display step of PNG, JPEG and raw previews. It leaves the original plate alone.
 
 `native/mac/gpu_linear.m` passes the cropped pixels and interpolation weights to `native/mac/shaders/gpu_linear.metal`. The output is copied only after a successful dispatch. Nonfinite samples, severe cancellation of signed light or a missing device leave that conversion to the CPU, with a diagnostic on stderr. Without `--gpu` the original CPU implementation runs throughout.
 
-`projectlineardisplay` checks seven Metal windows against CPU output to within one code value and exercises a cancellation that requires double precision. `projectrenderlinear` checks a real transparent preview with Metal and again with the device disabled. On an M4 Pro, scaling a 1920 × 1080 transparent plate to 1280 × 720 took 12.4 ms on four CPU workers and 5.7 ms on Metal, median of five warm conversions including transfers. The first Metal call took 78 ms.
+`projectlineardisplay` checks seven Metal windows against CPU output to within one code value and exercises a cancellation that requires double precision. `projectrenderlinear` checks the four-layer shadow and light stack against CPU pixels and a transparent preview with Metal enabled and disabled. On an M4 Pro, scaling a 1920 × 1080 transparent plate to 1280 × 720 took 12.4 ms on four CPU workers and 5.7 ms on Metal, median of five warm conversions including transfers. The first Metal call took 78 ms.
 
 ## Coverage
 

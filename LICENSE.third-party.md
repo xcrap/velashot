@@ -1,4 +1,4 @@
-<!-- Bloodshot's THIRD-PARTY-NOTICES.md at c3226e3, unchanged below this line. Paths are Bloodshot's. Velashot includes only part of what it lists. -->
+<!-- Bloodshot's THIRD-PARTY-NOTICES.md at 3ee755a, unchanged below this line. Paths are Bloodshot's. Velashot includes only part of what it lists. -->
 # Third-Party Notices
 
 Bloodshot is released under the MIT License (see [LICENSE](LICENSE)). It also includes or derives from the following third-party works.
@@ -33,6 +33,43 @@ License: **Apache License, Version 2.0** (reproduced verbatim below from the ups
 
 The analytic Henyey–Greenstein + Draine approximate Mie scattering phase function for water droplets (fog, clouds, and steam) in `src/mac/shaders/pathtrace_aether_trace_phase.metal.inc` (`ae_hg_draine_params`, `ae_eval_draine_norm`, `ae_sample_draine_cos`; also referenced in `src/mac/shaders/pathtrace_aether_sim.metal.inc`) is adapted from Jendersie and d'Eon (2023), SIGGRAPH 2023 Talks.
 License: **MIT License** (reproduced below).
+
+## Physika Deformable Simulation Adaptations (`voyager-so/physika`)
+
+The following files adapt algorithms or curated reference tables from [`voyager-so/physika`](https://github.com/voyager-so/physika/tree/8afe8689e6494778b46c5f6d72001c03178362d1) (commit `8afe8689e6494778b46c5f6d72001c03178362d1`, strictly from `cloth/` and `engine/`):
+
+- `src/sim/avbd/barrier.blood` and `src/sim/avbd/self_contact.blood`: the closed-form `C^1` landing-brake potential (`brake_energy`, `brake_deriv`, `brake_hess`), its critical-damping scaling, and the `u < 0.1` adaptive barrier hardening ratio (`barrier_deriv(u) / barrier_deriv(0.2)`), adapted from `cloth/src/solver.cpp`.
+- `src/sim/avbd/bdf2.blood`: the opt-in variable-step BDF2 share `w^2 / (1 + 2 w)`, shock-capturing acceleration limiter, and contact-zeroed inertial target fallback, adapted from `cloth/src/solver.cpp`.
+- `src/sim/avbd/chamber.blood`: the closed-shell half-edge orientation check, divergence-theorem anchored signed volume, isothermal ideal-gas potential, and hydrostatic liquid-filling potential, adapted from `cloth/src/solver.cpp`.
+- `src/sim/avbd/cst.blood`: the hyperbolic Kawabata KES-FB1 `LT` tensile crimp and exponential compression buckling curve parameterizations, adapted from `cloth/src/solver.cpp`.
+- `src/sim/avbd/report.blood`: the residual correction-speed stopping criterion, `AvbdStepReport` receipt shape, and area-weighted median Peirce (1930) bending-length subdivision rule, adapted from `cloth/src/solver.cpp`, `cloth/include/physika_cloth.h`, and `cloth/src/api.cpp`.
+- `src/sim/avbd/seam.blood`: the `C^1` Huber pull-force cap and its quadratic secant majorizer (`max_force / z`), the PSD-projected bilateral strut Hessian (`max(0, f / l)`), and single-most-overloaded sequential seam ripping (Rots 2001 sequentially linear analysis), adapted from `cloth/src/part.h` and `cloth/src/solver.cpp`.
+- `src/sim/contact/predicates.blood`, `src/sim/contact/bvh.blood`, and `src/sim/contact/ccd.blood`: the grow-expansion `orient3d` and SoS segment/triangle crossing structure (adapted from `cloth/src/tangle.h`), the depth-first skip-link median-split refittable AABB BVH (`Box`, `Tree`), and the degenerate-safe closest-point checks and linear separating-plane certification (adapted from `cloth/src/near.h`).
+- `src/sim/contact/untangle.blood` and `src/sim/contact/mesh_collider.blood`: the intersection-cut representation, grazing-angle damping (`calm`), exact endpoint derivative (`pull`), and alternating-projection pinch feasibility (adapted from `cloth/src/tangle.h` and `cloth/src/solver.cpp`), and the deforming kinematic surface-collider framing and swept-AABB BVH refit (adapted from `cloth/src/shell.h` and `cloth/src/near.h`).
+- `src/sim/fracture/ejecta.blood`: energy-budgeted impact cratering (affordable crater radius, chip count, and new-surface fracture work `G_c * A_new`) and momentum-verified fracture ejecta velocity assignment with a strict kinetic-energy ceiling, adapted from `engine/solvers/fracture/cut.cpp` and `engine/solvers/rigid/impact.cpp`.
+- `src/sim/hair/block6.blood`, `src/sim/hair/strand.blood`, `src/sim/hair/groom.blood`, `src/sim/hair/volume.blood`, and `src/sim/hair/volume_grid.blood`: the implicit Cosserat discrete-elastic-rod 6x6 saddle-point block-tridiagonal Newton sweep (with `2 tan(theta/2)` Darboux curvature, second-order Hessian stabilization, axial-tension stiffening, and Aitken relaxation), twist-free parallel-transport frames and sag-free groom-hold rest-curvature preload, nominal Cox thin-fibre drag constant, substep root interpolation, implicit linearized contact-plane penalty with Coulomb friction, and the Eulerian hair-hair volume grid (trilinear segment-spot deposition, 27-cell `1-2-1` smoothing, CFL-capped Van Wyk specific pressure, implicit inter-strand friction and `cling` coupling, root-spacing cell-size heuristic, and hair-air entrainment blend), adapted from `cloth/src/hair/strand.h`, `cloth/src/hair/groom.h`, `cloth/src/hair/groomed.h`, and `cloth/src/hair/stages.h`.
+- `src/sim/rigid/glue_equilibrium.blood`: the 6x6 block-LDL^T static equilibrium solver with minimum-degree static condensation, pivot-level Tikhonov pinning, and primal-dual Douglas-Rachford/ADMM Coulomb-cone support balancing for glued fracture assemblies, adapted from `engine/solvers/fracture/equilibrium.h` and `engine/solvers/fracture/glue.cpp`.
+- `src/sim/rigid/squeeze.blood`: the `SqueezeGraph` opposing-bearing recoil exchange criterion, guided-body coupling rule, logarithmic iteration-budget estimate, and common-pressure-mode impulse transmission formula, adapted from `engine/solvers/rigid/stack.h`.
+- `src/sim/rigid/stack.blood`: the adaptive stack-depth velocity iteration budget, surface-speed convergence early-out criterion, and thin-sheet 20-iteration floor, adapted from `engine/solvers/rigid/stack.h` and `engine/solvers/rigid/iterations.h`.
+- `src/sim/solid/energy.blood` and `src/sim/solid/solver.blood`: the mean-dilatation (F-bar / B-bar) hyperelastic Neo-Hookean Q1 hex energy with `C^2` convex `j < 0.01` inversion continuation, exact analytic nodal gradients, PSD-projected `3x3`-block cell Hessians, affine-invariant cut-cell empty-octant stabilizer, node-to-cell CSR indexing, quadrature-lumped nodal mass, and coupled incremental-potential solver contract, adapted from `cloth/src/inside.h`.
+- `src/sim/solid/fcm.blood`: the centered Cartesian FCM grid, 4x4x4 sub-voxel octant quadrature, skin-cut virtual-node splitting, face-corner union-find, and inward-nudged trilinear skin binding (adapted from `cloth/src/solid.h`), and the trilinear quadrature-lumped nodal mass (adapted from `cloth/src/inside.h`).
+- `src/sim/solid/lids.blood`: the open-mesh coincident-rim welding, 2-manifold island orientation, edge-length-weighted centroid-fan hole capping, and mean generalized winding-number solid classification (`0.78` threshold), adapted from `cloth/src/lids.h`.
+- `src/sim/xpbd/presets.blood`: curated measured SI `ClothMaterial` (`cotton`, `jersey`) and keratin `RodMaterial` fibre reference table values, adapted from `cloth/` (with the underlying published sources cited on each preset).
+- `src/sim/xpbd/plastic.blood`: the `C = F^T F` elastic certification bound, deviatoric log-strain (Hencky) tetrahedral plasticity return map, and post-rounding binary32 rest-metric determinant guard, adapted from `engine/solvers/deformable/solid_plastic.h`.
+
+Upstream `cloth/` and `engine/` are dual-licensed under `MIT OR Apache-2.0`; Bloodshot elects the **MIT License** (reproduced verbatim below from `cloth/LICENSE-MIT` and `engine/LICENSE-MIT` at that commit):
+
+```text
+MIT License
+
+Copyright (c) 2026 Nullframe, Inc.
+
+Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated documentation files (the "Software"), to deal in the Software without restriction, including without limitation the rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the Software, and to permit persons to whom the Software is furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+```
 
 ---
 

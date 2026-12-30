@@ -1,6 +1,6 @@
 // Made by solve.py from solve_core.metal, solve_liquid_core.metal and the
 // packages below. Do not edit: change those and run it again.
-// from 6a1c02dafd563d476f6843e10c7a562f1332a9a6: fluid liquid liquidgrid liquidpressure liquidsheet liquidsolid liquidsolver liquidsystem liquidtension liquidviscosity num solve vec
+// from e400df640a9d550ccbe5de93b7088420f073ec3e: fluid liquid liquidgrid liquidpressure liquidsheet liquidsolid liquidsolver liquidsystem liquidtension liquidviscosity num solve vec
 // What every solver on the GPU shares: numbers, vectors, sums over all cells and
 // prefix sums. solve.py puts the kernels that it makes from the packages behind it.
 #include <metal_stdlib>
@@ -656,6 +656,10 @@ far_call static float liquid_distance(W_ w, uint at, float3 p) {
     float d = real_of(w[at + liquid_solidSizes + 3u]);
     if (shape == 0u) {
         return sqrt(p.x * p.x + p.y * p.y + p.z * p.z) - a;
+    }
+    if (shape == 6u) {
+        float y = num_max(0.0f, num_abs(p.y) - b);
+        return sqrt(p.x * p.x + y * y + p.z * p.z) - a;
     }
     if (shape == 1u) {
         float x = num_abs(p.x) - a;

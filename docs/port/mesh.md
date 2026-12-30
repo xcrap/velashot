@@ -15,7 +15,7 @@ Primitives, curves, modeling tools and mesh files, in five packages: `mesh`, `sp
 | geometry/mesh/sweep3d.blood | done | |
 | geometry/mesh/ribbon3d.blood | done | |
 | geometry/mesh/patch3d.blood | done | `patch`, with the points from `spline.pose`. A stored mesh takes the place of the Metal records and their seals. Upstream allows 256 of them in a frame and one writer for each; here any number can be stored |
-| geometry/mesh/mesh3d_extrude.blood | done | |
+| geometry/mesh/mesh3d_extrude.blood | done | Bevels account for the narrowest gap between holes and the outer rim, and between neighboring holes. |
 | geometry/mesh/mesh3d_bevel.blood | done | |
 | geometry/mesh/mesh3d_hardsurface.blood | done | |
 | geometry/mesh/mesh3d_parts.blood | done | |

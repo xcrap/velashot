@@ -30,10 +30,12 @@ function prepareCapture(data) {
   data.spec={name:'capture',scale:1,distance:0}
   data.summary={fps}
   data.contacts=new Uint8Array(frames)
+  data.soles=new Uint8Array(frames)
   data.curves={confidence:confidence.map(row=>row.reduce((a,b)=>a+b,0)/row.length)}
   $('curve').replaceChildren(new Option('Joint confidence','confidence'))
   if(support){
     for(const [side,key] of ['left','right'].entries()){
+      for(const [a,b] of support.intervals[key])for(let i=a;i<b;i++)data.soles[i]|=1<<side
       for(const runs of [support.intervals,support.toe_pads]){
         for(const [a,b] of runs?.[key]??[])for(let i=a;i<b;i++)data.contacts[i]|=1<<side
       }
@@ -101,7 +103,8 @@ light.shadow.normalBias=.003
 light.shadow.bias=-.00006
 const rim=new T.DirectionalLight(0xc5dbff,3.2)
 rim.position.set(-3,4,-3)
-scene.add(light,rim,new T.HemisphereLight(0xf6f7ff,0xc2b19d,1.55))
+const sky=new T.HemisphereLight(0xf6f7ff,0xc2b19d,1.55)
+scene.add(light,rim,sky)
 const floor=new T.Mesh(new T.PlaneGeometry(80,80), new T.MeshStandardMaterial({color:0x535e6b,roughness:1}))
 floor.rotation.x=-Math.PI/2
 floor.position.y=-.002
@@ -133,7 +136,7 @@ function resetView() {
 }
 async function load(data) {
   const bytes=Uint8Array.from(atob(data.glb),c=>c.charCodeAt(0))
-  const {scene:model,animations:[animation]}=await new GLTFLoader().parseAsync(bytes.buffer,'')
+  const {scene:model,animations:[animation]}=await new GLTFLoader().parseAsync(bytes.slice().buffer,'')
   const mixer=new T.AnimationMixer(model)
   const action=mixer.clipAction(animation)
   action.setLoop(T.LoopOnce,1)
@@ -143,7 +146,7 @@ async function load(data) {
   const helper=new T.SkeletonHelper(model)
   helper.material.depthTest=false
   helper.renderOrder=3
-  return {data,model,helper,action,mixer,bytes,root:model.getObjectByName('Root'),duration:animation.duration}
+  return {data,model,animation,helper,action,mixer,bytes,root:model.getObjectByName('Root'),duration:animation.duration}
 }
 function dispose(item) {
   scene.remove(item.model,item.helper)
@@ -178,12 +181,13 @@ function switchTo(next,keepPhase=false) {
     if(current){
       dispose(current)
     }
-    if(!current)for(const el of document.querySelectorAll('button,select'))el.disabled=false
+    if(!current)for(const el of document.querySelectorAll('button,select,input'))el.disabled=false
     current=item
     index=next
     scene.add(item.model,item.helper)
     item.helper.visible=helperVisible
     const {data}=item, {spec,summary}=data
+    editor.select(item)
     $('status').style.display='none'
     lastFrame=-1
     if(direct){
@@ -198,7 +202,7 @@ function switchTo(next,keepPhase=false) {
     $('caption').textContent=`${spec.mass_kg} kg  ·  ${spec.box_size.map(x=>Math.round(100*x)).join(' × ')} cm`
     $('steps').textContent=data.steps
     $('moment').textContent=metrics.moment_nm(summary.moment_nm.max)
-    $('feedback').textContent=live?'Adjust a control to direct another take.':'Offline replay · Edit with velashot performance studio.'
+    $('feedback').textContent=live?'Adjust a control to direct another take.':'Use performance studio to recompile these direction settings.'
     resetView()
     fieldsUI(spec)
     tabs()
@@ -271,15 +275,15 @@ function download(value,name,type){
   link.click()
   setTimeout(()=>URL.revokeObjectURL(link.href),1000)
 }
-$('save').onclick=()=>download(current.bytes,current.data.spec.name+'.glb','model/gltf-binary')
+$('save').onclick=()=>editor.exportGLB()
 $('direction').onclick=()=>download(JSON.stringify(draft,null,2),draft.name+'.direction.json','application/json')
 function toggle(id,change){
   $(id).onclick=()=>{const enabled=$(id).ariaPressed!=='true';$(id).ariaPressed=String(enabled);change(enabled)}
 }
 toggle('balance',v=>balance.visible=v)
 toggle('skeleton',v=>{helperVisible=v;current.helper.visible=v})
-toggle('follow',v=>{fit=v;resetView()})
-$('reset').onclick=resetView
+toggle('follow',v=>{fit=v;editor.manual()})
+$('reset').onclick=()=>editor.manual()
 function play(v){playing=v;$('play').textContent=v?'Pause':'Play'}
 $('play').onclick=()=>{if(time>=current.duration)time=0;play(!playing)}
 $('curve').onchange=()=>{lastFrame=-1}
@@ -332,6 +336,7 @@ function plot(data,i){
     ctx.fillStyle=row===2?'#ff995b':'#7adcc6'
     for(let j=0;j<values.length-1;j++)if(data.contacts[j]&(1<<row))ctx.fillRect(x(j),y,x(j+1)-x(j)+.4,14)
   }
+  editor.markers(ctx,x)
   ctx.fillStyle='#f1f2ed';ctx.fillRect(x(i)-1,0,3,h-6)
   $('metric').textContent=metrics[$('curve').value](values[i])
 }
@@ -353,7 +358,7 @@ function tick(now){
       reference.model.position.z=root.position.z-reference.root.position.z
       reference.model.updateMatrixWorld(true)
     }
-    if(fit){
+    if(fit&&orbit.enabled){
       const z=root.position.z+(direct?0:.21*data.spec.scale)
       const x=root.position.x
       camera.position.x+=x-pivotX;orbit.target.x=x;pivotX=x
@@ -377,14 +382,16 @@ function tick(now){
         footMark.position.set(x,.005,z)
         dot.material.color.setHex(data.curves.margin_m[i]<0?0xff995b:0x7adcc6)
       }
+      editor.frame(i)
       plot(data,i);lastFrame=i
     }
-    orbit.update()
+    if(orbit.enabled)orbit.update()
+    else editor.direct()
     renderer.render(scene,camera)
   }
   requestAnimationFrame(tick)
 }
 // Prevent events before the first asynchronous GLB parse completes.
-for (const el of document.querySelectorAll('button,select')) el.disabled=true
+for (const el of document.querySelectorAll('button,select,input')) el.disabled=true
 switchTo(0)
 requestAnimationFrame(tick)

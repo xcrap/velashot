@@ -1,6 +1,6 @@
 # project
 
-From a project file to frames, sound and finished movies, and the command `./velashot project`. The pictures are painted on the processor, in 64-bit floats, where Bloodshot uses Metal. A frame depends only on the project and its number: any count of workers gives the same bits.
+From a project file to frames, sound and finished movies, and the command `./velashot project`. The native painter defaults to 64-bit CPU arithmetic. The `--gpu` option enables Metal layer, adjustment, matte and effect kernels. The linear engine also has a [Metal layer stack](linearview.md).
 
 Run the tests with `VELASHOT_TEST_JOBS=2 ./velashot test` and the names in the table. Tests that make their own films need ffmpeg.
 
@@ -46,7 +46,7 @@ project/schema/varispeed.blood and scripts/project/varispeed.c, the sound of a s
 | project_capacity.blood | partial | `projecthostplayer.capacity`. `peak_triangles` and `peak_strokes` are left out, because the painter has neither budget |
 | project_linear.blood | done | `projecthostlinear` |
 | project_linear_preview.blood | done | `projectrenderlinear`, with the counters of the cache |
-| project_preview.blood | replaced | Upstream's preview is a second program behind a pipe. Here `projectclipreview` draws in its own process, so that protocol has no reader. What it refuses is refused there |
+| project_preview.blood | replaced | The JSONL renderer works directly on stdin. The optional AppKit timeline in `native/mac/project_window.m` drives a persistent instance over pipes |
 | project_offcanvas_tests, project_player_tests .blood | done | in `projecthostplayer` and `projectrender`. The stroke canvases have no counterpart |
 
 ### project/cli
@@ -134,6 +134,17 @@ Frames of 1920 x 1080 on a Mac with 14 cores that was busy with other builds (lo
 | a preview request of the linear engine with glow, load 60 | 520 to 840 |
 
 `reel.mp4` is H.264 High, 1920 x 1080, yuv420p, BT.709, 90 frames in 3.0 s with AAC at 48 kHz, as ffprobe reads it. Three of upstream's samples (`groups`, `text`, `comp-motion`) were rendered to movies as well.
+
+## Project changes through Bloodshot 3ee755a
+
+- `preview --window` supports seeks, playback, clip grading, particle edits, undo and saving a new file. `--window-shot PNG` renders the same window offscreen. See the [editing guide](../guide/editing.md).
+- `turbulent_displace.ramp` adds six scalar fields to the packed effect. Omitting it keeps the original nine arguments. Both CPU and Metal evaluate the strength at pixel centers.
+- The video probe keeps color primaries and transfer tags. Ordinary BT.709 exports reject unsupported transfers on visible clips and their child compositions. FFmpeg converts supported non-BT.709 SDR tags.
+- Automatic engine selection can promote 32 or more visible cuts to the native compositor within its 32-file limit. Inputs needing SDR primary or transfer conversion remain on FFmpeg in this path.
+- WebM VP8 and VP9 alpha metadata selects the appropriate libvpx decoder during FFmpeg rendering and proxy creation. The SDR conversion path preserves alpha with a separate mask and handles odd fitted widths by padding and cropping color planes.
+- With at least 16 active FFmpeg inputs, each decoder and the filter graph run with one thread. This limits the number of threads when many clips overlap or a project contains many cuts.
+- FFmpeg sound seeks now anchor non-48 kHz media at the clip in-point on a common sample and microsecond boundary. A fade affects the seek of its own clip.
+- QuickTime PNG samples use ImageIO and retain straight alpha at 8 or 16 bits. The reader checks dimensions, complete image data and critical chunk CRCs before decoding.
 
 ## Differences
 

@@ -1,5 +1,7 @@
 # What of Bloodshot is here, and what is not
 
+**30 December 2026** · [Upstream review, comparisons and open work](port/refresh.md) covers changes through Bloodshot 477f387. [Elastic simulation](port/elastic.md), [Metal compositing](port/linearview.md), the [Mac preview window](guide/editing.md) and [live performance capture and editing](guide/performance.md) now extend the historical port.
+
 Checked on 29 December 2026 at commit d0d79ad, against Bloodshot c3226e3. The first check was at 711fa65. What was missing then and is here now stands [at the end](#finished-since-the-first-check). The GPU work on fires, plumes, steam, sprites, rivers and 2D films came after d0d79ad. The rows below cover it. The totals are still those of d0d79ad. The reports in `docs/port/` say how each part was ported. This file says what a user of Bloodshot will not find.
 
 ## Changes since the audit
@@ -24,7 +26,7 @@ The totals below describe the historical source audit. The six browser files tha
 
 Files, names, flags, keys of a project, presets, error texts and reach were repeated at d0d79ad. The sample and the other lists are from 711fa65.
 
-Nothing was built or run for the totals and lists, and Bloodshot itself has never run on this Mac. So this file says that code exists and can be reached. That results are right is the business of the tests.
+The totals and lists describe source coverage. Later [frame measurements](port/refresh.md) used actual builds of Bloodshot and Velashot on the same Mac.
 
 ## Historical totals at d0d79ad
 
@@ -68,7 +70,7 @@ Everything here could work on this Mac. "Work" is a guess: small changes one pac
 | What | State | Why | What a user notices | Work |
 | --- | --- | --- | --- | --- |
 | `verify` and `--lint` on a 3D film | replaced | They paint every frame at 480 by 270 with 4 samples to look for broken and popping pixels. Upstream checks the numbers of the 3D scene and paints nothing. `--lint --no-pixels` and the check before a render do the same here | `verify` finds more, but takes longer: 3 minutes with 2 jobs for the 120 frames of the example `still_life` | small |
-| Remaining CPU passes | replaced | Hair mesh generation, the [linear project engine](port/linearview.md) before display conversion and the steps in the [simulation report](port/gpusolve.md#coverage) still use CPU arithmetic | These steps still take CPU time with `--gpu` | large |
+| Remaining CPU passes | replaced | Hair mesh generation, unsupported stacks in the [linear project engine](port/linearview.md) and the steps in the [simulation report](port/gpusolve.md#coverage) still use CPU arithmetic | These steps still take CPU time with `--gpu` | large |
 | Parts of [2D drawing](port/gpu2d.md) | replaced | Short or complex text, path edges, folded-sheet depth, custom pixel functions, small pictures and some individual grading passes run on the CPU | The Mac comparisons check the pictures | |
 | `scene3d_plume_lint` warnings | left out | They warn about upstream's other GPU backends | None | |
 | Live takes in projects: `live_take`, `take_player` | partial | Upstream's list of producers is empty, so nobody can use it there either | None | |
@@ -109,7 +111,7 @@ Bloodshot's releases, continuous integration and package scripts, `tools/transpo
 | Transitions, kit parts | 19 / 10 files | All there: `transition`, `kit*` |
 | Material recipes | 20 | All there: `materialcatalog`, `materialrecipe` |
 | Voices, drums, foley, cinema sounds | all | All there: `music`, `sfx`, `audiosynth`, `audioensemble` |
-| Solvers | 15 folders | All there, on the CPU. With `--gpu`, liquids, their surfaces, impacts, fires, plumes, the light in dense smoke and steam, sprites, rivers, MPM materials and large sand slopes run on the GPU |
+| Solvers | 15 folders | All there, on the CPU. With `--gpu`, liquids, their surfaces, impacts, fires, plumes, the light in dense smoke and steam, sprites, rivers, MPM materials, guide hair, embedded solids and large sand slopes can run on the GPU |
 | Passes of a render | 19 | All there, plus position and motion |
 | Error texts | 2,863 | 1,078 share less than a third of their words with ours. Most are about Metal, Linux or Blood's types, or say the same in other words. In the four folders that I read, no check that a film needs is missing |
 

@@ -15,7 +15,7 @@ static const char trace_source[] = {
 
 // A command buffer that runs for seconds would freeze the screen, and macOS
 // stops one that runs for longer.
-enum { TILE_SIDE = 768, PATHS_PER_BATCH = 6 << 20, IN_FLIGHT = 3 };
+enum { TILE_SIDE = 768, PATHS_PER_BATCH = 2 << 20, IN_FLIGHT = 3 };
 
 // The scene on the GPU. Consecutive frames of a film mostly share a world.
 @interface VelashotScene : NSObject {

@@ -9,6 +9,7 @@ import projectdocpath
 import projectdocpose
 import projectdocvalid
 import projectmedia
+import projectmediaprobe
 import projectrenderaudio
 import projectrenderscene
 import projectrendertiming
@@ -36,6 +37,11 @@ fn shows(d: vector, clip: u64, record: u64) -> bool {
 }
 
 fn codec(d: vector, record: u64) -> string { return projectdoc.getText(d, projectdoc.get(d, record, "json"), "video_codec") }
+
+fn hasAlpha(d: vector, record: u64) -> bool {
+    json = projectdoc.get(d, record, "json")
+    return projectdoc.getFlag(d, json, "alpha_capable", false) || projectmediaprobe.hasAlpha(projectdoc.getText(d, json, "pixel_format"))
+}
 
 fn widthOf(d: vector, p: projectrenderscene.Project) -> i64 { return projectdoc.getInt(d, p.summary, "width", 0) }
 
@@ -152,6 +158,30 @@ fn colors(d: vector, record: u64) -> string {
     return ":in_color_matrix=" + matrix + ":in_range=" + span + ":out_color_matrix=bt709:out_range=tv"
 }
 
+// Scale has already converted matrix and range. The primaries and transfer
+// need a separate conversion. Never silently tag an HDR or log movie as SDR.
+fn transferFilter(d: vector, record: u64) -> Result {
+    if projectdoc.getFlag(d, record, "still", false) || !projectdoc.getFlag(d, record, "video", false) { return success("") }
+    primaries = projectdoc.get(d, record, "color_primaries")
+    gamut = "bt709"
+    if projectdoc.among(d, primaries, "bt470m bt470bg smpte170m smpte240m film bt2020 smpte428 smpte431 smpte432 jedec-p22 ebu3213") {
+        gamut = projectdoc.textOf(d, primaries)
+    }
+    value = projectdoc.get(d, record, "color_transfer")
+    raw = projectdoc.getText(d, record, "color_transfer")
+    curve = "bt709"
+    if raw != "" && !projectdoc.among(d, value, "unknown unspecified bt709 smpte170m bt2020-10 bt2020-12") {
+        if raw == "srgb" || raw == "iec61966-2-1" { curve = "iec61966-2-1" }
+        else if raw == "gamma22" || raw == "bt470m" { curve = "gamma22" }
+        else if raw == "gamma28" || raw == "bt470bg" { curve = "gamma28" }
+        else if raw == "linear" || raw == "smpte240m" { curve = raw }
+        else if raw == "xvycc" || raw == "iec61966-2-4" { curve = "iec61966-2-4" }
+        else { return failure(projectdoc.trouble("unsupported_color_transfer", projectdoc.getText(d, record, "id"), "unsupported color_transfer '" + raw + "' for BT.709 render; convert or tone-map to BT.709 first", "")) }
+    }
+    if curve == "bt709" && gamut == "bt709" { return success("") }
+    return success("colorspace=all=bt709:range=tv:ispace=bt709:irange=tv:iprimaries=" + gamut + ":itrc=" + curve)
+}
+
 fn covered(edge: f64) -> i64 { return i64(num.ceil(edge - 0.5)) }
 
 // The pixels that the native engine fills with a centered picture: those whose center is
@@ -242,7 +272,7 @@ fn ticksOf(rate: linalg.Ratio, speed: linalg.Ratio) -> Result<i64> {
 }
 
 // The filters for one picture, and "" or how it lies over the picture below it.
-fn video(d: vector, clip: u64, record: u64, box: u64, width: i64, height: i64, rate: linalg.Ratio, speed: linalg.Ratio, span: Span, sampling: string, mut over: stringVector) -> Result {
+fn video(d: vector, clip: u64, record: u64, box: u64, width: i64, height: i64, rate: linalg.Ratio, speed: linalg.Ratio, span: Span, sampling: string, inputIndex: u64, mut over: stringVector) -> Result {
     ticks = ticksOf(rate, speed)?
     begins = linalg.ratioRound(projectrenderaudio.product(span.source, whole(ticks))?)
     if span.late.top > 0 { begins = begins + linalg.ratioCeil(projectrenderaudio.product(span.late, whole(ticks))?) + 1 }
@@ -280,6 +310,15 @@ fn video(d: vector, clip: u64, record: u64, box: u64, width: i64, height: i64, r
         if fit == "cover" { scaled = scaled + ":force_original_aspect_ratio=increase" } else { scaled = scaled + ":force_original_aspect_ratio=decrease" }
     }
     push(mut f, scaled + colors(d, record))
+    transfer = transferFilter(d, record)?
+    alpha = hasAlpha(d, record)
+    even = sampling == "444" && (placed || fit == "stretch")
+    if transfer != "" && !alpha {
+        // FFmpeg colorspace accepts even dimensions only. Keep 4:4:4
+        // samples around the odd edge until the padding has been removed.
+        if even { transfer = "format=yuv444p|yuv444p10le|yuv444p12le,pad=ceil(iw/2)*2:ceil(ih/2)*2," + transfer + ",crop=" + size + ":0:0:exact=1" }
+        push(mut f, transfer)
+    }
     if fit == "cover" {
         from = ""
         if placed { from = ":" + past(d, x, box, 0) + ":" + past(d, y, box, 1) }
@@ -292,7 +331,18 @@ fn video(d: vector, clip: u64, record: u64, box: u64, width: i64, height: i64, r
         push(mut f, "trim=end_frame=" + text(span.length))
         return success(projectrenderaudio.joined(f, ","))
     }
-    push(mut f, "format=yuva" + sampling + "p")
+    if transfer != "" && alpha {
+        // colorspace would discard alpha. Split it off before converting
+        // the color channels and put the original plane back afterwards.
+        t = text(inputIndex)
+        if fit == "cover" { size = text(w) + ":" + text(h) }
+        if even { transfer = "pad=ceil(iw/2)*2:ceil(ih/2)*2," + transfer + ",crop=" + size + ":0:0:exact=1" }
+        split = "format=yuva" + sampling + "p,split[csc" + t + "][csa" + t + "];"
+        color = "[csc" + t + "]format=yuv" + sampling + "p," + transfer + "[csy" + t + "];"
+        mask = "[csa" + t + "]alphaextract[csm" + t + "];"
+        merge = "[csy" + t + "][csm" + t + "]alphamerge,format=yuva" + sampling + "p"
+        push(mut f, split + color + mask + merge)
+    } else { push(mut f, "format=yuva" + sampling + "p") }
     opacity = projectdoc.getNumber(d, clip, "opacity", 1.0)
     if opacity != 1.0 { push(mut f, "lut=a=val*" + projectdocnum.write(opacity)) }
     push(mut over, "overlay=x=" + ox + "+floor((" + ow + "-w)/2):y=" + oy + "+floor((" + oh + "-h)/2):eval=init:format=yuv" + sampling + ":eof_action=pass")
@@ -315,6 +365,42 @@ fn holds(list: stringVector, s: string) -> bool {
 
 fn append(mut out: stringVector, more: stringVector) { for s in more { push(mut out, s) } }
 
+// Bound FFmpeg's decoder and filter threads when many clips share a
+// graph. A decoder override belongs immediately before its own input.
+fn input(mut out: stringVector, args: stringVector, use: string, single: bool) {
+    if (!single && use == "") || args.len < 2 || args[args.len - 2] != "-i" {
+        append(mut out, args)
+        return
+    }
+    stop = args.len - 2
+    i = 0
+    while i < stop {
+        if single && args[i] == "-threads:v" && i + 1 < stop {
+            i = i + 2
+            continue
+        }
+        push(mut out, args[i])
+        i = i + 1
+    }
+    if single { projectrenderaudio.words(mut out, "-threads 1") }
+    if use != "" { projectrenderaudio.words(mut out, "-c:v " + use) }
+    push(mut out, "-i")
+    push(mut out, args[stop + 1])
+}
+
+fn manyInputs(d: vector, clips: vector, media: u64, start: i64, end: i64, audio: bool) -> bool {
+    count = 0
+    for clip in clips {
+        if projectdoc.getInt(d, clip, "at", 0) >= end || projectrenderaudio.end(d, clip) <= start { continue }
+        record = projectrenderaudio.recordOf(d, media, clip)
+        if shows(d, clip, record) || audio && projectdoc.getFlag(d, record, "audio", false) && projectdoc.getFlag(d, clip, "audio", true) {
+            count = count + 1
+            if count >= 16 { return true }
+        }
+    }
+    return false
+}
+
 // The inputs, the graph and the maps for the frames [start, end). With `direct`, a movie that
 // fills the frame for the whole range goes to the encoder without a canvas below it.
 fn graph(mut d: vector, p: projectrenderscene.Project, start: i64, end: i64, audio: bool, direct: bool, mut out: stringVector) -> Result<bool> {
@@ -328,12 +414,11 @@ fn graph(mut d: vector, p: projectrenderscene.Project, start: i64, end: i64, aud
     sounds = byteVector()
     heard = 0
     top = "[base]"
-    fades = false
-    if audio { fades = projectrenderaudio.hasFades(d, p.doc, media) }
     n = 0
     zero = ""
     clips = vector()
     projectrenderaudio.planned(mut d, p.doc, media, audio, mut clips)
+    single = manyInputs(d, clips, media, start, end, audio)
     for clip in clips {
         at = projectdoc.getInt(d, clip, "at", 0)
         begin = start
@@ -352,30 +437,34 @@ fn graph(mut d: vector, p: projectrenderscene.Project, start: i64, end: i64, aud
         source = projectrenderaudio.sum(projectrenderaudio.quotient(frame, rate)?, origin)?
         from = projectrenderaudio.seek(source)?
         soundFrom = from
-        if sound { soundFrom = projectrenderaudio.audioSeek(d, clip, record, rate, speed, begin, fades)? }
+        if sound { soundFrom = projectrenderaudio.audioSeek(d, clip, record, rate, speed, begin)? }
         args = stringVector()
         if picture { projectrenderaudio.input(d, record, from, mut args) } else { projectrenderaudio.input(d, record, soundFrom, mut args) }
         tied = picture && !holds(args, "-nofind_stream_info")
         if tied || lifted {
             if zero == "" {
                 zero = text(n)
-                projectrenderaudio.words(mut out, "-f lavfi -i nullsrc=s=16x16:r=1:d=1")
+                dummy = stringVector()
+                projectrenderaudio.words(mut dummy, "-f lavfi -i nullsrc=s=16x16:r=1:d=1")
+                input(mut out, dummy, "", single)
                 n = n + 1
             }
             projectrenderaudio.words(mut out, "-seek_timestamp 1 -isync " + zero)
         }
-        append(mut out, args)
+        use = ""
+        if picture { use = projectmediaprobe.vpDecoder(d, record) }
+        input(mut out, args, use, single)
         if picture {
             near = false
             if projectdoccheck.isOne(speed) && codec(d, record) == "ffv1" { near = quantized(mut d, record, rate) }
             whole1 = projectdoc.getNumber(d, clip, "opacity", 1.0) == 1.0
-            alone = direct && top == "[base]" && begin == start && finish == end && codec(d, record) == "h264" && !rotated(d, record) && sampling == "420" && whole1 && fills(d, clip, width, height)
+            alone = direct && !hasAlpha(d, record) && top == "[base]" && begin == start && finish == end && codec(d, record) == "h264" && !rotated(d, record) && sampling == "420" && whole1 && fills(d, clip, width, height)
             box = projectdocpose.aligned(mut d, clip, record, width, height, 0.0)
             if box == projectdoc.NONE { box = fitted(mut d, clip, record, width, height) }
             wait = whole(0)
             if !near { wait = late(mut d, record, rate) }
             over = stringVector()
-            filters = video(d, clip, record, box, width, height, rate, speed, Span(begin - start, finish - begin, source, wait, near, alone), sampling, mut over)?
+            filters = video(d, clip, record, box, width, height, rate, speed, Span(begin - start, finish - begin, source, wait, near, alone), sampling, n, mut over)?
             if alone {
                 base = "[" + text(n) + ":v:0]" + filters + "[v" + text(n) + "]"
             } else {
@@ -388,7 +477,9 @@ fn graph(mut d: vector, p: projectrenderscene.Project, start: i64, end: i64, aud
             if picture && (soundFrom != from || (tied && !lifted)) {
                 n = n + 1
                 if lifted { projectrenderaudio.words(mut out, "-seek_timestamp 1 -isync " + zero) }
-                projectrenderaudio.input(d, record, soundFrom, mut out)
+                extra = stringVector()
+                projectrenderaudio.input(d, record, soundFrom, mut extra)
+                input(mut out, extra, "", single)
             }
             push(mut parts, "[" + text(n) + ":a:0]" + projectrenderaudio.chain(d, clip, rate, speed, start, begin, finish, soundFrom, origin)? + "[a" + text(n) + "]")
             push(mut sounds, "[a" + text(n) + "]")
@@ -405,6 +496,7 @@ fn graph(mut d: vector, p: projectrenderscene.Project, start: i64, end: i64, aud
             mix = "[mix]"
         }
     }
+    if single { projectrenderaudio.words(mut out, "-filter_complex_threads 1") }
     push(mut out, "-filter_complex")
     if parts.len == 0 { push(mut out, base) } else { push(mut out, base + ";" + projectrenderaudio.joined(parts, ";")) }
     push(mut out, "-map")

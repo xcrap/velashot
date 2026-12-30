@@ -129,7 +129,7 @@ if verify.status(t) != 0 { print(joinText(notes, "\n")) }
 | `measureaudit`, `measurecontour.fit`, `measurefit.land`, `measurefit.fit` | regions, outlines, cameras |
 | `measureaov.audit`, `picture`, `tone` | auxiliary outputs |
 | `measuresheet` | sheets, heat maps, grids, masks |
-| `verifyflash.scanner`, `look`, `report` | flashes, black, crushed and frozen frames |
+| `verifyflash.scanner`, `timedScanner`, `look`, `report` | flashes, black, crushed and frozen frames |
 | `verifyflicker.flicker`, `motion`, `pops`; `qaflicker.start`, `look`, `end`, `report` | flicker beyond movement |
 | `verifyseam.seam`, `join` | the ends of a loop and the two sides of a cut |
 | `verifygolden.line`, `parse`, `compare` | golden stills |
@@ -177,6 +177,7 @@ if verify.status(t) != 0 { print(joinText(notes, "\n")) }
 - What lies behind text follows the paint order, and filled paths count. Grounds that a film declares lie under everything. Pictures under text are ignored, as upstream does.
 - Three messages name functions of this project instead of upstream's, and a missing face is missing from the "trunk", not from "Scene.fonts".
 - Numbers in reports have four decimals.
+- For an automatic shutter, the strobe check estimates the exposure displacement each frame and uses the same one-to-sixteen sample thresholds as the renderer. At sixteen samples the warning suggests reducing speed or shutter angle.
 - "Reading time" and "safe area" are advice in upstream's guide and not rules in its code. The nearest rules are `cut`, with a margin of 4 points, and `outside`.
 
 **Pictures**
@@ -185,10 +186,13 @@ if verify.status(t) != 0 { print(joinText(notes, "\n")) }
 - The flash limiter refuses a folder that mixes 8 and 16 bits. A second contrast pass still changes a few frames, as upstream does.
 - `splice` works on RGBA, not BGRA.
 - Heat maps, spectrograms and seam pictures have no alpha.
+- For movies, `qa` uses presentation timestamps for the sliding one-second flash window, cuts, cues and hold intervals. The flash queue holds up to 4096 transition frames and packs sixteen cells per word. Image sequences still use the given frame rate.
+- `sheet` tags decoded SDR PNGs as sRGB after expanding limited-range YUV to full-range RGB. It leaves unrecognized and HDR transfers unchanged.
 
 **Sound**
 
 - Tracks are always stereo and know their rate. WAV files with more than two channels are refused.
+- `qasync` measures stereo power for cues to retain sounds with opposite phases. `verifysync` checks pooled onset correlations as upper bounds before evaluating candidate lags. Earlier ties and peaks split across two pools survive the coarse search.
 - `qa` adds stems to a mix one at a time and reads each file three times, instead of holding all of them.
 
 **3D**

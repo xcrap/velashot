@@ -1,0 +1,426 @@
+// Simulate the guides of a worldgroom in metres and seconds. Each strand
+// is an independent extensible rod, with Kelvin-Voigt stretch and bending,
+// an animated clamped root and frictional contacts. A Metal thread owns an
+// entire rod, so there is no race between two constraints of the same rod.
+//
+//   w = vector()
+//   hair.world(mut w)
+//   first = hair.pushGroom(mut w, groom, hair.human())
+//   hair.step(mut w, 1.0 / 60.0)
+//   hair.writeGroom(w, first, 1.0 / 120.0, mut groom)
+import elastic
+import gpusolve
+import hairvolume
+import liquid
+import mesh
+import num
+import rigidmath
+import sweep
+import vec
+import worldgroom
+
+const STRANDS = 90
+const WIND = hairvolume.AMBIENT
+const VOLUME_SCALE = hairvolume.PRESSURE
+const VOLUME_FRICTION = hairvolume.FRICTION
+const VOLUME_DAMPING = hairvolume.DAMPING
+const CLING = hairvolume.CLING
+const ENTRAINMENT = hairvolume.ENTRAINMENT
+const CELL_SIZE = hairvolume.CELL
+const CALIBRATED = hairvolume.CALIBRATED
+const GRAVITY = elastic.GRAVITY
+const SUBSTEPS = elastic.SUBSTEPS
+const ITERATIONS = elastic.ITERATIONS
+const GAP = elastic.GAP
+
+// Strand metadata before the nodes.
+const HEAD = 0
+const KNOTS = 1
+const DAMPING = 2
+const DRAG = 3
+const STAY = 4
+const HOLD = 5
+const STRAND = 8
+
+// Node fields after the common point data.
+const GOAL = 14
+const INVERSE = 17
+const LENGTH = 18
+const EXTEND = 19
+const BEND = 20
+const TENSION = 21
+const MOMENT = 22
+const SIDE = 25
+const POLE = 28
+const NODE = hairvolume.NODE
+
+struct Spec {
+    radius: f64    // A fibre's radius, m. Independent of a guide's spread.
+    young: f64     // Pa
+    density: f64   // kg/m^3
+    damping: f64   // Kelvin-Voigt damping time, s
+    drag: f64      // wind coupling, 1/s
+    hold: f64      // fraction of gravity at rest to compensate
+    stay: f64      // target pose spring, 1/s^2
+}
+
+fn human() -> Spec { return Spec(0.00004, 4000000000.0, 1300.0, 0.003, 5.0, 0.0, 0.0) }
+
+fn world(mut w: vector) { elastic.init(mut w, NODE, 6, 24, 0.001) }
+
+fn strand(w: vector, i: u64) -> u64 { return w[liquid.particlesAt] + i * STRAND }
+
+fn place(w: vector, i: u64, k: u64) -> vec.V3 {
+    return elastic.place(w, w[strand(w, i) + HEAD] + k)
+}
+
+fn speed(w: vector, i: u64, k: u64) -> vec.V3 {
+    return elastic.speed(w, w[strand(w, i) + HEAD] + k)
+}
+
+fn addCollider(mut w: vector, s: u64[]) -> u64 { return liquid.addSolid(mut w, s) }
+fn setCollider(mut w: vector, slot: u64, s: u64[]) { liquid.setSolid(mut w, slot, s) }
+
+fn valid(g: vector) -> bool {
+    if g.len < worldgroom.head { return false }
+    at = worldgroom.head
+    for i in 0..g[worldgroom.guides] {
+        if at + worldgroom.guideHead > g.len { return false }
+        n = g[at + worldgroom.knots]
+        if n < 2 || n > 4096 || g[at + worldgroom.count] == 0 { return false }
+        taper = fromBits(g[at + worldgroom.taper])
+        if !(taper >= 0.0 && taper <= 1.0) { return false }
+        at = at + worldgroom.guideHead
+        if at + n * worldgroom.knotSize > g.len { return false }
+        for j in 0..n {
+            for k in 0..worldgroom.knotSize { if !mesh.finite(fromBits(g[at + k])) { return false } }
+            if j > 0 {
+                d = vec.length(vec.sub(liquid.read(g, at), liquid.read(g, at - worldgroom.knotSize)))
+                if !(d > 1.0e-8) || !mesh.finite(d) { return false }
+            }
+            at = at + worldgroom.knotSize
+        }
+    }
+    return at == g.len
+}
+
+fn nonnegative(x: f64) -> bool { return mesh.finite(x) && x >= 0.0 }
+
+// Load only the shutter-open centers. Retain the cross-section axis to
+// orient both shutter poses, and the original coordinates to move the roots.
+fn pushGroom(mut w: vector, g: vector, spec: Spec) -> u64 {
+    if !valid(g) { fail("hair: invalid groom or zero-length segment") }
+    if !nonnegative(spec.radius) || !nonnegative(spec.young) || !nonnegative(spec.density) || !(spec.radius > 0.0 && spec.young > 0.0 && spec.density > 0.0) { fail("hair: invalid fibre") }
+    if !nonnegative(spec.damping) || !nonnegative(spec.drag) || !nonnegative(spec.stay) || !nonnegative(spec.hold) || spec.hold > 1.0 { fail("hair: invalid style") }
+    first = w[STRANDS]
+    w[CALIBRATED] = 0
+    count = g[worldgroom.guides]
+    liquid.widen(mut w, elastic.node(w, 0), count * STRAND)
+    w[elastic.FIRST] = w[elastic.FIRST] + count * STRAND
+    w[STRANDS] = w[STRANDS] + count
+    at = worldgroom.head
+    for i in 0..count {
+        d = strand(w, first + i)
+        n = g[at + worldgroom.knots]
+        taper = fromBits(g[at + worldgroom.taper])
+        children = f64(g[at + worldgroom.count])
+        w[d + HEAD] = w[elastic.COUNT]
+        w[d + KNOTS] = n
+        w[d + DAMPING] = floatBits(spec.damping)
+        w[d + DRAG] = floatBits(spec.drag)
+        w[d + STAY] = floatBits(spec.stay)
+        liquid.write(mut w, d + HOLD, vec.mul(liquid.read(w, GRAVITY), spec.hold))
+        at = at + worldgroom.guideHead
+        for j in 0..n {
+            p = w.len
+            for k in 0..NODE { push(mut w, 0) }
+            x = liquid.read(g, at)
+            elastic.initial(mut w, p, x)
+            liquid.write(mut w, p + GOAL, x)
+            side = liquid.read(g, at + 4)
+            liquid.write(mut w, p + SIDE, side)
+            liquid.write(mut w, p + POLE, side)
+            t = f64(j) / f64(n - 1)
+            r = spec.radius
+            if taper > 0.0 && t > 1.0 - taper { r = r * num.max(0.2, (1.0 - t) / taper) }
+            w[p + elastic.RADIUS] = floatBits(r)
+            if j > 0 {
+                l = vec.length(vec.sub(x, liquid.read(w, p - NODE)))
+                mean = (fromBits(w[p - NODE + elastic.RADIUS]) + r) * 0.5
+                area = num.pi() * mean * mean
+                mass = spec.density * area * l * 0.5
+                w[p + hairvolume.VOLUME] = floatBits(area * l * children)
+                w[p + hairvolume.FAST] = floatBits(spec.young / spec.density)
+                w[p + elastic.MASS] = floatBits(mass)
+                w[p - NODE + elastic.MASS] = floatBits(fromBits(w[p - NODE + elastic.MASS]) + mass)
+                w[p + LENGTH] = floatBits(l)
+                // Axial and flexural compliance, L/(EA) and L^3/(EI).
+                w[p + EXTEND] = floatBits(l / (spec.young * area))
+                w[p + BEND] = floatBits(4.0 * l * l * l / (spec.young * area * mean * mean))
+            }
+            at = at + worldgroom.knotSize
+        }
+        for j in 1..n {
+            p = elastic.node(w, w[d + HEAD] + j)
+            w[p + INVERSE] = floatBits(1.0 / fromBits(w[p + elastic.MASS]))
+        }
+        w[elastic.COUNT] = w[elastic.COUNT] + n
+    }
+    return first
+}
+
+fn setRootsRigid(mut w: vector, pivot: vec.V3, translation: vec.V3, rotation: rigidmath.Quat) {
+    norm = rotation.x * rotation.x + rotation.y * rotation.y + rotation.z * rotation.z + rotation.w * rotation.w
+    if !mesh.finiteV(pivot) || !mesh.finiteV(translation) || !mesh.finite(norm) || !(norm > 1.0e-16) { return }
+    q = rigidmath.normal(rotation)
+    for i in 0..w[elastic.COUNT] {
+        p = elastic.node(w, i)
+        rest = liquid.read(w, p + elastic.REST)
+        goal = vec.add(vec.add(pivot, translation), rigidmath.rotate(q, vec.sub(rest, pivot)))
+        liquid.write(mut w, p + GOAL, goal)
+        liquid.write(mut w, p + POLE, rigidmath.rotate(q, liquid.read(w, p + SIDE)))
+    }
+}
+
+// XPBD stretch, including the Kelvin-Voigt dashpot in the same solve.
+fn stretch(mut w: vector, a: u64, b: u64, dt: f64, damping: f64) {
+    xa = liquid.read(w, a)
+    xb = liquid.read(w, b)
+    d = vec.sub(xb, xa)
+    l = vec.length(d)
+    if l > 1.0e-10 {
+        n = vec.mul(d, 1.0 / l)
+        wa = fromBits(w[a + INVERSE])
+        wb = fromBits(w[b + INVERSE])
+        alpha = fromBits(w[b + EXTEND]) / (dt * dt)
+        change = vec.sub(d, vec.sub(liquid.read(w, b + elastic.OLD), liquid.read(w, a + elastic.OLD)))
+        old = fromBits(w[b + TENSION])
+        dl = (fromBits(w[b + LENGTH]) - l - alpha * old - damping * vec.dot(change, n)) / (alpha + (1.0 + damping) * (wa + wb))
+        w[b + TENSION] = floatBits(old + dl)
+        liquid.write(mut w, a, vec.sub(xa, vec.mul(n, wa * dl)))
+        liquid.write(mut w, b, vec.add(xb, vec.mul(n, wb * dl)))
+    }
+}
+
+// Discrete curvature relative to the authored style in the animated head
+// frame. A clamped tangent at the root supplies the missing first segment.
+fn curve(w: vector, a: u64, b: u64, c: u64, field: u64) -> vec.V3 {
+    last = vec.sub(liquid.read(w, c + field), liquid.read(w, b + field))
+    if a == b { return last }
+    return vec.sub(last, vec.sub(liquid.read(w, b + field), liquid.read(w, a + field)))
+}
+
+fn bend(mut w: vector, a: u64, b: u64, c: u64, dt: f64, damping: f64) {
+    now = curve(w, a, b, c, 0)
+    error = vec.sub(now, curve(w, a, b, c, GOAL))
+    change = vec.sub(now, curve(w, a, b, c, elastic.OLD))
+    wa = fromBits(w[a + INVERSE])
+    wb = fromBits(w[b + INVERSE])
+    wc = fromBits(w[c + INVERSE])
+    alpha = fromBits(w[c + BEND]) / (dt * dt)
+    old = liquid.read(w, c + MOMENT)
+    force = vec.add(error, vec.add(vec.mul(old, alpha), vec.mul(change, damping)))
+    dl = vec.mul(force, -1.0 / (alpha + (1.0 + damping) * (wa + 4.0 * wb + wc)))
+    liquid.write(mut w, c + MOMENT, vec.add(old, dl))
+    if wa > 0.0 { liquid.write(mut w, a, vec.add(liquid.read(w, a), vec.mul(dl, wa))) }
+    if wb > 0.0 { liquid.write(mut w, b, vec.sub(liquid.read(w, b), vec.mul(dl, 2.0 * wb))) }
+    liquid.write(mut w, c, vec.add(liquid.read(w, c), vec.mul(dl, wc)))
+}
+
+fn advance(mut w: vector, i: u64, dt: f64, fraction: f64) {
+    d = strand(w, i)
+    start = elastic.node(w, w[d + HEAD])
+    count = w[d + KNOTS]
+    gravity = vec.sub(liquid.read(w, GRAVITY), liquid.read(w, d + HOLD))
+    drag = dt * fromBits(w[d + DRAG])
+    wind = vec.mul(liquid.read(w, WIND), drag)
+    stay = dt * fromBits(w[d + STAY])
+    damping = fromBits(w[d + DAMPING]) / dt
+    for j in 0..count {
+        p = start + j * NODE
+        x = liquid.read(w, p)
+        goal = liquid.read(w, p + GOAL)
+        liquid.write(mut w, p + elastic.OLD, x)
+        if j == 0 {
+            liquid.write(mut w, p, vec.mix(x, goal, fraction))
+        } else {
+            v = vec.add(liquid.read(w, p + elastic.SPEED), vec.add(vec.mul(gravity, dt), wind))
+            v = vec.add(v, vec.mul(vec.sub(goal, x), stay))
+            resistance = 1.0 + drag + stay * dt
+            if w[hairvolume.ACTIVE] != 0 {
+                v = vec.add(v, vec.mul(liquid.read(w, p + hairvolume.PUSH), dt))
+                v = vec.add(v, vec.mul(liquid.read(w, p + hairvolume.WIND), drag))
+                resistance = resistance + dt * fromBits(w[p + hairvolume.RATE])
+            }
+            liquid.write(mut w, p, vec.add(x, vec.mul(v, dt / resistance)))
+            for k in 0..4 { w[p + TENSION + k] = 0 }
+        }
+    }
+    for round in 0..w[ITERATIONS] {
+        for j in 1..count {
+            k = j
+            if round % 2 == 1 { k = count - j }
+            c = start + k * NODE
+            b = c - NODE
+            a = b
+            if k > 1 { a = b - NODE }
+            bend(mut w, a, b, c, dt, damping)
+            stretch(mut w, b, c, dt, damping)
+        }
+        if w[liquid.solids] > 0 {
+            for j in 1..count {
+                p = start + j * NODE
+                x = elastic.contact(w, p, liquid.read(w, p), dt)
+                liquid.write(mut w, p, x)
+            }
+        }
+    }
+    for j in 0..count {
+        p = start + j * NODE
+        delta = vec.sub(liquid.read(w, p), liquid.read(w, p + elastic.OLD))
+        liquid.write(mut w, p + elastic.SPEED, vec.mul(delta, 1.0 / dt))
+    }
+}
+
+fn simulate(mut w: vector, dt: f64, fraction: f64) {
+    for i in 0..w[STRANDS] { advance(mut w, i, dt, fraction) }
+}
+
+fn metal(mut w: vector, path: u64[], dt: f64) -> Result {
+    elastic.upload(w, path)?
+    steps = stringVector()
+    count = w[SUBSTEPS]
+    for i in 0..count {
+        elastic.begin(mut steps, path, count, i)
+        push(mut steps, "strands " + text(w[STRANDS]) + " dt=" + text(floatBits(dt)) + " fraction=" + text(floatBits(1.0 / f64(count - i))))
+    }
+    return elastic.download(mut steps, mut w)
+}
+
+// Record the rest occupancy of each segment in the current groom.
+fn calibrateVolume(mut w: vector) {
+    if w[STRANDS] < 2 { return }
+    w[CALIBRATED] = 0
+    grid = hairvolume.make(w, w[STRANDS], STRAND)
+    hairvolume.deposit(mut grid, w)
+    hairvolume.smooth(mut grid, 0.0)
+    hairvolume.gather(mut w, grid, 0.0)
+    w[CALIBRATED] = 1
+}
+
+fn coupledMetal(mut w: vector, grid: u64[], dt: f64, fraction: f64) -> Result {
+    empty = array(0)
+    elastic.upload(w, empty)?
+    gpusolve.room(2, grid.len)?
+    words = hairvolume.HEAD + grid[hairvolume.CELLS] * hairvolume.SUM
+    gpusolve.load(2, grid, 0, 0, words)?
+    steps = stringVector()
+    push(mut steps, ": w=0 output=1 grid=2")
+    gpusolve.fill(mut steps, 2, words, grid.len - words, 0)
+    time = " dt=" + text(floatBits(dt))
+    push(mut steps, "density " + text(grid[hairvolume.CELLS]) + time)
+    push(mut steps, "gatherHair " + text(w[elastic.COUNT]) + time)
+    push(mut steps, "strands " + text(w[STRANDS]) + time + " fraction=" + text(floatBits(fraction)))
+    return elastic.download(mut steps, mut w)
+}
+
+// Splat in stable CPU guide order at the start of each coupled substep.
+// Pressure, local wind, friction, cohesion and rod dynamics share one
+// command buffer. The world is still valid for CPU fallback at this point.
+fn coupled(mut w: vector, path: u64[], dt: f64, gpu: bool) {
+    count = w[SUBSTEPS]
+    for i in 0..count {
+        sweep.apply(mut w, path, count, i)
+        fraction = 1.0 / f64(count - i)
+        grid = hairvolume.make(w, w[STRANDS], STRAND)
+        hairvolume.deposit(mut grid, w)
+        done = false
+        if gpu && !gpusolve.gone() {
+            r = coupledMetal(mut w, grid, dt, fraction)
+            if r.ok { done = true } else { done = gpusolve.leave("hair volume", r.error) }
+        }
+        if !done {
+            hairvolume.smooth(mut grid, dt)
+            hairvolume.gather(mut w, grid, dt)
+            simulate(mut w, dt, fraction)
+        }
+    }
+}
+
+fn stepOn(mut w: vector, dt: f64, gpu: bool) {
+    if !(dt > 0.0) || !mesh.finite(dt) || w[STRANDS] == 0 { return }
+    elastic.prepare(mut w)
+    if !mesh.finiteV(liquid.read(w, WIND)) { liquid.write(mut w, WIND, vec.V3(0.0, 0.0, 0.0)) }
+    count = w[SUBSTEPS]
+    h = dt / f64(count)
+    path = sweep.poses(w, count)
+    done = false
+    if hairvolume.enable(mut w, w[STRANDS]) {
+        coupled(mut w, path, h, gpu)
+        done = true
+    } else if gpu && !gpusolve.gone() {
+        r = metal(mut w, path, h)
+        if r.ok { done = true } else { done = gpusolve.leave("hair", r.error) }
+    }
+    if !done {
+        for i in 0..count {
+            sweep.apply(mut w, path, count, i)
+            simulate(mut w, h, 1.0 / f64(count - i))
+        }
+    }
+    for i in 0..w[STRANDS] {
+        root = elastic.node(w, w[strand(w, i) + HEAD])
+        liquid.write(mut w, root, liquid.read(w, root + GOAL))
+    }
+    elastic.finish(mut w, dt)
+}
+
+// Keep small batches on the CPU. See the M4 Pro timings in docs/port/elastic.md.
+fn step(mut w: vector, dt: f64) {
+    stepOn(mut w, dt, w[STRANDS] >= 32 && w[elastic.COUNT] >= 256 && gpusolve.wanted())
+}
+
+fn ahead(w: vector, p: u64, time: f64) -> vec.V3 {
+    return vec.add(liquid.read(w, p), vec.mul(liquid.read(w, p + elastic.SPEED), time))
+}
+
+// Preserve all guide metadata, v coordinates and the elliptical half
+// widths. Reproject the authored axis perpendicular to the new tangent.
+fn writeGroom(w: vector, first: u64, shutter: f64, mut g: vector) {
+    if g.len < worldgroom.head || first > w[STRANDS] || !mesh.finite(shutter) { fail("hair: invalid output") }
+    if g[worldgroom.guides] > w[STRANDS] - first { fail("hair: too few strands") }
+    for pass in 0..2 {
+        at = worldgroom.head
+        for i in 0..g[worldgroom.guides] {
+            d = strand(w, first + i)
+            n = w[d + KNOTS]
+            if at + worldgroom.guideHead > g.len || g[at + worldgroom.knots] != n { fail("hair: knot count mismatch") }
+            at = at + worldgroom.guideHead
+            if at + n * worldgroom.knotSize > g.len { fail("hair: incomplete guide") }
+            for j in 0..n {
+                p = elastic.node(w, w[d + HEAD] + j)
+                a = p
+                b = p
+                if j > 0 { a = p - NODE }
+                if j + 1 < n { b = p + NODE }
+                for pose in 0..2 {
+                    t = f64(pose) * shutter
+                    x = ahead(w, p, t)
+                    if !mesh.finiteV(x) { fail("hair: nonfinite pose") }
+                    if pass == 1 {
+                        k = at + pose * 10
+                        axis = rigidmath.unitOr(vec.sub(ahead(w, b, t), ahead(w, a, t)), vec.V3(0.0, -1.0, 0.0))
+                        side = liquid.read(w, p + POLE)
+                        u = rigidmath.unitOr(vec.sub(side, vec.mul(axis, vec.dot(axis, side))), rigidmath.tangent(axis))
+                        v = vec.cross(axis, u)
+                        liquid.write(mut g, k, x)
+                        liquid.write(mut g, k + 4, vec.mul(u, vec.length(liquid.read(g, k + 4))))
+                        liquid.write(mut g, k + 7, vec.mul(v, vec.length(liquid.read(g, k + 7))))
+                    }
+                }
+                at = at + worldgroom.knotSize
+            }
+        }
+        if at != g.len { fail("hair: trailing guide data") }
+    }
+}

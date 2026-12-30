@@ -104,7 +104,9 @@ What to know about them:
 
 An output that exists is refused. Add `--replace` to overwrite it.
 
-The pictures are drawn on the processor, in floating point, and are the same with any number of workers. The answer names the engine `metal` because projects made for Bloodshot use that name.
+The native painter appears as `metal` in receipts. It uses the CPU by default. Add `--gpu` to `preview`, `still` or `render` to send supported layers, adjustment blends, mattes and effects to Metal. Small pictures and unsupported operations still run on the CPU. The default engine for a plain cut is usually FFmpeg. Forcing `--gpu` selects the native painter for ordinary projects and works with `--engine linear` too.
+
+For BT.709 exports, convert or tone-map HDR and log sources before use. A visible clip with an unsupported transfer function stops the export. FFmpeg converts supported SDR transfers and primaries after normalizing the matrix and range. The native reader also accepts 8-bit and 16-bit PNG video in QuickTime, including straight alpha.
 
 `--engine linear` works in linear light, keeps light above white, and writes EXR frames or ProRes. Its movies have to be 10-bit HEVC, as a camera or the preset `master-10bit` writes them:
 
@@ -114,6 +116,34 @@ The pictures are drawn on the processor, in floating point, and are the same wit
 ./velashot project render target/deep.json --engine linear --codec exr --from f20 --to f22 --no-audio -o target/frames
 ./velashot project render target/deep.json --engine linear -o target/linear.mov
 ```
+
+For plain cuts with transparent WebM clips, use `--engine ffmpeg` or leave the engine on automatic. The decoder needs FFmpeg with libvpx support. Velashot reads the VP8 or VP9 alpha flag even when the reported pixel format is opaque, and keeps that alpha plane while converting SDR colors. A WebM clip requiring effects still needs conversion to a format the native player can open, such as a ProRes 4444 movie.
+
+## Scrub and edit on a Mac
+
+Start with the included editable spark fountain. The second command saves a PNG of the same window without opening a visible window.
+
+```sh
+./velashot project preview assets/preview-sparks.json --window --at @look --gpu
+./velashot project preview assets/preview-sparks.json --window-shot target/sparks.png --at f36 --gpu
+```
+
+- Click a clip to select it. Drag the orange playhead or click the ruler to seek. Scroll to other tracks or use the inspector menu.
+- Press Space to loop the picture at the project rate. Use the arrow keys to step, Home for the start and End for the last frame. Playback is silent. When rendering falls behind, the clock keeps moving and the window shows the latest available picture.
+- Adjust opacity, exposure, temperature, saturation and contrast. Changes apply when you release a slider. Linear projects expose opacity and exposure. Keyframed controls stay locked.
+- Select a particle clip to change its emission rate, lifetime, speed, spread, drag and size. Every clip that uses that source reflects the change.
+- Undo with ⌘Z. Use **Save Copy** or ⌘S to write a new project file. The original stays untouched. Closing the window discards unsaved changes.
+- The blue-green line on the ruler shows cached pictures. The window preloads up to 240 frames within a 256 MiB budget for decoded pixels. Edits invalidate the cache. Use **Refresh** after changing media on disk.
+
+Use `--at` with a frame, marker or project timecode. The window accepts the same `--transparent`, `--proof-bg` and `--engine linear` options as the JSONL preview.
+
+A turbulent displacement can vary in strength from one side of the image to the other. The following effect keeps the top of a picture still and builds to full displacement near its bottom.
+
+```json
+{"type":"turbulent_displace","dx":15,"dy":5,"ramp":{"axis":"y","start":50,"end":380,"start_strength":0,"end_strength":1,"smooth":true}}
+```
+
+Set `axis` to `x` for a horizontal ramp. Endpoints are in pixels, and strengths range from 0 to 1. Reversing the endpoints reverses the ramp. Omit `smooth` for linear interpolation. Both endpoints and strengths are constant numbers.
 
 ## Work from a program
 

@@ -1,0 +1,146 @@
+// The path from a collider's last completed pose to the pose set for this
+// step. Shared by the CPU and Metal solvers. See sim/collider_interp.blood.
+import gpusolve
+import liquid
+import num
+import rig
+import rigidmath
+import vec
+
+fn commit(mut w: vector) {
+    for slot in 0..w[liquid.solids] { liquid.rememberSolid(mut w, slot) }
+}
+
+fn moved(w: vector, slot: u64) -> bool {
+    a = liquid.previous(slot, w)
+    b = liquid.solidWord(slot, w)
+    if w[a] != w[b] { return false }
+    for k in liquid.solidSizes..liquid.poseWords { if w[a + k] != w[b + k] { return true } }
+    return false
+}
+
+fn radius(w: vector, at: u64) -> f64 {
+    shape = w[at]
+    h = liquid.read(w, at + liquid.solidSizes)
+    if shape == u64(liquid.Shape.Ball) { return h.x }
+    if shape == u64(liquid.Shape.Box) || shape == u64(liquid.Shape.Cylinder) { return vec.length(h) }
+    if shape == u64(liquid.Shape.Capsule) { return h.x + h.y }
+    if shape == u64(liquid.Shape.Cup) { return sqrt((h.x + h.y) * (h.x + h.y) + h.z * h.z) }
+    if shape == u64(liquid.Shape.Field) { return 0.5 }
+    return 0.0
+}
+
+fn surface(w: vector, at: u64) -> f64 {
+    speed = vec.length(liquid.read(w, at + liquid.solidMoving))
+    spin = vec.length(liquid.read(w, at + liquid.solidSpin))
+    v = speed + spin * radius(w, at)
+    if rig.finite(v) { return v }
+    return 0.0
+}
+
+fn rotation(w: vector, at: u64) -> rigidmath.Quat {
+    r = at + liquid.solidTurn
+    q = rig.fromRows(liquid.read(w, r), liquid.read(w, r + 3), liquid.read(w, r + 6))
+    return rigidmath.Quat(q.x, q.y, q.z, q.w)
+}
+
+// Conservative speed for CFL substeps, even for a pose change with no
+// declared velocity. Friction and momentum use the declared velocities.
+fn speed(w: vector, slot: u64, dt: f64) -> f64 {
+    if !moved(w, slot) || !(dt > 0.0) { return 0.0 }
+    a = liquid.previous(slot, w)
+    b = liquid.solidWord(slot, w)
+    pa = liquid.read(w, a + liquid.solidPlace)
+    pb = liquid.read(w, b + liquid.solidPlace)
+    delta = vec.sub(liquid.read(w, b + liquid.solidSizes), liquid.read(w, a + liquid.solidSizes))
+    extra = num.abs(fromBits(w[b + liquid.solidSizes + 3]) - fromBits(w[a + liquid.solidSizes + 3]))
+    size = vec.length(delta)
+    if w[b] == u64(liquid.Shape.Plane) { size = extra }
+    if w[b] == u64(liquid.Shape.Field) { size = 0.0 }
+    if w[b] == u64(liquid.Shape.Capsule) { size = num.abs(delta.x) + num.abs(delta.y) }
+    if w[b] == u64(liquid.Shape.Cup) {
+        dr = num.max(num.abs(delta.x), num.abs(delta.x + delta.y))
+        dh = num.max(num.abs(delta.z), extra)
+        size = sqrt(dr * dr + dh * dh)
+    }
+    turn = rigidmath.times(rotation(w, b), rigidmath.inverse(rotation(w, a)))
+    angle = 2.0 * num.atan2(vec.length(vec.V3(turn.x, turn.y, turn.z)), num.abs(turn.w))
+    v = (vec.length(vec.sub(pb, pa)) + angle * num.max(radius(w, a), radius(w, b)) + size) / dt
+    if rig.finite(v) { return v }
+    return 0.0
+}
+
+// One block per moving solid. Each block contains the destination word
+// followed by the poses for the substeps. Keep impulses and other mutable
+// words out of the copy. A static world allocates no pose storage.
+const WIDTH = liquid.poseWords - liquid.solidSizes
+
+fn poses(w: vector, count: u64) -> u64[] {
+    if count <= 1 { return array(0) }
+    many = 0
+    for slot in 0..w[liquid.solids] { if moved(w, slot) { many = many + 1 } }
+    block = 1 + count * WIDTH
+    data = array(many * block)
+    if many == 0 { return move data }
+    pose = array(liquid.poseWords)
+    base = 0
+    for slot in 0..w[liquid.solids] {
+        if moved(w, slot) {
+            a = liquid.previous(slot, w)
+            b = liquid.solidWord(slot, w)
+            data[base] = b + liquid.solidSizes
+            start = rotation(w, a)
+            end = rotation(w, b)
+            turns = false
+            for k in liquid.solidTurn..liquid.poseWords { if w[a + k] != w[b + k] { turns = true } }
+            for i in 0..count {
+                t = f64(i + 1) / f64(count)
+                for k in liquid.solidSizes..liquid.poseWords { pose[k] = w[b + k] }
+                if i + 1 < count {
+                    for k in liquid.solidSizes..liquid.solidTurn {
+                        if w[a + k] != w[b + k] {
+                            x = fromBits(w[a + k])
+                            pose[k] = floatBits(x + (fromBits(w[b + k]) - x) * t)
+                        }
+                    }
+                    if w[b] == u64(liquid.Shape.Plane) {
+                        normal = rigidmath.unitOr(vec.load(pose, liquid.solidSizes), liquid.read(w, b + liquid.solidSizes))
+                        vec.store(mut pose, liquid.solidSizes, normal)
+                    }
+                    if turns {
+                        q = rigidmath.slerp(start, end, t)
+                        liquid.turn(mut pose, q.x, q.y, q.z, q.w)
+                    }
+                }
+                for k in 0..WIDTH { data[base + 1 + i * WIDTH + k] = pose[liquid.solidSizes + k] }
+            }
+            base = base + block
+        }
+    }
+    return move data
+}
+
+fn apply(mut w: vector, data: u64[], count: u64, i: u64) {
+    block = 1 + count * WIDTH
+    for j in 0..data.len / block {
+        at = j * block
+        for k in 0..WIDTH { w[data[at] + k] = data[at + 1 + i * WIDTH + k] }
+    }
+}
+
+// Temporary buffer shared by gpuliquid, gpumpm, hair and solid.
+const POSES = 40
+
+fn send(data: u64[]) -> Result {
+    if data.len == 0 { return success("") }
+    gpusolve.room(POSES, data.len)?
+    return gpusolve.load(POSES, data, 0, 0, data.len)
+}
+
+fn copy(mut steps: stringVector, slot: u64, data: u64[], count: u64, i: u64) {
+    block = 1 + count * WIDTH
+    for j in 0..data.len / block {
+        at = j * block
+        gpusolve.copy(mut steps, POSES, at + 1 + i * WIDTH, slot, data[at], WIDTH)
+    }
+}

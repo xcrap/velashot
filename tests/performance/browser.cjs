@@ -1,7 +1,8 @@
 // End-to-end smoke test with real Chromium and a real loopback server.
 // Run after ./velashot test commandsperformance commandsmocap, with Playwright available.
 const assert = require('node:assert/strict')
-const {spawn} = require('node:child_process')
+const {spawn,execFileSync} = require('node:child_process')
+const os = require('node:os')
 const fs = require('node:fs')
 const path = require('node:path')
 const {pathToFileURL} = require('node:url')
@@ -66,6 +67,26 @@ async function main(){
     await shot('mobile')
     assert(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth))
     await page.setViewportSize({width:1280,height:840})
+    // A changed carry keeps the original box and contact intervals. The
+    // verifier samples the edited model at keys and between keys.
+    await page.locator('#cast summary').click()
+    await page.selectOption('#character',{label:'Scout'})
+    await click('director')
+    await page.locator('#motion summary').click()
+    await page.fill('#scrub','45')
+    await page.waitForFunction(()=>document.querySelector('#keyframe').textContent==='45')
+    await page.fill('#yaw','22')
+    await page.waitForFunction(()=>document.querySelector('#keyframe').textContent==='◆ 45')
+    await shot('directed')
+    const edited=fs.mkdtempSync(path.join(os.tmpdir(),'velashot-carry.'))
+    try{
+      for(const id of ['save','saveMotion']){
+        const [file]=await Promise.all([page.waitForEvent('download',{timeout:5000}),click(id)])
+        await file.saveAs(path.join(edited,file.suggestedFilename()))
+      }
+      const result=execFileSync(path.join(root,'velashot'),['performance','verify',edited])
+      assert(JSON.parse(result).ok)
+    }finally{fs.rmSync(edited,{recursive:true,force:true})}
     await page.goto(url(capture))
     await wait('mode','Replay')
     await page.waitForFunction(()=>document.getElementById('source').innerText.length>0)

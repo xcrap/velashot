@@ -63,6 +63,36 @@ look = work + "/strokes.json"
 shutil.copy(root + "/tests/projects/strokes.json", look)
 before = open(look).read()
 start = ask(["fingerprint", look])[0]["revision"]
+# Render into an offscreen AppKit window via the live preview worker.
+window = work + "/timeline.png"
+assert ask(["preview", look, "--window-shot", window, "--at", "f12", "--gpu"]) == []
+with open(window, "rb") as f:
+    header = f.read(24)
+assert header[:8] == b"\x89PNG\r\n\x1a\n"
+width, height = struct.unpack(">II", header[16:24])
+assert width >= 1190 and height >= 780 and os.stat(window).st_size > 10000
+assert open(look).read() == before
+# Exercise the project adjustment kernel above its Metal dispatch threshold.
+grade = json.load(open(root + "/tests/projects/grain.json"))
+grade["size"] = [448, 256]
+grade["clips"][1].update(opacity=0.67, effects=[{"type": "invert"}])
+grading = write("grading.json", grade)
+images = []
+for engine in ([], ["--gpu"]):
+    out = work + ("/adjusted-gpu.bgra" if engine else "/adjusted.bgra")
+    r = subprocess.run(program + ["preview", grading, *engine],
+                       input=json.dumps({"at": 0, "out": out}) + "\n",
+                       capture_output=True, text=True, timeout=30)
+    assert r.returncode == 0 and json.loads(r.stdout)["ok"], r
+    assert not r.stderr or "no Metal GPU" in r.stderr or "VELASHOT_NO_GPU" in r.stderr, r
+    images.append(open(out, "rb").read())
+assert len(images[0]) == len(images[1]) == 448 * 256 * 4
+assert max(abs(a - b) for a, b in zip(*images)) <= 1
+exported = ask(["render", grading, "--gpu", "--to", "f3", "-o", work + "/gpu-cut.mp4"])[0]
+assert exported["engine"] == "metal" and exported["frames"] == 3
+bad = ask(["render", grading, "--gpu", "--engine", "ffmpeg", "-o", work + "/conflict.mp4"], status=2)[0]
+assert not bad["ok"] and bad["field"] == "gpu"
+
 says = [
     {"at": "@look", "out": work + "/whole.bgra"},
     {"at": 12, "out": work + "/part.bgra", "crop": [20, 20, 200, 100]},

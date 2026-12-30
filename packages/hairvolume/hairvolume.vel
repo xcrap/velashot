@@ -1,0 +1,302 @@
+// Occupancy and pressure of a groom. Based on sim/hair/volume.blood and
+// volume_grid.blood (Physika, MIT, see LICENSE.third-party.md). The CPU
+// splats fibre segments in guide order. The 27-point smoothing, pressure
+// and per-segment gathering passes also run on Metal.
+import elastic
+import liquid
+import mesh
+import num
+import rigidmath
+import vec
+
+// Controls in the common world header. Off by default.
+const AMBIENT = 91
+const PRESSURE = 94
+const FRICTION = 95
+const DAMPING = 96
+const CLING = 97
+const ENTRAINMENT = 98
+const CELL = 99
+const CALIBRATED = 100
+const ACTIVE = 101
+
+// Per-segment data in the point at the distal end.
+const VOLUME = 31
+const FAST = 32
+const USUAL = 33
+const PUSH = 34
+const RATE = 37
+const WIND = 38
+const NODE = 41
+
+// One grid for this substep. Keep deposited samples separate from their
+// smoothed results so every cell can be evaluated independently.
+const NX = 0
+const NY = 1
+const NZ = 2
+const CELLS = 3
+const DX = 4
+const LOW = 5
+const WAVE = 8
+const SCALE = 9
+const COMMON = 10
+const HEAD = 16
+const SUM = 5
+const FIELD = 6
+
+fn clean(x: f64, high: f64) -> f64 {
+    if !mesh.finite(x) || !(x > 0.0) { return 0.0 }
+    return num.min(x, high)
+}
+
+fn enable(mut w: vector, strands: u64) -> bool {
+    w[ACTIVE] = 0
+    if strands < 2 { return false }
+    for k in PRESSURE..ENTRAINMENT + 1 {
+        limit = 1000.0
+        if k == DAMPING || k == PRESSURE { limit = 1.0e6 }
+        if k == CLING { limit = 1.0e5 }
+        value = clean(fromBits(w[k]), limit)
+        w[k] = floatBits(value)
+        if value > 0.0 { w[ACTIVE] = 1 }
+    }
+    return w[ACTIVE] != 0
+}
+
+fn spotCount(length: f64, dx: f64) -> u64 {
+    return u64(num.clamp(num.ceil(length / (1.2 * dx)), 1.0, 32.0))
+}
+
+fn side(n: u64, t: f64) -> f64 {
+    if n == 0 { return 1.0 - t }
+    return t
+}
+
+fn weight(k: u64, t: vec.V3) -> f64 {
+    return side(k % 2, t.x) * side(k / 2 % 2, t.y) * side(k / 4, t.z)
+}
+
+fn offset(grid: u64[], k: u64) -> u64 {
+    return k % 2 + grid[NX] * (k / 2 % 2 + grid[NY] * (k / 4))
+}
+
+struct Spot {
+    base: u64
+    t: vec.V3
+}
+
+fn locate(grid: u64[], x: vec.V3) -> Spot {
+    d = vec.mul(vec.sub(x, vec.load(grid, LOW)), 1.0 / fromBits(grid[DX]))
+    a = num.clamp(d.x, 1.0, f64(grid[NX] - 3))
+    b = num.clamp(d.y, 1.0, f64(grid[NY] - 3))
+    c = num.clamp(d.z, 1.0, f64(grid[NZ] - 3))
+    local = vec.V3(a - num.floor(a), b - num.floor(b), c - num.floor(c))
+    return Spot(u64(a) + grid[NX] * (u64(b) + grid[NY] * u64(c)), local)
+}
+
+fn rootSpacing(w: vector, strands: u64, stride: u64) -> f64 {
+    // Limit the automatic spacing estimate to a deterministic root sample.
+    sum = 0.0
+    n = liquid.least(strands, 32)
+    for i in 0..n {
+        root = elastic.place(w, w[w[liquid.particlesAt] + (i * strands / n) * stride])
+        best = 1.0e6
+        for j in 0..strands {
+            if j != i * strands / n {
+                p = elastic.place(w, w[w[liquid.particlesAt] + j * stride])
+                best = num.min(best, vec.length(vec.sub(p, root)))
+            }
+        }
+        sum = sum + best
+    }
+    return sum / f64(n)
+}
+
+fn make(w: vector, strands: u64, stride: u64) -> u64[] {
+    low = elastic.place(w, 0)
+    high = low
+    for i in 1..w[elastic.COUNT] {
+        x = elastic.place(w, i)
+        low = rigidmath.lowest(low, x)
+        high = rigidmath.highest(high, x)
+    }
+    span = vec.sub(high, low)
+    wide = num.max(span.x, num.max(span.y, span.z))
+    dx = clean(fromBits(w[CELL]), 0.1)
+    if !(dx > 0.0) {
+        spacing = rootSpacing(w, strands, stride)
+        dx = num.min(0.1, num.max(2.0 * spacing, num.max(4.0 * fromBits(w[elastic.GAP]), wide / 64.0)))
+    }
+    dx = num.max(0.0001, num.max(dx, wide / 120.0))
+    if !mesh.finite(dx) || !mesh.finiteV(span) { fail("hair: invalid volume extent") }
+    nx = 8 + u64(num.ceil(span.x / dx))
+    ny = 8 + u64(num.ceil(span.y / dx))
+    nz = 8 + u64(num.ceil(span.z / dx))
+    while nx * ny * nz > 262144 {
+        dx = dx * 1.25
+        nx = 8 + u64(num.ceil(span.x / dx))
+        ny = 8 + u64(num.ceil(span.y / dx))
+        nz = 8 + u64(num.ceil(span.z / dx))
+    }
+    grid = array(HEAD + (SUM + FIELD) * nx * ny * nz)
+    grid[NX] = nx
+    grid[NY] = ny
+    grid[NZ] = nz
+    grid[CELLS] = nx * ny * nz
+    grid[DX] = floatBits(dx)
+    grid[SCALE] = w[PRESSURE]
+    // Center the lattice, including its half-cell symmetry on narrow locks.
+    extent = vec.V3(f64(nx - 1), f64(ny - 1), f64(nz - 1))
+    vec.store(mut grid, LOW, vec.add(low, vec.mul(vec.sub(span, vec.mul(extent, dx)), 0.5)))
+    return move grid
+}
+
+fn deposit(mut grid: u64[], w: vector) {
+    dx = fromBits(grid[DX])
+    common = 0.0
+    total = 0.0
+    fast = 0.0
+    for i in 0..w[elastic.COUNT] {
+        at = elastic.node(w, i)
+        volume = fromBits(w[at + VOLUME])
+        if volume > 0.0 {
+            a = liquid.read(w, at - NODE)
+            b = liquid.read(w, at)
+            va = liquid.read(w, at - NODE + elastic.SPEED)
+            vb = liquid.read(w, at + elastic.SPEED)
+            count = spotCount(vec.length(vec.sub(b, a)), dx)
+            share = num.min(1.0e6, volume / (f64(count) * dx * dx * dx))
+            rest = 0.01
+            if w[CALIBRATED] != 0 && w[at + USUAL] != 0 { rest = fromBits(w[at + USUAL]) }
+            common = common + rest * volume
+            total = total + volume
+            fast = fast + volume * fromBits(w[at + FAST])
+            for j in 0..count {
+                t = (f64(j) + 0.5) / f64(count)
+                s = locate(grid, vec.mix(a, b, t))
+                velocity = vec.mix(va, vb, t)
+                for k in 0..8 {
+                    p = HEAD + SUM * (s.base + offset(grid, k))
+                    d = share * weight(k, s.t)
+                    grid[p] = floatBits(fromBits(grid[p]) + d)
+                    vec.store(mut grid, p + 1, vec.add(vec.load(grid, p + 1), vec.mul(velocity, d)))
+                    grid[p + 4] = floatBits(fromBits(grid[p + 4]) + rest * d)
+                }
+            }
+        }
+    }
+    grid[COMMON] = floatBits(common / num.max(1.0e-20, total))
+    grid[WAVE] = floatBits(num.min(1.0e10, fast / num.max(1.0e-20, total)))
+}
+
+fn field(grid: u64[], c: u64) -> u64 { return HEAD + SUM * grid[CELLS] + FIELD * c }
+
+// Van Wyk's law with smooth onset and a CFL limit on pressure-wave speed.
+fn pressure(phi: f64, usual: f64, dx: f64, dt: f64, fast: f64, scale: f64) -> f64 {
+    if !(phi > usual) || !(dt > 0.0) || !(scale > 0.0) { return 0.0 }
+    excess = phi / usual - 1.0
+    wave = 0.5 * dx / dt
+    speed2 = num.min(0.03 * fast * phi * phi, wave * wave)
+    return num.min(4.0 * wave * wave, scale * speed2 * excess * excess / (excess + 0.1))
+}
+
+fn solveCell(mut grid: u64[], c: u64, dt: f64) {
+    nx = grid[NX]
+    ny = grid[NY]
+    x = c % nx
+    y = c / nx % ny
+    z = c / (nx * ny)
+    if x > 0 && y > 0 && z > 0 && x + 1 < nx && y + 1 < ny && z + 1 < grid[NZ] {
+        phi = 0.0
+        mean = vec.V3(0.0, 0.0, 0.0)
+        rest = 0.0
+        for k in 0..27 {
+            i = k % 3
+            j = k / 3 % 3
+            l = k / 9
+            p = HEAD + SUM * (c - 1 - nx - nx * ny + i + nx * (j + ny * l))
+            q = 0.015625
+            if i == 1 { q = 2.0 * q }
+            if j == 1 { q = 2.0 * q }
+            if l == 1 { q = 2.0 * q }
+            phi = phi + q * fromBits(grid[p])
+            mean = vec.add(mean, vec.mul(vec.load(grid, p + 1), q))
+            rest = rest + q * fromBits(grid[p + 4])
+        }
+        inv = 1.0 / num.max(phi, 1.0e-12)
+        usual = num.max(rest * inv, num.max(1.0e-9, 0.2 * fromBits(grid[COMMON])))
+        phi = num.min(phi, 0.65)
+        out = field(grid, c)
+        grid[out] = floatBits(phi)
+        vec.store(mut grid, out + 1, vec.mul(mean, inv))
+        grid[out + 4] = floatBits(usual)
+        grid[out + 5] = floatBits(pressure(phi, usual, fromBits(grid[DX]), dt, fromBits(grid[WAVE]), fromBits(grid[SCALE])))
+    }
+}
+
+fn smooth(mut grid: u64[], dt: f64) {
+    for c in 0..grid[CELLS] { solveCell(mut grid, c, dt) }
+}
+
+fn gradient(grid: u64[], p: u64) -> vec.V3 {
+    y = FIELD * grid[NX]
+    z = y * grid[NY]
+    x = fromBits(grid[p + FIELD]) - fromBits(grid[p - FIELD])
+    b = fromBits(grid[p + y]) - fromBits(grid[p - y])
+    c = fromBits(grid[p + z]) - fromBits(grid[p - z])
+    return vec.mul(vec.V3(x, b, c), 0.5 / fromBits(grid[DX]))
+}
+
+fn gatherOne(mut w: vector, at: u64, grid: u64[], dt: f64) {
+    if w[at + VOLUME] != 0 {
+        a = liquid.read(w, at - NODE)
+        b = liquid.read(w, at)
+        spot = locate(grid, vec.mix(a, b, 0.5))
+        phi = 0.0
+        over = 0.0
+        usual = 0.0
+        mean = vec.V3(0.0, 0.0, 0.0)
+        pushOut = mean
+        slope = mean
+        dx = fromBits(grid[DX])
+        for k in 0..8 {
+            p = field(grid, spot.base + offset(grid, k))
+            t = weight(k, spot.t)
+            phi = phi + t * fromBits(grid[p])
+            mean = vec.add(mean, vec.mul(vec.load(grid, p + 1), t))
+            usual = usual + t * fromBits(grid[p + 4])
+            over = over + t * fromBits(grid[p + 5])
+            slope = vec.add(slope, vec.mul(gradient(grid, p), t))
+            pushOut = vec.sub(pushOut, vec.mul(gradient(grid, p + 5), t))
+        }
+        if dt == 0.0 {
+            w[at + USUAL] = floatBits(num.clamp(phi, 0.002, 0.65))
+        } else {
+            force = vec.mul(pushOut, num.min(1.0, 0.5 * dx / (dt * dt * num.max(1.0e-10, vec.length(pushOut)))))
+            cling = fromBits(w[CLING])
+            if cling > 0.0 && phi > 0.0 && phi < usual {
+                // Cohesion only across the fibre. Let it vanish as locks pack.
+                tangent = liquid.unitOr(vec.sub(b, a), vec.V3(0.0, 1.0, 0.0))
+                lateral = vec.sub(slope, vec.mul(tangent, vec.dot(slope, tangent)))
+                u = phi / usual
+                amount = num.min(cling * num.min(u / 0.05, 1.0) * (1.0 - u) * (1.0 - u), 0.25 * dx / (dt * dt))
+                force = vec.add(force, vec.mul(lateral, amount / (vec.length(lateral) + 0.0025 / dx)))
+            }
+            relative = vec.length(vec.sub(liquid.read(w, at + elastic.SPEED), mean))
+            share = num.min(phi / 0.01, 1.0)
+            friction = fromBits(w[FRICTION])
+            rub = (friction * over / dx + num.max(friction, 0.25) * cling * share) / (relative + 0.01)
+            rate = num.min(1.0e6, rub + 0.25 * sqrt(over) / dx + fromBits(w[DAMPING]) * share)
+            // Shelter from the ambient wind by entraining local air.
+            hold = fromBits(w[ENTRAINMENT]) * share
+            shelter = hold / (1.0 + hold)
+            liquid.write(mut w, at + PUSH, vec.add(force, vec.mul(mean, rate)))
+            w[at + RATE] = floatBits(rate)
+            liquid.write(mut w, at + WIND, vec.mul(vec.sub(mean, liquid.read(w, AMBIENT)), shelter))
+        }
+    }
+}
+
+fn gather(mut w: vector, grid: u64[], dt: f64) {
+    for i in 0..w[elastic.COUNT] { gatherOne(mut w, elastic.node(w, i), grid, dt) }
+}

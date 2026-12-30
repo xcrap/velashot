@@ -2,6 +2,8 @@
 
 Updated 30 December 2026. Work directly on `main`.
 
+See the [upstream review and comparison guide](docs/port/refresh.md) for the scheduled tracker, open work and real Bloodshot measurements. The tracker records the latest reviewed SHA separately from the local frame baseline.
+
 Velashot ports the Bloodshot film renderer to Vela for Apple Silicon Macs. The CPU is the reference. Metal now supports [granular materials](docs/port/gpumpm.md), [long text runs](docs/port/gputext.md), [wide scene lighting and filters](docs/port/gpuwide.md) and [linear preview conversion](docs/port/linearview.md). See the [coverage report](docs/COVERAGE.md) for CPU-only steps.
 
 The [performance viewer](docs/guide/performance.md) ships with local browser dependencies. Node 20 or newer runs the verifier and is required for the full suite. The [installer and release guide](docs/guide/install.md) covers signing, automatic updates and rollback. A public release feed and signing key are publisher choices.

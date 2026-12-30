@@ -113,6 +113,21 @@ static void effect_layer(device uint *c, device uint *p, device uint *mask, uint
     inkPut(c, to, blended(s, inkAt(c, to), mode));
 }
 
+// projecthostplayer.mixOn, including inverted mattes and an opaque proof background.
+// @kernel adjust: c=buffer p=buffer mask=buffer matted=flag route=whole strength=real red=real green=real blue=real
+static void effect_adjust(device uint *c, device uint *p, device uint *mask, bool matted, uint route,
+                          float strength, float red, float green, float blue, uint index_) {
+    if (matted) {
+        float cover = real_of(mask[8 + 2 * index_ + (route & 1u)]);
+        strength *= route & 2u ? 1.f - cover : cover;
+        if (!(strength > 0.f)) return;
+    }
+    float4 a = inkAt(c, index_), b = plateAt(p, index_);
+    float4 result = a + strength * (b - a);
+    if (c[4] != 4) result.rgb += (1.f - b.a) * strength * float3(red, green, blue);
+    inkPut(c, index_, saturate(result));
+}
+
 // The coverage of a plate: layer.coverage. `o` is empty before.
 // @kernel matte: o=buffer p=buffer x0=whole y0=whole across=whole ga=real gb=real gc=real gd=real ge=real gf=real soft=flag edge=real fade=real
 static void effect_matte(device uint *o, device uint *p, uint x0, uint y0, uint across, float ga, float gb, float gc, float gd, float ge, float gf, bool soft, float edge, float fade, uint index_) {
@@ -384,6 +399,15 @@ static float4 clearTap(const device uint *p, float x, float y) {
 static void effect_displace(device uint *p, device uint *from, device uint *r, uint seed, uint left, uint top, uint index_) {
     uint x = index_ % p[0], y = index_ / p[0];
     float dx = real_of(r[7]), dy = real_of(r[8]);
+    if (r[10] != 0u) {
+        float centre = float(real_of(r[10]) == 2.f ? left + x : top + y) + 0.5f;
+        float start = real_of(r[11]), span = real_of(r[12]) - start;
+        float t = span == 0.f ? float(centre > start) : saturate((centre - start) / span);
+        if (r[15] != 0u) t = t * t * (3.f - 2.f * t);
+        float strength = mix(real_of(r[13]), real_of(r[14]), t);
+        dx *= strength;
+        dy *= strength;
+    }
     if (dx != 0.f) dx *= noiseAt(r, seed, left + x, top + y);
     if (dy != 0.f) dy *= noiseAt(r, seed ^ effect_SECOND_FIELD, left + x, top + y);
     float u = float(x) + dx, v = float(y) + dy;

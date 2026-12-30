@@ -2,6 +2,7 @@
 // tracer and auxiliary passes share the scene and acceleration structures.
 #import "mac.h"
 #include "wide_abi.h"
+#include "wide_pace.h"
 #include <math.h>
 #include <stdlib.h>
 
@@ -20,12 +21,11 @@ static const uint64_t volume_flag = 1ull << 40;
 
 // A command buffer that runs for long would freeze the screen. This one aims at
 // a sixth of a second.
-enum { WIDE_TILE = 512 };
 static const double aim = 0.16;
 
 @interface VelashotWide : NSObject {
 @public
-    uint64_t key, length;
+    uint64_t key, length, cutouts, pathCap, pathSamples, pathBounces;
     bool moves, tests;    // Things that move, and holes or balls
     id<MTLBuffer> words, placed, order;
     id<MTLAccelerationStructure> tree;
@@ -213,10 +213,16 @@ static VelashotWide *load(id<MTLDevice> device, const uint64_t *w, uint64_t n, N
     };
     if (w[1]) {
         NSMutableDictionary<NSNumber *, NSMutableData *> *groups = [NSMutableDictionary new];
+        uint64_t lastCutout = UINT64_MAX;
         for (uint64_t i = 0; i < w[1]; i++) {
             const uint64_t *t = w + 64 + i * TRIANGLE, *o = w + w[14] + t[19] * OBJECT_SIZE;
             const uint64_t look = o[MATERIAL] == PER_TRIANGLE ? t[18] : o[MATERIAL];
-            NSNumber *kind = @((o[MASK] & UINT32_MAX) << 1 | (cuts(w, look) ? 1 : 0));
+            const bool hole = cuts(w, look);
+            if (hole && lastCutout != t[19]) {
+                lastCutout = t[19];
+                ++s->cutouts;
+            }
+            NSNumber *kind = @((o[MASK] & UINT32_MAX) << 1 | (hole ? 1 : 0));
             if (!groups[kind]) {
                 groups[kind] = [NSMutableData new];
                 [kinds addObject:kind];
@@ -285,6 +291,7 @@ static VelashotWide *load(id<MTLDevice> device, const uint64_t *w, uint64_t n, N
             else for (uint64_t k = 0; k < o[COUNT] && !holes; k++) holes = cuts(w, w[64 + (o[FIRST] + k) * TRIANGLE + 18]);
         }
         s->tests |= holes;
+        s->cutouts += holes;
         const uint64_t first = o[KIND] == 2 ? w[20] + o[FIRST] * BALL : o[FIRST];
         add(known[name].unsignedLongLongValue, (uint32_t)o[MASK], o[KIND] == 1 && !holes, (struct WidePlaced){(uint32_t)i, (uint32_t)first, WIDE_NONE, 0});
     }
@@ -340,6 +347,22 @@ static NSString *known(const uint64_t *w, uint64_t count, uint64_t stride) {
         for (uint64_t k = 0; k < MIN(stride, 192ull); k++)
             if (w[i * stride + k]) bits[k >> 6] |= 1ull << (k & 63);
     return [NSString stringWithFormat:@"%lluul, %lluul, %lluul", bits[0], bits[1], bits[2]];
+}
+
+// The driver may wrap the interactivity error. Any specific Metal failure
+// other than a timeout takes precedence over a description in the chain.
+static bool wide_preempted(NSError *error) {
+    bool retry = false;
+    for (int i = 0; error && i < 4; ++i, error = error.userInfo[NSUnderlyingErrorKey]) {
+        if ([error.domain isEqualToString:MTLCommandBufferErrorDomain]) {
+            if (error.code == MTLCommandBufferErrorTimeout) retry = true;
+            else if (error.code != MTLCommandBufferErrorInternal) return false;
+        }
+        NSString *message = error.localizedDescription;
+        if ([message localizedCaseInsensitiveContainsString:@"impacting interactivity"] ||
+            [message localizedCaseInsensitiveContainsString:@"impactinginteractivity"]) retry = true;
+    }
+    return retry;
 }
 
 vx_result mac_wide(uint64_t *film, uint64_t filmLen, const uint64_t *world, uint64_t worldLen, const uint64_t *plan, uint64_t planLen,
@@ -439,45 +462,68 @@ vx_result mac_wide(uint64_t *film, uint64_t filmLen, const uint64_t *world, uint
     }
 
     double pace = 2.0e6;    // Paths a second, from the last batch
-    for (uint64_t y = 0; y < height; y += side)
-        for (uint64_t x = 0; x < width; x += side) {
-            const uint64_t w = MIN(width - x, side), h = MIN(height - y, side);
-            uint64_t from = 0;
-            while (from < samples) {
-                if (mac_called()) return mac_stop();
-                const uint64_t batch = MIN(samples - from, (uint64_t)MAX(1.0, pace * aim / (double)(w * h)));
-                struct WideParams p = {
-                    .width = (uint32_t)width, .height = (uint32_t)height, .words = (uint32_t)words, .plate = (uint32_t)plateLen,
-                    .x = (uint32_t)x, .y = (uint32_t)y, .first = (uint32_t)from, .count = (uint32_t)batch, .tile = (uint32_t)w, .last = from + batch >= samples, .turn = (uint32_t)turn};
-                id<MTLCommandBuffer> work = [mac_queue() commandBuffer];
-                id<MTLComputeCommandEncoder> encoder = [work computeCommandEncoder];
-                [encoder setComputePipelineState:paths];
-                [encoder setBytes:&p length:sizeof p atIndex:0];
-                [encoder setBuffer:scene->words offset:0 atIndex:1];
-                [encoder setBuffer:rays offset:0 atIndex:2];
-                [encoder setBuffer:bufTable offset:0 atIndex:3];
-                [encoder setBuffer:bufLut offset:0 atIndex:4];
-                [encoder setBuffer:bufPlan offset:0 atIndex:5];
-                [encoder setBuffer:points offset:0 atIndex:6];
-                [encoder setBuffer:bufPlate offset:0 atIndex:7];
-                [encoder setBuffer:states offset:0 atIndex:8];
-                [encoder setBuffer:out offset:0 atIndex:9];
-                [encoder setBuffer:failed offset:0 atIndex:10];
-                [encoder useResource:scene->tree usage:MTLResourceUsageRead];
-                [encoder useResource:scene->placed usage:MTLResourceUsageRead];
-                [encoder useResource:scene->order usage:MTLResourceUsageRead];
-                if (tests) [encoder useResource:tests usage:MTLResourceUsageRead];
-                for (id<MTLAccelerationStructure> part in scene->parts) [encoder useResource:part usage:MTLResourceUsageRead];
-                [encoder dispatchThreads:MTLSizeMake(w, h, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
-                [encoder endEncoding];
-                [work commit];
-                if (!mac_wait(work, @"tracing", &why)) return mac_fail(@"%@", why);
-                if (*(uint32_t *)failed.contents) return mac_fail(@"%@ stopped the picture", stop_of(source, *(uint32_t *)failed.contents));
-                const double took = work.GPUEndTime - work.GPUStartTime;
-                if (took > 0) pace = (double)(w * h * batch) / took;
-                from += batch;
+    bool recent = false;
+    if (@available(macOS 14.0, *)) recent = [device supportsFamily:MTLGPUFamilyApple9];
+    const uint64_t pathsPerBatch = MAX(1ull, wide_segments(recent, scene->cutouts) / MAX(1ull, plan[3]));
+    struct WideQueue q = {.cap = aux ? side * side : MIN(side * side, pathsPerBatch)};
+    if (!aux && scene->pathSamples == samples && scene->pathBounces == plan[3] && scene->pathCap)
+        q.cap = MIN(q.cap, scene->pathCap);
+    for (uint64_t top = 0; top < height; top += side)
+        for (uint64_t left = 0; left < width; left += side) {
+            q.tiles[q.count++] = (struct WideTile){left, top, MIN(width - left, side), MIN(height - top, side)};
+            while (q.count) {
+                struct WideTile tile = q.tiles[--q.count];
+                const uint64_t x = tile.x, y = tile.y, w = tile.w, h = tile.h;
+                if (w * h > q.cap && wide_split(&q, tile, false)) continue;
+                uint64_t from = 0;
+                while (from < samples) {
+                    if (mac_called()) return mac_stop();
+                    const uint64_t budget = MIN(pathsPerBatch, (uint64_t)(pace * aim));
+                    const uint64_t batch = MIN(samples - from, MAX(1ull, budget / (w * h)));
+                    struct WideParams p = {
+                        .width = (uint32_t)width, .height = (uint32_t)height, .words = (uint32_t)words, .plate = (uint32_t)plateLen,
+                        .x = (uint32_t)x, .y = (uint32_t)y, .first = (uint32_t)from, .count = (uint32_t)batch, .tile = (uint32_t)w, .last = from + batch >= samples, .turn = (uint32_t)turn};
+                    id<MTLCommandBuffer> work = [mac_queue() commandBuffer];
+                    id<MTLComputeCommandEncoder> encoder = [work computeCommandEncoder];
+                    [encoder setComputePipelineState:paths];
+                    [encoder setBytes:&p length:sizeof p atIndex:0];
+                    [encoder setBuffer:scene->words offset:0 atIndex:1];
+                    [encoder setBuffer:rays offset:0 atIndex:2];
+                    [encoder setBuffer:bufTable offset:0 atIndex:3];
+                    [encoder setBuffer:bufLut offset:0 atIndex:4];
+                    [encoder setBuffer:bufPlan offset:0 atIndex:5];
+                    [encoder setBuffer:points offset:0 atIndex:6];
+                    [encoder setBuffer:bufPlate offset:0 atIndex:7];
+                    [encoder setBuffer:states offset:0 atIndex:8];
+                    [encoder setBuffer:out offset:0 atIndex:9];
+                    [encoder setBuffer:failed offset:0 atIndex:10];
+                    [encoder useResource:scene->tree usage:MTLResourceUsageRead];
+                    [encoder useResource:scene->placed usage:MTLResourceUsageRead];
+                    [encoder useResource:scene->order usage:MTLResourceUsageRead];
+                    if (tests) [encoder useResource:tests usage:MTLResourceUsageRead];
+                    for (id<MTLAccelerationStructure> part in scene->parts) [encoder useResource:part usage:MTLResourceUsageRead];
+                    [encoder dispatchThreads:MTLSizeMake(w, h, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+                    [encoder endEncoding];
+                    [work commit];
+                    if (!mac_wait(work, @"tracing", &why)) {
+                        if (aux || !wide_preempted(work.error) || *(uint32_t *)failed.contents ||
+                            !wide_retry(&q, tile, out.contents, width, words)) return mac_fail(@"%@", why);
+                        pace = MIN(pace, (double)(w * h) * 0.5 / aim);
+                        break;
+                    }
+                    if (*(uint32_t *)failed.contents) return mac_fail(@"%@ stopped the picture", stop_of(source, *(uint32_t *)failed.contents));
+                    const double took = work.GPUEndTime - work.GPUStartTime;
+                    if (took > 0) pace = (double)(w * h * batch) / took;
+                    if (!aux && batch == 1) wide_observe(&q, recent, scene->cutouts, w * h, took);
+                    from += batch;
+                }
             }
         }
+    if (!aux) {
+        scene->pathCap = q.cap;
+        scene->pathSamples = samples;
+        scene->pathBounces = plan[3];
+    }
     const uint32_t *got = out.contents;
     for (uint64_t i = 0; i < filmLen; i++) {
         if (pass == PHOTONS) {

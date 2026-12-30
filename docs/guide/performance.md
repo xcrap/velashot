@@ -1,8 +1,21 @@
 # Performance capture
 
-[Two ways](#two-ways) · [What goes in](#what-goes-in) · [Follow a performance](#follow-a-performance) · [Direct a box carry](#direct-a-box-carry) · [Watch and check a take](#watch-and-check-a-take) · [What comes out](#what-comes-out) · [Limits](#limits)
+[Record](#record-a-take) · [Edit](#edit-a-shot) · [Two ways](#two-ways) · [What goes in](#what-goes-in) · [Follow a performance](#follow-a-performance) · [Direct a box carry](#direct-a-box-carry) · [Watch and check a take](#watch-and-check-a-take) · [What comes out](#what-comes-out) · [Limits](#limits)
 
 `./velashot performance` turns what a person did into an animated character: a `.glb` file for games and 3D programs, and a track that films can read.
+
+## Record a take
+
+On macOS 14 or newer with the Xcode command line tools, use Apple Vision to capture a single full-body performance. Choose a new output directory. Either point a stationary camera at the performer or use a local movie.
+
+```sh
+./velashot performance live --seconds 8 --fps 15 -o target/live
+./velashot performance live --movie rehearsal.mov --seconds 20 -o target/rehearsal
+```
+
+Only camera mode requests access. It defaults to camera 0. Use `--camera 1` for the next available device. The native preview draws a skeleton over the image. Recording starts at the first pose. Press Space to finish early or Escape to cancel. The default is 10 seconds at 15 fps. Choose 0.5–120 seconds and 10–60 fps. Short processing gaps are interpolated on the requested clock. Keep the whole body in sight.
+
+Open the resulting `index.html` to replay the solved rig. Vision runs on this Mac. The take keeps `observations.json` for later solves, without camera images or audio. Movie mode reads from the beginning and never opens a camera. The Apple skeleton ends at the ankles and wrists. Toes are estimated from the boots with low confidence. Head center stands in for the ear pair. Live solves smooth the motion and leave floor contact untracked.
 
 ## Two ways
 
@@ -11,7 +24,7 @@
 
 ## What goes in
 
-Velashot does not find people in a movie. Bring one of these:
+To bring in a performance from another tool, use one of these formats.
 
 - **Observations,** a JSON file from a pose detector. For every picture it has 33 marks in the order of MediaPipe, or `null` when nobody was found. A mark is `[x, y, X, Y, Z, visibility]`: its place in pixels, its place relative to the hips in meters, and how sure the detector was.
 - **A `.bvh` file** from a motion capture studio, with the bone names of the CMU library. It works for `segment`, and not for `mocap`, which needs a fixed camera.
@@ -182,6 +195,18 @@ To change a carry, run the studio and open the local address it prints.
 
 Change a control and choose **Compile variation**. **Export GLB** saves the animation and **Save direction** saves settings for `compile --direction FILE`. Changes stay in the page until saved. Stop the studio with Control-C.
 
+## Edit a shot
+
+The same controls work in the offline player and the studio.
+
+- **Character** offers four designs on the same skeleton. Adjust the head, torso, arm armor and palette. Give the character a new name and choose **Save to library**. Browser storage can be limited to a single file or origin. Use **Save character** and **Import** to move a design between takes or computers.
+- **Camera & light** offers manual orbit, wide tracking, upper body and an automatic moving shot. **Auto cam** follows the torso and frames the action as the camera moves around it. Adjust the key direction, intensities, colors, fill and backdrop.
+- **Pose keyframes** edits the head, torso, arms and hands. Scrub to an exact frame, choose a joint and move an angle slider to record an offset. Unkeyed ends ease back to the original pose. Use **Set key** at zero to pin an unmodified pose. Diamonds mark edits. Jump to one in the menu, remove it or undo. Pose changes can break a grip. The source analysis and contact intervals are retained.
+- **Save edit** preserves the character, light settings, camera mode and pose keys as JSON. **Load edit** restores them on the matching original take. Each take keeps its own pose keys in the tab.
+- **Export GLB** bakes the character, motion, two directional lights and a tracked camera or manual snapshot into an edited clip. The sky and fill settings remain in the animation extras for the player. An unedited export retains the original GLB bytes. **Motion** writes the matching joint positions for films. Save both downloads under the same base name in a new directory and run the verifier there.
+
+## Verify the export
+
 To check exported motion, use Node.js 20 or later on your PATH. No npm installation is needed.
 
 ```sh
@@ -220,7 +245,6 @@ The answer gives the error in pixels and as a share of the torso, for the detect
 
 ## Limits
 
-- **No detector.** Movies are not read. The observations have to come from another program.
-- **No other character.** `--mannequin`, `--motionbert` and `--motionagformer` are refused.
+- **Shared skeleton.** The library changes the geometry and colors of Kite. `--mannequin`, `--motionbert` and `--motionagformer` are refused.
 - **One person, one take.** `compile` knows one action, carrying a box in a straight line.
-- **Real footage is untested here.** The checks use made-up people such as the one above.
+- **Test coverage.** The automated Vision test records a synthetic moving character from a movie and replays the solve. It does not open a physical camera or assess accuracy on real people.

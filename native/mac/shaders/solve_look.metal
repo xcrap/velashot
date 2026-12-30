@@ -1,6 +1,6 @@
 // Made by solve.py from solve_core.metal, solve_look_core.metal and the
 // packages below. Do not edit: change those and run it again.
-// from 534699cae159236166bb19c17e7c73ea2cc7bf55: color fluid gpulook grade gradeaperture gradebloom gradefilm gradegrain gradelook gradeprint gradetone num solve vec
+// from 2795f471535dc9753d192b93b2d0d488a8b1d63a: color fluid gpulook grade gradeaperture gradebloom gradefilm gradegrain gradelook gradeprint gradetone num solve vec
 // What every solver on the GPU shares: numbers, vectors, sums over all cells and
 // prefix sums. solve.py puts the kernels that it makes from the packages behind it.
 #include <metal_stdlib>

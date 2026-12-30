@@ -1,6 +1,6 @@
 // Made by solve.py from solve_core.metal, solve_effect_core.metal, solve_effect_lens_core.metal and the
 // packages below. Do not edit: change those and run it again.
-// from 22bc0b13a6cabcbc9ceceb3fe6ac18528be688a9: color effect fluid layer num solve vec
+// from 2fa2f2ed0479dc34fbe8bda9646731e1917adc92: color effect fluid layer num solve vec
 // What every solver on the GPU shares: numbers, vectors, sums over all cells and
 // prefix sums. solve.py puts the kernels that it makes from the packages behind it.
 #include <metal_stdlib>
@@ -1427,6 +1427,21 @@ static void effect_layer(device uint *c, device uint *p, device uint *mask, uint
     inkPut(c, to, blended(s, inkAt(c, to), mode));
 }
 
+// projecthostplayer.mixOn, including inverted mattes and an opaque proof background.
+// @kernel adjust: c=buffer p=buffer mask=buffer matted=flag route=whole strength=real red=real green=real blue=real
+static void effect_adjust(device uint *c, device uint *p, device uint *mask, bool matted, uint route,
+                          float strength, float red, float green, float blue, uint index_) {
+    if (matted) {
+        float cover = real_of(mask[8 + 2 * index_ + (route & 1u)]);
+        strength *= route & 2u ? 1.f - cover : cover;
+        if (!(strength > 0.f)) return;
+    }
+    float4 a = inkAt(c, index_), b = plateAt(p, index_);
+    float4 result = a + strength * (b - a);
+    if (c[4] != 4) result.rgb += (1.f - b.a) * strength * float3(red, green, blue);
+    inkPut(c, index_, saturate(result));
+}
+
 // The coverage of a plate: layer.coverage. `o` is empty before.
 // @kernel matte: o=buffer p=buffer x0=whole y0=whole across=whole ga=real gb=real gc=real gd=real ge=real gf=real soft=flag edge=real fade=real
 static void effect_matte(device uint *o, device uint *p, uint x0, uint y0, uint across, float ga, float gb, float gc, float gd, float ge, float gf, bool soft, float edge, float fade, uint index_) {
@@ -1698,6 +1713,15 @@ static float4 clearTap(const device uint *p, float x, float y) {
 static void effect_displace(device uint *p, device uint *from, device uint *r, uint seed, uint left, uint top, uint index_) {
     uint x = index_ % p[0], y = index_ / p[0];
     float dx = real_of(r[7]), dy = real_of(r[8]);
+    if (r[10] != 0u) {
+        float centre = float(real_of(r[10]) == 2.f ? left + x : top + y) + 0.5f;
+        float start = real_of(r[11]), span = real_of(r[12]) - start;
+        float t = span == 0.f ? float(centre > start) : saturate((centre - start) / span);
+        if (r[15] != 0u) t = t * t * (3.f - 2.f * t);
+        float strength = mix(real_of(r[13]), real_of(r[14]), t);
+        dx *= strength;
+        dy *= strength;
+    }
     if (dx != 0.f) dx *= noiseAt(r, seed, left + x, top + y);
     if (dy != 0.f) dy *= noiseAt(r, seed ^ effect_SECOND_FIELD, left + x, top + y);
     float u = float(x) + dx, v = float(y) + dy;
@@ -2668,6 +2692,12 @@ kernel void mgBottom(device uint *buffer0 [[buffer(0)]], constant uint *words_ [
 kernel void layer(device uint *buffer0 [[buffer(0)]], device uint *buffer1 [[buffer(1)]], device uint *buffer2 [[buffer(2)]], constant uint *words_ [[buffer(29)]], device uint *held_ [[buffer(30)]], uint index_ [[thread_position_in_grid]], uint total_ [[threads_per_grid]]) {
     if (words_[63] && held_[words_[63] - 1u]) return;
     effect_layer(buffer0, buffer1, buffer2, words_[0], words_[1], words_[2], words_[3], words_[4], words_[5], real_of(words_[6]), real_of(words_[7]), real_of(words_[8]), real_of(words_[9]), real_of(words_[10]), real_of(words_[11]), words_[12] != 0u, real_of(words_[13]), real_of(words_[14]), words_[15], words_[16], index_);
+}
+
+// kernel adjust: c=buffer p=buffer mask=buffer matted=flag route=whole strength=real red=real green=real blue=real
+kernel void adjust(device uint *buffer0 [[buffer(0)]], device uint *buffer1 [[buffer(1)]], device uint *buffer2 [[buffer(2)]], constant uint *words_ [[buffer(29)]], device uint *held_ [[buffer(30)]], uint index_ [[thread_position_in_grid]], uint total_ [[threads_per_grid]]) {
+    if (words_[63] && held_[words_[63] - 1u]) return;
+    effect_adjust(buffer0, buffer1, buffer2, words_[0] != 0u, words_[1], real_of(words_[2]), real_of(words_[3]), real_of(words_[4]), real_of(words_[5]), index_);
 }
 
 // kernel matte: o=buffer p=buffer x0=whole y0=whole across=whole ga=real gb=real gc=real gd=real ge=real gf=real soft=flag edge=real fade=real

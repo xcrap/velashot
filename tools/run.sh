@@ -62,6 +62,14 @@ fresh() {
     [ -x "$binary" ] && [ -f "$binary.sources" ] || return 1
     { echo "macOS $MACOSX_DEPLOYMENT_TARGET"; sed 1d "$binary.sources" | cut -d ' ' -f 3- | sums; } | cmp -s - "$binary.sources"
 }
+# Refresh the archive before comparing its checksum. A change to a shader
+# or an Objective-C file does not otherwise touch any cached tool input.
+if [ -x "$vela" ]; then
+    home=$(cd "$(dirname "$vela")" && pwd)
+    header=$home/packages/vela/src/vela.h
+    [ -f "$header" ] || header=$home/../packages/vela/src/vela.h
+    "$root/native/build.sh" "$header"
+fi
 if ! fresh; then
     mkdir -p "$build"
     exec 9>"$build/.$name.lock"
@@ -70,10 +78,6 @@ if ! fresh; then
         # A program that waits for the tool can say why it takes longer this time.
         [ -z "${VELASHOT_BUILD_NOTE-}" ] || echo "$VELASHOT_BUILD_NOTE" >&2
         [ -x "$vela" ] || { echo "velashot: no Vela compiler at $vela (set VELA)" >&2; exit 1; }
-        home=$(cd "$(dirname "$vela")" && pwd)
-        header=$home/packages/vela/src/vela.h
-        [ -f "$header" ] || header=$home/../packages/vela/src/vela.h
-        "$root/native/build.sh" "$header"
         stage=$(mktemp -d "$build/stage.XXXXXX")
         trap 'rm -rf "$stage"' EXIT
         sources > "$stage/sources"

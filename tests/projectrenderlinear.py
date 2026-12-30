@@ -152,6 +152,14 @@ w, h, got = pixels(work + "/still.exr")
 assert (w, h) == (W, H) and len(set(got)) == 1
 near(got[0], (0.45, 0.575, 0.7, 1), 0.002)
 
+# A multi-layer Metal dispatch must keep signed linear pixels and succeed
+# without silently dropping into the compatibility path on a working GPU.
+dest = work + "/metal.exr"
+r = subprocess.run(program + ["still", look, "--at", "1", "--engine", "linear", "--gpu", "-o", dest],
+                   capture_output=True, text=True, timeout=30)
+assert r.returncode == 0 and pixels(dest)[2] == got, r
+assert not r.stderr or "no Metal GPU" in r.stderr or "VELASHOT_NO_GPU" in r.stderr, r
+
 # The same as a proof picture on a display.
 r = run(["still", look, "--at", "1", "--engine", "linear", "-o", work + "/proof.png", "--progress"])[0]
 assert (r["codec"], r["output_alpha"], r["output_range"], r["clips_to_unit_range"]) == ("png", "straight", "display_rec709", True)
@@ -188,6 +196,11 @@ r = run(["render", move, "--engine", "linear", "-o", work + "/move.mov", "--fram
 assert (r["codec"], r["frames"], r["audio"], r["draft"], r["output_range"]) == ("prores", 4, False, False, "display_rec709")
 assert r["optical_glow"]["strength"] == 0.25 and r["frame_hashes"]["format"] == "rgba16f" and len(set(r["frame_hashes"]["sha256"])) == 4
 marks = r["frame_hashes"]["sha256"]
+accelerated = run(["render", move, "--engine", "linear", "--gpu", "-o", work + "/gpu.mov", "--frame-hashes"])[0]
+assert accelerated["frame_hashes"]["sha256"] == marks
+window = work + "/linear-window.png"
+assert run(["preview", look, "--engine", "linear", "--gpu", "--at", "1", "--window-shot", window]) == []
+assert open(window, "rb").read(8) == b"\x89PNG\r\n\x1a\n"
 s = subprocess.run(["ffprobe", "-v", "error", "-count_frames", "-show_entries", "stream=codec_name,profile,pix_fmt,width,height,r_frame_rate,color_transfer,nb_read_frames", "-of", "csv=p=0", work + "/move.mov"], capture_output=True, text=True)
 assert s.stdout.strip().startswith("prores,4444,64,32,yuva444p1") and s.stdout.strip().endswith("bt709,24/1,4"), s.stdout
 

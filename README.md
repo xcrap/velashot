@@ -41,6 +41,17 @@ The first command that needs a film builds it, which takes a few seconds. `f92` 
 | [release_day.vel](release_day.vel) | 7 s made from ready parts: a code window, a terminal, a dialog and a chart. `verify` runs the layout checks on it. |
 | [write_it_plain.vel](write_it_plain.vel) | 40 s about the Vela language, with sound. An original film, like the one above. The first three are ports. |
 
+## Direct a take and adjust a simulation
+
+```sh
+./velashot project preview assets/preview-sparks.json --window --at @look --gpu
+./velashot run firelight --preview --gpu
+./velashot performance live --movie rehearsal.mov --seconds 20 -o target/rehearsal
+./velashot upstream
+```
+
+Use the [Mac project window](docs/guide/editing.md) to play, scrub and edit the example, or change the heat, wind and lens in [Firelight](firelight.vel). Supply your own movie for [performance capture](docs/guide/performance.md), or omit `--movie rehearsal.mov` for the camera on macOS 14 or newer. The [upstream guide](docs/port/refresh.md) explains automatic tracking, how to compare both renderers and what still differs.
+
 ## Look at it and check it
 
 | Command | What it does |

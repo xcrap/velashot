@@ -315,3 +315,28 @@ vx_buffer vx_ext_hostProfile709(void) {
     if (space) CGColorSpaceRelease(space);
     return given(data);
 }
+
+
+// Lossless 8-bit RGB output for rendered still sequences.
+vx_buffer vx_ext_hostPicturePng(const uint8_t *rgb, uint64_t size, uint64_t width, uint64_t height) {
+    used = true;
+    if (!width || !height || width > 16384 || height > 16384 || size != width * height * 3) return (vx_buffer){0};
+    @autoreleasepool {
+        CGColorSpaceRef srgb = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+        CGDataProviderRef bytes = CGDataProviderCreateWithData(NULL, rgb, size, NULL);
+        CGImageRef image = CGImageCreate(width, height, 8, 24, width * 3, srgb, (CGBitmapInfo)kCGImageAlphaNone, bytes, NULL, false, kCGRenderingIntentDefault);
+        CFMutableDataRef file = CFDataCreateMutable(NULL, 0);
+        CGImageDestinationRef to = CGImageDestinationCreateWithData(file, CFSTR("public.png"), 1, NULL);
+        bool ok = image && to;
+        if (ok) {
+            CGImageDestinationAddImage(to, image, NULL);
+            ok = CGImageDestinationFinalize(to);
+        }
+        if (to) CFRelease(to);
+        if (image) CGImageRelease(image);
+        CGDataProviderRelease(bytes);
+        CGColorSpaceRelease(srgb);
+        if (!ok) { CFRelease(file); file = NULL; }
+        return given(file);
+    }
+}

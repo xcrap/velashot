@@ -1,0 +1,456 @@
+// A soft solid embedded in Cartesian trilinear hexahedra, in SI units.
+// solidgrid clips the mesh into cells. We use reduced integration of a
+// stable neo-Hookean material with an affine-invariant hourglass term,
+// and damped block Jacobi iterations on the implicit Euler equations.
+//
+//   w = vector()
+//   solid.fromMesh(mut w, model, solid.build(0.02))
+//   held = solid.pinBox(mut w, low, high, true)
+//   report = solid.step(mut w, 1.0 / 60.0)
+//   solid.writeMesh(w, mut model)
+import elastic
+import gpusolve
+import liquid
+import mesh
+import num
+import solidgrid
+import sweep
+import vec
+
+const GRAVITY = elastic.GRAVITY
+const SUBSTEPS = elastic.SUBSTEPS
+const ITERATIONS = elastic.ITERATIONS
+const GAP = elastic.GAP
+const NX = 90
+const NY = 91
+const NZ = 92
+const SIZE = 93
+const CELLS = 94
+const ACTIVE = 95
+const VERTICES = 96
+const UNBOUND = 97
+const MU = 98
+const BULK = 99
+const DAMPING = 100
+const DRAG = 101
+const TOLERANCE = 102
+const MASS = 103
+const LOW = 104
+
+// Each node has a predicted position and one scalar convergence metric.
+const TARGET = 14
+const PIN = 17
+const CORRECTION = 18
+const PEAK = 19
+const NODE = 20
+
+// One record per hex. First word is rest volume, followed by eight sets
+// of force XYZ and a positive stiffness estimate. Each cell writes its
+// own forces. Each node gathers those from its neighbors in a fixed order.
+const CELL = 33
+const BIND = 4
+
+struct Material {
+    young: f64
+    poisson: f64
+    density: f64
+    damping: f64
+}
+
+struct Spec {
+    size: f64
+    maxCells: u64
+    minimum: f64
+    capOpen: bool
+    material: Material
+}
+
+struct Report {
+    substeps: u64
+    iterations: u64
+    correctionSpeed: f64
+    minJ: f64
+    maxJ: f64
+    unsolved: bool
+}
+
+fn build(size: f64) -> Spec {
+    return Spec(size, 65536, 0.001, true, Material(100000.0, 0.45, 1000.0, 0.0))
+}
+
+fn cell(w: vector, i: u64) -> u64 { return elastic.node(w, w[elastic.COUNT]) + i * CELL }
+fn binding(w: vector, i: u64) -> u64 { return cell(w, w[CELLS]) + i * BIND }
+fn unboundCount(w: vector) -> u64 { return w[UNBOUND] }
+fn place(w: vector, i: u64) -> vec.V3 { return elastic.place(w, i) }
+fn speed(w: vector, i: u64) -> vec.V3 { return elastic.speed(w, i) }
+
+fn corner(w: vector, base: u64, k: u64) -> u64 {
+    return base + k % 2 + (w[NX] + 1) * (k / 2 % 2 + (w[NY] + 1) * (k / 4))
+}
+
+// Node number of the low corner of one cell.
+fn baseOf(w: vector, i: u64) -> u64 {
+    nx = w[NX]
+    ny = w[NY]
+    return i % nx + (nx + 1) * (i / nx % ny + (ny + 1) * (i / (nx * ny)))
+}
+
+fn bind(mut w: vector, m: u64[], g: solidgrid.Grid) {
+    for i in 0..m[0] {
+        pos = vec.mul(vec.sub(mesh.position(m, i), g.low), 1.0 / g.h)
+        x = liquid.least(u64(num.max(0.0, pos.x)), g.nx - 1)
+        y = liquid.least(u64(num.max(0.0, pos.y)), g.ny - 1)
+        z = liquid.least(u64(num.max(0.0, pos.z)), g.nz - 1)
+        at = binding(w, i)
+        for k in 0..BIND { push(mut w, 0) }
+        // At a shared face an adjacent cell can provide the binding.
+        for j in 0..8 {
+            if w[at] == 0 && x >= j % 2 && y >= j / 2 % 2 && z >= j / 4 {
+                a = x - j % 2
+                b = y - j / 2 % 2
+                c = z - j / 4
+                local = vec.sub(pos, vec.V3(f64(a), f64(b), f64(c)))
+                id = a + g.nx * (b + g.ny * c)
+                if local.x <= 1.0000001 && local.y <= 1.0000001 && local.z <= 1.0000001 && w[cell(w, id)] != 0 {
+                    w[at] = baseOf(w, id) + 1
+                    liquid.write(mut w, at + 1, local)
+                }
+            }
+        }
+        if w[at] == 0 { w[UNBOUND] = w[UNBOUND] + 1 }
+    }
+}
+
+fn fromMesh(mut w: vector, m: u64[], spec: Spec) {
+    mat = spec.material
+    if !mesh.finite(mat.young) || !(mat.young > 0.0) || !mesh.finite(mat.density) || !(mat.density > 0.0) { fail("solid: invalid modulus or density") }
+    if !(mat.poisson > -0.99 && mat.poisson <= 0.499) || !mesh.finite(mat.damping) || mat.damping < 0.0 { fail("solid: invalid Poisson ratio or damping") }
+    if !(spec.minimum >= 0.0 && spec.minimum <= 1.0) { fail("solid: invalid cut-cell threshold") }
+    g = solidgrid.grid(m, spec.size, spec.maxCells)
+    samples = solidgrid.raster(m, g, spec.capOpen)
+    elastic.init(mut w, NODE, 4, 16, 0.0)
+    w[elastic.METRIC] = PEAK
+    w[elastic.PIN] = PIN
+    w[NX] = g.nx
+    w[NY] = g.ny
+    w[NZ] = g.nz
+    liquid.write(mut w, LOW, g.low)
+    w[SIZE] = floatBits(g.h)
+    w[CELLS] = samples.len
+    w[VERTICES] = m[0]
+    mu = mat.young / (2.0 * (1.0 + mat.poisson))
+    w[MU] = floatBits(mu)
+    w[BULK] = floatBits(mu / (1.0 - 2.0 * mat.poisson))
+    w[DAMPING] = floatBits(mat.damping)
+    w[TOLERANCE] = floatBits(1.0e-4)
+    w[elastic.COUNT] = (g.nx + 1) * (g.ny + 1) * (g.nz + 1)
+    for k in 0..w[elastic.COUNT] * NODE + samples.len * CELL { push(mut w, 0) }
+    for i in 0..w[elastic.COUNT] {
+        x = i % (g.nx + 1)
+        y = i / (g.nx + 1) % (g.ny + 1)
+        z = i / ((g.nx + 1) * (g.ny + 1))
+        p = elastic.node(w, i)
+        elastic.initial(mut w, p, vec.add(g.low, vec.mul(vec.V3(f64(x), f64(y), f64(z)), g.h)))
+        w[p + PIN] = 1
+    }
+    total = 0.0
+    for i in 0..samples.len {
+        alpha = f64(samples[i]) / 64.0
+        if alpha > 0.0 && alpha >= spec.minimum {
+            vol = alpha * g.h * g.h * g.h
+            at = cell(w, i)
+            w[at] = floatBits(vol)
+            total = total + vol * mat.density
+            w[ACTIVE] = w[ACTIVE] + 1
+            base = baseOf(w, i)
+            for k in 0..8 {
+                p = elastic.node(w, corner(w, base, k))
+                w[p + PIN] = 0
+                w[p + elastic.MASS] = floatBits(fromBits(w[p + elastic.MASS]) + 0.125 * vol * mat.density)
+            }
+        }
+    }
+    if w[ACTIVE] == 0 { fail("solid: no occupied cells, check the surface or reduce cell size") }
+    w[MASS] = floatBits(total)
+    bind(mut w, m, g)
+}
+
+fn vertex(w: vector, bindingAt: u64) -> vec.V3 {
+    base = w[bindingAt] - 1
+    t = liquid.read(w, bindingAt + 1)
+    p = vec.V3(0.0, 0.0, 0.0)
+    for k in 0..8 {
+        x = 1.0 - t.x
+        y = 1.0 - t.y
+        z = 1.0 - t.z
+        if k % 2 == 1 { x = t.x }
+        if k / 2 % 2 == 1 { y = t.y }
+        if k / 4 == 1 { z = t.z }
+        p = vec.add(p, vec.mul(place(w, corner(w, base, k)), x * y * z))
+    }
+    return p
+}
+
+// Validate every output first. Keep normals, UVs and unbound vertices.
+fn writeMesh(w: vector, mut m: u64[]) {
+    if !mesh.valid(m) || m[0] != w[VERTICES] { fail("solid: mesh mismatch") }
+    for pass in 0..2 {
+        for i in 0..m[0] {
+            at = binding(w, i)
+            if w[at] != 0 {
+                p = vertex(w, at)
+                if !mesh.finiteV(p) { fail("solid: nonfinite vertex") }
+                if pass == 1 { vec.store(mut m, 8 + i * 3, p) }
+            }
+        }
+    }
+}
+
+fn pinBox(mut w: vector, low: vec.V3, high: vec.V3, pinned: bool) -> u64 {
+    if !mesh.finiteV(low) || !mesh.finiteV(high) { return 0 }
+    count = 0
+    for i in 0..w[elastic.COUNT] {
+        at = elastic.node(w, i)
+        p = liquid.read(w, at)
+        if p.x >= low.x && p.y >= low.y && p.z >= low.z && p.x <= high.x && p.y <= high.y && p.z <= high.z && w[at + elastic.MASS] != 0 {
+            if pinned { w[at + PIN] = 1 } else { w[at + PIN] = 0 }
+            liquid.write(mut w, at + elastic.SPEED, vec.V3(0.0, 0.0, 0.0))
+            count = count + 1
+        }
+    }
+    return count
+}
+
+fn addCollider(mut w: vector, s: u64[]) -> u64 { return liquid.addSolid(mut w, s) }
+fn setCollider(mut w: vector, slot: u64, s: u64[]) { liquid.setSolid(mut w, slot, s) }
+
+// ---- Kernels ----
+
+fn predict(mut w: vector, dt: f64, first: u64) {
+    for i in 0..w[elastic.COUNT] {
+        p = elastic.node(w, i)
+        if first != 0 { w[p + PEAK] = 0 }
+        if w[p + PIN] == 0 {
+            x = liquid.read(w, p)
+            v = vec.add(liquid.read(w, p + elastic.SPEED), vec.mul(liquid.read(w, GRAVITY), dt))
+            target = vec.add(x, vec.mul(v, dt / (1.0 + dt * fromBits(w[DRAG]))))
+            liquid.write(mut w, p + elastic.OLD, x)
+            liquid.write(mut w, p + TARGET, target)
+            liquid.write(mut w, p, target)
+        } else {
+            liquid.write(mut w, p + elastic.OLD, liquid.read(w, p))
+        }
+    }
+}
+
+fn sign(k: u64) -> vec.V3 {
+    return vec.V3(2.0 * f64(k % 2) - 1.0, 2.0 * f64(k / 2 % 2) - 1.0, 2.0 * f64(k / 4) - 1.0)
+}
+
+fn gradient(w: vector, base: u64, field: u64, mut out: u64[]) {
+    x = vec.V3(0.0, 0.0, 0.0)
+    y = x
+    z = x
+    center = x
+    origin = liquid.read(w, elastic.node(w, base) + field)
+    for k in 0..8 {
+        p = vec.sub(liquid.read(w, elastic.node(w, corner(w, base, k)) + field), origin)
+        s = sign(k)
+        x = vec.add(x, vec.mul(p, s.x))
+        y = vec.add(y, vec.mul(p, s.y))
+        z = vec.add(z, vec.mul(p, s.z))
+        center = vec.add(center, p)
+    }
+    scale = 0.25 / fromBits(w[SIZE])
+    vec.store(mut out, 0, vec.mul(x, scale))
+    vec.store(mut out, 3, vec.mul(y, scale))
+    vec.store(mut out, 6, vec.mul(z, scale))
+    vec.store(mut out, 9, vec.add(origin, vec.mul(center, 0.125)))
+}
+
+fn combine(x: vec.V3, y: vec.V3, z: vec.V3, s: vec.V3) -> vec.V3 {
+    return vec.add(vec.add(vec.mul(x, s.x), vec.mul(y, s.y)), vec.mul(z, s.z))
+}
+
+fn strain(x: vec.V3, y: vec.V3, z: vec.V3, column: vec.V3) -> vec.V3 {
+    return vec.V3(vec.dot(x, column), vec.dot(y, column), vec.dot(z, column))
+}
+
+// First Piola stress mu F + ((lambda + mu)(J - 1) - mu) cof(F).
+// This polynomial form stays defined at a collapsed or inverted cell.
+fn forces(mut w: vector, i: u64, dt: f64) {
+    at = cell(w, i)
+    volume = fromBits(w[at])
+    if volume > 0.0 {
+        base = baseOf(w, i)
+        h = fromBits(w[SIZE])
+        scratch = array(12)
+        gradient(w, base, elastic.PLACE, mut scratch)
+        fx = vec.load(scratch, 0)
+        fy = vec.load(scratch, 3)
+        fz = vec.load(scratch, 6)
+        center = vec.load(scratch, 9)
+        cx = vec.cross(fy, fz)
+        cy = vec.cross(fz, fx)
+        cz = vec.cross(fx, fy)
+        mu = fromBits(w[MU])
+        bulk = fromBits(w[BULK])
+        pressure = bulk * (vec.dot(fx, cx) - 1.0) - mu
+        px = vec.add(vec.mul(fx, mu), vec.mul(cx, pressure))
+        py = vec.add(vec.mul(fy, mu), vec.mul(cy, pressure))
+        pz = vec.add(vec.mul(fz, mu), vec.mul(cz, pressure))
+        damping = mu * fromBits(w[DAMPING]) / dt
+        if damping > 0.0 {
+            gradient(w, base, elastic.OLD, mut scratch)
+            ox = vec.load(scratch, 0)
+            oy = vec.load(scratch, 3)
+            oz = vec.load(scratch, 6)
+            dx = vec.sub(strain(fx, fy, fz, fx), strain(ox, oy, oz, ox))
+            dy = vec.sub(strain(fx, fy, fz, fy), strain(ox, oy, oz, oy))
+            dz = vec.sub(strain(fx, fy, fz, fz), strain(ox, oy, oz, oz))
+            px = vec.add(px, vec.mul(combine(fx, fy, fz, dx), damping))
+            py = vec.add(py, vec.mul(combine(fx, fy, fz, dy), damping))
+            pz = vec.add(pz, vec.mul(combine(fx, fy, fz, dz), damping))
+        }
+        // Penalize only the non-affine part missed by one-point integration.
+        hour = mu / (h * h)
+        for k in 0..8 {
+            s = sign(k)
+            current = place(w, corner(w, base, k))
+            predicted = vec.add(center, vec.mul(combine(fx, fy, fz, s), 0.5 * h))
+            correction = vec.mul(vec.sub(predicted, current), hour)
+            grad = vec.mul(s, 0.25 / h)
+            normal = combine(cx, cy, cz, grad)
+            diagonal = hour + (mu + 2.0 * damping) * vec.dot(grad, grad) + bulk * vec.dot(normal, normal)
+            force = vec.mul(vec.sub(correction, combine(px, py, pz, grad)), volume)
+            liquid.write(mut w, at + 1 + 4 * k, force)
+            w[at + 4 + 4 * k] = floatBits(diagonal * volume)
+        }
+    }
+}
+
+fn evaluate(mut w: vector, dt: f64) {
+    for i in 0..w[CELLS] { forces(mut w, i, dt) }
+}
+
+fn solveNode(mut w: vector, i: u64, dt: f64) {
+    at = elastic.node(w, i)
+    if w[at + PIN] == 0 {
+        nx = w[NX]
+        ny = w[NY]
+        nz = w[NZ]
+        x = i % (nx + 1)
+        y = i / (nx + 1) % (ny + 1)
+        z = i / ((nx + 1) * (ny + 1))
+        inertia = fromBits(w[at + elastic.MASS]) * (1.0 + dt * fromBits(w[DRAG])) / (dt * dt)
+        p = liquid.read(w, at)
+        residual = vec.mul(vec.sub(liquid.read(w, at + TARGET), p), inertia)
+        stiffness = 0.0
+        for k in 0..8 {
+            a = x - k % 2
+            b = y - k / 2 % 2
+            c = z - k / 4
+            if a < nx && b < ny && c < nz {
+                from = cell(w, a + nx * (b + ny * c)) + 1 + 4 * k
+                residual = vec.add(residual, liquid.read(w, from))
+                stiffness = stiffness + fromBits(w[from + 3])
+            }
+        }
+        // Under-relax stiff cells and allow a near-full step on light loads.
+        delta = vec.mul(residual, 1.0 / (inertia + 3.0 * stiffness))
+        next = elastic.contact(w, at, vec.add(p, delta), dt)
+        w[at + CORRECTION] = floatBits(vec.length(vec.sub(next, p)) / dt)
+        liquid.write(mut w, at, next)
+    }
+}
+
+fn correct(mut w: vector, dt: f64) {
+    for i in 0..w[elastic.COUNT] { solveNode(mut w, i, dt) }
+}
+
+fn update(mut w: vector, dt: f64) {
+    for i in 0..w[elastic.COUNT] {
+        p = elastic.node(w, i)
+        if w[p + PIN] == 0 {
+            velocity = vec.mul(vec.sub(liquid.read(w, p), liquid.read(w, p + elastic.OLD)), 1.0 / dt)
+            liquid.write(mut w, p + elastic.SPEED, velocity)
+            w[p + PEAK] = floatBits(num.max(fromBits(w[p + PEAK]), fromBits(w[p + CORRECTION])))
+        }
+    }
+}
+
+fn metal(mut w: vector, path: u64[], dt: f64) -> Result {
+    elastic.upload(w, path)?
+    steps = stringVector()
+    count = w[SUBSTEPS]
+    time = " dt=" + text(floatBits(dt))
+    points = " " + text(w[elastic.COUNT]) + time
+    cells = " " + text(w[CELLS]) + time
+    for i in 0..count {
+        elastic.begin(mut steps, path, count, i)
+        first = 0
+        if i == 0 { first = 1 }
+        push(mut steps, "predict" + points + " first=" + text(first))
+        for j in 0..w[ITERATIONS] {
+            push(mut steps, "forces" + cells)
+            push(mut steps, "correct" + points)
+        }
+        push(mut steps, "velocities" + points)
+        if i + 1 < count && steps.len > 512 { gpusolve.run("elastic", mut steps)? }
+    }
+    return elastic.download(mut steps, mut w)
+}
+
+fn stepOn(mut w: vector, dt: f64, gpu: bool) -> Report {
+    if !(dt > 0.0) || !mesh.finite(dt) { return Report(0, 0, 0.0, 1.0, 1.0, dt != 0.0) }
+    elastic.prepare(mut w)
+    drag = fromBits(w[DRAG])
+    if !mesh.finite(drag) || drag < 0.0 { w[DRAG] = 0 }
+    count = w[SUBSTEPS]
+    h = dt / f64(count)
+    path = sweep.poses(w, count)
+    done = false
+    if gpu && !gpusolve.gone() {
+        r = metal(mut w, path, h)
+        if r.ok { done = true } else { done = gpusolve.leave("soft solids", r.error) }
+    }
+    if !done {
+        for i in 0..count {
+            sweep.apply(mut w, path, count, i)
+            first = 0
+            if i == 0 { first = 1 }
+            predict(mut w, h, first)
+            for j in 0..w[ITERATIONS] {
+                evaluate(mut w, h)
+                correct(mut w, h)
+            }
+            update(mut w, h)
+        }
+    }
+    elastic.finish(mut w, dt)
+    low = 1.0e30
+    high = -1.0e30
+    peak = 0.0
+    bad = false
+    scratch = array(12)
+    for i in 0..w[CELLS] {
+        if w[cell(w, i)] != 0 {
+            gradient(w, baseOf(w, i), elastic.PLACE, mut scratch)
+            j = vec.dot(vec.load(scratch, 0), vec.cross(vec.load(scratch, 3), vec.load(scratch, 6)))
+            if !mesh.finite(j) || j <= 0.0 { bad = true }
+            low = num.min(low, j)
+            high = num.max(high, j)
+        }
+    }
+    for i in 0..w[elastic.COUNT] {
+        speed = fromBits(w[elastic.node(w, i) + PEAK])
+        if !mesh.finite(speed) { bad = true }
+        peak = num.max(peak, speed)
+    }
+    return Report(count, count * w[ITERATIONS], peak, low, high, bad || peak > fromBits(w[TOLERANCE]))
+}
+
+// Keep small grids on the CPU. See the M4 Pro timings in docs/port/elastic.md.
+fn step(mut w: vector, dt: f64) -> Report {
+    return stepOn(mut w, dt, w[ACTIVE] >= 64 && gpusolve.wanted())
+}

@@ -1,6 +1,6 @@
 // Made by solve.py from solve_core.metal, solve_stamp_core.metal and the
 // packages below. Do not edit: change those and run it again.
-// from 093c12c5bc7115c6f2745da69cba578f7985cf6b: color fluid num solve stamp stampcloud stampgfx stampglitch stampink stampstorm stampwave vec
+// from 94374a2349a6f99fc5fcf9658611e4c6fb527cf8: color fluid num solve stamp stampcloud stampgfx stampglitch stampink stampstorm stampwave vec
 // What every solver on the GPU shares: numbers, vectors, sums over all cells and
 // prefix sums. solve.py puts the kernels that it makes from the packages behind it.
 #include <metal_stdlib>
