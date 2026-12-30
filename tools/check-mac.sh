@@ -64,22 +64,9 @@ sh .github/mac/check.sh | tee "$work/probe.txt"
 grep -q 'supportsRaytracing=1,' "$work/probe.txt" || stop "Metal ray tracing is required for the full check."
 grep -qx 'Desktop session: 1' "$work/probe.txt" || stop "Run in a logged-in desktop session to test movie encoding."
 
-pin=b79c94c54eda233a4d210d2919b6ad81de41c09b
 dir="$(dirname "$root")/vela"
-if [ ! -e "$dir" ] && [ ! -L "$dir" ]; then
-    git clone --branch dev/0.8 https://github.com/xcrap/vela.git "$dir"
-    git -C "$dir" checkout --detach "$pin"
-    git -C "$dir" submodule update --init --recursive
-fi
-[ -x "$dir/vela" ] && [ "$(git -C "$dir" rev-parse HEAD)" = "$pin" ] ||
-    stop "Use a fresh parent folder. The existing sibling is not pinned Vela."
-changes=$(git -C "$dir" status --porcelain --ignore-submodules=none)
-[ -z "$changes" ] ||
-    stop "Existing Vela checkout has changes. Use a fresh parent folder."
-git -C "$dir" submodule status --recursive | awk '/^ / {ok++} END {exit (NR != 14 || ok != NR)}' ||
-    stop "Expected all 14 pinned Vela submodules. Use a fresh parent folder."
+sh tools/checkout-vela.sh "$dir"
 export VELA="$dir/vela"
-echo "Vela $pin, all 14 submodules ready."
 python3 -B native/mac/shaders/translate.py --check
 [ "${1:-}" != --preflight ] || exit 0
 

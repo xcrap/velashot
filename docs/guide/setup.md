@@ -8,12 +8,13 @@ Choose a [signed installation with automatic updates](install.md) or work direct
 
 - **A Mac with Apple Silicon.** The 2D Metal tests also run on hosted Apple Silicon Macs. Full 3D GPU validation needs a Metal device that supports ray tracing.
 - **Xcode or its command line tools,** for `clang`.
-- **For a checkout, Vela 0.8.0-dev** in a folder named `vela` beside this one. It builds itself the first time, and needs Rust for that. Use the pinned compiler and its matching submodules.
+- **For a checkout, Vela 0.8.0-dev** in a folder named `vela` beside this one. It builds itself the first time, and needs Rust for that. From the Velashot folder, fetch the pinned compiler and its matching submodules.
 
   ```sh
-  git clone --branch dev/0.8 https://github.com/xcrap/vela.git
-  cd vela && git checkout b79c94c && git submodule update --init --recursive
+  sh tools/checkout-vela.sh ../vela
   ```
+
+  The script checks an existing folder without changing its files. If you already use another Vela revision there, choose a fresh path and set `VELA` to the new executable, for example `sh tools/checkout-vela.sh ../vela-pin` followed by `export VELA="$PWD/../vela-pin/vela"`.
 
 Some parts need more:
 

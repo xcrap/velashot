@@ -16,7 +16,7 @@ For a source checkout, use the following tools.
 
 - A Mac with Apple Silicon. The 2D renderer can use Metal without ray tracing. The 3D tracer needs a GPU that supports ray tracing to run with `--gpu`.
 - Xcode or its command line tools, for `clang`.
-- The Vela compiler, version 0.8.0-dev at commit `b79c94c` on `dev/0.8`, in a folder named `vela` beside this one. Follow the [setup steps](docs/guide/setup.md#what-you-need) to get that version and its submodules. `VELA=/path/to/vela` names another place. Vela builds itself the first time and needs Rust for that.
+- The Vela compiler, version 0.8.0-dev at commit `b79c94c`, in a folder named `vela` beside this one. Follow the [setup steps](docs/guide/setup.md#what-you-need) to get that version and its submodules. `VELA=/path/to/vela` names another place. Vela builds itself the first time and needs Rust for that.
 - `ffmpeg` and `ffprobe` for `velashot project`, for tools that read movies, and for GIF, WebM and AV1. Films render to H.264, HEVC and ProRes without them.
 - `python3` for the tests. It comes with the command line tools.
 - Node.js 20 or newer for `performance verify` and the full test suite. The [motion player](docs/guide/performance.md#watch-and-check-a-take) works offline with the bundled Three.js runtime.
@@ -52,7 +52,7 @@ The first command that needs a film builds it, which takes a few seconds. `f92` 
 ./velashot upstream
 ```
 
-Use the [Mac project window](docs/guide/editing.md) to play, scrub and edit the example, or change the heat, wind and lens in [Firelight](firelight.vel). Supply your own movie for [performance capture](docs/guide/performance.md), or omit `--movie rehearsal.mov` for the camera on macOS 14 or newer. The [upstream guide](docs/port/refresh.md) explains automatic tracking, how to compare both renderers and what still differs.
+Use the [Mac project window](docs/guide/editing.md) to play, scrub and edit the example, or change the heat, wind and lens in [Firelight](firelight.vel). Supply your own movie for [performance capture](docs/guide/performance.md), or omit `--movie rehearsal.mov` for the camera on macOS 14 or newer. The [upstream guide](docs/port/refresh.md) explains how to check for changes manually, compare both renderers and see what still differs.
 
 ## Look at it and check it
 

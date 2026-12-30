@@ -2,7 +2,7 @@
 
 Updated 30 December 2026. Work directly on `main`.
 
-See the [upstream review and comparison guide](docs/port/refresh.md) for the scheduled tracker, open work and real Bloodshot measurements. The tracker records the latest reviewed SHA separately from the local frame baseline.
+See the [upstream review and comparison guide](docs/port/refresh.md) for manual checks, open work and real Bloodshot measurements. The reviewed Bloodshot commit is separate from the local frame baseline.
 
 Velashot ports the Bloodshot film renderer to Vela for Apple Silicon Macs. The CPU is the reference. Metal now supports [granular materials](docs/port/gpumpm.md), [long text runs](docs/port/gputext.md), [wide scene lighting and filters](docs/port/gpuwide.md) and [linear preview conversion](docs/port/linearview.md). See the [coverage report](docs/COVERAGE.md) for CPU-only steps.
 
@@ -38,7 +38,7 @@ With `--copy`, the Mac copies the short summary to the clipboard. If you also sp
 
 For an existing clean test checkout with local `main`, use `./mac-check` directly. It runs `bash tools/check-mac.sh` and prepares the same summary.
 
-The script verifies Metal compute and ray tracing. It clones `https://github.com/xcrap/vela.git` from `dev/0.8` into a new sibling folder, checks out `b79c94c54eda233a4d210d2919b6ad81de41c09b` and initializes the submodules recursively. An existing sibling must already have this revision and all 14 pinned submodules. It installs no system software, changes no branches and publishes nothing.
+The script verifies Metal compute and ray tracing. It uses the same [compiler setup](tools/checkout-vela.sh) as GitHub Actions to fetch Vela commit `b79c94c54eda233a4d210d2919b6ad81de41c09b` directly into a new sibling folder and initialize the submodules recursively. An existing sibling must already have this revision and all 14 pinned submodules. It installs no system software, changes no branches and publishes nothing.
 
 - `bash tools/check-mac.sh --preflight` checks the machine, setup and generated shaders.
 - The default runs `sh tools/check.sh base`, then a fresh named check of all tests and 14 frames. It rejects missing tests, skipped GPU or movie checks, CPU differences, GPU fallback and changed source trees. It also compares four individual 1080p 2D frames and 14 sequence frames against CPU output. Each sequence uses one worker so that a previous frame can affect the next one.

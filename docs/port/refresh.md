@@ -1,6 +1,6 @@
 # Following Bloodshot on macOS
 
-## Review incoming commits
+## Review incoming commits manually
 
 ```sh
 ./velashot upstream
@@ -8,7 +8,9 @@
 ./velashot upstream --all --json
 ```
 
-The [tracker](../../tools/upstream.py) resolves the current Bloodshot HEAD and reads the GitHub compare API in pages. The [workflow](../../.github/workflows/upstream.yml) runs at 00:17, 06:17, 12:17 and 18:17 UTC, on demand, and when its files change on main. Read the job summary in Actions for the comparison link and commit list. The push check publishes the current list and checks tracker operation. On scheduled and manual runs, new commits give exit 1 so the workflow flags new work. Incomplete history, divergence and API errors give exit 2. The workflow has read-only access. It never executes new upstream code, changes branches or publishes a port.
+Run the [comparison](../../tools/upstream.py) manually when you want to review Bloodshot. It reads GitHub's compare API and prints a link and the incoming commits. No scheduled job or push runs this check.
+
+The default command succeeds even when there are new commits. Add `--check` to return exit code 1 when changes are waiting. Incomplete history, divergence and API errors return 2. The command leaves the review reference and working tree unchanged.
 
 [upstream-reference](../../tools/upstream-reference) records the last commit examined for incoming changes. After review, record unresolved work here, add tests for the changes brought across and move that file to the reviewed full SHA. Keep [frame-reference](../../tools/frame-reference) independent. It pins a historical **Velashot** build for CPU regression checks. `--all` compares against Bloodshot c3226e3, the source of the [historical coverage audit](../COVERAGE.md).
 
