@@ -12,6 +12,19 @@ The [performance viewer](docs/guide/performance.md) ships with local browser dep
 
 The [hosted Mac results](docs/port/gpu2d.md#mac-validation) cover Metal compute and the 2D comparisons. The hosted GPU cannot trace rays. Use a physical Mac for the full check and speed measurements.
 
+## Ship from a physical Mac
+
+On the owner's Apple Silicon Mac, stage the files on an up-to-date `main` and run
+`bash tools/ship-mac.sh "Commit message"` with GitHub CLI signed in. The command
+checks the pinned compiler, Metal readback, the full suite, frame comparisons and
+private viewer permissions before committing and pushing. Only the test summary
+and tree ID go to GitHub. Logs stay in `.build`.
+
+Actions checks the generated shaders and motion exports on every push. It accepts
+the owner's physical Mac status only for the pushed commit and matching tree.
+Ordinary pushes without that result still use a hosted Mac. Include `[xcode-27]`
+or `[suite]` in the message to request the extra hosted run explicitly.
+
 ## Run on a physical Mac
 
 Use a native Apple Silicon terminal in a logged-in desktop session. Have Git, Python 3, Rust, Xcode with the Metal compiler, FFmpeg and ffprobe available. FFmpeg needs libx264, libx264rgb, libx265 with 10-bit support, libsvtav1, libvpx-vp9 and libopus. Allow at least 25 GiB free on the project volume at each check, plus room for the Desktop output.
