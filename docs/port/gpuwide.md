@@ -4,9 +4,9 @@
 
 ## How it works
 
-1. `tracewide.exposeBy` prepares the plan, the tables of lights, probes and reservoirs, and the sample points. Then it asks `gpuwide.expose` for the film.
+1. `tracewide.exposeBy` prepares the plan, the tables of lights, probes and reservoirs, and the sample points. Probe and reservoir records are built on Metal and read back for reuse. Then it asks `gpuwide.expose` for the film.
 2. `native/mac/gpu_wide.m` copies the arrays to the GPU with 32-bit words, builds Metal's ray tracing structures from the meshes and objects of the World, and runs the shader in tiles of 512 by 512 pixels.
-3. The film comes back in the layout of `tracewide.spread`. Everything after that is the same code as without a GPU.
+3. The film comes back in the layout of `tracewide.spread`. With `--gpu`, the built-in denoiser runs the translated `trace.denoise` passes. Optional caustics and light shafts then use the same scene on Metal.
 
 The shader `native/mac/shaders/wide.metal` is made by a program. `translate.py` reads the Vela source of `tracewide.pixel` and of every function that it calls, and writes the same code in Metal. So a feature of the CPU tracer cannot be missing on the GPU, and both follow the same random numbers. `wide_core.metal` holds what is written by hand: numbers and vectors, ray casts through Metal's structures, holes and balls, and the kernel.
 
@@ -36,10 +36,14 @@ The translator knows the part of Vela that these packages use. When it meets som
 | Glass, dispersion, nested solids, instances, balls, the lens, motion blur | done |
 | Hair, fur, cloth, skin and flesh | done |
 | Fog, air, volumes, fire, smoke, mist, panes, stars | done |
-| Probes, reservoirs, history frames, sample counts for each pixel, refined edges, guides and layers | done for the paths. The CPU fills the tables of probes and reservoirs |
-| Photons and shafts of light | the picture is complete. The CPU traces the caustics and shafts that go on top |
-| Denoiser | on the CPU |
-| Picking and reveals | the picture is complete. `tracepick` casts its rays on the CPU, and `tracereveal` works on the finished film |
+| Probes and reservoirs | Each probe turn reads the last grid. Reservoirs keep the full 32-bit sample coordinates for each field. |
+| Photons and shafts of light | Metal traces the photons, renders their normal and depth guides, filters the light, computes the half-resolution scattering and upsamples it. |
+| Denoiser | Metal runs the built-in filter on an 18-word working image. Extra layers are unchanged. The optional Intel filter keeps its own path. |
+| Picking and reveals | The CPU identifies the selected surface and its mirror. Metal samples the lamps, dome and indirect rays. The CPU combines contributions in ray order and runs `tracereveal`. |
+
+`gpuwide.pass` selects an auxiliary kernel. The scene and its acceleration structures stay cached across passes. Each photon deposits a fixed-point value in two 32-bit atomic words. The previous low word determines the carry, so the sum is independent of thread order. The filter alternates between two buffers on the GPU. It runs the two chromatic passes only when dispersed photons landed.
+
+The translator decides which path functions to inline independently of the auxiliary kernels. Including the additional call sites in that decision moved a few intersections in the fur study. `python3 -B native/mac/shaders/farcalls.py --wide` checks the resulting kernels with and without motion and alpha tests.
 
 Nothing of a wide scene is refused today. `leave` in `packages/gpu` prints the reason when that changes.
 
@@ -87,7 +91,7 @@ M4 Pro, 1920 by 1080, 48 samples per pixel, the scenes of `tests/gpuwide.vel`. T
 | A large room | 10.7 | 724 |
 | Celadon, a plain scene | 0.44 | 208 |
 
-The first wide picture after a change of the shader or of macOS takes about 2 seconds more, because Metal compiles 14,000 lines. macOS keeps the result.
+The first wide picture after a change of the shader or of macOS takes about 2 seconds more, because Metal compiles the source for the selected passes. macOS keeps the result.
 
 ## Tests
 
@@ -97,3 +101,6 @@ The first wide picture after a change of the shader or of macOS takes about 2 se
 
 - Vela has no 32-bit words, so every array is copied and narrowed before a render.
 - A module cannot be compiled for the GPU. The translator parses Vela by itself and has to follow the language.
+
+
+`./velashot test gpuillumination` compares the same scene on the CPU and GPU. It checks all four reservoir fields, two probe turns, a spectral glass caustic with 32,769 photons, bilateral shafts at 41 × 33, four denoising passes and a pick. The test checks GPU submission counts at each step. The M4 Pro measured relative errors of 0.000004 for the caustic and 0.000120 for the shafts. The filter difference rounded to zero at six decimal places.

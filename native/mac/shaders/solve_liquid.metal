@@ -1,6 +1,6 @@
 // Made by solve.py from solve_core.metal, solve_liquid_core.metal and the
 // packages below. Do not edit: change those and run it again.
-// from c8ac6b74170036dda6206e69ecdcba414e848365: fluid liquid liquidgrid liquidpressure liquidsheet liquidsolid liquidsolver liquidsystem liquidtension liquidviscosity num solve vec
+// from 6a1c02dafd563d476f6843e10c7a562f1332a9a6: fluid liquid liquidgrid liquidpressure liquidsheet liquidsolid liquidsolver liquidsystem liquidtension liquidviscosity num solve vec
 // What every solver on the GPU shares: numbers, vectors, sums over all cells and
 // prefix sums. solve.py puts the kernels that it makes from the packages behind it.
 #include <metal_stdlib>
@@ -4245,13 +4245,13 @@ kernel void scanDown(device uint *buffer0 [[buffer(0)]], device uint *buffer1 [[
     solve_scanDown(buffer0, buffer1, words_[0], words_[1], words_[2], index_);
 }
 
-// kernel cgFirst: 
+// kernel cgFirst:
 kernel void cgFirst(constant uint *words_ [[buffer(29)]], device uint *held_ [[buffer(30)]], uint index_ [[thread_position_in_grid]], uint total_ [[threads_per_grid]]) {
     if (words_[63] && held_[words_[63] - 1u]) return;
     solve_cgFirst(held_);
 }
 
-// kernel cgLength: 
+// kernel cgLength:
 kernel void cgLength(constant uint *words_ [[buffer(29)]], device uint *held_ [[buffer(30)]], uint index_ [[thread_position_in_grid]], uint total_ [[threads_per_grid]]) {
     if (words_[63] && held_[words_[63] - 1u]) return;
     solve_cgLength(held_);
@@ -4263,7 +4263,7 @@ kernel void cgStep(device uint *buffer0 [[buffer(0)]], device uint *buffer1 [[bu
     solve_cgStep(buffer0, buffer1, held_, words_[0], words_[1], words_[2], words_[3], index_);
 }
 
-// kernel cgCheck: 
+// kernel cgCheck:
 kernel void cgCheck(constant uint *words_ [[buffer(29)]], device uint *held_ [[buffer(30)]], uint index_ [[thread_position_in_grid]], uint total_ [[threads_per_grid]]) {
     if (words_[63] && held_[words_[63] - 1u]) return;
     solve_cgCheck(held_);
@@ -4275,7 +4275,7 @@ kernel void cgProduct(device uint *buffer0 [[buffer(0)]], device uint *buffer1 [
     solve_cgProduct(buffer0, buffer1, words_[0], words_[1], index_);
 }
 
-// kernel cgBeta: 
+// kernel cgBeta:
 kernel void cgBeta(constant uint *words_ [[buffer(29)]], device uint *held_ [[buffer(30)]], uint index_ [[thread_position_in_grid]], uint total_ [[threads_per_grid]]) {
     if (words_[63] && held_[words_[63] - 1u]) return;
     solve_cgBeta(held_);

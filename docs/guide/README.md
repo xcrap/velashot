@@ -4,6 +4,7 @@ Start with [setup](setup.md), then write a film with [films](films.md). Every gu
 
 | You want to | Read |
 | --- | --- |
+| Install signed releases, update or roll back | [install.md](install.md) |
 | Build Velashot and check that it works | [setup.md](setup.md) |
 | Render a film, change it and write your own | [films.md](films.md) |
 | Cut movies together, add titles and sound, send the result | [editing.md](editing.md) |

@@ -1,6 +1,6 @@
 // Made by translate.py from wide_core.metal and the packages below. Do not edit:
 // change those and run it again.
-// from 3f5c445d2bac4b05843763377caf0d83c50c0871: bsdf bsdfcloth bsdffiber bsdffuzz bsdfwide light lightdome lightstar lighttree material materialvolume num oidn pyronoise pyrotile scene texture trace traceair tracefire tracegrain tracelamp tracelens tracemap tracemist tracepane tracepath traceplan traceprobe tracereservoir traceskin tracesmokebox tracesmokefine tracesmokejet tracesmokelamp tracesmokelobe tracesmokemany tracesmokewalk tracesmokewet tracestack tracestellar tracesurface traceveil tracevolume traceweather tracewide vec world worldcast worldwide
+// from 257a3c70b010f1ef139963b4012b2efacad925fc: bsdf bsdfcloth bsdffiber bsdffuzz bsdfwide light lightdome lightstar lighttree material materialvolume num oidn pyronoise pyrotile scene texture trace traceair tracefire tracegrain tracelamp tracelens tracemap tracemist tracepane tracepath tracephoton tracepick traceplan traceprobe tracereservoir traceshaft traceskin tracesmokebox tracesmokefine tracesmokejet tracesmokelamp tracesmokelobe tracesmokemany tracesmokewalk tracesmokewet tracestack tracestellar tracesurface traceveil tracevolume traceweather tracewide vec world worldcast worldwide
 
 // The part of the wide path tracer that is written by hand: numbers, random
 // keys, ray casts through Metal's structures. wide_paths.metal follows it, made
@@ -181,6 +181,25 @@ template <typename W_> static uint tracevolume_grid(W_ w, uint look);
 static worldcast_Hit worldcast_nearest(Scene w, float3 o, float3 d, float limit, uint mask, float time);
 static bool worldcast_blocked(Scene w, float3 o, float3 d, float limit, uint mask, float time);
 static float worldcast_chance(float3 o, float3 d, uint triangle);
+
+// An unsigned 64-bit fixed-point sum split across two atomic words.
+// Carry follows the old low word. The host reads only after all dispatches.
+static void tracephoton_deposit(device atomic_uint *bins, uint at, float x) {
+    if (!(x > 0.f)) return;
+    ulong n = ulong(min(x, 0x1p32f) * 0x1p28f + 0.5f);
+    uint old = atomic_fetch_add_explicit(bins + 2 * at, uint(n), memory_order_relaxed);
+    uint high = uint(n >> 32) + uint(old + uint(n) < old);
+    if (high) atomic_fetch_add_explicit(bins + 2 * at + 1, high, memory_order_relaxed);
+}
+static void tracephoton_countBand(device atomic_uint *bins, uint at, uint n) {
+    if (n) atomic_fetch_add_explicit(bins + 2 * at, n, memory_order_relaxed);
+}
+struct traceprobe_Ray { ulong seed; float time; };
+
+// The CPU offset uses only the surface. The Metal offset needs the scene
+// as well, so it can bound the error from single-precision coordinates.
+#define tracepick_leave(s,d) pick_origin(w, s, d)
+template <typename S_> static float3 pick_origin(Scene w, S_ s, float3 d);
 
 constant uint bsdffiber_axisAt = 37u;
 constant uint bsdffiber_bulkAt = 9u;
@@ -515,6 +534,10 @@ constant uint texture_head = 8u;
 constant uint texture_height = 1u;
 constant uint texture_levels = 5u;
 constant uint texture_width = 0u;
+constant uint trace_coverageAt = 94u;
+constant uint trace_depthAt = 144u;
+constant uint trace_marked = 11u;
+constant uint trace_normalAt = 95u;
 constant uint tracefire_coals = 3u;
 constant uint tracefire_coupled = 7u;
 constant uint tracefire_flameClose = 1u;
@@ -637,20 +660,49 @@ constant uint tracepath_turns = 1u;
 constant uint tracepath_way = 3u;
 constant uint tracepath_weight = 6u;
 constant uint tracepath_width = 19u;
+constant uint tracephoton_bands = 576u;
+constant uint tracephoton_pass = 592u;
+constant uint tracephoton_size = 600u;
+constant uint tracephoton_views = 560u;
+constant uint tracepick_clearAt = 13u;
+constant uint tracepick_coatShareAt = 10u;
+constant uint tracepick_diffuseAt = 4u;
+constant uint tracepick_farAt = 10u;
+constant uint tracepick_flagsAt = 2u;
+constant uint tracepick_glossAt = 7u;
+constant uint tracepick_grid = 4u;
+constant uint tracepick_head = 64u;
+constant uint tracepick_lampAt = 0u;
+constant uint tracepick_listedAt = 33u;
+constant uint tracepick_othersAt = 43u;
+constant uint tracepick_passAt = 14u;
+constant uint tracepick_skyDiffuseAt = 37u;
+constant uint tracepick_skyGlossAt = 40u;
+constant uint tracepick_skyRays = 32u;
+constant uint tracepick_span = 16u;
+constant uint tracepick_ways = 64u;
+constant uint tracepick_xAt = 50u;
+constant uint tracepick_yAt = 51u;
 constant uint traceplan_adaptive = 74u;
 constant uint traceplan_airAbsorb = 113u;
 constant uint traceplan_airBase = 125u;
+constant uint traceplan_airBilateral = 121u;
 constant uint traceplan_airBoxed = 128u;
 constant uint traceplan_airCenter = 129u;
 constant uint traceplan_airDistance = 115u;
+constant uint traceplan_airEquiangular = 120u;
 constant uint traceplan_airFalloff = 124u;
 constant uint traceplan_airFeather = 135u;
 constant uint traceplan_airFrequency = 118u;
+constant uint traceplan_airG = 114u;
 constant uint traceplan_airHalf = 132u;
 constant uint traceplan_airLayer = 1u;
 constant uint traceplan_airLimit = 127u;
+constant uint traceplan_airLobe = 123u;
+constant uint traceplan_airLobeG = 122u;
 constant uint traceplan_airLoop = 126u;
 constant uint traceplan_airScatter = 112u;
+constant uint traceplan_airSteps = 116u;
 constant uint traceplan_airTime = 119u;
 constant uint traceplan_airVariation = 117u;
 constant uint traceplan_bladeAngle = 81u;
@@ -1281,6 +1333,12 @@ struct bsdf_Value {
 struct bsdfcloth_Pair {
     float surface;
     float through;
+};
+
+struct tracelens_Landing {
+    float x;
+    float y;
+    float z;
 };
 
 static ulong num_hash(ulong x) {
@@ -13831,7 +13889,7 @@ static bool tracewide_pixel_start(W_ w, T_ t, LUT_ lut, O_ o, DIGITS_ digits, PL
         }
         return false;
     }
-    z_.seed = num_hash(num_hash2(plan_word(o, traceplan_seed), y * plan_word(o, traceplan_width) + x));
+    z_.seed = num_hash(num_hash2(word64(o, traceplan_seed, 192u), y * plan_word(o, traceplan_width) + x));
     z_.keeps = plan_word(o, traceplan_splits) != 0u;
     z_.layers = plan_word(o, traceplan_layers);
     for (uint i = 0u; i < tracewide_arena; i++) {
@@ -14139,6 +14197,1598 @@ static void tracewide_pixel_finish(W_ w, T_ t, LUT_ lut, O_ o, DIGITS_ digits, P
     }
 }
 
+template <typename PLAN_>
+static float trace_knob(PLAN_ plan, uint at, float usual) {
+    if (plan[trace_marked] == 0u) {
+        return usual;
+    }
+    return real_of(plan[at]);
+}
+
+static float trace_coverage() {
+    return 0.62f;
+}
+
+template <typename FILM_>
+static float trace_squares(FILM_ film, uint at) {
+    float r = real_of(film[at]);
+    float g = real_of(film[at + 1u]);
+    float b = real_of(film[at + 2u]);
+    return r * r + g * g + b * b;
+}
+
+static float trace_binomial(uint i) {
+    if (i == 2u) {
+        return 6.0f;
+    }
+    if ((i == 1u) || (i == 3u)) {
+        return 4.0f;
+    }
+    return 1.0f;
+}
+
+template <typename NEAR_>
+static float trace_agreement(NEAR_ near, uint i, uint j) {
+    float delta = 0.0f;
+    float light = 0.0f;
+    for (uint n = 0u; n < 9u; n++) {
+        if (n != 4u) {
+            uint p = ((n / 3u + 2u) * 7u + n % 3u + 2u) * 5u;
+            uint q = ((n / 3u + j) * 7u + n % 3u + i) * 5u;
+            float a = real_of(near[p]) - real_of(near[q]);
+            float b = real_of(near[p + 1u]) - real_of(near[q + 1u]);
+            float c = real_of(near[p + 2u]) - real_of(near[q + 2u]);
+            delta = delta + num_max(0.0f, a * a + b * b + c * c - 3.0f * (real_of(near[p + 3u]) + real_of(near[q + 3u])));
+            light = light + real_of(near[p + 4u]) + real_of(near[q + 4u]);
+        }
+    }
+    float r = delta / (0.4704f + 0.14f * light);
+    return 1.0f / (1.0f + r * r);
+}
+
+static float trace_protect(float power, float variance, bool edge, bool flat, uint spp) {
+    float cv2 = (variance + 0.0784f) / (power + 1e-05f);
+    float keep = num_clamp01(1.0f - 2.0f * cv2);
+    keep = 0.375f * keep * keep;
+    if (flat) {
+        keep = num_max(0.56f * num_clamp01(4.0f * power), 0.8f * num_clamp01(1.0f - 2.0f * cv2));
+    }
+    if (edge) {
+        keep = num_clamp01(1.0f - 6.0f * cv2);
+        keep = keep * keep;
+    }
+    return keep * num_clamp01((float(spp) - 1.0f) / 3.0f);
+}
+
+template <typename PLAN_>
+static uint trace_budgetOf(PLAN_ plan) {
+    if (plan[trace_marked] == 0u) {
+        return plan[2u];
+    }
+    if (plan[91u] > 0u && plan[91u] < plan[2u]) {
+        return plan[91u];
+    }
+    return plan[2u];
+}
+
+template <typename FILM_, typename PLAN_, typename OUT_>
+far_call static void trace_soften(FILM_ film, PLAN_ plan, OUT_ out, uint to, uint x, uint y, float share) {
+    uint w = plan[0u];
+    uint h = plan[1u];
+    uint near[49u * 5u] = {};
+    bool ring = ((x >= 3u && x + 3u < w) && y >= 3u) && y + 3u < h;
+    for (uint j = 0u; j < 7u; j++) {
+        for (uint i = 0u; i < 7u; i++) {
+            if (((x + i >= 3u && x + i - 3u < w) && y + j >= 3u) && y + j - 3u < h) {
+                uint q = ((y + j - 3u) * w + x + i - 3u) * 18u;
+                uint at = (j * 7u + i) * 5u;
+                for (uint c = 0u; c < 4u; c++) {
+                    near[at + c] = word_of(real_of(film[q + c]) + real_of(film[q + 4u + c]));
+                }
+                near[at + 4u] = word_of(trace_squares(near, at));
+            } else {
+                near[(j * 7u + i) * 5u + 3u] = word_of(-1.0f);
+            }
+        }
+    }
+    uint mid = 24u * 5u;
+    float r = real_of(near[mid]);
+    float g = real_of(near[mid + 1u]);
+    float b = real_of(near[mid + 2u]);
+    float v = real_of(near[mid + 3u]);
+    float light = trace_lum(r, g, b);
+    float sr = 0.0f;
+    float sg = 0.0f;
+    float sb = 0.0f;
+    float mass = 0.0f;
+    for (uint j = 0u; j < 5u; j++) {
+        for (uint i = 0u; i < 5u; i++) {
+            uint at = ((j + 1u) * 7u + i + 1u) * 5u;
+            float tv = real_of(near[at + 3u]);
+            if (tv >= 0.0f) {
+                float k = trace_binomial(i) * trace_binomial(j);
+                float a = real_of(near[at]) - r;
+                float c = real_of(near[at + 1u]) - g;
+                float d = real_of(near[at + 2u]) - b;
+                float d2 = a * a + c * c + d * d;
+                if (ring) {
+                    if (at != mid) {
+                        float room = 0.16f + 0.18f * light;
+                        float excess = num_max(0.0f, d2 / (3.0f * (room * room + 9.0f * (v + tv))) - 1.0f);
+                        k = k * trace_agreement(near, i, j) / (1.0f + excess * excess);
+                    }
+                } else {
+                    float both = trace_lum(real_of(near[at]), real_of(near[at + 1u]), real_of(near[at + 2u]));
+                    float reach = 0.192f + 0.04f * (light + both) + 2.35f * sqrt(v + tv);
+                    k = k / (1.0f + d2 / 3.0f / (reach * reach));
+                }
+                mass = mass + k;
+                sr = sr + real_of(near[at]) * k;
+                sg = sg + real_of(near[at + 1u]) * k;
+                sb = sb + real_of(near[at + 2u]) * k;
+            }
+        }
+    }
+    float k = share * (1.0f - trace_protect((r * r + g * g + b * b) / 3.0f, v, true, false, trace_budgetOf(plan)));
+    out[to] = word_of(num_mix(r, sr / mass, k));
+    out[to + 1u] = word_of(num_mix(g, sg / mass, k));
+    out[to + 2u] = word_of(num_mix(b, sb / mass, k));
+}
+
+template <typename FILM_>
+static bool trace_glassy(FILM_ film, uint p) {
+    float rough = real_of(film[p + 15u]);
+    return rough < 0.0f && rough > -0.9f;
+}
+
+static float trace_normalSpread() {
+    return 0.095f;
+}
+
+static float trace_depthSpread() {
+    return 0.004f;
+}
+
+template <typename FILM_, typename OUT_, typename SUM_>
+static void trace_settle(FILM_ film, uint at, OUT_ out, uint to, SUM_ sum, uint base, float3 scale, float mass, float own, float filter) {
+    float k = filter / mass;
+    float raw = 1.0f - filter;
+    out[to] = word_of(real_of(film[at]) * raw + real_of(sum[base]) * scale.x * k);
+    out[to + 1u] = word_of(real_of(film[at + 1u]) * raw + real_of(sum[base + 1u]) * scale.y * k);
+    out[to + 2u] = word_of(real_of(film[at + 2u]) * raw + real_of(sum[base + 2u]) * scale.z * k);
+    out[to + 3u] = word_of(k * k * real_of(sum[base + 3u]) + raw * (raw + 2.0f * k * own) * real_of(film[at + 3u]));
+}
+
+template <typename FILM_, typename PLAN_, typename OUT_>
+far_call static void trace_refine(FILM_ film, PLAN_ plan, OUT_ out, uint to, uint x, uint y, uint pass) {
+    uint w = plan[0u];
+    uint h = plan[1u];
+    uint p = (y * w + x) * 18u;
+    float rough = real_of(film[p + 15u]);
+    if ((rough < 0.0f && pass >= 2u) && pass + 1u < plan[6u]) {
+        for (uint i = 0u; i < 8u; i++) {
+            out[to + i] = film[p + i];
+        }
+        return;
+    }
+    uint step = 1u << pass;
+    float nx = real_of(film[p + 8u]);
+    float ny = real_of(film[p + 9u]);
+    float nz = real_of(film[p + 10u]);
+    float tr = real_of(film[p + 11u]);
+    float tg = real_of(film[p + 12u]);
+    float tb = real_of(film[p + 13u]);
+    float z = real_of(film[p + 14u]);
+    float second = real_of(film[p + 16u]);
+    float dr = real_of(film[p]) / tr;
+    float dg = real_of(film[p + 1u]) / tg;
+    float db = real_of(film[p + 2u]) / tb;
+    float dv = real_of(film[p + 3u]);
+    float gr = real_of(film[p + 4u]);
+    float gg = real_of(film[p + 5u]);
+    float gb = real_of(film[p + 6u]);
+    float gv = real_of(film[p + 7u]);
+    float dl = trace_lum(dr * tr, dg * tg, db * tb);
+    float gl = trace_lum(gr, gg, gb);
+    float pigment = num_max(0.01f, trace_lum(tr, tg, tb));
+    float slope = (real_of(plan[29u]) + real_of(plan[45u])) * 0.5f;
+    float foot = float(step) * 2.0f * slope * z / float(h);
+    foot = foot * foot;
+    bool narrow = rough >= 0.0f && rough < 0.5f;
+    bool glass = trace_glassy(film, p);
+    float apart = trace_knob(plan, trace_normalAt, trace_normalSpread());
+    float deep = trace_knob(plan, trace_depthAt, trace_depthSpread());
+    uint spp = trace_budgetOf(plan);
+    float r4 = rough * rough * rough * rough;
+    uint sum[8u] = {};
+    float mass = 0.0f;
+    float own = 0.0f;
+    float glossMass = 0.0f;
+    float glossOwn = 0.0f;
+    for (uint j = 0u; j < 5u; j++) {
+        uint ty = y + j * step;
+        if (ty >= 2u * step && ty - 2u * step < h) {
+            for (uint i = 0u; i < 5u; i++) {
+                uint tx = x + i * step;
+                if (tx >= 2u * step && tx - 2u * step < w) {
+                    uint q = ((ty - 2u * step) * w + tx - 2u * step) * 18u;
+                    if (film[q + 17u] == film[p + 17u]) {
+                        float lobe = 1.0f;
+                        if (narrow) {
+                            float other = real_of(film[q + 16u]);
+                            float reach = second;
+                            if (other > 0.0f && (second <= 0.0f || other < second)) {
+                                reach = other;
+                            }
+                            if (reach > 0.0f) {
+                                float di = float(i) - 2.0f;
+                                float dj = float(j) - 2.0f;
+                                float d2 = (di * di + dj * dj) * foot;
+                                float c2 = reach * reach * r4;
+                                if (d2 > 19.0f * c2) {
+                                    lobe = 0.0f;
+                                } else {
+                                    lobe = 1.0f / (1.0f + d2 / num_max(1e-12f, c2));
+                                    lobe = lobe * lobe;
+                                }
+                            }
+                        }
+                        float a = nx - real_of(film[q + 8u]);
+                        float b = ny - real_of(film[q + 9u]);
+                        float c = nz - real_of(film[q + 10u]);
+                        float ur = real_of(film[q + 11u]);
+                        float ug = real_of(film[q + 12u]);
+                        float ub = real_of(film[q + 13u]);
+                        float uz = real_of(film[q + 14u]);
+                        float cost = (a * a + b * b + c * c) / (apart * apart);
+                        cost = cost + num_abs(z - uz) / num_max(0.0001f, deep * float(step) * num_min(z, uz));
+                        cost = cost + 5.0f * ((tr - ur) * (tr - ur) + (tg - ug) * (tg - ug) + (tb - ub) * (tb - ub));
+                        cost = cost + 3.0f * num_abs(rough - real_of(film[q + 15u]));
+                        if (cost < 60.0f) {
+                            float k = trace_binomial(i) * trace_binomial(j) * num_exp(cost * -0.6931471805599453f);
+                            float vr = real_of(film[q]);
+                            float vg = real_of(film[q + 1u]);
+                            float vb = real_of(film[q + 2u]);
+                            float v = real_of(film[q + 3u]);
+                            float reach = 0.012f + 0.04f * (dl + trace_lum(vr, vg, vb)) + 2.35f * sqrt(v + dv);
+                            vr = vr / ur;
+                            vg = vg / ug;
+                            vb = vb / ub;
+                            a = vr - dr;
+                            b = vg - dg;
+                            c = vb - db;
+                            float m = k / (1.0f + (a * a + b * b + c * c) / 3.0f * pigment * pigment / (reach * reach));
+                            if (p == q) {
+                                own = m;
+                            }
+                            mass = mass + m;
+                            sum[0u] = word_of(real_of(sum[0u]) + vr * m);
+                            sum[1u] = word_of(real_of(sum[1u]) + vg * m);
+                            sum[2u] = word_of(real_of(sum[2u]) + vb * m);
+                            sum[3u] = word_of(real_of(sum[3u]) + v * m * m);
+                            if (lobe > 0.0f) {
+                                vr = real_of(film[q + 4u]);
+                                vg = real_of(film[q + 5u]);
+                                vb = real_of(film[q + 6u]);
+                                v = real_of(film[q + 7u]);
+                                reach = 0.012f + 0.04f * (gl + trace_lum(vr, vg, vb)) + 2.35f * sqrt(v + gv);
+                                if (rough < 0.0f) {
+                                    reach = num_min(reach, 0.08f + 2.0f * gl + sqrt(gv));
+                                }
+                                a = vr - gr;
+                                b = vg - gg;
+                                c = vb - gb;
+                                m = k * lobe;
+                                if (glass) {
+                                    reach = 0.0012f + 0.0275f * (gl + trace_lum(vr, vg, vb)) + 1.95f * sqrt(v + gv);
+                                    m = m * num_exp(-0.6931471805599453f * sqrt((a * a + b * b + c * c) / 3.0f) / reach);
+                                } else {
+                                    m = m / (1.0f + (a * a + b * b + c * c) / 3.0f / (reach * reach));
+                                }
+                                if (p == q) {
+                                    glossOwn = m;
+                                }
+                                glossMass = glossMass + m;
+                                sum[4u] = word_of(real_of(sum[4u]) + vr * m);
+                                sum[5u] = word_of(real_of(sum[5u]) + vg * m);
+                                sum[6u] = word_of(real_of(sum[6u]) + vb * m);
+                                sum[7u] = word_of(real_of(sum[7u]) + v * m * m);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    float trust = trace_protect(trace_squares(film, p) / 3.0f, dv, false, rough < 0.0f, spp);
+    trace_settle(film, p, out, to, sum, 0u, float3(tr, tg, tb), mass, own, 1.0f - trust);
+    trust = trace_protect(trace_squares(film, p + 4u) / 3.0f, gv, false, rough < 0.0f, spp);
+    float share = 1.0f - trust;
+    if (glass && (pass == 1u)) {
+        share = share * (0.48f + 0.5f * num_clamp01(sqrt(gv) / num_max(0.001f, gl)));
+    }
+    trace_settle(film, p + 4u, out, to + 4u, sum, 4u, float3(1.0f, 1.0f, 1.0f), glossMass, glossOwn, share);
+}
+
+template <typename FILM_, typename PLAN_, typename OUT_>
+static void trace_denoise(FILM_ film, PLAN_ plan, OUT_ out, uint to, uint x, uint y, uint pass) {
+    uint p = (y * plan[0u] + x) * 18u;
+    bool last = pass + 1u == plan[6u];
+    float cover = trace_knob(plan, trace_coverageAt, trace_coverage());
+    float share = 0.0f;
+    if (film[p + 17u] == trace_mixed()) {
+        share = 1.0f;
+    }
+    if ((last && cover > 0.0f) && film[p + 17u] < trace_mixed()) {
+        float slope = (real_of(plan[29u]) + real_of(plan[45u])) * 0.5f;
+        float lens = (real_of(plan[30u]) + real_of(plan[46u])) * 0.5f;
+        float focus = (1.0f / real_of(plan[28u]) + 1.0f / real_of(plan[44u])) * 0.5f;
+        float blur = lens * float(plan[1u]) / (2.0f * slope) * num_abs(1.0f / num_max(0.0001f, real_of(film[p + 14u])) - focus);
+        blur = num_clamp01((blur - 0.45f) / 1.95f);
+        share = blur * blur * (3.0f - 2.0f * blur);
+    }
+    if (share > 0.0f) {
+        if (last) {
+            trace_soften(film, plan, out, to, x, y, share * cover);
+        } else {
+            for (uint i = 0u; i < 8u; i++) {
+                out[to + i] = film[p + i];
+            }
+        }
+        return;
+    }
+    if (!last) {
+        trace_refine(film, plan, out, to, x, y, pass);
+        return;
+    }
+    if (pass >= 2u && real_of(film[p + 15u]) < 0.0f) {
+        if (cover > 0.0f && trace_glassy(film, p)) {
+            trace_soften(film, plan, out, to, x, y, cover);
+        } else {
+            for (uint i = 0u; i < 3u; i++) {
+                out[to + i] = word_of(real_of(film[p + i]) + real_of(film[p + 4u + i]));
+            }
+        }
+        return;
+    }
+    uint both[8u] = {};
+    trace_refine(film, plan, both, 0u, x, y, pass);
+    for (uint i = 0u; i < 3u; i++) {
+        out[to + i] = word_of(real_of(both[i]) + real_of(both[4u + i]));
+    }
+}
+
+static float tracephoton_exp2(float x) {
+    return num_exp(x * 0.6931471805599453f);
+}
+
+template <typename FROM_, typename GEO_, typename OUT_>
+static void tracephoton_gatherPixel(FROM_ from, GEO_ geo, uint wide, uint high, bool down, OUT_ out, uint x, uint y) {
+    uint p = (y * wide + x) * 4u;
+    float z = real_of(geo[p + 3u]);
+    float3 n = vec_load(geo, p);
+    float r = 0.0f;
+    float g = 0.0f;
+    float b = 0.0f;
+    float many = 0.0f;
+    float total = 0.0f;
+    for (uint i = 0u; i < 11u; i++) {
+        uint a = x + 5u;
+        uint e = y + 5u;
+        if (down) {
+            e = y + i;
+        } else {
+            a = x + i;
+        }
+        if (((a >= 5u && a - 5u < wide) && e >= 5u) && e - 5u < high) {
+            uint q = ((e - 5u) * wide + a - 5u) * 4u;
+            float far = float(i) - 5.0f;
+            float3 m = vec_sub(vec_load(geo, q), n);
+            float k = tracephoton_exp2(-0.209f * far * far - num_min(30.0f, num_abs(real_of(geo[q + 3u]) - z) / num_max(0.0001f, 0.009f * z) + 12.0f * vec_dot(m, m)));
+            r = r + k * real_of(from[q]);
+            g = g + k * real_of(from[q + 1u]);
+            b = b + k * real_of(from[q + 2u]);
+            many = many + k * real_of(from[q + 3u]);
+            total = total + k;
+        }
+    }
+    out[p] = word_of(r / total);
+    out[p + 1u] = word_of(g / total);
+    out[p + 2u] = word_of(b / total);
+    out[p + 3u] = word_of(many / total);
+}
+
+template <typename B_>
+static void tracephoton_look(B_ b, float3 d, float wide) {
+    float3 x = tracesurface_across(d);
+    vec_store(b, tracephoton_views + tracesurface_right, x);
+    vec_store(b, tracephoton_views + tracesurface_up, vec_cross(d, x));
+    vec_store(b, tracephoton_views + tracesurface_forward, d);
+    b[tracephoton_views + tracesurface_pixel] = word_of(wide);
+    b[tracephoton_views + tracesurface_mapPixel] = word_of(wide);
+}
+
+template <typename W_, typename O_, typename C_, typename B_, typename V_, typename S_, typename PART_>
+static void tracephoton_guidePixel(W_ w, O_ o, C_ c, B_ b, V_ v, S_ s, PART_ part, uint at, uint x, uint y) {
+    tracelens_Shot r = tracelens_ray(o, c, float(x) + 0.5f, float(y) + 0.5f, 0.5f, 0.0f, 0.0f);
+    float3 p = float3(r.ox, r.oy, r.oz);
+    float3 d = float3(r.dx, r.dy, r.dz);
+    worldcast_Hit h = worldcast_solid(w, p, d, 1e+30f, worldwide_primary, 0.5f);
+    part[at + 3u] = word_of(60000.0f);
+    if (h.found) {
+        tracephoton_look(b, d, 0.0f);
+        for (uint j = 0u; j < 16u; j++) {
+            v[j] = b[tracephoton_views + j];
+        }
+        tracesurface_read(s, w, h, p, d, 0.5f, v, false);
+        for (uint j = 0u; j < 3u; j++) {
+            part[at + j] = s[bsdfwide_frame + 6u + j];
+        }
+        part[at + 3u] = word_of(h.t * vec_dot(d, vec_load(c, tracelens_forward)));
+    }
+}
+
+static float tracephoton_chance(ulong key) {
+    return num_unit(num_hash(key));
+}
+
+template <typename W_>
+static float tracephoton_real(W_ w, uint at) {
+    return real_of(w[at]);
+}
+
+static float tracephoton_peak(float3 c) {
+    return num_max(c.x, num_max(c.y, c.z));
+}
+
+template <typename W_>
+static bool tracepane_any(W_ w) {
+    return scene_word(w, 28u) > 0u;
+}
+
+template <typename PLAN_, typename C_>
+static tracelens_Landing tracelens_land(PLAN_ plan, C_ c, float3 p, float px, float py) {
+    float3 r = vec_load(c, tracelens_right);
+    float3 u = vec_load(c, tracelens_up);
+    float3 to = vec_sub(p, vec_load(c, tracelens_eye));
+    float z = vec_dot(to, vec_load(c, tracelens_forward));
+    if (!(z > 0.0f)) {
+        return tracelens_Landing{0.0f, 0.0f, 0.0f};
+    }
+    float f = 1.0f / real_of(c[tracelens_focus]);
+    float tx = num_tan(real_of(plan[traceplan_tiltX]));
+    float ty = num_tan(real_of(plan[traceplan_tiltY]));
+    float dx = (vec_dot(to, r) - px) / z + px * f;
+    float dy = (vec_dot(to, u) - py) / z + py * f;
+    float a = 1.0f + px * f * ty;
+    float b = px * f * tx;
+    float e = py * f * ty;
+    float g = 1.0f + py * f * tx;
+    float k = a * g - b * e;
+    if (num_abs(k) < 1e-09f) {
+        return tracelens_Landing{0.0f, 0.0f, 0.0f};
+    }
+    float fx = (dx * g - b * dy) / k / real_of(c[tracelens_slope]);
+    float fy = (a * dy - e * dx) / k / real_of(c[tracelens_slope]);
+    float w = float(plan[traceplan_width]);
+    float h = float(plan[traceplan_height]);
+    return tracelens_Landing{0.5f * (fx * h + w - 2.0f * real_of(plan[traceplan_shiftX]) * w), 0.5f * (h - fy * h + 2.0f * real_of(plan[traceplan_shiftY]) * h), z};
+}
+
+template <typename W_, typename O_, typename LUT_, typename BINS_, typename B_, typename S_, typename C_>
+static void tracephoton_connect(W_ w, O_ o, LUT_ lut, BINS_ bins, B_ b, S_ s, C_ c, worldcast_Hit h, float3 d, float time, ulong key, float3 flux) {
+    tracelens_aim(o, time, c);
+    float wide = real_of(c[tracelens_radius]);
+    float px = 0.0f;
+    float py = 0.0f;
+    if (wide > 0.0f) {
+        trace_Pair q = trace_Pair{tracephoton_chance(key + 411u), tracephoton_chance(key + 412u)};
+        bsdf_Pair spot = tracelens_pupil(o, q.a, q.b);
+        px = spot.a * wide / real_of(plan_word(o, traceplan_squeeze));
+        py = spot.b * wide;
+    }
+    float3 eye = vec_add(vec_load(c, tracelens_eye), vec_add(vec_mul(vec_load(c, tracelens_right), px), vec_mul(vec_load(c, tracelens_up), py)));
+    float3 point = vec_load(s, bsdfwide_point);
+    float3 n = vec_load(s, bsdfwide_frame + 6u);
+    float3 delta = vec_sub(point, eye);
+    float3 view = vec_mul(vec_unit(delta), -1.0f);
+    float3 toward = vec_mul(d, -1.0f);
+    float nv = vec_dot(n, view);
+    float nl = vec_dot(n, toward);
+    if (nv <= 0.0f || nl <= 0.0f) {
+        return;
+    }
+    tracelens_Landing at = tracelens_land(o, c, point, px, py);
+    float wideF = float(plan_word(o, traceplan_width));
+    float highF = float(plan_word(o, traceplan_height));
+    if (!(at.z > 0.0f) || !(((at.x >= 0.0f && at.x < wideF) && at.y >= 0.0f) && at.y < highF)) {
+        return;
+    }
+    float3 way = vec_mul(view, -1.0f);
+    worldcast_Hit seen = worldcast_solid(w, eye, way, 1e+30f, worldwide_primary, time);
+    if (!seen.found || (seen.object != h.object) || num_abs(seen.t - vec_length(delta)) > 0.0005f * seen.t) {
+        return;
+    }
+    float3 f = flux;
+    if (traceair_hazy(o)) {
+        f = vec_mul(f, traceair_left(o, eye, way, seen.t, key + 233u));
+    }
+    if (scene_word(w, 29u) != 0u) {
+        f = vec_mul(f, tracefire_left(w, eye, way, seen.t, time, tracephoton_chance(key + 234u)));
+    }
+    if (tracepane_any(w)) {
+        f = vec_scale(f, tracepane_through(w, eye, way, seen.t));
+    }
+    bsdfwide_setup(s, lut, w, view);
+    bsdf_Value e = bsdfwide_eval(s, w, toward);
+    float pitch = 2.0f * real_of(c[tracelens_slope]) * at.z / highF;
+    float area = pitch * pitch * vec_dot(way, vec_load(c, tracelens_forward)) / nv;
+    float k = real_of(plan_word(o, traceplan_exposure)) / (num_max(0.002f, nl) * area);
+    uint pixel = (uint(at.y) * plan_word(o, traceplan_width) + uint(at.x)) * 4u;
+    tracephoton_deposit(bins, pixel, (e.dr + e.sr) * f.x * k);
+    tracephoton_deposit(bins, pixel + 1u, (e.dg + e.sg) * f.y * k);
+    tracephoton_deposit(bins, pixel + 2u, (e.db + e.sb) * f.z * k);
+    tracephoton_countBand(bins, pixel + 3u, b[tracephoton_pass]);
+}
+
+static float tracephoton_lobe(float nm, float center, float left, float right) {
+    float k = left;
+    if (nm >= center) {
+        k = right;
+    }
+    float t = (nm - center) * k;
+    return num_exp(-0.5f * t * t);
+}
+
+template <typename B_>
+static void tracephoton_spectrum(uint id, uint source, ulong key, B_ b) {
+    uint stratum = uint((id ^ num_hash((id >> 6u) + source * 0x9e3779b9u)) & 63u);
+    float u = (float(stratum) + tracephoton_chance(key + 19u)) / 64.0f;
+    float interval = 1.0f / (0.48613f * 0.48613f) - 1.0f / (0.65627f * 0.65627f);
+    uint raw[16u] = {};
+    for (uint k = 0u; k < 4u; k++) {
+        float nm = 380.0f + 80.0f * (float(k) + u);
+        float x = 0.362f * tracephoton_lobe(nm, 442.0f, 0.0624f, 0.0374f) + 1.056f * tracephoton_lobe(nm, 599.8f, 0.0264f, 0.0323f) - 0.065f * tracephoton_lobe(nm, 501.1f, 0.049f, 0.0382f);
+        float y = 0.821f * tracephoton_lobe(nm, 568.8f, 0.0213f, 0.0247f) + 0.286f * tracephoton_lobe(nm, 530.9f, 0.0613f, 0.0322f);
+        float z = 1.217f * tracephoton_lobe(nm, 437.0f, 0.0845f, 0.0278f) + 0.681f * tracephoton_lobe(nm, 459.0f, 0.0385f, 0.0725f);
+        float um = nm * 0.001f;
+        float shift = (1.0f / (um * um) - 1.0f / (0.58756f * 0.58756f)) * (1.9103885f / interval);
+        b[tracephoton_bands + k * 4u] = word_of(1.0f / sqrt(1.0f / (0.5876f * 0.5876f) + shift));
+        raw[k * 4u] = word_of(num_max(x, num_max(y, z)));
+        raw[k * 4u + 1u] = word_of(3.2404542f * x - 1.5371385f * y - 0.4985314f * z);
+        raw[k * 4u + 2u] = word_of(1.8760108f * y - 0.969266f * x + 0.041556f * z);
+        raw[k * 4u + 3u] = word_of(0.0556434f * x - 0.2040259f * y + 1.0572252f * z);
+    }
+    for (uint c = 1u; c < 4u; c++) {
+        float sum = 0.0f;
+        for (uint k = 0u; k < 4u; k++) {
+            float a = real_of(raw[k * 4u + c]);
+            float m = real_of(raw[k * 4u]);
+            float x = num_max(0.0f, a + sqrt(a * a + 0.0025f * m * m));
+            b[tracephoton_bands + k * 4u + c] = word_of(x);
+            sum = sum + x;
+        }
+        for (uint k = 0u; k < 4u; k++) {
+            b[tracephoton_bands + k * 4u + c] = word_of(real_of(b[tracephoton_bands + k * 4u + c]) / num_max(sum, 1e-08f));
+        }
+    }
+}
+
+template <typename W_, typename T_, typename O_, typename LUT_, typename BINS_, typename B_, typename S_, typename Q_, typename C_, typename V_>
+static void tracephoton_follow(W_ w, T_ t, O_ o, LUT_ lut, BINS_ bins, B_ b, S_ s, Q_ q, C_ c, V_ v, uint id, uint source, ulong key, float time, float spread, float3 from, float3 way, float3 power, uint lane) {
+    float3 a = from;
+    float3 d = way;
+    float3 flux = power;
+    bool through = false;
+    float lambda = 0.0f;
+    b[tracephoton_pass] = 0u;
+    tracestack_wipe(q, 0u);
+    uint limit = 12u;
+    uint skips = 0u;
+    uint depth = 0u;
+    while (depth < limit && tracephoton_peak(flux) > 0.0f) {
+        depth = depth + 1u;
+        ulong salt = key + (depth - 1u) * 0x27d4eb2du;
+        worldcast_Hit h = worldcast_solid(w, a, d, 1e+30f, worldwide_shadow, time);
+        if (!h.found) {
+            return;
+        }
+        light_Met lamp = light_nearest(w, t, a, d, h.t, worldwide_shadow);
+        if (lamp.found) {
+            return;
+        }
+        uint m = worldcast_lookOf(w, h);
+        bool inside = q[0u] > 0u;
+        if (inside) {
+            uint around = tracestack_lookAt(q, 0u);
+            flux = vec_scale(flux, tracevolume_stretch(w, t, tracestack_top(q, 0u), around, time, a, d, h.t, salt));
+            if (look_word(w, around, material_volume) == 0u) {
+                float3 x = vec_load(w, around + material_sigmaS);
+                flux = float3(flux.x * num_exp(0.0f - x.x * h.t), flux.y * num_exp(0.0f - x.y * h.t), flux.z * num_exp(0.0f - x.z * h.t));
+            }
+        } else if (traceair_hazy(o)) {
+            flux = vec_mul(flux, traceair_left(o, a, d, h.t, salt + 541u));
+        }
+        if (tracepane_any(w)) {
+            flux = vec_scale(flux, tracepane_through(w, a, d, h.t));
+        }
+        tracephoton_look(b, d, h.t * spread);
+        for (uint i = 0u; i < 16u; i++) {
+            v[i] = b[tracephoton_views + i];
+        }
+        tracesurface_read(s, w, h, a, d, time, v, false);
+        bool front = s[bsdfwide_front] != 0u;
+        float3 g = vec_load(s, bsdfwide_geometric);
+        float3 n = vec_load(s, bsdfwide_frame + 6u);
+        float3 x = vec_load(s, bsdfwide_point);
+        float3 outer = traceskin_off(w, x, g);
+        float3 inner = traceskin_off(w, x, vec_mul(g, -1.0f));
+        uint rank = tracestack_rankOf(w, m);
+        float thin = real_of(look_word(w, m, material_thinThickness));
+        float passes = real_of(look_word(w, m, material_transmission));
+        bool solid = tracestack_solid(w, m);
+        bool clear = (look_word(w, m, material_transparentShadows) != 0u) || ((w[scene_word(w, 14u) + h.object * worldwide_objectSize + worldwide_objectDuty] & worldwide_isShell) != 0u);
+        if (tracevolume_open(w, m) || ((solid && (thin == 0.0f)) && tracestack_hidden(q, 0u, h.object, rank, front))) {
+            tracestack_cross(q, 0u, h.object, rank, m, front);
+            if (skips < 16u) {
+                skips = skips + 1u;
+                limit = limit + 1u;
+            }
+            a = inner;
+        } else if (!solid || passes <= 0.0f) {
+            if (through && !inside) {
+                tracephoton_connect(w, o, lut, bins, b, s, c, h, d, time, key, flux);
+            }
+            return;
+        } else if (thin > 0.0f) {
+            float index = real_of(look_word(w, m, material_ior));
+            float ci = num_clamp01(0.0f - vec_dot(n, d));
+            float ct = num_max(0.1f, tracepane_bent(ci, 1.0f / index));
+            float r = bsdf_fresnel(ci, 1.0f / index);
+            float3 rho = float3(r, r, r);
+            if (real_of(look_word(w, m, material_filmThickness)) > 0.0f) {
+                rho = bsdfwide_filmOf(w, m, ci);
+            }
+            rho = vec_mul(rho, num_clamp01(real_of(look_word(w, m, material_specularWeight))));
+            float3 tau = tracevolume_beer(w, m, thin / ct);
+            float3 back = float3(tracepath_slab(rho.x, tau.x), tracepath_slab(rho.y, tau.y), tracepath_slab(rho.z, tau.z));
+            float3 on = float3(traceveil_pass(rho.x, tau.x), traceveil_pass(rho.y, tau.y), traceveil_pass(rho.z, tau.z));
+            if (!inside) {
+                flux = vec_mul(flux, passes);
+            }
+            float rr = tracephoton_peak(back);
+            float tt = tracephoton_peak(on);
+            if (rr + tt <= 1e-12f) {
+                return;
+            }
+            if (rr > 0.0f && (tt <= 0.0f || tracephoton_chance(salt + 31u) * (rr + tt) < rr)) {
+                flux = vec_mul(vec_scale(flux, back), (rr + tt) / rr);
+                a = outer;
+                d = tracepath_mirror(d, n);
+                through = true;
+            } else {
+                flux = vec_mul(vec_scale(flux, on), (rr + tt) / tt);
+                a = inner;
+                if (!clear) {
+                    through = true;
+                }
+                if (skips < 16u) {
+                    skips = skips + 1u;
+                    limit = limit + 1u;
+                }
+            }
+        } else {
+            if ((lambda == 0.0f) && real_of(look_word(w, m, material_dispersion)) > 0.0f) {
+                if (lane == 0u) {
+                    tracephoton_spectrum(id, source, key, b);
+                }
+                lambda = real_of(b[tracephoton_bands + lane * 4u]);
+                flux = vec_scale(flux, vec_load(b, tracephoton_bands + lane * 4u + 1u));
+                b[tracephoton_pass] = 1u;
+            }
+            float index = tracestack_indexOf(w, m, lambda);
+            float eta = tracestack_eta(w, q, 0u, h.object, rank, index, front, lambda);
+            float ci = num_clamp01(0.0f - vec_dot(n, d));
+            float ct = tracepane_bent(ci, eta);
+            if (ct <= 0.0f) {
+                a = outer;
+                d = tracepath_mirror(d, n);
+            } else {
+                float k = 1.0f - bsdf_fresnel(ci, eta);
+                if (front) {
+                    k = k * passes;
+                }
+                flux = vec_mul(flux, k);
+                a = inner;
+                d = vec_unit(vec_add(vec_mul(d, eta), vec_mul(n, eta * ci - ct)));
+                if (!clear) {
+                    through = true;
+                }
+                tracestack_cross(q, 0u, h.object, rank, m, front);
+            }
+        }
+    }
+}
+
+template <typename W_, typename T_, typename O_, typename LUT_, typename BINS_, typename B_, typename S_, typename Q_, typename C_, typename V_>
+static void tracephoton_launch(W_ w, T_ t, O_ o, LUT_ lut, BINS_ bins, B_ b, S_ s, Q_ q, C_ c, V_ v, uint id, uint source) {
+    uint at = light_recordOf(w, source);
+    float count = float(plan_word(o, traceplan_photons));
+    ulong key = num_hash(num_hash2(id, source) + word64(o, traceplan_seed, 192u) * 0x805f6fabu);
+    float3 axis = vec_load(w, at + light_axisAt);
+    float3 across = vec_load(w, at + light_uAt);
+    float3 along = vec_load(w, at + light_vAt);
+    float3 p = vec_add(vec_load(w, at + light_centerAt), vec_add(vec_mul(across, tracephoton_chance(key) - 0.5f), vec_mul(along, tracephoton_chance(key + 1u) - 0.5f)));
+    float x = (float(id) + 0.5f) / count;
+    float y = (float((id * 0x9e3779b9u + source * 0x21ac7315u & 0xFFFFFFFFu) >> 9u) + 0.5f) / 8388608.0f;
+    float cosine = real_of(lamp_word(w, at, light_outerAt));
+    float solid = num_tau() * (1.0f - cosine);
+    float3 d = axis;
+    bool narrow = false;
+    if (cosine > 0.0f) {
+        float r = sqrt(1.0f - cosine * cosine) / cosine;
+        float wide = r;
+        float high = r;
+        if (real_of(lamp_word(w, at, light_doorUAt)) > 0.0f) {
+            wide = num_min(r, real_of(lamp_word(w, at, light_doorUAt)));
+        }
+        if (real_of(lamp_word(w, at, light_doorVAt)) > 0.0f) {
+            high = num_min(r, real_of(lamp_word(w, at, light_doorVAt)));
+        }
+        if (4.0f * wide * high < solid) {
+            narrow = true;
+            d = vec_unit(vec_add(axis, vec_add(vec_mul(vec_unit(across), (2.0f * x - 1.0f) * wide), vec_mul(vec_unit(along), (2.0f * y - 1.0f) * high))));
+            float k = vec_dot(axis, d);
+            solid = 4.0f * wide * high * k * k * k;
+        }
+    }
+    if (!narrow) {
+        d = light_about(axis, 1.0f - x * (1.0f - cosine), y);
+    }
+    float3 flux = vec_mul(light_emitted(w, source, p, d), real_of(lamp_word(w, at, light_areaAt)) * vec_dot(axis, d) * solid / count);
+    if (!(tracephoton_peak(flux) > 0.0f)) {
+        return;
+    }
+    float time = tracephoton_chance(key + 3u);
+    float3 from = traceskin_off(w, p, axis);
+    uint lane = 0u;
+    while (lane < 4u) {
+        tracephoton_follow(w, t, o, lut, bins, b, s, q, c, v, id, source, key, time, sqrt(solid / count), from, d, flux, lane);
+        lane = lane + 1u;
+        if ((b[tracephoton_pass] == 0u) && (lane == 1u)) {
+            lane = 4u;
+        }
+    }
+}
+
+template <typename W_>
+static bool tracephoton_marked(W_ w, uint i) {
+    uint at = light_recordOf(w, i);
+    return (lamp_word(w, at, light_photonsAt) != 0u) && (lamp_word(w, at, light_kindAt) == 4u);
+}
+
+template <typename P_>
+static float tracephoton_luma(P_ p, uint at) {
+    return trace_lum(real_of(p[at]), real_of(p[at + 1u]), real_of(p[at + 2u]));
+}
+
+template <typename FROM_, typename GEO_, typename OUT_>
+static void tracephoton_minglePixel(FROM_ from, GEO_ geo, uint wide, uint high, bool down, OUT_ out, uint x, uint y) {
+    uint p = (y * wide + x) * 4u;
+    for (uint j = 0u; j < 4u; j++) {
+        out[p + j] = from[p + j];
+    }
+    float many = real_of(from[p + 3u]);
+    if (many > 0.0f && many < 2.0f) {
+        float ya = tracephoton_luma(from, p);
+        float z = real_of(geo[p + 3u]);
+        float3 n = vec_load(geo, p);
+        float3 c = vec_load(from, p);
+        float3 delta = float3(0.0f, 0.0f, 0.0f);
+        for (uint i = 0u; i < 9u; i++) {
+            uint a = x + 12u;
+            uint e = y + 12u;
+            if (down) {
+                e = y + 3u * i;
+            } else {
+                a = x + 3u * i;
+            }
+            if (((((i != 4u) && a >= 12u) && a - 12u < wide) && e >= 12u) && e - 12u < high) {
+                uint q = ((e - 12u) * wide + a - 12u) * 4u;
+                float other = real_of(from[q + 3u]);
+                if (other > 0.0f && other < 2.0f) {
+                    float3 m = vec_sub(vec_load(geo, q), n);
+                    float far = float(i) - 4.0f;
+                    float uz = real_of(geo[q + 3u]);
+                    float edge = num_abs(uz - z) / num_max(0.0001f, 0.009f * num_min(uz, z)) + 8.0f * vec_dot(m, m);
+                    float u = num_clamp01((num_max(many, other) - 0.1f) / 1.9f);
+                    float k = 0.18f * tracephoton_exp2(-0.1f * far * far - edge) * (1.0f - u * u * (3.0f - 2.0f * u));
+                    float yb = tracephoton_luma(from, q);
+                    k = k / num_max(1e-08f, num_max(ya, yb));
+                    delta = vec_add(delta, vec_sub(vec_mul(vec_load(from, q), k * ya), vec_mul(c, k * yb)));
+                }
+            }
+        }
+        vec_store(out, p, vec_add(c, delta));
+    }
+}
+
+template <typename T_>
+static float tracepick_selector(T_ t, uint id) {
+    float before = 0.0f;
+    float share = real_of(t[light_tableDome]);
+    for (uint i = 0u, i_end = t[light_tablePicked]; i < i_end; i++) {
+        float here = real_of(t[t[light_tableList] + i * 2u + 1u]);
+        if (t[t[light_tableList] + i * 2u] == id) {
+            return share + (1.0f - share) * (before + here) * 0.5f;
+        }
+        before = here;
+    }
+    return -1.0f;
+}
+
+static float tracepick_fract(float x) {
+    return x - num_floor(x);
+}
+
+static float tracepick_chance(ulong seed, uint k) {
+    return num_unit(num_hash2(seed, k));
+}
+
+template <typename P_>
+static float tracepick_real(P_ p, uint at) {
+    return real_of(p[at]);
+}
+
+static float tracepick_peak(float3 c) {
+    return num_max(c.x, num_max(c.y, c.z));
+}
+
+static float3 tracepick_sum(bsdf_Value f, float gloss) {
+    return float3(f.dr + f.sr * gloss, f.dg + f.sg * gloss, f.db + f.sb * gloss);
+}
+
+static float tracepick_luma(float3 c) {
+    return trace_lum(c.x, c.y, c.z);
+}
+
+template <typename S_, typename W_>
+static float3 bsdfwide_evalCoat(S_ s, W_ w, float3 dir) {
+    float coated = real_of(s[bsdfwide_coat]);
+    if ((s[bsdfwide_hair] != 0u) || !(coated > 0.0f) || (real_of(s[bsdfwide_glossPick]) + real_of(s[bsdfwide_coatPick]) == 0.0f)) {
+        return bsdfwide_gray(0.0f);
+    }
+    float3 d = bsdfwide_into(s, bsdfwide_coatFrame, dir);
+    if (d.z <= 0.0f) {
+        return bsdfwide_gray(0.0f);
+    }
+    float3 v = vec_load(s, bsdfwide_coatView);
+    float3 h = vec_unit(vec_add(v, d));
+    float k = real_of(s[bsdfwide_gloss]);
+    float3 f = bsdfwide_filmed(w, s[bsdfwide_look], num_clamp01(vec_dot(v, h)), real_of(s[bsdfwide_coatIor]), real_of(s[bsdfwide_film]));
+    return vec_mul(vec_scale(f, vec_load(s, bsdfwide_coatBoost)), bsdfwide_density(v, h, k, k) * coated * bsdfwide_smith(d, k, k) * (1.0f - real_of(s[bsdfwide_fuzz]) * real_of(s[bsdfwide_fuzzTerms + 2u])));
+}
+
+template <typename P_>
+static void tracepick_add(P_ p, uint at, float3 c, float k) {
+    float3 x = float3(c.x * k, c.y * k, c.z * k);
+    if (!((x.x >= 0.0f && x.y >= 0.0f) && x.z >= 0.0f) || tracepick_peak(x) > 3e+38f) {
+        return;
+    }
+    vec_store(p, at, vec_add(vec_load(p, at), x));
+}
+
+template <typename P_, typename W_, typename S_>
+far_call static void tracepick_spread(P_ p, uint at, W_ w, S_ s, float3 way, bsdf_Value f, float3 c, float gloss, float k) {
+    float3 coat = bsdfwide_evalCoat(s, w, way);
+    coat = float3(num_min(coat.x, f.sr), num_min(coat.y, f.sg), num_min(coat.z, f.sb));
+    tracepick_add(p, at + tracepick_diffuseAt, vec_scale(c, float3(f.dr, f.dg, f.db)), k);
+    tracepick_add(p, at + tracepick_glossAt, vec_scale(c, float3(f.sr - coat.x, f.sg - coat.y, f.sb - coat.z)), k * gloss);
+    tracepick_add(p, at + tracepick_coatShareAt, vec_scale(c, coat), k * gloss);
+}
+
+template <typename P_>
+static void tracepick_put(P_ p, uint at, float x) {
+    p[at] = word_of(x);
+}
+
+template <typename P_, typename W_, typename T_, typename O_, typename S_, typename R_, typename Q_, typename V_, typename L_>
+static void tracepick_lamp(P_ p, uint at, W_ w, T_ t, O_ o, S_ s, R_ r, Q_ q, V_ v, L_ l, ulong seed) {
+    uint id = p[at + tracepick_lampAt];
+    uint rec = light_recordOf(w, id);
+    float select = tracepick_selector(t, id);
+    if (select < 0.0f) {
+        return;
+    }
+    float picked = real_of(t[light_tableHead + id]);
+    float gloss = real_of(lamp_word(w, rec, light_glossAt));
+    bool found = (lamp_word(w, rec, light_maskAt) & worldwide_indirect) != 0u;
+    uint n = tracepick_grid * tracepick_grid;
+    uint tested = 0u;
+    uint open = 0u;
+    uint closed = 0u;
+    float clear = 0.0f;
+    float left = 0.0f;
+    for (uint i = 0u, i_end = n; i < i_end; i++) {
+        float k = float(i + 1u);
+        float a = (float(i % tracepick_grid) + tracepick_fract(tracepick_chance(seed, id * 2u + 1u) + k * 0.7548776662f)) / float(tracepick_grid);
+        float b = (float(i / tracepick_grid) + tracepick_fract(tracepick_chance(seed, id * 2u + 2u) + k * 0.5698402909f)) / float(tracepick_grid);
+        float3 start = tracepick_leave(s, vec_load(s, bsdfwide_geometric));
+        l[light_lastAt] = 0u;
+        light_sample(w, t, start, start, float3(0.0f, 0.0f, 0.0f), a, b, select, l);
+        float3 d = vec_load(l, light_wayAt);
+        if (real_of(l[light_densityAt]) > 0.0f && vec_dot(vec_load(s, bsdfwide_geometric), d) < 0.0f) {
+            start = tracepick_leave(s, d);
+            light_sample(w, t, start, start, float3(0.0f, 0.0f, 0.0f), a, b, select, l);
+            d = vec_load(l, light_wayAt);
+        }
+        float dense = real_of(l[light_densityAt]) / picked;
+        float3 c = vec_load(l, light_lightAt);
+        if (!(dense > 0.0f) || !(tracepick_peak(c) > 0.0f)) {
+            continue;
+        }
+        bsdf_Value f = bsdfwide_eval(s, w, d);
+        if (!(tracepick_peak(tracepick_sum(f, 1.0f)) > 0.0f)) {
+            continue;
+        }
+        clear = clear + tracepick_luma(vec_scale(tracepick_sum(f, gloss), c)) / dense / float(n);
+        float far = real_of(l[light_farAt]);
+        if (s[bsdfwide_hair] != 0u) {
+            bsdf_Pair e = tracelamp_exit(w, s, start, d, 0.5f, far);
+            start = tracelamp_along(start, d, e.a);
+            far = far - e.a;
+            c = tracelamp_dyed(s, c, e.b);
+        }
+        traceveil_Veil e = traceveil_through(w, t, o, q, tracestack_size, r, v, start, d, far, 0.5f, lamp_word(w, rec, light_ignoreAt), num_hash2(seed, i));
+        float pass = num_clamp01(trace_lum(e.r, e.g, e.b));
+        tested = tested + 1u;
+        left = left + pass;
+        if (pass > 0.0001f) {
+            open = open + 1u;
+        } else {
+            closed = closed + 1u;
+        }
+        if (pass <= 0.0f) {
+            continue;
+        }
+        k = 1.0f;
+        if ((found && (l[light_deltaAt] == 0u)) && !e.skipped) {
+            k = trace_balance(float(n) * dense, float(tracepick_ways) * f.pdf);
+        }
+        tracepick_spread(p, at, w, s, d, f, vec_scale(c, float3(e.r, e.g, e.b)), gloss, k / (dense * float(n)));
+    }
+    if (tested > 0u && (open == 0u)) {
+        p[at + tracepick_flagsAt] = p[at + tracepick_flagsAt] | 2u;
+    }
+    if (open > 0u && closed > 0u) {
+        p[at + tracepick_flagsAt] = p[at + tracepick_flagsAt] | 4u;
+    }
+    tracepick_put(p, at + tracepick_clearAt, clear);
+    if (tested > 0u) {
+        tracepick_put(p, at + tracepick_passAt, left / float(tested));
+    }
+}
+
+template <typename P_>
+static uint tracepick_slotOf(P_ p, uint id) {
+    for (uint i = 0u, i_end = p[tracepick_listedAt]; i < i_end; i++) {
+        if (p[tracepick_head + i * tracepick_span + tracepick_lampAt] == id) {
+            return tracepick_head + i * tracepick_span;
+        }
+    }
+    return 0u;
+}
+
+template <typename P_, typename W_, typename T_, typename O_, typename LUT_, typename S_, typename R_, typename Q_, typename V_, typename L_>
+static void tracepick_paths(P_ p, W_ w, T_ t, O_ o, LUT_ lut, S_ s, R_ r, Q_ q, V_ v, L_ l, float pitch, ulong seed, uint first, uint stop) {
+    uint z[bsdfwide_size] = {};
+    uint mask = worldwide_asks(w, s[bsdfwide_look]);
+    float wide = pitch * real_of(p[tracepick_farAt]);
+    for (uint i = first, i_end = stop; i < i_end; i++) {
+        float k = float(i + 1u);
+        float3 d = bsdfwide_sample(s, tracepick_fract(tracepick_chance(seed, 911u) + k * 0.8191725134f), tracepick_fract(tracepick_chance(seed, 912u) + k * 0.6710436067f), tracepick_fract(tracepick_chance(seed, 913u) + k * 0.5497004779f));
+        if (!(vec_dot(d, d) > 1e-12f)) {
+            continue;
+        }
+        d = vec_unit(d);
+        bsdf_Value f = bsdfwide_eval(s, w, d);
+        if (!(f.pdf > 1e-12f)) {
+            continue;
+        }
+        float each = 1.0f / (float(tracepick_ways) * f.pdf);
+        float3 start = tracepick_leave(s, d);
+        if (s[bsdfwide_hair] != 0u) {
+            start = tracelamp_along(start, d, tracelamp_wall(w, s, start, d, 0.5f, 1e+30f));
+        }
+        worldcast_Hit h = worldcast_solid(w, start, d, 1e+30f, mask, 0.5f);
+        light_Met m = light_nearest(w, t, start, d, h.t, worldwide_indirect);
+        if (m.found) {
+            uint at = tracepick_slotOf(p, m.light);
+            if (at != 0u) {
+                uint rec = light_recordOf(w, m.light);
+                float dense = light_density(w, t, m.light, start, d, m.t, start, float3(0.0f, 0.0f, 0.0f)) / num_max(1.2e-38f, real_of(t[light_tableHead + m.light]));
+                float3 c = light_emitted(w, m.light, vec_add(start, vec_mul(d, m.t)), vec_mul(d, -1.0f));
+                tracepick_spread(p, at, w, s, d, f, c, real_of(lamp_word(w, rec, light_glossAt)), each * trace_balance(float(tracepick_ways) * f.pdf, float(tracepick_grid * tracepick_grid) * dense));
+            }
+            continue;
+        }
+        if (!h.found) {
+            float3 c = vec_load(o, traceplan_sky);
+            c = vec_add(c, vec_mul(vec_load(o, traceplan_zenith), num_pow(num_clamp01(d.y), real_of(plan_word(o, traceplan_skyPower)))));
+            if (scene_word(w, 24u) != 0u) {
+                light_Glow e = lightdome_look(w, 1.0f, d);
+                c = vec_add(c, vec_mul(float3(e.r, e.g, e.b), trace_balance(float(tracepick_ways) * f.pdf, float(tracepick_skyRays) * e.density)));
+            }
+            tracepick_add(p, tracepick_skyDiffuseAt, vec_scale(c, float3(f.dr, f.dg, f.db)), each);
+            tracepick_add(p, tracepick_skyGlossAt, vec_scale(c, float3(f.sr, f.sg, f.sb)), each);
+            for (uint j = 0u, j_end = t[light_tableSunCount]; j < j_end; j++) {
+                light_Glow e = light_disk(w, t, j, d);
+                uint id = t[t[light_tableSuns] + j];
+                uint at = tracepick_slotOf(p, id);
+                if ((at == 0u) || !(e.r + e.g + e.b > 0.0f)) {
+                    continue;
+                }
+                float dense = e.density / num_max(1.2e-38f, real_of(t[light_tableHead + id]));
+                tracepick_spread(p, at, w, s, d, f, float3(e.r, e.g, e.b), 1.0f, each * trace_balance(float(tracepick_ways) * f.pdf, float(tracepick_grid * tracepick_grid) * dense));
+            }
+            continue;
+        }
+        float3 a = tracesurface_across(d);
+        vec_store(v, tracesurface_right, a);
+        vec_store(v, tracesurface_up, vec_cross(d, a));
+        vec_store(v, tracesurface_forward, d);
+        float size = wide + h.t * num_max(0.01f, real_of(s[bsdfwide_rough]));
+        tracepick_put(v, tracesurface_pixel, size);
+        tracepick_put(v, tracesurface_mapPixel, size);
+        tracesurface_read(z, w, h, start, d, 0.5f, v, false);
+        float3 glow = vec_load(z, bsdfwide_emission);
+        float3 c = tracepick_sum(f, 1.0f);
+        uint duty = w[scene_word(w, 14u) + h.object * worldwide_objectSize + worldwide_objectDuty];
+        if (((duty & worldwide_isCard) != 0u) && tracepick_peak(glow) > 0.0f) {
+            float3 dull = float3(f.dr, f.dg, f.db);
+            if ((duty & worldwide_isGlossOnly) != 0u) {
+                dull = float3(0.0f, 0.0f, 0.0f);
+            }
+            c = vec_add(dull, vec_mul(float3(f.sr, f.sg, f.sb), tracepath_shown(w, h.object)));
+            if (!tracepath_averted(w, h.object, duty, d, 0.5f)) {
+                tracepick_add(p, tracepick_othersAt, vec_scale(c, glow), each);
+            }
+            continue;
+        }
+        tracepick_add(p, tracepick_othersAt, vec_scale(c, glow), each);
+        if (tracestack_solid(w, worldcast_lookOf(w, h)) || ((scene_word(w, 18u) == 0u) && (scene_word(w, 24u) == 0u))) {
+            continue;
+        }
+        bsdfwide_setup(z, lut, w, vec_mul(d, -1.0f));
+        k = tracelamp_offer(w, t, z, l, tracelamp_room, tracepick_chance(seed, 2000u + i * 3u), tracepick_chance(seed, 2001u + i * 3u), tracepick_chance(seed, 2002u + i * 3u), true);
+        if (!(k > 0.0f)) {
+            continue;
+        }
+        if (tracelamp_connect(w, t, o, z, r, q, v, l, tracelamp_room, 0.5f, num_hash2(seed, 3000u + i), 1.0f)) {
+            uint at = tracelamp_room;
+            float3 got = vec_scale(vec_load(l, at + tracelamp_lightAt), vec_add(vec_load(l, at + tracelamp_diffuseAt), vec_load(l, at + tracelamp_glossyAt)));
+            tracepick_add(p, tracepick_othersAt, vec_scale(c, got), each);
+        }
+    }
+}
+
+template <typename P_, typename W_, typename T_, typename O_, typename S_, typename R_, typename Q_, typename V_, typename L_>
+static void tracepick_sky(P_ p, W_ w, T_ t, O_ o, S_ s, R_ r, Q_ q, V_ v, L_ l, ulong seed) {
+    for (uint i = 0u; i < tracepick_skyRays; i++) {
+        float k = float(i + 1u);
+        lightdome_sample(w, 1.0f, tracepick_fract(tracepick_chance(seed, 901u) + k * 0.7548776662f), tracepick_fract(tracepick_chance(seed, 902u) + k * 0.5698402909f), l);
+        float3 d = vec_load(l, light_wayAt);
+        float3 c = vec_load(l, light_lightAt);
+        float dense = real_of(l[light_densityAt]);
+        if (!(dense > 0.0f) || !(tracepick_peak(c) > 0.0f)) {
+            continue;
+        }
+        bsdf_Value f = bsdfwide_eval(s, w, d);
+        if (!(tracepick_peak(tracepick_sum(f, 1.0f)) > 0.0f)) {
+            continue;
+        }
+        float3 start = tracepick_leave(s, d);
+        if (s[bsdfwide_hair] != 0u) {
+            start = tracelamp_along(start, d, tracelamp_wall(w, s, start, d, 0.5f, 1e+30f));
+        }
+        traceveil_Veil e = traceveil_through(w, t, o, q, tracestack_size, r, v, start, d, 1e+30f, 0.5f, 0u, num_hash2(seed, 1000u + i));
+        k = trace_balance(float(tracepick_skyRays) * dense, float(tracepick_ways) * f.pdf) / (dense * float(tracepick_skyRays));
+        c = vec_scale(c, float3(e.r, e.g, e.b));
+        tracepick_add(p, tracepick_skyDiffuseAt, vec_scale(c, float3(f.dr, f.dg, f.db)), k);
+        tracepick_add(p, tracepick_skyGlossAt, vec_scale(c, float3(f.sr, f.sg, f.sb)), k);
+    }
+}
+
+template <typename W_, typename T_, typename O_>
+static float3 traceprobe_background(W_ w, T_ t, O_ o, float3 d) {
+    float3 c = vec_add(vec_load(o, traceplan_sky), vec_mul(vec_load(o, traceplan_zenith), num_pow(num_clamp01(d.y), real_of(plan_word(o, traceplan_skyPower)))));
+    if (scene_word(w, 24u) != 0u) {
+        light_Glow e = lightdome_look(w, real_of(t[light_tableDome]), d);
+        c = vec_add(c, float3(e.r, e.g, e.b));
+    }
+    return c;
+}
+
+static float traceprobe_peak(float3 c) {
+    return num_max(c.x, num_max(c.y, c.z));
+}
+
+template <typename W_, typename T_, typename O_, typename LUT_, typename BEFORE_, typename S_, typename R_, typename Q_, typename V_, typename L_>
+static float3 traceprobe_received(W_ w, T_ t, O_ o, LUT_ lut, BEFORE_ before, uint turn, S_ s, R_ r, Q_ q, V_ v, L_ l, worldcast_Hit h, float3 a, float3 d, traceprobe_Ray k) {
+    if (!h.found) {
+        return traceprobe_background(w, t, o, d);
+    }
+    uint look = worldcast_lookOf(w, h);
+    if (real_of(look_word(w, look, material_ior)) > 1.0f || (look_word(w, look, material_volume) != 0u)) {
+        return traceprobe_gray(0.0f);
+    }
+    float3 e = vec_load(w, look + material_emission);
+    if ((look_word(w, look, material_emissiveMap) == 0u) && traceprobe_peak(e) > 0.0f) {
+        return e;
+    }
+    float3 x = tracesurface_across(d);
+    vec_store(v, tracesurface_right, x);
+    vec_store(v, tracesurface_up, vec_cross(d, x));
+    vec_store(v, tracesurface_forward, d);
+    v[tracesurface_pixel] = word_of(0.125f * h.t);
+    v[tracesurface_mapPixel] = v[tracesurface_pixel];
+    tracesurface_read(s, w, h, a, d, k.time, v, false);
+    if (s[bsdfwide_hair] != 0u) {
+        return traceprobe_gray(0.0f);
+    }
+    bsdfwide_setup(s, lut, w, vec_mul(d, -1.0f));
+    float3 c = vec_load(s, bsdfwide_emission);
+    float3 kd = traceprobe_albedo(s);
+    if (scene_word(w, 18u) > 0u) {
+        vec_store(s, bsdfwide_kd, kd);
+        vec_store(s, bsdfwide_under, traceprobe_gray(1.0f));
+        s[bsdfwide_glossPick] = 0u;
+        s[bsdfwide_coatPick] = 0u;
+        s[bsdfwide_coat] = 0u;
+        s[bsdfwide_fuzz] = 0u;
+        s[bsdfwide_fuzzPick] = 0u;
+        float dome = real_of(t[light_tableDome]);
+        float select = dome + (1.0f - dome) * num_unit(num_hash(k.seed + 3u));
+        if (tracelamp_offer(w, t, s, l, tracelamp_room, num_unit(num_hash(k.seed + 1u)), num_unit(num_hash(k.seed + 2u)), select, true) > 0.0f) {
+            if (tracelamp_connect(w, t, o, s, r, q, v, l, tracelamp_room, k.time, k.seed + 331u, 1.0f - dome)) {
+                float3 f = vec_load(l, tracelamp_room + tracelamp_diffuseAt);
+                c = vec_add(c, vec_scale(vec_load(l, tracelamp_room + tracelamp_lightAt), f));
+            }
+        }
+    }
+    if (turn > 0u) {
+        c = vec_add(c, vec_scale(kd, traceprobe_indirect(before, 0u, o, vec_load(s, bsdfwide_point), vec_load(s, bsdfwide_frame + 6u), real_of(s[bsdfwide_through]))));
+    }
+    return c;
+}
+
+template <typename W_, typename T_, typename O_, typename LUT_, typename BEFORE_, typename S_, typename R_, typename Q_, typename V_, typename L_, typename MASS_, typename PART_>
+static void traceprobe_cell(W_ w, T_ t, O_ o, LUT_ lut, BEFORE_ before, uint turn, S_ s, R_ r, Q_ q, V_ v, L_ l, MASS_ mass, PART_ part, uint index, uint to) {
+    uint wide = plan_word(o, traceplan_probeCells);
+    uint high = o[traceplan_probeCells + 1u];
+    float step = real_of(plan_word(o, traceplan_probeStep));
+    float3 a = vec_add(vec_load(o, traceplan_probeAt), vec_mul(float3(float(index % wide), float(index / wide % high), float(index / (wide * high))), step));
+    for (uint j = 0u; j < 6u; j++) {
+        mass[j] = 0u;
+    }
+    float shift = num_unit(num_hash(index));
+    for (uint j = 0u; j < 64u; j++) {
+        float y = (float(j) + 0.5f) / 32.0f - 1.0f;
+        float x = 0.618033989f * float(j) + shift;
+        bsdf_Pair b = bsdf_disk(x - num_floor(x), 1.0f - y * y);
+        float3 d = float3(b.a, y, b.b);
+        ulong seed = num_hash(64u * index + j);
+        traceprobe_Ray k = traceprobe_Ray{seed, num_unit(num_hash(seed))};
+        worldcast_Hit h = worldcast_solid(w, a, d, 1e+30f, worldwide_indirect, k.time);
+        float far = 1e+30f;
+        if (h.found) {
+            far = h.t;
+        }
+        float3 c = traceprobe_received(w, t, o, lut, before, turn, s, r, q, v, l, h, a, d, k);
+        if (traceprobe_peak(c) > 0.0f && traceair_hazy(o)) {
+            c = vec_mul(c, traceair_left(o, a, d, far, seed + 61u));
+        }
+        far = num_min(far, 2.5f * step);
+        for (uint m = 0u; m < 3u; m++) {
+            uint side = traceprobe_sideOf(d, m);
+            float u = num_abs(traceprobe_axis(d, m));
+            uint f = to + side * traceprobe_face;
+            vec_store(part, f, vec_add(vec_load(part, f), vec_mul(c, u)));
+            part[f + 3u] = word_of(real_of(part[f + 3u]) + u * far);
+            part[to + traceprobe_squares + side] = word_of(real_of(part[to + traceprobe_squares + side]) + u * far * far);
+            mass[side] = word_of(real_of(mass[side]) + u);
+        }
+    }
+    for (uint j = 0u; j < 6u; j++) {
+        float u = 1.0f / real_of(mass[j]);
+        for (uint m = 0u; m < 4u; m++) {
+            part[to + j * traceprobe_face + m] = word_of(real_of(part[to + j * traceprobe_face + m]) * u);
+        }
+        part[to + traceprobe_squares + j] = word_of(real_of(part[to + traceprobe_squares + j]) * u);
+    }
+}
+
+template <typename W_>
+static bool tracereservoir_skips(W_ w, uint look) {
+    if (real_of(look_word(w, look, material_ior)) > 1.0f || (look_word(w, look, material_volume) != 0u) || (look_word(w, look, material_holdout) != 0u)) {
+        return true;
+    }
+    float3 e = vec_load(w, look + material_emission);
+    return (look_word(w, look, material_emissiveMap) == 0u) && num_max(e.x, num_max(e.y, e.z)) > 0.0f;
+}
+
+template <typename V_, typename C_>
+static void tracereservoir_view(V_ v, C_ c, float3 d, float wide) {
+    for (uint i = 0u; i < 3u; i++) {
+        v[tracesurface_right + i] = c[tracelens_right + i];
+        v[tracesurface_up + i] = c[tracelens_up + i];
+        v[tracesurface_forward + i] = c[tracelens_forward + i];
+    }
+    v[tracesurface_pixel] = word_of(wide);
+    v[tracesurface_mapPixel] = word_of(wide);
+}
+
+static uint tracereservoir_low32(ulong x) {
+    return uint(x & 0xFFFFFFFFu);
+}
+
+template <typename W_, typename T_, typename O_, typename LUT_, typename V_, typename S_, typename L_, typename C_, typename PART_>
+static void tracereservoir_pixelSeed(W_ w, T_ t, O_ o, LUT_ lut, V_ v, S_ s, L_ l, C_ c, PART_ part, uint to, uint x, uint y, uint fields) {
+    uint many = plan_word(o, traceplan_candidates);
+    uint wide = plan_word(o, traceplan_width);
+    uint high = plan_word(o, traceplan_height);
+    uint pixel = y * wide + x;
+    tracelens_Shot r = tracelens_ray(o, c, float(x) + 0.5f, float(y) + 0.5f, 0.5f, 0.0f, 0.0f);
+    float3 p = float3(r.ox, r.oy, r.oz);
+    float3 d = float3(r.dx, r.dy, r.dz);
+    worldcast_Hit h = worldcast_solid(w, p, d, 1e+30f, worldwide_primary, 0.5f);
+    if (h.found) {
+        if (!tracereservoir_skips(w, worldcast_lookOf(w, h))) {
+            tracereservoir_view(v, c, d, 2.0f * h.t * real_of(c[tracelens_slope]) / float(high));
+            tracesurface_read(s, w, h, p, d, 0.5f, v, true);
+            bsdfwide_setup(s, lut, w, vec_mul(d, -1.0f));
+            float k = traceprobe_weight(o, t, vec_load(s, bsdfwide_point), vec_load(s, bsdfwide_frame + 6u));
+            s[bsdfwide_cached] = word_of(k);
+            if (k > 0.0f && real_of(s[bsdfwide_glossPick]) > 0.0f) {
+                s[bsdfwide_glossPick] = word_of(num_mix(real_of(s[bsdfwide_glossPick]), 1.0f - real_of(s[bsdfwide_coatPick]), k));
+            }
+            for (uint j = 0u; j < 3u; j++) {
+                part[to + j] = s[bsdfwide_frame + 6u + j];
+            }
+            part[to + 3u] = word_of(h.t);
+            part[to + 4u] = tracereservoir_support(s);
+            ulong salt = word64(o, traceplan_seed, 192u) * 0x9e3779b9u + pixel + 0x87e15badu;
+            for (uint f = 0u, f_end = fields; f < f_end; f++) {
+                ulong seed = num_hash(salt);
+                salt = salt + 0xb84615cbu;
+                float sum = 0.0f;
+                float kept = 1.0f;
+                for (uint j = 0u, j_end = many; j < j_end; j++) {
+                    ulong key = seed + 4u * j;
+                    uint a = tracereservoir_low32(num_hash(key));
+                    uint b = tracereservoir_low32(num_hash(key + 1u));
+                    float e = (float(j) + num_unit(num_hash(key + 2u))) / float(many);
+                    k = tracelamp_offer(w, t, s, l, tracelamp_room, float(a) * tracereservoir_step, float(b) * tracereservoir_step, e, plan_word(o, traceplan_bounces) == 1u);
+                    k = num_min(1e+30f, num_max(1e-14f, k));
+                    sum = sum + k;
+                    if ((j == 0u) || num_unit(num_hash(key + 3u)) * sum < k) {
+                        part[to + tracereservoir_about + f * tracereservoir_each] = a;
+                        part[to + tracereservoir_about + f * tracereservoir_each + 3u] = b;
+                        part[to + tracereservoir_about + f * tracereservoir_each + 1u] = word_of(e);
+                        kept = k;
+                    }
+                }
+                part[to + tracereservoir_about + f * tracereservoir_each + 2u] = word_of(sum / (float(many) * kept));
+            }
+        }
+    }
+}
+
+template <typename O_, typename C_>
+static tracelens_Shot traceshaft_axis(O_ o, C_ c, float x, float y) {
+    return tracelens_ray(o, c, x, y, 0.5f, 0.0f, 0.0f);
+}
+
+template <typename O_>
+static float traceshaft_real(O_ o, uint at) {
+    return real_of(o[at]);
+}
+
+template <typename W_, typename O_>
+static float traceshaft_reach(W_ w, O_ o, float3 p, float3 d) {
+    float far = real_of(plan_word(o, traceplan_airDistance));
+    worldcast_Hit h = worldcast_solid(w, p, d, far, worldwide_primary, 0.5f);
+    if (h.found) {
+        return h.t;
+    }
+    return far;
+}
+
+static float traceshaft_sq(float x) {
+    return x * x;
+}
+
+template <typename W_>
+static traceair_Chord traceshaft_cone(W_ w, uint at, float3 p, float3 d, traceair_Chord c) {
+    traceair_Chord none = traceair_Chord{0.0f, 0.0f};
+    float outer = real_of(lamp_word(w, at, light_outerAt));
+    bool spot = lamp_word(w, at, light_kindAt) == 4u;
+    if (!spot && ((lamp_word(w, at, light_kindAt) != 6u) || outer < 0.0f)) {
+        return c;
+    }
+    if (outer > 0.99999f) {
+        return c;
+    }
+    float wide = 0.0f;
+    if (spot) {
+        wide = 0.5005f * (real_of(lamp_word(w, at, light_wideAt)) + real_of(lamp_word(w, at, light_highAt)));
+    }
+    float k = num_max(0.0f, outer - 0.0001f);
+    float3 axis = vec_load(w, at + light_axisAt);
+    float3 from = vec_sub(p, vec_load(w, at + light_centerAt));
+    float t0 = c.start;
+    float t1 = c.end;
+    float high = vec_dot(from, axis);
+    float fall = vec_dot(d, axis);
+    if (num_abs(fall) < 1e-09f) {
+        if (high < 0.0f) {
+            return none;
+        }
+    } else if (fall > 0.0f) {
+        t0 = num_max(t0, 0.0f - high / fall);
+    } else {
+        t1 = num_min(t1, 0.0f - high / fall);
+    }
+    if (t1 <= t0) {
+        return none;
+    }
+    if (k <= 0.0f) {
+        return traceair_Chord{t0, t1};
+    }
+    float3 q = vec_add(vec_add(from, vec_mul(d, t0)), vec_mul(axis, wide * k / sqrt(num_max(1e-08f, 1.0f - k * k))));
+    float low = 0.0f;
+    float top = t1 - t0;
+    float b0 = vec_dot(q, axis);
+    float a = fall * fall - k * k;
+    float b = b0 * fall - k * k * vec_dot(q, d);
+    float e = b0 * b0 - k * k * vec_dot(q, q);
+    if (num_abs(a) < 1e-07f) {
+        if (num_abs(b) < 1e-09f) {
+            if (e < 0.0f) {
+                return none;
+            }
+        } else if (b > 0.0f) {
+            low = num_max(low, 0.0f - e / (2.0f * b));
+        } else {
+            top = num_min(top, 0.0f - e / (2.0f * b));
+        }
+    } else {
+        float s = b * b - a * e;
+        if (a < 0.0f) {
+            if (s <= 0.0f) {
+                return none;
+            }
+            float r = sqrt(s);
+            low = num_max(low, (r - b) / a);
+            top = num_min(top, (0.0f - b - r) / a);
+        } else if (s > 0.0f) {
+            float r = sqrt(s);
+            if (fall > 0.0f) {
+                low = num_max(low, (r - b) / a);
+            } else {
+                top = num_min(top, (0.0f - b - r) / a);
+            }
+        }
+    }
+    if (top <= low) {
+        return none;
+    }
+    return traceair_Chord{t0 + low, t0 + top};
+}
+
+static float traceshaft_fract(float x) {
+    return x - num_floor(x);
+}
+
+static float3 light_poleFor(float3 z) {
+    if (num_abs(z.y) > 0.999f) {
+        return float3(0.0f, 0.0f, 1.0f);
+    }
+    return float3(0.0f, 1.0f, 0.0f);
+}
+
+static float3 traceshaft_cap(float3 axis, float least, float x, float y) {
+    float z = 1.0f - x * (1.0f - least);
+    bsdf_Pair r = bsdf_disk(y, num_max(0.0f, 1.0f - z * z));
+    float3 side = vec_unit(vec_cross(axis, light_poleFor(axis)));
+    return vec_add(vec_mul(axis, z), vec_add(vec_mul(side, r.a), vec_mul(vec_cross(axis, side), r.b)));
+}
+
+template <typename W_>
+static bool tracemist_any(W_ w) {
+    return scene_word(w, 26u) > 0u;
+}
+
+template <typename W_>
+static trace_Pair tracemist_column(W_ w, uint at, float3 o, float3 d, float far, float time, float phase) {
+    return tracemist_chord(w, at, o, d, far, time, phase, 0u);
+}
+
+template <typename W_>
+static float3 tracemist_left(W_ w, float3 o, float3 d, float far, float time, float phase) {
+    float x = 0.0f;
+    float y = 0.0f;
+    float z = 0.0f;
+    for (uint j = 0u, j_end = scene_word(w, 26u); j < j_end; j++) {
+        uint at = scene_word(w, 25u) + j * worldwide_mistSize;
+        trace_Pair c = tracemist_column(w, at, o, d, far, time, tracemist_phaseOf(phase, j));
+        x = x + real_of(w[at + tracemist_extinction]) * c.a;
+        y = y + real_of(w[at + tracemist_extinction + 1u]) * c.a;
+        z = z + real_of(w[at + tracemist_extinction + 2u]) * c.a;
+    }
+    return float3(num_exp(0.0f - x), num_exp(0.0f - y), num_exp(0.0f - z));
+}
+
+static float traceshaft_hg(float mu, float g) {
+    float a = num_max(1e-10f, 1.0f + g * g - 2.0f * g * num_clamp(mu, -1.0f, 1.0f));
+    return (1.0f - g * g) / (4.0f * num_pi() * a * sqrt(a));
+}
+
+template <typename O_>
+static float traceshaft_phase(O_ o, float mu) {
+    float k = traceshaft_hg(mu, real_of(plan_word(o, traceplan_airG)));
+    if (real_of(plan_word(o, traceplan_airLobe)) > 0.0f) {
+        k = num_mix(k, traceshaft_hg(mu, real_of(plan_word(o, traceplan_airLobeG))), real_of(plan_word(o, traceplan_airLobe)));
+    }
+    return k;
+}
+
+template <typename W_, typename T_, typename O_, typename Q_, typename S_, typename VIEW_>
+far_call static float3 traceshaft_gather(W_ w, T_ t, O_ o, Q_ q, S_ s, VIEW_ view, float3 p, float3 d, traceair_Chord c, ulong seed) {
+    uint n = plan_word(o, traceplan_airSteps);
+    float3 sum = float3(0.0f, 0.0f, 0.0f);
+    float shift = num_unit(num_hash(seed));
+    bool even = plan_word(o, traceplan_airEquiangular) == 0u;
+    float most = real_of(plan_word(o, traceplan_airLimit));
+    for (uint j = 0u, j_end = scene_word(w, 18u); j < j_end; j++) {
+        uint at = light_recordOf(w, j);
+        uint kind = lamp_word(w, at, light_kindAt);
+        float share = real_of(lamp_word(w, at, light_scatterAt));
+        if ((share > 0.0f && (kind != 2u)) && (kind != 0u)) {
+            bool sun = kind == 5u;
+            bool point = kind == 6u;
+            traceair_Chord span = c;
+            if (!even) {
+                span = traceshaft_cone(w, at, p, d, c);
+            }
+            if (span.end > span.start) {
+                float3 center = vec_load(w, at + light_centerAt);
+                float3 to = vec_sub(center, p);
+                float mid = vec_dot(d, to);
+                float area = real_of(lamp_word(w, at, light_areaAt));
+                float radius = 0.35f * sqrt(num_max(0.0f, area));
+                if (point) {
+                    radius = sqrt(num_max(0.0f, real_of(lamp_word(w, at, light_softAt))));
+                }
+                float near = num_max(vec_length(vec_sub(to, vec_mul(d, mid))), num_max(0.001f, radius));
+                float first = num_atan((span.start - mid) / near);
+                float arc = num_atan((span.end - mid) / near) - first;
+                ulong key = num_hash2(seed, j * 13u);
+                float bx = (float(uint(key & 65535u)) + 0.5f) / 65536.0f;
+                float by = (float(uint((key >> 16u) & 65535u)) + 0.5f) / 65536.0f;
+                for (uint k = 0u, k_end = n; k < k_end; k++) {
+                    float u = (float(k) + traceshaft_fract(shift + 0.618033989f * float(k) + 0.381966f * float(j))) / float(n);
+                    float jac = span.end - span.start;
+                    float a = span.start + jac * u;
+                    if ((!even && !sun) && arc > 1e-06f) {
+                        float e = num_tan(first + u * arc);
+                        a = num_clamp(mid + near * e, span.start, span.end);
+                        jac = arc * near * (1.0f + e * e);
+                    }
+                    float3 here = vec_add(p, vec_mul(d, a));
+                    float x = traceshaft_fract(bx + 0.754877666f * float(k));
+                    float y = traceshaft_fract(by + 0.569840296f * float(k));
+                    float3 way = float3(0.0f, 0.0f, 0.0f);
+                    float3 flux = way;
+                    float far = 1e+30f;
+                    if (sun) {
+                        float disk = real_of(lamp_word(w, at, light_innerAt));
+                        way = traceshaft_cap(vec_mul(vec_load(w, at + light_axisAt), -1.0f), disk, x, y);
+                        flux = vec_mul(vec_load(w, at + light_powerAt), 2.0f / (1.0f + disk));
+                    } else {
+                        float3 spot = center;
+                        if (!point) {
+                            spot = vec_add(center, vec_add(vec_mul(vec_load(w, at + light_uAt), x - 0.5f), vec_mul(vec_load(w, at + light_vAt), y - 0.5f)));
+                        }
+                        float3 delta = vec_sub(spot, here);
+                        far = vec_length(delta);
+                        if (far >= 1e-08f) {
+                            way = vec_mul(delta, 1.0f / far);
+                            float3 back = vec_mul(way, -1.0f);
+                            if (point) {
+                                flux = light_pointFlux(w, at, back, far * far);
+                            } else {
+                                flux = light_emitted(w, j, spot, back);
+                                flux = vec_mul(flux, num_min(num_tau(), num_abs(vec_dot(vec_load(w, at + light_axisAt), way)) * area / (far * far)));
+                            }
+                        }
+                    }
+                    if (num_max(flux.x, num_max(flux.y, flux.z)) > 0.0f) {
+                        ulong salt = num_hash2(key, k);
+                        traceveil_Veil v = traceveil_through(w, t, o, q, tracestack_size, s, view, here, way, far, 0.5f, lamp_word(w, at, light_ignoreAt), salt);
+                        flux = float3(flux.x * v.r, flux.y * v.g, flux.z * v.b);
+                        if (num_max(flux.x, num_max(flux.y, flux.z)) > 0.0f) {
+                            if (tracemist_any(w)) {
+                                flux = vec_scale(flux, tracemist_left(w, p, d, a, 0.5f, num_unit(num_hash2(salt, 0x51A7u))));
+                            }
+                            float mass = real_of(plan_word(o, traceplan_airScatter)) * traceair_density(o, here) * traceair_left(o, p, d, a, num_hash2(salt, 1u)) * jac / float(n);
+                            mass = mass * traceair_left(o, here, way, far, num_hash2(salt, 2u)) * share * traceshaft_phase(o, vec_dot(way, d));
+                            flux = vec_mul(flux, mass);
+                            if (most > 0.0f) {
+                                float e = num_max(flux.x, num_max(flux.y, flux.z)) * float(n);
+                                if (e > most) {
+                                    flux = vec_mul(flux, most / e);
+                                }
+                            }
+                            sum = vec_add(sum, flux);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    return sum;
+}
+
+template <typename W_, typename T_, typename O_, typename HALF_, typename Q_, typename S_, typename VIEW_, typename C_>
+static float3 traceshaft_blend(W_ w, T_ t, O_ o, HALF_ half_, Q_ q, S_ s, VIEW_ view, C_ c, uint x, uint y) {
+    uint hw = (plan_word(o, traceplan_width) + 1u) / 2u;
+    uint hh = (plan_word(o, traceplan_height) + 1u) / 2u;
+    if (plan_word(o, traceplan_airBilateral) == 0u) {
+        return vec_load(half_, (y / 2u * hw + x / 2u) * 4u);
+    }
+    tracelens_Shot r = traceshaft_axis(o, c, float(x) + 0.5f, float(y) + 0.5f);
+    float3 p = float3(r.ox, r.oy, r.oz);
+    float3 d = float3(r.dx, r.dy, r.dz);
+    float far = traceshaft_reach(w, o, p, d);
+    float range = num_max(0.001f, 0.035f * far);
+    float3 sum = float3(0.0f, 0.0f, 0.0f);
+    float mass = 0.0f;
+    for (uint j = 0u; j < 5u; j++) {
+        for (uint i = 0u; i < 5u; i++) {
+            uint a = x / 2u + i;
+            uint b = y / 2u + j;
+            if (((a >= 2u && b >= 2u) && a < hw + 2u) && b < hh + 2u) {
+                uint at = ((b - 2u) * hw + a - 2u) * 4u;
+                float k = num_exp(-0.6931471805599453f * (0.44f * (traceshaft_sq(float(a) - 2.0f - 0.5f * float(x)) + traceshaft_sq(float(b) - 2.0f - 0.5f * float(y))) + traceshaft_sq((far - real_of(half_[at + 3u])) / range)));
+                sum = vec_add(sum, vec_mul(vec_load(half_, at), k));
+                mass = mass + k;
+            }
+        }
+    }
+    if (mass > 1e-07f) {
+        return vec_mul(sum, 1.0f / mass);
+    }
+    traceair_Chord span = traceair_chord(o, p, d, far);
+    if (span.start < span.end) {
+        return traceshaft_gather(w, t, o, q, s, view, p, d, span, num_hash2(word64(o, traceplan_seed, 192u) ^ 0x5Du, y * plan_word(o, traceplan_width) + x));
+    }
+    return float3(0.0f, 0.0f, 0.0f);
+}
+
+template <typename W_, typename T_, typename O_, typename Q_, typename S_, typename VIEW_, typename C_, typename PART_>
+static void traceshaft_shaftPixel(W_ w, T_ t, O_ o, Q_ q, S_ s, VIEW_ view, C_ c, PART_ part, uint at, uint x, uint y) {
+    tracelens_Shot r = traceshaft_axis(o, c, float(x) * 2.0f + 0.5f, float(y) * 2.0f + 0.5f);
+    float3 p = float3(r.ox, r.oy, r.oz);
+    float3 d = float3(r.dx, r.dy, r.dz);
+    float far = traceshaft_reach(w, o, p, d);
+    traceair_Chord span = traceair_chord(o, p, d, far);
+    if (span.start < span.end) {
+        vec_store(part, at, traceshaft_gather(w, t, o, q, s, view, p, d, span, num_hash2(word64(o, traceplan_seed, 192u), y * ((plan_word(o, traceplan_width) + 1u) / 2u) + x)));
+    }
+    part[at + 3u] = word_of(far);
+}
+
 static float worldcast_roots(float3 f, float3 d, float radius, float limit) {
     float a = vec_dot(d, d);
     if (a <= 0.0f) {
@@ -14214,6 +15864,12 @@ static bool worldcast_covered(W_ w, uint look, uint triangle, float u, float v, 
         return alpha >= cutoff;
     }
     return alpha > worldcast_chance(o, d, triangle);
+}
+
+template <typename S_> static float3 pick_origin(Scene w, S_ s, float3 d) {
+    float3 x = vec_load(s, bsdfwide_point), g = vec_load(s, bsdfwide_geometric);
+    if (s[bsdfwide_hair]) return tracelamp_offHair(w, x, g, d);
+    return traceskin_off(w, x, dot(g, d) < 0.f && real_of(s[bsdfwide_through]) > 0.f ? -g : g);
 }
 
 // The first word of a texture or a volume. The host leaves out the mark that tells
@@ -14330,12 +15986,54 @@ kernel void WIDE_NAME(constant WideParams &e [[buffer(0)]], device const uint *w
                       device const uint *t [[buffer(3)]], device const uint *lut [[buffer(4)]], constant uint *plan [[buffer(5)]],
                       device const ushort *digits [[buffer(6)]], device const uint *behind [[buffer(7)]], device uint *states [[buffer(8)]],
                       device uint *film [[buffer(9)]], device uint &failed [[buffer(10)]], uint2 here [[thread_position_in_grid]]) {
-    device Kept &kept = *(device Kept *)(states + (here.y * e.tile + here.x) * WIDE_STATE);
     const uint x = here.x + e.x, y = here.y + e.y, to = (y * e.width + x) * e.words;
     Plan o = {plan, traceplan_size};
     Plate plate = {behind, e.plate};
     Reach reach = {};
     Scene w = {words, &rays, &reach};
+// The same acceleration structure serves all auxiliary ray passes. In
+// particular each photon can land on any pixel, in any tile.
+#if WIDE_PASS >= 2
+    uint c[tracelens_size] = {}, s[bsdfwide_size] = {}, v[16] = {};
+    uint q[tracestack_size * 2] = {}, l[tracelamp_lampSize] = {};
+    tracelens_aim(o, 0.5f, c);
+#if WIDE_PASS == 2
+    uint b[tracephoton_size] = {};
+    uint id = y * e.width + x;
+    if (id >= o[traceplan_photons]) return;
+    for (uint j = 0; j < w[18]; j++) {
+        if (tracephoton_marked(w, j))
+            tracephoton_launch(w, t, o, lut, (device atomic_uint *)film, b, s, q, c, v, id, j);
+    }
+#elif WIDE_PASS == 3
+    uint b[tracephoton_size] = {};
+    tracephoton_guidePixel(w, o, c, b, v, s, film, to, x, y);
+#elif WIDE_PASS == 4
+    traceshaft_shaftPixel(w, t, o, q, s, v, c, film, to, x, y);
+#elif WIDE_PASS == 5
+    vec_store(film, to, traceshaft_blend(w, t, o, behind, q, s, v, c, x, y));
+#elif WIDE_PASS == 6
+    uint mass[6] = {}, r[bsdfwide_size] = {};
+    traceprobe_cell(w, t, o, lut, behind, e.turn, s, r, q, v, l, mass, film, y * e.width + x, to);
+#elif WIDE_PASS == 7
+    tracereservoir_pixelSeed(w, t, o, lut, v, s, l, c, film, to, x, y, e.turn);
+#elif WIDE_PASS == 8
+    static_assert(bsdfwide_size == 512 && tracepick_head == 64 && tracepick_span == 16 && tracepick_ways == 64, "pick ABI");
+    uint r[bsdfwide_size] = {};
+    for (uint j = 0; j < bsdfwide_size; j++) s[j] = behind[j];
+    for (uint j = 0; j < 16; j++) v[j] = behind[bsdfwide_size + j];
+    float pitch = real_of(behind[bsdfwide_size + 16]);
+    device uint *p = film + to;
+    for (uint j = 0; j < e.words; j++) p[j] = behind[bsdfwide_size + 17 + j];
+    ulong seed = num_hash2(num_hash2(word64(o, traceplan_seed, traceplan_size), p[tracepick_yAt] * o[0] + p[tracepick_xAt]), 0x51a7e1du);
+    if (x < e.turn) tracepick_lamp(p, tracepick_head + x * tracepick_span, w, t, o, s, r, q, v, l, seed);
+    else if (x == e.turn) {
+        if (w[24]) tracepick_sky(p, w, t, o, s, r, q, v, l, seed);
+    } else tracepick_paths(p, w, t, o, lut, s, r, q, v, l, pitch, seed, x - e.turn - 1, x - e.turn);
+#endif
+    if (reach.failed) failed = reach.failed;
+#else
+    device Kept &kept = *(device Kept *)(states + (here.y * e.tile + here.x) * WIDE_STATE);
     uint b[WIDE_SUMS] = {}, p[tracepath_size] = {}, s[bsdfwide_size] = {}, r[bsdfwide_size] = {}, q[tracestack_size * 2] = {}, v[16] = {}, l[tracelamp_lampSize] = {}, k[64] = {};
     tracewide_Pixel z = {};
 #define ALL w, t, lut, o, digits, plate, (thread uint *)p, (thread uint *)s, (thread uint *)r, (thread uint *)q, (thread uint *)v, (thread uint *)l, (thread uint *)k, (thread uint *)b, film, to, x, y, z
@@ -14351,5 +16049,22 @@ kernel void WIDE_NAME(constant WideParams &e [[buffer(0)]], device const uint *w
         for (uint i = 0; i < WIDE_SUMS; i++) kept.sums[i] = b[i];
         kept.rest = z;
     } else if (on) tracewide_pixel_finish(ALL);
+#endif
 }
 
+// Successive passes alternate between two full images. Preserve normals,
+// depth and surface ids between denoising passes.
+kernel void wide_filter(constant uint *plan [[buffer(0)]], device const uint *src [[buffer(1)]],
+                        device const uint *geo [[buffer(2)]], device uint *out [[buffer(3)]],
+                        constant uint &pass [[buffer(4)]], constant uint &photons [[buffer(5)]],
+                        uint2 at [[thread_position_in_grid]]) {
+    Plan o = {plan, traceplan_size};
+    if (photons) {
+        if (pass < 2) tracephoton_gatherPixel(src, geo, o[0], o[1], pass == 1, out, at.x, at.y);
+        else tracephoton_minglePixel(src, geo, o[0], o[1], pass == 3, out, at.x, at.y);
+    } else {
+        const uint p = (at.y * o[0] + at.x) * 18;
+        if (pass + 1 < o[6]) for (uint j = 8; j < 18; j++) out[p + j] = src[p + j];
+        trace_denoise(src, o, out, p, at.x, at.y, pass);
+    }
+}

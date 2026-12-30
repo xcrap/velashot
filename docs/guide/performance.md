@@ -1,6 +1,6 @@
 # Performance capture
 
-[Two ways](#two-ways) · [What goes in](#what-goes-in) · [Follow a performance](#follow-a-performance) · [Direct a box carry](#direct-a-box-carry) · [What comes out](#what-comes-out) · [Limits](#limits)
+[Two ways](#two-ways) · [What goes in](#what-goes-in) · [Follow a performance](#follow-a-performance) · [Direct a box carry](#direct-a-box-carry) · [Watch and check a take](#watch-and-check-a-take) · [What comes out](#what-comes-out) · [Limits](#limits)
 
 `./velashot performance` turns what a person did into an animated character: a `.glb` file for games and 3D programs, and a track that films can read.
 
@@ -120,13 +120,14 @@ Film one person from head to foot, in one take, with a camera that does not move
 
 ```sh
 ./velashot performance mocap target/swing.json -o target/swing
-./velashot performance mocap target/swing.json --ground --steady -o target/steady
+./velashot performance mocap target/swing.json --ground --steady --viewer -o target/steady
 ```
 
 The folder must be new. The answer has `detector_residual_px`: how far the character is from the marks, in pixels. The stand-in gives about 0.1 for the first and 0.2 for the second.
 
 | Flag | What it does |
 | --- | --- |
+| `--viewer` | includes an offline `index.html` to play the capture and inspect joint confidence |
 | `--ground` | finds when a foot stands, and keeps it on the floor |
 | `--steady` | removes jitter. Fast accents get softer, so compare it with a run without it |
 | `--actor` | takes the proportions of the person instead of the standard ones |
@@ -150,7 +151,7 @@ The folder must be new. The answer has `detector_residual_px`: how far the chara
 
 ```sh
 ./velashot performance segment target/lift.json -o target/lift.score.json
-./velashot performance compile target/lift.score.json --all -o target/transfers
+./velashot performance compile target/lift.score.json --all --viewer -o target/transfers
 ```
 
 `segment` finds six moments: start, grasp, stand, lower, release and finish. If one is wrong, name all six as pictures:
@@ -167,6 +168,29 @@ The folder must be new. The answer has `detector_residual_px`: how far the chara
 
 Distances and boxes are in meters. `--preset heavy` starts from a version and changes only what you add. The report beside each clip lists weak moments under `summary.suspects`. The numbers for balance and effort compare takes with each other. They say nothing about safe lifting.
 
+## Watch and check a take
+
+Open `target/steady/index.html` or `target/transfers/index.html` in a browser with WebGL 2. Each page contains the model, motion and player. You can move the HTML file on its own and watch offline. Drag the model to orbit, scroll to zoom, and drag the graph to scrub. Focus the graph and use the arrow keys to step one frame at a time.
+
+A direct capture shows joint confidence. With `--ground`, the graph also shows foot contacts and sole clearance. In a carry, switch between the five takes at the same phase of the action. **Ghost** overlays the first take's skeleton. **Balance** marks the estimated center of mass. **Peak** jumps to the highest value of the selected metric, or the lowest support margin.
+
+To change a carry, run the studio and open the local address it prints.
+
+```sh
+./velashot performance studio target/transfers
+```
+
+Change a control and choose **Compile variation**. **Export GLB** saves the animation and **Save direction** saves settings for `compile --direction FILE`. Changes stay in the page until saved. Stop the studio with Control-C.
+
+To check exported motion, use Node.js 20 or later on your PATH. No npm installation is needed.
+
+```sh
+./velashot performance verify target/steady target/transfers
+./velashot performance verify --tol 0.006 target/transfers/heavy.glb
+```
+
+The Khronos validator checks the GLB and Three.js plays it at the original keys and between keys. The JSON report lists failures for each clip. Keep `capture.motion` beside a direct capture so the verifier can compare every joint. For a carry it also compares contact flags if the matching `.motion` is present. The default contact tolerance is six millimeters. The command exits with 0 for success, 1 for a failed check or runtime error and 2 for invalid arguments or missing input files. You can also [check a direct capture with Godot](performance-godot.md).
+
 ## What comes out
 
 | File | What it is |
@@ -176,6 +200,7 @@ Distances and boxes are in meters. `--preset heavy` starts from a version and ch
 | `capture.bvh` | the motion without a skin, in centimeters |
 | `fit.json`, or `NAME.json` | how good it is, contacts of the feet, and the settings |
 | `library.json` | the list of clips that `compile` made |
+| `index.html` | the player for a library or capture made with `--viewer` |
 
 Ask for the joints at any time, in nanoseconds:
 
@@ -196,7 +221,6 @@ The answer gives the error in pixels and as a share of the torso, for the detect
 ## Limits
 
 - **No detector.** Movies are not read. The observations have to come from another program.
-- **No web viewer.** `compile --viewer`, `studio` for a new library and `performance verify` need Node with Three.js, and say so. Check a clip with [Godot](performance-godot.md), or open the `.glb` in Blender.
 - **No other character.** `--mannequin`, `--motionbert` and `--motionagformer` are refused.
 - **One person, one take.** `compile` knows one action, carrying a box in a straight line.
 - **Real footage is untested here.** The checks use made-up people such as the one above.

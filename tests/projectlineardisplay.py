@@ -3,6 +3,8 @@
 Source: bs_linux_linear_to_bgra8 in src/linux/linear_seq.c, in double precision.
 """
 import math
+from pathlib import Path
+import subprocess
 import struct
 import sys
 
@@ -44,3 +46,12 @@ for line in open(sys.argv[1] + "/out.txt"):
     assert bytes(want) == got, (line, sum(a != b for a, b in zip(want, got)))
     seen += 1
 assert seen == 7
+
+# Compare the Metal path against the CPU files without replacing them.
+stage = Path(sys.argv[1]).resolve()
+run = subprocess.run([stage / "run", stage.parents[2], "--gpu"], capture_output=True, text=True, timeout=20)
+assert run.returncode == 0, run
+if not run.stdout.startswith("skipped: "):
+    assert run.stdout == "GPU previews ok\n", run
+    assert run.stderr == "--gpu: linear preview stays on the CPU: signed linear preview needs double precision\n", run
+print(run.stdout.strip())

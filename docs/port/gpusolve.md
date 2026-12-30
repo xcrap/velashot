@@ -1,6 +1,6 @@
 # Simulations on the GPU
 
-With `--gpu` a film solves its simulations on the Mac's GPU. The CPU solvers stay the default, and without `--gpu` their results are the same to the last bit as before. So far the liquid of `packages/liquidsolver`, the surface of `packages/fluidsurface`, the impact of `packages/tracesmokeburst`, the air of fire, smoke and dust in `packages/pyrofire` and `packages/pyroair`, their detail and light in `packages/pyroflame` and `packages/pyroflare`, the light in dense smoke and coupled steam of `packages/tracesmoke`, the sprites of `packages/particle`, and the rivers of `packages/riverview` run there.
+With `--gpu` a film solves its simulations on the Mac's GPU. The CPU solvers stay the default, and without `--gpu` their results are the same to the last bit as before. So far the liquid of `packages/liquidsolver`, the surface of `packages/fluidsurface`, the impact of `packages/tracesmokeburst`, the air of fire, smoke and dust in `packages/pyrofire` and `packages/pyroair`, their detail and light in `packages/pyroflame` and `packages/pyroflare`, the light in dense smoke and coupled steam of `packages/tracesmoke`, the sprites of `packages/particle`, the rivers of `packages/riverview` and [granular materials](gpumpm.md) run there.
 
 A film needs no change. `liquidsolver.step`, `fluidsurface.build`, `tracesmokeburst.advance`, `pyrofire.advance`, `pyroair.advance`, `pyroflame.refine` and `scatter`, `pyroflare.refine`, `steam` and `droplets`, `tracesmoke.bake`, `particle.fill`, the painter of the stage, `riverview.carve` and `riverview.render` look for `--gpu` themselves.
 
@@ -18,10 +18,10 @@ A film needs no change. `liquidsolver.step`, `fluidsurface.build`, `tracesmokebu
 | Light in coupled steam (`tracesmokesolve`): flights, packets of columns, light from all sides | GPU. The CPU sorts the steam into cells |
 | Sprites: where each one is (`particle.fill`) and painting them (`stagepaint.dots`) | GPU from 8,192 and 4,096 sprites on. Fewer stay on the CPU, which is about as fast. A source more than 16,384 points away stays there too, because a float cannot place its sprites |
 | Rivers: the flood (`riverflood`), rapids (`riverrapids`), loose stones (`riverstone`), light on the ground (`riverlight`) and the picture (`riverview`) | GPU. The smaller levels of the four planes, which take averages, are made on the CPU |
-| Sand, snow, mud and jelly (`mpm`) | CPU, as in Bloodshot |
+| [Sand, snow, mud and jelly](gpumpm.md) | GPU for `mpm.step` and for `sand.step` on slopes of at least 10,000 columns |
 | Dust of a demolition (`pyrodust`) | CPU, as in Bloodshot |
 
-Bloodshot runs the last two, sand and the dust of a demolition, on the CPU only, so nothing is missing there. Sand, snow, mud and jelly are in its `sim/mpm`: `world.blood`, `solver.blood`, `constitutive.blood` and `svd3.blood`. The dust of a demolition is in `sim/pyro`: `dust.blood`, `dust_solver.blood`, `dust_solver_bounds.blood` and `dust_export.blood`. No Metal shader and no Objective-C file of Bloodshot has a solver for them. A dust plume, `pyro.dust`, is something else: it runs in the fire solver, which Bloodshot has on the GPU.
+Bloodshot runs both of these on the CPU. Velashot also provides a Metal solver for granular materials. Sand, snow, mud and jelly are in its `sim/mpm`: `world.blood`, `solver.blood`, `constitutive.blood` and `svd3.blood`. The dust of a demolition is in `sim/pyro`: `dust.blood`, `dust_solver.blood`, `dust_solver_bounds.blood` and `dust_export.blood`. No Metal shader and no Objective-C file of Bloodshot has a solver for them. A dust plume, `pyro.dust`, is something else: it runs in the fire solver, which Bloodshot has on the GPU.
 
 If a Mac has no usable GPU, a package can no longer be translated, the memory runs out or the pressure solver breaks down, the CPU takes over with the world as it was before the step. A line names the reason, and all solvers then stay on the CPU for the rest of the run. The same happens in a forked process, because Metal does not survive a fork. The pass of `--render` that only checks the frames uses the CPU without a line.
 

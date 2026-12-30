@@ -1,6 +1,5 @@
-// Runs shaders/wide.metal over a World of packages/worldwide. It stands in for
-// the loop over all pixels in packages/tracewide and gives the same film, so
-// everything before and after that loop stays the same code for both.
+// Runs shaders/wide.metal over a World of packages/worldwide. The path
+// tracer and auxiliary passes share the scene and acceleration structures.
 #import "mac.h"
 #include "wide_abi.h"
 #include <math.h>
@@ -321,7 +320,9 @@ static VelashotWide *load(id<MTLDevice> device, const uint64_t *w, uint64_t n, N
 // the film, the length of the light table, the word of a material that names its
 // alpha map, the most samples that a pixel may take and whether to tailor the
 // shader, then the table and the plate.
-enum { EXTRA_HEAD = 5 };
+// Pass codes as in packages/gpuwide. For auxiliary passes extra[3] holds
+// the probe turn or number of fields and digits holds the previous image.
+enum { EXTRA_HEAD = 5, TAILORED = 1, PHOTONS, GUIDE, SHAFTS, BLEND, PROBES, SEEDS, PICK };
 
 // Which `fail` of the packages a number stands for.
 static NSString *stop_of(NSString *source, uint32_t n) {
@@ -346,21 +347,53 @@ vx_result mac_wide(uint64_t *film, uint64_t filmLen, const uint64_t *world, uint
                    uint64_t *pictures) {
     NSString *why = nil;
     id<MTLDevice> device = mac_device(&why);
-    const uint64_t width = plan[0], height = plan[1], words = extra[0], tableLen = extra[1], plateLen = extraLen - EXTRA_HEAD - tableLen;
+    uint64_t width = plan[0], height = plan[1];
+    const uint64_t words = extra[0], tableLen = extra[1], pass = extra[4];
+    const bool aux = pass >= PHOTONS;
+    if (pass > PICK || tableLen > extraLen - EXTRA_HEAD || (pass != GUIDE && tableLen < 24)) return mac_fail(@"invalid wide pass or light table");
+    const uint64_t plateLen = aux ? digitsLen : extraLen - EXTRA_HEAD - tableLen;
     if (!strncmp(wide_source, "// stale: ", 10)) {
         const char *end = strchr(wide_source, '\n');
         return mac_refuse([NSString stringWithFormat:@"the tracer has code that native/mac/shaders/translate.py cannot translate (%.*s)", (int)(end - wide_source - 10), wide_source + 10]);
     }
-    if (!width || !height || width > 16384 || height > 16384 || filmLen != width * height * words) return mac_fail(@"the film does not match the plan");
-    const uint64_t *table = extra + EXTRA_HEAD, *plate = table + tableLen;
+    if (!width || !height || width > 16384 || height > 16384 || !words || words > UINT32_MAX) return mac_fail(@"invalid wide film dimensions");
+    const uint64_t pixels = width * height;
+    if (pass == PICK) {
+        if (extra[3] != MIN(world[18], 64ull) || words != 64 + 16 * extra[3] || plateLen != 512 + 17 + words)
+            return mac_fail(@"invalid pick buffers");
+        width = extra[3] + 1 + 64;
+        height = 1;
+    } else if (pass == SHAFTS) {
+        width = (width + 1) / 2;
+        height = (height + 1) / 2;
+    } else if (pass == PROBES) {
+        if (!plan[140] || !plan[141] || !plan[142] || plan[140] > 65536 || plan[141] > 65536 || plan[142] > 65536)
+            return mac_fail(@"invalid probe grid");
+        width = plan[140];
+        height = plan[141] * plan[142];
+    }
+    const uint64_t turn = aux ? extra[3] : 0;
+    if (width * height > UINT32_MAX / words || filmLen != width * height * words ||
+        (pass >= PHOTONS && pass <= SHAFTS && words != 4) ||
+        (pass == BLEND && (words != 3 || plateLen != ((width + 1) / 2) * ((height + 1) / 2) * 4)) ||
+        (pass == PROBES && (words != 30 || plateLen != filmLen || turn >= plan[143])) ||
+        (pass == SEEDS && (turn < 1 || turn > 4 || words != 5 + turn * 4)))
+        return mac_fail(@"the film does not match the pass");
+    if (pass == PHOTONS) {
+        if (!plan[70] || plan[70] > UINT32_MAX - 511 || pixels > UINT32_MAX / 8) return mac_refuse(@"too many photons or pixels");
+        width = MIN(512ull, plan[70]);
+        height = (plan[70] + width - 1) / width;
+    }
+    const uint64_t *table = extra + EXTRA_HEAD, *plate = aux ? digits : table + tableLen;
     alpha_word = extra[2];
     VelashotWide *scene = load(device, world, worldLen, &why);
     if (!scene) return mac_fail(@"%@", why);
-    const uint64_t samples = extra[3];
+    const uint64_t samples = aux ? 1 : extra[3];
 
     NSString *kind = [NSString stringWithFormat:@"wide_paths_%d%d", scene->moves, scene->tests];
     NSString *facts = @"";
-    if (extra[4]) facts = [NSString stringWithFormat:@"#define WIDE_HEADER %@\n#define WIDE_LOOKS %@\n#define WIDE_LAMPS %@\n#define WIDE_PLAN %@\n",
+    if (aux) facts = [NSString stringWithFormat:@"#define WIDE_PASS %llu\n", pass];
+    if (pass == TAILORED) facts = [NSString stringWithFormat:@"#define WIDE_HEADER %@\n#define WIDE_LOOKS %@\n#define WIDE_LAMPS %@\n#define WIDE_PLAN %@\n",
         known(world, 1, 64), known(world + world[4], world[5], world[10]), known(world + world[17], world[18], 48), known(plan, 1, 192)];
     NSString *source = [facts stringByAppendingFormat:@"#define WIDE_NAME %@\n#define WIDE_MOVES %d\n#define WIDE_TESTS %d\n%s", kind, scene->moves, scene->tests, wide_source];
     id<MTLComputePipelineState> paths = mac_pipeline_with(source, kind, scene->tests ? @[@"wide_hole", @"wide_ball"] : nil, &why);
@@ -370,17 +403,17 @@ vx_result mac_wide(uint64_t *film, uint64_t filmLen, const uint64_t *world, uint
     id<MTLBuffer> bufTable = upload(device, table, tableLen), bufLut = upload(device, lut, lutLen), bufPlate = upload(device, plate, plateLen);
     // The seed takes two words, so its upper half goes behind the plan.
     id<MTLBuffer> bufPlan = [device newBufferWithLength:(planLen + 1) * 4 options:shared];
-    id<MTLBuffer> points = [device newBufferWithLength:MAX(digitsLen, 1ull) * 2 options:shared];
-    const uint64_t side = WIDE_TILE;
-    id<MTLBuffer> states = [device newBufferWithLength:MIN(width, side) * MIN(height, side) * WIDE_STATE * 4 options:MTLResourceStorageModePrivate];
-    id<MTLBuffer> out = [device newBufferWithLength:filmLen * 4 options:shared];
+    id<MTLBuffer> points = [device newBufferWithLength:aux ? 4 : MAX(digitsLen, 1ull) * 2 options:shared];
+    const uint64_t side = pass == PROBES ? 32 : WIDE_TILE;
+    id<MTLBuffer> states = [device newBufferWithLength:aux ? 4 : MIN(width, side) * MIN(height, side) * WIDE_STATE * 4 options:MTLResourceStorageModePrivate];
+    id<MTLBuffer> out = [device newBufferWithLength:filmLen * (pass == PHOTONS ? 8 : 4) options:shared];
     id<MTLBuffer> rays = [device newBufferWithLength:32 options:shared], failed = [device newBufferWithLength:4 options:shared];
     if (!bufTable || !bufLut || !bufPlate || !bufPlan || !points || !states || !out || !rays || !failed) return mac_fail(@"a %llu x %llu picture does not fit in GPU memory", width, height);
     for (uint64_t i = 0; i < planLen; i++) ((uint32_t *)bufPlan.contents)[i] = narrow(plan[i]);
     ((uint32_t *)bufPlan.contents)[4] = (uint32_t)plan[4];
     ((uint32_t *)bufPlan.contents)[planLen] = (uint32_t)(plan[4] >> 32);
-    for (uint64_t i = 0; i < digitsLen; i++) ((uint16_t *)points.contents)[i] = (uint16_t)digits[i];
-    memset(out.contents, 0, filmLen * 4);
+    if (!aux) for (uint64_t i = 0; i < digitsLen; i++) ((uint16_t *)points.contents)[i] = (uint16_t)digits[i];
+    memset(out.contents, 0, out.length);
     MTLResourceID root = scene->tree.gpuResourceID;
     memcpy(rays.contents, &root, 8);
     ((uint64_t *)rays.contents)[2] = scene->placed.gpuAddress;
@@ -415,7 +448,7 @@ vx_result mac_wide(uint64_t *film, uint64_t filmLen, const uint64_t *world, uint
                 const uint64_t batch = MIN(samples - from, (uint64_t)MAX(1.0, pace * aim / (double)(w * h)));
                 struct WideParams p = {
                     .width = (uint32_t)width, .height = (uint32_t)height, .words = (uint32_t)words, .plate = (uint32_t)plateLen,
-                    .x = (uint32_t)x, .y = (uint32_t)y, .first = (uint32_t)from, .count = (uint32_t)batch, .tile = (uint32_t)w, .last = from + batch >= samples};
+                    .x = (uint32_t)x, .y = (uint32_t)y, .first = (uint32_t)from, .count = (uint32_t)batch, .tile = (uint32_t)w, .last = from + batch >= samples, .turn = (uint32_t)turn};
                 id<MTLCommandBuffer> work = [mac_queue() commandBuffer];
                 id<MTLComputeCommandEncoder> encoder = [work computeCommandEncoder];
                 [encoder setComputePipelineState:paths];
@@ -447,7 +480,20 @@ vx_result mac_wide(uint64_t *film, uint64_t filmLen, const uint64_t *world, uint
         }
     const uint32_t *got = out.contents;
     for (uint64_t i = 0; i < filmLen; i++) {
-        if (words > 3 && i % words == 17) {
+        if (pass == PHOTONS) {
+            uint64_t value = got[2 * i] | ((uint64_t)got[2 * i + 1] << 32);
+            film[i] = mac_bits(i % 4 == 3 ? (double)value : MIN(value, 1ull << 60) * 0x1p-28);
+            continue;
+        }
+        const uint64_t offset = i % words;
+        if (pass == PICK) {
+            // Only the sky, indirect light and individual lamp contributions
+            // are read back. The CPU retains all original surface metadata.
+            if (offset >= 64 && (offset - 64) % 16 == 2) { film[i] = got[i]; continue; }
+            if (offset < 37 || (offset >= 46 && offset < 64) || (offset >= 64 && (offset - 64) % 16 < 4)) continue;
+        }
+        if ((!aux && offset == 17) || (pass == SEEDS &&
+            (offset == 4 || (offset >= 5 && ((offset - 5) % 4 == 0 || (offset - 5) % 4 == 3))))) {
             film[i] = got[i];
             continue;
         }
@@ -458,4 +504,67 @@ vx_result mac_wide(uint64_t *film, uint64_t filmLen, const uint64_t *world, uint
     }
     ++*pictures;
     return mac_ok();
+}
+
+// Denoise a wide film, or smooth the photon map against its geometry.
+// Use the translated CPU functions for both. In particular, clear glass,
+// sample budgets and coverage differ from the plain scene denoiser.
+vx_result vx_ext_hostGpuWideFilter(uint64_t *out, uint64_t outLen, const uint64_t *film, uint64_t filmLen,
+                                   const uint64_t *geo, uint64_t geoLen, const uint64_t *plan, uint64_t planLen, uint64_t words) {
+    @autoreleasepool {
+        if (planLen < 192 || !plan[0] || !plan[1] || plan[0] > 16384 || plan[1] > 16384) return mac_fail(@"invalid filter plan");
+        const uint64_t n = plan[0] * plan[1];
+        const uint32_t photons = geoLen != 0, stride = photons ? 4 : 18;
+        if (n > UINT32_MAX / stride || words > UINT32_MAX || filmLen != n * words ||
+            (photons ? (words != 4 || geoLen != n * 4 || outLen != n * 4) :
+                       (words < 18 || outLen != 8 + n * 3 || !plan[6] || plan[6] > 8)))
+            return mac_fail(@"the film does not match the filter");
+        NSString *why = nil;
+        id<MTLDevice> device = mac_device(&why);
+        if (!device) return mac_fail(@"%@", why);
+        NSString *source = [NSString stringWithFormat:@"#define WIDE_NAME wide_paths_00\n#define WIDE_MOVES 0\n#define WIDE_TESTS 0\n%s", wide_source];
+        id<MTLComputePipelineState> filter = mac_pipeline(source, @"wide_filter", &why);
+        if (!filter) return mac_fail(@"%@", why);
+        const uint64_t bytes = n * stride * 4;
+        id<MTLBuffer> a = [device newBufferWithLength:bytes options:MTLResourceStorageModeShared];
+        id<MTLBuffer> b = [device newBufferWithLength:bytes options:MTLResourceStorageModeShared];
+        id<MTLBuffer> geometry = upload(device, geo, geoLen), p = upload(device, plan, planLen);
+        if (!a || !b || !geometry || !p) return mac_fail(@"the filter does not fit in GPU memory");
+        uint32_t *to = a.contents;
+        uint32_t passes = photons ? 2 : (uint32_t)plan[6];
+        for (uint64_t i = 0; i < n; i++) {
+            for (uint32_t k = 0; k < stride; k++) to[i * stride + k] = narrow(film[i * words + k]);
+            if (photons && film[i * 4 + 3]) passes = 4;
+        }
+        for (uint32_t pass = 0; pass < passes; pass++) {
+            if (mac_called()) return mac_stop();
+            id<MTLCommandBuffer> work = [mac_queue() commandBuffer];
+            id<MTLComputeCommandEncoder> encoder = [work computeCommandEncoder];
+            [encoder setComputePipelineState:filter];
+            [encoder setBuffer:p offset:0 atIndex:0];
+            [encoder setBuffer:a offset:0 atIndex:1];
+            [encoder setBuffer:geometry offset:0 atIndex:2];
+            [encoder setBuffer:b offset:0 atIndex:3];
+            [encoder setBytes:&pass length:4 atIndex:4];
+            [encoder setBytes:&photons length:4 atIndex:5];
+            [encoder dispatchThreads:MTLSizeMake(plan[0], plan[1], 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+            [encoder endEncoding];
+            [work commit];
+            if (!mac_wait(work, @"filtering", &why)) return mac_fail(@"%@", why);
+            id<MTLBuffer> swap = a;
+            a = b;
+            b = swap;
+        }
+        const float *from = a.contents;
+        const uint32_t channels = photons ? 4 : 3;
+        for (uint64_t i = 0; i < n; i++) {
+            for (uint32_t k = 0; k < channels; k++) {
+                float v = from[i * stride + k];
+                if (!isfinite(v)) return mac_fail(@"the filter returned a nonfinite value");
+                out[(photons ? 0 : 8) + i * channels + k] = mac_bits(photons ? v : fminf(65000, fmaxf(0, v)));
+            }
+        }
+        mac_solved++;
+        return mac_ok();
+    }
 }

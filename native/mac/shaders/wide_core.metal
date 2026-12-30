@@ -178,7 +178,32 @@ static worldcast_Hit worldcast_nearest(Scene w, float3 o, float3 d, float limit,
 static bool worldcast_blocked(Scene w, float3 o, float3 d, float limit, uint mask, float time);
 static float worldcast_chance(float3 o, float3 d, uint triangle);
 
+// An unsigned 64-bit fixed-point sum split across two atomic words.
+// Carry follows the old low word. The host reads only after all dispatches.
+static void tracephoton_deposit(device atomic_uint *bins, uint at, float x) {
+    if (!(x > 0.f)) return;
+    ulong n = ulong(min(x, 0x1p32f) * 0x1p28f + 0.5f);
+    uint old = atomic_fetch_add_explicit(bins + 2 * at, uint(n), memory_order_relaxed);
+    uint high = uint(n >> 32) + uint(old + uint(n) < old);
+    if (high) atomic_fetch_add_explicit(bins + 2 * at + 1, high, memory_order_relaxed);
+}
+static void tracephoton_countBand(device atomic_uint *bins, uint at, uint n) {
+    if (n) atomic_fetch_add_explicit(bins + 2 * at, n, memory_order_relaxed);
+}
+struct traceprobe_Ray { ulong seed; float time; };
+
+// The CPU offset uses only the surface. The Metal offset needs the scene
+// as well, so it can bound the error from single-precision coordinates.
+#define tracepick_leave(s,d) pick_origin(w, s, d)
+template <typename S_> static float3 pick_origin(Scene w, S_ s, float3 d);
+
 // @translated
+
+template <typename S_> static float3 pick_origin(Scene w, S_ s, float3 d) {
+    float3 x = vec_load(s, bsdfwide_point), g = vec_load(s, bsdfwide_geometric);
+    if (s[bsdfwide_hair]) return tracelamp_offHair(w, x, g, d);
+    return traceskin_off(w, x, dot(g, d) < 0.f && real_of(s[bsdfwide_through]) > 0.f ? -g : g);
+}
 
 // The first word of a texture or a volume. The host leaves out the mark that tells
 // them apart, and refuses a scene that mixes them up.
@@ -294,12 +319,54 @@ kernel void WIDE_NAME(constant WideParams &e [[buffer(0)]], device const uint *w
                       device const uint *t [[buffer(3)]], device const uint *lut [[buffer(4)]], constant uint *plan [[buffer(5)]],
                       device const ushort *digits [[buffer(6)]], device const uint *behind [[buffer(7)]], device uint *states [[buffer(8)]],
                       device uint *film [[buffer(9)]], device uint &failed [[buffer(10)]], uint2 here [[thread_position_in_grid]]) {
-    device Kept &kept = *(device Kept *)(states + (here.y * e.tile + here.x) * WIDE_STATE);
     const uint x = here.x + e.x, y = here.y + e.y, to = (y * e.width + x) * e.words;
     Plan o = {plan, traceplan_size};
     Plate plate = {behind, e.plate};
     Reach reach = {};
     Scene w = {words, &rays, &reach};
+// The same acceleration structure serves all auxiliary ray passes. In
+// particular each photon can land on any pixel, in any tile.
+#if WIDE_PASS >= 2
+    uint c[tracelens_size] = {}, s[bsdfwide_size] = {}, v[16] = {};
+    uint q[tracestack_size * 2] = {}, l[tracelamp_lampSize] = {};
+    tracelens_aim(o, 0.5f, c);
+#if WIDE_PASS == 2
+    uint b[tracephoton_size] = {};
+    uint id = y * e.width + x;
+    if (id >= o[traceplan_photons]) return;
+    for (uint j = 0; j < w[18]; j++) {
+        if (tracephoton_marked(w, j))
+            tracephoton_launch(w, t, o, lut, (device atomic_uint *)film, b, s, q, c, v, id, j);
+    }
+#elif WIDE_PASS == 3
+    uint b[tracephoton_size] = {};
+    tracephoton_guidePixel(w, o, c, b, v, s, film, to, x, y);
+#elif WIDE_PASS == 4
+    traceshaft_shaftPixel(w, t, o, q, s, v, c, film, to, x, y);
+#elif WIDE_PASS == 5
+    vec_store(film, to, traceshaft_blend(w, t, o, behind, q, s, v, c, x, y));
+#elif WIDE_PASS == 6
+    uint mass[6] = {}, r[bsdfwide_size] = {};
+    traceprobe_cell(w, t, o, lut, behind, e.turn, s, r, q, v, l, mass, film, y * e.width + x, to);
+#elif WIDE_PASS == 7
+    tracereservoir_pixelSeed(w, t, o, lut, v, s, l, c, film, to, x, y, e.turn);
+#elif WIDE_PASS == 8
+    static_assert(bsdfwide_size == 512 && tracepick_head == 64 && tracepick_span == 16 && tracepick_ways == 64, "pick ABI");
+    uint r[bsdfwide_size] = {};
+    for (uint j = 0; j < bsdfwide_size; j++) s[j] = behind[j];
+    for (uint j = 0; j < 16; j++) v[j] = behind[bsdfwide_size + j];
+    float pitch = real_of(behind[bsdfwide_size + 16]);
+    device uint *p = film + to;
+    for (uint j = 0; j < e.words; j++) p[j] = behind[bsdfwide_size + 17 + j];
+    ulong seed = num_hash2(num_hash2(word64(o, traceplan_seed, traceplan_size), p[tracepick_yAt] * o[0] + p[tracepick_xAt]), 0x51a7e1du);
+    if (x < e.turn) tracepick_lamp(p, tracepick_head + x * tracepick_span, w, t, o, s, r, q, v, l, seed);
+    else if (x == e.turn) {
+        if (w[24]) tracepick_sky(p, w, t, o, s, r, q, v, l, seed);
+    } else tracepick_paths(p, w, t, o, lut, s, r, q, v, l, pitch, seed, x - e.turn - 1, x - e.turn);
+#endif
+    if (reach.failed) failed = reach.failed;
+#else
+    device Kept &kept = *(device Kept *)(states + (here.y * e.tile + here.x) * WIDE_STATE);
     uint b[WIDE_SUMS] = {}, p[tracepath_size] = {}, s[bsdfwide_size] = {}, r[bsdfwide_size] = {}, q[tracestack_size * 2] = {}, v[16] = {}, l[tracelamp_lampSize] = {}, k[64] = {};
     tracewide_Pixel z = {};
 #define ALL w, t, lut, o, digits, plate, (thread uint *)p, (thread uint *)s, (thread uint *)r, (thread uint *)q, (thread uint *)v, (thread uint *)l, (thread uint *)k, (thread uint *)b, film, to, x, y, z
@@ -315,5 +382,22 @@ kernel void WIDE_NAME(constant WideParams &e [[buffer(0)]], device const uint *w
         for (uint i = 0; i < WIDE_SUMS; i++) kept.sums[i] = b[i];
         kept.rest = z;
     } else if (on) tracewide_pixel_finish(ALL);
+#endif
 }
 
+// Successive passes alternate between two full images. Preserve normals,
+// depth and surface ids between denoising passes.
+kernel void wide_filter(constant uint *plan [[buffer(0)]], device const uint *src [[buffer(1)]],
+                        device const uint *geo [[buffer(2)]], device uint *out [[buffer(3)]],
+                        constant uint &pass [[buffer(4)]], constant uint &photons [[buffer(5)]],
+                        uint2 at [[thread_position_in_grid]]) {
+    Plan o = {plan, traceplan_size};
+    if (photons) {
+        if (pass < 2) tracephoton_gatherPixel(src, geo, o[0], o[1], pass == 1, out, at.x, at.y);
+        else tracephoton_minglePixel(src, geo, o[0], o[1], pass == 3, out, at.x, at.y);
+    } else {
+        const uint p = (at.y * o[0] + at.x) * 18;
+        if (pass + 1 < o[6]) for (uint j = 8; j < 18; j++) out[p + j] = src[p + j];
+        trace_denoise(src, o, out, p, at.x, at.y, pass);
+    }
+}

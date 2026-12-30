@@ -8,7 +8,7 @@ import tempfile
 
 
 # The two film tests launch 3D scenes with --gpu in addition to their CPU cases.
-NEED_RAYS = {"gpu", "gpuwide", "filmsession", "filmswitch"}
+NEED_RAYS = {"gpu", "gpuwide", "gpuillumination", "filmsession", "filmswitch"}
 
 
 def note(level, text):

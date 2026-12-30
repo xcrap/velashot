@@ -238,7 +238,7 @@ vx_result vx_ext_hostGpuTrace(uint64_t *canvas, uint64_t canvasLen, const uint64
         if (!device) return mac_fail(@"%@", why);
         if (!device.supportsRaytracing) return mac_fail(@"%@ cannot trace rays", device.name);
         // packages/gpuwide sends a longer plan than packages/gpu.
-        if (worldLen >= 64 && world[13] && planLen >= 192 && tuneLen >= 5 + 24) {
+        if (worldLen >= 64 && world[13] && planLen >= 192 && tuneLen >= 5 && (tuneLen >= 5 + 24 || tune[4] >= 2)) {
             return mac_wide(canvas, canvasLen, world, worldLen, plan, planLen, lut, lutLen, digits, digitsLen, tune, tuneLen, &pictures);
         }
         if (planLen < 64 || tuneLen < 4 || lutLen < 28 * 28 * 2) return mac_fail(@"the render plan is cut short");

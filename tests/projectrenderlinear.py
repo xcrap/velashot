@@ -241,6 +241,22 @@ near(pixels(work + "/half.exr")[2][5], (0.2, 0.4, 0.6, 0.5), 0.0005)
 b = open(work + "/half.bgra", "rb").read(4)
 assert b[3] == 128 and all(abs(b[2 - k] - 255 * code(v)) <= 1 for k, v in enumerate((0.4, 0.8, 1.2)))
 
+# Request the same transparent plate through the real preview command. A missing
+# Metal device must leave it renderable and must explain why on stderr.
+for disabled in (False, True):
+    dest = work + ("/fallback.bgra" if disabled else "/gpu.bgra")
+    env = dict(os.environ, VELASHOT_NO_GPU="1") if disabled else os.environ
+    r = subprocess.run(program + ["preview", half, "--engine", "linear", "--transparent", "--gpu"],
+                       input=json.dumps({"at": 0, "out": dest}) + "\n", env=env,
+                       capture_output=True, text=True, timeout=30)
+    assert r.returncode == 0 and json.loads(r.stdout)["frame_hash"] == got[1]["frame_hash"], r
+    if disabled:
+        assert "--gpu: linear preview" in r.stderr and "VELASHOT_NO_GPU" in r.stderr, r
+    elif r.stderr:
+        assert "no Metal GPU" in r.stderr or "VELASHOT_NO_GPU" in r.stderr, r
+    raw = open(dest, "rb").read()
+    assert len(raw) == W * H * 4 and max(abs(x - y) for x, y in zip(raw, b * (W * H))) <= 1
+
 # The cache: four misses, four hits, then one file that changed and one that is broken.
 plain = project("plain.json", take, [clip("t", "take", 0)])
 s = subprocess.Popen(program + ["preview", plain, "--engine", "linear"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)

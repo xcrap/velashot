@@ -22,11 +22,11 @@ The command-line tools, the worker that keeps a film open, tracking from a movie
 | host/tracking/track_plane, track_recovery .blood | done | `mediaplane`, `mediarecovery` |
 | host/viewer/preview_dump, preview_dump_tests .blood | done | `commandslayout`. `packages/film` and `capturelayout` have the flag and the times |
 | host/character/performance.blood, cli/performance_sample.blood | done | `commandstake` |
-| host/character/performance_compiler, performance_json .blood | partial | `commandscarry`, `commandsmocap`. `--viewer`, `--mannequin` and the two ONNX depth lifts are refused; upstream refuses the last two as well |
+| host/character/performance_compiler, performance_json .blood | done | `commandscarry`, `commandsmocap` and [`commandsweb`](performance.md). The FBX and ONNX options are refused as upstream does |
 | host/character/performance_cli, performance_cli_args, performance_interop, performance_mocap_tests .blood | done | `commandsperformance`, `velashot performance` |
 | host/character/performance_godot.blood | done | `commandsgodot`, `tools/godot`. Tested with programs in place of Godot, never with Godot itself |
-| host/character/performance_studio.blood | done | `commandsstudio`. The page it serves comes from `--viewer`, so a library made here has none, and the tests open no socket |
-| scripts/performance/verify.mjs | not started | Needs Node, Three.js and gltf-validator. `velashot performance verify` says so with status 1 |
+| host/character/performance_studio.blood | done | `commandsstudio` serves the page from `compile --viewer` on loopback. The tests exercise a real socket |
+| scripts/performance/verify.mjs, bundle.mjs, viewer.html and viewer.js | done | [`commandsweb`](performance.md) and `tools/performance` include the offline player and the independent runtime check |
 | cli/track_points.blood | done | `tools/track.vel` |
 | cli/qa.blood | done | `tools/qa.vel` on `packages/qa` |
 | cli/measure, sheet, probe .blood | done | `tools/measure.vel`, `tools/sheet.vel`, `tools/probe.vel` on `measurecli`, `measuresheetcli`, `measureprobecli` |

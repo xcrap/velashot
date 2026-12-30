@@ -18,7 +18,7 @@ typedef uint32_t wide_uint;
 struct WideParams {
     wide_uint width, height, words, plate;
     wide_uint x, y, first, count;    // The tile, and the samples to add to it
-    wide_uint tile, last;            // Its width; 1 writes the film
+    wide_uint tile, last, turn;            // Its width; 1 writes the film
 };
 
 // What an instance of Metal's structure stands for. `order` is the place in the

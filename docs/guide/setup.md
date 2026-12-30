@@ -2,13 +2,13 @@
 
 [What you need](#what-you-need) · [First run](#first-run) · [What gets built](#what-gets-built) · [Settings](#settings) · [Intel's denoiser](#intels-denoiser) · [When it fails](#when-it-fails)
 
-Velashot runs from its folder. There is no installer and nothing to download.
+Choose a [signed installation with automatic updates](install.md) or work directly in a source checkout. An installation includes the compiler and can run from any directory. The instructions below cover a checkout.
 
 ## What you need
 
 - **A Mac with Apple Silicon.** The 2D Metal tests also run on hosted Apple Silicon Macs. Full 3D GPU validation needs a Metal device that supports ray tracing.
 - **Xcode or its command line tools,** for `clang`.
-- **Vela 0.8.0-dev** in a folder named `vela` beside this one. It builds itself the first time, and needs Rust for that. The branch `main` still has 0.7, which cannot build Velashot. Use the pinned compiler and its matching submodules.
+- **For a checkout, Vela 0.8.0-dev** in a folder named `vela` beside this one. It builds itself the first time, and needs Rust for that. Use the pinned compiler and its matching submodules.
 
   ```sh
   git clone --branch dev/0.8 https://github.com/xcrap/vela.git
@@ -20,7 +20,8 @@ Some parts need more:
 | Program | Needed for |
 | --- | --- |
 | `ffmpeg` and `ffprobe` | `project`, `review`, `sheet`, `qa --video` and other tools that read movies, and to write GIF, WebM and AV1. `track` reads movies without them |
-| `python3` | the tests |
+| `python3` | the installer, automatic updates and tests |
+| Node 20 or newer | Only `performance verify`. The browser assets ship with Velashot |
 | Blender | live pictures from an open `.blend` file in a project |
 | Godot 4 | `performance godot-check` |
 

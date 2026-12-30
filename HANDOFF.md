@@ -1,12 +1,10 @@
 # Handover: 2D drawing, effects and the film look on the GPU
 
-For the person or agent who goes on with this work. State of 29 December 2026.
+Updated 30 December 2026. Work directly on `main`.
 
-Velashot is a full port of [Bloodshot](https://github.com/anomalyco/bloodshot), a film renderer written in Blood, to [Vela](https://github.com/xcrap/vela), for Macs with Apple Silicon. The engine is complete, tested and on `main`. The path tracer and the simulations also run on the GPU with `--gpu`. This branch adds the rest: 2D drawing, layers, effects, stamps and the film look.
+Velashot ports the Bloodshot film renderer to Vela for Apple Silicon Macs. The CPU is the reference. Metal now supports [granular materials](docs/port/gpumpm.md), [long text runs](docs/port/gputext.md), [wide scene lighting and filters](docs/port/gpuwide.md) and [linear preview conversion](docs/port/linearview.md). See the [coverage report](docs/COVERAGE.md) for CPU-only steps.
 
-## Which branch to use
-
-Ship to `main`. Temporary branches and worktrees are for development only. Remove them after their work is safely in `main`. The stage, canvas, cloth, lens cards and codec optimizations are included. The sand experiment is preserved in history at `551b948:wip-sand` and remains outside the build.
+The [performance viewer](docs/guide/performance.md) ships with local browser dependencies. Node 20 or newer runs the verifier and is required for the full suite. The [installer and release guide](docs/guide/install.md) covers signing, automatic updates and rollback. A public release feed and signing key are publisher choices.
 
 `tools/frame-reference` pins the original renderer at `42de227`. Local and hosted checks use that commit so that a release on `main` never compares its CPU frames against itself.
 
@@ -41,7 +39,7 @@ For an existing clean test checkout with local `main`, use `./mac-check` directl
 The script verifies Metal compute and ray tracing. It clones `https://github.com/xcrap/vela.git` from `dev/0.8` into a new sibling folder, checks out `b79c94c54eda233a4d210d2919b6ad81de41c09b` and initializes the submodules recursively. An existing sibling must already have this revision and all 14 pinned submodules. It installs no system software, changes no branches and publishes nothing.
 
 - `bash tools/check-mac.sh --preflight` checks the machine, setup and generated shaders.
-- The default runs `sh tools/check.sh base`, then a fresh named check of all 593 tests and 14 frames. It rejects missing tests, skipped GPU or movie checks, CPU differences, GPU fallback and changed source trees. It also compares four individual 1080p 2D frames and 14 sequence frames against CPU output. Each sequence uses one worker so that a previous frame can affect the next one.
+- The default runs `sh tools/check.sh base`, then a fresh named check of all tests and 14 frames. It rejects missing tests, skipped GPU or movie checks, CPU differences, GPU fallback and changed source trees. It also compares four individual 1080p 2D frames and 14 sequence frames against CPU output. Each sequence uses one worker so that a previous frame can affect the next one.
 - After those checks, it measures the three films below at 1, 2, 4, 6 and 10 workers. Each run keeps its report, comparison frames, logs, 15 silent benchmark clips and timings in a new `Velashot-check-*` directory on the Desktop. Detailed build logs stay under `.build/check`.
 - `--check-only` leaves out the timings. After a successful full check, use `python3 -B tools/bench2d.py --out "$HOME/Desktop" --repeat 3` for repeated measurements. The tool takes the median time per film and suggests the fewest workers within 2% of the fastest rate. It does not change the default.
 
@@ -83,8 +81,5 @@ On an M4 Pro, `5c066cf` passed all 593 tests, 12 exact CPU frames, two ray frame
 
 - Steam under a sky is about 5% too dark in our test, as probably in Bloodshot. A finer grid repairs most of it but differs from Bloodshot.
 - Should the calmer water, `liquid.calm`, be on by default?
-- The browser pages of `performance` need three npm packages: three, esbuild and gltf-validator.
-- Velashot's own code has no LICENSE file yet. The README says MIT.
-- Sand, snow and mud on the GPU: finish and add them, or not?
 
 Never tried for real: listening to the sound, the preview with a mouse, two Macs that render together, Blender with a window, and Bloodshot itself beside it.

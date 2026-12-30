@@ -291,7 +291,7 @@ class Parser:
 
 # Words of the path state that hold 64-bit random keys, and where the upper half goes.
 # Each goes behind the words that the package counts, which grow by one.
-WIDE_SLOTS = {('tracepath', 'key'): 'size', ('tracevolume', 'key'): 'walkSize'}
+WIDE_SLOTS = {('traceplan', 'seed'): 'size', ('tracepath', 'key'): 'size', ('tracevolume', 'key'): 'walkSize'}
 GROWS = {('tracepath', 'size'): 1, ('tracevolume', 'walkSize'): 1}
 # How far the corners behind a surface point reach. A ray that leaves the point
 # starts that much further out, because a float is as coarse as its corners are far.
@@ -476,6 +476,7 @@ class Translator:
 
     def widths(self):
         self.wides = {(k, '=') for k in (('num', 'hash'), ('num', 'hash2'), ('num', 'mix64'))}
+        self.wides |= {(('tracepick', fn), 'seed') for fn in ('lamp', 'sky', 'paths')}
         self.wides |= {(('trace', 'draw'), 'key'), (('num', 'unit'), 'bits')}
         while True:
             before = len(self.wides)
@@ -801,6 +802,14 @@ class Translator:
         self.reach(roots)
         self.widths()
         self.far = self.apart()
+        # Auxiliary kernels have their own call sites. Counting them in the
+        # path kernel changes its inlining, rounding and sometimes the ray
+        # that wins a nearly tied intersection on fine hair.
+        if CUT in roots:
+            all_functions = self.order
+            self.reach([CUT])
+            self.far = (self.far - set(self.order)) | self.apart()
+            self.order = all_functions
         fns = [self.function(k) for k in self.order]
         structs, seen = [], set()
 

@@ -43,11 +43,13 @@ class Loop:
     drop     local numbers that the kernel has no use for: nothing sets them
     own      temps that every thread has for itself, as 'name=words'
     inside   replacements in functions that the loop calls: {'module.function': [...]}
+    stop     end the loop body before it first sets this local. A later kernel does the rest
+    whole    sizes for a full grid when the CPU only visits a smaller box in it
     layer    for a function that fills one layer: its arguments with the number of the
              layer and with the first word. The kernel then does many layers at once and
              takes their first number, the threads and words of each, and the first word
     """
-    def __init__(self, source, loop=0, deep=1, temps='', given=None, reduce=None, pushes=None, change=(), more='', drop='', own='', inside=None, layer=''):
+    def __init__(self, source, loop=0, deep=1, temps='', given=None, reduce=None, pushes=None, change=(), more='', drop='', own='', inside=None, layer='', stop='', whole=''):
         self.module, self.function = source.split('.')
         self.loop, self.deep, self.temps = loop, deep, [n.split('=')[0] for n in temps.split()]
         self.real = {n.split('=')[0] for n in temps.split() if n.endswith('=real')}
@@ -57,6 +59,9 @@ class Loop:
         self.temps += self.own
         self.inside = inside or {}
         self.layer = layer.split()
+        self.stop, self.whole = stop, whole.split()
+        if self.whole and len(self.whole) != deep:
+            raise SystemExit(f'{source}: expected {deep} dimensions of the grid')
 
 
 def name(n):
@@ -244,6 +249,8 @@ class Solve(Translator):
             if after:
                 raise SystemExit(f'{where}: line {after[0][-1]}: a statement behind the inner loop')
             _, n, low, high, body, _ = body[last]
+            if spec.whole:
+                low, high = whole(0), name(spec.whole[d])
             ranges.append((n, low, high))
         fixed = {n for n, _, _ in ranges} | {s[1][1] for s in between if s[0] == 'set' and s[1][0] == 'name'}
         for n, low, high in ranges:
@@ -279,15 +286,24 @@ class Solve(Translator):
         known = {s[1][1] for s in before if s[0] == 'set' and s[1][0] == 'name'}
         while inner and inner[-1][0] == 'set' and inner[-1][1][0] == 'name' and inner[-1][1][1] in known and inner[-1][1][1] not in spec.reduce:
             n, v = inner[-1][1][1], inner[-1][2]
-            if v[:2] != ('bin', '+') or v[2][:2] != ('name', n) or v[3][0] != 'num' or not v[3][1].isdigit():
+            if v[:2] != ('bin', '+') or v[2][:2] != ('name', n):
+                break
+            stride = v[3]
+            if not (stride[0] == 'num' and stride[1].isdigit() or
+                    stride[0] == 'name' and stride[1] in self.module(spec.module)['consts']):
                 break
             if any(low[:2] != ('num', '0') for _, low, _ in ranges):
                 raise SystemExit(f'{where}: {n} counts passes that do not start at 0')
             offset = name('index_')
-            if v[3][1] != '1':
-                offset = ('bin', '*', offset, v[3], 0)
+            if stride[1] != '1':
+                offset = ('bin', '*', offset, stride, 0)
             head.append(('set', name(n), ('bin', '+', name(n), offset, 0), 0))
             inner.pop()
+        if spec.stop:
+            at = next((i for i, s in enumerate(inner) if s[0] == 'set' and s[1][:2] == ('name', spec.stop)), None)
+            if at is None:
+                raise SystemExit(f'{where}: the loop does not set {spec.stop}')
+            inner = inner[:at]
         if any(s[0] == 'return' for s in statements(inner)):
             raise SystemExit(f'{where}: the loop returns from the function')
         # Everything else that the body changes outside itself must be known here.
@@ -394,7 +410,7 @@ def wrapper(kernel, call, listed, order, extra, own={}, layer=()):
     names = [arg.split('=')[0] for arg in signature.split()]
     if len(names) > 32 or any(len(n) >= 24 for n in names) or len(set(names)) != len(names):
         raise SystemExit(f'{kernel}: arguments do not fit gpu_solve.m: {signature}')
-    out = [f'// kernel {kernel}: {signature}']
+    out = [f'// kernel {kernel}: {signature}'.rstrip()]
     top = binds + ['constant uint *words_ [[buffer(29)]]', 'device uint *held_ [[buffer(30)]]', 'uint index_ [[thread_position_in_grid]]', 'uint total_ [[threads_per_grid]]']
     out.append(f'kernel void {kernel}({", ".join(top)}) {{')
     out.append('    if (words_[63] && held_[words_[63] - 1u]) return;')

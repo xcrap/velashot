@@ -19,6 +19,15 @@ static const char surface_source[] = {
 static const char burst_source[] = {
 #embed "shaders/solve_burst.metal"
     , 0};
+static const char mpm_source[] = {
+#embed "shaders/solve_mpm.metal"
+    , 0};
+static const char sand_source[] = {
+#embed "shaders/solve_sand.metal"
+    , 0};
+static const char text_source[] = {
+#embed "shaders/solve_text.metal"
+    , 0};
 static const char fire_source[] = {
 #embed "shaders/solve_fire.metal"
     , 0};
@@ -48,6 +57,9 @@ static const char *source_of(const char *library) {
     if (!strcmp(library, "liquid")) return liquid_source;
     if (!strcmp(library, "surface")) return surface_source;
     if (!strcmp(library, "burst")) return burst_source;
+    if (!strcmp(library, "mpm")) return mpm_source;
+    if (!strcmp(library, "sand")) return sand_source;
+    if (!strcmp(library, "text")) return text_source;
     if (!strcmp(library, "fire")) return fire_source;
     if (!strcmp(library, "steam")) return steam_source;
     if (!strcmp(library, "sprite")) return sprite_source;
@@ -180,6 +192,18 @@ uint64_t vx_ext_hostSolveOff(uint64_t leave) {
 // may be negative, 3 words that keep all their 64 bits and take two words in the buffer.
 enum { LONG = 3 };
 static bool inside(uint64_t from, uint64_t count, uint64_t size) { return from <= size && count <= size - from; }
+
+// Packed OpenType tables. A shader checks the byte offset against len before
+// reading any of the four bytes in a word.
+vx_result vx_ext_hostSolveLoadBytes(uint64_t slot, const uint8_t *bytes, uint64_t len) {
+    @autoreleasepool {
+        NSString *why = nil;
+        if (slot >= SLOTS || !buffers[slot] || len > buffers[slot].length) return mac_fail(@"bytes do not fit buffer %llu", slot);
+        if (!mac_until(serials[slot], &why)) return mac_fail(@"%@", why);
+        if (len) memcpy(buffers[slot].contents, bytes, len);
+        return mac_ok();
+    }
+}
 
 vx_result vx_ext_hostSolveLoad(uint64_t slot, const uint64_t *words, uint64_t len, const uint64_t *ranges, uint64_t rangesLen) {
     @autoreleasepool {
