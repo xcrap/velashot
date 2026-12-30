@@ -75,6 +75,17 @@ for name, (codec, pixels, fps, sound) in want.items():
         power = sum(v * v for v in left) / len(left)
         assert abs(power - 0.03125) < 0.002, (name, power)
 
+# A large, straight-alpha ProRes frame with and without row padding.
+for w in (1024, 1026):
+    path = os.path.join(stage, 'rows-%d.mov' % w)
+    alpha = subprocess.check_output(['ffmpeg', '-v', 'error', '-i', path,
+                                     '-vf', 'alphaextract', '-f', 'rawvideo', '-pix_fmt', 'gray', '-'])
+    assert len(alpha) == 514 * w
+    for y in range(514):
+        for x, extra in ((0, 0), (w - 1, 127)):
+            expected = (71 * y + extra) % 256
+            assert abs(alpha[y * w + x] - expected) <= 1, (w, x, y, alpha[y * w + x], expected)
+
 # Exact rates: picture k starts at k * 1001 / num seconds, without any rounding, and the
 # sound is as long as the picture.
 from fractions import Fraction

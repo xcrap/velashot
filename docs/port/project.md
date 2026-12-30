@@ -146,6 +146,12 @@ Frames of 1920 x 1080 on a Mac with 14 cores that was busy with other builds (lo
 - FFmpeg sound seeks now anchor non-48 kHz media at the clip in-point on a common sample and microsecond boundary. A fade affects the seek of its own clip.
 - QuickTime PNG samples use ImageIO and retain straight alpha at 8 or 16 bits. The reader checks dimensions, complete image data and critical chunk CRCs before decoding.
 
+## Clip gain automation from Bloodshot ebdbfdc
+
+`projectmediagain` samples [clip volume curves](../guide/editing.md#automate-clip-volume) at the project's 48 kHz sample positions. Continuous cuts share the same source decode and tempo filter. Each clip keeps its own key origin. The native mix evaluates the curve directly. FFmpeg renders, EXR sound, muxing and loudness use mono float32 envelopes in private staging folders. The mixer streams them in blocks of at most 64 KiB and limits each mix to 64 varying spans and 57,600,000 temporary envelope bytes.
+
+`./velashot test projectmediagain` checks both render paths, gain limits, easing, fractional rates, split clips, ducking and loudness edits.
+
 ## Differences
 
 ### Pictures

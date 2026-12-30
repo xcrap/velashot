@@ -10,6 +10,9 @@ typedef uint32_t wide_uint;
 #endif
 
 #define WIDE_NONE 0xFFFFFFFFu
+// Independent motion flags shared by the instance builder and Metal traversal.
+#define WIDE_TRANSFORMS 1
+#define WIDE_PRIMITIVES 2
 // Words that a pixel keeps between batches of samples: the sums of
 // tracewide.pixel, then what else its loop carries.
 #define WIDE_SUMS 80

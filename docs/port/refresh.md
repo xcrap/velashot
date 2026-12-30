@@ -81,6 +81,16 @@ The [next 105 commits](https://github.com/anomalyco/bloodshot/compare/477f3878b3
 
 [Metal archive reuse](gpu2d.md#metal-pipeline-cache) includes the ray tracer, linked intersection functions and the sprite renderer. Packed occlusion, roughness and metallic maps share a lookup when they use the same texture coordinates. Transform diagnostics include axis lengths. Upstream adaptive tile tuning, individual CPU micro-optimizations and non-Mac backend changes are outside these checks.
 
+## Changes reviewed through ebdbfdc
+
+The [next eight commits](https://github.com/anomalyco/bloodshot/compare/900e9fd7244f0d965a88a1beb9499527f0ea7fc8...ebdbfdc2f299eb8f132ee9fafb476daedea45df1) include three changes relevant to the Mac renderer and editor.
+
+- [Clip volume](../guide/editing.md) accepts signed, clip-local gain keys. Both renderers evaluate gain in dB at 48 kHz, after retiming and before fades. Use `project audio-keys` to duck a bed under speech. The command `./velashot project schema --section audio_gain` lists the limits.
+- [Metal motion](gpuwide.md#motion-during-the-shutter) separates fixed placements from moving geometry. Instances that reuse the same mesh can share its acceleration structure.
+- [Map and volume preparation](gpuwide.md#map-uploads-and-volume-bounds) and [frame conversion](native.md) take advantage of shared memory and parallel work on Apple Silicon.
+
+The two Linux fixes concern the libavcodec packet skip during seeks and the CPU denoiser's fused multiply-add rounding. Neither implementation is in this port. The other changes affect Vulkan, Linux CPU traversal and file organization. This is a manual review through the commit above.
+
 ## Known differences
 
 Paired renders are close in mean error but have visible local differences. In Copper Relay the largest channel differences occur on the two labels. The historical CPU pictures remain the regression reference. The comparisons do not establish equivalence for all films or solvers.

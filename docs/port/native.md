@@ -117,6 +117,15 @@ Not ported anywhere, so far as the code shows:
 | mac/pathtrace_ser_mac.m, the strips | sort rays and cut frames for the GPU. No picture depends on them |
 | mac/pathtrace_chart_mac.m | an instrument for upstream's own tests |
 
+### CPU frames and still pictures
+
+The [Mac frame and image changes in Bloodshot](https://github.com/anomalyco/bloodshot/pull/1016) apply to two different inputs here.
+
+- [Frame conversion](../../native/frame.c) reads the linear canvas once and writes RGB48, NV12, P010, AYUV16, BGRA8 or RGBA16 directly. That removes a 12-byte-per-pixel temporary, about 23.7 MiB at 1080p or 94.9 MiB at 4K. Large frames use 32-row bands. Forked workers stay single-threaded. A pair of rows shares the previous chroma samples, and the dither follows the original picture coordinates. [AVFoundation](../../native/mac/writer.m) copies large planes in parallel, respecting any padding between rows.
+- [Still pictures](../../native/mac/picture.m) with compatible 8-bit RGB or gray samples go straight from ImageIO bytes to texture words, including straight alpha. A lookup preserves the exact value of each byte divided by 255. Color conversions, rotated photos, higher depths and other layouts retain the vImage path.
+
+Run `./velashot test casesencode encode picture` to check the six layouts against saved byte digests, including in a fork, decode large ProRes alpha frames, and check the texture channels.
+
 ## Command line
 
 | Flags | Meaning |

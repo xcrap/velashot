@@ -5,6 +5,7 @@ import projectdoc
 import projectdoccheck
 import projectdocnum
 import projectdocpath
+import projectmediagain
 import projectmediaout
 
 // ---- project/render/render_audio.blood ----
@@ -102,7 +103,7 @@ fn continuous(d: vector, a: u64, b: u64) -> bool {
     if !sameField(d, a, b, "track") { return false }
     if projectdoc.getText(d, a, "src") != projectdoc.getText(d, b, "src") { return false }
     if end(d, a) != projectdoc.getInt(d, b, "at", 0) || !heard(d, a) || !heard(d, b) { return false }
-    if !sameField(d, a, b, "audio_offset_samples") || !sameField(d, a, b, "gain_db") { return false }
+    if !sameField(d, a, b, "audio_offset_samples") { return false }
     if projectdoc.truthy(d, projectdoc.get(d, a, "fade_out")) || projectdoc.truthy(d, projectdoc.get(d, b, "fade_in")) { return false }
     p = projectdoccheck.speedOf(d, a, "clip")
     q = projectdoccheck.speedOf(d, b, "clip")
@@ -160,6 +161,18 @@ fn planned(mut d: vector, doc: u64, media: u64, audio: bool, mut out: vector) {
             one = projectdoc.with(mut d, order[i], "video", projectdoc.flag(false))
             one = projectdoc.with(mut d, one, "duration", long)
             one = projectdoc.with(mut d, one, "fade_out", fade)
+            // Keep a single source decode across gain edits and split clips.
+            // Each changing span retains its clip-local key origin.
+            parts = vector()
+            push(mut parts, order[i])
+            for k in i + 1..j {
+                a = order[k - 1]
+                b = order[k]
+                if projectdoc.isList(d, projectdoc.get(d, a, "gain_db")) || projectdoc.isList(d, projectdoc.get(d, b, "gain_db")) || !sameField(d, a, b, "gain_db") {
+                    push(mut parts, b)
+                }
+            }
+            if parts.len > 1 { one = projectdoc.with(mut d, one, "_gain_spans", projectdoc.listed(mut d, parts)) }
             push(mut out, one)
             for k in i..j {
                 mute = projectdoc.with(mut d, order[k], "audio", projectdoc.flag(false))
@@ -182,7 +195,49 @@ fn sampleOf(rate: linalg.Ratio, frame: linalg.Ratio) -> Result<i64> {
     return success(linalg.ratioRound(product(frame, unit)?))
 }
 
-fn sample(rate: linalg.Ratio, frame: i64) -> Result<i64> { return sampleOf(rate, whole(frame)) }
+fn sample(rate: linalg.Ratio, frame: i64) -> Result<i64> { return projectmediagain.sample(rate, frame) }
+
+// Count the inputs and enforce a single budget for the complete mix, before
+// any gain files are created. Constant windows never spend this allowance.
+fn envelopes(d: vector, list: vector, media: u64, rate: linalg.Ratio, start: i64, finish: i64) -> Result<u64> {
+    files = 0
+    used = 0
+    spans = vector()
+    keys = vector()
+    for clip in list {
+        if !heard(d, clip) || !sounds(d, media, clip) { continue }
+        if !projectdoc.isList(d, projectdoc.get(d, clip, "gain_db")) && !projectdoc.has(d, clip, "_gain_spans") { continue }
+        from = projectdoc.getInt(d, clip, "at", 0)
+        if from < start { from = start }
+        to = end(d, clip)
+        if to > finish { to = finish }
+        if from >= to { continue }
+        projectmediagain.prepare(d, clip, rate, from, to, mut spans, mut keys)?
+        for i in 0..spans.len / projectmediagain.SPAN {
+            b = i * projectmediagain.SPAN
+            if !projectmediagain.varying(spans, b) { continue }
+            if files >= projectmediagain.MAX_FILES {
+                return failure(projectdoc.broken("gain_db: at most 64 varying gain_db spans per mix window"))
+            }
+            n = spans[b + 1] - spans[b]
+            if n > projectmediagain.MAX_SAMPLES - used {
+                return failure(projectdoc.broken("gain_db: mix exceeds 300 envelope-seconds (57600000 bytes) per window"))
+            }
+            files = files + 1
+            used = used + n
+        }
+    }
+    return success(files)
+}
+
+fn gainInputs(paths: stringVector, single: bool, mut out: stringVector) {
+    for path in paths {
+        words(mut out, "-f f32le -ar 48000 -ac 1 -protocol_whitelist file")
+        if single { words(mut out, "-threads 1") }
+        push(mut out, "-i")
+        push(mut out, path)
+    }
+}
 
 // Where ffmpeg starts to read, in microseconds: a tenth of a second early.
 fn seek(source: linalg.Ratio) -> Result<i64> {
@@ -281,10 +336,9 @@ fn fade(rate: linalg.Ratio, left: i64, right: i64, out: bool) -> Result<Fade> {
 }
 
 // Gain, fades and the delay that puts a clip on the timeline of a mix from frame `start` on.
-fn controls(d: vector, clip: u64, rate: linalg.Ratio, start: i64, first: i64, mut filters: stringVector) -> Result<bool> {
+fn controls(d: vector, clip: u64, rate: linalg.Ratio, start: i64, first: i64, gain: string, mut filters: stringVector) -> Result<bool> {
     late = sample(rate, first)? - sample(rate, start)?
-    gain = projectdoc.getNumber(d, clip, "gain_db", 0.0)
-    if gain != 0.0 { push(mut filters, "volume=" + projectdocnum.write(gain) + "dB") }
+    if gain != "" { push(mut filters, gain) }
     into = projectdoc.getInt(d, clip, "fade_in", 0)
     away = projectdoc.getInt(d, clip, "fade_out", 0)
     if into != 0 || away != 0 {
@@ -335,8 +389,15 @@ fn piece(d: vector, clip: u64, rate: linalg.Ratio, speed: linalg.Ratio, first: i
     return success(Piece(0, begins, sampleOf(rate, to)?, skip, length))
 }
 
-// Every filter for the sound of one clip, joined with commas.
+// Inspect a chain without creating any temporary files.
 fn chain(d: vector, clip: u64, rate: linalg.Ratio, speed: linalg.Ratio, start: i64, first: i64, finish: i64, from: i64, origin: linalg.Ratio) -> Result {
+    paths = stringVector()
+    gain = projectmediagain.filter(d, clip, rate, first, finish, "", 0, mut paths)?
+    return chainWithGain(d, clip, rate, speed, start, first, finish, from, origin, gain)
+}
+
+// Every filter for the sound of one clip, joined with commas.
+fn chainWithGain(d: vector, clip: u64, rate: linalg.Ratio, speed: linalg.Ratio, start: i64, first: i64, finish: i64, from: i64, origin: linalg.Ratio, gain: string) -> Result {
     p = piece(d, clip, rate, speed, first, finish, origin)?
     filters = stringVector()
     if projectdoccheck.isOne(speed) {
@@ -356,7 +417,7 @@ fn chain(d: vector, clip: u64, rate: linalg.Ratio, speed: linalg.Ratio, start: i
     if !projectdoccheck.isOne(speed) { tempo(speed, p.last - p.first, mut filters)? }
     push(mut filters, "atrim=start_sample=" + text(p.skip) + ":end_sample=" + text(p.skip + p.length))
     if p.skip != 0 { push(mut filters, "asetpts=PTS-STARTPTS") }
-    controls(d, clip, rate, start, first, mut filters)?
+    controls(d, clip, rate, start, first, gain, mut filters)?
     return success(joined(filters, ","))
 }
 

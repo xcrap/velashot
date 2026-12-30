@@ -1,0 +1,255 @@
+import exr
+import host
+import linalg
+import mediafolder
+import num
+import projectdoc
+import projectdocfx
+import projectdocnum
+import projectdocpath
+import projectdocpose
+
+// Gain is in dB on the project clock. Both the native mixer and FFmpeg use
+// these same curves after retiming and before clip fades. Round the absolute
+// key and window positions to samples separately, even at fractional rates.
+//
+// A span holds the first and exclusive last sample, a constant dB value, the
+// beginning and end of its key data (equal for constant gain), and frames
+// per sample. Each key holds its absolute sample, frame, whether the sample
+// fits i64, the dB value, easing and four single-precision handles.
+const SPAN = 6
+const KEY = 9
+const HOLD = 0
+const LINEAR = 1
+const SMOOTH = 2
+const BEZIER = 3
+const MAX_FILES = 64
+const MAX_SAMPLES = 14400000
+
+fn sample(rate: linalg.Ratio, frame: i64) -> Result<i64> {
+    unit = linalg.ratioQuotient(linalg.Ratio(48000, 1), rate)
+    if unit.ok {
+        at = linalg.ratioProduct(linalg.Ratio(frame, 1), unit.value)
+        if at.ok { return success(linalg.ratioRound(at.value)) }
+    }
+    return failure(projectdoc.broken("rational overflow"))
+}
+
+fn read(d: vector, list: u64, origin: i64, rate: linalg.Ratio, mut keys: vector) {
+    for i in 0..projectdoc.count(d, list) {
+        key = projectdoc.item(d, list, i)
+        frame = origin + projectdoc.getInt(d, key, "at", 0)
+        at = sample(rate, frame)
+        if at.ok { push(mut keys, u64(at.value)) } else { push(mut keys, 0) }
+        push(mut keys, u64(frame))
+        if at.ok { push(mut keys, 1) } else { push(mut keys, 0) }
+        push(mut keys, floatBits(projectdoc.getNumber(d, key, "value", 0.0)))
+        mode = LINEAR
+        ease = projectdoc.get(d, key, "ease")
+        if projectdoc.is(d, ease, "hold") { mode = HOLD }
+        if projectdoc.is(d, ease, "smooth") { mode = SMOOTH }
+        if projectdoc.is(d, ease, "bezier") { mode = BEZIER }
+        push(mut keys, mode)
+        points = projectdoc.get(d, key, "bezier")
+        for j in 0..4 {
+            h = 0.0
+            if mode == BEZIER { h = projectdocfx.single(projectdoc.number(d, projectdoc.item(d, points, j), 0.0)) }
+            push(mut keys, floatBits(h))
+        }
+    }
+}
+
+// A legal handle far outside the clip can overflow a rational sample
+// position. Compare on the frame clock in that case.
+fn reached(keys: vector, a: u64, s: i64, step: f64) -> bool {
+    if keys[a + 2] != 0 { return i64(keys[a]) <= s }
+    return f64(i64(keys[a + 1])) <= f64(s) * step
+}
+
+fn segment(keys: vector, a: u64, s: i64, step: f64) -> f64 {
+    v = fromBits(keys[a + 3])
+    b = a + KEY
+    w = fromBits(keys[b + 3])
+    mode = keys[a + 4]
+    if mode == HOLD || v == w { return v }
+    u = 0.0
+    if keys[a + 2] != 0 && keys[b + 2] != 0 {
+        // Unsigned subtraction keeps close keys exact beyond 2^53 and also
+        // represents spans from a negative to a positive sample wider than i64.
+        if s <= i64(keys[a]) { return v }
+        if s >= i64(keys[b]) { return w }
+        u = f64(u64(s) - keys[a]) / f64(keys[b] - keys[a])
+    } else {
+        frame = i64(keys[a + 1])
+        u = num.clamp01((f64(s) * step - f64(frame)) / f64(i64(keys[b + 1]) - frame))
+    }
+    if mode == SMOOTH { u = u * u * (3.0 - 2.0 * u) }
+    if mode == BEZIER && u > 0.0 && u < 1.0 {
+        t = projectdocpose.cubicTime(u, fromBits(keys[a + 5]), fromBits(keys[a + 7]))
+        c = 3.0 * fromBits(keys[a + 6])
+        k = 3.0 * (fromBits(keys[a + 8]) - fromBits(keys[a + 6])) - c
+        u = num.clamp01((((1.0 - c - k) * t + k) * t + c) * t)
+    }
+    return v + u * (w - v)
+}
+
+fn varying(spans: vector, b: u64) -> bool { return spans[b + 3] < spans[b + 4] }
+
+// A mixer visits samples in increasing order. Walk each key once rather
+// than searching its curve again for every 48 kHz sample.
+struct Reading {
+    key: u64
+    db: f64
+}
+
+fn readAt(spans: vector, b: u64, keys: vector, cursor: u64, s: i64) -> Reading {
+    last = spans[b + 4]
+    step = fromBits(spans[b + 5])
+    lo = cursor
+    while lo + KEY < last && reached(keys, lo + KEY, s, step) { lo = lo + KEY }
+    if lo + KEY == last || !reached(keys, lo, s, step) { return Reading(lo, fromBits(keys[lo + 3])) }
+    return Reading(lo, segment(keys, lo, s, step))
+}
+
+fn linear(value: f64) -> f64 {
+    if value == 0.0 { return 1.0 }
+    return num.pow(10.0, value / 20.0)
+}
+
+// Whether any sample in this window hears a different gain. Holds changing
+// exactly on the exclusive end never need an envelope.
+fn changes(keys: vector, first: u64, lo: i64, hi: i64, step: f64) -> bool {
+    a = first
+    while a + KEY < keys.len {
+        b = a + KEY
+        if !reached(keys, a, hi - 1, step) { break }
+        if !reached(keys, b, lo, step) && fromBits(keys[a + 3]) != fromBits(keys[b + 3]) {
+            if keys[a + 4] != HOLD || reached(keys, b, hi - 1, step) { return true }
+        }
+        a = b
+    }
+    return false
+}
+
+fn add(d: vector, clip: u64, rate: linalg.Ratio, begin: i64, finish: i64, mut spans: vector, mut keys: vector) -> Result<bool> {
+    lo = sample(rate, begin)?
+    hi = sample(rate, finish)?
+    if hi <= lo { return success(false) }
+    value = projectdoc.get(d, clip, "gain_db")
+    step = linalg.ratioValue(rate) / 48000.0
+    first = keys.len
+    gain = projectdoc.number(d, value, 0.0)
+    if projectdoc.isList(d, value) {
+        read(d, value, projectdoc.getInt(d, clip, "at", 0), rate, mut keys)
+        if keys.len > first && !changes(keys, first, lo, hi, step) {
+            a = first
+            while a + KEY < keys.len && reached(keys, a + KEY, lo, step) { a = a + KEY }
+            gain = fromBits(keys[a + 3])
+            first = keys.len
+        }
+    }
+    push(mut spans, u64(lo))
+    push(mut spans, u64(hi))
+    push(mut spans, floatBits(gain))
+    push(mut spans, first)
+    push(mut spans, keys.len)
+    push(mut spans, floatBits(step))
+    return success(true)
+}
+
+// A joined stretch is retimed just once. The original clips retain the local
+// origin of each curve, even when the requested range begins inside a clip.
+fn prepare(d: vector, clip: u64, rate: linalg.Ratio, begin: i64, finish: i64, mut spans: vector, mut keys: vector) -> Result<bool> {
+    clear(mut spans)
+    clear(mut keys)
+    rows = projectdoc.get(d, clip, "_gain_spans")
+    if rows == projectdoc.NONE { return add(d, clip, rate, begin, finish, mut spans, mut keys) }
+    n = projectdoc.count(d, rows)
+    for i in 0..n {
+        part = projectdoc.item(d, rows, i)
+        lo = projectdoc.getInt(d, part, "at", 0)
+        if lo < begin { lo = begin }
+        hi = finish
+        if i + 1 < n {
+            next = projectdoc.getInt(d, projectdoc.item(d, rows, i + 1), "at", 0)
+            if next < hi { hi = next }
+        }
+        if hi > lo { add(d, part, rate, lo, hi, mut spans, mut keys)? }
+    }
+    return success(spans.len > 0)
+}
+
+// Mono float32, in bounded blocks. hostAppend writes pairs of little-endian
+// floats on Apple Silicon. Put an odd first sample in the initial file.
+fn write(folder: string, name: string, spans: vector, b: u64, keys: vector) -> Result<bool> {
+    pos = spans[b]
+    stop = spans[b + 1]
+    cursor = spans[b + 3]
+    head = heap(((stop - pos) % 2) * 4)
+    if head.len > 0 {
+        first = readAt(spans, b, keys, cursor, i64(pos))
+        cursor = first.key
+        value = exr.single(linear(first.db))
+        for j in 0..4 { head[j] = (value >> (8 * j)) & 255 }
+        pos = pos + 1
+    }
+    way = mediafolder.open(folder)
+    if !way.ok { return failure(projectdoc.broken("cannot open gain envelope folder")) }
+    made = mediafolder.write(way.value, name, head)
+    mediafolder.close(way.value)
+    if !made.ok { return failure(projectdoc.broken("cannot create gain envelope: " + made.error)) }
+    path = projectdocpath.joined(folder, name)
+    while pos < stop {
+        n = (stop - pos) / 2
+        if n > 8192 { n = 8192 }
+        words = array(n)
+        for i in 0..n {
+            a = readAt(spans, b, keys, cursor, i64(pos))
+            z = readAt(spans, b, keys, a.key, i64(pos + 1))
+            cursor = z.key
+            words[i] = exr.single(linear(a.db)) | (exr.single(linear(z.db)) << 32)
+            pos = pos + 2
+        }
+        if host.hostAppend(path, words) == 0 { return failure(projectdoc.broken("cannot write gain envelope: " + path)) }
+    }
+    return success(true)
+}
+
+fn fragment(folder: string, spans: vector, b: u64, keys: vector, input: u64, mut paths: stringVector) -> Result {
+    if !varying(spans, b) {
+        gain = fromBits(spans[b + 2])
+        if gain == 0.0 { return success("") }
+        return success("volume=" + projectdocnum.write(gain) + "dB")
+    }
+    index = text(input + 1 + paths.len)
+    name = "gain-" + index + ".f32"
+    // A graph built for inspection only needs the names.
+    if folder != "" { write(folder, name, spans, b, keys)? }
+    push(mut paths, projectdocpath.joined(folder, name))
+    return success("anull[ga" + index + "];[" + index + ":a:0]pan=stereo|c0=c0|c1=c0,aformat=sample_fmts=fltp:channel_layouts=stereo[ge" + index + "];[ga" + index + "][ge" + index + "]amultiply,asettb=1/48000,asetpts=N")
+}
+
+fn filter(d: vector, clip: u64, rate: linalg.Ratio, begin: i64, finish: i64, folder: string, input: u64, mut paths: stringVector) -> Result {
+    spans = vector()
+    keys = vector()
+    prepare(d, clip, rate, begin, finish, mut spans, mut keys)?
+    if spans.len == 0 { return success("") }
+    if spans.len == SPAN { return fragment(folder, spans, 0, keys, input, mut paths) }
+    n = spans.len / SPAN
+    graph = byteVector()
+    push(mut graph, "asplit=" + text(n))
+    tag = text(input) + "_"
+    for i in 0..n { push(mut graph, "[rg" + tag + text(i) + "]") }
+    for i in 0..n {
+        b = i * SPAN
+        gain = fragment(folder, spans, b, keys, input, mut paths)?
+        id = tag + text(i)
+        push(mut graph, ";[rg" + id + "]atrim=start_sample=" + text(spans[b] - spans[0]) + ":end_sample=" + text(spans[b + 1] - spans[0]) + ",asetpts=PTS-STARTPTS")
+        if gain != "" { push(mut graph, "," + gain) }
+        push(mut graph, "[rs" + id + "]")
+    }
+    push(mut graph, ";")
+    for i in 0..n { push(mut graph, "[rs" + tag + text(i) + "]") }
+    push(mut graph, "concat=n=" + text(n) + ":v=0:a=1,asettb=1/48000,asetpts=N")
+    return success(projectdoc.asString(graph))
+}

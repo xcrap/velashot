@@ -94,12 +94,12 @@ static bool open_still(const uint8_t *bytes, uint64_t len, uint64_t use, Still *
     return true;
 }
 
-static CGImageRef decode_still(const Still *s, NSString **why) {
+static CGImageRef decode_still(const Still *s, NSData *__strong *pixels, NSString **why) {
     NSDictionary *options = @{(NSString *)kCGImageSourceShouldCacheImmediately: @YES, (NSString *)kCGImageSourceShouldAllowFloat: @NO};
     CGImageRef image = CGImageSourceCreateImageAtIndex(s->source, s->index, (__bridge CFDictionaryRef)options);
     // Damaged pixels can still give an image, but one without data.
-    NSData *pixels = image ? CFBridgingRelease(CGDataProviderCopyData(CGImageGetDataProvider(image))) : nil;
-    if (image && pixels.length && CGImageGetWidth(image) == s->width && CGImageGetHeight(image) == s->height &&
+    *pixels = image ? CFBridgingRelease(CGDataProviderCopyData(CGImageGetDataProvider(image))) : nil;
+    if (image && (*pixels).length && CGImageGetWidth(image) == s->width && CGImageGetHeight(image) == s->height &&
         CGImageSourceGetStatusAtIndex(s->source, s->index) == kCGImageStatusComplete) return image;
     CGImageRelease(image);
     *why = @"the pixels of the picture are damaged";
@@ -138,6 +138,52 @@ vx_result vx_ext_hostPictureProbe(const uint8_t *data, uint64_t len, uint64_t us
     }
 }
 
+// Read unassociated bytes straight into the texture. A lookup returns precisely
+// the same double as round(component * 255) / 255, without a float image.
+// A gray file fills each color channel, and a missing alpha is always opaque.
+static bool copy_bytes(CGImageRef image, NSData *pixels, size_t w, size_t h, size_t channels, uint64_t *texture) {
+    CGColorSpaceModel model = CGColorSpaceGetModel(CGImageGetColorSpace(image));
+    const bool gray = model == kCGColorSpaceModelMonochrome;
+    if ((!gray && model != kCGColorSpaceModelRGB) || CGImageGetBitsPerComponent(image) != 8 || CGImageGetDecode(image)) return false;
+    CGImageAlphaInfo a = CGImageGetAlphaInfo(image);
+    if (a != kCGImageAlphaNone && a != kCGImageAlphaNoneSkipLast && a != kCGImageAlphaLast) return false;
+    CGBitmapInfo order = CGImageGetBitmapInfo(image) & kCGBitmapByteOrderMask;
+    if (order != kCGBitmapByteOrderDefault && order != kCGBitmapByteOrder32Big) return false;
+    size_t stride = CGImageGetBytesPerRow(image), step = (gray ? 1 : 3) + (a != kCGImageAlphaNone);
+    if (CGImageGetBitsPerPixel(image) != step * 8 || stride < w * step || stride > pixels.length / h) return false;
+
+    static uint64_t values[256];
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        for (size_t i = 0; i < 256; i++) values[i] = mac_bits((double)i / 255);
+    });
+    const bool alpha = a == kCGImageAlphaLast;
+    const size_t bands = w * h < 65536 ? 1 : (h + 31) / 32;
+    void (^copy)(size_t) = ^(size_t band) {
+        const uint8_t *base = pixels.bytes;
+        size_t end = (band + 1) * h / bands;
+        for (size_t y = band * h / bands; y < end; y++) {
+            const uint8_t *p = base + y * stride;
+            uint64_t *out = texture + y * w * channels;
+            if (channels == step && a != kCGImageAlphaNoneSkipLast) {
+                for (size_t i = 0; i < w * channels; i++) out[i] = values[p[i]];
+                continue;
+            }
+            for (size_t x = 0; x < w; x++, p += step, out += channels) {
+                out[0] = values[p[0]];
+                if (channels >= 3) {
+                    out[1] = gray ? out[0] : values[p[1]];
+                    out[2] = gray ? out[0] : values[p[2]];
+                }
+                if (channels == 2 || channels == 4) out[channels - 1] = alpha ? values[p[step - 1]] : values[255];
+            }
+        }
+    };
+    if (bands == 1) copy(0);
+    else dispatch_apply(bands, DISPATCH_APPLY_AUTO, copy);
+    return true;
+}
+
 // Fill a texture whose header has the size and the number of channels: 1 gray
 // or red, 2 with alpha, 3 rgb, 4 with alpha.
 vx_result vx_ext_hostPictureDecode(const uint8_t *data, uint64_t len, uint64_t use, uint64_t *texture, uint64_t n) {
@@ -147,7 +193,8 @@ vx_result vx_ext_hostPictureDecode(const uint8_t *data, uint64_t len, uint64_t u
         CGImageRef image = NULL;
         vImage_Buffer raw = {0};
         CGColorSpaceRef srgb = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
-        if (open_still(data, len, use, &s, &why)) image = decode_still(&s, &why);
+        NSData *pixels = nil;
+        if (open_still(data, len, use, &s, &why)) image = decode_still(&s, &pixels, &why);
         if (image) {
             const bool turned = s.orientation >= 5;
             const size_t w = turned ? s.height : s.width, h = turned ? s.width : s.height;
@@ -160,16 +207,18 @@ vx_result vx_ext_hostPictureDecode(const uint8_t *data, uint64_t len, uint64_t u
             CFStringRef name = space ? CGColorSpaceGetName(space) : NULL;
             const bool keep = use != PHOTO || s.plain || (name && CFEqual(name, kCGColorSpaceSRGB));
             if (!why && keep && !gray && model != kCGColorSpaceModelRGB) why = @"the picture is neither gray nor RGB";
+            const bool copied = !why && keep && s.orientation == 1 && copy_bytes(image, pixels, w, h, channels, texture + 8);
+            pixels = nil; // Release the provider copy before allocating a vImage buffer.
             const bool single = keep && gray;
             vImage_CGImageFormat to = {
                 .bitsPerComponent = 32, .bitsPerPixel = single ? 64 : 128, .colorSpace = keep ? space : srgb,
                 .bitmapInfo = (CGBitmapInfo)kCGImageAlphaLast | kCGBitmapByteOrder32Host | kCGBitmapFloatComponents,
             };
-            if (!why) {
+            if (!why && !copied) {
                 const vImage_Error e = vImageBuffer_InitWithCGImage(&raw, &to, NULL, image, kvImageNoFlags);
                 if (e != kvImageNoError) why = [NSString stringWithFormat:@"the picture could not be converted (vImage %ld)", (long)e];
             }
-            if (!why) {
+            if (!why && !copied) {
                 const size_t bits = CGImageGetBitsPerComponent(image), rw = s.width, rh = s.height, step = single ? 2 : 4;
                 // Without a conversion every number is a fraction of the file's depth.
                 const double top = keep && bits <= 16 ? (double)((1u << bits) - 1) : 0;
@@ -200,8 +249,8 @@ vx_result vx_ext_hostPictureDecode(const uint8_t *data, uint64_t len, uint64_t u
                         if (channels >= 3) out[1] = mac_bits(v[1]), out[2] = mac_bits(v[2]);
                         if (channels == 4) out[3] = mac_bits(v[3]);
                     }
-                texture[3] = use != DATA;
             }
+            if (!why) texture[3] = use != DATA;
         }
         free(raw.data);
         CGImageRelease(image);

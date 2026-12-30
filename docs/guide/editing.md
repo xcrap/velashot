@@ -1,6 +1,6 @@
 # Editing
 
-[Look inside a movie](#look-inside-a-movie) · [Make a cut](#make-a-cut) · [Look at the cut](#look-at-the-cut) · [Render and send it](#render-and-send-it) · [Work from a program](#work-from-a-program) · [More edits](#more-edits) · [Live pictures from Blender](#live-pictures-from-blender) · [Limits](#limits)
+[Look inside a movie](#look-inside-a-movie) · [Make a cut](#make-a-cut) · [Look at the cut](#look-at-the-cut) · [Automate clip volume](#automate-clip-volume) · [Render and send it](#render-and-send-it) · [Work from a program](#work-from-a-program) · [More edits](#more-edits) · [Live pictures from Blender](#live-pictures-from-blender) · [Limits](#limits)
 
 `./velashot project` edits movies, sound, titles and drawings on a timeline. A project is a JSON file. No command changes a source movie. All of this needs `ffmpeg` and `ffprobe`.
 
@@ -85,6 +85,33 @@ What to know about them:
 - `measure` gives the size of each title before anything is drawn, and how far it runs out of its box.
 - `scopes` measures brightness, color and clipping, also for a part of the frame with `--roi X Y W H`.
 - `diff` names the changed clips and the frames that need a new look.
+
+## Automate clip volume
+
+Set `gain_db` to a number between −120 and 36 or give it a list of keyframes. This edit lowers the sound by 12 dB from frame 18 to frame 30, holds it there through frame 60 and brings it back by frame 72. Frame zero is the first frame of the clip.
+
+```json
+[
+  {"op": "set", "id": "sound", "fields": {"gain_db": [
+    {"at": 18, "value": 0, "ease": "smooth"},
+    {"at": 30, "value": -12, "ease": "hold"},
+    {"at": 60, "value": -12, "ease": "smooth"},
+    {"at": 72, "value": 0}
+  ]}}
+]
+```
+
+The mixer interpolates in dB at 48,000 samples per second. It applies the curve after speed changes and before fades. Each key sets the easing toward the next one. Choose `linear` (the default), `hold`, `smooth` or `bezier` with four control values. Outside the keys the nearest value holds.
+
+To duck a sound under narration, measure the voice at the project frame rate. With both clips starting together at 60 fps, run
+
+```sh
+./velashot project audio-keys target/voice.wav --rate 60 --range 0 -18 --tag-range
+```
+
+Use the returned `keys` array as `gain_db` on the **background** clip. An active voice lowers the background by up to 18 dB. The first key's `audio_range` tag lets `scale_values` adjust the depth around the quiet level. `loudness --emit-ops` shifts every key by the same amount and keeps the tag.
+
+Each render or loudness window allows up to 64 varying gain curves and 300 seconds of varying audio in total, counting overlapping clips separately. Constant sections in a window need no envelope file. See `./velashot project schema --section audio_gain` for the details.
 
 ## Render and send it
 

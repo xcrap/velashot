@@ -10,6 +10,20 @@
 
 The shader `native/mac/shaders/wide.metal` is made by a program. `translate.py` reads the Vela source of `tracewide.pixel` and of every function that it calls, and writes the same code in Metal. So a feature of the CPU tracer cannot be missing on the GPU, and both follow the same random numbers. `wide_core.metal` holds what is written by hand: numbers and vectors, ray casts through Metal's structures, holes and balls, and the kernel.
 
+### Motion during the shutter
+
+The wide tracer selects vertex motion and instance motion independently. A deforming mesh with a fixed placement keeps its transform inline. Metal receives a separate transform buffer only if a visible instance has multiple transform keys. A drifting droplet uses the ray time inside its fixed bounding box. The ray queries, custom intersection functions and all auxiliary passes share the same motion flags.
+
+`./velashot test gpuwide` switches between all four combinations while a camera follows the sum of the vertex and placement travel. It checks that a red edge stays sharp against the blue background and that a moving droplet stays centered. `python3 -B native/mac/shaders/farcalls.py --wide` compiles the different motion modes with and without intersection functions.
+
+### Map uploads and volume bounds
+
+Maps and volumes store double-precision samples. A NEON scan checks for nonfinite values, and volumes also reject negative voxels. Large scans split into independent ranges, except in forked workers. The wide tracer packs four ordinary words at once directly into shared Metal memory. It still handles raw integer indices and clamped exponents separately. For banks of at least 2 MiB the renderer checks the map content independently of geometry. Unchanged maps can stay in the shared scene buffer across rebuilds with the same layout.
+
+In GPU mode grids of at least 262,144 voxels use [one SIMD group per 8 × 8 × 8 brick](../../native/mac/shaders/volume_bounds.metal). Each group includes the neighboring voxels that a trilinear sample can reach. The shader compares high and low words to preserve exact double maxima. Metal reads the existing scene pages until completion, without a second voxel array. Small volumes, CPU rendering and failed Metal mappings use the original CPU calculation.
+
+`./velashot test gpuvolume materialvolume` compares the bounds word for word, checks partial bricks and odd offsets, and checks packed uploads against the scalar converter. To time a warm 128³ grid, run `.build/test/gpuvolume/run "$PWD" time` after the tests.
+
 ### Metal path pacing
 
 Velashot tests alpha coverage during triangle intersection. A rejected hit continues traversal within that cast. The scheduler counts cutout objects and instances and divides a ray-segment budget by the bounce limit. At 1,024 cutouts this drops to 1 Mi segments on Apple GPU family 9 or later and 64 Ki on earlier devices. Measured GPU time still adjusts the sample count toward 160 ms per submission. Slow single-sample batches shrink subsequent tiles, and the cached scene retains the cap for matching sample and bounce counts.

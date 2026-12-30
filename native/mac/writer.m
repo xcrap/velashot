@@ -281,18 +281,37 @@ vx_count vx_ext_hostMovieOpen(const char *path, uint64_t width, uint64_t height,
 
 static VelashotMovie *movie(uint64_t handle) { return handle && handle <= SLOTS ? movies[handle - 1] : nil; }
 
+// Keep small transfers on the caller. For large planes, each band can copy
+// in one operation unless Core Video added padding between rows.
+static void copy_plane(uint8_t *base, size_t stride, const uint8_t *from, size_t row, size_t height) {
+    size_t bands = row * height < (4u << 20) ? 1 : (height + 63) / 64;
+    void (^copy)(size_t) = ^(size_t band) {
+        size_t first = band * height / bands, end = (band + 1) * height / bands;
+        if (stride == row) {
+            memcpy(base + first * row, from + first * row, (end - first) * row);
+        } else {
+            for (size_t y = first; y < end; y++) memcpy(base + y * stride, from + y * row, row);
+        }
+    };
+    if (bands == 1) copy(0);
+    else dispatch_apply(bands, DISPATCH_APPLY_AUTO, copy);
+}
+
 static bool copy_planes(CVPixelBufferRef to, const uint8_t *from, uint64_t size) {
-    if (CVPixelBufferLockBaseAddress(to, 0)) return false;
     size_t planes = CVPixelBufferIsPlanar(to) ? CVPixelBufferGetPlaneCount(to) : 1, h = CVPixelBufferGetHeight(to), used = 0;
+    if (!h || !planes || planes > 2 || CVPixelBufferLockBaseAddress(to, 0)) return false;
     // The rows of `from` have no padding: every plane of a layout has the same width in bytes.
     size_t rows = planes == 2 ? h + h / 2 : h, row = size / rows;
     for (size_t p = 0; p < planes; p++) {
         uint8_t *base = CVPixelBufferIsPlanar(to) ? CVPixelBufferGetBaseAddressOfPlane(to, p) : CVPixelBufferGetBaseAddress(to);
         size_t stride = CVPixelBufferIsPlanar(to) ? CVPixelBufferGetBytesPerRowOfPlane(to, p) : CVPixelBufferGetBytesPerRow(to);
-        for (size_t y = 0; y < (p ? h / 2 : h); y++, used += row) memcpy(base + y * stride, from + used, row);
+        if (!base || stride < row) break;
+        size_t height = p ? h / 2 : h;
+        copy_plane(base, stride, from + used, row, height);
+        used += row * height;
     }
     CVPixelBufferUnlockBaseAddress(to, 0);
-    return true;
+    return used == size;
 }
 
 extern uint64_t vx_ext_hostFrameSize(uint64_t width, uint64_t height, uint64_t layout);

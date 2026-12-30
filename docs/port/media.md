@@ -12,6 +12,7 @@ Paths are below `src/project/`.
 | media/pictures.blood | done | `projectmediapictures`. The decoding is `projectmediareel` |
 | media/conform.blood, conform_media, conform_plan | done | `projectmediaconform` |
 | media/audio_keys.blood | done | `projectmediakeys` |
+| media/gain_envelope.blood | done | `projectmediagain` and the [clip volume guide](../guide/editing.md#automate-clip-volume) |
 | media/loudness.blood | done | `projectmedialoudness` |
 | media/loudness_dec.blood | done | `projectmediadecimal` |
 | media/take.blood, take_parts, take_compose | done | `platetake` |

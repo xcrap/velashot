@@ -132,9 +132,10 @@ def libraries(wide_too):
     if not wide_too:
         return
     abi, wide = open(f'{HERE}/../wide_abi.h').read(), open(f'{HERE}/wide.metal').read()
-    for moves in (0, 1):
+    # The transform and primitive bits in wide_abi.h vary independently.
+    for moves in range(4):
         for tests in (0, 1):
-            for mode in range(2, 9):
+            for mode in range(2, 10):
                 name = f'wide_aux_{mode}_{moves}{tests}'
                 yield name, f'#define WIDE_PASS {mode}\n#define WIDE_NAME {name}\n#define WIDE_MOVES {moves}\n#define WIDE_TESTS {tests}\n{abi}\n{wide}'
             # gpu_wide.m says which words of a scene are always 0. Here no group is, or one, or all.

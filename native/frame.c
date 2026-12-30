@@ -2,10 +2,12 @@
 // The transfer, matrix, chroma position and noise follow bloodshot
 // src/mac/shaders/canvas_film.metal.inc. Plain C, so forked workers can call it.
 #include "vela.h"
+#include <dispatch/dispatch.h>
 #include <math.h>
 #include <stdbool.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 // Matches encode.Layout in packages/encode.
 enum { RGB16, YUV420, YUV420_10, AYUV16, BGRA8, RGBA16 };
@@ -78,21 +80,41 @@ static inline Ycc ycc(const float *c) {
 
 static inline float limit(float x, float low, float high) { return x < low ? low : x > high ? high : x; }
 
+// Both the YUV and full-resolution paths go straight from linear canvas words
+// to the result. A full-size floating RGB intermediate cost 12 bytes per pixel.
+typedef struct {
+    const uint64_t *from;
+    uint8_t *out;
+    uint32_t w, h, channels, layout;
+} Frame;
+
+static inline Ycc canvas_ycc(const uint64_t *p) {
+    float c[3] = {coded(light(p[0])), coded(light(p[1])), coded(light(p[2]))};
+    return ycc(c);
+}
+
 // Chroma sits on the left column between two rows, where players expect it.
-static void subsampled(const float *rgb, uint8_t *out, uint32_t w, uint32_t h, int depth) {
+// The right pixel of each pair becomes the left tap of the next. Keep the
+// order of the six additions and use absolute coordinates for the noise.
+static void subsampled(const Frame *f, uint32_t start, uint32_t end, int depth) {
+    const uint32_t w = f->w, h = f->h, channels = f->channels;
+    uint8_t *out = f->out;
     const float scale = (float)(1 << (depth - 8));
     const size_t word = depth == 8 ? 1 : 2, shift = 16 - (size_t)depth;
     uint8_t *chroma = out + (size_t)w * h * word;
-    for (uint32_t y = 0; y < h; y += 2)
+    for (uint32_t y = start; y < end; y += 2) {
+        Ycc left[2];
         for (uint32_t x = 0; x < w; x += 2) {
             float cb = 0, cr = 0;
             for (uint32_t j = 0; j < 2; j++) {
-                const float *row = rgb + (size_t)(y + j) * w * 3;
-                Ycc side = ycc(row + (x ? x - 1 : 0) * 3);
+                const uint64_t *pair = f->from + ((size_t)(y + j) * w + x) * channels;
+                Ycc a = canvas_ycc(pair), b = canvas_ycc(pair + channels);
+                Ycc side = x ? left[j] : a;
+                left[j] = b;
                 cb += 0.125f * side.b;
                 cr += 0.125f * side.r;
                 for (uint32_t i = 0; i < 2; i++) {
-                    Ycc v = ycc(row + (x + i) * 3);
+                    Ycc v = i ? b : a;
                     float k = i ? 0.125f : 0.25f;
                     cb += k * v.b;
                     cr += k * v.r;
@@ -113,6 +135,55 @@ static void subsampled(const float *rgb, uint8_t *out, uint32_t w, uint32_t h, i
                 ((uint16_t *)chroma)[at + 1] = (uint16_t)((unsigned)r << shift);
             }
         }
+    }
+}
+
+static void rows(const Frame *f, uint32_t start, uint32_t end) {
+    if (f->layout == YUV420 || f->layout == YUV420_10) {
+        subsampled(f, start, end, f->layout == YUV420 ? 8 : 10);
+        return;
+    }
+    const bool straight = f->channels == 4 && (f->layout == AYUV16 || f->layout == RGBA16);
+    for (uint32_t y = start; y < end; y++) {
+        for (uint32_t x = 0; x < f->w; x++) {
+            size_t i = (size_t)y * f->w + x;
+            const uint64_t *p = f->from + i * f->channels;
+            float alpha = straight ? limit(light(p[3]), 0, 1) : 1;
+            // Undo premultiplication only when the encoded alpha is nonzero.
+            float k = alpha == 1 ? 1 : alpha * 65535 >= 0.5f ? 1 / alpha : 0;
+            float rgb[3];
+            for (int c = 0; c < 3; c++) rgb[c] = coded(light(p[c]) * k);
+            if (f->layout == BGRA8) {
+                uint8_t *to = f->out + i * 4;
+                float n = noise(x, y, 0);
+                for (int c = 0; c < 3; c++) to[2 - c] = (uint8_t)settle(rgb[c] * 255, n);
+                to[3] = 255;
+            } else if (f->layout == AYUV16) {
+                Ycc v = ycc(rgb);
+                uint16_t *to = (uint16_t *)f->out + i * 4;
+                to[0] = (uint16_t)(alpha * 65535 + 0.5f);
+                to[1] = (uint16_t)((16 + 219 * v.y) * 256 + 0.5f);
+                to[2] = (uint16_t)((128 + 224 * v.b) * 256 + 0.5f);
+                to[3] = (uint16_t)((128 + 224 * v.r) * 256 + 0.5f);
+            } else {
+                uint16_t *to = (uint16_t *)f->out + i * (f->layout == RGBA16 ? 4 : 3);
+                for (int c = 0; c < 3; c++) to[c] = (uint16_t)(rgb[c] * 65535 + 0.5f);
+                if (f->layout == RGBA16) to[3] = (uint16_t)(alpha * 65535 + 0.5f);
+            }
+        }
+    }
+}
+
+// Forked workers already run in parallel and must never enter libdispatch.
+// Record the executable's PID before any worker can be forked.
+static pid_t original;
+__attribute__((constructor)) static void remember_process(void) { original = getpid(); }
+
+enum { BAND = 32 }; // Even boundaries keep both rows of each chroma sample together.
+static void band(void *context, size_t index) {
+    const Frame *f = context;
+    uint32_t start = (uint32_t)index * BAND;
+    rows(f, start, start + BAND < f->h ? start + BAND : f->h);
 }
 
 // Bytes in a frame, or zero for a size the layout cannot hold.
@@ -136,46 +207,17 @@ vx_buffer vx_ext_hostFrame(const uint64_t *canvas, uint64_t len, uint64_t layout
     const uint64_t w = len >= 8 ? canvas[0] : 0, h = len >= 8 ? canvas[1] : 0;
     const uint64_t size = vx_ext_hostFrameSize(w, h, layout);
     const uint64_t channels = len >= 8 && canvas[4] == 4 ? 4 : 3;
-    vx_buffer none = {calloc(1, 1), 0};
-    if (!size || len < 8 + w * h * channels) return none;
+    if (!size || len < 8 + w * h * channels) return (vx_buffer){calloc(1, 1), 0};
     uint8_t *out = malloc(size);
-    float *rgb = malloc(w * h * 3 * sizeof(float));
-    if (!out || !rgb) abort();
+    if (!out) abort();
     fill_curve();
-    const uint64_t *from = canvas + 8;
-    for (uint64_t i = 0; i < w * h; i++) {
-        float alpha = channels == 4 ? limit(light(from[i * 4 + 3]), 0, 1) : 1;
-        // The layouts with alpha take unassociated colour.
-        float k = (layout != AYUV16 && layout != RGBA16) || alpha == 1 ? 1 : alpha * 65535 >= 0.5f ? 1 / alpha : 0;
-        for (int c = 0; c < 3; c++) rgb[i * 3 + c] = coded(light(from[i * channels + c]) * k);
-        if (layout == AYUV16) ((uint16_t *)out)[i * 4] = (uint16_t)(alpha * 65535 + 0.5f);
-        if (layout == RGBA16) {
-            uint16_t *to = (uint16_t *)out + i * 4;
-            for (int c = 0; c < 3; c++) to[c] = (uint16_t)(rgb[i * 3 + c] * 65535 + 0.5f);
-            to[3] = (uint16_t)(alpha * 65535 + 0.5f);
-        }
+    Frame frame = {canvas + 8, out, (uint32_t)w, (uint32_t)h, (uint32_t)channels, (uint32_t)layout};
+    if (w * h >= 65536 && h > BAND && getpid() == original) {
+        // Resolve a protected GPU canvas on the calling thread before sharing its pages.
+        (void)*(volatile const uint64_t *)frame.from;
+        dispatch_apply_f((h + BAND - 1) / BAND, DISPATCH_APPLY_AUTO, &frame, band);
+    } else {
+        rows(&frame, 0, (uint32_t)h);
     }
-    if (layout == YUV420 || layout == YUV420_10) subsampled(rgb, out, (uint32_t)w, (uint32_t)h, layout == YUV420 ? 8 : 10);
-    if (layout == RGB16)
-        for (uint64_t i = 0; i < w * h * 3; i++) ((uint16_t *)out)[i] = (uint16_t)(rgb[i] * 65535 + 0.5f);
-    if (layout == AYUV16)
-        for (uint64_t i = 0; i < w * h; i++) {
-            Ycc v = ycc(rgb + i * 3);
-            uint16_t *to = (uint16_t *)out + i * 4;
-            to[1] = (uint16_t)((16 + 219 * v.y) * 256 + 0.5f);
-            to[2] = (uint16_t)((128 + 224 * v.b) * 256 + 0.5f);
-            to[3] = (uint16_t)((128 + 224 * v.r) * 256 + 0.5f);
-        }
-    if (layout == BGRA8)
-        for (uint32_t y = 0; y < h; y++)
-            for (uint32_t x = 0; x < w; x++) {
-                const float *c = rgb + ((size_t)y * w + x) * 3;
-                uint8_t *to = out + ((size_t)y * w + x) * 4;
-                float n = noise(x, y, 0);
-                for (int k = 0; k < 3; k++) to[2 - k] = (uint8_t)settle(c[k] * 255, n);
-                to[3] = 255;
-            }
-    free(rgb);
-    free(none.data);
     return (vx_buffer){out, size};
 }

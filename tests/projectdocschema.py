@@ -1,5 +1,5 @@
 """The contract read by Python: whole, written twice the same, and the text of the original.
-The digest is that of the 89,939 bytes in upstream's src/project/schema/schema_*.blood, where
+The digest is that of the 90,889 bytes in upstream's src/project/schema/schema_*.blood, where
 the program is called bloodshot and the guide to cloth is docs/cloth.md."""
 import hashlib, json, os, sys
 stage = sys.argv[1]
@@ -11,6 +11,7 @@ ramp = doc["effects"]["bounds"]["turbulent_displace"]["ramp"]["fields"]
 assert ramp["axis"]["default"] == "y" and ramp["start_strength"]["default"] == 1
 assert doc["landmarks"]["defaults"]["picture_threshold"] == 0.3
 assert doc["landmarks"]["kinds"] == ["beat", "onset", "picture"]
-assert len(theirs) == 89939
-assert hashlib.sha256(theirs).hexdigest() == "d9d319f6d066bc242e857789380dfcbd41c09abac4b6c82b90a9a00e68271f65"
+assert "48 kHz" in doc["audio_gain"] and "gain_db" in doc["key_timing"]
+assert len(theirs) == 90889
+assert hashlib.sha256(theirs).hexdigest() == "d70bf150022c92a0d65ad81ac8f7ef19837e6dfcdab79901e070ebcde892c7f9"
 print("the contract is whole:", len(doc), "sections")

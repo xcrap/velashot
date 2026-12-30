@@ -3,6 +3,7 @@
 #import "mac.h"
 #include "wide_abi.h"
 #include "wide_pace.h"
+#include "wide_upload.h"
 #include <math.h>
 #include <stdlib.h>
 
@@ -26,7 +27,9 @@ static const double aim = 0.16;
 @interface VelashotWide : NSObject {
 @public
     uint64_t key, length, cutouts, pathCap, pathSamples, pathBounces;
-    bool moves, tests;    // Things that move, and holes or balls
+    uint64_t mapStart, mapLength, mapKey;
+    uint32_t motion;    // Transform keys, primitive motion, or both
+    bool tests;         // Holes or balls
     id<MTLBuffer> words, placed, order;
     id<MTLAccelerationStructure> tree;
     NSMutableArray<id<MTLAccelerationStructure>> *parts;
@@ -35,38 +38,9 @@ static const double aim = 0.16;
 @implementation VelashotWide
 @end
 
-static uint64_t digest(const uint64_t *w, uint64_t n) {
-    uint64_t h = 0x9E3779B97F4A7C15ull ^ n;
-    for (uint64_t i = 0; i < n; i++) {
-        h = (h ^ w[i]) * 0xBF58476D1CE4E5B9ull;
-        h ^= h >> 29;
-    }
-    return h;
-}
-
-// A whole number stays one. A double becomes a float, and one that is too large
-// or too small for it becomes the last one that fits, not infinity or zero.
-static uint32_t narrow(uint64_t x) {
-    if (!(x >> 32)) return (uint32_t)x;
-    double v = mac_double(x);
-    float f = (float)v;
-    if (isfinite(v)) {
-        if (!isfinite(f)) f = v > 0 ? 3.4e38f : -3.4e38f;
-        else if (v != 0 && fabsf(f) < 1.2e-38f) f = v > 0 ? 1.2e-38f : -1.2e-38f;
-    }
-    uint32_t bits;
-    memcpy(&bits, &f, sizeof bits);
-    return bits;
-}
-
 static id<MTLBuffer> upload(id<MTLDevice> device, const uint64_t *w, uint64_t n) {
     id<MTLBuffer> b = [device newBufferWithLength:MAX(n, 1ull) * 4 options:MTLResourceStorageModeShared];
-    uint32_t *to = b.contents;
-    if (!b) return nil;
-    const uint64_t part = 1 << 18;
-    dispatch_apply((n + part - 1) / part, DISPATCH_APPLY_AUTO, ^(size_t i) {
-        for (uint64_t k = i * part; k < MIN(n, (i + 1) * part); k++) to[k] = narrow(w[k]);
-    });
+    if (b) wide_copy(b.contents, w, n);
     return b;
 }
 
@@ -147,18 +121,41 @@ static MTLPackedFloat4x3 pose(const uint64_t *w, uint64_t at) {
 
 static VelashotWide *load(id<MTLDevice> device, const uint64_t *w, uint64_t n, NSString **why) {
     static VelashotWide *held;
-    const uint64_t key = digest(w, n);
-    if (held && held->key == key && held->length == n) return held;
+    if (n < 64 || n > UINT32_MAX || (w[11] && (w[11] >= n || !w[12] || w[12] > n - w[11] || w[w[11]] >= w[12]))) {
+        *why = @"invalid scene map table";
+        return nil;
+    }
+    // Key large map banks separately so changes to lights, transforms or
+    // geometry can leave their packed pixels in the shared Metal allocation.
+    uint64_t start = w[11] && w[12] >= WIDE_CHUNK ? w[11] : n;
+    uint64_t size = start == n ? 0 : w[12], end = start + size;
+    uint64_t mapKey = size ? wide_digest(w + start, size) : 0;
+    uint64_t key = wide_digest(w, start);
+    if (end < n) key = digest((uint64_t[]){key, wide_digest(w + end, n - end)}, 2);
+    bool same = held && held->length == n && held->mapStart == start && held->mapLength == size && held->mapKey == mapKey;
+    if (same && held->key == key) return held;
+    id<MTLBuffer> reuse = same && size ? held->words : nil;
     held = nil;
     if ((*why = broken(w, n))) return nil;
     VelashotWide *s = [VelashotWide new];
     s->key = key;
     s->length = n;
-    s->words = upload(device, w, n);
+    s->mapStart = start;
+    s->mapLength = size;
+    s->mapKey = mapKey;
+    if (reuse) {
+        // The last tracing command completed before returning its readback.
+        s->words = reuse;
+        uint32_t *to = reuse.contents;
+        wide_copy(to, w, start);
+        wide_copy(to + end, w + end, n - end);
+    } else {
+        s->words = upload(device, w, n);
+    }
     *why = @"the scene does not fit in GPU memory";
     if (!s->words) return nil;
     // The mark of a volume in the table of maps does not fit in 32 bits.
-    if (w[11])
+    if (w[11] && !reuse)
         for (uint64_t i = 1; i <= w[w[11]]; i++) {
             const uint64_t at = w[w[11] + i];
             ((uint32_t *)s->words.contents)[w[11] + i] = (uint32_t)(at >= volume_flag ? at - volume_flag : at);
@@ -169,12 +166,18 @@ static VelashotWide *load(id<MTLDevice> device, const uint64_t *w, uint64_t n, N
         const uint64_t *o = w + w[14] + i * OBJECT_SIZE;
         if (!o[MASK] || !o[COUNT]) continue;
         if (o[KIND] == 1 && o[SWEEPS]) sweeps = true;
-        if (o[KIND] && o[KEYS] > 1) s->moves = true;
-        if (o[KIND] == 2) s->tests = true;
+        if (o[KIND] && o[KEYS] > 1) s->motion |= WIDE_TRANSFORMS;
+        if (o[KIND] == 2) {
+            s->tests = true;
+            // A droplet drifts inside a fixed box. Its intersection function
+            // needs the shutter time, but the box needs no transform keys.
+            for (uint64_t j = 0; j < o[COUNT] && !sweeps && !(s->motion & WIDE_PRIMITIVES); j++) {
+                const uint64_t *b = w + w[20] + (o[FIRST] + j) * BALL;
+                if ((b[5] | b[6] | b[7]) << 1) s->motion |= WIDE_PRIMITIVES;
+            }
+        }
     }
-    for (uint64_t i = 0; i < w[21] * 3; i++)
-        if (w[w[20] + i / 3 * BALL + 5 + i % 3] << 1) s->moves = true;
-    if (sweeps) s->moves = true;
+    if (sweeps) s->motion |= WIDE_PRIMITIVES;
     const MTLResourceOptions shared = MTLResourceStorageModeShared;
     id<MTLBuffer> open = [device newBufferWithLength:solid * 36 options:shared];
     id<MTLBuffer> close = sweeps ? [device newBufferWithLength:solid * 36 options:shared] : nil;
@@ -191,25 +194,30 @@ static VelashotWide *load(id<MTLDevice> device, const uint64_t *w, uint64_t n, N
     id<MTLCommandBuffer> work = [mac_queue() commandBuffer];
     s->parts = [NSMutableArray new];
     NSMutableArray<NSNumber *> *kinds = [NSMutableArray new];
-    NSMutableData *records = [NSMutableData new], *still = [NSMutableData new], *moving = [NSMutableData new], *poses = [NSMutableData new];
-    // What Metal wants for every instance, whichever kind the structure has.
+    NSMutableData *records = [NSMutableData new], *instances = [NSMutableData new];
+    NSMutableData *poses = (s->motion & WIDE_TRANSFORMS) ? [NSMutableData new] : nil;
+    // All placements in a tree use the same descriptor layout. A deforming
+    // mesh can still have a fixed transform stored inline in its descriptor.
     void (^add)(uint64_t, uint32_t, bool, struct WidePlaced) = ^(uint64_t part, uint32_t mask, bool opaque, struct WidePlaced at) {
         const MTLAccelerationStructureInstanceOptions how = opaque ? MTLAccelerationStructureInstanceOptionOpaque : MTLAccelerationStructureInstanceOptionNonOpaque;
-        const uint32_t keys = at.object == WIDE_NONE ? 1 : (uint32_t)MAX(w[w[14] + at.object * OBJECT_SIZE + KEYS], 1ull);
         const uint64_t from = at.object == WIDE_NONE ? 0 : w[22] + w[w[14] + at.object * OBJECT_SIZE + POSES] * 12;
         MTLPackedFloat4x3 same = {.columns = {{{{1, 0, 0}}}, {{{0, 1, 0}}}, {{{0, 0, 1}}}, {{{0, 0, 0}}}}};
-        MTLAccelerationStructureInstanceDescriptor a = {
-            .transformationMatrix = from ? pose(w, from) : same, .options = how, .mask = mask, .accelerationStructureIndex = (uint32_t)part};
-        MTLAccelerationStructureMotionInstanceDescriptor b = {
-            .options = how, .mask = mask, .accelerationStructureIndex = (uint32_t)part, .userID = 0,
-            .motionTransformsStartIndex = (uint32_t)(poses.length / sizeof same), .motionTransformsCount = keys,
-            .motionStartBorderMode = MTLMotionBorderModeClamp, .motionEndBorderMode = MTLMotionBorderModeClamp, .motionStartTime = 0, .motionEndTime = 1};
-        for (uint32_t k = 0; k < keys; k++) {
-            MTLPackedFloat4x3 m = from ? pose(w, from + k * 12) : same;
-            [poses appendBytes:&m length:sizeof m];
+        if (poses) {
+            const uint32_t keys = at.object == WIDE_NONE ? 1 : (uint32_t)MAX(w[w[14] + at.object * OBJECT_SIZE + KEYS], 1ull);
+            MTLAccelerationStructureMotionInstanceDescriptor descriptor = {
+                .options = how, .mask = mask, .accelerationStructureIndex = (uint32_t)part,
+                .motionTransformsStartIndex = (uint32_t)(poses.length / sizeof same), .motionTransformsCount = keys,
+                .motionStartBorderMode = MTLMotionBorderModeClamp, .motionEndBorderMode = MTLMotionBorderModeClamp, .motionStartTime = 0, .motionEndTime = 1};
+            for (uint32_t k = 0; k < keys; k++) {
+                MTLPackedFloat4x3 m = from ? pose(w, from + k * 12) : same;
+                [poses appendBytes:&m length:sizeof m];
+            }
+            [instances appendBytes:&descriptor length:sizeof descriptor];
+        } else {
+            MTLAccelerationStructureInstanceDescriptor descriptor = {
+                .transformationMatrix = from ? pose(w, from) : same, .options = how, .mask = mask, .accelerationStructureIndex = (uint32_t)part};
+            [instances appendBytes:&descriptor length:sizeof descriptor];
         }
-        [still appendBytes:&a length:sizeof a];
-        [moving appendBytes:&b length:sizeof b];
         [records appendBytes:&at length:sizeof at];
     };
     if (w[1]) {
@@ -250,7 +258,7 @@ static VelashotWide *load(id<MTLDevice> device, const uint64_t *w, uint64_t n, N
         }
     }
     // Objects of their own. Those that show the same triangles share a structure.
-    NSMutableDictionary<NSString *, NSNumber *> *known = [NSMutableDictionary new];
+    NSMutableDictionary<NSNumber *, NSNumber *> *known = [NSMutableDictionary new];
     id<MTLBuffer> boxes = [device newBufferWithLength:MAX(w[21], 1ull) * 24 options:shared];
     if (!boxes) return nil;
     for (uint64_t i = 0; i < w[21]; i++) {
@@ -271,8 +279,13 @@ static VelashotWide *load(id<MTLDevice> device, const uint64_t *w, uint64_t n, N
         const double det = m[0] * (m[4] * m[8] - m[5] * m[7]) - m[1] * (m[3] * m[8] - m[5] * m[6]) + m[2] * (m[3] * m[7] - m[4] * m[6]);
         // No ray meets an object that is squashed flat.
         if (o[KEYS] < 2 && fabs(det) < 1.0e-30) continue;
-        NSString *name = [NSString stringWithFormat:@"%llu %llu %llu %llu", o[KIND], o[FIRST], o[COUNT], o[SWEEPS]];
-        if (!known[name]) {
+        // The validated world fits in 32-bit words. Each triangle or ball
+        // costs 20 words, so two low bits are free for its geometry type.
+        // Repeated placements share a part regardless of their transforms.
+        const uint64_t type = o[KIND] == 2 ? 2 : (o[SWEEPS] != 0);
+        NSNumber *shape = @((o[FIRST] << 32) | (o[COUNT] << 2) | type);
+        NSNumber *index = known[shape];
+        if (!index) {
             MTLAccelerationStructureGeometryDescriptor *g;
             if (o[KIND] == 2) {
                 MTLAccelerationStructureBoundingBoxGeometryDescriptor *b = [MTLAccelerationStructureBoundingBoxGeometryDescriptor descriptor];
@@ -285,7 +298,8 @@ static VelashotWide *load(id<MTLDevice> device, const uint64_t *w, uint64_t n, N
             id<MTLAccelerationStructure> part = grow(device, work, one(g, o[KIND] == 1 && o[SWEEPS]));
             if (!part) return nil;
             [s->parts addObject:part];
-            known[name] = @(s->parts.count - 1);
+            index = @(s->parts.count - 1);
+            known[shape] = index;
         }
         bool holes = false;
         if (o[KIND] == 1) {
@@ -295,7 +309,7 @@ static VelashotWide *load(id<MTLDevice> device, const uint64_t *w, uint64_t n, N
         s->tests |= holes;
         s->cutouts += holes;
         const uint64_t first = o[KIND] == 2 ? w[20] + o[FIRST] * BALL : o[FIRST];
-        add(known[name].unsignedLongLongValue, (uint32_t)o[MASK], o[KIND] == 1 && !holes, (struct WidePlaced){(uint32_t)i, (uint32_t)first, WIDE_NONE, 0});
+        add(index.unsignedLongLongValue, (uint32_t)o[MASK], o[KIND] == 1 && !holes, (struct WidePlaced){(uint32_t)i, (uint32_t)first, WIDE_NONE, 0});
     }
     // A scene of lights alone keeps one triangle without a surface.
     if (!s->parts.count) {
@@ -308,16 +322,17 @@ static VelashotWide *load(id<MTLDevice> device, const uint64_t *w, uint64_t n, N
     MTLInstanceAccelerationStructureDescriptor *all = [MTLInstanceAccelerationStructureDescriptor descriptor];
     all.instancedAccelerationStructures = s->parts;
     all.instanceCount = records.length / sizeof(struct WidePlaced);
-    NSData *list = s->moves ? moving : still;
-    all.instanceDescriptorBuffer = [device newBufferWithBytes:list.bytes length:list.length options:shared];
-    if (s->moves) {
+    all.instanceDescriptorBuffer = [device newBufferWithBytes:instances.bytes length:instances.length options:shared];
+    if (!s->placed || !all.instanceDescriptorBuffer) return nil;
+    if (poses) {
         all.instanceDescriptorType = MTLAccelerationStructureInstanceDescriptorTypeMotion;
         all.instanceDescriptorStride = sizeof(MTLAccelerationStructureMotionInstanceDescriptor);
         all.motionTransformBuffer = [device newBufferWithBytes:poses.bytes length:poses.length options:shared];
+        if (!all.motionTransformBuffer) return nil;
         all.motionTransformCount = poses.length / sizeof(MTLPackedFloat4x3);
     }
     s->tree = grow(device, work, all);
-    if (!s->placed || !all.instanceDescriptorBuffer || !s->tree) return nil;
+    if (!s->tree) return nil;
     [work commit];
     if (!mac_wait(work, @"building the ray tracing structure", why)) return nil;
     *why = nil;
@@ -420,12 +435,12 @@ vx_result mac_wide(uint64_t *film, uint64_t filmLen, const uint64_t *world, uint
     if (!scene) return mac_fail(@"%@", why);
     const uint64_t samples = aux ? 1 : extra[3];
 
-    NSString *kind = [NSString stringWithFormat:@"wide_paths_%d%d", scene->moves, scene->tests];
+    NSString *kind = [NSString stringWithFormat:@"wide_paths_%u%d", scene->motion, scene->tests];
     NSString *facts = @"";
     if (aux) facts = [NSString stringWithFormat:@"#define WIDE_PASS %llu\n", pass];
     if (pass == TAILORED) facts = [NSString stringWithFormat:@"#define WIDE_HEADER %@\n#define WIDE_LOOKS %@\n#define WIDE_LAMPS %@\n#define WIDE_PLAN %@\n",
         known(world, 1, 64), known(world + world[4], world[5], world[10]), known(world + world[17], world[18], 48), known(plan, 1, 192)];
-    NSString *source = [facts stringByAppendingFormat:@"#define WIDE_NAME %@\n#define WIDE_MOVES %d\n#define WIDE_TESTS %d\n%s", kind, scene->moves, scene->tests, wide_source];
+    NSString *source = [facts stringByAppendingFormat:@"#define WIDE_NAME %@\n#define WIDE_MOVES %u\n#define WIDE_TESTS %d\n%s", kind, scene->motion, scene->tests, wide_source];
     id<MTLComputePipelineState> paths = mac_pipeline_with(source, kind, scene->tests ? @[@"wide_hole", @"wide_ball"] : nil, &why);
     if (!paths) return mac_fail(@"%@", why);
 

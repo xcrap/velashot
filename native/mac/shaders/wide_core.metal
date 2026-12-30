@@ -100,13 +100,18 @@ struct worldcast_Hit {
 };
 
 
-#if WIDE_MOVES
-#define WIDE_TAGS triangle_data, instancing, world_space_data, primitive_motion, instance_motion
-typedef acceleration_structure<instancing, primitive_motion, instance_motion> WideTree;
+// All passes, including picking and shadows, query the same cached tree.
+#if WIDE_MOVES == (WIDE_TRANSFORMS | WIDE_PRIMITIVES)
+#define WIDE_TREE_TAGS instancing, primitive_motion, instance_motion
+#elif WIDE_MOVES == WIDE_TRANSFORMS
+#define WIDE_TREE_TAGS instancing, instance_motion
+#elif WIDE_MOVES == WIDE_PRIMITIVES
+#define WIDE_TREE_TAGS instancing, primitive_motion
 #else
-#define WIDE_TAGS triangle_data, instancing, world_space_data
-typedef acceleration_structure<instancing> WideTree;
+#define WIDE_TREE_TAGS instancing
 #endif
+#define WIDE_TAGS triangle_data, world_space_data, WIDE_TREE_TAGS
+typedef acceleration_structure<WIDE_TREE_TAGS> WideTree;
 
 struct Rays {
     WideTree tree;
@@ -241,12 +246,12 @@ struct WideBox {
 
 [[intersection(bounding_box, WIDE_TAGS)]] WideBox wide_ball(
     float3 o [[origin]], float3 d [[direction]], float limit [[max_distance]], uint instance [[instance_id]], uint primitive [[primitive_id]],
-#if WIDE_MOVES
+#if WIDE_MOVES & WIDE_PRIMITIVES
     float time [[time]],
 #endif
     device const uint *words [[buffer(0)]], device const WidePlaced *placed [[buffer(1)]]) {
-#if !WIDE_MOVES
-    const float time = 0.5f;    // Balls that drift make a scene one that moves.
+#if !(WIDE_MOVES & WIDE_PRIMITIVES)
+    const float time = 0.5f;    // Any ball that drifts enables primitive motion.
 #endif
     Scene w = {words, nullptr, nullptr};
     float t = worldcast_ballHit(w, placed[instance].first + primitive * 20u, o, d, limit, time);
