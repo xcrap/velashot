@@ -1,6 +1,6 @@
 // Made by solve.py from solve_core.metal, solve_steam_core.metal and the
 // packages below. Do not edit: change those and run it again.
-// from 8788a0973768891baaab86394c9c7a63710b105c: fluid gpusteam num solve tracesmokebox tracesmokecone tracesmokejet tracesmokelamp tracesmokelobe tracesmokeorder tracesmokesolve vec
+// from 0514271c8478f30d2ef159ada8fec4f7de838e61: fluid gpusteam num solve tracesmokebox tracesmokecone tracesmokejet tracesmokelamp tracesmokelobe tracesmokeorder tracesmokesolve vec
 // What every solver on the GPU shares: numbers, vectors, sums over all cells and
 // prefix sums. solve.py puts the kernels that it makes from the packages behind it.
 #include <metal_stdlib>
@@ -352,6 +352,8 @@ constant uint tracesmokebox_ROW = 12u;
 constant uint tracesmokebox_ROWS = 80u;
 constant uint tracesmokebox_SCRATCH = 64u;
 constant uint tracesmokebox_SEED = 0u;
+constant uint tracesmokebox_SHADOWS = 74u;
+constant uint tracesmokebox_SHAPES = 73u;
 constant uint tracesmokebox_SKY = 24u;
 constant uint tracesmokebox_SUN = 16u;
 constant uint tracesmokebox_SUNLIGHT = 20u;
@@ -406,15 +408,19 @@ constant uint tracesmokejet_SPEED = 17u;
 constant uint tracesmokejet_TIME = 16u;
 constant uint tracesmokelamp_AREA = 3u;
 constant uint tracesmokelamp_AXIS = 4u;
+constant uint tracesmokelamp_DOOR_U = 21u;
+constant uint tracesmokelamp_DOOR_V = 22u;
 constant uint tracesmokelamp_FLUX = 8u;
 constant uint tracesmokelamp_FRONT = 19u;
 constant uint tracesmokelamp_HIGH = 32u;
 constant uint tracesmokelamp_INNER = 11u;
 constant uint tracesmokelamp_KIND = 18u;
 constant uint tracesmokelamp_OUTER = 7u;
+constant uint tracesmokelamp_PACKED = 10u;
 constant uint tracesmokelamp_PLACE = 0u;
 constant uint tracesmokelamp_PROFILE = 20u;
 constant uint tracesmokelamp_ROW = 24u;
+constant uint tracesmokelamp_SOFT = 23u;
 constant uint tracesmokelamp_TABLE = 1024u;
 constant uint tracesmokelamp_U = 12u;
 constant uint tracesmokelamp_V = 15u;
@@ -651,6 +657,26 @@ static float tracesmokecone_look(P_ p, uint base, uint size, float lod, float u,
     return a + (tracesmokecone_level(p, base, size, l + 1u, u, v, t) - a) * f;
 }
 
+template <typename W_>
+static float tracesmokelamp_real(W_ w, uint at) {
+    return real_of(w[at]);
+}
+
+template <typename W_>
+static bool tracesmokelamp_visible(W_ w, uint s, float3 p, uint lamp) {
+    if (w[s + tracesmokebox_SHADOWS] == 0u) {
+        return true;
+    }
+    uint grid = s + w[s + tracesmokebox_SHADOWS];
+    float3 base = vec_load(w, grid + 3u);
+    float3 scale = vec_load(w, grid + 6u);
+    float3 q = vec_scale(vec_sub(p, base), scale);
+    uint x = uint(num_clamp(q.x, 0.0f, float(w[grid] - 1u)));
+    uint y = uint(num_clamp(q.y, 0.0f, float(w[grid + 1u] - 1u)));
+    uint z = uint(num_clamp(q.z, 0.0f, float(w[grid + 2u] - 1u)));
+    return (uint(real_of(w[grid + 9u + (z * w[grid + 1u] + y) * w[grid] + x])) & (1u << lamp)) == 0u;
+}
+
 template <typename P_>
 static float tracesmokecone_cone(P_ p, float3 x, float3 d, float far) {
     float cell = real_of(p[tracesmokecone_PITCH + 1u]);
@@ -700,13 +726,130 @@ static float tracesmokebox_smooth(float a, float b, float x) {
     return t * t * (3.0f - 2.0f * t);
 }
 
+static float3 vec_unit(float3 a) {
+    float n = vec_length(a);
+    if (n < 1.2e-38f) {
+        return float3(0.0f, 0.0f, 0.0f);
+    }
+    return vec_mul(a, 1.0f / n);
+}
+
+static float tracesmokelamp_door(float width, float x) {
+    if (!(width > 0.0f)) {
+        return 1.0f;
+    }
+    return 1.0f - tracesmokebox_smooth(width - num_min(0.012f, width * 0.1f), width, num_abs(x));
+}
+
+template <typename W_>
+static float tracesmokelamp_projected(W_ w, uint table, float x, float y) {
+    float u = num_clamp(x * float(tracesmokelamp_WIDE) - 0.5f, 0.0f, float(tracesmokelamp_WIDE) - 1.0f);
+    float v = num_clamp(y * float(tracesmokelamp_HIGH) - 0.5f, 0.0f, float(tracesmokelamp_HIGH) - 1.0f);
+    uint i = uint(u);
+    uint j = uint(v);
+    uint right = i;
+    uint down = j;
+    if (i + 1u < tracesmokelamp_WIDE) {
+        right = i + 1u;
+    }
+    if (j + 1u < tracesmokelamp_HIGH) {
+        down = j + 1u;
+    }
+    float a = num_mix(real_of(w[table + j * tracesmokelamp_WIDE + i]), real_of(w[table + j * tracesmokelamp_WIDE + right]), u - float(i));
+    float b = num_mix(real_of(w[table + down * tracesmokelamp_WIDE + i]), real_of(w[table + down * tracesmokelamp_WIDE + right]), u - float(i));
+    return num_max(0.0f, num_mix(a, b, v - float(j)));
+}
+
+template <typename W_>
+static float tracesmokelamp_cell(W_ w, uint at, int x, int y) {
+    int n = int(tracesmokelamp_WIDE);
+    int i = x % n;
+    if (i < int(0u)) {
+        i = i + n;
+    }
+    int j = y;
+    if (j < int(0u)) {
+        j = int(0u);
+    }
+    if (j >= int(tracesmokelamp_HIGH)) {
+        j = int(tracesmokelamp_HIGH) - int(1u);
+    }
+    return real_of(w[at + uint(j) * tracesmokelamp_WIDE + uint(i)]);
+}
+
+template <typename W_>
+static float tracesmokelamp_gain(W_ w, uint at, uint table, float3 way) {
+    float down = vec_dot(way, vec_load(w, at + tracesmokelamp_AXIS));
+    float x = vec_dot(way, vec_load(w, at + tracesmokelamp_U));
+    float y = vec_dot(way, vec_load(w, at + tracesmokelamp_V));
+    float turn = 0.0f;
+    if (x * x + y * y > 1e-12f) {
+        turn = num_atan2(y, x) / num_tau();
+    }
+    if (turn < 0.0f) {
+        turn = turn + 1.0f;
+    }
+    float u = turn * float(tracesmokelamp_WIDE) - 0.5f;
+    float v = num_acos(num_clamp(down, -1.0f, 1.0f)) / num_pi() * float(tracesmokelamp_HIGH) - 0.5f;
+    float fx = num_floor(u);
+    float fy = num_floor(v);
+    int i = int(fx);
+    int j = int(fy);
+    int one = int(1u);
+    float a = num_mix(tracesmokelamp_cell(w, table, i, j), tracesmokelamp_cell(w, table, i + one, j), u - fx);
+    float b = num_mix(tracesmokelamp_cell(w, table, i, j + one), tracesmokelamp_cell(w, table, i + one, j + one), u - fx);
+    return num_max(0.0f, num_mix(a, b, v - fy));
+}
+
+template <typename W_>
+far_call static float tracesmokelamp_shape(W_ w, uint at, uint tables, float3 way) {
+    float mu = 0.0f - vec_dot(way, vec_load(w, at + tracesmokelamp_AXIS));
+    float outer = real_of(w[at + tracesmokelamp_OUTER]);
+    float k = 1.0f;
+    if (outer >= 0.0f) {
+        if (mu <= outer) {
+            return 0.0f;
+        }
+        k = tracesmokebox_smooth(outer, real_of(w[at + tracesmokelamp_INNER]), mu);
+    }
+    uint profile = w[at + tracesmokelamp_PROFILE];
+    if (w[at + tracesmokelamp_KIND] == 1u) {
+        if ((w[at + tracesmokelamp_FRONT] != 0u) && mu <= 0.0f) {
+            return 0.0f;
+        }
+        k = k * num_abs(mu);
+        if (outer >= 0.0f) {
+            float x = 0.0f - vec_dot(way, vec_unit(vec_load(w, at + tracesmokelamp_U))) / mu;
+            float y = 0.0f - vec_dot(way, vec_unit(vec_load(w, at + tracesmokelamp_V))) / mu;
+            k = k * tracesmokelamp_door(real_of(w[at + tracesmokelamp_DOOR_U]), x) * tracesmokelamp_door(real_of(w[at + tracesmokelamp_DOOR_V]), y);
+            if ((profile != 0u) && k > 0.0f) {
+                float half_ = 0.5f * outer / sqrt(num_max(1e-20f, 1.0f - outer * outer));
+                k = k * tracesmokelamp_projected(w, tables + (profile - 1u) * tracesmokelamp_TABLE, 0.5f + half_ * x, 0.5f - half_ * y);
+            }
+        }
+        if (w[at + tracesmokelamp_SOFT] != 0u) {
+            k = k * 0.25f;
+        }
+    } else if (profile != 0u) {
+        k = k * tracesmokelamp_gain(w, at, tables + (profile - 1u) * tracesmokelamp_TABLE, vec_mul(way, -1.0f));
+    }
+    return k;
+}
+
 template <typename P_>
 static float tracesmokecone_beam(P_ p, uint at, float3 ld, float square, float cell) {
     float area = real_of(p[at + 3u]);
     float outer = real_of(p[at + 7u]);
     float mu = 0.0f - vec_dot(vec_load(p, at + 4u), ld);
     float k = 1.0f;
-    if (outer >= 0.0f) {
+    if (p[tracesmokecone_LOOK + tracesmokebox_SHAPES] != 0u) {
+        uint first = tracesmokecone_LOOK + p[tracesmokecone_LOOK + tracesmokebox_SHAPES];
+        uint slot = (at - tracesmokecone_LOOK - tracesmokebox_ROWS) / tracesmokebox_ROW;
+        k = tracesmokelamp_shape(p, first + slot * tracesmokelamp_ROW, first + tracesmokelamp_PACKED * tracesmokelamp_ROW, ld);
+        if ((area > 0.0f && (p[first + slot * tracesmokelamp_ROW + tracesmokelamp_KIND] == 0u)) && outer >= 0.0f) {
+            k = k * num_max(mu, 0.0f);
+        }
+    } else if (outer >= 0.0f) {
         k = tracesmokebox_smooth(outer, real_of(p[at + 11u]), mu);
         if (area > 0.0f) {
             k = k * num_max(mu, 0.0f);
@@ -754,112 +897,117 @@ static void tracesmokecone_k_direct(P_ p, NONE_ none, OUT_ out, uint iz, uint to
     float round = 4.0f * num_pi();
     uint at_ = index_;
     uint i = at_;
-    uint at = to + i * 12u;
-    for (uint k = 0u; k < 12u; k++) {
-        out[at + k] = 0u;
-    }
-    float sigma = real_of(p[tracesmokecone_HEAD + iz * nx * ny + i]);
-    if (sigma >= 0.0001f) {
-        float u = (float(i % nx) + 0.5f) / float(nx);
-        float v = (float(i / nx) + 0.5f) / float(ny);
-        float t = (float(iz) + 0.5f) / float(p[tracesmokecone_NZ]);
-        float above = 0.0f;
-        float below = 0.0f;
-        float beside = 0.0f;
-        for (uint j = 0u; j < 5u; j++) {
-            float l = float(j);
-            float r = cell * 1.35f * float(1u << j);
-            above = above + r * tracesmokecone_look(p, tracesmokecone_HEAD, 1u, l, u, v + r / span.y, t);
-            below = below + r * tracesmokecone_look(p, tracesmokecone_HEAD, 1u, l, u, v - r / span.y, t);
-            beside = beside + r * 0.25f * (tracesmokecone_look(p, tracesmokecone_HEAD, 1u, l, u, v, t + r / span.z) + tracesmokecone_look(p, tracesmokecone_HEAD, 1u, l, u, v, t - r / span.z) + tracesmokecone_look(p, tracesmokecone_HEAD, 1u, l, u + r / span.x, v, t) + tracesmokecone_look(p, tracesmokecone_HEAD, 1u, l, u - r / span.x, v, t));
+    for (uint once_ = 0u; once_ < 1u; once_++) {
+        uint at = to + i * 12u;
+        for (uint k = 0u; k < 12u; k++) {
+            out[at + k] = 0u;
         }
-        float openSky = num_clamp(num_exp(-0.34f * above) * 0.62f + num_exp(-0.3f * beside) * 0.38f, 0.0f, 1.0f);
-        float openLow = num_exp(-0.42f * below);
-        float3 x = float3(real_of(p[tracesmokecone_LOW]) + u * span.x, real_of(p[tracesmokecone_LOW + 1u]) + v * span.y, real_of(p[tracesmokecone_LOW + 2u]) + t * span.z);
-        float3 hot = tracesmokebox_gray(0.0f);
-        float3 more = tracesmokebox_gray(0.0f);
-        float3 lean = tracesmokebox_gray(0.0f);
-        float all = 0.0f;
-        float kept = 0.0f;
-        if (p[tracesmokecone_LOOK + tracesmokebox_SUNNY] != 0u) {
-            float tau = tracesmokecone_cone(p, x, sun, long_);
-            float k = num_exp(0.0f - tau);
-            float3 e = vec_scale(sunlight, white);
-            float y = tracesmokebox_luma(e);
-            hot = vec_mul(e, k);
-            lean = vec_mul(sun, y * k);
-            if (strong) {
-                more = vec_mul(vec_scale(sunlight, square4), num_max(num_exp(-0.3f * tau) - k, 0.0f) * 0.16f);
+        float sigma = real_of(p[tracesmokecone_HEAD + iz * nx * ny + i]);
+        if (sigma >= 0.0001f) {
+            float u = (float(i % nx) + 0.5f) / float(nx);
+            float v = (float(i / nx) + 0.5f) / float(ny);
+            float t = (float(iz) + 0.5f) / float(p[tracesmokecone_NZ]);
+            float above = 0.0f;
+            float below = 0.0f;
+            float beside = 0.0f;
+            for (uint j = 0u; j < 5u; j++) {
+                float l = float(j);
+                float r = cell * 1.35f * float(1u << j);
+                above = above + r * tracesmokecone_look(p, tracesmokecone_HEAD, 1u, l, u, v + r / span.y, t);
+                below = below + r * tracesmokecone_look(p, tracesmokecone_HEAD, 1u, l, u, v - r / span.y, t);
+                beside = beside + r * 0.25f * (tracesmokecone_look(p, tracesmokecone_HEAD, 1u, l, u, v, t + r / span.z) + tracesmokecone_look(p, tracesmokecone_HEAD, 1u, l, u, v, t - r / span.z) + tracesmokecone_look(p, tracesmokecone_HEAD, 1u, l, u + r / span.x, v, t) + tracesmokecone_look(p, tracesmokecone_HEAD, 1u, l, u - r / span.x, v, t));
             }
-            all = y;
-            kept = y * k;
-        }
-        for (uint j = 0u, j_end = p[tracesmokecone_LOOK + tracesmokebox_LIGHTS]; j < j_end; j++) {
-            uint q = tracesmokecone_LOOK + tracesmokebox_ROWS + j * tracesmokebox_ROW;
-            float3 way = vec_sub(vec_load(p, q), x);
-            float d2 = vec_dot(way, way);
-            float far = sqrt(num_max(d2, 1e-06f));
-            way = vec_mul(way, 1.0f / far);
-            float gain = tracesmokecone_beam(p, q, way, d2, cell);
-            if (gain > 0.0f) {
-                float3 flux = vec_load(p, q + 8u);
-                float tau = tracesmokecone_cone(p, x, way, far);
+            float openSky = num_clamp(num_exp(-0.34f * above) * 0.62f + num_exp(-0.3f * beside) * 0.38f, 0.0f, 1.0f);
+            float openLow = num_exp(-0.42f * below);
+            float3 x = float3(real_of(p[tracesmokecone_LOW]) + u * span.x, real_of(p[tracesmokecone_LOW + 1u]) + v * span.y, real_of(p[tracesmokecone_LOW + 2u]) + t * span.z);
+            float3 hot = tracesmokebox_gray(0.0f);
+            float3 more = tracesmokebox_gray(0.0f);
+            float3 lean = tracesmokebox_gray(0.0f);
+            float all = 0.0f;
+            float kept = 0.0f;
+            if ((p[tracesmokecone_LOOK + tracesmokebox_SUNNY] != 0u) && tracesmokelamp_visible(p, tracesmokecone_LOOK, x, 0u)) {
+                float tau = tracesmokecone_cone(p, x, sun, long_);
                 float k = num_exp(0.0f - tau);
-                float3 e = vec_mul(vec_scale(flux, white), gain);
+                float3 e = vec_scale(sunlight, white);
                 float y = tracesmokebox_luma(e);
-                hot = vec_add(hot, vec_mul(e, k));
-                lean = vec_add(lean, vec_mul(way, y * k));
+                hot = vec_mul(e, k);
+                lean = vec_mul(sun, y * k);
                 if (strong) {
-                    more = vec_add(more, vec_mul(vec_scale(flux, square4), gain * num_max(num_exp(-0.3f * tau) - k, 0.0f) * 0.16f));
+                    more = vec_mul(vec_scale(sunlight, square4), num_max(num_exp(-0.3f * tau) - k, 0.0f) * 0.16f);
                 }
-                all = all + y;
-                kept = kept + y * k;
+                all = y;
+                kept = y * k;
             }
-        }
-        if (dry) {
-            for (uint j = 0u, j_end = p[tracesmokecone_COUNT]; j < j_end; j++) {
-                uint q = p[tracesmokecone_HEARTHS] + j * tracesmokecone_ROW;
+            for (uint j = 0u, j_end = p[tracesmokecone_LOOK + tracesmokebox_LIGHTS]; j < j_end; j++) {
+                if (!tracesmokelamp_visible(p, tracesmokecone_LOOK, x, j + 1u)) {
+                    continue;
+                }
+                uint q = tracesmokecone_LOOK + tracesmokebox_ROWS + j * tracesmokebox_ROW;
                 float3 way = vec_sub(vec_load(p, q), x);
                 float d2 = vec_dot(way, way);
                 float far = sqrt(num_max(d2, 1e-06f));
                 way = vec_mul(way, 1.0f / far);
-                float3 power = vec_load(p, q + 3u);
-                float tau = tracesmokecone_cone(p, x, way, far);
-                float k = num_exp(0.0f - tau);
-                float gain = 1.0f / (d2 + real_of(p[q + 6u]) + soft2);
-                float3 e = vec_mul(vec_scale(power, white), gain);
-                float y = tracesmokebox_luma(e);
-                hot = vec_add(hot, vec_mul(e, k));
-                lean = vec_add(lean, vec_mul(way, y * k));
-                if (strong) {
-                    float3 a = tracesmokecone_exp3(tau, 0.28f, 0.36f, 0.48f);
-                    float3 b = tracesmokecone_exp3(tau, 0.11f, 0.16f, 0.26f);
-                    float3 c = float3(num_max(a.x - k, 0.0f) * wide + num_max(b.x - k, 0.0f) * wider, num_max(a.y - k, 0.0f) * wide + num_max(b.y - k, 0.0f) * wider, num_max(a.z - k, 0.0f) * wide + num_max(b.z - k, 0.0f) * wider);
-                    more = vec_add(more, vec_mul(vec_scale(vec_scale(power, tint), c), gain));
+                float gain = tracesmokecone_beam(p, q, way, d2, cell);
+                if (gain > 0.0f) {
+                    float3 flux = vec_load(p, q + 8u);
+                    float tau = tracesmokecone_cone(p, x, way, far);
+                    float k = num_exp(0.0f - tau);
+                    float3 e = vec_mul(vec_scale(flux, white), gain);
+                    float y = tracesmokebox_luma(e);
+                    hot = vec_add(hot, vec_mul(e, k));
+                    lean = vec_add(lean, vec_mul(way, y * k));
+                    if (strong) {
+                        more = vec_add(more, vec_mul(vec_scale(flux, square4), gain * num_max(num_exp(-0.3f * tau) - k, 0.0f) * 0.16f));
+                    }
+                    all = all + y;
+                    kept = kept + y * k;
                 }
-                all = all + y;
-                kept = kept + y * k;
             }
-        }
-        float3 cool = vec_mul(vec_scale(white, vec_add(vec_mul(sky, openSky), vec_mul(ground, openLow))), 0.5f);
-        float full = 1.0f - num_exp(0.0f - sigma * cell);
-        if (strong) {
-            float share = 0.0f;
-            if (all > 1e-06f) {
-                share = num_clamp(kept / all, 0.0f, 1.0f);
+            if (dry) {
+                for (uint j = 0u, j_end = p[tracesmokecone_COUNT]; j < j_end; j++) {
+                    uint q = p[tracesmokecone_HEARTHS] + j * tracesmokecone_ROW;
+                    float3 way = vec_sub(vec_load(p, q), x);
+                    float d2 = vec_dot(way, way);
+                    float far = sqrt(num_max(d2, 1e-06f));
+                    way = vec_mul(way, 1.0f / far);
+                    float3 power = vec_load(p, q + 3u);
+                    float tau = tracesmokecone_cone(p, x, way, far);
+                    float k = num_exp(0.0f - tau);
+                    float gain = 1.0f / (d2 + real_of(p[q + 6u]) + soft2);
+                    float3 e = vec_mul(vec_scale(power, white), gain);
+                    float y = tracesmokebox_luma(e);
+                    hot = vec_add(hot, vec_mul(e, k));
+                    lean = vec_add(lean, vec_mul(way, y * k));
+                    if (strong) {
+                        float3 a = tracesmokecone_exp3(tau, 0.28f, 0.36f, 0.48f);
+                        float3 b = tracesmokecone_exp3(tau, 0.11f, 0.16f, 0.26f);
+                        float3 c = float3(num_max(a.x - k, 0.0f) * wide + num_max(b.x - k, 0.0f) * wider, num_max(a.y - k, 0.0f) * wide + num_max(b.y - k, 0.0f) * wider, num_max(a.z - k, 0.0f) * wide + num_max(b.z - k, 0.0f) * wider);
+                        more = vec_add(more, vec_mul(vec_scale(vec_scale(power, tint), c), gain));
+                    }
+                    all = all + y;
+                    kept = kept + y * k;
+                }
             }
-            vec_store(out, at, vec_mul(vec_add(cool, vec_mul(more, 1.0f / round)), full));
-            vec_store(out, at + 4u, vec_mul(hot, full / round));
-            out[at + 7u] = word_of(share);
-            vec_store(out, at + 8u, vec_mul(lean, full / num_max(kept, 1e-05f)));
-            out[at + 11u] = word_of(full);
-        } else {
-            lean.y = lean.y + num_pi() * (tracesmokebox_luma(vec_scale(sky, white)) * openSky - tracesmokebox_luma(vec_scale(ground, white)) * openLow);
-            vec_store(out, at, vec_mul(vec_add(cool, vec_mul(hot, 1.0f / round)), full));
-            vec_store(out, at + 4u, vec_mul(lean, full / round));
-            out[at + 7u] = word_of(openSky);
+            float3 cool = vec_mul(vec_scale(white, vec_add(vec_mul(sky, openSky), vec_mul(ground, openLow))), 0.5f);
+            float full = 1.0f - num_exp(0.0f - sigma * cell);
+            if (strong) {
+                float share = 0.0f;
+                if (all > 1e-06f) {
+                    share = num_clamp(kept / all, 0.0f, 1.0f);
+                }
+                vec_store(out, at, vec_mul(vec_add(cool, vec_mul(more, 1.0f / round)), full));
+                vec_store(out, at + 4u, vec_mul(hot, full / round));
+                out[at + 7u] = word_of(share);
+                vec_store(out, at + 8u, vec_mul(lean, full / num_max(kept, 1e-05f)));
+                out[at + 11u] = word_of(full);
+            } else {
+                lean.y = lean.y + num_pi() * (tracesmokebox_luma(vec_scale(sky, white)) * openSky - tracesmokebox_luma(vec_scale(ground, white)) * openLow);
+                vec_store(out, at, vec_mul(vec_add(cool, vec_mul(hot, 1.0f / round)), full));
+                vec_store(out, at + 4u, vec_mul(lean, full / round));
+                out[at + 7u] = word_of(openSky);
+            }
+            out[at + 3u] = word_of(full);
         }
-        out[at + 3u] = word_of(full);
     }
 }
 
@@ -1073,69 +1221,66 @@ static void tracesmokeorder_k_orderFirst(P_ p, BLOCKED_ blocked, OUT_ out, uint 
     float soft2 = num_max(cell * cell * 18.0f, 0.004f * long_ * long_);
     uint at_ = index_;
     uint i = at_;
-    uint at = to + i * 8u;
-    for (uint k = 0u; k < 8u; k++) {
-        out[at + k] = 0u;
-    }
-    float sigma = 0.0f;
-    uint walls = 0u;
-    for (uint k = 0u; k < 8u; k++) {
-        uint x = tracesmokecone_at2(i % hx * 2u + (k & 1u), nx);
-        uint y = tracesmokecone_at2(i / hx * 2u + ((k >> 1u) & 1u), ny);
-        uint z = tracesmokecone_at2(iz * 2u + (k >> 2u), nz);
-        uint c = (z * ny + y) * nx + x;
-        sigma = sigma + real_of(p[tracesmokecone_HEAD + c]) * 0.125f;
-        if (many > 1u) {
-            if (real_of(blocked[c]) > 0.99f) {
-                walls = walls + 1u;
+    for (uint once_ = 0u; once_ < 1u; once_++) {
+        uint at = to + i * 8u;
+        for (uint k = 0u; k < 8u; k++) {
+            out[at + k] = 0u;
+        }
+        float sigma = 0.0f;
+        uint walls = 0u;
+        for (uint k = 0u; k < 8u; k++) {
+            uint x = tracesmokecone_at2(i % hx * 2u + (k & 1u), nx);
+            uint y = tracesmokecone_at2(i / hx * 2u + ((k >> 1u) & 1u), ny);
+            uint z = tracesmokecone_at2(iz * 2u + (k >> 2u), nz);
+            uint c = (z * ny + y) * nx + x;
+            sigma = sigma + real_of(p[tracesmokecone_HEAD + c]) * 0.125f;
+            if (many > 1u) {
+                if (real_of(blocked[c]) > 0.99f) {
+                    walls = walls + 1u;
+                }
             }
         }
-    }
-    if (walls >= 6u) {
-        out[at + 2u] = word_of(1.0f);
-    } else if (sigma >= 0.0001f) {
-        float3 x = float3(low.x + (float(i % hx) + 0.5f) / float(hx) * span.x, low.y + (float(i / hx) + 0.5f) / float(hy) * span.y, low.z + (float(iz) + 0.5f) / float(hz) * span.z);
-        float3 sum = tracesmokebox_gray(0.0f);
-        for (uint j = 0u, j_end = p[look + tracesmokebox_LIGHTS]; j < j_end; j++) {
-            uint r = look + tracesmokebox_ROWS + j * tracesmokebox_ROW;
-            float3 way = vec_sub(vec_load(p, r), x);
-            float d2 = vec_dot(way, way);
-            float far = sqrt(num_max(d2, 1e-06f));
-            way = vec_mul(way, 1.0f / far);
-            float gain = tracesmokecone_beam(p, r, way, d2, cell);
-            if (gain > 0.0f) {
-                sum = vec_add(sum, vec_mul(vec_scale(vec_load(p, r + 8u), white), gain * num_exp(0.0f - tracesmokecone_cone(p, x, way, far))));
-            }
-        }
-        if (dry) {
-            for (uint j = 0u, j_end = p[tracesmokecone_COUNT]; j < j_end; j++) {
-                uint r = p[tracesmokecone_HEARTHS] + j * tracesmokecone_ROW;
+        if (walls >= 6u) {
+            out[at + 2u] = word_of(1.0f);
+        } else if (sigma >= 0.0001f) {
+            float3 x = float3(low.x + (float(i % hx) + 0.5f) / float(hx) * span.x, low.y + (float(i / hx) + 0.5f) / float(hy) * span.y, low.z + (float(iz) + 0.5f) / float(hz) * span.z);
+            float3 sum = tracesmokebox_gray(0.0f);
+            for (uint j = 0u, j_end = p[look + tracesmokebox_LIGHTS]; j < j_end; j++) {
+                if (!tracesmokelamp_visible(p, look, x, j + 1u)) {
+                    continue;
+                }
+                uint r = look + tracesmokebox_ROWS + j * tracesmokebox_ROW;
                 float3 way = vec_sub(vec_load(p, r), x);
                 float d2 = vec_dot(way, way);
                 float far = sqrt(num_max(d2, 1e-06f));
-                sum = vec_add(sum, vec_mul(vec_scale(vec_load(p, r + 3u), white), num_exp(0.0f - tracesmokecone_cone(p, x, vec_mul(way, 1.0f / far), far)) / (d2 + real_of(p[r + 6u]) + soft2)));
+                way = vec_mul(way, 1.0f / far);
+                float gain = tracesmokecone_beam(p, r, way, d2, cell);
+                if (gain > 0.0f) {
+                    sum = vec_add(sum, vec_mul(vec_scale(vec_load(p, r + 8u), white), gain * num_exp(0.0f - tracesmokecone_cone(p, x, way, far))));
+                }
             }
+            if (dry) {
+                for (uint j = 0u, j_end = p[tracesmokecone_COUNT]; j < j_end; j++) {
+                    uint r = p[tracesmokecone_HEARTHS] + j * tracesmokecone_ROW;
+                    float3 way = vec_sub(vec_load(p, r), x);
+                    float d2 = vec_dot(way, way);
+                    float far = sqrt(num_max(d2, 1e-06f));
+                    sum = vec_add(sum, vec_mul(vec_scale(vec_load(p, r + 3u), white), num_exp(0.0f - tracesmokecone_cone(p, x, vec_mul(way, 1.0f / far), far)) / (d2 + real_of(p[r + 6u]) + soft2)));
+                }
+            }
+            out[at] = word_of(sigma);
+            if ((p[look + tracesmokebox_SUNNY] != 0u) && tracesmokelamp_visible(p, look, x, 0u)) {
+                out[at + 1u] = word_of(num_exp(0.0f - tracesmokecone_cone(p, x, vec_load(p, look + tracesmokebox_SUN), long_)));
+            }
+            out[at + 3u] = word_of(1.0f);
+            vec_store(out, at + 4u, sum);
         }
-        out[at] = word_of(sigma);
-        if (p[look + tracesmokebox_SUNNY] != 0u) {
-            out[at + 1u] = word_of(num_exp(0.0f - tracesmokecone_cone(p, x, vec_load(p, look + tracesmokebox_SUN), long_)));
-        }
-        out[at + 3u] = word_of(1.0f);
-        vec_store(out, at + 4u, sum);
     }
 }
 
 template <typename Q_>
 static uint tracesmokeorder_cellsOf(Q_ q) {
     return q[tracesmokecone_CELLS];
-}
-
-static float3 vec_unit(float3 a) {
-    float n = vec_length(a);
-    if (n < 1.2e-38f) {
-        return float3(0.0f, 0.0f, 0.0f);
-    }
-    return vec_mul(a, 1.0f / n);
 }
 
 template <typename W_>
@@ -1775,52 +1920,6 @@ static tracesmokelamp_Beam tracesmokelamp_none() {
 }
 
 template <typename W_>
-static float tracesmokelamp_real(W_ w, uint at) {
-    return real_of(w[at]);
-}
-
-template <typename W_>
-static float tracesmokelamp_cell(W_ w, uint at, int x, int y) {
-    int n = int(tracesmokelamp_WIDE);
-    int i = x % n;
-    if (i < int(0u)) {
-        i = i + n;
-    }
-    int j = y;
-    if (j < int(0u)) {
-        j = int(0u);
-    }
-    if (j >= int(tracesmokelamp_HIGH)) {
-        j = int(tracesmokelamp_HIGH) - int(1u);
-    }
-    return real_of(w[at + uint(j) * tracesmokelamp_WIDE + uint(i)]);
-}
-
-template <typename W_>
-static float tracesmokelamp_gain(W_ w, uint at, uint table, float3 way) {
-    float down = vec_dot(way, vec_load(w, at + tracesmokelamp_AXIS));
-    float x = vec_dot(way, vec_load(w, at + tracesmokelamp_U));
-    float y = vec_dot(way, vec_load(w, at + tracesmokelamp_V));
-    float turn = 0.0f;
-    if (x * x + y * y > 1e-12f) {
-        turn = num_atan2(y, x) / num_tau();
-    }
-    if (turn < 0.0f) {
-        turn = turn + 1.0f;
-    }
-    float u = turn * float(tracesmokelamp_WIDE) - 0.5f;
-    float v = num_acos(num_clamp(down, -1.0f, 1.0f)) / num_pi() * float(tracesmokelamp_HIGH) - 0.5f;
-    float fx = num_floor(u);
-    float fy = num_floor(v);
-    int i = int(fx);
-    int j = int(fy);
-    int one = int(1u);
-    float a = num_mix(tracesmokelamp_cell(w, table, i, j), tracesmokelamp_cell(w, table, i + one, j), u - fx);
-    float b = num_mix(tracesmokelamp_cell(w, table, i, j + one), tracesmokelamp_cell(w, table, i + one, j + one), u - fx);
-    return num_max(0.0f, num_mix(a, b, v - fy));
-}
-
-template <typename W_>
 static tracesmokelamp_Beam tracesmokelamp_beam(W_ w, uint at, uint tables, float3 p, float a, float b) {
     float3 flux = vec_load(w, at + tracesmokelamp_FLUX);
     float3 axis = vec_load(w, at + tracesmokelamp_AXIS);
@@ -1839,21 +1938,11 @@ static tracesmokelamp_Beam tracesmokelamp_beam(W_ w, uint at, uint tables, float
     }
     float far = sqrt(d2);
     way = vec_mul(way, 1.0f / far);
-    float down = 0.0f - vec_dot(way, axis);
-    float k = 0.0f;
+    float k = tracesmokelamp_shape(w, at, tables, way);
     if (kind == 1u) {
-        if ((w[at + tracesmokelamp_FRONT] != 0u) && down < 0.0f) {
-            return tracesmokelamp_none();
-        }
-        k = real_of(w[at + tracesmokelamp_AREA]) * num_abs(down) / d2;
+        k = k * real_of(w[at + tracesmokelamp_AREA]) / d2;
     } else {
-        k = 1.0f / (d2 - real_of(w[at + tracesmokelamp_AREA]));
-    }
-    if (real_of(w[at + tracesmokelamp_OUTER]) >= 0.0f) {
-        k = k * tracesmokebox_smooth(real_of(w[at + tracesmokelamp_OUTER]), real_of(w[at + tracesmokelamp_INNER]), down);
-    }
-    if ((w[at + tracesmokelamp_PROFILE] != 0u) && k > 0.0f) {
-        k = k * tracesmokelamp_gain(w, at, tables + (w[at + tracesmokelamp_PROFILE] - 1u) * tracesmokelamp_TABLE, vec_mul(way, -1.0f));
+        k = k / (d2 - real_of(w[at + tracesmokelamp_AREA]));
     }
     return tracesmokelamp_Beam{way.x, way.y, way.z, far, flux.x * k, flux.y * k, flux.z * k};
 }

@@ -1,0 +1,313 @@
+// Two-sided vertex, edge and face contacts against a deforming triangle mesh. The two poses use the
+// same indexed triangles in metres. A swept BVH encloses every intermediate
+// triangle for linear vertex motion. Nodes and triangle order are shared
+// with verifyclearance. The second pose follows the BVH in triangle order.
+import mesh
+import num
+import simcontactsweep
+import vec
+import verifyclearance
+import xpbd
+
+struct Hit {
+    time: f64
+    point: vec.V3
+    normal: vec.V3
+    limited: bool
+}
+
+fn second(t: u64[], i: u64, k: u64) -> vec.V3 {
+    return vec.load(t, t[1] + t[0] * 2 * verifyclearance.nodeSize + 9 * i + 3 * k)
+}
+
+fn refit(mut t: u64[], i: u64) {
+    n = verifyclearance.node(t, i)
+    first = t[n + 6]
+    lo = vec.load(t, n)
+    hi = vec.load(t, n + 3)
+    if t[n + 7] == 0 {
+        for k in 0..2 {
+            refit(mut t, first + k)
+            at = verifyclearance.node(t, first + k)
+            lo = mesh.lowest(lo, vec.load(t, at))
+            hi = mesh.highest(hi, vec.load(t, at + 3))
+        }
+    } else {
+        for j in first..first + t[n + 7] {
+            for k in 0..3 {
+                p = second(t, j, k)
+                lo = mesh.lowest(lo, p)
+                hi = mesh.highest(hi, p)
+            }
+        }
+    }
+    vec.store(mut t, n, lo)
+    vec.store(mut t, n + 3, hi)
+}
+
+fn collider(before: u64[], after: u64[], friction: f64, margin: f64) -> u64[] {
+    if !mesh.valid(before) || !mesh.valid(after) || before[0] != after[0] || before[1] != after[1] { fail("mesh contact: topology mismatch") }
+    if !mesh.finite(friction) || !mesh.finite(margin) || friction < 0.0 || margin < 0.0 { fail("mesh contact: invalid margin or friction") }
+    pose = mesh.identity()
+    tree = verifyclearance.tree(before, pose)
+    if tree[0] != before[1] { fail("mesh contact: nonfinite start pose") }
+    t = array(tree.len + 9 * tree[0] + 2)
+    for i in 0..tree.len { t[i] = tree[i] }
+    for i in 0..tree[0] {
+        face = tree[verifyclearance.trianglesAt + i * verifyclearance.triangleSize + 13]
+        for k in 0..3 {
+            j = mesh.corner(before, face, k)
+            if j != mesh.corner(after, face, k) { fail("mesh contact: changing index order") }
+            p = mesh.position(after, j)
+            if !mesh.finiteV(p) { fail("mesh contact: nonfinite end pose") }
+            vec.store(mut t, tree.len + 9 * i + 3 * k, p)
+        }
+    }
+    if t[0] > 0 { refit(mut t, 0) }
+    t[t.len - 2] = floatBits(friction)
+    t[t.len - 1] = floatBits(margin)
+    return move t
+}
+
+fn corner(t: u64[], i: u64, k: u64, f: f64) -> vec.V3 {
+    return vec.mix(verifyclearance.cornerOf(t, i, k), second(t, i, k), f)
+}
+
+fn weights(p: vec.V3, a: vec.V3, b: vec.V3, c: vec.V3) -> vec.V3 {
+    return simcontactsweep.barycentric(p, a, b, c)
+}
+
+fn miss(p: vec.V3) -> Hit { return Hit(2.0, p, vec.V3(0.0, 0.0, 0.0), false) }
+
+fn motion(t: u64[], i: u64, k: u64, start: f64, end: f64) -> simcontactsweep.Path {
+    return simcontactsweep.Path(corner(t, i, k, start), corner(t, i, k, end))
+}
+
+fn sweep(t: u64[], i: u64, x: vec.V3, y: vec.V3, gap: f64, start: f64, end: f64) -> Hit {
+    a = motion(t, i, 0, start, end)
+    b = motion(t, i, 1, start, end)
+    c = motion(t, i, 2, start, end)
+    h = simcontactsweep.vertex(simcontactsweep.Path(x, y), a, b, c, vec.V3(gap, gap, gap), false, fromBits(t[t.len - 2]))
+    return Hit(h.time, vec.add(y, h.delta), h.weights, h.limited)
+}
+
+fn firstHit(t: u64[], x: vec.V3, y: vec.V3, radius: f64, start: f64, end: f64, mut stack: u64[]) -> Hit {
+    if t.len == 0 || t[0] == 0 { return miss(y) }
+    gap = radius + fromBits(t[t.len - 1])
+    pad = vec.V3(gap, gap, gap)
+    low = vec.sub(mesh.lowest(x, y), pad)
+    high = vec.add(mesh.highest(x, y), pad)
+    best = miss(y)
+    count = 1
+    stack[0] = 0
+    while count > 0 {
+        count = count - 1
+        n = verifyclearance.node(t, stack[count])
+        lo = vec.load(t, n)
+        hi = vec.load(t, n + 3)
+        if low.x > hi.x || low.y > hi.y || low.z > hi.z || high.x < lo.x || high.y < lo.y || high.z < lo.z { continue }
+        first = t[n + 6]
+        if t[n + 7] == 0 {
+            stack[count] = first + 1
+            stack[count + 1] = first
+            count = count + 2
+        } else {
+            for i in first..first + t[n + 7] {
+                candidate = sweep(t, i, x, y, gap, start, end)
+                if candidate.time < best.time { best = candidate }
+            }
+        }
+    }
+    return best
+}
+
+// Sweep again after a slide. A correction at a wall can expose a floor or
+// a second wall that the original segment did not meet. Always sweep from
+// the same substep start, so an earlier barrier cannot be crossed on retry.
+// In a closing gap smaller than the diameter neither opposing plane is
+// feasible. Split the penetration and signal a limited response.
+fn project(t: u64[], x: vec.V3, y: vec.V3, radius: f64, start: f64, end: f64, mut stack: u64[]) -> Hit {
+    h = firstHit(t, x, y, radius, start, end, mut stack)
+    if h.time > 1.0 || h.limited { return h }
+    at = h.point
+    previous = h.normal
+    for j in 0..11 {
+        other = firstHit(t, x, at, radius, start, end, mut stack)
+        if other.time > 1.0 { return Hit(h.time, at, h.normal, false) }
+        if other.limited { return Hit(h.time, other.point, h.normal, true) }
+        if vec.dot(previous, other.normal) < -0.999999 {
+            return Hit(h.time, vec.mix(at, other.point, 0.5), h.normal, true)
+        }
+        at = other.point
+        previous = other.normal
+    }
+    return Hit(h.time, at, h.normal, true)
+}
+
+fn particle(w: vector, at: u64) -> simcontactsweep.Path {
+    return simcontactsweep.Path(xpbd.get(w, at + xpbd.BEFORE), xpbd.get(w, at))
+}
+
+fn pick(a: simcontactsweep.Path, b: simcontactsweep.Path, c: simcontactsweep.Path, i: u64) -> simcontactsweep.Path {
+    if i == 0 { return a }
+    if i == 1 { return b }
+    return c
+}
+
+fn value(v: vec.V3, i: u64) -> f64 {
+    if i == 0 { return v.x }
+    if i == 1 { return v.y }
+    return v.z
+}
+
+// Re-express a two-vertex contact in the order of the triangle's corners.
+fn onEdge(hit: simcontactsweep.Contact, k: u64) -> simcontactsweep.Contact {
+    w = hit.weights
+    if k == 1 { w = vec.V3(0.0, w.x, w.y) }
+    if k == 2 { w = vec.V3(w.y, 0.0, w.x) }
+    return simcontactsweep.Contact(hit.time, w, hit.delta, hit.limited)
+}
+
+fn denominator(weights: vec.V3, inverse: vec.V3) -> f64 {
+    return weights.x * weights.x * inverse.x + weights.y * weights.y * inverse.y + weights.z * weights.z * inverse.z
+}
+
+// All nine edge pairs and the three reverse vertex-face tests. A rod
+// segment uses just its single edge. Endpoints of the dynamic edges are
+// tested separately by project. Ignore an immovable feature so it cannot
+// mask a later collision on another side of a partially pinned triangle.
+fn meeting(a: simcontactsweep.Path, b: simcontactsweep.Path, c: simcontactsweep.Path, rod: bool, gaps: vec.V3, inverse: vec.V3, r: simcontactsweep.Path, s: simcontactsweep.Path, u: simcontactsweep.Path, friction: f64) -> simcontactsweep.Contact {
+    best = simcontactsweep.none()
+    sides = 3
+    if rod { sides = 1 }
+    for k in 0..sides {
+        j = (k + 1) % 3
+        if value(inverse, k) + value(inverse, j) <= 0.0 { continue }
+        p = pick(a, b, c, k)
+        q = pick(a, b, c, j)
+        for m in 0..3 {
+            x = pick(r, s, u, m)
+            y = pick(r, s, u, (m + 1) % 3)
+            hit = simcontactsweep.edge(p, q, x, y, value(gaps, k), value(gaps, j), friction)
+            if hit.time < best.time {
+                candidate = onEdge(hit, k)
+                if denominator(candidate.weights, inverse) > 0.0 { best = candidate }
+            }
+        }
+    }
+    if !rod {
+        for m in 0..3 {
+            x = pick(r, s, u, m)
+            hit = simcontactsweep.vertex(x, a, b, c, gaps, true, friction)
+            if hit.time < best.time && denominator(hit.weights, inverse) > 0.0 { best = hit }
+        }
+    }
+    return best
+}
+
+// Query the swept cloth primitive against the collider's swept BVH. A
+// second, tighter substep AABB test prunes triangles inside a broad leaf.
+fn feature(t: u64[], a: simcontactsweep.Path, b: simcontactsweep.Path, c: simcontactsweep.Path, rod: bool, gaps: vec.V3, inverse: vec.V3, start: f64, end: f64, mut stack: u64[]) -> simcontactsweep.Contact {
+    best = simcontactsweep.none()
+    gap = num.max(gaps.x, num.max(gaps.y, gaps.z))
+    pad = vec.V3(gap, gap, gap)
+    low = vec.sub(mesh.lowest(a.first, a.last), pad)
+    high = vec.add(mesh.highest(a.first, a.last), pad)
+    low = mesh.lowest(low, vec.sub(mesh.lowest(b.first, b.last), pad))
+    high = mesh.highest(high, vec.add(mesh.highest(b.first, b.last), pad))
+    low = mesh.lowest(low, vec.sub(mesh.lowest(c.first, c.last), pad))
+    high = mesh.highest(high, vec.add(mesh.highest(c.first, c.last), pad))
+    count = 1
+    stack[0] = 0
+    while count > 0 {
+        count = count - 1
+        n = verifyclearance.node(t, stack[count])
+        lo = vec.load(t, n)
+        hi = vec.load(t, n + 3)
+        if low.x > hi.x || low.y > hi.y || low.z > hi.z || high.x < lo.x || high.y < lo.y || high.z < lo.z { continue }
+        first = t[n + 6]
+        if t[n + 7] == 0 {
+            stack[count] = first + 1
+            stack[count + 1] = first
+            count = count + 2
+        } else {
+            for i in first..first + t[n + 7] {
+                r = motion(t, i, 0, start, end)
+                s = motion(t, i, 1, start, end)
+                u = motion(t, i, 2, start, end)
+                lower = mesh.lowest(mesh.lowest(r.first, r.last), mesh.lowest(mesh.lowest(s.first, s.last), mesh.lowest(u.first, u.last)))
+                upper = mesh.highest(mesh.highest(r.first, r.last), mesh.highest(mesh.highest(s.first, s.last), mesh.highest(u.first, u.last)))
+                if low.x > upper.x || low.y > upper.y || low.z > upper.z || high.x < lower.x || high.y < lower.y || high.z < lower.z { continue }
+                hit = meeting(a, b, c, rod, gaps, inverse, r, s, u, fromBits(t[t.len - 2]))
+                if hit.time < best.time { best = hit }
+            }
+        }
+    }
+    return best
+}
+
+fn correct(mut w: vector, i: u64, delta: vec.V3, stride: u64, touched: u64) {
+    at = w[xpbd.PARTICLES] + i * xpbd.PARTICLE
+    xpbd.put(mut w, at, vec.add(xpbd.get(w, at), delta))
+    if stride > 0 { w[w[xpbd.WORK] + stride * i + touched] = 1 }
+}
+
+// Minimum mass-weighted displacement satisfying sum(bi * dxi) = delta.
+// Pinned corners have zero inverse mass and remain fixed. A correction
+// marks all affected AVBD vertices to restart their BDF2 velocity history.
+fn couple(mut w: vector, t: u64[], ia: u64, ib: u64, ic: u64, rod: bool, start: f64, end: f64, stride: u64, touched: u64, mut stack: u64[]) -> bool {
+    a = xpbd.particle(w, ia)
+    b = xpbd.particle(w, ib)
+    c = xpbd.particle(w, ic)
+    inverse = vec.V3(fromBits(w[a + xpbd.INVERSE_MASS]), fromBits(w[b + xpbd.INVERSE_MASS]), fromBits(w[c + xpbd.INVERSE_MASS]))
+    if inverse.x + inverse.y + inverse.z <= 0.0 { return false }
+    margin = fromBits(t[t.len - 1])
+    gaps = vec.V3(margin + fromBits(w[a + xpbd.RADIUS]), margin + fromBits(w[b + xpbd.RADIUS]), margin + fromBits(w[c + xpbd.RADIUS]))
+    hit = feature(t, particle(w, a), particle(w, b), particle(w, c), rod, gaps, inverse, start, end, mut stack)
+    if hit.time > 1.0 { return false }
+    denom = denominator(hit.weights, inverse)
+    if !(denom > 0.0) { return false }
+    d = vec.mul(hit.delta, 1.0 / denom)
+    weights = hit.weights
+    if weights.x * inverse.x > 0.0 { correct(mut w, ia, vec.mul(d, weights.x * inverse.x), stride, touched) }
+    if weights.y * inverse.y > 0.0 { correct(mut w, ib, vec.mul(d, weights.y * inverse.y), stride, touched) }
+    if weights.z * inverse.z > 0.0 { correct(mut w, ic, vec.mul(d, weights.z * inverse.z), stride, touched) }
+    return true
+}
+
+// Point and coupled feature projections share the same substep endpoints.
+// Re-query after every pass, including triangles changed by a neighbour's
+// correction. A final point pass prevents an edge correction from driving
+// an endpoint through a wall. Plain step() skips this path entirely.
+fn cloth(mut w: vector, t: u64[], sub: u64, count: u64, stride: u64, touched: u64) -> u64 {
+    if t.len == 0 || t[0] == 0 || count == 0 { return 0 }
+    stack = verifyclearance.stack()
+    hits = 0
+    start = f64(sub) / f64(count)
+    end = f64(sub + 1) / f64(count)
+    for pass in 0..9 {
+        for i in 0..w[xpbd.PARTICLES + 1] {
+            at = w[xpbd.PARTICLES] + i * xpbd.PARTICLE
+            if w[at + xpbd.INVERSE_MASS] == 0 { continue }
+            hit = project(t, xpbd.get(w, at + xpbd.BEFORE), xpbd.get(w, at), fromBits(w[at + xpbd.RADIUS]), start, end, mut stack)
+            if hit.time <= 1.0 {
+                xpbd.put(mut w, at, hit.point)
+                if stride > 0 { w[w[xpbd.WORK] + stride * i + touched] = 1 }
+                hits = hits + 1
+            }
+        }
+        if pass == 8 { break }
+        active = 0
+        for i in 0..w[xpbd.TRIANGLES + 1] {
+            at = w[xpbd.TRIANGLES] + i * xpbd.TRIANGLE
+            if couple(mut w, t, w[at], w[at + 1], w[at + 2], false, start, end, stride, touched, mut stack) { active = active + 1 }
+        }
+        for i in 0..w[xpbd.SEGMENTS + 1] {
+            at = w[xpbd.SEGMENTS] + i * xpbd.SEGMENT
+            if couple(mut w, t, w[at], w[at + 1], w[at + 1], true, start, end, stride, touched, mut stack) { active = active + 1 }
+        }
+        hits = hits + active
+        if active == 0 { break }
+    }
+    return hits
+}

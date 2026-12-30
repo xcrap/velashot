@@ -49,6 +49,9 @@ id<MTLCommandQueue> mac_queue(void);
 id<MTLFunction> mac_function(NSString *source, NSString *name, NSString **why);
 id<MTLComputePipelineState> mac_pipeline(NSString *source, NSString *name, NSString **why);
 id<MTLComputePipelineState> mac_pipeline_with(NSString *source, NSString *name, NSArray<NSString *> *tests, NSString **why);
+NSString *mac_archive_source(NSString *source);
+id<MTLComputePipelineState> mac_compute_state(NSString *sourceKey, NSString *key, MTLComputePipelineDescriptor *shape, NSError **error);
+id<MTLRenderPipelineState> mac_sprite_state(NSString *source, MTLRenderPipelineDescriptor *shape, NSError **error);
 // Wait for a command buffer and turn a failure into text.
 bool mac_wait(id<MTLCommandBuffer> work, NSString *what, NSString **why);
 // ---- gpu_queue.m: work that nobody waits for yet ----
@@ -76,6 +79,7 @@ enum { MAC_CANVASES = 256, MAC_CANVAS_MOST = 1040 };
 id<MTLBuffer> mac_canvas(uint64_t slot);
 void mac_canvas_used(uint64_t slot);
 void mac_canvas_home(void);
+bool mac_canvas_rgb(uint64_t *c, uint64_t len, id<MTLBuffer> pixels);
 // Pixels that the GPU has come back at the first touch, but only one thread may touch them.
 // So call this before threads or the system get a canvas or anything else from Vela.
 static inline void mac_wake(const uint64_t *words, uint64_t len) {

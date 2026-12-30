@@ -59,7 +59,7 @@ for i, frame in enumerate(sys.argv[4].split(",")):
 ''')
         binary.chmod(0o755)
     cmd = [root/"velashot", "compare", "--film", "celadon", "--size", "16x16", "--bloodshot", path/"target",
-           "--velashot", path/"velashot", "--out", path, "--max-temporal", "0.5"]
+           "--velashot", path/"velashot", "--out", path, "--max-temporal", "0.5", "--min-speedup", "1000000", "--max-rss-ratio", "0"]
     p = sp.run(cmd, capture_output=True, text=True)
     assert p.returncode == 1, (p.stdout, p.stderr)
     receipt = next(path.glob("compare-*/report.json"))
@@ -70,3 +70,11 @@ for i, frame in enumerate(sys.argv[4].split(",")):
     invalid = sp.run(cmd + ["--bloodshot-revision", "</script>"], capture_output=True)
     assert invalid.returncode == 2
     assert scene["mae"] == 2 and scene["peak"] == 4 and scene["temporal_mae"] == 1
+
+    report = json.loads(receipt.read_text())
+    assert [v.split()[1] for v in report["failures"]] == ["temporal_mae", "speedup", "rss_ratio"]
+    assert report["cooldown_seconds"] == 0
+    assert scene["speedup"] > 0 and scene["rss_ratio"] > 0
+    assert scene["engines"]["velashot"]["peak_rss_bytes"] > 0
+    invalid = sp.run(cmd + ["--max-rss-ratio", "nan"], capture_output=True)
+    assert invalid.returncode == 2

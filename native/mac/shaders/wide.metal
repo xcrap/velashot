@@ -1,6 +1,6 @@
 // Made by translate.py from wide_core.metal and the packages below. Do not edit:
 // change those and run it again.
-// from 257a3c70b010f1ef139963b4012b2efacad925fc: bsdf bsdfcloth bsdffiber bsdffuzz bsdfwide light lightdome lightstar lighttree material materialvolume num oidn pyronoise pyrotile scene texture trace traceair tracefire tracegrain tracelamp tracelens tracemap tracemist tracepane tracepath tracephoton tracepick traceplan traceprobe tracereservoir traceshaft traceskin tracesmokebox tracesmokefine tracesmokejet tracesmokelamp tracesmokelobe tracesmokemany tracesmokewalk tracesmokewet tracestack tracestellar tracesurface traceveil tracevolume traceweather tracewide vec world worldcast worldwide
+// from 40c89c327ef5f44a76d9aae7a288ff53ab389aaf: bsdf bsdfcloth bsdffiber bsdffuzz bsdfwide light lightdome lightstar lighttree material materialvolume num oidn pyronoise pyrotile scene texture trace traceair tracefire tracegrain tracelamp tracelens tracemap tracemist tracepane tracepath tracephoton tracepick traceplan traceprobe tracereservoir traceshaft traceskin tracesmokebox tracesmokefine tracesmokejet tracesmokelamp tracesmokelobe tracesmokemany tracesmokewalk tracesmokewet tracestack tracestellar tracesurface traceveil tracevolume traceweather tracewide vec world worldcast worldwide
 
 // The part of the wide path tracer that is written by hand: numbers, random
 // keys, ray casts through Metal's structures. wide_paths.metal follows it, made
@@ -339,6 +339,7 @@ constant uint light_tableFarCount = 14u;
 constant uint light_tableFarList = 13u;
 constant uint light_tableHead = 24u;
 constant uint light_tableList = 6u;
+constant uint light_tableLocal = 21u;
 constant uint light_tableMeetCount = 10u;
 constant uint light_tableMeets = 9u;
 constant uint light_tableNear = 3u;
@@ -488,6 +489,7 @@ constant uint material_topAmount = 148u;
 constant uint material_topColor = 149u;
 constant uint material_topRoughness = 152u;
 constant uint material_topThreshold = 153u;
+constant uint material_transformBit = 0x10000000u;
 constant uint material_transmission = 39u;
 constant uint material_transmissionMask = 116u;
 constant uint material_transmissionRoughness = 40u;
@@ -816,6 +818,8 @@ constant uint tracesmokebox_SCRATCH = 64u;
 constant uint tracesmokebox_SECONDS = 14u;
 constant uint tracesmokebox_SEED = 0u;
 constant uint tracesmokebox_SETTINGS = 6u;
+constant uint tracesmokebox_SHADOWS = 74u;
+constant uint tracesmokebox_SHAPES = 73u;
 constant uint tracesmokebox_SKY = 24u;
 constant uint tracesmokebox_SOME = 54u;
 constant uint tracesmokebox_STILL = 2u;
@@ -874,15 +878,19 @@ constant uint tracesmokejet_SPEED = 17u;
 constant uint tracesmokejet_TIME = 16u;
 constant uint tracesmokelamp_AREA = 3u;
 constant uint tracesmokelamp_AXIS = 4u;
+constant uint tracesmokelamp_DOOR_U = 21u;
+constant uint tracesmokelamp_DOOR_V = 22u;
 constant uint tracesmokelamp_FLUX = 8u;
 constant uint tracesmokelamp_FRONT = 19u;
 constant uint tracesmokelamp_HIGH = 32u;
 constant uint tracesmokelamp_INNER = 11u;
 constant uint tracesmokelamp_KIND = 18u;
 constant uint tracesmokelamp_OUTER = 7u;
+constant uint tracesmokelamp_PACKED = 10u;
 constant uint tracesmokelamp_PLACE = 0u;
 constant uint tracesmokelamp_PROFILE = 20u;
 constant uint tracesmokelamp_ROW = 24u;
+constant uint tracesmokelamp_SOFT = 23u;
 constant uint tracesmokelamp_TABLE = 1024u;
 constant uint tracesmokelamp_U = 12u;
 constant uint tracesmokelamp_V = 15u;
@@ -964,6 +972,7 @@ constant uint tracewide_top = 8u;
 constant uint worldcast_none = 0xFFFFFFFFu;
 constant uint worldwide_clearSize = 16u;
 constant uint worldwide_derived = 188u;
+constant uint worldwide_extraAlpha = 61u;
 constant uint worldwide_extraBits = 27u;
 constant uint worldwide_extraClose = 43u;
 constant uint worldwide_extraCloseNormal = 52u;
@@ -977,6 +986,7 @@ constant uint worldwide_hasPaint = 8u;
 constant uint worldwide_hasSweep = 16u;
 constant uint worldwide_hasTangent = 4u;
 constant uint worldwide_hasUv = 1u;
+constant uint worldwide_hasVertexAlpha = 32u;
 constant uint worldwide_hasVolume = 256u;
 constant uint worldwide_indirect = 4u;
 constant uint worldwide_isCard = 1u;
@@ -3784,6 +3794,32 @@ static float tracesmokelamp_real(W_ w, uint at) {
     return real_of(w[at]);
 }
 
+static float tracesmokelamp_door(float width, float x) {
+    if (!(width > 0.0f)) {
+        return 1.0f;
+    }
+    return 1.0f - tracesmokebox_smooth(width - num_min(0.012f, width * 0.1f), width, num_abs(x));
+}
+
+template <typename W_>
+static float tracesmokelamp_projected(W_ w, uint table, float x, float y) {
+    float u = num_clamp(x * float(tracesmokelamp_WIDE) - 0.5f, 0.0f, float(tracesmokelamp_WIDE) - 1.0f);
+    float v = num_clamp(y * float(tracesmokelamp_HIGH) - 0.5f, 0.0f, float(tracesmokelamp_HIGH) - 1.0f);
+    uint i = uint(u);
+    uint j = uint(v);
+    uint right = i;
+    uint down = j;
+    if (i + 1u < tracesmokelamp_WIDE) {
+        right = i + 1u;
+    }
+    if (j + 1u < tracesmokelamp_HIGH) {
+        down = j + 1u;
+    }
+    float a = num_mix(real_of(w[table + j * tracesmokelamp_WIDE + i]), real_of(w[table + j * tracesmokelamp_WIDE + right]), u - float(i));
+    float b = num_mix(real_of(w[table + down * tracesmokelamp_WIDE + i]), real_of(w[table + down * tracesmokelamp_WIDE + right]), u - float(i));
+    return num_max(0.0f, num_mix(a, b, v - float(j)));
+}
+
 template <typename W_>
 static float tracesmokelamp_cell(W_ w, uint at, int x, int y) {
     int n = int(tracesmokelamp_WIDE);
@@ -3826,6 +3862,41 @@ static float tracesmokelamp_gain(W_ w, uint at, uint table, float3 way) {
 }
 
 template <typename W_>
+far_call static float tracesmokelamp_shape(W_ w, uint at, uint tables, float3 way) {
+    float mu = 0.0f - vec_dot(way, vec_load(w, at + tracesmokelamp_AXIS));
+    float outer = real_of(w[at + tracesmokelamp_OUTER]);
+    float k = 1.0f;
+    if (outer >= 0.0f) {
+        if (mu <= outer) {
+            return 0.0f;
+        }
+        k = tracesmokebox_smooth(outer, real_of(w[at + tracesmokelamp_INNER]), mu);
+    }
+    uint profile = w[at + tracesmokelamp_PROFILE];
+    if (w[at + tracesmokelamp_KIND] == 1u) {
+        if ((w[at + tracesmokelamp_FRONT] != 0u) && mu <= 0.0f) {
+            return 0.0f;
+        }
+        k = k * num_abs(mu);
+        if (outer >= 0.0f) {
+            float x = 0.0f - vec_dot(way, vec_unit(vec_load(w, at + tracesmokelamp_U))) / mu;
+            float y = 0.0f - vec_dot(way, vec_unit(vec_load(w, at + tracesmokelamp_V))) / mu;
+            k = k * tracesmokelamp_door(real_of(w[at + tracesmokelamp_DOOR_U]), x) * tracesmokelamp_door(real_of(w[at + tracesmokelamp_DOOR_V]), y);
+            if ((profile != 0u) && k > 0.0f) {
+                float half_ = 0.5f * outer / sqrt(num_max(1e-20f, 1.0f - outer * outer));
+                k = k * tracesmokelamp_projected(w, tables + (profile - 1u) * tracesmokelamp_TABLE, 0.5f + half_ * x, 0.5f - half_ * y);
+            }
+        }
+        if (w[at + tracesmokelamp_SOFT] != 0u) {
+            k = k * 0.25f;
+        }
+    } else if (profile != 0u) {
+        k = k * tracesmokelamp_gain(w, at, tables + (profile - 1u) * tracesmokelamp_TABLE, vec_mul(way, -1.0f));
+    }
+    return k;
+}
+
+template <typename W_>
 static tracesmokelamp_Beam tracesmokelamp_beam(W_ w, uint at, uint tables, float3 p, float a, float b) {
     float3 flux = vec_load(w, at + tracesmokelamp_FLUX);
     float3 axis = vec_load(w, at + tracesmokelamp_AXIS);
@@ -3844,21 +3915,11 @@ static tracesmokelamp_Beam tracesmokelamp_beam(W_ w, uint at, uint tables, float
     }
     float far = sqrt(d2);
     way = vec_mul(way, 1.0f / far);
-    float down = 0.0f - vec_dot(way, axis);
-    float k = 0.0f;
+    float k = tracesmokelamp_shape(w, at, tables, way);
     if (kind == 1u) {
-        if ((w[at + tracesmokelamp_FRONT] != 0u) && down < 0.0f) {
-            return tracesmokelamp_none();
-        }
-        k = real_of(w[at + tracesmokelamp_AREA]) * num_abs(down) / d2;
+        k = k * real_of(w[at + tracesmokelamp_AREA]) / d2;
     } else {
-        k = 1.0f / (d2 - real_of(w[at + tracesmokelamp_AREA]));
-    }
-    if (real_of(w[at + tracesmokelamp_OUTER]) >= 0.0f) {
-        k = k * tracesmokebox_smooth(real_of(w[at + tracesmokelamp_OUTER]), real_of(w[at + tracesmokelamp_INNER]), down);
-    }
-    if ((w[at + tracesmokelamp_PROFILE] != 0u) && k > 0.0f) {
-        k = k * tracesmokelamp_gain(w, at, tables + (w[at + tracesmokelamp_PROFILE] - 1u) * tracesmokelamp_TABLE, vec_mul(way, -1.0f));
+        k = k / (d2 - real_of(w[at + tracesmokelamp_AREA]));
     }
     return tracesmokelamp_Beam{way.x, way.y, way.z, far, flux.x * k, flux.y * k, flux.z * k};
 }
@@ -4634,15 +4695,39 @@ static bool tracesmokewalk_collides(W_ w, uint block, uint s, float3 p, float3 d
     return tracesmokewalk_track(w, block, s, p, d, far, time, false, r) == 0.0f;
 }
 
+template <typename W_>
+static bool tracesmokelamp_visible(W_ w, uint s, float3 p, uint lamp) {
+    if (w[s + tracesmokebox_SHADOWS] == 0u) {
+        return true;
+    }
+    uint grid = s + w[s + tracesmokebox_SHADOWS];
+    float3 base = vec_load(w, grid + 3u);
+    float3 scale = vec_load(w, grid + 6u);
+    float3 q = vec_scale(vec_sub(p, base), scale);
+    uint x = uint(num_clamp(q.x, 0.0f, float(w[grid] - 1u)));
+    uint y = uint(num_clamp(q.y, 0.0f, float(w[grid + 1u] - 1u)));
+    uint z = uint(num_clamp(q.z, 0.0f, float(w[grid + 2u] - 1u)));
+    return (uint(real_of(w[grid + 9u + (z * w[grid + 1u] + y) * w[grid] + x])) & (1u << lamp)) == 0u;
+}
+
 template <typename W_, typename R_>
 static float tracesmokewalk_left(W_ w, uint block, uint s, float3 p, float3 d, float far, float time, R_ r) {
     return tracesmokewalk_track(w, block, s, p, d, far, time, true, r);
 }
 
+template <typename W_>
+static float tracesmokelamp_pointShape(W_ w, uint s, uint j, float3 way) {
+    if (w[s + tracesmokebox_SHAPES] == 0u) {
+        return 1.0f;
+    }
+    uint base = s + w[s + tracesmokebox_SHAPES];
+    return tracesmokelamp_shape(w, base + (8u + j) * tracesmokelamp_ROW, base + tracesmokelamp_PACKED * tracesmokelamp_ROW, way);
+}
+
 template <typename W_, typename R_>
 far_call static float3 tracesmokewalk_gather(W_ w, uint block, uint s, tracesmokebox_Phase h, float3 p, float3 d, float time, float relax, R_ r) {
     float3 sum = float3(0.0f, 0.0f, 0.0f);
-    if (w[s + tracesmokebox_SUNNY] != 0u) {
+    if ((w[s + tracesmokebox_SUNNY] != 0u) && tracesmokelamp_visible(w, s, p, 0u)) {
         float3 way = vec_load(w, s + tracesmokebox_SUN);
         float share = tracesmokebox_turned(h, vec_dot(d, way), relax);
         if (share > 1e-06f) {
@@ -4652,13 +4737,13 @@ far_call static float3 tracesmokewalk_gather(W_ w, uint block, uint s, tracesmok
     for (uint k = 0u; k < 2u; k++) {
         uint at = s + tracesmokebox_LAMPS + k * 8u;
         float soft = real_of(w[at + 3u]);
-        if (soft > 0.0f) {
+        if (soft > 0.0f && tracesmokelamp_visible(w, s, p, k + 9u)) {
             float3 to = vec_sub(vec_load(w, at), p);
             float square = num_max(vec_dot(to, to), 1e-06f);
             float far = sqrt(square);
             float3 way = vec_mul(to, 1.0f / far);
             float share = num_min(tracesmokebox_turned(h, vec_dot(d, way), relax), 2.5f);
-            sum = vec_add(sum, vec_mul(vec_load(w, at + 4u), share * tracesmokewalk_left(w, block, s, p, way, far, time, r) / (square + num_max(soft, 0.25f))));
+            sum = vec_add(sum, vec_mul(vec_load(w, at + 4u), share * tracesmokelamp_pointShape(w, s, k, way) * tracesmokewalk_left(w, block, s, p, way, far, time, r) / (square + num_max(soft, 0.25f))));
         }
     }
     float mu = 2.0f * tracesmokebox_draw(r) - 1.0f;
@@ -4987,7 +5072,7 @@ far_call static float tracesmokemany_point(W_ w, uint block, float3 p, float3 d,
     uint g = block + w[block + tracesmokebox_LIGHT];
     uint turn = block + w[s + tracesmokebox_TURN];
     float3 q = tracesmokemany_spot(w, g, p);
-    bool sunny = w[s + tracesmokebox_SUNNY] != 0u;
+    bool sunny = (w[s + tracesmokebox_SUNNY] != 0u) && tracesmokelamp_visible(w, s, p, 0u);
     float3 sun = vec_load(w, s + tracesmokebox_SUN);
     float3 sunlight = vec_load(w, s + tracesmokebox_SUNLIGHT);
     float bright = 0.0f;
@@ -5023,7 +5108,7 @@ far_call static float tracesmokemany_point(W_ w, uint block, float3 p, float3 d,
         }
         for (uint j = 0u; j < 2u; j++) {
             uint at = s + tracesmokebox_LAMPS + j * 8u;
-            if (real_of(w[at + 3u]) > 0.0f) {
+            if (real_of(w[at + 3u]) > 0.0f && tracesmokelamp_visible(w, s, p, j + 9u)) {
                 float3 way = vec_sub(vec_load(w, at), p);
                 float d2 = vec_dot(way, way);
                 way = vec_mul(way, 1.0f / sqrt(num_max(d2, 1e-06f)));
@@ -5033,7 +5118,7 @@ far_call static float tracesmokemany_point(W_ w, uint block, float3 p, float3 d,
                 } else {
                     turned = num_clamp(turned * round, 0.3f, 8.5f);
                 }
-                l = tracesmokemany_more(l, way, tracesmokebox_luma(vec_load(w, at + 4u)) / (d2 + real_of(w[at + 3u])), turned);
+                l = tracesmokemany_more(l, way, tracesmokebox_luma(vec_load(w, at + 4u)) * tracesmokelamp_pointShape(w, s, j, way) / (d2 + real_of(w[at + 3u])), turned);
             }
         }
         float fire = 0.0f;
@@ -6258,6 +6343,22 @@ static float texture_safeCoord(float x) {
     return x;
 }
 
+template <typename BANK_>
+static float3 material_mapped(BANK_ bank, uint base, uint map, float u, float v, float point) {
+    uint id = (map >> 16u) & material_indexBits;
+    if ((id == 0u) || id > bank[base]) {
+        return float3(u, v, 0.0f);
+    }
+    uint head = base + bank[base + id];
+    if ((bank[head] != 2u) || (bank[head + 1u] != 1u) || (bank[head + 2u] != 3u)) {
+        return float3(u, v, 0.0f);
+    }
+    float3 p = float3(u, v, point);
+    float a = vec_dot(vec_load(bank, head + texture_head), p);
+    float b = vec_dot(vec_load(bank, head + texture_head + 3u), p);
+    return float3(a, b, 0.0f);
+}
+
 static uint texture_half(uint n, uint level) {
     uint m = n >> level;
     if (m == 0u) {
@@ -6362,6 +6463,17 @@ far_call static texture_Rgba tracemap_tap(W_ w, uint map, tracemap_Uv q) {
     float ay = q.ay * high;
     float bx = q.bx * wide;
     float by = q.by * high;
+    if ((map & material_transformBit) != 0u) {
+        float3 point = material_mapped(w, scene_word(w, 11u), map, q.x, q.y, 1.0f);
+        float3 da = material_mapped(w, scene_word(w, 11u), map, q.ax, q.ay, 0.0f);
+        float3 db = material_mapped(w, scene_word(w, 11u), map, q.bx, q.by, 0.0f);
+        u = texture_safeCoord(point.x);
+        v = texture_safeCoord(point.y);
+        ax = da.x * wide;
+        ay = da.y * high;
+        bx = db.x * wide;
+        by = db.y * high;
+    }
     float xx = ax * ax + bx * bx;
     float xy = ax * ay + bx * by;
     float yy = ay * ay + by * by;
@@ -6462,6 +6574,11 @@ static texture_Rgba tracemap_tapLevel(W_ w, uint map, float x, float y, float le
     uint n = tracemap_levels(w, at);
     float u = texture_safeCoord(x);
     float v = texture_safeCoord(y);
+    if ((map & material_transformBit) != 0u) {
+        float3 t = material_mapped(w, scene_word(w, 11u), map, x, y, 1.0f);
+        u = texture_safeCoord(t.x);
+        v = texture_safeCoord(t.y);
+    }
     float k = num_clamp(level, 0.0f, float(n - 1u));
     uint i = uint(k);
     texture_Rgba a = material_lookLevel(w, map, at, u, v, i);
@@ -7401,8 +7518,10 @@ far_call static void tracesurface_maps(S_ s, W_ w, uint m, VIEW_ view, bool reli
         tracesurface_put(s, bsdfwide_tissue, num_clamp01(tracemap_value(w, look_word(w, m, material_subsurfaceMask), 1.0f, s, bsdfwide_spot)));
         s[bsdfwide_tissue + 1u] = 0u;
     }
+    float packedAo = 1.0f;
     if (look_word(w, m, material_metallicRoughnessMap) != 0u) {
         float3 c = tracesurface_colorMap(w, s, look_word(w, m, material_metallicRoughnessMap), tracesurface_mapsUv);
+        packedAo = c.x;
         tracesurface_scaleBy(s, bsdfwide_rough, c.y);
         tracesurface_scaleBy(s, bsdfwide_metal, c.z);
         if (both) {
@@ -7425,8 +7544,11 @@ far_call static void tracesurface_maps(S_ s, W_ w, uint m, VIEW_ view, bool reli
     }
     if (look_word(w, m, material_aoMap) != 0u) {
         float k = num_clamp01(tracesurface_masked(w, s, m, material_aoStrength, material_aoStrengthMask));
-        float3 c = tracesurface_colorMap(w, s, look_word(w, m, material_aoMap), tracesurface_mapsUv);
-        tracesurface_put(s, bsdfwide_ao, num_mix(1.0f, num_clamp01(c.x), k));
+        if (look_word(w, m, material_aoMap) != look_word(w, m, material_metallicRoughnessMap)) {
+            float3 c = tracesurface_colorMap(w, s, look_word(w, m, material_aoMap), tracesurface_mapsUv);
+            packedAo = c.x;
+        }
+        tracesurface_put(s, bsdfwide_ao, num_mix(1.0f, num_clamp01(packedAo), k));
     }
     if (any) {
         tracesurface_put(s, tracesurface_bumps, num_max(0.0f, tracesurface_masked(w, s, m, material_normalStrength, material_normalStrengthMask)));
@@ -9323,6 +9445,147 @@ static void light_nothing(OUT_ out) {
     out[light_deltaAt] = 0u;
 }
 
+static float light_energy(float3 c) {
+    return 0.5f * (0.2126f * c.x + 0.7152f * c.y + 0.0722f * c.z + num_max(c.x, num_max(c.y, c.z)));
+}
+
+static float lighttree_cosLess(float sa, float ca, float sb, float cb) {
+    if (ca >= cb) {
+        return 1.0f;
+    }
+    return num_clamp(ca * cb + sa * sb, -1.0f, 1.0f);
+}
+
+template <typename W_>
+static float light_localWeight(W_ w, uint at, float3 p, float3 n) {
+    uint kind = lamp_word(w, at, light_kindAt);
+    if ((kind == 5u) || (kind == 7u)) {
+        return 0.0f;
+    }
+    float3 to = vec_sub(vec_load(w, at + light_centerAt), p);
+    float d2 = vec_dot(to, to);
+    float flux = light_energy(vec_load(w, at + light_powerAt));
+    bool point = kind == 6u;
+    bool cone = (kind == 4u) || (point && real_of(lamp_word(w, at, light_outerAt)) >= 0.0f);
+    bool two = !cone && (lamp_word(w, at, light_frontAt) == 0u);
+    bool faces = vec_dot(n, n) > 0.25f;
+    float3 axis = vec_load(w, at + light_axisAt);
+    float r = real_of(lamp_word(w, at, light_radiusAt));
+    float extent = r;
+    float depth = r;
+    float denom = d2;
+    float outer = 0.0f;
+    if (cone) {
+        outer = real_of(lamp_word(w, at, light_outerAt));
+    }
+    float edge = outer;
+    if (point) {
+        denom = denom + real_of(lamp_word(w, at, light_softAt));
+    } else {
+        float3 u = vec_load(w, at + light_uAt);
+        float3 v = vec_load(w, at + light_vAt);
+        r = 0.5f * sqrt(vec_dot(u, u) + vec_dot(v, v) + 2.0f * num_abs(vec_dot(u, v)));
+        extent = 0.5f * (num_abs(vec_dot(n, u)) + num_abs(vec_dot(n, v)));
+        depth = 0.5f * (num_abs(vec_dot(axis, u)) + num_abs(vec_dot(axis, v)));
+        flux = flux * real_of(lamp_word(w, at, light_areaAt));
+        if ((kind == 2u) || (kind == 3u)) {
+            flux = flux * 0.25f;
+        }
+        float x = real_of(lamp_word(w, at, light_doorUAt));
+        float y = real_of(lamp_word(w, at, light_doorVAt));
+        if ((cone && outer > 0.0f) && (x > 0.0f || y > 0.0f)) {
+            float radius = light_root(1.0f - outer * outer) / outer;
+            if (!(x > 0.0f && x < radius)) {
+                x = radius;
+            }
+            if (!(y > 0.0f && y < radius)) {
+                y = radius;
+            }
+            float diagonal = sqrt(1.0f + x * x + y * y);
+            edge = num_max(edge, 1.0f / diagonal);
+            float area = 4.0f / num_pi() * num_atan(x * y / diagonal);
+            flux = flux * sqrt(num_clamp(area / num_max(1e-20f, 2.0f * (1.0f - edge)), 0.0001f, 1.0f));
+        }
+    }
+    float slack = 1e-05f * num_max(1.0f, sqrt(d2) + r);
+    if (faces && vec_dot(n, to) + extent <= -slack) {
+        return 0.0f;
+    }
+    if ((!two && (cone || !point)) && depth - vec_dot(axis, to) <= -slack) {
+        return 0.0f;
+    }
+    if (d2 > r * r * 1.0002f && d2 > 1e-20f) {
+        float inv = 1.0f / sqrt(d2);
+        float3 way = vec_mul(to, inv);
+        float su = num_min(1.0f, r * inv);
+        float cu = light_root(1.0f - su * su);
+        if (!point || cone) {
+            float ct = num_clamp(-vec_dot(axis, way), -1.0f, 1.0f);
+            if (two) {
+                ct = num_abs(ct);
+            }
+            float send = lighttree_cosLess(light_root(1.0f - ct * ct), ct, su, cu);
+            if (send <= edge - 0.0002f) {
+                return 0.0f;
+            }
+            if (!point) {
+                flux = flux * num_max(0.0001f, send);
+            }
+            if (cone) {
+                flux = flux * num_max(0.0001f, light_smooth(outer, real_of(lamp_word(w, at, light_innerAt)), send + 0.0002f));
+            }
+        }
+        if (faces) {
+            float ci = num_clamp(vec_dot(n, way), -1.0f, 1.0f);
+            float receive = lighttree_cosLess(light_root(1.0f - ci * ci), ci, su, cu);
+            if (receive <= -0.0002f) {
+                return 0.0f;
+            }
+            flux = flux * num_max(0.0001f, receive);
+        }
+    }
+    return num_clamp(flux / num_max(denom, num_max(0.25f * r * r, 0.0001f)), 1e-28f, 1e+28f);
+}
+
+template <typename W_, typename T_>
+far_call static lighttree_Pick light_localPick(W_ w, T_ t, float3 p, float3 n, float u, uint target) {
+    uint weights[16u] = {};
+    float total = 0.0f;
+    uint live = 0u;
+    for (uint i = 0u, i_end = t[light_tablePicked]; i < i_end; i++) {
+        uint id = t[t[light_tableList] + 2u * i];
+        float value = light_localWeight(w, light_recordOf(w, id), p, n);
+        weights[i] = word_of(value);
+        total = total + value;
+        if (value > 0.0f) {
+            live = live + 1u;
+        }
+    }
+    if (live == 0u) {
+        return lighttree_Pick{0u, 0.0f};
+    }
+    float floor = total * 1e-06f;
+    total = total + float(live) * floor;
+    float run = 0.0f;
+    lighttree_Pick found = lighttree_Pick{0u, 0.0f};
+    for (uint i = 0u, i_end = t[light_tablePicked]; i < i_end; i++) {
+        float value = real_of(weights[i]);
+        if (!(value > 0.0f)) {
+            continue;
+        }
+        uint id = t[t[light_tableList] + 2u * i];
+        run = run + value + floor;
+        if ((target != light_domeLight) && (target != id)) {
+            continue;
+        }
+        found = lighttree_Pick{id, (value + floor) / total};
+        if ((target == id) || run > u * total) {
+            return found;
+        }
+    }
+    return found;
+}
+
 static float lighttree_below(float u) {
     return num_clamp(u, 0.0f, 0.99999999999f);
 }
@@ -9348,13 +9611,6 @@ static float lighttree_along(float3 n, float x, float y, float z) {
 
 static float lighttree_root(float x) {
     return sqrt(num_max(0.0f, x));
-}
-
-static float lighttree_cosLess(float sa, float ca, float sb, float cb) {
-    if (ca >= cb) {
-        return 1.0f;
-    }
-    return num_clamp(ca * cb + sa * sb, -1.0f, 1.0f);
 }
 
 static float lighttree_sinLess(float sa, float ca, float sb, float cb) {
@@ -9494,7 +9750,7 @@ static lighttree_Pick lighttree_sample(T_ t, uint at, float3 p, float3 n, float 
 }
 
 template <typename W_>
-static float3 light_pointFlux(W_ w, uint at, float3 way, float d2) {
+far_call static float3 light_pointFlux(W_ w, uint at, float3 way, float d2) {
     float k = 1.0f;
     float down = vec_dot(way, vec_load(w, at + light_axisAt));
     if (real_of(lamp_word(w, at, light_outerAt)) >= 0.0f) {
@@ -9654,16 +9910,22 @@ static void light_sample(W_ w, T_ t, float3 p, float3 from, float3 n, float a, f
     float u = num_clamp((select - share) / (1.0f - share), 0.0f, 0.99999999999f);
     uint id = 0u;
     float pick = 0.0f;
-    if ((t[light_tableTree] != 0u) && u >= real_of(t[light_tableFar])) {
+    bool local = t[light_tableLocal] != 0u;
+    if (((t[light_tableTree] != 0u) || local) && u >= real_of(t[light_tableFar])) {
         float far = real_of(t[light_tableFar]);
-        lighttree_Pick found = lighttree_sample(t, t[light_tableTree], from, n, (u - far) / (1.0f - far));
+        lighttree_Pick found = lighttree_Pick{0u, 0.0f};
+        if (local) {
+            found = light_localPick(w, t, from, n, (u - far) / (1.0f - far), light_domeLight);
+        } else {
+            found = lighttree_sample(t, t[light_tableTree], from, n, (u - far) / (1.0f - far));
+        }
         id = found.light;
         pick = found.chance * real_of(t[light_tableNear]);
     } else {
         uint list = t[light_tableList];
         uint left = 0u;
         uint right = t[light_tablePicked] - 1u;
-        if (t[light_tableTree] != 0u) {
+        if ((t[light_tableTree] != 0u) || local) {
             list = t[light_tableFarList];
             right = t[light_tableFarCount] - 1u;
             u = u / real_of(t[light_tableFar]);
@@ -10209,6 +10471,22 @@ static float light_chanceOf(T_ t, uint id, float3 from, float3 n) {
     return real_of(t[light_tableNear]) * lighttree_chanceOf(t, t[light_tableTree], from, n, t[t[light_tableRanks] + id]);
 }
 
+template <typename W_, typename T_>
+static float light_shareOf(W_ w, T_ t, uint id, float3 from, float3 n) {
+    uint kind = lamp_word(w, light_recordOf(w, id), light_kindAt);
+    if ((kind == 5u) || (kind == 7u)) {
+        return real_of(t[light_tableHead + id]);
+    }
+    if (t[light_tableLocal] != 0u) {
+        lighttree_Pick found = light_localPick(w, t, from, n, 0.0f, id);
+        return real_of(t[light_tableNear]) * found.chance;
+    }
+    if (!(real_of(t[light_tableHead + id]) > 0.0f)) {
+        return 0.0f;
+    }
+    return light_chanceOf(t, id, from, n);
+}
+
 static float light_ratio(float x, float w, float k, float v) {
     float a = x - 0.5f * w;
     float b = x + 0.5f * w;
@@ -10243,7 +10521,7 @@ static float light_density(W_ w, T_ t, uint id, float3 o, float3 way, float far,
     if ((lamp_word(w, at, light_frontAt) != 0u) && side >= 0.0f) {
         return 0.0f;
     }
-    float pick = light_chanceOf(t, id, from, n);
+    float pick = light_shareOf(w, t, id, from, n);
     return pick * far * far / num_max(1e-15f, num_abs(side) * real_of(lamp_word(w, at, light_areaAt))) * light_portalDensity(w, at, o, vec_mul(way, far));
 }
 
@@ -10418,7 +10696,11 @@ template <typename W_>
 static float worldcast_mapRed(W_ w, uint map, float u, float v) {
     uint base = scene_word(w, 11u);
     uint head = base + w[base + (map & material_indexBits)];
-    texture_Rgba c = material_lookLevel(w, map, head, u, 1.0f - v, 0u);
+    float3 t = float3(u, 1.0f - v, 0.0f);
+    if ((map & material_transformBit) != 0u) {
+        t = material_mapped(w, base, map, t.x, t.y, 1.0f);
+    }
+    texture_Rgba c = material_lookLevel(w, map, head, t.x, t.y, 0u);
     return c.r;
 }
 
@@ -11238,7 +11520,7 @@ static float3 bsdfwide_escapes(S_ s, float3 d, float3 below, float3 total, float
         float part = num_clamp01(shine / num_max(whole, 1e-06f)) * (1.0f - alpha);
         float k = inner + (direct - inner) * part;
         float color = real_of(s[bsdfwide_scratch + 12u + c]);
-        bsdfwide_put(s, bsdfwide_path + c, (1.0f - real_of(s[bsdfwide_scratch + 9u + c])) * (1.0f - k) / num_max(1e-06f, 1.0f - k * whole * color * color) * real_of(s[bsdfwide_scratch + 15u + c]));
+        bsdfwide_put(s, bsdfwide_path + c, (1.0f - real_of(s[bsdfwide_scratch + 9u + c])) * (1.0f - k) / num_max(1e-06f, 1.0f - k * whole * color) * real_of(s[bsdfwide_scratch + 15u + c]));
     }
     return vec_load(s, bsdfwide_path);
 }
@@ -11751,7 +12033,7 @@ static void traceskin_arrive(S_ s, K_ k, uint at, bool base) {
 }
 
 template <typename W_, typename R_, typename K_>
-static bool traceskin_receiver(W_ w, uint object, float3 start, float3 axis, float far, float time, float side, R_ r, K_ k, uint to) {
+static bool traceskin_receiver(W_ w, uint object, float3 start, float3 axis, float far, float time, float side, float metalDraw, R_ r, K_ k, uint to) {
     float3 d = vec_mul(axis, -1.0f);
     worldcast_Hit h = worldcast_solid(w, start, d, far, worldwide_shadow, time);
     if (!h.found || (h.object != object)) {
@@ -11774,6 +12056,12 @@ static bool traceskin_receiver(W_ w, uint object, float3 start, float3 axis, flo
     if (((look_word(w, m, material_subsurfaceMask) != 0u) || (look_word(w, m, material_roughnessMap) != 0u)) && real_of(r[bsdfwide_tissue]) < 0.5f) {
         return false;
     }
+    if ((look_word(w, m, material_metallicMap) != 0u) || (look_word(w, m, material_metallicRoughnessMap) != 0u)) {
+        float metal_ = real_of(r[bsdfwide_metal]);
+        if (metal_ >= 1.0f || metalDraw < metal_) {
+            return false;
+        }
+    }
     vec_store(k, to, vec_add(start, vec_mul(d, h.t)));
     vec_store(k, to + 3u, traceskin_normalOf(w, r));
     vec_store(k, to + 6u, g);
@@ -11786,7 +12074,7 @@ static float3 traceskin_fade(float3 d, float x) {
 
 template <typename S_, typename W_, typename R_, typename K_>
 static float3 traceskin_emerge(S_ s, W_ w, uint object, float time, float width, float a, ulong salt, R_ r, K_ k) {
-    if (traceskin_chance(salt, 1u) >= real_of(s[bsdfwide_tissue])) {
+    if (real_of(s[bsdfwide_metal]) >= 1.0f || traceskin_chance(salt, 1u) >= real_of(s[bsdfwide_tissue])) {
         return traceskin_each(1.0f);
     }
     uint m = s[bsdfwide_look];
@@ -11796,7 +12084,7 @@ static float3 traceskin_emerge(S_ s, W_ w, uint object, float time, float width,
     float3 f = vec_load(s, bsdfwide_f0);
     if (pf > 0.0f) {
         spec = num_clamp(sum + pf, 0.25f, 0.9f);
-    } else if (num_max(f.x, num_max(f.y, f.z)) > 0.0f || real_of(s[bsdfwide_coat]) > 0.0f) {
+    } else if (num_max(f.x, num_max(f.y, f.z)) > 0.0f || real_of(s[bsdfwide_glossPick]) > 0.0f || real_of(s[bsdfwide_coat]) > 0.0f) {
         spec = num_clamp(sum, 0.25f, 0.6f);
     }
     if (traceskin_chance(salt, 2u) < spec) {
@@ -11815,7 +12103,7 @@ static float3 traceskin_emerge(S_ s, W_ w, uint object, float time, float width,
             return traceskin_each(0.0f);
         }
         float3 gain = vec_load(k, traceskin_found);
-        vec_store(s, bsdfwide_kd, traceskin_each(real_of(s[bsdfwide_ao])));
+        vec_store(s, bsdfwide_kd, traceskin_each(real_of(s[bsdfwide_ao]) * (1.0f - real_of(s[bsdfwide_metal]))));
         s[bsdfwide_matte] = 0u;
         if (real_of(s[bsdfwide_fuzz]) > 0.0f) {
             gain = vec_mul(gain, 1.0f - cover);
@@ -11843,7 +12131,7 @@ static float3 traceskin_emerge(S_ s, W_ w, uint object, float time, float width,
     float3 y = vec_cross(axis, x);
     float3 start = vec_add(p, vec_add(vec_mul(axis, high), vec_add(vec_mul(x, ring.a * far), vec_mul(y, ring.b * far))));
     float step = vec_length(vec_sub(traceskin_off(w, p, axis), p));
-    if (high > step && traceskin_receiver(w, object, start, axis, 2.0f * high, time, 1.0f, r, k, traceskin_place)) {
+    if (high > step && traceskin_receiver(w, object, start, axis, 2.0f * high, time, 1.0f, traceskin_chance(salt, 5u), r, k, traceskin_place)) {
         dist = num_max(far, vec_length(vec_sub(vec_load(k, traceskin_place), p)));
         scale = far / (dist * num_abs(vec_dot(axis, vec_load(k, traceskin_place + 6u))));
     }
@@ -11855,7 +12143,7 @@ static float3 traceskin_emerge(S_ s, W_ w, uint object, float time, float width,
     if (thin > 0.15f) {
         float3 g = vec_load(k, traceskin_place + 6u);
         float3 inside = traceskin_off(w, vec_load(k, traceskin_place), vec_mul(g, -1.0f));
-        if (traceskin_receiver(w, object, inside, g, 12.0f * num_max(real_of(look_word(w, m, material_subsurface)), num_max(d.x, num_max(d.y, d.z))), time, -1.0f, r, k, traceskin_other)) {
+        if (traceskin_receiver(w, object, inside, g, 12.0f * num_max(real_of(look_word(w, m, material_subsurface)), num_max(d.x, num_max(d.y, d.z))), time, -1.0f, traceskin_chance(salt, 6u), r, k, traceskin_other)) {
             float3 share = vec_mul(traceskin_fade(d, vec_length(vec_sub(vec_load(k, traceskin_place), vec_load(k, traceskin_other)))), 0.5f * thin);
             float odds = num_max(share.x, num_max(share.y, share.z));
             if (traceskin_chance(salt, 4u) < odds) {
@@ -12001,7 +12289,7 @@ static float3 tracelamp_gray(float x) {
 
 template <typename S_, typename T_>
 static float3 tracelamp_steer(S_ s, T_ t) {
-    if ((t[light_tableTree] == 0u) || (s[bsdfwide_hair] != 0u) || real_of(s[bsdfwide_through]) > 0.0f) {
+    if (((t[light_tableTree] == 0u) && (t[light_tableLocal] == 0u)) || (s[bsdfwide_hair] != 0u) || real_of(s[bsdfwide_through]) > 0.0f) {
         return tracelamp_gray(0.0f);
     }
     float3 n = vec_load(s, bsdfwide_frame + 6u);
@@ -12427,7 +12715,7 @@ far_call static bsdf_Value bsdfwide_eval(S_ s, W_ w, float3 dir) {
         glossy = vec_mul(glossy, keep);
         if (nl > 0.0f) {
             float q = bsdffuzz_density(v, d, real_of(s[bsdfwide_fuzzTerms]), real_of(s[bsdfwide_fuzzTerms + 1u]));
-            glossy = vec_add(glossy, vec_mul(vec_load(s, bsdfwide_fuzzTint), (1.0f - keep) * q));
+            diffuse = vec_add(diffuse, vec_mul(vec_load(s, bsdfwide_fuzzTint), (1.0f - keep) * q));
             pdf = pdf + pf * q;
         }
     }
@@ -13855,6 +14143,15 @@ static uint tracewide_budget(O_ o, B_ b, uint id, uint seen, uint far, bool rim,
     return some;
 }
 
+static float3 trace_lightRange(float3 c) {
+    float top = num_max(c.x, num_max(c.y, c.z));
+    float gain = 1.0f;
+    if (top > 65000.0f) {
+        gain = 65000.0f / top;
+    }
+    return float3(num_clamp(c.x * gain, 0.0f, 65000.0f), num_clamp(c.y * gain, 0.0f, 65000.0f), num_clamp(c.z * gain, 0.0f, 65000.0f));
+}
+
 struct tracewide_Pixel {
     uint count;
     ulong seed;
@@ -14099,9 +14396,7 @@ static void tracewide_pixel_finish(W_ w, T_ t, LUT_ lut, O_ o, DIGITS_ digits, P
     float exposure = real_of(plan_word(o, traceplan_exposure));
     float c = exposure / float(z_.count);
     if (!z_.keeps) {
-        for (uint i = 0u; i < 3u; i++) {
-            film[to + i] = word_of(num_clamp((real_of(b[i]) + real_of(b[4u + i])) * c, 0.0f, 65000.0f));
-        }
+        vec_store(film, to, trace_lightRange(vec_mul(vec_add(vec_load(b, 0u), vec_load(b, 4u)), c)));
         return;
     }
     for (uint lobe = 0u; lobe < 2u; lobe++) {
@@ -15859,6 +16154,10 @@ static bool worldcast_covered(W_ w, uint look, uint triangle, float u, float v, 
     float t = real_of(w[e + 1u]) * a + real_of(w[e + 3u]) * u + real_of(w[e + 5u]) * v;
     float k = real_of(look_word(w, m, material_uvScale));
     float alpha = num_clamp01(worldcast_mapRed(w, map, s * k, t * k));
+    if ((w[e + worldwide_extraBits] & worldwide_hasVertexAlpha) != 0u) {
+        uint at = e + worldwide_extraAlpha;
+        alpha = alpha * (a * real_of(w[at]) + u * real_of(w[at + 1u]) + v * real_of(w[at + 2u]));
+    }
     float cutoff = real_of(look_word(w, m, material_alphaCutoff));
     if (cutoff > 0.0f) {
         return alpha >= cutoff;
@@ -15920,6 +16219,35 @@ struct WideBox {
     return {t > 0.f, true, t};
 }
 
+// A long narrow triangle can produce a positive hardware distance even
+// when the ray starts in front of it and points away. Test the plane in
+// coordinates relative to the ray, using the two shorter edges for stability.
+static bool behind_origin(Scene w, worldcast_Hit h, float3 o, float3 d, float time) {
+    bool moving = (tracesurface_bitsOf(w, h.triangle) & worldwide_hasSweep) != 0u;
+    float3 a = tracesurface_corner(w, h, 0, time, moving, false);
+    float3 b = tracesurface_corner(w, h, 1, time, moving, false);
+    float3 c = tracesurface_corner(w, h, 2, time, moving, false);
+    float3 x = b - a, y = c - b, z = a - c;
+    float3x3 basis(1.f);
+    float3 delta = -o;
+    if (w[w[14] + h.object * worldwide_objectSize] == 1u) {
+        basis = float3x3(worldcast_poseAxis(w, h.object, 0, time),
+                         worldcast_poseAxis(w, h.object, 1, time),
+                         worldcast_poseAxis(w, h.object, 2, time));
+        delta += worldcast_poseAxis(w, h.object, 3, time);
+        x = basis * x;
+        y = basis * y;
+        z = basis * z;
+    }
+    float xx = dot(x, x), yy = dot(y, y), zz = dot(z, z);
+    float3 n = cross(z, x), anchor = a;
+    if (xx >= yy && xx >= zz) { n = cross(y, z); anchor = c; }
+    else if (zz > yy) { n = cross(x, y); anchor = b; }
+    float dir = dot(d, n), dist = dot(basis * anchor + delta, n);
+    if (!(abs(dir) > 1.e-30f && abs(dir) < 1.e30f && abs(dist) < 1.e30f)) return false;
+    return dist == 0.f || (dir < 0.f) != (dist < 0.f);
+}
+
 static worldcast_Hit cast(Scene w, float3 o, float3 d, float limit, bool any, uint mask, float time) {
     worldcast_Hit hit = {limit, 0.f, 0.f, 0u, WIDE_NONE, false};
     ray r(o, d, 1.0e-6f, limit);
@@ -15933,28 +16261,41 @@ static worldcast_Hit cast(Scene w, float3 o, float3 d, float limit, bool any, ui
 #if !WIDE_TESTS
     trace.force_opacity(forced_opacity::opaque);
 #endif
+    for (uint attempt = 0; attempt < 9; ++attempt) {
 #if WIDE_MOVES && WIDE_TESTS
-    auto q = trace.intersect(r, w.rays->tree, mask, time, w.rays->tests);
+        auto q = trace.intersect(r, w.rays->tree, mask, time, w.rays->tests);
 #elif WIDE_MOVES
-    auto q = trace.intersect(r, w.rays->tree, mask, time);
+        auto q = trace.intersect(r, w.rays->tree, mask, time);
 #elif WIDE_TESTS
-    auto q = trace.intersect(r, w.rays->tree, mask, w.rays->tests);
+        auto q = trace.intersect(r, w.rays->tree, mask, w.rays->tests);
 #else
-    auto q = trace.intersect(r, w.rays->tree, mask);
+        auto q = trace.intersect(r, w.rays->tree, mask);
 #endif
-    if (q.type == intersection_type::none) return hit;
-    WidePlaced at = w.rays->placed[q.instance_id];
-    hit.t = q.distance;
-    hit.found = true;
-    if (q.type == intersection_type::bounding_box) {
-        hit.triangle = (at.first + q.primitive_id * 20u - w[20]) / 20u;
-        hit.object = at.object;
-        return hit;
+        if (q.type == intersection_type::none) break;
+        WidePlaced at = w.rays->placed[q.instance_id];
+        hit.t = q.distance;
+        hit.found = true;
+        if (q.type == intersection_type::bounding_box) {
+            hit.triangle = (at.first + q.primitive_id * 20u - w[20]) / 20u;
+            hit.object = at.object;
+            return hit;
+        }
+        hit.u = q.triangle_barycentric_coord.x;
+        hit.v = q.triangle_barycentric_coord.y;
+        hit.triangle = triangle_of(at, w.rays->order, q.primitive_id);
+        hit.object = at.object == WIDE_NONE ? w[64u + hit.triangle * 20u + 19u] : at.object;
+        if (!behind_origin(w, hit, o, d, time)) return hit;
+        if (any) {
+            // An unordered result may hide a real blocker closer than the
+            // rejected hit. Restart in nearest order without skipping it.
+            any = false;
+            trace.accept_any_intersection(false);
+        } else {
+            r.min_distance = as_type<float>(as_type<uint>(q.distance) + 1u);
+            if (r.min_distance >= limit) break;
+        }
     }
-    hit.u = q.triangle_barycentric_coord.x;
-    hit.v = q.triangle_barycentric_coord.y;
-    hit.triangle = triangle_of(at, w.rays->order, q.primitive_id);
-    hit.object = at.object == WIDE_NONE ? w[64u + hit.triangle * 20u + 19u] : at.object;
+    hit = worldcast_Hit{limit, 0.f, 0.f, 0u, WIDE_NONE, false};
     return hit;
 }
 
@@ -15993,7 +16334,26 @@ kernel void WIDE_NAME(constant WideParams &e [[buffer(0)]], device const uint *w
     Scene w = {words, &rays, &reach};
 // The same acceleration structure serves all auxiliary ray passes. In
 // particular each photon can land on any pixel, in any tile.
-#if WIDE_PASS >= 2
+#if WIDE_PASS == 9
+    // One ray per active light and solver cell. Keep a compact bit mask
+    // so the cone, order and random-walk passes see the same shadow.
+    float3 cell = float3(x, y % t[1], y / t[1]) + 0.5f;
+    float3 p = vec_load(t, 3) + cell / vec_load(t, 6);
+    uint mask = 0;
+    for (uint j = 0; j < 11; ++j) {
+        if (!t[15 + 4 * j]) continue;
+        float3 way = vec_load(t, 12 + 4 * j);
+        float end = 1.e30f;
+        if (j) {
+            way -= p;
+            end = length(way);
+            if (end <= 1.e-6f) continue;
+            way /= end;
+        }
+        if (worldcast_blocked(w, p, way, end * 0.999996185302734375f, worldwide_shadow, 0.5f)) mask |= 1u << j;
+    }
+    film[to] = word_of(float(mask));
+#elif WIDE_PASS >= 2
     uint c[tracelens_size] = {}, s[bsdfwide_size] = {}, v[16] = {};
     uint q[tracestack_size * 2] = {}, l[tracelamp_lampSize] = {};
     tracelens_aim(o, 0.5f, c);

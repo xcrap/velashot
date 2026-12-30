@@ -67,6 +67,7 @@ static const double PATIENCE = 60;
     int64_t played, total;
     int32_t num, den, rate;   // num / den pictures and `rate` samples a second
     int codec;
+    bool srgbTransfer;
     bool soundDone;
 }
 @end
@@ -145,7 +146,7 @@ static bool ready(VelashotMovie *m, AVAssetWriterInput *input, NSString **why) {
 }
 
 // `track` is a Track of doubles, empty for a silent movie. Zero kilobits per
-// second keep the quality mode. Picture k starts at k * den / num seconds. `how` has bit 0 for a draft and bit 1 for a piece.
+// second keep the quality mode. Picture k starts at k * den / num seconds. `how` has bit 0 for a draft, bit 1 for a piece, bit 2 for Rec. 709 input.
 vx_count vx_ext_hostMovieOpenRated(const char *path, uint64_t width, uint64_t height, uint64_t num, uint64_t den, uint64_t codec,
                               uint64_t crf, uint64_t kbps, uint64_t keyframes, uint64_t how,
                               const uint64_t *track, uint64_t trackLen) {
@@ -165,6 +166,15 @@ vx_count vx_ext_hostMovieOpenRated(const char *path, uint64_t width, uint64_t he
         m->num = (int32_t)num;
         m->den = (int32_t)den;
         m->codec = (int)codec;
+        // Deep frames use the sRGB curve. Keep 8-bit H.264 compatible with
+        // existing rolls. Apply matching metadata to pieces and pixel buffers.
+        NSString *transfer = AVVideoTransferFunction_ITU_R_709_2;
+        if (@available(macOS 15.0, *)) {
+            if (codec != H264 && !(how & 4)) {
+                transfer = AVVideoTransferFunction_IEC_sRGB;
+                m->srgbTransfer = true;
+            }
+        }
 
         NSError *error = nil;
         NSURL *url = [NSURL fileURLWithPath:@(path)];
@@ -191,7 +201,7 @@ vx_count vx_ext_hostMovieOpenRated(const char *path, uint64_t width, uint64_t he
             AVVideoHeightKey: @(height),
             AVVideoColorPropertiesKey: @{
                 AVVideoColorPrimariesKey: AVVideoColorPrimaries_ITU_R_709_2,
-                AVVideoTransferFunctionKey: AVVideoTransferFunction_ITU_R_709_2,
+                AVVideoTransferFunctionKey: transfer,
                 AVVideoYCbCrMatrixKey: AVVideoYCbCrMatrix_ITU_R_709_2,
             },
         } mutableCopy];
@@ -305,7 +315,7 @@ vx_result vx_ext_hostMovieFrame(uint64_t handle, const uint8_t *data, uint64_t s
         bool ok = !status && copy_planes(picture, data, size);
         if (ok) {
             CVBufferSetAttachment(picture, kCVImageBufferColorPrimariesKey, kCVImageBufferColorPrimaries_ITU_R_709_2, kCVAttachmentMode_ShouldPropagate);
-            CVBufferSetAttachment(picture, kCVImageBufferTransferFunctionKey, kCVImageBufferTransferFunction_ITU_R_709_2, kCVAttachmentMode_ShouldPropagate);
+            CVBufferSetAttachment(picture, kCVImageBufferTransferFunctionKey, m->srgbTransfer ? kCVImageBufferTransferFunction_sRGB : kCVImageBufferTransferFunction_ITU_R_709_2, kCVAttachmentMode_ShouldPropagate);
             CVBufferSetAttachment(picture, kCVImageBufferYCbCrMatrixKey, kCVImageBufferYCbCrMatrix_ITU_R_709_2, kCVAttachmentMode_ShouldPropagate);
             if (m->codec == H264 || m->codec == HEVC) CVBufferSetAttachment(picture, kCVImageBufferChromaLocationTopFieldKey, kCVImageBufferChromaLocation_Left, kCVAttachmentMode_ShouldPropagate);
             else CVBufferSetAttachment(picture, kCVImageBufferAlphaChannelModeKey, kCVImageBufferAlphaChannelMode_StraightAlpha, kCVAttachmentMode_ShouldPropagate);

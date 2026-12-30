@@ -131,6 +131,19 @@ w = tracesmoke.plume(mut f, tiles, s, 4)
 tracefire.append(mut d, w)
 ```
 
+To light a plume from the actual scene, finish the lamps and solid geometry before the bake. Building a world keeps the draft intact, so the resulting plume can be appended to the same draft.
+
+```vela
+solids = worldwide.build(mut d)
+s = tracesmoke.look(p)
+block = tracesmoke.plumeScene(mut f, tiles, s, 4, solids)
+tracefire.append(mut d, block)
+```
+
+For existing grids use `tracesmoke.bakeScene(look, open, close, burnt, hearths, coals, blocked, workers, solids)`. Both entry points add scene lamps to any lights already in the settings. Use `tracesmoke.scene(look, solids)` separately only when you want the light settings without baking solid shadows.
+
+The scene supplies the scattering multiplier, spot cone and barn doors, panel orientation and cosine, and the mean intensity of silk and diffuser panels. A bake supports up to four projected slides and photometric maps in total. Each uses 32 × 32 samples. For uncoupled smoke, solid visibility is sampled at the center of each lighting cell at mid-shutter for the sun, up to eight grid lights and two point lights used by random walks. A panel casts its shadow from its center. This approximates a hard shadow and cannot resolve blockers smaller than the grid. Coupled steam keeps its existing solid-cell field.
+
 `vapor` and `coupled` need NullScatter, Hybrid or NeumannP1. Use NullScatter where light must be right, since the others are approximations (see below).
 
 **Impacts.** Upstream reads recordings that a script outside `src` makes, and neither program comes with any. `tracesmoke.impact` stops with "Missing or invalid D3 shutter" and the name of the file when one is missing. `tracesmokeburst` makes recordings in the same format:

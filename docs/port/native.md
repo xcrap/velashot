@@ -21,7 +21,7 @@ Paths are below `src/`.
 | --- | --- |
 | shutter.blood, shutter_snap.blood | done in another way, in `film`. See Differences |
 | render_loop.blood, render_window_tests.blood | done: worker pool, read-ahead, ranges, held frames, `--chunk`, progress. The tests about a cache of layouts have nothing to test here |
-| render_resume.blood, render_resume_env.blood, render_resume_stage.blood | done: `--resume` with `--render` and `--stills` |
+| render_resume.blood, render_resume_env.blood, render_resume_stage.blood | done: `--resume` with `--render` and `--stills`. The stamp hashes rig and asset bytes plus the file contents of open movies, so replacing a movie at the same size and timestamp invalidates old frames |
 | frame_hash.blood | done: `--frame-hashes`. Held frames are found by comparing pixels |
 | capture_png.blood | done: `capturepng`, 8 or 16 bits, with or without alpha. Crops have 8 bits |
 | scout.blood | done: `--scout`, `film.subject` and `capturescout` |

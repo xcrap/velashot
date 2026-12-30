@@ -475,7 +475,7 @@ static bool bring(Record *r, id<MTLBuffer> start, bool overwrite, NSString **why
             }
             if (start) {
                 [fill copyFromBuffer:start sourceOffset:0 toBuffer:twins[i] destinationOffset:HEAD * 4 size:(r->count - HEAD) * 4];
-                stage.serial = mac_serial();
+                if (start == snapshot) stage.serial = mac_serial();
             } else {
                 [fill fillBuffer:twins[i] range:NSMakeRange(HEAD * 4, (r->count - HEAD) * 4) value:0];
             }
@@ -521,6 +521,25 @@ uint64_t vx_ext_hostStageRig(const uint64_t *rig, uint64_t len, uint64_t enter) 
     bool same = stage.active && stage.rig == rig && stage.rigLen == len;
     os_unfair_lock_unlock(&lock);
     return same;
+}
+
+// A plain tracer produces contiguous float RGB, already in the twin's
+// format. A fresh canvas can adopt a blit of those pixels without ever
+// touching its double-precision pages. The original stays in the trace
+// cache, independent of subsequent drawing and film looks.
+bool mac_canvas_rgb(uint64_t *c, uint64_t len, id<MTLBuffer> pixels) {
+    if (!guarded || lost || forked || len <= HEAD || c[4] == 4 ||
+        pixels.length / 4 != len - HEAD || vx_ext_hostSolveOff(0)) return false;
+    bool ok = false;
+    os_unfair_lock_lock(&lock);
+    Record *r = find(c, len);
+    if (r && r->where == BLACK && r->frame == frame_) {
+        NSString *why = nil;
+        ok = flush_ink(&why) && bring(r, pixels, false, &why);
+        if (!ok) lost = true;
+    }
+    os_unfair_lock_unlock(&lock);
+    return ok;
 }
 
 static Record *stage_canvas(const uint64_t *c, uint64_t len) {

@@ -42,6 +42,7 @@ id<MTLCommandQueue> mac_queue(void) {
 @interface VelashotMade : NSObject {
 @public
     id<MTLLibrary> library;
+    NSString *sourceKey;
     NSMutableDictionary<NSString *, id<MTLFunction>> *functions;
     NSMutableDictionary<NSString *, id<MTLComputePipelineState>> *pipelines;
 }
@@ -69,6 +70,7 @@ static VelashotMade *made_of(NSString *source, NSString *name, NSString **why) {
         }
         NSError *error = nil;
         made = [VelashotMade new];
+        made->sourceKey = mac_archive_source(source);
         made->library = [device newLibraryWithSource:source options:nil error:&error];
         if (!made->library) {
             // Metal puts the first real error after every warning.
@@ -112,7 +114,8 @@ id<MTLComputePipelineState> mac_pipeline_with(NSString *source, NSString *name, 
     VelashotMade *made = made_of(source, name, why);
     if (!made) return nil;
     @synchronized (made) {
-        id<MTLComputePipelineState> pipeline = made->pipelines[name];
+        NSString *key = tests.count ? [NSString stringWithFormat:@"%@/%@", name, [tests componentsJoinedByString:@"/"]] : name;
+        id<MTLComputePipelineState> pipeline = made->pipelines[key];
         if (pipeline) return pipeline;
         MTLComputePipelineDescriptor *shape = [MTLComputePipelineDescriptor new];
         shape.computeFunction = function_of(made, name, why);
@@ -128,12 +131,12 @@ id<MTLComputePipelineState> mac_pipeline_with(NSString *source, NSString *name, 
             shape.linkedFunctions.functions = links;
         }
         NSError *error = nil;
-        pipeline = [made->library.device newComputePipelineStateWithDescriptor:shape options:0 reflection:nil error:&error];
+        pipeline = mac_compute_state(made->sourceKey, key, shape, &error);
         if (!pipeline) {
             *why = [NSString stringWithFormat:@"no Metal pipeline for %@: %@", name, mac_reason(error)];
             return nil;
         }
-        made->pipelines[name] = pipeline;
+        made->pipelines[key] = pipeline;
         return pipeline;
     }
 }

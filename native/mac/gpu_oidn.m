@@ -80,9 +80,9 @@ static const char *quality_name(int q) { return q == FAST ? "fast" : q == BALANC
 
 // A path that scatters in a lit volume leaves no guide, so guides seen through
 // one are noisy and get a filter of their own first.
-static enum Aux guides_wanted(bool mist) {
+static enum Aux guides_wanted(bool noisy) {
     const char *v = getenv("BLOODSHOT_DENOISE_AUX");
-    if (!v || !*v || !strcmp(v, "auto")) return mist ? PREFILTER : CLEAN;
+    if (!v || !*v || !strcmp(v, "auto")) return noisy ? PREFILTER : CLEAN;
     if (!strcmp(v, "prefilter")) return PREFILTER;
     return strcmp(v, "noisy") ? CLEAN : NOISY;
 }
@@ -382,7 +382,11 @@ static float finite_part(uint64_t bits) {
 
 static Rgb three(const uint64_t *at) { return (Rgb){finite_part(at[0]), finite_part(at[1]), finite_part(at[2])}; }
 static float held(float x, float low, float high) { return fminf(fmaxf(x, low), high); }
-static Rgb light_range(Rgb c) { return (Rgb){held(c.x, 0, 65000), held(c.y, 0, 65000), held(c.z, 0, 65000)}; }
+static Rgb light_range(Rgb c) {
+    const float top = fmaxf(c.x, fmaxf(c.y, c.z));
+    const float gain = top > 65000.f ? 65000.f / top : 1.f;
+    return (Rgb){held(c.x * gain, 0, 65000), held(c.y * gain, 0, 65000), held(c.z * gain, 0, 65000)};
+}
 static float luma(Rgb c) { return .2126f * c.x + .7152f * c.y + .0722f * c.z; }
 
 static const uint64_t *pixel_at(const struct Film *f, int64_t x, int64_t y) {
@@ -548,7 +552,7 @@ vx_result vx_ext_hostDenoiseReady(uint64_t mist) {
 // pixel, where its eight guides start (albedo, roughness, normal, depth) and where the
 // light of the mirror image is, both 0 for none, then a sum of 1 for a lit volume in
 // the scene, 2 when lamps may go around the filter and 4 for the limit on single
-// bright pixels, and last the part to work on: left, top, width, height.
+// bright pixels, 16 for a finite aperture, and last the part to work on: left, top, width, height.
 vx_result vx_ext_hostDenoise(uint64_t *canvas, uint64_t canvasLen, const uint64_t *film, uint64_t filmLen, const uint64_t *how, uint64_t howLen) {
     @autoreleasepool {
         if (howLen < 10) return mac_fail(SWITCH ": the description of the film is cut short");
@@ -565,7 +569,7 @@ vx_result vx_ext_hostDenoise(uint64_t *canvas, uint64_t canvasLen, const uint64_
         if (canvasLen < 8 + across * down * 3 || canvas[0] != across || canvas[1] != down) return mac_fail(SWITCH ": the canvas does not match the film");
         if (!f.w || !f.h || f.left >= across || f.top >= down || f.w > across - f.left || f.h > down - f.top) return mac_fail(SWITCH ": the part is outside of the picture");
         NSString *why = nil;
-        const enum Aux aux = guides_wanted(f.mist);
+        const enum Aux aux = guides_wanted(f.mist || (how[5] & 16));
         const int quality = quality_wanted();
         const uint64_t began = mach_absolute_time();
         if (!ready(&why) || !prepare(f.w, f.h, f.guides != 0, aux, quality, &why)) return mac_fail(@"%@", why);

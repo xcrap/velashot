@@ -4,8 +4,14 @@ The path tracer for scenes with every feature of upstream's CPU renderer. Run `.
 
 Two renderers live side by side:
 
-- `trace.render` draws plain scenes from `world.build`, as before. Its pictures are bit-identical and not slower.
+- `trace.render` draws plain scenes from `world.build`.
 - `tracewide.render` draws scenes from `worldwide.build`, which hold everything else.
+
+### Layered surfaces
+
+`material.coatColor` specifies the tint of a round trip through the coating at normal incidence. The internal-reflection term applies this tint once per round trip. Fuzz contributes to the diffuse light layer, so suppressing glossy highlights on a light keeps the soft pile visible.
+
+Subsurface materials accept a metallic fraction below one or a metallic map. A fully metallic texel reflects at the surface. In Burley diffusion, each remote exit is accepted with probability `1 - metallic` using the filtered red channel of a standalone map and blue of a packed metallic-roughness map. The random walk applies the dielectric fraction at entry. A packed ORM map shared by occlusion, roughness and metallic shading is sampled once. Run `./velashot test material bsdfwide traceskin tracefuzz tracesurface` to check these cases.
 
 ## Coverage
 
@@ -392,3 +398,6 @@ A scene is a draft, `d = vectors(worldwide.rows)`, that the functions below fill
 ## Language gaps
 
 None beyond LANGUAGE_GAPS.md so far.
+
+
+The seeded `solids` and `solids-lens` reference pictures explicitly request a fixed light distribution with `o[traceplan.treeFrom] = 0xFFFFFFFF`. This preserves their original random sample sequence and approved RGB values. Ordinary plans use local importance for small groups of lights.

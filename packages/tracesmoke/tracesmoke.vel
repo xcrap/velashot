@@ -23,6 +23,10 @@
 import light
 import lighties
 import gpusolve
+import gpuwide
+import traceplan
+import worldcast
+import worldwide
 import num
 import pyro
 import pyroair
@@ -201,8 +205,7 @@ fn lamp(mut s: u64[], row: u64[]) {
 }
 
 // Give the last lamp a profile of packages/lighties. It shines along `axis`, and
-// x and y are the ways across it from which the profile counts its turn. Coupled
-// smoke reads it, and other smoke does not, as upstream.
+// x and y are the ways across it from which the profile counts its turn.
 fn profile(mut s: u64[], shape: u64[], axis: vec.V3, x: vec.V3, y: vec.V3) {
     if s[POINTS] == 0 { fail("tracesmoke: a profile needs a lamp") }
     if s[PROFILES] >= tracesmokelamp.TABLES { fail("tracesmoke: at most four lamps have a profile") }
@@ -264,13 +267,16 @@ fn lamps(mut s: u64[], all: vector) {
                     row[7] = all[at + light.outerAt]
                     row[11] = all[at + light.innerAt]
                 }
+                for k in 0..3 {
+                    row[tracesmokelamp.U + k] = all[at + light.uAt + k]
+                    row[tracesmokelamp.V + k] = all[at + light.vAt + k]
+                }
                 if kind != u64(light.Kind.Point) && kind != u64(light.Kind.Star) {
                     row[tracesmokelamp.KIND] = 1
                     row[tracesmokelamp.FRONT] = all[at + light.frontAt]
-                    for k in 0..3 {
-                        row[tracesmokelamp.U + k] = all[at + light.uAt + k]
-                        row[tracesmokelamp.V + k] = all[at + light.vAt + k]
-                    }
+                    row[tracesmokelamp.DOOR_U] = all[at + light.doorUAt]
+                    row[tracesmokelamp.DOOR_V] = all[at + light.doorVAt]
+                    if kind == u64(light.Kind.Silk) || kind == u64(light.Kind.Diffuser) { row[tracesmokelamp.SOFT] = 1 }
                 }
                 lamp(mut s, row)
             }
@@ -278,9 +284,104 @@ fn lamps(mut s: u64[], all: vector) {
     }
 }
 
+// Bring the complete set of scene lights into a bake, including the red
+// channel of projected slides and the angular map of a photometric source.
+fn scene(look: u64[], w: u64[]) -> u64[] {
+    if look.len != WORDS || w.len < 64 || w[13] == 0 { fail("tracesmoke.scene needs smoke settings and a wide world") }
+    s = array(WORDS)
+    for i in 0..WORDS { s[i] = look[i] }
+    for i in 0..w[18] {
+        at = light.recordOf(w, i)
+        row = vector()
+        for k in 0..light.size { push(mut row, w[at + k]) }
+        before = s[POINTS]
+        lamps(mut s, row)
+        map = w[at + light.mapAt]
+        kind = w[at + light.kindAt]
+        if before == s[POINTS] || map == 0 || kind != u64(light.Kind.Point) && kind != u64(light.Kind.Spot) { continue }
+        if s[PROFILES] == tracesmokelamp.TABLES { fail("tracesmoke: at most four gobo or IES maps") }
+        base = TABLES + s[PROFILES] * tracesmokelamp.TABLE
+        s[PROFILES] = s[PROFILES] + 1
+        s[POINT + before * tracesmokelamp.ROW + tracesmokelamp.PROFILE] = s[PROFILES]
+        for j in 0..tracesmokelamp.HIGH { for k in 0..tracesmokelamp.WIDE {
+            x = (f64(k) + 0.5) / f64(tracesmokelamp.WIDE)
+            y = (f64(j) + 0.5) / f64(tracesmokelamp.HIGH)
+            s[base + j * tracesmokelamp.WIDE + k] = floatBits(light.mapAlong(w, map, x, y))
+        } }
+    }
+    return move s
+}
+
+// One bit per source, with the same world-space shadow mask, shutter center
+// and ray endpoint as the corresponding Metal pass.
+fn shadows(world: u64[], s: u64[], grid: u64[], gpu: bool) -> u64[] {
+    if world.len == 0 || s[tracesmokebox.SUNNY] == 0 && s[tracesmokebox.LIGHTS] == 0 { return array(0) }
+    nx = (grid[0] + 1) / 2
+    ny = (grid[1] + 1) / 2
+    nz = (grid[2] + 1) / 2
+    info = array(56)
+    info[0] = nx
+    info[1] = ny
+    info[2] = nz
+    for i in 0..3 {
+        info[3 + i] = grid[5 + i]
+        info[6 + i] = floatBits(f64(info[i]) / (f64(grid[i]) * tracesmokebox.pitch(grid, 0, i)))
+    }
+    if s[tracesmokebox.SUNNY] != 0 {
+        vec.store(mut info, 12, vec.load(s, tracesmokebox.SUN))
+        info[15] = 1
+    }
+    for j in 0..s[tracesmokebox.LIGHTS] {
+        vec.store(mut info, 16 + j * 4, vec.load(s, tracesmokebox.ROWS + j * tracesmokebox.ROW))
+        info[19 + j * 4] = 1
+    }
+    for j in 0..2 {
+        at = tracesmokebox.LAMPS + j * 8
+        if real(s, at + 3) > 0.0 {
+            vec.store(mut info, 48 + j * 4, vec.load(s, at))
+            info[51 + j * 4] = 1
+        }
+    }
+    count = nx * ny * nz
+    bits = array(count)
+    done = false
+    if gpu {
+        plan = traceplan.plain()
+        plan[0] = nx
+        plan[1] = ny
+        none = array(0)
+        done = gpuwide.pass(mut bits, world, info, plan, none, none, gpuwide.plume, 1, 0)
+    }
+    if !done {
+        low = vec.load(info, 3)
+        scale = vec.load(info, 6)
+        for i in 0..count {
+            p = vec.add(low, vec.V3((f64(i % nx) + 0.5) / scale.x, (f64(i / nx % ny) + 0.5) / scale.y, (f64(i / (nx * ny)) + 0.5) / scale.z))
+            mask = 0
+            for j in 0..11 {
+                if info[15 + 4 * j] == 0 { continue }
+                way = vec.load(info, 12 + j * 4)
+                end = 1.0e30
+                if j != 0 {
+                    way = vec.sub(way, p)
+                    end = vec.length(way)
+                    if end <= 0.000001 { continue }
+                    way = vec.mul(way, 1.0 / end)
+                }
+                if worldcast.blocked(world, p, way, end * 0.999996185302734375, worldwide.shadow, 0.5) { mask = mask | (1 << j) }
+            }
+            bits[i] = floatBits(f64(mask))
+        }
+    }
+    out = array(9 + count)
+    for i in 0..9 { out[i] = info[i] }
+    for i in 0..count { out[9 + i] = bits[i] }
+    return move out
+}
+
 // Put the lamps that matter most for a box into the settings: eight for the
 // light grids and two points for the rays.
-fn rank(mut s: u64[], low: vec.V3, top: vec.V3) {
+fn rank(mut s: u64[], low: vec.V3, top: vec.V3) -> u64[] {
     keys = array(9)
     best = floats(9)
     first = array(3)
@@ -300,10 +401,14 @@ fn rank(mut s: u64[], low: vec.V3, top: vec.V3) {
             if dot { insert(mut first, mut strong, 2, i + 1, weigh) }
         }
     }
+    length = 0
+    if keys[0] != 0 { length = tracesmokelamp.PACKED * tracesmokelamp.ROW + s[PROFILES] * tracesmokelamp.TABLE }
+    rows = array(length)
     count = 0
     for j in 0..8 {
         if keys[j] > 0 {
             from = POINT + (keys[j] - 1) * tracesmokelamp.ROW
+            for k in 0..tracesmokelamp.ROW { rows[count * tracesmokelamp.ROW + k] = s[from + k] }
             to = tracesmokebox.ROWS + count * tracesmokebox.ROW
             for k in 0..tracesmokebox.ROW { s[to + k] = s[from + k] }
             count = count + 1
@@ -315,6 +420,7 @@ fn rank(mut s: u64[], low: vec.V3, top: vec.V3) {
         for k in 0..8 { s[to + k] = 0 }
         if first[j] > 0 {
             from = POINT + (first[j] - 1) * tracesmokelamp.ROW
+            for k in 0..tracesmokelamp.ROW { rows[(8 + j) * tracesmokelamp.ROW + k] = s[from + k] }
             for k in 0..3 {
                 s[to + k] = s[from + k]
                 s[to + 4 + k] = s[from + 8 + k]
@@ -322,6 +428,10 @@ fn rank(mut s: u64[], low: vec.V3, top: vec.V3) {
             s[to + 3] = floatBits(num.max(0.0 - real(s, from + 3), 0.01))
         }
     }
+    if length != 0 {
+        for i in 0..s[PROFILES] * tracesmokelamp.TABLE { rows[tracesmokelamp.PACKED * tracesmokelamp.ROW + i] = s[TABLES + i] }
+    }
+    return move rows
 }
 
 fn insert(mut keys: u64[], mut best: f64[], most: u64, key: u64, weigh: f64) {
@@ -469,6 +579,18 @@ fn bakeFine(look: u64[], open: u64[], close: u64[], burnt: u64[], hearths: vecto
 
 // The same with the choice between the GPU and the CPU.
 fn bakeOn(look: u64[], open: u64[], close: u64[], burnt: u64[], hearths: vector, coals: u64[], blocked: u64[], rest: vector, workers: u64, gpu: bool) -> u64[] {
+    world = array(0)
+    return bakeWorld(look, open, close, burnt, hearths, coals, blocked, rest, workers, gpu, world)
+}
+
+// Bake the lamps and solid shadows of a wide world with the plume.
+fn bakeScene(look: u64[], open: u64[], close: u64[], burnt: u64[], hearths: vector, coals: u64[], blocked: u64[], workers: u64, world: u64[]) -> u64[] {
+    rest = vector()
+    lit = scene(look, world)
+    return bakeWorld(lit, open, close, burnt, hearths, coals, blocked, rest, workers, gpusolve.wanted(), world)
+}
+
+fn bakeWorld(look: u64[], open: u64[], close: u64[], burnt: u64[], hearths: vector, coals: u64[], blocked: u64[], rest: vector, workers: u64, gpu: bool, world: u64[]) -> u64[] {
     if look.len != WORDS { fail("tracesmoke: these are not settings of `tracesmoke.look`") }
     if open.len < 16 || open[3] != 4 || open.len != 16 + open[0] * open[1] * open[2] * 4 || close.len != open.len { fail("tracesmoke: both ends of the shutter need Grids of one size with four channels") }
     for i in 0..3 { if open[i] != close[i] { fail("tracesmoke: both ends of the shutter need Grids of one size with four channels") } }
@@ -482,7 +604,7 @@ fn bakeOn(look: u64[], open: u64[], close: u64[], burnt: u64[], hearths: vector,
     kind = s[RENDER]
     flags = s[tracesmokebox.FLAGS]
     low = vec.load(open, 5)
-    rank(mut s, low, tracesmokebox.corner(open, 0))
+    shapes = rank(mut s, low, tracesmokebox.corner(open, 0))
     around(mut s)
     measure(mut s, open, close)
     peaks = peaksOf(s, kind)
@@ -490,8 +612,13 @@ fn bakeOn(look: u64[], open: u64[], close: u64[], burnt: u64[], hearths: vector,
     bricks = tracesmokewalk.bricks(open, close)
     tracesmokewalk.bound(bricks, mut s)
     if burnt.len > 1 { for i in 0..n { light[16 + i * 4 + 3] = burnt[i] } }
-    settings = array(tracesmokebox.SIZE)
+    walls = shadows(world, s, open, gpu)
+    settings = array(tracesmokebox.SIZE + shapes.len + walls.len)
+    if shapes.len > 0 { s[tracesmokebox.SHAPES] = tracesmokebox.SIZE }
+    if walls.len > 0 { s[tracesmokebox.SHADOWS] = tracesmokebox.SIZE + shapes.len }
     for i in 0..tracesmokebox.SIZE { settings[i] = s[i] }
+    for i in 0..shapes.len { settings[tracesmokebox.SIZE + i] = shapes[i] }
+    for i in 0..walls.len { settings[tracesmokebox.SIZE + shapes.len + i] = walls[i] }
     at = 0
     w = vector()
     for i in 0..tracesmokebox.HEAD { push(mut w, 0) }
@@ -698,6 +825,16 @@ fn moment(f: u64[], tiles: u64[], wet: bool, age: f64, workers: u64) -> u64[] {
 // Run the solver of a plume to its age and through the shutter, and bake it.
 // Steam gives no light of its own. `tiles` comes from `pyrotile.bake`.
 fn plume(mut f: u64[], tiles: u64[], look: u64[], workers: u64) -> u64[] {
+    world = array(0)
+    return plumeWorld(mut f, tiles, look, workers, world)
+}
+
+fn plumeScene(mut f: u64[], tiles: u64[], look: u64[], workers: u64, world: u64[]) -> u64[] {
+    lit = scene(look, world)
+    return plumeWorld(mut f, tiles, lit, workers, world)
+}
+
+fn plumeWorld(mut f: u64[], tiles: u64[], look: u64[], workers: u64, world: u64[]) -> u64[] {
     if look[tracesmokebox.FLAGS] & tracesmokebox.impact > 0 { fail("tracesmoke: an impact comes from recorded shutters, so use `impact`") }
     age = pyrofire.get(f, pyro.AGE)
     shutter = pyrofire.get(f, pyro.SHUTTER)
@@ -725,10 +862,10 @@ fn plume(mut f: u64[], tiles: u64[], look: u64[], workers: u64) -> u64[] {
     }
     fires = vector()
     none = array(1)
-    if wet || f[pyrofire.FLAGS] & pyro.steamOnly > 0 { return bakeFine(look, open, close, spent, fires, none, blocked, rest, workers) }
+    if wet || f[pyrofire.FLAGS] & pyro.steamOnly > 0 { return bakeWorld(look, open, close, spent, fires, none, blocked, rest, workers, gpusolve.wanted(), world) }
     coals = pyroflame.coals(f, open, close)
     pyroflame.hearths(f, coals, mut fires)
-    return bake(look, open, close, spent, fires, coals, blocked, workers)
+    return bakeWorld(look, open, close, spent, fires, coals, blocked, rest, workers, gpusolve.wanted(), world)
 }
 
 // Bake the recorded impact of the plume's age, from the files of

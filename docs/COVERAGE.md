@@ -1,6 +1,6 @@
 # What of Bloodshot is here, and what is not
 
-**30 December 2026** · [Upstream review, comparisons and open work](port/refresh.md) covers changes through Bloodshot 477f387. [Elastic simulation](port/elastic.md), [Metal compositing](port/linearview.md), the [Mac preview window](guide/editing.md) and [live performance capture and editing](guide/performance.md) now extend the historical port.
+**30 December 2026** · [Upstream review, comparisons and open work](port/refresh.md) tracks changes reviewed through Bloodshot 900e9fd. [Elastic simulation](port/elastic.md), [Metal compositing](port/linearview.md), the [Mac preview window](guide/editing.md) and [live performance capture and editing](guide/performance.md) now extend the historical port.
 
 Checked on 29 December 2026 at commit d0d79ad, against Bloodshot c3226e3. The first check was at 711fa65. What was missing then and is here now stands [at the end](#finished-since-the-first-check). The GPU work on fires, plumes, steam, sprites, rivers and 2D films came after d0d79ad. The rows below cover it. The totals are still those of d0d79ad. The reports in `docs/port/` say how each part was ported. This file says what a user of Bloodshot will not find.
 
@@ -15,6 +15,8 @@ The totals below describe the historical source audit. The six browser files tha
 | [Metal rendering](port/gpuwide.md) | Photon paths and filtering, light shafts, probe grids, reservoir construction, lighting analysis for picks and wide denoising share the translated renderer. |
 | [Simulation](port/gpumpm.md) | Metal solves sand, snow, mud and jelly, including the separate rolling-sand model on large slopes. |
 | [Text](port/gputext.md) and [linear previews](port/linearview.md) | Large text runs can use GPU glyph mapping, advances and kerning. Linear project previews can convert and scale pixels on Metal. |
+
+The [recent review](port/refresh.md#changes-reviewed-through-bff3b01) covers the newer solids solver, contact and intersection tests, glTF import, light transport, smoke, CLI and output changes. The [next update](port/refresh.md#changes-reviewed-through-900e9fd) covers picture-cut detection and pipeline caching. Historical file counts cannot establish equivalence to a newer revision.
 
 ## How this was checked
 

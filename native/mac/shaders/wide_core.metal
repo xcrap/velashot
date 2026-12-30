@@ -253,6 +253,35 @@ struct WideBox {
     return {t > 0.f, true, t};
 }
 
+// A long narrow triangle can produce a positive hardware distance even
+// when the ray starts in front of it and points away. Test the plane in
+// coordinates relative to the ray, using the two shorter edges for stability.
+static bool behind_origin(Scene w, worldcast_Hit h, float3 o, float3 d, float time) {
+    bool moving = (tracesurface_bitsOf(w, h.triangle) & worldwide_hasSweep) != 0u;
+    float3 a = tracesurface_corner(w, h, 0, time, moving, false);
+    float3 b = tracesurface_corner(w, h, 1, time, moving, false);
+    float3 c = tracesurface_corner(w, h, 2, time, moving, false);
+    float3 x = b - a, y = c - b, z = a - c;
+    float3x3 basis(1.f);
+    float3 delta = -o;
+    if (w[w[14] + h.object * worldwide_objectSize] == 1u) {
+        basis = float3x3(worldcast_poseAxis(w, h.object, 0, time),
+                         worldcast_poseAxis(w, h.object, 1, time),
+                         worldcast_poseAxis(w, h.object, 2, time));
+        delta += worldcast_poseAxis(w, h.object, 3, time);
+        x = basis * x;
+        y = basis * y;
+        z = basis * z;
+    }
+    float xx = dot(x, x), yy = dot(y, y), zz = dot(z, z);
+    float3 n = cross(z, x), anchor = a;
+    if (xx >= yy && xx >= zz) { n = cross(y, z); anchor = c; }
+    else if (zz > yy) { n = cross(x, y); anchor = b; }
+    float dir = dot(d, n), dist = dot(basis * anchor + delta, n);
+    if (!(abs(dir) > 1.e-30f && abs(dir) < 1.e30f && abs(dist) < 1.e30f)) return false;
+    return dist == 0.f || (dir < 0.f) != (dist < 0.f);
+}
+
 static worldcast_Hit cast(Scene w, float3 o, float3 d, float limit, bool any, uint mask, float time) {
     worldcast_Hit hit = {limit, 0.f, 0.f, 0u, WIDE_NONE, false};
     ray r(o, d, 1.0e-6f, limit);
@@ -266,28 +295,41 @@ static worldcast_Hit cast(Scene w, float3 o, float3 d, float limit, bool any, ui
 #if !WIDE_TESTS
     trace.force_opacity(forced_opacity::opaque);
 #endif
+    for (uint attempt = 0; attempt < 9; ++attempt) {
 #if WIDE_MOVES && WIDE_TESTS
-    auto q = trace.intersect(r, w.rays->tree, mask, time, w.rays->tests);
+        auto q = trace.intersect(r, w.rays->tree, mask, time, w.rays->tests);
 #elif WIDE_MOVES
-    auto q = trace.intersect(r, w.rays->tree, mask, time);
+        auto q = trace.intersect(r, w.rays->tree, mask, time);
 #elif WIDE_TESTS
-    auto q = trace.intersect(r, w.rays->tree, mask, w.rays->tests);
+        auto q = trace.intersect(r, w.rays->tree, mask, w.rays->tests);
 #else
-    auto q = trace.intersect(r, w.rays->tree, mask);
+        auto q = trace.intersect(r, w.rays->tree, mask);
 #endif
-    if (q.type == intersection_type::none) return hit;
-    WidePlaced at = w.rays->placed[q.instance_id];
-    hit.t = q.distance;
-    hit.found = true;
-    if (q.type == intersection_type::bounding_box) {
-        hit.triangle = (at.first + q.primitive_id * 20u - w[20]) / 20u;
-        hit.object = at.object;
-        return hit;
+        if (q.type == intersection_type::none) break;
+        WidePlaced at = w.rays->placed[q.instance_id];
+        hit.t = q.distance;
+        hit.found = true;
+        if (q.type == intersection_type::bounding_box) {
+            hit.triangle = (at.first + q.primitive_id * 20u - w[20]) / 20u;
+            hit.object = at.object;
+            return hit;
+        }
+        hit.u = q.triangle_barycentric_coord.x;
+        hit.v = q.triangle_barycentric_coord.y;
+        hit.triangle = triangle_of(at, w.rays->order, q.primitive_id);
+        hit.object = at.object == WIDE_NONE ? w[64u + hit.triangle * 20u + 19u] : at.object;
+        if (!behind_origin(w, hit, o, d, time)) return hit;
+        if (any) {
+            // An unordered result may hide a real blocker closer than the
+            // rejected hit. Restart in nearest order without skipping it.
+            any = false;
+            trace.accept_any_intersection(false);
+        } else {
+            r.min_distance = as_type<float>(as_type<uint>(q.distance) + 1u);
+            if (r.min_distance >= limit) break;
+        }
     }
-    hit.u = q.triangle_barycentric_coord.x;
-    hit.v = q.triangle_barycentric_coord.y;
-    hit.triangle = triangle_of(at, w.rays->order, q.primitive_id);
-    hit.object = at.object == WIDE_NONE ? w[64u + hit.triangle * 20u + 19u] : at.object;
+    hit = worldcast_Hit{limit, 0.f, 0.f, 0u, WIDE_NONE, false};
     return hit;
 }
 
@@ -326,7 +368,26 @@ kernel void WIDE_NAME(constant WideParams &e [[buffer(0)]], device const uint *w
     Scene w = {words, &rays, &reach};
 // The same acceleration structure serves all auxiliary ray passes. In
 // particular each photon can land on any pixel, in any tile.
-#if WIDE_PASS >= 2
+#if WIDE_PASS == 9
+    // One ray per active light and solver cell. Keep a compact bit mask
+    // so the cone, order and random-walk passes see the same shadow.
+    float3 cell = float3(x, y % t[1], y / t[1]) + 0.5f;
+    float3 p = vec_load(t, 3) + cell / vec_load(t, 6);
+    uint mask = 0;
+    for (uint j = 0; j < 11; ++j) {
+        if (!t[15 + 4 * j]) continue;
+        float3 way = vec_load(t, 12 + 4 * j);
+        float end = 1.e30f;
+        if (j) {
+            way -= p;
+            end = length(way);
+            if (end <= 1.e-6f) continue;
+            way /= end;
+        }
+        if (worldcast_blocked(w, p, way, end * 0.999996185302734375f, worldwide_shadow, 0.5f)) mask |= 1u << j;
+    }
+    film[to] = word_of(float(mask));
+#elif WIDE_PASS >= 2
     uint c[tracelens_size] = {}, s[bsdfwide_size] = {}, v[16] = {};
     uint q[tracestack_size * 2] = {}, l[tracelamp_lampSize] = {};
     tracelens_aim(o, 0.5f, c);

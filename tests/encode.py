@@ -1,6 +1,7 @@
 """Check the movies of tests/encode.vel with ffprobe and ffmpeg, when installed."""
 import json
 import os
+import platform
 import shutil
 import subprocess
 import sys
@@ -37,7 +38,9 @@ for name, (codec, pixels, fps, sound) in want.items():
     assert got == (codec, pixels, '%d/1' % fps, 24), (name, got)
     assert abs(float(video['duration']) - 24 / fps) < 1e-6, (name, video['duration'])
     for key in ('color_space', 'color_transfer', 'color_primaries'):
-        assert video[key] == 'bt709', (name, key, video.get(key))
+        deep = codec != 'h264' and int(platform.mac_ver()[0].split('.')[0]) >= 15
+        expected = 'iec61966-2-1' if key == 'color_transfer' and deep else 'bt709'
+        assert video[key] == expected, (name, key, video.get(key))
     assert video['color_range'] == 'tv', name
     assert [s['codec_name'] for s in audio] == ([sound] if sound else []), (name, audio)
     if sound:

@@ -65,7 +65,7 @@ def measure(exe, cwd, folder, frames, size, is_vela):
     if {p.name for p in folder.glob("*.png")} != {"f%d.png" % f for f in frames}:
         raise ValueError(f"Unexpected frame set in {folder}")
     rss = re.search(r"(\d+)\s+maximum resident set size", run.stdout)
-    if not rss:
+    if not rss or int(rss[1]) <= 0:
         raise ValueError(f"Missing peak memory measurement for {exe}")
     return {"seconds": elapsed, "peak_rss_bytes": int(rss[1])}
 
@@ -92,7 +92,8 @@ def run(args):
     results = Path(tempfile.mkdtemp(prefix="compare-", dir=out))
     print("Saving frames and report in", results, flush=True)
     report = {"size": size, "unit": "8-bit RGB", "repeat": args.repeat,
-              "reference": args.bloodshot_revision, "scenes": {}}
+              "reference": args.bloodshot_revision, "cooldown_seconds": args.cooldown, "scenes": {}}
+    failures = report["failures"] = []
     for name in dict.fromkeys(args.film or SCENES):
         frames = SCENES[name]
         ref = args.bloodshot.resolve() / name
@@ -114,6 +115,9 @@ def run(args):
             scene["engines"][label] = {"sha256": hashlib.sha256(exe.read_bytes()).hexdigest(), "runs": []}
         for rep in range(args.repeat):
             for label, exe, cwd in engines[::(-1 if rep % 2 else 1)]:
+                # Give the display GPU equal idle time before each launch.
+                if args.cooldown:
+                    time.sleep(args.cooldown)
                 run = measure(exe, cwd, d / f"{label}-{rep}", frames, size, label == "velashot")
                 scene["engines"][label]["runs"].append(run)
         previous = None
@@ -127,6 +131,11 @@ def run(args):
             previous = pair
         for data in scene["engines"].values():
             data["median_seconds"] = statistics.median(r["seconds"] for r in data["runs"])
+            data["peak_rss_bytes"] = max(r["peak_rss_bytes"] for r in data["runs"])
+        candidate = scene["engines"]["velashot"]
+        reference = scene["engines"]["bloodshot"]
+        scene["speedup"] = reference["median_seconds"] / candidate["median_seconds"]
+        scene["rss_ratio"] = candidate["peak_rss_bytes"] / reference["peak_rss_bytes"]
         values = list(scene["frames"].values())
         scene["mae"] = statistics.mean(v["mae"] for v in values)
         scene["temporal_mae"] = statistics.mean(v["temporal_mae"] for v in values[1:])
@@ -134,9 +143,21 @@ def run(args):
         print(f'{name}  MAE {scene["mae"]:.4f}  peak {scene["peak"]}  temporal MAE {scene["temporal_mae"]:.4f}')
         for label, data in scene["engines"].items():
             print(f'  {label}  {data["median_seconds"]:.3f}s  peak RSS {max(r["peak_rss_bytes"] for r in data["runs"])/1048576:.1f} MiB')
+        print(f'  speedup {scene["speedup"]:.3f}x  peak RSS ratio {scene["rss_ratio"]:.3f}')
+        for key, threshold, minimum in (
+            ("mae", args.max_mae, False), ("temporal_mae", args.max_temporal, False),
+            ("peak", args.max_peak, False), ("speedup", args.min_speedup, True),
+            ("rss_ratio", args.max_rss_ratio, False),
+        ):
+            if threshold is None:
+                continue
+            if (scene[key] < threshold if minimum else scene[key] > threshold):
+                op = "below" if minimum else "above"
+                failures.append(f"{name} {key} {scene[key]:.6g} {op} {threshold:g}")
     publish(results, report)
-    return int(any(s["mae"] > args.max_mae or s["temporal_mae"] > args.max_temporal or s["peak"] > args.max_peak
-                   for s in report["scenes"].values()))
+    for reason in failures:
+        print("compare:", reason, file=sys.stderr)
+    return int(bool(failures))
 
 
 def limit(value):
@@ -161,9 +182,12 @@ def main():
     parser.add_argument("--out", default=Path("target"), type=Path)
     parser.add_argument("--size", default="1920x1080")
     parser.add_argument("--repeat", type=int, default=1)
+    parser.add_argument("--cooldown", type=limit, default=0, help="idle seconds before each engine launch, outside the timer")
     parser.add_argument("--max-mae", type=limit, default=255)
     parser.add_argument("--max-temporal", type=limit, default=510)
     parser.add_argument("--max-peak", type=limit, default=255)
+    parser.add_argument("--min-speedup", type=limit, help="minimum Bloodshot / Velashot median time for every film")
+    parser.add_argument("--max-rss-ratio", type=limit, help="maximum Velashot / Bloodshot peak process RSS for every film")
     try:
         return run(parser.parse_args())
     except (OSError, ValueError, sp.SubprocessError) as error:

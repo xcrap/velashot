@@ -38,6 +38,9 @@ code = launcher + read(os.path.join(root, 'tools/film.sh')) + read(os.path.join(
 for at, _, names in os.walk(os.path.join(root, 'packages')):
     code += ''.join(read(os.path.join(at, name)) for name in names if name.endswith('.vel'))
 flags = set(re.findall(r'--[a-z0-9][a-z0-9-]*', code))
+for tool in ('compare.py', 'upstream.py'):
+    flags_source = read(os.path.join(root, 'tools', tool))
+    flags.update(re.findall(r'add_argument\("(--[a-z0-9-]+)"', flags_source))
 sections = set(re.findall(r'\\"([a-z_]+)\\":', code))
 samples = os.path.join(root, 'skills/velashot/examples')
 shown = sorted(name for name in os.listdir(samples) if name.endswith('.vel'))

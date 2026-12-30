@@ -1,6 +1,6 @@
 // Made by solve.py from solve_core.metal, solve_paint_core.metal and the
 // packages below. Do not edit: change those and run it again.
-// from 7a948cb9be625332fd45e09e2a2c4213864ad440: fluid num solve stagepaint vec
+// from da0afae252da76752b22344826cb6603df1eb3ad: fluid num solve stagepaint vec
 // What every solver on the GPU shares: numbers, vectors, sums over all cells and
 // prefix sums. solve.py puts the kernels that it makes from the packages behind it.
 #include <metal_stdlib>
@@ -886,6 +886,21 @@ kernel void paintSpans(device float *c [[buffer(0)]], device const uint *list [[
     paint_pixel(c, list, args[0], args[1], args[2], args[3], index_);
 }
 
+// A PNG scanline starts with a filter byte. Pack in linear order while
+// the canvas is still resident. The second word in a bucket is the first
+// representable float that rounds to the next sRGB code.
+// @kernel stillRgb: c=floats table=buffer out=buffer width=whole
+static void paint_still(device float *c, device uint *table, device uint *out, uint width, uint index_) {
+    uint y = index_ / width;
+    device uchar *row = (device uchar *)out + y + index_ * 3;
+    if (index_ == y * width) row[0] = 0;
+    for (uint j = 0; j < 3; j++) {
+        float x = clamp(c[8 + 3 * index_ + j], 0.f, 1.f);
+        uint bucket = uint(x * 4096.f) * 2;
+        row[j + 1] = uchar(table[bucket] + uint(x >= as_type<float>(table[bucket + 1])));
+    }
+}
+
 // kernel stageBox: c=buffer clip=buffer lift=buffer how=whole squircle=flag wide=whole left=whole step=whole x0=real y0=real x1=real y1=real cx=real cy=real innerW=real innerH=real r=real bw=real fr=real fg=real fb=real fa=real br=real bg=real bb=real ba=real first=whole per=whole size=whole base=whole
 kernel void stageBox(device uint *buffer0 [[buffer(0)]], device uint *buffer1 [[buffer(1)]], device uint *buffer2 [[buffer(2)]], constant uint *words_ [[buffer(29)]], device uint *held_ [[buffer(30)]], uint index_ [[thread_position_in_grid]], uint total_ [[threads_per_grid]]) {
     if (words_[63] && held_[words_[63] - 1u]) return;
@@ -1112,4 +1127,10 @@ kernel void filmPixels(device uint *buffer0 [[buffer(0)]], device uint *buffer1 
 kernel void film420(device uint *buffer0 [[buffer(0)]], device uint *buffer1 [[buffer(1)]], device uint *buffer2 [[buffer(2)]], constant uint *words_ [[buffer(29)]], device uint *held_ [[buffer(30)]], uint index_ [[thread_position_in_grid]], uint total_ [[threads_per_grid]]) {
     if (words_[63] && held_[words_[63] - 1u]) return;
     paint_420((device float *)buffer0, (device float *)buffer1, buffer2, words_[0], words_[1], words_[2], words_[3], words_[4], index_);
+}
+
+// kernel stillRgb: c=buffer table=buffer out=buffer width=whole
+kernel void stillRgb(device uint *buffer0 [[buffer(0)]], device uint *buffer1 [[buffer(1)]], device uint *buffer2 [[buffer(2)]], constant uint *words_ [[buffer(29)]], device uint *held_ [[buffer(30)]], uint index_ [[thread_position_in_grid]], uint total_ [[threads_per_grid]]) {
+    if (words_[63] && held_[words_[63] - 1u]) return;
+    paint_still((device float *)buffer0, buffer1, buffer2, words_[0], index_);
 }

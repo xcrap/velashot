@@ -184,7 +184,10 @@ p = render('out.mp4', '--slow', '--timeout', '1', 'x')
 assert p.returncode == 124 and p.stderr == 'velashot render: timed out after 1s rendering demo -> out.mp4\n', p
 p = render('out.mp4', '--slow', VELASHOT_RENDER_TIMEOUT='1')
 assert p.returncode == 124, p
-for word in ('0.5', '-1', 'x', '01'):
+for word in ('01', '008', '09'):
+    p = render('out.mp4', '--timeout', word, '--bad', 'x')
+    assert (p.returncode, p.stdout) == (1, '--renderout.mp4--badx\n'), p
+for word in ('0.5', '-1', 'x', '00', '1234567890123456789'):
     p = render('out.mp4', '--timeout', word)
     assert p.returncode == 2 and p.stderr == f"velashot render: invalid --timeout '{word}' (expected integer seconds >= 1)\n", p
 assert render('out.mp4', '--timeout').returncode == 2

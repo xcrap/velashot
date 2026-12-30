@@ -187,3 +187,18 @@ kernel void paintSpans(device float *c [[buffer(0)]], device const uint *list [[
                        constant uint *args [[buffer(2)]], uint index_ [[thread_position_in_grid]]) {
     paint_pixel(c, list, args[0], args[1], args[2], args[3], index_);
 }
+
+// A PNG scanline starts with a filter byte. Pack in linear order while
+// the canvas is still resident. The second word in a bucket is the first
+// representable float that rounds to the next sRGB code.
+// @kernel stillRgb: c=floats table=buffer out=buffer width=whole
+static void paint_still(device float *c, device uint *table, device uint *out, uint width, uint index_) {
+    uint y = index_ / width;
+    device uchar *row = (device uchar *)out + y + index_ * 3;
+    if (index_ == y * width) row[0] = 0;
+    for (uint j = 0; j < 3; j++) {
+        float x = clamp(c[8 + 3 * index_ + j], 0.f, 1.f);
+        uint bucket = uint(x * 4096.f) * 2;
+        row[j + 1] = uchar(table[bucket] + uint(x >= as_type<float>(table[bucket + 1])));
+    }
+}

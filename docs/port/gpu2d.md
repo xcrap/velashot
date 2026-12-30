@@ -1,12 +1,26 @@
 # 2D drawing, effects and the look on the GPU
 
-This branch integrates the four work branches. [HANDOFF.md](../../HANDOFF.md#what-remains) records the first physical Mac measurements and the checks for the next candidate.
+See the [handover](../../HANDOFF.md) for checks on `main`.
 
 Without `--gpu`, the CPU remains the reference. With it, a film that can draw its frame again shares pixels between the shutter, stage, effects, stamps, looks and movie encoder. The worker waits for completion before releasing a frame. If it loses pixels, it repeats the frame on the CPU. Callers outside a guard keep a CPU copy.
 
 See [paint](gpupaint.md), [look](gpulook.md), [effects](gpueffect.md), [cloth](gpucloth.md), [lens cards](gpulens.md) and [stamps and codec](gpustamp.md) for the paths, exceptions and tests. Run the checks in [HANDOFF.md](../../HANDOFF.md) and inspect the GPU tests for skips.
 
 On Apple Silicon, `./velashot test gpucloth gpulens gpucodec gpu2d` runs the three individual checks and two frames that combine them. The last test shades a cloth, develops and projects the result through a lens, then applies the codec. One frame combines block motion, torn rows, chroma shift, inversion and tube collapse. The other includes crunch and starvation. The test checks that each step ran on the GPU and compares the encoded pixels with a CPU frame. A separate process simulates a GPU failure after the codec and compares the entire replayed frame with the CPU result, bit for bit.
+
+## GPU still sequences
+
+With `--gpu --stills`, opaque RGB PNGs use one renderer by default. It reuses the loaded scene and Metal pipelines. An explicit `--jobs` keeps the worker split. Transparent plates, deep images, negatives and view sheets keep their existing paths.
+
+The renderer packs sRGB scanlines on Metal, with the CPU rounding thresholds rounded up to the nearest representable float. For plain path tracing the resolved RGB buffer goes straight into a fresh GPU canvas after a finite-value check. This avoids populating a second full frame of doubles for readback. A failed GPU exposure is replayed before publication.
+
+A single pending frame can compress while the next renders. The encoder uses independent row bands within one zlib stream. It writes through a temporary file in request order. Images over 32 MiB of raw scanlines compress synchronously to avoid the extra copy. `--json` also uses synchronous compression for per-frame timing. `./velashot test gpupaint` checks the queue limit, reuse of its input slot, PNG checksums, decompression and all RGB bytes against the CPU.
+
+## Metal pipeline cache
+
+Metal compute and sprite pipelines can reuse binary archives on later launches. The lookup includes the device, OS build, shader source and entry points, including linked intersection functions. Archives live under `~/Library/Caches/velashot/metal-v1` by default. `VELASHOT_METAL_CACHE` sets the parent of `velashot/metal-v1`. Set `VELASHOT_NO_CACHE=1` to bypass disk storage or `VELASHOT_ARCHIVE_LOG=1` to report hits and misses.
+
+A miss compiles the pipeline normally and publishes a complete archive by atomic rename. Invalid entries are rebuilt. A missing or unwritable cache cannot prevent a render. This saves pipeline compilation work where Metal supports it. It still needs the source library and cannot guarantee a faster first render.
 
 ## Mac validation
 

@@ -1,0 +1,546 @@
+// Backward Euler on Q1 hexahedra, 2x2x2 Gauss integration of shear
+// and viscosity and a single mean dilatation per cell. PCG applies the
+// analytic tangent to vectors without storing a dense 24x24 matrix.
+// Newton assembly and line search use doubles. The inner PCG loops can
+// also run on Metal from the same functions, with a fixed-order gather.
+import elastic
+import gpusolve
+import liquid
+import mesh
+import num
+import vec
+
+// Scratch per node. BODY contains the effective mass / dt^2 or zero
+// for a pin. CONTACT stores the symmetric upper triangle in row order.
+const NODE = 31
+const POS = 0
+const OLD = 3
+const TARGET = 6
+const REF = 9
+const BODY = 12
+const INV = 13
+const CONTACT = 14
+const LINKS = 20
+const RHS = 28
+
+// Header of the element array and the 64 precomputed shape gradients.
+const MU = 0
+const BULK = 1
+const VISCOUS = 2
+const COUNT = 3
+const CELLS = 4
+const CONTACT_K = 5
+const SCALE = 6
+const VIRTUAL = 7
+const GRADS = 8
+const HEAD = 200
+// Element: eight corner indices, volume, lagged pressure, 8 copies of
+// F and C-C_old, derivatives of the mean Jacobian and a product scratch.
+const VOL = 8
+const PRESS = 9
+const STATE = 10
+const DJ = 154
+const PRODUCT = 178
+// A neighboring face can reunite pieces within the same lattice cell.
+// Chain all incidences of one corner orientation for a lossless gather.
+const NEXT = 202
+const QUAD = 210
+const CELL = 242
+
+// Five vectors of 3*n scalars in the linear system.
+const X = 0
+const R = 1
+const P = 2
+const Q = 3
+const Z = 4
+
+fn zero() -> vec.V3 { return vec.V3(0.0, 0.0, 0.0) }
+
+fn combine(x: vec.V3, y: vec.V3, z: vec.V3, d: vec.V3) -> vec.V3 {
+    return vec.add(vec.add(vec.mul(x, d.x), vec.mul(y, d.y)), vec.mul(z, d.z))
+}
+
+fn times(f: u64[], x: vec.V3) -> vec.V3 {
+    return combine(vec.load(f, 0), vec.load(f, 3), vec.load(f, 6), x)
+}
+
+fn transpose(f: u64[], x: vec.V3) -> vec.V3 {
+    return vec.V3(vec.dot(vec.load(f, 0), x), vec.dot(vec.load(f, 3), x), vec.dot(vec.load(f, 6), x))
+}
+
+fn cof(f: u64[], mut c: u64[]) {
+    for k in 0..3 {
+        vec.store(mut c, k * 3, vec.cross(vec.load(f, (k + 1) % 3 * 3), vec.load(f, (k + 2) % 3 * 3)))
+    }
+}
+
+fn squared(f: u64[]) -> f64 {
+    v = 0.0
+    for i in 0..9 { v = v + fromBits(f[i]) * fromBits(f[i]) }
+    return v
+}
+
+fn sign(k: u64) -> vec.V3 {
+    return vec.V3(2.0 * f64(k % 2) - 1.0, 2.0 * f64(k / 2 % 2) - 1.0, 2.0 * f64(k / 4) - 1.0)
+}
+
+fn derivative(xi: vec.V3, k: u64, scale: f64) -> vec.V3 {
+    s = sign(k)
+    x = 1.0 + xi.x * s.x
+    y = 1.0 + xi.y * s.y
+    z = 1.0 + xi.z * s.z
+    g = vec.V3(s.x * y * z, s.y * x * z, s.z * x * y)
+    return vec.mul(g, scale)
+}
+
+fn shape(mut e: u64[], h: f64) {
+    e[SCALE] = floatBits(0.25 / h)
+    for q in 0..8 {
+        xi = vec.mul(sign(q), 1.0 / sqrt(3.0))
+        for k in 0..8 {
+            vec.store(mut e, GRADS + q * 24 + k * 3, derivative(xi, k, 0.25 / h))
+        }
+    }
+}
+
+fn gradient(e: u64[], at: u64, q: u64, k: u64) -> vec.V3 {
+    if e[VIRTUAL] != 0 { return derivative(vec.load(e, at + QUAD + q * 4), k, fromBits(e[SCALE])) }
+    return vec.load(e, GRADS + q * 24 + k * 3)
+}
+
+fn weight(e: u64[], at: u64, q: u64) -> f64 {
+    if e[VIRTUAL] != 0 { return fromBits(e[at + QUAD + q * 4 + 3]) }
+    return 0.125
+}
+
+fn deformation(e: u64[], at: u64, q: u64, field: u64[], start: u64, stride: u64, mut out: u64[]) {
+    x = zero()
+    y = zero()
+    z = zero()
+    origin = vec.load(field, start + e[at] * stride)
+    for k in 1..8 {
+        d = vec.sub(vec.load(field, start + e[at + k] * stride), origin)
+        g = gradient(e, at, q, k)
+        x = vec.add(x, vec.mul(d, g.x))
+        y = vec.add(y, vec.mul(d, g.y))
+        z = vec.add(z, vec.mul(d, g.z))
+    }
+    vec.store(mut out, 0, x)
+    vec.store(mut out, 3, y)
+    vec.store(mut out, 6, z)
+}
+
+// Add energy and, for an assembly, the negative gradient and a positive
+// scalar Jacobi preconditioner. Rejected trials never alter cached tangents.
+fn energyCell(mut e: u64[], at: u64, mut nodes: u64[], assemble: bool) -> f64 {
+    mu = fromBits(e[MU])
+    bulk = fromBits(e[BULK])
+    damp = fromBits(e[VISCOUS])
+    vol = fromBits(e[at + VOL])
+    f = array(9)
+    c = array(9)
+    old = array(9)
+    dc = array(9)
+    mean = 0.0
+    energy = 0.0
+    if assemble {
+        for k in 0..24 { e[at + DJ + k] = 0 }
+    }
+    for q in 0..8 {
+        fraction = weight(e, at, q)
+        if fraction == 0.0 { continue }
+        deformation(e, at, q, nodes, POS, NODE, mut f)
+        cof(f, mut c)
+        j = vec.dot(vec.load(f, 0), vec.load(c, 0))
+        mean = mean + fraction * j
+        energy = energy + 0.5 * fraction * mu * (squared(f) - 3.0)
+        state = at + STATE + q * 18
+        if assemble {
+            for k in 0..9 { e[state + k] = f[k] }
+        }
+        if damp > 0.0 {
+            deformation(e, at, q, nodes, OLD, NODE, mut old)
+            for k in 0..3 {
+                diff = vec.sub(transpose(f, vec.load(f, k * 3)), transpose(old, vec.load(old, k * 3)))
+                vec.store(mut dc, k * 3, diff)
+            }
+            energy = energy + fraction * damp * squared(dc) * 0.25
+            if assemble {
+                for k in 0..9 { e[state + 9 + k] = dc[k] }
+            }
+        }
+        if assemble {
+            for k in 0..8 {
+                g = gradient(e, at, q, k)
+                i = at + DJ + 3 * k
+                vec.store(mut e, i, vec.add(vec.load(e, i), vec.mul(times(c, g), fraction)))
+            }
+        }
+    }
+    change = mean - 1.0
+    energy = energy + change * (0.5 * bulk * change - mu)
+    if !assemble { return vol * energy }
+    pressure = bulk * change - mu
+    e[at + PRESS] = floatBits(pressure)
+    for q in 0..8 {
+        fraction = weight(e, at, q)
+        if fraction == 0.0 { continue }
+        state = at + STATE + q * 18
+        for k in 0..9 {
+            f[k] = e[state + k]
+            dc[k] = e[state + 9 + k]
+        }
+        for k in 0..8 {
+            g = gradient(e, at, q, k)
+            dj = vec.load(e, at + DJ + k * 3)
+            dx = vec.add(vec.mul(times(f, g), mu), vec.mul(dj, pressure))
+            if damp > 0.0 { dx = vec.add(dx, vec.mul(times(f, times(dc, g)), damp)) }
+            n = e[at + k] * NODE
+            vec.store(mut nodes, n + RHS, vec.sub(vec.load(nodes, n + RHS), vec.mul(dx, vol * fraction)))
+            diag = (mu + 2.0 * damp) * vec.dot(g, g) + bulk * vec.dot(dj, dj)
+            nodes[n + INV] = floatBits(fromBits(nodes[n + INV]) + vol * fraction * diag)
+        }
+    }
+    return vol * energy
+}
+
+// Normal penalty and a lagged Coulomb law relative to the moving surface.
+// The tangent uses a positive secant on the slip plane. The line search
+// evaluates the Huber potential with the same lagged force at every trial.
+fn contact(w: vector, mut nodes: u64[], n: u64, dt: f64, stiff: f64, assemble: bool) -> f64 {
+    p = vec.load(nodes, n)
+    ref = vec.load(nodes, n + REF)
+    old = vec.load(nodes, n + OLD)
+    gap = fromBits(w[elastic.GAP])
+    value = 0.0
+    for i in 0..w[liquid.solids] {
+        s = liquid.solidWord(i, w)
+        local = liquid.toLocal(w, s, p)
+        depth = num.max(0.0, gap - liquid.distance(w, s, local))
+        value = value + 0.5 * stiff * depth * depth
+        friction = fromBits(w[s + liquid.friction])
+        before = liquid.toLocal(w, s, ref)
+        loadN = friction * stiff * num.max(0.0, gap - liquid.distance(w, s, before))
+        if !(loadN > 0.0 || depth > 0.0) { continue }
+        normal = liquid.turned(w, s, liquid.normal(w, s, before, 0.00001))
+        moveBy = vec.sub(vec.sub(p, old), vec.mul(liquid.speedAt(w, s, ref), dt))
+        slip = vec.sub(moveBy, vec.mul(normal, vec.dot(moveBy, normal)))
+        limit = num.max(1.0e-12, dt * 0.001)
+        speed = vec.length(slip)
+        tangential = loadN / num.max(limit, speed)
+        if speed < limit { value = value + 0.5 * tangential * speed * speed } else { value = value + loadN * (speed - 0.5 * limit) }
+        if assemble {
+            force = vec.sub(vec.mul(normal, stiff * depth), vec.mul(slip, tangential))
+            vec.store(mut nodes, n + RHS, vec.add(vec.load(nodes, n + RHS), force))
+            normalK = 0.0
+            if depth > 0.0 { normalK = stiff }
+            gradient = vec.mul(normal, normalK - tangential)
+            c = n + CONTACT
+            nodes[c] = floatBits(fromBits(nodes[c]) + tangential + normal.x * gradient.x)
+            nodes[c + 1] = floatBits(fromBits(nodes[c + 1]) + normal.x * gradient.y)
+            nodes[c + 2] = floatBits(fromBits(nodes[c + 2]) + normal.x * gradient.z)
+            nodes[c + 3] = floatBits(fromBits(nodes[c + 3]) + tangential + normal.y * gradient.y)
+            nodes[c + 4] = floatBits(fromBits(nodes[c + 4]) + normal.y * gradient.z)
+            nodes[c + 5] = floatBits(fromBits(nodes[c + 5]) + tangential + normal.z * gradient.z)
+            nodes[n + INV] = floatBits(fromBits(nodes[n + INV]) + num.max(normalK, tangential))
+        }
+    }
+    return value
+}
+
+fn potential(w: vector, mut nodes: u64[], mut e: u64[], dt: f64, assemble: bool) -> f64 {
+    value = 0.0
+    for i in 0..e[COUNT] {
+        n = i * NODE
+        inertia = fromBits(nodes[n + BODY])
+        d = vec.sub(vec.load(nodes, n + TARGET), vec.load(nodes, n))
+        value = value + 0.5 * inertia * vec.dot(d, d)
+        if assemble {
+            vec.store(mut nodes, n + REF, vec.load(nodes, n))
+            nodes[n + INV] = nodes[n + BODY]
+            vec.store(mut nodes, n + RHS, vec.mul(d, inertia))
+            for k in 0..6 { nodes[n + CONTACT + k] = 0 }
+        }
+        if inertia > 0.0 && w[liquid.solids] != 0 { value = value + contact(w, mut nodes, n, dt, fromBits(e[CONTACT_K]), assemble) }
+    }
+    for i in 0..e[CELLS] { value = value + energyCell(mut e, HEAD + i * CELL, mut nodes, assemble) }
+    return value
+}
+
+fn differential(a: vec.V3, b: vec.V3, da: vec.V3, db: vec.V3) -> vec.V3 {
+    return vec.add(vec.cross(da, b), vec.cross(a, db))
+}
+
+// One thread per cell. H = mu I + p d(cof) + bulk dJ dJ^T and
+// the full derivative of F (F^T F - C_old) for Kelvin-Voigt damping.
+fn applyCell(mut e: u64[], at: u64, sys: u64[]) {
+    mu = fromBits(e[MU])
+    bulk = fromBits(e[BULK])
+    damp = fromBits(e[VISCOUS])
+    pressure = fromBits(e[at + PRESS])
+    vol = fromBits(e[at + VOL])
+    start = P * 3 * e[COUNT]
+    dmean = 0.0
+    for k in 0..8 {
+        dmean = dmean + vec.dot(vec.load(e, at + DJ + 3 * k), vec.load(sys, start + 3 * e[at + k]))
+    }
+    for k in 0..8 {
+        d = vec.mul(vec.load(e, at + DJ + 3 * k), vol * bulk * dmean)
+        vec.store(mut e, at + PRODUCT + 3 * k, d)
+    }
+    f = array(9)
+    df = array(9)
+    dp = array(9)
+    for q in 0..8 {
+        fraction = weight(e, at, q)
+        if fraction == 0.0 { continue }
+        state = at + STATE + q * 18
+        for k in 0..9 { f[k] = e[state + k] }
+        deformation(e, at, q, sys, start, 3, mut df)
+        for k in 0..3 {
+            j = (k + 1) % 3 * 3
+            l = (k + 2) % 3 * 3
+            co = differential(vec.load(f, j), vec.load(f, l), vec.load(df, j), vec.load(df, l))
+            v = vec.load(df, k * 3)
+            slope = vec.add(vec.mul(v, mu), vec.mul(co, pressure))
+            if damp > 0.0 {
+                dc = vec.add(transpose(f, v), transpose(df, vec.load(f, k * 3)))
+                slope = vec.add(slope, vec.mul(times(df, vec.load(e, state + 9 + k * 3)), damp))
+                slope = vec.add(slope, vec.mul(times(f, dc), damp))
+            }
+            vec.store(mut dp, k * 3, slope)
+        }
+        for k in 0..8 {
+            g = gradient(e, at, q, k)
+            j = at + PRODUCT + k * 3
+            vec.store(mut e, j, vec.add(vec.load(e, j), vec.mul(times(dp, g), vol * fraction)))
+        }
+    }
+}
+
+fn apply(mut e: u64[], sys: u64[]) {
+    for i in 0..e[CELLS] { applyCell(mut e, HEAD + i * CELL, sys) }
+}
+
+fn gather(nodes: u64[], e: u64[], mut sys: u64[]) -> f64 {
+    dot = 0.0
+    for i in 0..e[COUNT] {
+        n = NODE * i
+        d = vec.load(sys, P * 3 * e[COUNT] + 3 * i)
+        y = zero()
+        if nodes[n + BODY] != 0 {
+            c = n + CONTACT
+            a = vec.load(nodes, c)
+            b = vec.V3(a.y, fromBits(nodes[c + 3]), fromBits(nodes[c + 4]))
+            z = vec.V3(a.z, b.z, fromBits(nodes[c + 5]))
+            y = vec.add(vec.mul(d, fromBits(nodes[n + BODY])), combine(a, b, z, d))
+            for k in 0..8 {
+                at = nodes[n + LINKS + k]
+                while at != 0 {
+                    y = vec.add(y, vec.load(e, at))
+                    at = e[at - PRODUCT - 3 * k + NEXT + k]
+                }
+            }
+        }
+        vec.store(mut sys, Q * 3 * e[COUNT] + 3 * i, y)
+        dot = dot + vec.dot(d, y)
+    }
+    return dot
+}
+
+fn precondition(nodes: u64[], e: u64[], mut sys: u64[]) -> f64 {
+    dot = 0.0
+    for i in 0..e[COUNT] {
+        r = vec.load(sys, R * 3 * e[COUNT] + 3 * i)
+        z = vec.mul(r, fromBits(nodes[i * NODE + INV]))
+        vec.store(mut sys, Z * 3 * e[COUNT] + 3 * i, z)
+        dot = dot + vec.dot(r, z)
+    }
+    return dot
+}
+
+// Conjugate gradients with a positive diagonal preconditioner. Terminate
+// on non-positive curvature and test the accumulated direction for descent.
+fn pcg(nodes: u64[], mut e: u64[], mut sys: u64[], first: f64, goal: f64, rounds: u64) -> u64 {
+    rho = first
+    size = 3 * e[COUNT]
+    used = 0
+    for j in 0..rounds {
+        apply(mut e, sys)
+        denom = gather(nodes, e, mut sys)
+        if !(denom > 0.0) || !mesh.finite(denom) { break }
+        alpha = rho / denom
+        worst = 0.0
+        for i in 0..size {
+            sys[i] = floatBits(fromBits(sys[i]) + alpha * fromBits(sys[P * size + i]))
+            r = fromBits(sys[R * size + i]) - alpha * fromBits(sys[Q * size + i])
+            sys[R * size + i] = floatBits(r)
+            worst = num.max(worst, num.abs(r))
+        }
+        used = used + 1
+        if worst <= goal { break }
+        next = precondition(nodes, e, mut sys)
+        if !(next > 0.0) || !mesh.finite(next) { break }
+        beta = next / rho
+        for i in 0..size {
+            sys[P * size + i] = floatBits(fromBits(sys[Z * size + i]) + beta * fromBits(sys[P * size + i]))
+        }
+        rho = next
+    }
+    return used
+}
+
+// Keep vectors and all partial products resident over a chunk of 16
+// iterations. The common PCG register convention is in solve_core.metal.
+fn metal(nodes: u64[], e: u64[], mut sys: u64[], first: f64, goal: f64, rounds: u64) -> Result<u64> {
+    n = e[COUNT]
+    size = 3 * n
+    gpusolve.room(0, nodes.len)?
+    gpusolve.room(1, e.len)?
+    gpusolve.room(2, sys.len)?
+    gpusolve.room(3, size)?
+    gpusolve.room(gpusolve.scratch, gpusolve.scratchFor(size))?
+    gpusolve.load(0, nodes, 0, 0, nodes.len)?
+    gpusolve.load(1, e, 0, 0, e.len)?
+    gpusolve.load(2, sys, 0, 0, sys.len)?
+    s = stringVector()
+    gpusolve.hold(mut s, 0, 0)
+    gpusolve.hold(mut s, 8, 0)
+    gpusolve.holdReal(mut s, 1, first)
+    gpusolve.holdReal(mut s, 7, goal)
+    step = stringVector()
+    push(mut step, "hexApply " + text(e[CELLS]))
+    push(mut step, "hexGather " + text(n))
+    gpusolve.fold(mut step, "foldSum", 3, 0, n, 2)
+    push(mut step, "cgLength 1")
+    push(mut step, "cgStep " + text(size) + " x=0 r=" + text(size) + " p=" + text(2 * size) + " q=" + text(3 * size))
+    gpusolve.fold(mut step, "foldMax", 3, 0, size, 5)
+    push(mut step, "cgCheck 1")
+    push(mut step, "hexPrecondition " + text(n))
+    gpusolve.fold(mut step, "foldSum", 3, 0, n, 6)
+    push(mut step, "cgBeta 1")
+    push(mut step, "cgTurn " + text(size) + " p=" + text(2 * size) + " z=" + text(4 * size))
+    body = joinText(step, "\n")
+    h = array(9)
+    while h[8] < rounds && h[0] == 0 {
+        push(mut s, ": nodes=0 e=1 sys=2 a=2 sums_=3")
+        push(mut s, "? 0")
+        for i in 0..liquid.least(16, rounds - h[8]) { push(mut s, body) }
+        push(mut s, "?")
+        gpusolve.run("elastic", mut s)?
+        before = h[8]
+        gpusolve.held(mut h)?
+        if h[8] <= before { return failure("solid PCG did not advance") }
+    }
+    gpusolve.take(2, mut sys, 0, 0, size, gpusolve.real)?
+    for i in 0..size {
+        if !mesh.finite(fromBits(sys[i])) { return failure("nonfinite solid PCG direction") }
+    }
+    return success(h[8])
+}
+
+struct Stats {
+    iterations: u64
+    products: u64
+    reductions: u64
+    speed: f64
+    failed: bool
+}
+
+fn initialize(nodes: u64[], mut sys: u64[], n: u64) -> f64 {
+    worst = 0.0
+    for i in 0..3 * n {
+        r = 0.0
+        if nodes[(i / 3) * NODE + BODY] != 0 { r = fromBits(nodes[(i / 3) * NODE + RHS + i % 3]) }
+        sys[i] = 0
+        sys[3 * n + i] = floatBits(r)
+        sys[6 * n + i] = floatBits(r * fromBits(nodes[(i / 3) * NODE + INV]))
+        worst = num.max(worst, num.abs(r))
+    }
+    return worst
+}
+
+fn newton(w: vector, mut nodes: u64[], mut e: u64[], dt: f64, h: f64, tolerance: f64, rounds: u64, relative: f64, gpu: bool) -> Stats {
+    n = e[COUNT]
+    sys = array(15 * n)
+    stats = Stats(0, 0, 0, 0.0, true)
+    for it in 0..w[elastic.ITERATIONS] {
+        stats.iterations = it + 1
+        before = potential(w, mut nodes, mut e, dt, true)
+        if !mesh.finite(before) { break }
+        first = 0.0
+        for i in 0..n {
+            at = NODE * i
+            if nodes[at + BODY] == 0 {
+                nodes[at + INV] = 0
+                continue
+            }
+            inv = 1.0 / fromBits(nodes[at + INV])
+            nodes[at + INV] = floatBits(inv)
+            rhs = vec.load(nodes, at + RHS)
+            first = first + inv * vec.dot(rhs, rhs)
+        }
+        if first == 0.0 {
+            stats.speed = 0.0
+            stats.failed = false
+            break
+        }
+        if !(first > 0.0) || !mesh.finite(first) { break }
+        goal = relative * initialize(nodes, mut sys, n)
+        done = false
+        if gpu && !gpusolve.gone() && first > 1.0e-32 && first < 1.0e30 {
+            device = metal(nodes, e, mut sys, first, goal, rounds)
+            if device.ok {
+                done = true
+                stats.products = stats.products + device.value
+            } else {
+                done = gpusolve.leave("solid PCG", device.error)
+                goal = relative * initialize(nodes, mut sys, n)
+            }
+        }
+        if !done { stats.products = stats.products + pcg(nodes, mut e, mut sys, first, goal, rounds) }
+        descent = 0.0
+        longest = 0.0
+        for pass in 0..2 {
+            descent = 0.0
+            longest = 0.0
+            for i in 0..n {
+                at = i * NODE
+                rhs = vec.load(nodes, at + RHS)
+                if pass != 0 { vec.store(mut sys, 3 * i, vec.mul(rhs, fromBits(nodes[at + INV]))) }
+                step = vec.load(sys, 3 * i)
+                longest = num.max(longest, vec.length(step))
+                descent = descent + vec.dot(rhs, step)
+            }
+            if descent > 0.0 && mesh.finite(descent) { break }
+        }
+        if !(descent > 0.0) || !mesh.finite(longest) || longest == 0.0 { break }
+        stats.speed = longest / dt
+        scale = num.min(1.0, 0.5 * h / longest)
+        accepted = false
+        for trial in 0..20 {
+            for i in 0..n {
+                at = i * NODE
+                x = vec.add(vec.load(nodes, at + REF), vec.mul(vec.load(sys, i * 3), scale))
+                vec.store(mut nodes, at, x)
+            }
+            value = potential(w, mut nodes, mut e, dt, false)
+            slack = 1.0e-13 * num.max(1.0, num.abs(before))
+            if mesh.finite(value) && (value <= before - 0.0001 * scale * descent || (stats.speed <= tolerance && value <= before + slack)) {
+                accepted = true
+                break
+            }
+            scale = scale * 0.5
+            stats.reductions = stats.reductions + 1
+        }
+        if !accepted {
+            for i in 0..n { vec.store(mut nodes, i * NODE, vec.load(nodes, i * NODE + REF)) }
+            break
+        }
+        if stats.speed <= tolerance {
+            stats.failed = false
+            break
+        }
+    }
+    return stats
+}

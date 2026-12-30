@@ -94,15 +94,25 @@ A scene is five lists that the caller owns: `meshes`, `pictures`, `finishes` and
 | --- | --- |
 | `addMesh(mut meshes, m)`, `meshAt(meshes, id)`, `meshCount`, `rewind(mut list, mark)` | |
 | `addSourced(mut meshes, m, source)`, `sourceAt(meshes, id)`, `paintAt(meshes, id)` | a mesh whose grain follows other points than its own. `paintAt` gives a paint for `worldwide.placePainted` and `storeWith` |
-| `finish()`, `put(mut f, word, x)`, `putRgb(…)`, `bind(picture, wrapU, wrapV)`, `addFinish(mut finishes, f)`, `finishOf(finishes, id)` | a material of 48 named words |
+| `finish()`, `put(mut f, word, x)`, `putRgb(…)`, `bind(picture, wrapU, wrapV)`, `addFinish(mut finishes, f)`, `finishOf(finishes, id)` | a material of `finishWords` words, including per-map transforms |
 | `addNode(mut nodes, mut names, mesh, finish, xf, name)`, `nodeTransform(nodes, i)`, `nameOf(nodes, names, i)` | |
 | `addPicture(mut pictures, kind, width, height, data) -> Result<u64>`, `addEncoded(mut pictures, data)`, `pictureBytes(pictures, id)`, `addBm16Normal`, `addBm16Height` | kinds `rgba8`, `slope16`, `normal16`, `hdr16`, `scalar16`, and `encoded` for PNG and JPEG |
 | `glb(meshes, pictures, finishes, nodes, names) -> Result<Blob>` | a GLB file with PNG pictures |
 | `readGlb(data, place, mut meshes, …) -> Result<u64>`, `readGltf(doc, uri, bin, mut meshes, …)` | the default scene, or with `place` false every primitive |
+| `readFiles(doc, folder, uri, bin, mut meshes, …)` | glTF with relative buffers and images under the model directory |
+| `materialName(nodes, names, i)`, `nodes[i * meshio.nodeWords + meshio.nodeMaterial]` | the source material name and index. An absent material gives `""` and `mesh.none` |
 | `readObj(text, mut meshes) -> Result<u64>`, `readStl(data, mut meshes)` | |
 | `printing() -> Print`, `audit(m, Print) -> Result<Audit>`, `printBody(m, Print) -> Result<Body>`, `printBox(m, Print) -> Result<mesh.Box>` | check a mesh for 3D printing |
 | `stl(m, Print) -> Result<Blob>`, `obj(m, Print) -> Result`, `threeMf(m, Print) -> Result<Blob>` | |
 | `single(x) -> u64`, `wide(bits) -> f64`, `amount(x) -> string`, `decimal(text, start, stop) -> Number` | 32-bit floats and decimal text |
+
+### glTF resources and materials
+
+The viewer opens a `.gltf` with its parent directory as the resource root. Pass that directory to `meshio.readFiles` with an empty URI and byte array to resolve every resource on disk or in a data URI. Passing a URI and byte array supplies that one buffer directly. `readGltf` never opens files. GLB still uses its embedded binary chunk.
+
+The loader supports multiple buffers, percent-encoded UTF-8 filenames, and base64 buffers and PNG or JPEG images. It rejects absolute paths, parent traversal, symbolic links within the resource tree, network URLs and out-of-range buffer views. Each resource is limited to 256 MiB and the combined buffer to 512 MiB.
+
+The reader keeps straight `COLOR_0` alpha separately from RGB. `mesh.alphaAt` returns 1 for meshes without it. For MASK and BLEND the renderer multiplies interpolated vertex alpha by the sampled texture alpha and base color opacity before applying the cutoff or stochastic coverage. OPAQUE ignores alpha. A shared `KHR_texture_transform` can be baked into UVs. Different transforms stay with their respective maps and affect sampling and derivatives. The GLB writer retains vertex alpha, source material names and the transforms on exported maps.
 
 ### patch
 
@@ -131,9 +141,6 @@ Rendering found one bug that upstream's numbers did not: mirrored points of a sp
 
 ## Requests
 
-- **`png` or `texture`:** decode PNG and JPEG. Pictures read from a glTF file stay encoded, so they can be written again but not rendered. `exr` already has an inflate.
-- **`material`:** turn a finish of `meshio` into a material record, so that an imported scene can be rendered.
-- **`world` and `trace`:** draw meshes with UVs, vertex colors and tangents, meshes with a second pose for the shutter, and sphere clouds. `world.place` takes only an offset, so rotate with `mesh.transform` first.
 - **ARCHITECTURE.md:** describe the scene lists of `meshio` and the cloud item of 19 words.
 
 ## Language gaps

@@ -1,0 +1,421 @@
+// CPU implicit Cosserat solver on the same hair worlds as the XPBD solver.
+// Adapted from sim/hair/strand.blood (Physika, MIT, LICENSE.third-party.md).
+// Bind once after pushGroom, retain one independent frame per segment.
+//
+//   frames = hairrod.bind(w, 0.4, 1.0)
+//   hairrod.step(mut w, mut frames, 1.0 / 60.0)
+//   hairrod.writeGroom(w, frames, first, 0.008, mut groom)
+import elastic
+import hair
+import hairblock
+import hairpair
+import hairvolume
+import liquid
+import mesh
+import num
+import rigidmath
+import sweep
+import vec
+import worldgroom
+
+const COUNT = 0
+const ROLLBACKS = 1
+const TOLERANCE = 2
+const HEADER = 4
+const FRAME = 0
+const SPIN = 4
+const PULL = 8
+const REST = 11
+const STIFF = 14
+const NODE = 17
+
+fn node(i: u64) -> u64 { return HEADER + NODE * i }
+
+fn read(r: u64[], p: u64) -> rigidmath.Quat {
+    return rigidmath.Quat(fromBits(r[p]), fromBits(r[p + 1]), fromBits(r[p + 2]), fromBits(r[p + 3]))
+}
+
+fn write(mut r: u64[], p: u64, q: rigidmath.Quat) {
+    r[p] = floatBits(q.x)
+    r[p + 1] = floatBits(q.y)
+    r[p + 2] = floatBits(q.z)
+    r[p + 3] = floatBits(q.w)
+}
+
+fn frame(w: vector, r: u64[], strand: u64, knot: u64) -> rigidmath.Quat {
+    d = hair.strand(w, strand)
+    if strand >= w[hair.STRANDS] || knot >= w[d + hair.KNOTS] { fail("hairrod: unknown frame") }
+    return read(r, node(w[d + hair.HEAD] + knot))
+}
+
+// hair.BEND_RATIO represents EI2/EI1. Preserve pi*a*b and hence the
+// existing lumped mass, taking radius=sqrt(a*b) and ratio=(a/b)^2.
+fn stiffness(w: vector, p: u64, poisson: f64, twist: f64) -> vec.V3 {
+    l = fromBits(w[p + hair.LENGTH])
+    ei = l * l * l / fromBits(w[p + hair.BEND])
+    aspect = 1.0
+    ratio = fromBits(w[hair.BEND_RATIO])
+    if ratio > 0.0 { aspect = sqrt(num.clamp(ratio, 0.001, 1000.0)) }
+    gj = 2.0 * ei * twist / ((1.0 + poisson) * (aspect + 1.0 / aspect))
+    return vec.V3(ei / aspect, ei * aspect, gj)
+}
+
+fn bind(w: vector, poisson: f64, twist: f64) -> u64[] {
+    if !mesh.finite(poisson) || poisson < -0.4 || poisson > 0.499 || !mesh.finite(twist) || !(twist > 0.0) { fail("hairrod: invalid material") }
+    r = array(node(w[elastic.COUNT]))
+    r[COUNT] = w[elastic.COUNT]
+    r[TOLERANCE] = floatBits(1.0e-8)
+    for i in 0..w[hair.STRANDS] {
+        d = hair.strand(w, i)
+        first = w[d + hair.HEAD]
+        n = w[d + hair.KNOTS]
+        p0 = elastic.node(w, first)
+        tangent = rigidmath.unitFine(vec.sub(liquid.read(w, p0 + hair.NODE), liquid.read(w, p0)), rigidmath.up())
+        q = hairblock.basis(tangent, liquid.read(w, p0 + hair.SIDE))
+        write(mut r, node(first), q)
+        for j in 1..n {
+            p = p0 + j * hair.NODE
+            at = node(first + j)
+            direction = rigidmath.unitFine(vec.sub(liquid.read(w, p), liquid.read(w, p - hair.NODE)), tangent)
+            q = hairblock.align(q, 2, direction)
+            write(mut r, at, q)
+        }
+        // Equilibrate a fraction of the gravity load by preloading each
+        // joint in its own material frame, from the free end to the clamp.
+        weight = liquid.read(w, d + hair.HOLD)
+        load = rigidmath.zero()
+        torque = rigidmath.zero()
+        for k in 1..n {
+            j = n - k
+            p = p0 + j * hair.NODE
+            at = node(first + j)
+            a = read(r, at - NODE)
+            b = read(r, at)
+            curl = hairblock.curl(a, b)
+            l = fromBits(w[p + hair.LENGTH])
+            span = l * 0.5
+            rigidity = stiffness(w, p, poisson, twist)
+            if j > 1 {
+                span = span + 0.5 * fromBits(w[p - hair.NODE + hair.LENGTH])
+                rigidity = vec.mix(rigidity, stiffness(w, p - hair.NODE, poisson, twist), 0.5)
+            }
+            stiff = vec.mul(rigidity, 1.0 / span)
+            load = rigidmath.along(load, weight, fromBits(w[p + elastic.MASS]))
+            torque = vec.add(torque, vec.cross(vec.sub(liquid.read(w, p), liquid.read(w, p - hair.NODE)), load))
+            t = vec.mul(curl, 0.5)
+            m = rigidmath.unrotate(a, torque)
+            // (I + [t] + tt')^-1 = (I - [t]) / (1 + t't).
+            v = vec.mul(vec.sub(m, vec.cross(t, m)), 1.0 / (1.0 + vec.dot(t, t)))
+            shift = vec.V3(v.x / stiff.x, v.y / stiff.y, v.z / stiff.z)
+            if vec.length(weight) > 0.0 {
+                mass = fromBits(w[p + elastic.MASS])
+                limit = 3.0 * span * num.pow(mass * vec.length(weight) / (l * num.min(rigidity.x, rigidity.y)), 1.0 / 3.0)
+                shift = rigidmath.capped(shift, limit)
+            }
+            vec.store(mut r, at + STIFF, stiff)
+            vec.store(mut r, at + REST, vec.sub(curl, shift))
+            vec.store(mut r, at + PULL, load)
+        }
+    }
+    return move r
+}
+
+// Per-strand scratch. A row holds the reduced 6x6 inverse and right hand
+// side, adjacent couplings, previous Newton increment, old frame and curl.
+const P = 0
+const Q = 9
+const N = 18
+const YT = 27
+const YF = 30
+const W = 33
+const H = 42
+const PREV = 51
+const OLD = 54
+const WAS = 58
+const ROW = 61
+
+const WORK = 108
+
+fn point(w: vector, r: u64[], d: u64, j: u64, h: f64, mut s: u64[], dest: u64) -> vec.V3 {
+    if j == 0 {
+        hairblock.eye(mut s, dest, 0.0)
+        return rigidmath.zero()
+    }
+    p = elastic.node(w, w[d + hair.HEAD] + j)
+    at = node(w[d + hair.HEAD] + j)
+    pos = liquid.read(w, p)
+    old = liquid.read(w, p + elastic.OLD)
+    mass = fromBits(w[p + elastic.MASS])
+    stay = fromBits(w[d + hair.STAY])
+    vel = vec.mul(vec.sub(pos, old), 1.0 / h)
+    rate = 0.0
+    wind = liquid.read(w, hair.WIND)
+    force = liquid.read(w, hair.GRAVITY)
+    if w[hairvolume.ACTIVE] != 0 {
+        wind = vec.add(wind, liquid.read(w, p + hairvolume.WIND))
+        force = vec.add(force, liquid.read(w, p + hairvolume.PUSH))
+        rate = fromBits(w[p + hairvolume.RATE])
+    }
+    force = rigidmath.along(force, vec.sub(liquid.read(w, p + elastic.SPEED), vel), 1.0 / h)
+    force = rigidmath.along(force, vec.sub(liquid.read(w, p + hair.GOAL), pos), stay)
+    force = rigidmath.along(force, vel, -rate)
+    // Cox's parallel drag is half the transverse drag. Average the two
+    // adjacent segment directions at internal nodes.
+    axis = rigidmath.column(read(r, at), 2)
+    hairblock.outer(mut s, 0, axis)
+    if j + 1 < w[d + hair.KNOTS] {
+        next = rigidmath.column(read(r, at + NODE), 2)
+        hairblock.outer(mut s, 9, next)
+        hairblock.add(mut s, 0, 0, 9, 1.0)
+        hairblock.scale(mut s, 0, 0.5)
+    }
+    hairblock.eye(mut s, 9, 1.0)
+    hairblock.add(mut s, 0, 9, 0, -0.5)
+    hairblock.scale(mut s, 0, fromBits(w[d + hair.DRAG]))
+    force = vec.add(force, hairblock.apply(s, 0, vec.sub(wind, vel)))
+    hairblock.eye(mut s, 9, 1.0 / (h * h) + stay + rate / h)
+    hairblock.add(mut s, 9, 9, 0, 1.0 / h)
+    if w[liquid.solids] > 0 {
+        dx = vec.sub(elastic.contact(w, p, pos, h), pos)
+        if vec.dot(dx, dx) > 0.0 {
+            hard = 40.0 / (h * h)
+            force = rigidmath.along(force, dx, hard)
+            normal = rigidmath.unitFine(dx, rigidmath.up())
+            hairblock.outer(mut s, 0, normal)
+            hairblock.add(mut s, 9, 9, 0, hard)
+        }
+    }
+    hairblock.inverse(mut s, dest, 9)
+    motion = hairblock.apply(s, dest, force)
+    hairblock.scale(mut s, dest, 1.0 / mass)
+    return motion
+}
+
+// Tip to root block elimination with geometric stiffness under tension.
+fn eliminate(w: vector, r: u64[], d: u64, h: f64, mut s: u64[]) {
+    n = w[d + hair.KNOTS]
+    first = w[d + hair.HEAD]
+    slow = fromBits(w[d + hair.DAMPING]) / h
+    // Matrix slots 0..27 are private to the hairblock routines.
+    wc = 27
+    hc = 36
+    wi = 45
+    hi = 54
+    x = 63
+    b = 72
+    y = 81
+    temp = 90
+    next = point(w, r, d, n - 1, h, mut s, wc)
+    last = rigidmath.zero()
+    hairblock.eye(mut s, hc, 0.0)
+    for k in 1..n {
+        j = n - k
+        at = node(first + j)
+        p = elastic.node(w, first + j)
+        row = WORK + j * ROW
+        current = point(w, r, d, j - 1, h, mut s, wi)
+        q = read(r, at)
+        was = vec.load(s, row + WAS)
+        torque = hairblock.joint(mut s, hi, read(r, at - NODE), q, vec.load(r, at + REST), was, vec.load(r, at + STIFF), slow)
+        axis = rigidmath.column(q, 2)
+        length = fromBits(w[p + hair.LENGTH])
+        tight = num.max(0.0, vec.dot(axis, vec.load(r, at + PULL))) * length
+        hairblock.eye(mut s, y, tight)
+        hairblock.outer(mut s, temp, axis)
+        hairblock.add(mut s, y, y, temp, -tight)
+        hairblock.add(mut s, y, y, hi, 1.0)
+        hairblock.add(mut s, y, y, hc, 1.0)
+        hairblock.add(mut s, x, wi, wc, 1.0)
+        hairblock.skew(mut s, b, vec.mul(axis, length))
+        bt = vec.sub(next, current)
+        bf = vec.sub(torque, last)
+        if k > 1 {
+            after = row + ROW
+            hairblock.mul(mut s, temp, wc, after + P)
+            hairblock.mul(mut s, temp, temp, wc)
+            hairblock.add(mut s, x, x, temp, -1.0)
+            hairblock.mul(mut s, temp, wc, after + Q)
+            hairblock.mul(mut s, temp, temp, hc)
+            hairblock.add(mut s, b, b, temp, 1.0)
+            hairblock.mul(mut s, temp, hc, after + N)
+            hairblock.mul(mut s, temp, temp, hc)
+            hairblock.add(mut s, y, y, temp, -1.0)
+            bt = vec.add(bt, hairblock.apply(s, wc, vec.load(s, after + YT)))
+            bf = vec.sub(bf, hairblock.apply(s, hc, vec.load(s, after + YF)))
+        }
+        hairblock.saddle(mut s, row, x, b, y)
+        yt = vec.add(hairblock.apply(s, row + P, bt), hairblock.apply(s, row + Q, bf))
+        yf = vec.sub(hairblock.left(s, row + Q, bt), hairblock.apply(s, row + N, bf))
+        hairblock.copy(mut s, row + W, wc)
+        hairblock.copy(mut s, row + H, hc)
+        vec.store(mut s, row + YT, yt)
+        vec.store(mut s, row + YF, yf)
+        hairblock.copy(mut s, wc, wi)
+        hairblock.copy(mut s, hc, hi)
+        next = current
+        last = torque
+    }
+}
+
+// Root to tip back substitution. Relax the Newton update using Aitken,
+// then reconstruct the chain from the new directors without axial stretch.
+fn solve(mut w: vector, mut r: u64[], d: u64, h: f64, mut s: u64[]) -> bool {
+    n = w[d + hair.KNOTS]
+    first = w[d + hair.HEAD]
+    part = 0.0
+    for round in 0..w[hair.ITERATIONS] {
+        eliminate(w, r, d, h, mut s)
+        a = rigidmath.zero()
+        b = rigidmath.zero()
+        turned = 0.0
+        change = 0.0
+        for j in 1..n {
+            row = WORK + j * ROW
+            t = vec.add(vec.load(s, row + YT), vec.sub(hairblock.apply(s, row + P, a), hairblock.apply(s, row + Q, b)))
+            f = vec.add(vec.load(s, row + YF), vec.add(hairblock.left(s, row + Q, a), hairblock.apply(s, row + N, b)))
+            if !mesh.finiteV(t) || !mesh.finiteV(f) { return false }
+            f = rigidmath.capped(f, 1.0)
+            vec.store(mut r, node(first + j) + PULL, t)
+            prev = vec.load(s, row + PREV)
+            diff = vec.sub(f, prev)
+            turned = turned - vec.dot(prev, diff)
+            change = change + vec.dot(diff, diff)
+            vec.store(mut s, row + PREV, f)
+            a = hairblock.apply(s, row + W, t)
+            b = hairblock.apply(s, row + H, f)
+        }
+        if part > 0.0 && change > 1.0e-30 { part = num.clamp(part * turned / change, 0.1, 1.0) } else { part = 1.0 }
+        pos = elastic.place(w, first)
+        worst = 0.0
+        angle = 0.0
+        for j in 1..n {
+            p = elastic.node(w, first + j)
+            at = node(first + j)
+            f = vec.mul(vec.load(s, WORK + j * ROW + PREV), part)
+            q = rigidmath.normal(rigidmath.times(hairblock.cayley(f), read(r, at)))
+            pos = rigidmath.along(pos, rigidmath.column(q, 2), fromBits(w[p + hair.LENGTH]))
+            if !mesh.finiteV(pos) { return false }
+            worst = num.max(worst, vec.length(vec.sub(pos, liquid.read(w, p))))
+            angle = num.max(angle, vec.length(f))
+            write(mut r, at, q)
+            liquid.write(mut w, p, pos)
+        }
+        if worst > 1.0e3 { return false }
+        // A pure twist is invisible to a displacement-only convergence test.
+        if worst < fromBits(r[TOLERANCE]) && angle < 1.0e-7 { break }
+    }
+    return true
+}
+
+fn advance(mut w: vector, mut r: u64[], d: u64, h: f64, fraction: f64, mut s: u64[]) {
+    first = w[d + hair.HEAD]
+    n = w[d + hair.KNOTS]
+    p0 = elastic.node(w, first)
+    goal = liquid.read(w, p0 + hair.GOAL)
+    direction = rigidmath.unitFine(vec.sub(liquid.read(w, p0 + hair.NODE + hair.GOAL), goal), rigidmath.up())
+    target = hairblock.basis(direction, liquid.read(w, p0 + hair.POLE))
+    pos = vec.mix(liquid.read(w, p0), goal, fraction)
+    previous = read(r, node(first))
+    for j in 0..n {
+        at = node(first + j)
+        p = elastic.node(w, first + j)
+        row = WORK + j * ROW
+        q = read(r, at)
+        write(mut s, row + OLD, q)
+        liquid.write(mut w, p + elastic.OLD, liquid.read(w, p))
+        if j == 0 {
+            write(mut r, at, rigidmath.slerp(q, target, fraction))
+        } else {
+            vec.store(mut s, row + WAS, hairblock.curl(previous, q))
+            vec.store(mut s, row + PREV, rigidmath.zero())
+            pred = rigidmath.advance(q, vec.load(r, at + SPIN), h)
+            write(mut r, at, pred)
+            pos = rigidmath.along(pos, rigidmath.column(pred, 2), fromBits(w[p + hair.LENGTH]))
+        }
+        liquid.write(mut w, p, pos)
+        previous = q
+    }
+    ok = solve(mut w, mut r, d, h, mut s)
+    if !ok { r[ROLLBACKS] = r[ROLLBACKS] + 1 }
+    pos = liquid.read(w, p0)
+    for j in 0..n {
+        at = node(first + j)
+        p = elastic.node(w, first + j)
+        old = read(s, WORK + j * ROW + OLD)
+        if !ok && j != 0 {
+            write(mut r, at, old)
+            vec.store(mut r, at + PULL, rigidmath.zero())
+            pos = rigidmath.along(pos, rigidmath.column(old, 2), fromBits(w[p + hair.LENGTH]))
+            liquid.write(mut w, p, pos)
+        }
+        rel = rigidmath.times(read(r, at), rigidmath.inverse(old))
+        angle = rigidmath.shortTurn(rel)
+        length = vec.length(angle)
+        if length > 1.0e-9 { angle = vec.mul(angle, 2.0 * num.atan2(0.5 * length, num.abs(rel.w)) / length) }
+        vec.store(mut r, at + SPIN, vec.mul(angle, 1.0 / h))
+        v = vec.sub(liquid.read(w, p), liquid.read(w, p + elastic.OLD))
+        liquid.write(mut w, p + elastic.SPEED, vec.mul(v, 1.0 / h))
+    }
+}
+
+fn stepMesh(mut w: vector, mut r: u64[], dt: f64, collider: u64[]) {
+    if !(dt > 0.0) || !mesh.finite(dt) || w[hair.STRANDS] == 0 { return }
+    if r.len != node(w[elastic.COUNT]) || r[COUNT] != w[elastic.COUNT] { fail("hairrod: rebind after changing groom topology") }
+    elastic.prepare(mut w)
+    count = w[hair.SUBSTEPS]
+    h = dt / f64(count)
+    path = sweep.poses(w, count)
+    if !mesh.finiteV(liquid.read(w, hair.WIND)) { liquid.write(mut w, hair.WIND, rigidmath.zero()) }
+    w[hair.PAIR_HITS] = 0
+    volume = hairvolume.enable(mut w, w[hair.STRANDS])
+    largest = 0
+    for i in 0..w[hair.STRANDS] { largest = rigidmath.greater(largest, w[hair.strand(w, i) + hair.KNOTS]) }
+    s = array(WORK + largest * ROW)
+    for i in 0..count {
+        sweep.apply(mut w, path, count, i)
+        if volume {
+            grid = hairvolume.make(w, w[hair.STRANDS], hair.STRAND)
+            hairvolume.deposit(mut grid, w)
+            hairvolume.smooth(mut grid, h)
+            hairvolume.gather(mut w, grid, h)
+        }
+        for j in 0..w[hair.STRANDS] {
+            d = hair.strand(w, j)
+            advance(mut w, mut r, d, h, 1.0 / f64(count - i), mut s)
+        }
+        if w[hairpair.SWEEPS] != 0 { hairpair.pairs(mut w, hair.INVERSE, h) }
+        if collider.len > 0 { elastic.meshContacts(mut w, collider, i, count, h, hair.INVERSE) }
+    }
+    elastic.finish(mut w, dt)
+}
+
+fn step(mut w: vector, mut r: u64[], dt: f64) {
+    none = array(0)
+    stepMesh(mut w, mut r, dt, none)
+}
+
+// Update both shutter samples with the simulated material frame while
+// preserving ellipse widths and the API's smoothed tangent convention.
+fn writeGroom(w: vector, r: u64[], first: u64, shutter: f64, mut g: vector) {
+    if r.len != node(w[elastic.COUNT]) { fail("hairrod: rebind after changing groom topology") }
+    hair.writeGroom(w, first, shutter, mut g)
+    at = worldgroom.head
+    for i in 0..g[worldgroom.guides] {
+        d = hair.strand(w, first + i)
+        at = at + worldgroom.guideHead
+        for j in 0..w[d + hair.KNOTS] {
+            id = node(w[d + hair.HEAD] + j)
+            for pose in 0..2 {
+                k = at + pose * 10
+                side = liquid.read(g, k + 4)
+                up = liquid.read(g, k + 7)
+                q = rigidmath.advance(read(r, id), vec.load(r, id + SPIN), f64(pose) * shutter)
+                axis = rigidmath.unitFine(vec.cross(side, up), rigidmath.column(q, 2))
+                u = rigidmath.column(hairblock.align(q, 2, axis), 0)
+                liquid.write(mut g, k + 4, vec.mul(u, vec.length(side)))
+                liquid.write(mut g, k + 7, vec.mul(vec.cross(axis, u), vec.length(up)))
+            }
+            at = at + worldgroom.knotSize
+        }
+    }
+}

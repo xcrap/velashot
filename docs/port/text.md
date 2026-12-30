@@ -9,7 +9,7 @@ Files are in `src/stage/text` unless a folder is given.
 | Upstream file | State | Notes |
 | --- | --- | --- |
 | font_collection.blood | done | `font.faces`, `extract`, `openFace` |
-| metrics.blood | done | Estimates and exact measuring in `typeset` |
+| metrics.blood | done | Estimates and exact measuring in `typeset`. Both SF metrics and the face table use the advance of + for ×, ÷ and − |
 | raster.blood | done | `typeset.block`, `measureBlock`, `label`, `sheet` |
 | type_style.blood | done | Runs draw at once, so there are no glide slots for `loose` |
 | text_animator_layout.blood | done | Outlines replace triangles, so the triangle limits are gone |

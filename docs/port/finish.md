@@ -15,11 +15,11 @@ Project titles, captions and SVG artwork, tracks and the cameras that follow the
 | tracking/pin, pin_track .blood | done | `projecttrackpin`, the saved track format and the pin of a clip |
 | tracking/surface, surface_bind, surface_cloth .blood | done | `projecttracksurface`, `projecttrackcloth` |
 | tracking/follow, follow_math .blood | done | `projecttrackcamera`, `projecttrackfollow` |
-| tracking/landmarks.blood | done | `projecttracklandmarks`. `projectmediapcm` decodes the sound |
+| tracking/landmarks.blood, landmarks_picture.blood | done | `projecttracklandmarks` merges `projectmediapcm` audio and `projecttrackpicture` RGB scene scores |
 | tracking/stabilize, stabilize_math, stabilize_verify .blood | done | `projecttrackstabilize`, `projecttracksteady` |
 | tracking/match, match_cli .blood | done | `projecttrackmatch` |
 | tracking/surface_tests.blood | done | |
-| tracking/landmarks_tests.blood | done | in `tests/projectmediapcm.vel`, because `projectmediapcm` runs the decoder |
+| tracking/landmarks_tests.blood | done | `tests/projectmediapcm.vel` and `tests/projecttracklandmarks.vel` |
 | cleanup/clone, clone_cli, clone_plan .blood | done | `cleanupclone` |
 | cleanup/clone_search, clone_search_score .blood | done | `cleanupsearch` |
 | cleanup/occlude, occlude_cli .blood | done | `cleanupocclude` |
@@ -77,13 +77,17 @@ fn work(mut raw: u8[]) -> Result<bool> {
 | `captions` | `projecttextcaption.captions(mut d, args, look)` | titles for an SRT file or a transcript |
 | `svg` | `projecttextsvg.verb` | an SVG file as path clips and groups |
 | `follow` | `projecttrackcamera.verb` | a camera that keeps a tracked point in place |
-| `landmarks` | `projecttracklandmarks.verb(mut d, args)` | hits, silences and beats of a sound |
+| `landmarks` | `projecttracklandmarks.verb(mut d, args)` | picture cuts, audio onsets, silences and beats |
 | `stabilize` | `projecttrackstabilize.verb` | keys that take the shake out of a shot |
 | `match` | `projecttrackmatch.verb` | a grade that brings a shot to another one |
 | `clone` | `cleanupclone.verb` | covers a blemish on a tracked plane |
 | `occlude` | `cleanupocclude.verb` | a subject passes in front of a title, by brightness |
 | `holdout` | `cleanupholdout.verb` | the same by color, with a new .cube file |
 | `qualify` | `cleanupqualify.verb` | selects a color and can turn its hue |
+
+Run `./velashot project landmarks shot.mov --rate 30 --from 60 --to 180 --picture-threshold 0.3 --json` to find cuts on the picture clock. The range includes frame 60 and excludes 180. FFmpeg scores RGB changes, including changes between colors of similar brightness. Lower the threshold toward 0.01 to include smaller changes or raise it toward 0.99 for stronger cuts. The default is 0.3.
+
+The minimum gap applies separately to picture and audio. A picture cut and an onset at the same frame both appear. `--limit` keeps the strongest combined cuts and `truncated.cuts` gives the number omitted. A video without sound has null audio metrics and an empty silence list.
 
 `svg`, `follow` and `clone` also have `plan(…) -> Result<u64>` with the edits as a node. The dispatcher in `projectcliplan` uses those and adds `preflight`.
 

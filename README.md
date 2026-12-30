@@ -31,6 +31,8 @@ mkdir -p target
 ./velashot render copper_relay target/copper_relay.mp4
 ```
 
+Use `--layout-size` for one pixel per layout point. For example, `./velashot run copper_relay --still target/one.png --at f92 --layout-size --gpu` makes a 960 × 540 preview. An explicit `--size` takes precedence. Boolean controls accept `--set NAME=1` and `--set NAME=0` as well as `true` and `false`.
+
 The first command that needs a film builds it, which takes a few seconds. `f92` is a frame. `1.5s` and `300ms` are times. Run the commands in this folder, because films look for `fonts/` there.
 
 | Film | What it shows |
@@ -222,7 +224,14 @@ These parts have tests, but have never been used for real:
 - **Godot.** `velashot performance godot-check` has only met scripts that play Godot.
 - **Sound.** It is measured for loudness, spectrum and clicks. Nobody has listened to it.
 - **The windows.** Tests feed them events and compare pictures of them. Nobody has worked with `--preview` or `view` by hand.
-- **Bloodshot beside it.** Bloodshot was never built or run on this Mac. The tests use numbers from its own tests, the numbers it publishes for two films, and pictures of small projects that it ships. No film has been compared with a frame that Bloodshot rendered here.
+
+## Compare with Bloodshot
+
+[Paired renders](docs/port/refresh.md) cover Copper Relay frames 86–92 and Celadon frames 55–59 at 1080p. The report shows a movable divider, per-frame differences, median elapsed time and peak process memory. To check for speed and memory regressions against a local build, run
+
+```sh
+./velashot compare --bloodshot /path/to/bloodshot/target --repeat 3 --min-speedup 1 --max-rss-ratio 1 --max-mae 1 --max-temporal 1
+```
 
 ## Tests
 

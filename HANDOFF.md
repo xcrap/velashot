@@ -84,4 +84,4 @@ On an M4 Pro, `5c066cf` passed all 593 tests, 12 exact CPU frames, two ray frame
 - Steam under a sky is about 5% too dark in our test, as probably in Bloodshot. A finer grid repairs most of it but differs from Bloodshot.
 - Should the calmer water, `liquid.calm`, be on by default?
 
-Never tried for real: listening to the sound, the preview with a mouse, two Macs that render together, Blender with a window, and Bloodshot itself beside it.
+Manual listening, mouse-driven preview, a two-Mac farm and interactive Blender still need verification. See the [paired film checks](docs/port/refresh.md) for comparisons with a local Bloodshot build.

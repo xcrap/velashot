@@ -167,6 +167,7 @@ static VelashotWide *load(id<MTLDevice> device, const uint64_t *w, uint64_t n, N
     bool sweeps = false;
     for (uint64_t i = 0; i < w[15]; i++) {
         const uint64_t *o = w + w[14] + i * OBJECT_SIZE;
+        if (!o[MASK] || !o[COUNT]) continue;
         if (o[KIND] == 1 && o[SWEEPS]) sweeps = true;
         if (o[KIND] && o[KEYS] > 1) s->moves = true;
         if (o[KIND] == 2) s->tests = true;
@@ -216,6 +217,7 @@ static VelashotWide *load(id<MTLDevice> device, const uint64_t *w, uint64_t n, N
         uint64_t lastCutout = UINT64_MAX;
         for (uint64_t i = 0; i < w[1]; i++) {
             const uint64_t *t = w + 64 + i * TRIANGLE, *o = w + w[14] + t[19] * OBJECT_SIZE;
+            if (!o[MASK]) continue;
             const uint64_t look = o[MATERIAL] == PER_TRIANGLE ? t[18] : o[MATERIAL];
             const bool hole = cuts(w, look);
             if (hole && lastCutout != t[19]) {
@@ -262,7 +264,7 @@ static VelashotWide *load(id<MTLDevice> device, const uint64_t *w, uint64_t n, N
     }
     for (uint64_t i = 0; i < w[15]; i++) {
         const uint64_t *o = w + w[14] + i * OBJECT_SIZE;
-        if (!o[KIND] || !o[COUNT]) continue;
+        if (!o[KIND] || !o[COUNT] || !o[MASK]) continue;
         const uint64_t at = w[22] + o[POSES] * 12;
         double m[9];
         for (int k = 0; k < 9; k++) m[k] = mac_double(w[at + k]);
@@ -329,7 +331,7 @@ static VelashotWide *load(id<MTLDevice> device, const uint64_t *w, uint64_t n, N
 // shader, then the table and the plate.
 // Pass codes as in packages/gpuwide. For auxiliary passes extra[3] holds
 // the probe turn or number of fields and digits holds the previous image.
-enum { EXTRA_HEAD = 5, TAILORED = 1, PHOTONS, GUIDE, SHAFTS, BLEND, PROBES, SEEDS, PICK };
+enum { EXTRA_HEAD = 5, TAILORED = 1, PHOTONS, GUIDE, SHAFTS, BLEND, PROBES, SEEDS, PICK, PLUME };
 
 // Which `fail` of the packages a number stands for.
 static NSString *stop_of(NSString *source, uint32_t n) {
@@ -373,7 +375,7 @@ vx_result mac_wide(uint64_t *film, uint64_t filmLen, const uint64_t *world, uint
     uint64_t width = plan[0], height = plan[1];
     const uint64_t words = extra[0], tableLen = extra[1], pass = extra[4];
     const bool aux = pass >= PHOTONS;
-    if (pass > PICK || tableLen > extraLen - EXTRA_HEAD || (pass != GUIDE && tableLen < 24)) return mac_fail(@"invalid wide pass or light table");
+    if (pass > PLUME || tableLen > extraLen - EXTRA_HEAD || (pass != GUIDE && tableLen < 24)) return mac_fail(@"invalid wide pass or light table");
     const uint64_t plateLen = aux ? digitsLen : extraLen - EXTRA_HEAD - tableLen;
     if (!strncmp(wide_source, "// stale: ", 10)) {
         const char *end = strchr(wide_source, '\n');
@@ -386,6 +388,11 @@ vx_result mac_wide(uint64_t *film, uint64_t filmLen, const uint64_t *world, uint
             return mac_fail(@"invalid pick buffers");
         width = extra[3] + 1 + 64;
         height = 1;
+    } else if (pass == PLUME) {
+        const uint64_t *grid = extra + EXTRA_HEAD;
+        if (tableLen != 56 || words != 1 || grid[0] != width || grid[1] != height || !grid[2] || grid[2] > 16384)
+            return mac_fail(@"invalid plume visibility grid");
+        height *= grid[2];
     } else if (pass == SHAFTS) {
         width = (width + 1) / 2;
         height = (height + 1) / 2;
@@ -604,8 +611,11 @@ vx_result vx_ext_hostGpuWideFilter(uint64_t *out, uint64_t outLen, const uint64_
         const float *from = a.contents;
         const uint32_t channels = photons ? 4 : 3;
         for (uint64_t i = 0; i < n; i++) {
+            const float *pixel = from + i * stride;
+            const float top = fmaxf(pixel[0], fmaxf(pixel[1], pixel[2]));
+            const float gain = !photons && top > 65000.f ? 65000.f / top : 1.f;
             for (uint32_t k = 0; k < channels; k++) {
-                float v = from[i * stride + k];
+                float v = pixel[k] * gain;
                 if (!isfinite(v)) return mac_fail(@"the filter returned a nonfinite value");
                 out[(photons ? 0 : 8) + i * channels + k] = mac_bits(photons ? v : fminf(65000, fmaxf(0, v)));
             }

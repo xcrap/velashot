@@ -1,6 +1,6 @@
 // Made by solve.py from solve_core.metal, solve_mpm_core.metal and the
 // packages below. Do not edit: change those and run it again.
-// from 75be05e1561457529c8a6df4e05911de9b1f6df0: fluid liquid mesh mpm mpmmatter mpmsvd num solve vec
+// from 92afb3a2a25f11572bfb5556e4a0add6d87498af: fluid liquid mesh mpm mpmmatter mpmsvd num solve vec
 // What every solver on the GPU shares: numbers, vectors, sums over all cells and
 // prefix sums. solve.py puts the kernels that it makes from the packages behind it.
 #include <metal_stdlib>

@@ -163,6 +163,8 @@ Every answer is one line of JSON with `ok`. A failure has `code`, `field` and `m
 
 Each answer names the file with the picture and the `revision` of the project. Send that as `base` with the next `ops` to be sure that nobody else changed it. `undo` in the answer holds the edits that go back.
 
+Send `{"reload": true}` to read the original project again without restarting the preview. Include `base` to require a specific session revision. If the session has unsaved edits, the reply is `unsaved_changes`. Save a copy first or explicitly discard those edits with `{"reload": true, "force": true}`. A malformed project on disk leaves the open project intact.
+
 ## More edits
 
 Two commands show the format of everything. The first lists the topics, the second shows an example of each edit:

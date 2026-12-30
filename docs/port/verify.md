@@ -9,6 +9,14 @@ Run `./velashot test $(ls tests | grep -E '^(verify|measure|qa).*\.vel$' | sed '
 - **Checked once.** The other tests use upstream's own numbers, or cases with a known answer: `verifycard`, `verifylimit`, `verifymotion`, `verifyspectrum`, `verifysync`, `verifytext`, `verifytrack`, `measureaov`, `measurecontour`, `measurefit`, `measureimage` and `measureexr`. `measurecli.py` repeats a camera fit and the area of an outline.
 - **Connected.** `--lint` runs the 2D checks on every frame of a film that draws with `packages/stage`. `packages/capturelint` and `tools/lint.vel` do that, see [native](native.md). A film without a stage gets the pixel and sound checks only, and is told so.
 
+## Checking a finished movie
+
+Run `./velashot qa --video cut.mov --check-audio --json` to check the first audio stream together with the picture. This option needs ffprobe and FFmpeg. It decodes mono or stereo floating-point PCM at the original rate and applies the usual sound checks. The `audio` report covers signal quality. The separate `video_audio` report gives the codec, sample rate, channels, decoded frame count, picture and audio durations and signed difference. A missing or unreadable track, empty track or difference over 100 ms fails the check. Without the option, movie QA still checks only the picture.
+
+When comparing different image sizes, `measure` averages covered pixels in linear light on shrinking axes. A single bright line remains visible even when it falls between pixel centers. Pure enlargement uses bilinear interpolation.
+
+Motion and padding diagnostics list up to eight disjoint frame ranges. Motion diagnostics include a short sample of the first offending label when one is available. The word check tolerates up to 0.05 pt of overlap for flush runs sharing a baseline. The scene check before rendering warns if an opaque emitter would ignore its surface shading. A white emissive map enables both emission and shading.
+
 ## Times
 
 On this Mac while other work ran on it. Pictures are 1920x1080 unless a size is given, sound is 60 seconds of stereo.

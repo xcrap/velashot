@@ -55,7 +55,8 @@ typedef struct {
     pid_t owner;
     bool gbr, alpha, premultiplied, failed;
     int primaries;     // H.273 number from the file, 2 when it has none
-    uint64_t info[INFO], mark;
+    uint64_t info[INFO];
+    NSString *sourcePath;
 }
 @end
 @implementation VelashotVideo
@@ -477,7 +478,7 @@ static bool open_video(VelashotVideo *v, const char *path, uint64_t *info, NSStr
     NSDictionary *file = [NSFileManager.defaultManager attributesOfItemAtPath:url.path error:&error];
     if (!file) return no(why, mac_reason(error));
     if (![file.fileType isEqual:NSFileTypeRegular] || !file.fileSize) return no(why, @"the file is empty or not a file");
-    v->mark = file.fileSize * 0x9e3779b97f4a7c15ull ^ (uint64_t)llround(file.fileModificationDate.timeIntervalSince1970 * 1000);
+    v->sourcePath = url.path;
     VTRegisterSupplementalVideoDecoderIfAvailable(kCMVideoCodecType_VP9);
     AVURLAsset *asset = [AVURLAsset URLAssetWithURL:url options:@{
         AVURLAssetPreferPreciseDurationAndTimingKey: @YES,
@@ -582,8 +583,8 @@ static double light_of(double x, int transfer) {
             const double a = 0.17883277, b = 1 - 4 * a, c = 0.5 - a * log(4 * a);
             return x <= 0.5 ? x * x / 3 : (exp((x - c) / a) + b) / 12;
         }
-        // Rec. 709, 601, 2020 and sRGB: packages/encode writes the sRGB curve
-        // under the Rec. 709 tag, as upstream does, so read it back that way.
+        // Display conversion includes legacy 8-bit movies carrying sRGB
+        // codes under the Rec. 709 tag. Scene conversion honors the tag.
         default: return x <= 0.04045 ? x / 12.92 : pow((x + 0.055) / 1.055, 2.4);
     }
 }
@@ -767,8 +768,9 @@ static inline float bend(const float *curve, float x) {
 
 // The light of a scene for a Rec. 709 signal, as in linear_camera.metal.inc of
 // bloodshot: below black and above white it goes on.
-static inline float scene_of(float v) {
+static inline float scene_of(float v, int transfer) {
     const float x = fabsf(v);
+    if (transfer == 13) return copysignf(x <= 0.04045f ? x / 12.92f : powf((x + 0.055f) / 1.055f, 2.4f), v);
     return copysignf(x < 0.081242858f ? x / 4.5f : powf((x + 0.099296827f) / 1.099296827f, 1 / 0.45f), v);
 }
 
@@ -789,7 +791,7 @@ static bool convert(VelashotVideo *v, CVPixelBufferRef from, uint64_t *canvas, u
     if (matrix == 7) kr = 0.212f, kb = 0.087f;
     if (matrix == 9 || matrix == 10) kr = 0.2627f, kb = 0.0593f;
     const float kg = 1 - kr - kb;
-    if (scene && (!curve || !named || transfer != 1 || matrix != 1 || v->primaries != 1 || v->alpha || v->gbr)) return no(why, @"the light of the scene needs an opaque picture with Rec. 709 tags");
+    if (scene && (!curve || !named || (transfer != 1 && transfer != 13) || matrix != 1 || v->primaries != 1 || v->alpha || v->gbr)) return no(why, @"the light of the scene needs an opaque picture with Rec. 709 tags");
     if (!cached.made || cached.transfer != transfer) {
         for (int i = 0; i <= CURVE; i++) cached.curve[i] = (float)light_of((double)i / CURVE, transfer);
         cached.curve[CURVE + 1] = cached.curve[CURVE];
@@ -885,7 +887,7 @@ static bool convert(VelashotVideo *v, CVPixelBufferRef from, uint64_t *canvas, u
                 float c[3];
                 const float cover = v->alpha ? alpha[x] : 1;
                 const float undo = premultiplied && cover > 0 && cover < 1 ? 1 / cover : 1;
-                for (int k = 0; k < 3; k++) c[k] = scene ? scene_of(rgb[x * 3 + k]) : bend(cached.curve, rgb[x * 3 + k] * undo);
+                for (int k = 0; k < 3; k++) c[k] = scene ? scene_of(rgb[x * 3 + k], transfer) : bend(cached.curve, rgb[x * 3 + k] * undo);
                 if (transfer == 18) {
                     // The curve of a display with 1000 candelas, over white.
                     const float seen = 0.2627f * c[0] + 0.678f * c[1] + 0.0593f * c[2];
@@ -996,11 +998,18 @@ uint64_t vx_ext_hostVideoIndex(uint64_t handle, uint64_t ns) {
     }
 }
 
-// A number for the files behind all open movies: their sizes and dates. A run
-// that goes on with older pictures compares it.
+// Hash only when a resume stamp is requested. Replacing a file with one of
+// the same size and timestamp must not allow frames from the old movie.
+extern uint64_t vx_ext_hostHashFile(const char *, uint64_t *, uint64_t);
 uint64_t vx_ext_hostVideoStamp(void) {
     uint64_t h = 0;
-    for (int i = 0; i < HANDLES; i++) if (videos[i]) h = (h ^ videos[i]->mark) * 0x100000001b3ull + (uint64_t)i;
+    for (int i = 0; i < HANDLES; i++) if (videos[i]) {
+        uint64_t digest[4];
+        if (!vx_ext_hostHashFile(videos[i]->sourcePath.fileSystemRepresentation, digest, 4))
+            return arc4random_uniform(UINT32_MAX) ^ ((uint64_t)arc4random() << 32);
+        h = (h ^ (uint64_t)i) * 0x100000001b3ull;
+        for (int j = 0; j < 4; j++) h = (h ^ digest[j]) * 0x100000001b3ull;
+    }
     return h;
 }
 

@@ -62,7 +62,7 @@ static id<MTLRenderPipelineState> pipeline(NSString **why) {
     // The shader blends by itself, so that every GPU of Apple can use floats.
     d.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA32Float;
     NSError *error = nil;
-    made = [mac_device(why) newRenderPipelineStateWithDescriptor:d error:&error];
+    made = mac_sprite_state(source, d, &error);
     if (!made) *why = [NSString stringWithFormat:@"the sprites do not compile: %@", mac_reason(error)];
     return made;
 }

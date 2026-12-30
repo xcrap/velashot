@@ -159,6 +159,22 @@ undo = got[14]["undo"]
 r = ask(["preview", work + "/next.json"], json.dumps({"ops": undo}) + "\n")
 assert r[0]["revision"] == start
 
+# Reload is transactional. A rejected request leaves the edited session open.
+requests = [
+    {"ops": [{"op": "remove", "id": "wave"}]},
+    {"reload": True}, {"reload": True, "base": start, "force": True},
+    {"reload": False}, {"reload": True, "force": 1},
+    {"reload": True, "force": True}, {"at": 12},
+    {"ops": [{"op": "remove", "id": "wave"}]},
+    {"save": work + "/saved-edit.json"}, {"reload": True},
+]
+rows = ask(["preview", look], "".join(json.dumps(s) + "\n" for s in requests))
+assert rows[0]["ok"] and rows[0]["revision"] != start
+assert rows[1]["code"] == "unsaved_changes"
+assert all(not x["ok"] and x["revision"] == rows[0]["revision"] for x in rows[1:5])
+assert rows[5]["reloaded"] and rows[5]["revision"] == rows[6]["revision"] == start
+assert rows[8]["ok"] and rows[9]["reloaded"] and rows[9]["revision"] == start
+
 # A background that is not there, and one that is only for the proof.
 p = write("part.json", solid("#ff000080", [64, 32]))
 one = json.dumps({"at": 0, "out": work + "/clear.bgra"}) + "\n" + json.dumps({"at": 0, "out": work + "/clear.jpg"}) + "\n"

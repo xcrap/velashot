@@ -263,12 +263,16 @@ vx_result vx_ext_hostGpuTrace(uint64_t *canvas, uint64_t canvasLen, const uint64
         static uint64_t lastKey;
         const uint64_t key = digest(plan, planLen) ^ digest(tune, tuneLen) * 3 ^ scene->key * 5;
         if (!raw && last && lastKey == key && last.length == pixels * 12) {
-            const float *from = last.contents;
-            for (uint64_t i = 0; i < pixels * 3; i++) canvas[8 + i] = mac_bits(from[i]);
+            if (!mac_canvas_rgb(canvas, canvasLen, last)) {
+                const float *from = last.contents;
+                for (uint64_t i = 0; i < pixels * 3; i++) canvas[8 + i] = mac_bits(from[i]);
+            }
             pictures++;
             return mac_ok();
         }
 
+        // This frame is a cache miss. Release stale pixels before allocating the next frame.
+        last = nil;
         NSString *source = @(trace_source);
         id<MTLComputePipelineState> paths = mac_pipeline(source, @"trace_paths", &why);
         id<MTLComputePipelineState> resolve = paths ? mac_pipeline(source, @"trace_resolve", &why) : nil;
@@ -291,6 +295,8 @@ vx_result vx_ext_hostGpuTrace(uint64_t *canvas, uint64_t canvasLen, const uint64
         id<MTLBuffer> lobes = [device newBufferWithLength:passes ? pixels * 32 : 32 options:raw ? shared : own];
         id<MTLBuffer> next = [device newBufferWithLength:passes > 1 ? pixels * 32 : 32 options:own];
         id<MTLBuffer> guides = [device newBufferWithLength:passes ? pixels * sizeof(struct TraceGuide) : 64 options:raw ? shared : own];
+        id<MTLBuffer> invalid = [device newBufferWithLength:4 options:shared];
+        if (!invalid) return mac_fail(@"no memory for trace validation");
         id<MTLBuffer> out = [device newBufferWithLength:pixels * (raw ? 16 : 12) options:shared];
         if (!lamps || !table || !points || !states || !lobes || !next || !guides || !out) return mac_fail(@"a %llu x %llu picture does not fit in GPU memory", width, height);
         for (uint64_t i = 0; i < lights; i++) {
@@ -341,6 +347,7 @@ vx_result vx_ext_hostGpuTrace(uint64_t *canvas, uint64_t canvasLen, const uint64
                         [encoder setBuffer:lobes offset:0 atIndex:3];
                         [encoder setBuffer:guides offset:0 atIndex:4];
                         [encoder setBuffer:out offset:0 atIndex:5];
+                        [encoder setBuffer:invalid offset:0 atIndex:6];
                         dispatch(encoder, resolve, tile.width, tile.height);
                         [encoder endEncoding];
                     }
@@ -362,6 +369,7 @@ vx_result vx_ext_hostGpuTrace(uint64_t *canvas, uint64_t canvasLen, const uint64
             [encoder setBuffer:guides offset:0 atIndex:3];
             [encoder setBuffer:next offset:0 atIndex:4];
             [encoder setBuffer:out offset:0 atIndex:5];
+            [encoder setBuffer:invalid offset:0 atIndex:6];
             dispatch(encoder, denoise, width, height);
             [encoder endEncoding];
             [work commit];
@@ -377,10 +385,10 @@ vx_result vx_ext_hostGpuTrace(uint64_t *canvas, uint64_t canvasLen, const uint64
             pictures++;
             return mac_ok();
         }
-        const float *from = out.contents;
-        for (uint64_t i = 0; i < pixels * 3; i++) {
-            if (!isfinite(from[i])) return mac_fail(@"the GPU returned a pixel that is not a number");
-            canvas[8 + i] = mac_bits(from[i]);
+        if (*(uint32_t *)invalid.contents) return mac_fail(@"the GPU returned a pixel that is not a number");
+        if (!mac_canvas_rgb(canvas, canvasLen, out)) {
+            const float *from = out.contents;
+            for (uint64_t i = 0; i < pixels * 3; i++) canvas[8 + i] = mac_bits(from[i]);
         }
         last = out;
         lastKey = key;

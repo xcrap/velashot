@@ -59,6 +59,14 @@ def same(a, b):
         return f.read() == g.read()
 
 
+# Layout size derives from the stage. An explicit size wins in either order.
+for i, options in enumerate(([], ["--size", "96x54"])):
+    dest = f"{out}/layout{i}.png"
+    film("--still", dest, "--at", "f1", *options, "--layout-size")
+    with open(dest, "rb") as f:
+        assert struct.unpack_from(">II", f.read(24), 16) == ((96, 54) if i else (960, 540))
+
+
 # ---- Times of stills: run_cli_stills of src/host/commands/cli.blood ----
 film('--stills', f'{out}/plain', '--at', 'f1,f12,500ms', *small)
 done = film('--stills', f'{out}/timed', '--at', 'f1,f12,500ms', '--json', '--match-render', *small)

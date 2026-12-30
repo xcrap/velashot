@@ -1,6 +1,6 @@
 // Made by solve.py from solve_core.metal,  and the
 // packages below. Do not edit: change those and run it again.
-// from 602730c659d67e760b5f5bbfe21734b46be3bc61: elastic fluid hair hairvolume liquid num solid solve vec
+// from d952ab7fe50c0577b2687cd24f824480aaca541c: elastic fluid hair hairvolume liquid num solid solidpcg solve vec
 // What every solver on the GPU shares: numbers, vectors, sums over all cells and
 // prefix sums. solve.py puts the kernels that it makes from the packages behind it.
 #include <metal_stdlib>
@@ -348,6 +348,7 @@ constant uint elastic_RADIUS = 12u;
 constant uint elastic_SPEED = 3u;
 constant uint elastic_STRIDE = 82u;
 constant uint hair_BEND = 20u;
+constant uint hair_BEND_RATIO = 106u;
 constant uint hair_DAMPING = 2u;
 constant uint hair_DRAG = 3u;
 constant uint hair_EXTEND = 19u;
@@ -364,6 +365,7 @@ constant uint hair_LENGTH = 18u;
 constant uint hair_MOMENT = 22u;
 constant uint hairvolume_NODE = 41u;
 constant uint hair_NODE = hairvolume_NODE;
+constant uint hair_POLE = 28u;
 constant uint hair_STAY = 4u;
 constant uint hair_STRAND = 8u;
 constant uint hair_TENSION = 21u;
@@ -404,8 +406,10 @@ constant uint liquid_solidTurn = 9u;
 constant uint liquid_solidWords = 32u;
 constant uint liquid_solids = 49u;
 constant uint liquid_solidsAt = 50u;
+constant uint solid_BIND = 4u;
 constant uint solid_BULK = 99u;
 constant uint solid_CELL = 33u;
+constant uint solid_CELLS = 94u;
 constant uint solid_CORRECTION = 18u;
 constant uint solid_DAMPING = 100u;
 constant uint solid_DRAG = 101u;
@@ -417,7 +421,34 @@ constant uint solid_NZ = 92u;
 constant uint solid_PEAK = 19u;
 constant uint solid_PIN = 17u;
 constant uint solid_SIZE = 93u;
+constant uint solid_SPLIT = 114u;
 constant uint solid_TARGET = 14u;
+constant uint solid_VERTICES = 96u;
+constant uint solidpcg_BODY = 12u;
+constant uint solidpcg_BULK = 1u;
+constant uint solidpcg_CELL = 242u;
+constant uint solidpcg_CONTACT = 14u;
+constant uint solidpcg_COUNT = 3u;
+constant uint solidpcg_DJ = 154u;
+constant uint solidpcg_GRADS = 8u;
+constant uint solidpcg_HEAD = 200u;
+constant uint solidpcg_INV = 13u;
+constant uint solidpcg_LINKS = 20u;
+constant uint solidpcg_MU = 0u;
+constant uint solidpcg_NEXT = 202u;
+constant uint solidpcg_NODE = 31u;
+constant uint solidpcg_P = 2u;
+constant uint solidpcg_PRESS = 9u;
+constant uint solidpcg_PRODUCT = 178u;
+constant uint solidpcg_Q = 3u;
+constant uint solidpcg_QUAD = 210u;
+constant uint solidpcg_R = 1u;
+constant uint solidpcg_SCALE = 6u;
+constant uint solidpcg_STATE = 10u;
+constant uint solidpcg_VIRTUAL = 7u;
+constant uint solidpcg_VISCOUS = 2u;
+constant uint solidpcg_VOL = 8u;
+constant uint solidpcg_Z = 4u;
 
 struct hairvolume_Spot {
     uint base;
@@ -634,6 +665,20 @@ static void hair_bend(W_ w, uint a, uint b, uint c, float dt, float damping) {
     float3 old = liquid_read(w, c + hair_MOMENT);
     float3 force = vec_add(error, vec_add(vec_mul(old, alpha), vec_mul(change, damping)));
     float3 dl = vec_mul(force, -1.0f / (alpha + (1.0f + damping) * (wa + 4.0f * wb + wc)));
+    float ratio = real_of(w[hair_BEND_RATIO]);
+    if (ratio > 0.0f && (ratio != 1.0f)) {
+        float3 pole = liquid_read(w, c + hair_POLE);
+        float3 direction = vec_sub(liquid_read(w, c), liquid_read(w, b));
+        float3 axis = vec_sub(pole, vec_mul(direction, vec_dot(direction, pole) / num_max(1e-20f, vec_dot(direction, direction))));
+        float len = vec_length(axis);
+        if (len > 1e-12f) {
+            axis = vec_mul(axis, 1.0f / len);
+            float compliance = alpha / num_clamp(ratio, 0.001f, 1000.0f);
+            float load = vec_dot(force, axis) + (compliance - alpha) * vec_dot(old, axis);
+            float delta = -load / (compliance + (1.0f + damping) * (wa + 4.0f * wb + wc));
+            dl = vec_add(dl, vec_mul(axis, delta - vec_dot(axis, dl)));
+        }
+    }
     liquid_write(w, c + hair_MOMENT, vec_add(old, dl));
     if (wa > 0.0f) {
         liquid_write(w, a, vec_add(liquid_read(w, a), vec_mul(dl, wa)));
@@ -919,6 +964,171 @@ static void hair_k_strands(W_ w, float dt, float fraction, uint index_) {
     hair_advance(w, i, dt, fraction);
 }
 
+template <typename E_>
+static float solidpcg_weight(E_ e, uint at, uint q) {
+    if (e[solidpcg_VIRTUAL] != 0u) {
+        return real_of(e[at + solidpcg_QUAD + q * 4u + 3u]);
+    }
+    return 0.125f;
+}
+
+static float3 solidpcg_zero() {
+    return float3(0.0f, 0.0f, 0.0f);
+}
+
+static float3 solidpcg_sign(uint k) {
+    return float3(2.0f * float(k % 2u) - 1.0f, 2.0f * float(k / 2u % 2u) - 1.0f, 2.0f * float(k / 4u) - 1.0f);
+}
+
+static float3 solidpcg_derivative(float3 xi, uint k, float scale) {
+    float3 s = solidpcg_sign(k);
+    float x = 1.0f + xi.x * s.x;
+    float y = 1.0f + xi.y * s.y;
+    float z = 1.0f + xi.z * s.z;
+    float3 g = float3(s.x * y * z, s.y * x * z, s.z * x * y);
+    return vec_mul(g, scale);
+}
+
+template <typename E_>
+static float3 solidpcg_gradient(E_ e, uint at, uint q, uint k) {
+    if (e[solidpcg_VIRTUAL] != 0u) {
+        return solidpcg_derivative(vec_load(e, at + solidpcg_QUAD + q * 4u), k, real_of(e[solidpcg_SCALE]));
+    }
+    return vec_load(e, solidpcg_GRADS + q * 24u + k * 3u);
+}
+
+template <typename E_, typename FIELD_, typename OUT_>
+static void solidpcg_deformation(E_ e, uint at, uint q, FIELD_ field, uint start, uint stride, OUT_ out) {
+    float3 x = solidpcg_zero();
+    float3 y = solidpcg_zero();
+    float3 z = solidpcg_zero();
+    float3 origin = vec_load(field, start + e[at] * stride);
+    for (uint k = 1u; k < 8u; k++) {
+        float3 d = vec_sub(vec_load(field, start + e[at + k] * stride), origin);
+        float3 g = solidpcg_gradient(e, at, q, k);
+        x = vec_add(x, vec_mul(d, g.x));
+        y = vec_add(y, vec_mul(d, g.y));
+        z = vec_add(z, vec_mul(d, g.z));
+    }
+    vec_store(out, 0u, x);
+    vec_store(out, 3u, y);
+    vec_store(out, 6u, z);
+}
+
+static float3 solidpcg_differential(float3 a, float3 b, float3 da, float3 db) {
+    return vec_add(vec_cross(da, b), vec_cross(a, db));
+}
+
+template <typename F_>
+static float3 solidpcg_transpose(F_ f, float3 x) {
+    return float3(vec_dot(vec_load(f, 0u), x), vec_dot(vec_load(f, 3u), x), vec_dot(vec_load(f, 6u), x));
+}
+
+static float3 solidpcg_combine(float3 x, float3 y, float3 z, float3 d) {
+    return vec_add(vec_add(vec_mul(x, d.x), vec_mul(y, d.y)), vec_mul(z, d.z));
+}
+
+template <typename F_>
+static float3 solidpcg_times(F_ f, float3 x) {
+    return solidpcg_combine(vec_load(f, 0u), vec_load(f, 3u), vec_load(f, 6u), x);
+}
+
+template <typename E_, typename SYS_>
+static void solidpcg_applyCell(E_ e, uint at, SYS_ sys) {
+    float mu = real_of(e[solidpcg_MU]);
+    float bulk = real_of(e[solidpcg_BULK]);
+    float damp = real_of(e[solidpcg_VISCOUS]);
+    float pressure = real_of(e[at + solidpcg_PRESS]);
+    float vol = real_of(e[at + solidpcg_VOL]);
+    uint start = solidpcg_P * 3u * e[solidpcg_COUNT];
+    float dmean = 0.0f;
+    for (uint k = 0u; k < 8u; k++) {
+        dmean = dmean + vec_dot(vec_load(e, at + solidpcg_DJ + 3u * k), vec_load(sys, start + 3u * e[at + k]));
+    }
+    for (uint k = 0u; k < 8u; k++) {
+        float3 d = vec_mul(vec_load(e, at + solidpcg_DJ + 3u * k), vol * bulk * dmean);
+        vec_store(e, at + solidpcg_PRODUCT + 3u * k, d);
+    }
+    uint f[9u] = {};
+    uint df[9u] = {};
+    uint dp[9u] = {};
+    for (uint q = 0u; q < 8u; q++) {
+        float fraction = solidpcg_weight(e, at, q);
+        if (fraction == 0.0f) {
+            continue;
+        }
+        uint state = at + solidpcg_STATE + q * 18u;
+        for (uint k = 0u; k < 9u; k++) {
+            f[k] = e[state + k];
+        }
+        solidpcg_deformation(e, at, q, sys, start, 3u, df);
+        for (uint k = 0u; k < 3u; k++) {
+            uint j = (k + 1u) % 3u * 3u;
+            uint l = (k + 2u) % 3u * 3u;
+            float3 co = solidpcg_differential(vec_load(f, j), vec_load(f, l), vec_load(df, j), vec_load(df, l));
+            float3 v = vec_load(df, k * 3u);
+            float3 slope = vec_add(vec_mul(v, mu), vec_mul(co, pressure));
+            if (damp > 0.0f) {
+                float3 dc = vec_add(solidpcg_transpose(f, v), solidpcg_transpose(df, vec_load(f, k * 3u)));
+                slope = vec_add(slope, vec_mul(solidpcg_times(df, vec_load(e, state + 9u + k * 3u)), damp));
+                slope = vec_add(slope, vec_mul(solidpcg_times(f, dc), damp));
+            }
+            vec_store(dp, k * 3u, slope);
+        }
+        for (uint k = 0u; k < 8u; k++) {
+            float3 g = solidpcg_gradient(e, at, q, k);
+            uint j = at + solidpcg_PRODUCT + k * 3u;
+            vec_store(e, j, vec_add(vec_load(e, j), vec_mul(solidpcg_times(dp, g), vol * fraction)));
+        }
+    }
+}
+
+template <typename E_, typename SYS_>
+static void solidpcg_k_hexApply(E_ e, SYS_ sys, uint index_) {
+    uint at_ = index_;
+    uint i = at_;
+    solidpcg_applyCell(e, solidpcg_HEAD + i * solidpcg_CELL, sys);
+}
+
+template <typename NODES_, typename E_, typename SYS_, typename SUMS__>
+static void solidpcg_k_hexGather(NODES_ nodes, E_ e, SYS_ sys, SUMS__ sums_, uint index_, uint total_) {
+    uint at_ = index_;
+    float dot = 0.0f;
+    uint i = at_;
+    uint n = solidpcg_NODE * i;
+    float3 d = vec_load(sys, solidpcg_P * 3u * e[solidpcg_COUNT] + 3u * i);
+    float3 y = solidpcg_zero();
+    if (nodes[n + solidpcg_BODY] != 0u) {
+        uint c = n + solidpcg_CONTACT;
+        float3 a = vec_load(nodes, c);
+        float3 b = float3(a.y, real_of(nodes[c + 3u]), real_of(nodes[c + 4u]));
+        float3 z = float3(a.z, b.z, real_of(nodes[c + 5u]));
+        y = vec_add(vec_mul(d, real_of(nodes[n + solidpcg_BODY])), solidpcg_combine(a, b, z, d));
+        for (uint k = 0u; k < 8u; k++) {
+            uint at = nodes[n + solidpcg_LINKS + k];
+            while (at != 0u) {
+                y = vec_add(y, vec_load(e, at));
+                at = e[at - solidpcg_PRODUCT - 3u * k + solidpcg_NEXT + k];
+            }
+        }
+    }
+    vec_store(sys, solidpcg_Q * 3u * e[solidpcg_COUNT] + 3u * i, y);
+    dot = dot + vec_dot(d, y);
+    sums_[0u * total_ + index_] = word_of(dot);
+}
+
+template <typename NODES_, typename E_, typename SYS_, typename SUMS__>
+static void solidpcg_k_hexPrecondition(NODES_ nodes, E_ e, SYS_ sys, SUMS__ sums_, uint index_, uint total_) {
+    uint at_ = index_;
+    float dot = 0.0f;
+    uint i = at_;
+    float3 r = vec_load(sys, solidpcg_R * 3u * e[solidpcg_COUNT] + 3u * i);
+    float3 z = vec_mul(r, real_of(nodes[i * solidpcg_NODE + solidpcg_INV]));
+    vec_store(sys, solidpcg_Z * 3u * e[solidpcg_COUNT] + 3u * i, z);
+    dot = dot + vec_dot(r, z);
+    sums_[0u * total_ + index_] = word_of(dot);
+}
+
 template <typename W_>
 static void solid_k_predict(W_ w, float dt, uint first, uint index_) {
     uint at_ = index_;
@@ -946,13 +1156,24 @@ static uint solid_cell(W_ w, uint i) {
 
 template <typename W_>
 static uint solid_baseOf(W_ w, uint i) {
+    if (w[solid_SPLIT] != 0u) {
+        return i;
+    }
     uint nx = w[solid_NX];
     uint ny = w[solid_NY];
     return i % nx + (nx + 1u) * (i / nx % ny + (ny + 1u) * (i / (nx * ny)));
 }
 
 template <typename W_>
+static uint solid_binding(W_ w, uint i) {
+    return solid_cell(w, w[solid_CELLS]) + i * solid_BIND;
+}
+
+template <typename W_>
 static uint solid_corner(W_ w, uint base, uint k) {
+    if (w[solid_SPLIT] != 0u) {
+        return w[solid_binding(w, w[solid_VERTICES]) + 9u * base + k];
+    }
     return base + k % 2u + (w[solid_NX] + 1u) * (k / 2u % 2u + (w[solid_NY] + 1u) * (k / 4u));
 }
 
@@ -961,12 +1182,12 @@ static float3 solid_sign(uint k) {
 }
 
 template <typename W_, typename OUT_>
-static void solid_gradient(W_ w, uint base, uint field, OUT_ out) {
+far_call static void solid_gradient(W_ w, uint base, uint field, OUT_ out) {
     float3 x = float3(0.0f, 0.0f, 0.0f);
     float3 y = x;
     float3 z = x;
     float3 center = x;
-    float3 origin = liquid_read(w, elastic_node(w, base) + field);
+    float3 origin = liquid_read(w, elastic_node(w, solid_corner(w, base, 0u)) + field);
     for (uint k = 0u; k < 8u; k++) {
         float3 p = vec_sub(liquid_read(w, elastic_node(w, solid_corner(w, base, k)) + field), origin);
         float3 s = solid_sign(k);
@@ -1135,6 +1356,24 @@ kernel void gatherHair(device uint *buffer0 [[buffer(0)]], device uint *buffer1 
 kernel void strands(device uint *buffer0 [[buffer(0)]], constant uint *words_ [[buffer(29)]], device uint *held_ [[buffer(30)]], uint index_ [[thread_position_in_grid]], uint total_ [[threads_per_grid]]) {
     if (words_[63] && held_[words_[63] - 1u]) return;
     hair_k_strands(buffer0, real_of(words_[0]), real_of(words_[1]), index_);
+}
+
+// kernel hexApply: e=buffer sys=buffer
+kernel void hexApply(device uint *buffer0 [[buffer(0)]], device uint *buffer1 [[buffer(1)]], constant uint *words_ [[buffer(29)]], device uint *held_ [[buffer(30)]], uint index_ [[thread_position_in_grid]], uint total_ [[threads_per_grid]]) {
+    if (words_[63] && held_[words_[63] - 1u]) return;
+    solidpcg_k_hexApply(buffer0, buffer1, index_);
+}
+
+// kernel hexGather: nodes=buffer e=buffer sys=buffer sums_=buffer
+kernel void hexGather(device uint *buffer0 [[buffer(0)]], device uint *buffer1 [[buffer(1)]], device uint *buffer2 [[buffer(2)]], device uint *buffer3 [[buffer(3)]], constant uint *words_ [[buffer(29)]], device uint *held_ [[buffer(30)]], uint index_ [[thread_position_in_grid]], uint total_ [[threads_per_grid]]) {
+    if (words_[63] && held_[words_[63] - 1u]) return;
+    solidpcg_k_hexGather(buffer0, buffer1, buffer2, buffer3, index_, total_);
+}
+
+// kernel hexPrecondition: nodes=buffer e=buffer sys=buffer sums_=buffer
+kernel void hexPrecondition(device uint *buffer0 [[buffer(0)]], device uint *buffer1 [[buffer(1)]], device uint *buffer2 [[buffer(2)]], device uint *buffer3 [[buffer(3)]], constant uint *words_ [[buffer(29)]], device uint *held_ [[buffer(30)]], uint index_ [[thread_position_in_grid]], uint total_ [[threads_per_grid]]) {
+    if (words_[63] && held_[words_[63] - 1u]) return;
+    solidpcg_k_hexPrecondition(buffer0, buffer1, buffer2, buffer3, index_, total_);
 }
 
 // kernel predict: w=buffer dt=real first=whole

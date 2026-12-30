@@ -173,12 +173,24 @@ for i in range(7):
         near("profile", s[3 + c], bilinear(a, W, H, x, y, c))
         near("profile", s[6 + c], bilinear(b, W, H, x, y, c))
 
+def area(x, y, w, h, c):
+    def decode(v):
+        v /= 255
+        return v / 12.92 if v <= .04045 else ((v + .055) / 1.055) ** 2.4
+    def taps(i, src, dst):
+        left, right = i * src / dst, (i + 1) * src / dst
+        for j in range(floor(left), -floor(-right)):
+            yield j, (min(right, j + 1) - max(left, j)) / (right - left)
+    linear = sum(decode(a[j][i][c]) * u * v for j, v in taps(y, H, h) for i, u in taps(x, W, w))
+    return 255 * (12.92 * linear if linear <= .0031308 else 1.055 * linear ** (1 / 2.4) - .055)
+
+
 for name, w, h in (("small.rgb", 40, 29), ("large.rgb", 150, 100)):
     p = load(name, w, h)
     for y in range(h):
         for x in range(w):
             for c in range(3):
-                v = bilinear(a, W, H, (x + 0.5) * W / w - 0.5, (y + 0.5) * H / h - 0.5, c)
+                v = area(x, y, w, h, c) if w < W else bilinear(a, W, H, (x + 0.5) * W / w - 0.5, (y + 0.5) * H / h - 0.5, c)
                 assert abs(p[y][x][c] - v) <= 0.5 + 1e-9, name
 
 q = parts["relight"]

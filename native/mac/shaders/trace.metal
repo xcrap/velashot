@@ -13,6 +13,10 @@ typedef const device TraceLight *Lights;
 static float3 vec3(const device float *p) { return float3(p[0], p[1], p[2]); }
 static float3 vec3(constant float *p) { return float3(p[0], p[1], p[2]); }
 static float peak(float3 c) { return max(c.x, max(c.y, c.z)); }
+static float3 light_range(float3 c) {
+    float top = peak(c);
+    return clamp(top > 65000.f ? c * (65000.f / top) : c, 0.f, 65000.f);
+}
 static float lum(float3 c) { return dot(c, float3(0.2126f, 0.7152f, 0.0722f)); }
 static float3 unit(float3 v) {
     float n = length(v);
@@ -542,12 +546,21 @@ kernel void trace_paths(constant TraceParams &p [[buffer(0)]],
 
 // Turn the sums of a tile into light: finished rgb without the denoiser, or
 // both lobes with their variances and the guide.
+// Validate the last store without reading the whole output back to the CPU.
+static void finish_rgb(device packed_float3 *out, uint at, float3 rgb, device atomic_uint *invalid) {
+    float3 value = light_range(rgb);
+    if (any((as_type<uint3>(value) & 0x7f800000u) == 0x7f800000u))
+        atomic_store_explicit(invalid, 1u, memory_order_relaxed);
+    out[at] = value;
+}
+
 kernel void trace_resolve(constant TraceParams &p [[buffer(0)]],
                           constant TraceTile &tile [[buffer(1)]],
                           device TraceState *states [[buffer(2)]],
                           device float4 *lobes [[buffer(3)]],
                           device TraceGuide *guides [[buffer(4)]],
                           device packed_float3 *out [[buffer(5)]],
+                          device atomic_uint *invalid [[buffer(6)]],
                           uint2 at [[thread_position_in_grid]]) {
     device TraceState &s = states[at.y * tile.width + at.x];
     uint to = (at.y + tile.y) * p.width + at.x + tile.x;
@@ -566,7 +579,7 @@ kernel void trace_resolve(constant TraceParams &p [[buffer(0)]],
     }
     if (p.passes == 0) {
         float3 light = float3(s.sum[0] + s.sum[4], s.sum[1] + s.sum[5], s.sum[2] + s.sum[6]);
-        out[to] = clamp(light * (p.exposure / count), 0.f, 65000.f);
+        finish_rgb(out, to, light * (p.exposure / count), invalid);
         return;
     }
     for (uint lobe = 0; lobe < 2; lobe++) {
@@ -751,6 +764,7 @@ kernel void trace_denoise(constant TraceParams &p [[buffer(0)]],
                           const device TraceGuide *guides [[buffer(3)]],
                           device float4 *next [[buffer(4)]],
                           device packed_float3 *out [[buffer(5)]],
+                          device atomic_uint *invalid [[buffer(6)]],
                           uint2 at [[thread_position_in_grid]]) {
     Film film = {lobes, guides};
     uint here = at.y * p.width + at.x;
@@ -764,7 +778,7 @@ kernel void trace_denoise(constant TraceParams &p [[buffer(0)]],
         share = blur * blur * (3.f - 2.f * blur);
     }
     if (share > 0.f) {
-        if (tile.last) out[here] = clamp(soften(p, film, at, share * p.coverage), 0.f, 65000.f);
+        if (tile.last) finish_rgb(out, here, soften(p, film, at, share * p.coverage), invalid);
         else {
             next[here * 2] = lobes[here * 2];
             next[here * 2 + 1] = lobes[here * 2 + 1];
@@ -772,7 +786,7 @@ kernel void trace_denoise(constant TraceParams &p [[buffer(0)]],
         return;
     }
     Lobes both = refine(p, film, at, tile.pass);
-    if (tile.last) out[here] = clamp(both.diffuse.xyz + both.glossy.xyz, 0.f, 65000.f);
+    if (tile.last) finish_rgb(out, here, both.diffuse.xyz + both.glossy.xyz, invalid);
     else {
         next[here * 2] = both.diffuse;
         next[here * 2 + 1] = both.glossy;

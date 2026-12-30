@@ -14,8 +14,10 @@ import liquid
 import mesh
 import num
 import solidgrid
+import solidpcg
 import sweep
 import vec
+import verifyclearance
 
 const GRAVITY = elastic.GRAVITY
 const SUBSTEPS = elastic.SUBSTEPS
@@ -36,6 +38,15 @@ const DRAG = 101
 const TOLERANCE = 102
 const MASS = 103
 const LOW = 104
+const CG_ROUNDS = 107
+const CG_TOLERANCE = 108
+const RETRIES = 109
+const CONTACT_K = 110
+const PRODUCTS = 111
+const REDUCTIONS = 112
+const ATTEMPTS = 113
+const SPLIT = 114
+const COMPONENTS = 115
 
 // Each node has a predicted position and one scalar convergence metric.
 const TARGET = 14
@@ -85,17 +96,19 @@ fn place(w: vector, i: u64) -> vec.V3 { return elastic.place(w, i) }
 fn speed(w: vector, i: u64) -> vec.V3 { return elastic.speed(w, i) }
 
 fn corner(w: vector, base: u64, k: u64) -> u64 {
+    if w[SPLIT] != 0 { return w[binding(w, w[VERTICES]) + 9 * base + k] }
     return base + k % 2 + (w[NX] + 1) * (k / 2 % 2 + (w[NY] + 1) * (k / 4))
 }
 
-// Node number of the low corner of one cell.
+// Dense low corner, or explicit element index for virtual nodes.
 fn baseOf(w: vector, i: u64) -> u64 {
+    if w[SPLIT] != 0 { return i }
     nx = w[NX]
     ny = w[NY]
     return i % nx + (nx + 1) * (i / nx % ny + (ny + 1) * (i / (nx * ny)))
 }
 
-fn bind(mut w: vector, m: u64[], g: solidgrid.Grid) {
+fn bind(mut w: vector, m: u64[], g: solidgrid.Grid, islands: u64[]) {
     for i in 0..m[0] {
         pos = vec.mul(vec.sub(mesh.position(m, i), g.low), 1.0 / g.h)
         x = liquid.least(u64(num.max(0.0, pos.x)), g.nx - 1)
@@ -103,6 +116,10 @@ fn bind(mut w: vector, m: u64[], g: solidgrid.Grid) {
         z = liquid.least(u64(num.max(0.0, pos.z)), g.nz - 1)
         at = binding(w, i)
         for k in 0..BIND { push(mut w, 0) }
+        if islands[1 + i] == 0 {
+            w[UNBOUND] = w[UNBOUND] + 1
+            continue
+        }
         // At a shared face an adjacent cell can provide the binding.
         for j in 0..8 {
             if w[at] == 0 && x >= j % 2 && y >= j / 2 % 2 && z >= j / 4 {
@@ -121,13 +138,160 @@ fn bind(mut w: vector, m: u64[], g: solidgrid.Grid) {
     }
 }
 
+
+// The split layout stores explicit corner IDs and a component ID after
+// the render bindings. Dense worlds keep the original layout and solver.
+fn component(w: vector, i: u64) -> u64 {
+    if w[SPLIT] == 0 { return 0 }
+    return w[binding(w, w[VERTICES]) + 9 * i + 8]
+}
+
+fn bindPieces(mut w: vector, m: u64[], g: solidgrid.Grid, starts: u64[], pieces: vector, islands: u64[]) {
+    xf = mesh.identity()
+    tree = verifyclearance.tree(m, xf)
+    todo = verifyclearance.stack()
+    claims = wordMap()
+    for i in 0..m[0] {
+        if islands[1 + i] == 0 { continue }
+        point = mesh.position(m, i)
+        pos = vec.mul(vec.sub(point, g.low), 1.0 / g.h)
+        x = liquid.least(u64(num.max(0.0, pos.x + 1.0e-8)), g.nx - 1)
+        y = liquid.least(u64(num.max(0.0, pos.y + 1.0e-8)), g.ny - 1)
+        z = liquid.least(u64(num.max(0.0, pos.z + 1.0e-8)), g.nz - 1)
+        at = binding(w, i)
+        best = 4.0
+        for j in 0..8 {
+            if x < j % 2 || y < j / 2 % 2 || z < j / 4 { continue }
+            id = (x - j % 2) + g.nx * ((y - j / 2 % 2) + g.ny * (z - j / 4))
+            low = solidgrid.origin(g, id)
+            local = vec.sub(pos, low)
+            if local.x > 1.0000001 || local.y > 1.0000001 || local.z > 1.0000001 { continue }
+            for p in starts[id]..starts[id + 1] {
+                for k in 0..64 {
+                    if pieces[p * 2 + 1] & (1 << k) == 0 { continue }
+                    t = solidgrid.center(k)
+                    d = vec.sub(t, local)
+                    dist = vec.dot(d, d)
+                    if dist >= best { continue }
+                    q = vec.add(g.low, vec.mul(vec.add(low, t), g.h))
+                    if solidgrid.visible(tree, point, q, mut todo) {
+                        best = dist
+                        w[at] = p + 1
+                        liquid.write(mut w, at + 1, local)
+                    }
+                }
+            }
+        }
+        if w[at] != 0 { claims[islands[1 + i] << 32 | component(w, w[at] - 1)] = 1 }
+    }
+    // Occluded fins can only fall back to a component with a visible
+    // vertex on the very same surface. Keep detached tiny islands still.
+    for i in 0..m[0] {
+        at = binding(w, i)
+        if w[at] != 0 { continue }
+        pos = vec.mul(vec.sub(mesh.position(m, i), g.low), 1.0 / g.h)
+        best = 4.0
+        if islands[1 + i] != 0 {
+            for p in 0..w[CELLS] {
+                if claims[islands[1 + i] << 32 | component(w, p)] == 0 { continue }
+                t = vec.sub(pos, solidgrid.origin(g, pieces[2 * p]))
+                if t.x < -1.0e-7 || t.y < -1.0e-7 || t.z < -1.0e-7 || t.x > 1.0000001 || t.y > 1.0000001 || t.z > 1.0000001 { continue }
+                for k in 0..64 {
+                    if pieces[2 * p + 1] & (1 << k) == 0 { continue }
+                    d = vec.sub(t, solidgrid.center(k))
+                    dist = vec.dot(d, d)
+                    if dist < best {
+                        best = dist
+                        w[at] = p + 1
+                        liquid.write(mut w, at + 1, t)
+                    }
+                }
+            }
+        }
+        if w[at] == 0 { w[UNBOUND] = w[UNBOUND] + 1 }
+    }
+}
+
+// Store each octant's quadrature point in [-1,1]^3 and relative
+// weight in the unused Jacobi scratch. Full octants use the tensor
+// Gauss point, clipped octants use the centroid of the occupied samples.
+fn quadrature(mut w: vector, c: u64, mask: u64) {
+    total = solidgrid.count(mask)
+    for q in 0..8 {
+        sum = vec.V3(0.0, 0.0, 0.0)
+        n = 0
+        base = 2 * (q % 2) + 8 * (q / 2 % 2) + 32 * (q / 4)
+        for k in 0..8 {
+            s = base + k % 2 + 4 * (k / 2 % 2) + 16 * (k / 4)
+            if mask & (1 << s) != 0 {
+                n = n + 1
+                sum = vec.add(sum, solidgrid.center(s))
+            }
+        }
+        if n == 0 { continue }
+        xi = vec.mul(solidpcg.sign(q), 1.0 / sqrt(3.0))
+        if n < 8 { xi = vec.sub(vec.mul(sum, 2.0 / f64(n)), vec.V3(1.0, 1.0, 1.0)) }
+        liquid.write(mut w, c + 1 + q * 4, xi)
+        w[c + 4 + q * 4] = floatBits(f64(n) / f64(total))
+    }
+}
+
+fn splitWorld(mut w: vector, m: u64[], g: solidgrid.Grid, starts: u64[], pieces: vector, ids: u64[], density: f64, islands: u64[]) {
+    w[SPLIT] = 1
+    w[CG_ROUNDS] = 128
+    w[CELLS] = pieces.len / 2
+    w[ACTIVE] = w[CELLS]
+    n = 0
+    for i in 0..ids.len {
+        if i % 9 != 8 && ids[i] >= n { n = ids[i] + 1 }
+    }
+    w[elastic.COUNT] = n
+    for i in 0..n * NODE + w[CELLS] * CELL + m[0] * BIND { push(mut w, 0) }
+    for i in 0..ids.len { push(mut w, ids[i]) }
+    total = 0.0
+    for i in 0..w[CELLS] {
+        low = solidgrid.origin(g, pieces[2 * i])
+        mask = pieces[2 * i + 1]
+        vol = f64(solidgrid.count(mask)) * g.h * g.h * g.h / 64.0
+        c = cell(w, i)
+        w[c] = floatBits(vol)
+        quadrature(mut w, c, mask)
+        total = total + vol * density
+        for k in 0..8 {
+            p = elastic.node(w, ids[i * 9 + k])
+            offset = vec.V3(f64(k % 2), f64(k / 2 % 2), f64(k / 4))
+            if w[p + elastic.MASS] == 0 {
+                elastic.initial(mut w, p, vec.add(g.low, vec.mul(vec.add(low, offset), g.h)))
+            }
+            // Lump the occupied sample weights, independently for each piece.
+            weight = 0.0
+            for s in 0..64 {
+                if mask & (1 << s) == 0 { continue }
+                t = vec.sub(solidgrid.center(s), offset)
+                weight = weight + (1.0 - num.abs(t.x)) * (1.0 - num.abs(t.y)) * (1.0 - num.abs(t.z))
+            }
+            w[p + elastic.MASS] = floatBits(fromBits(w[p + elastic.MASS]) + weight * g.h * g.h * g.h * density / 64.0)
+        }
+    }
+    w[MASS] = floatBits(total)
+    bindPieces(mut w, m, g, starts, pieces, islands)
+}
+
 fn fromMesh(mut w: vector, m: u64[], spec: Spec) {
     mat = spec.material
     if !mesh.finite(mat.young) || !(mat.young > 0.0) || !mesh.finite(mat.density) || !(mat.density > 0.0) { fail("solid: invalid modulus or density") }
     if !(mat.poisson > -0.99 && mat.poisson <= 0.499) || !mesh.finite(mat.damping) || mat.damping < 0.0 { fail("solid: invalid Poisson ratio or damping") }
     if !(spec.minimum >= 0.0 && spec.minimum <= 1.0) { fail("solid: invalid cut-cell threshold") }
     g = solidgrid.grid(m, spec.size, spec.maxCells)
-    samples = solidgrid.raster(m, g, spec.capOpen)
+    groups = mesh.weld(m, g.h * 1.0e-7)
+    islands = solidgrid.islands(m, groups)
+    samples = solidgrid.voxels(m, g, spec.capOpen, groups)
+    starts = array(samples.len / 4 + 1)
+    pieces = vector()
+    solidgrid.partition(samples, spec.minimum, mut starts, mut pieces)
+    if pieces.len == 0 { fail("solid: no occupied cells, check the surface or reduce cell size") }
+    ids = array((pieces.len / 2) * 9)
+    components = solidgrid.connect(g, samples, starts, pieces, mut ids)
     elastic.init(mut w, NODE, 4, 16, 0.0)
     w[elastic.METRIC] = PEAK
     w[elastic.PIN] = PIN
@@ -136,15 +300,20 @@ fn fromMesh(mut w: vector, m: u64[], spec: Spec) {
     w[NZ] = g.nz
     liquid.write(mut w, LOW, g.low)
     w[SIZE] = floatBits(g.h)
-    w[CELLS] = samples.len
+    w[CELLS] = samples.len / 4
+    w[COMPONENTS] = components
     w[VERTICES] = m[0]
     mu = mat.young / (2.0 * (1.0 + mat.poisson))
     w[MU] = floatBits(mu)
     w[BULK] = floatBits(mu / (1.0 - 2.0 * mat.poisson))
     w[DAMPING] = floatBits(mat.damping)
     w[TOLERANCE] = floatBits(1.0e-4)
+    if components > 1 || islands[0] > 1 || solidgrid.needsSplit(g, pieces, ids) {
+        splitWorld(mut w, m, g, starts, pieces, ids, mat.density, islands)
+        return
+    }
     w[elastic.COUNT] = (g.nx + 1) * (g.ny + 1) * (g.nz + 1)
-    for k in 0..w[elastic.COUNT] * NODE + samples.len * CELL { push(mut w, 0) }
+    for k in 0..w[elastic.COUNT] * NODE + w[CELLS] * CELL { push(mut w, 0) }
     for i in 0..w[elastic.COUNT] {
         x = i % (g.nx + 1)
         y = i / (g.nx + 1) % (g.ny + 1)
@@ -154,8 +323,8 @@ fn fromMesh(mut w: vector, m: u64[], spec: Spec) {
         w[p + PIN] = 1
     }
     total = 0.0
-    for i in 0..samples.len {
-        alpha = f64(samples[i]) / 64.0
+    for i in 0..w[CELLS] {
+        alpha = f64(solidgrid.count(samples[i])) / 64.0
         if alpha > 0.0 && alpha >= spec.minimum {
             vol = alpha * g.h * g.h * g.h
             at = cell(w, i)
@@ -172,7 +341,7 @@ fn fromMesh(mut w: vector, m: u64[], spec: Spec) {
     }
     if w[ACTIVE] == 0 { fail("solid: no occupied cells, check the surface or reduce cell size") }
     w[MASS] = floatBits(total)
-    bind(mut w, m, g)
+    bind(mut w, m, g, islands)
 }
 
 fn vertex(w: vector, bindingAt: u64) -> vec.V3 {
@@ -252,7 +421,7 @@ fn gradient(w: vector, base: u64, field: u64, mut out: u64[]) {
     y = x
     z = x
     center = x
-    origin = liquid.read(w, elastic.node(w, base) + field)
+    origin = liquid.read(w, elastic.node(w, corner(w, base, 0)) + field)
     for k in 0..8 {
         p = vec.sub(liquid.read(w, elastic.node(w, corner(w, base, k)) + field), origin)
         s = sign(k)
@@ -401,19 +570,165 @@ fn metal(mut w: vector, path: u64[], dt: f64) -> Result {
     return elastic.download(mut steps, mut w)
 }
 
+// A positive number of CG rounds selects full Gauss quadrature and the
+// implicit Newton solver. Zero restores the original fast reduced solver.
+fn useNewton(mut w: vector, rounds: u64, relative: f64, retries: u64) {
+    w[CG_ROUNDS] = liquid.least(rounds, 512)
+    if w[SPLIT] != 0 && rounds == 0 { w[CG_ROUNDS] = 128 }
+    w[CG_TOLERANCE] = floatBits(1.0e-5)
+    if relative > 0.0 && relative < 1.0 { w[CG_TOLERANCE] = floatBits(relative) }
+    w[RETRIES] = liquid.least(8, retries)
+}
+
+fn connect(w: vector, mut nodes: u64[], mut e: u64[], dt: f64) {
+    e[solidpcg.COUNT] = w[elastic.COUNT]
+    e[solidpcg.CELLS] = w[ACTIVE]
+    e[solidpcg.MU] = w[MU]
+    e[solidpcg.BULK] = w[BULK]
+    e[solidpcg.VISCOUS] = floatBits(fromBits(w[MU]) * fromBits(w[DAMPING]) / dt)
+    h = fromBits(w[SIZE])
+    stiff = fromBits(w[CONTACT_K])
+    if !(stiff > 0.0) || !mesh.finite(stiff) { stiff = num.max(100.0 * fromBits(w[MU]) * h, 500.0 * fromBits(w[MASS]) / h) }
+    e[solidpcg.CONTACT_K] = floatBits(stiff)
+    solidpcg.shape(mut e, h)
+    e[solidpcg.VIRTUAL] = w[SPLIT]
+    at = solidpcg.HEAD
+    for i in 0..w[CELLS] {
+        c = cell(w, i)
+        if w[c] == 0 { continue }
+        e[at + solidpcg.VOL] = w[c]
+        if w[SPLIT] != 0 {
+            for j in 0..32 { e[at + solidpcg.QUAD + j] = w[c + 1 + j] }
+        }
+        base = baseOf(w, i)
+        for k in 0..8 {
+            j = corner(w, base, k)
+            e[at + k] = j
+            link = j * solidpcg.NODE + solidpcg.LINKS + k
+            e[at + solidpcg.NEXT + k] = nodes[link]
+            nodes[link] = at + solidpcg.PRODUCT + 3 * k
+        }
+        at = at + solidpcg.CELL
+    }
+}
+
+fn implicit(mut w: vector, dt: f64, count: u64, gpu: bool, collider: u64[]) -> Report {
+    nodes = array(solidpcg.NODE * w[elastic.COUNT])
+    e = array(solidpcg.HEAD + w[ACTIVE] * solidpcg.CELL)
+    h = dt / f64(count)
+    connect(w, mut nodes, mut e, h)
+    path = sweep.poses(w, count)
+    iterations = 0
+    peak = 0.0
+    failed = false
+    relative = fromBits(w[CG_TOLERANCE])
+    if !(relative > 0.0 && relative < 1.0) { relative = 1.0e-5 }
+    for i in 0..count {
+        sweep.apply(mut w, path, count, i)
+        predict(mut w, h, 1)
+        for j in 0..w[elastic.COUNT] {
+            at = elastic.node(w, j)
+            n = j * solidpcg.NODE
+            if w[at + PIN] == 0 {
+                nodes[n + solidpcg.BODY] = floatBits(fromBits(w[at + elastic.MASS]) * (1.0 + h * fromBits(w[DRAG])) / (h * h))
+            }
+            vec.store(mut nodes, n, liquid.read(w, at))
+            vec.store(mut nodes, n + solidpcg.TARGET, liquid.read(w, at))
+            vec.store(mut nodes, n + solidpcg.OLD, liquid.read(w, at + elastic.OLD))
+        }
+        stats = solidpcg.newton(w, mut nodes, mut e, h, fromBits(w[SIZE]), fromBits(w[TOLERANCE]), liquid.least(w[CG_ROUNDS], 512), relative, gpu)
+        iterations = iterations + stats.iterations
+        peak = num.max(peak, stats.speed)
+        failed = failed || stats.failed
+        w[PRODUCTS] = w[PRODUCTS] + stats.products
+        w[REDUCTIONS] = w[REDUCTIONS] + stats.reductions
+        for j in 0..w[elastic.COUNT] {
+            at = elastic.node(w, j)
+            if w[at + PIN] != 0 { continue }
+            liquid.write(mut w, at, vec.load(nodes, j * solidpcg.NODE))
+            w[at + CORRECTION] = floatBits(stats.speed)
+        }
+        if collider.len > 0 {
+            limited = elastic.meshContacts(mut w, collider, i, count, h, 0)
+            failed = failed || limited
+            for j in 0..w[elastic.COUNT] { vec.store(mut nodes, j * solidpcg.NODE, place(w, j)) }
+        }
+        update(mut w, h)
+    }
+    low = 1.0e30
+    high = -1.0e30
+    f = array(9)
+    for i in 0..w[ACTIVE] {
+        for q in 0..8 {
+            at = solidpcg.HEAD + i * solidpcg.CELL
+            if solidpcg.weight(e, at, q) == 0.0 { continue }
+            solidpcg.deformation(e, at, q, nodes, 0, solidpcg.NODE, mut f)
+            j = vec.dot(vec.load(f, 0), vec.cross(vec.load(f, 3), vec.load(f, 6)))
+            if !mesh.finite(j) || j <= 0.0 { failed = true }
+            low = num.min(low, j)
+            high = num.max(high, j)
+        }
+    }
+    return Report(count, iterations, peak, low, high, failed)
+}
+
+// Retry the whole frame from its saved pre-step state. Collider interpolation
+// is rebuilt at the new cadence. Only the accepted attempt advances time.
+fn adaptive(mut w: vector, dt: f64, gpu: bool, collider: u64[]) -> Report {
+    count = w[SUBSTEPS]
+    retries = liquid.least(w[RETRIES], 8)
+    keep = 0
+    if retries > 0 { keep = w.len }
+    snapshot = array(keep)
+    if retries > 0 {
+        for i in 0..w.len { snapshot[i] = w[i] }
+    }
+    attempt = 0
+    products = 0
+    reductions = 0
+    while true {
+        w[PRODUCTS] = products
+        w[REDUCTIONS] = reductions
+        w[ATTEMPTS] = attempt + 1
+        report = implicit(mut w, dt, count, gpu, collider)
+        if !report.unsolved || attempt >= retries || count >= 256 {
+            elastic.finish(mut w, dt)
+            return report
+        }
+        products = w[PRODUCTS]
+        reductions = w[REDUCTIONS]
+        for i in 0..w.len { w[i] = snapshot[i] }
+        count = liquid.least(count * 2, 256)
+        attempt = attempt + 1
+    }
+    return Report(0, 0, 0.0, 1.0, 1.0, true)
+}
+
 fn stepOn(mut w: vector, dt: f64, gpu: bool) -> Report {
+    empty = array(0)
+    return stepMeshOn(mut w, dt, gpu, empty)
+}
+
+fn stepMesh(mut w: vector, dt: f64, collider: u64[]) -> Report {
+    return stepMeshOn(mut w, dt, w[ACTIVE] >= 64 && gpusolve.wanted(), collider)
+}
+
+fn stepMeshOn(mut w: vector, dt: f64, gpu: bool, collider: u64[]) -> Report {
     if !(dt > 0.0) || !mesh.finite(dt) { return Report(0, 0, 0.0, 1.0, 1.0, dt != 0.0) }
     elastic.prepare(mut w)
     drag = fromBits(w[DRAG])
     if !mesh.finite(drag) || drag < 0.0 { w[DRAG] = 0 }
+    if w[SPLIT] != 0 && w[CG_ROUNDS] == 0 { w[CG_ROUNDS] = 128 }
+    if w[CG_ROUNDS] > 0 { return adaptive(mut w, dt, gpu, collider) }
     count = w[SUBSTEPS]
     h = dt / f64(count)
     path = sweep.poses(w, count)
     done = false
-    if gpu && !gpusolve.gone() {
+    if collider.len == 0 && gpu && !gpusolve.gone() {
         r = metal(mut w, path, h)
         if r.ok { done = true } else { done = gpusolve.leave("soft solids", r.error) }
     }
+    limited = false
     if !done {
         for i in 0..count {
             sweep.apply(mut w, path, count, i)
@@ -424,6 +739,7 @@ fn stepOn(mut w: vector, dt: f64, gpu: bool) -> Report {
                 evaluate(mut w, h)
                 correct(mut w, h)
             }
+            if collider.len > 0 && elastic.meshContacts(mut w, collider, i, count, h, 0) { limited = true }
             update(mut w, h)
         }
     }
@@ -431,7 +747,7 @@ fn stepOn(mut w: vector, dt: f64, gpu: bool) -> Report {
     low = 1.0e30
     high = -1.0e30
     peak = 0.0
-    bad = false
+    bad = limited
     scratch = array(12)
     for i in 0..w[CELLS] {
         if w[cell(w, i)] != 0 {

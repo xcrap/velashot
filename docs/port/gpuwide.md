@@ -36,6 +36,16 @@ The translator knows the part of Vela that these packages use. When it meets som
 
 ## Coverage
 
+### Direct light, smoke and highlights
+
+The default wide renderer weighs up to 16 lights at the shaded point when the light tree is inactive. A small scene can discard an away-facing spot or a panel hidden behind the surface and give more samples to a nearby dim lamp. The same probabilities apply when a reflected ray finds a light. Suns, stars and the environment keep their original share. Hair and transmitting surfaces accept light on both sides.
+
+Metal skips objects with a zero ray mask when it builds acceleration structures. A triangle hit is checked against its plane using its two shorter edges. If a hardware shadow query reports a surface behind the ray, the shader restarts with a closest-hit query to avoid skipping a real occluder. `tests/gpuwide.vel` compares 2-unit and 200-unit tilted panels and narrow strips.
+
+For smoke, `tracesmoke.bakeScene` and `tracesmoke.plumeScene` use the scene's lights. In uncoupled plumes a Metal ray pass bakes a visibility mask for each lighting cell. The CPU implements the same pass for films without `--gpu`. Both versions feed the same cone, order and random-walk calculations. See [Dense smoke](matter.md) for the sampling limits. `./velashot test gpusmokelight` checks the CPU and Metal paths, including the Metal submission count.
+
+The ordinary RGB resolve and denoising stages scale over-range highlights by a single gain. A source at (130000, 260000, 65000) resolves to (32500, 65000, 16250). This keeps the original hue within the 65000 display buffer limit.
+
 | Step | State |
 | --- | --- |
 | Textures, weathering, coat, films, fuzz, thin surfaces, all lights, domes, sky | done |

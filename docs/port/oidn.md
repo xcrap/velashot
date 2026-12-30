@@ -8,7 +8,7 @@ The library is no part of Velashot, and nothing here copies or downloads it. Ble
 | --- | --- | --- |
 | `BLOODSHOT_DENOISE` | `oidn` | our own filter |
 | `BLOODSHOT_DENOISE_QUALITY` | `fast`, `balanced`, `high` | `high` |
-| `BLOODSHOT_DENOISE_AUX` | `clean`, `noisy`, `prefilter`, `auto` | `auto`: `prefilter` in scenes with a lit volume, otherwise `clean` |
+| `BLOODSHOT_DENOISE_AUX` | `clean`, `noisy`, `prefilter`, `auto` | `auto` uses `prefilter` with a lit volume or a nonzero aperture at either end of the shutter. Otherwise it uses `clean`. |
 | `BLOODSHOT_DENOISE_F32` | `1` for 32-bit numbers | 16-bit numbers |
 | `BLOODSHOT_OIDN_LIB` | the library file, looked for nowhere else | the places below |
 | `BLOODSHOT_GPU_INFO` | any value prints the library's place and times | off |
