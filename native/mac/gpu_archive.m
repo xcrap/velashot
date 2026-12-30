@@ -2,6 +2,7 @@
 // can create the same pipeline directly when the filesystem is unavailable.
 #import "mac.h"
 #import <CommonCrypto/CommonDigest.h>
+#include <errno.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -48,50 +49,88 @@ static NSURL *archive_path(id<MTLDevice> device, NSString *sourceKey, NSString *
     return key ? [folder URLByAppendingPathComponent:[key stringByAppendingString:@".metalarc"]] : nil;
 }
 
-static id<MTLBinaryArchive> existing(id<MTLDevice> device, NSURL *url) {
+static void diagnose(NSString *key, const char *step, NSError *error) {
+    if (getenv("VELASHOT_ARCHIVE_LOG"))
+        fprintf(stderr, "Metal archive %s for %s: %s\n", step, key.UTF8String, mac_reason(error).UTF8String);
+}
+
+// An archive can open successfully without containing the requested pipeline.
+// Only a strict lookup against the bytes read from disk counts as a hit.
+typedef id (^Lookup)(id<MTLBinaryArchive>, NSError **);
+typedef BOOL (^Populate)(id<MTLBinaryArchive>, NSError **);
+
+static id lookup(id<MTLDevice> device, NSURL *url, NSString *key, Lookup use, int attempts) {
     struct stat st;
-    if (!url || lstat(url.fileSystemRepresentation, &st) || !S_ISREG(st.st_mode) ||
-        st.st_uid != geteuid() || (st.st_mode & 0022) || st.st_size <= 0 || st.st_size > (64 << 20)) return nil;
+    if (lstat(url.fileSystemRepresentation, &st)) {
+        if (errno != ENOENT) diagnose(key, "stat failed", [NSError errorWithDomain:NSPOSIXErrorDomain code:errno userInfo:nil]);
+        return nil;
+    }
+    if (!S_ISREG(st.st_mode) || st.st_uid != geteuid() || (st.st_mode & 0022) ||
+        st.st_size <= 0 || st.st_size > (64 << 20)) {
+        if (getenv("VELASHOT_ARCHIVE_LOG")) fprintf(stderr, "Metal archive invalid file for %s\n", key.UTF8String);
+        return nil;
+    }
     MTLBinaryArchiveDescriptor *d = [MTLBinaryArchiveDescriptor new];
     d.url = url;
-    return [device newBinaryArchiveWithDescriptor:d error:nil];
+    for (int attempt = 0; attempt < attempts; ++attempt) {
+        NSError *error = nil;
+        id<MTLBinaryArchive> archive = [device newBinaryArchiveWithDescriptor:d error:&error];
+        id state = archive ? use(archive, &error) : nil;
+        if (state) return state;
+        diagnose(key, archive ? "pipeline rejected" : "open failed", error);
+    }
+    return nil;
 }
 
-static void save(id<MTLBinaryArchive> archive, NSURL *url) {
-    // Writers never expose partial data to another process using this key.
-    NSURL *tmp = [url.URLByDeletingLastPathComponent URLByAppendingPathComponent:NSUUID.UUID.UUIDString];
-    if (![archive serializeToURL:tmp error:nil] ||
-        rename(tmp.fileSystemRepresentation, url.fileSystemRepresentation)) unlink(tmp.fileSystemRepresentation);
-}
-
-static void report(NSString *name, bool hit) {
-    if (getenv("VELASHOT_ARCHIVE_LOG"))
-        fprintf(stderr, "Metal archive %s %s\n", hit ? "hit" : "miss", name.UTF8String);
+static id cached(id<MTLDevice> device, NSURL *url, NSString *key, Populate add, Lookup use) {
+    if (!url) return nil;
+    // Reopen once if Metal rejects an existing entry. Never count a pipeline
+    // created by ordinary compilation as an archive hit.
+    id found = lookup(device, url, key, use, 2);
+    if (found) {
+        if (getenv("VELASHOT_ARCHIVE_LOG")) fprintf(stderr, "Metal archive hit %s\n", key.UTF8String);
+        return found;
+    }
+    if (getenv("VELASHOT_ARCHIVE_LOG")) fprintf(stderr, "Metal archive miss %s\n", key.UTF8String);
+    // Populate before creating the pipeline. Round-trip a candidate through
+    // Metal before publishing it. A failed write or incomplete binary gets
+    // one fresh attempt, then the caller can still compile without the cache.
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        NSError *error = nil;
+        id<MTLBinaryArchive> archive = [device newBinaryArchiveWithDescriptor:[MTLBinaryArchiveDescriptor new] error:&error];
+        if (!archive || !add(archive, &error)) {
+            diagnose(key, "build failed", error);
+            continue;
+        }
+        NSURL *temp = [url.URLByDeletingLastPathComponent URLByAppendingPathComponent:NSUUID.UUID.UUIDString];
+        if (![archive serializeToURL:temp error:&error]) {
+            diagnose(key, "write failed", error);
+        } else {
+            id state = lookup(device, temp, key, use, 1);
+            if (state) {
+                if (rename(temp.fileSystemRepresentation, url.fileSystemRepresentation) == 0) return state;
+                diagnose(key, "publish failed", [NSError errorWithDomain:NSPOSIXErrorDomain code:errno userInfo:nil]);
+            }
+        }
+        unlink(temp.fileSystemRepresentation);
+    }
+    return nil;
 }
 
 id<MTLComputePipelineState> mac_compute_state(NSString *sourceKey, NSString *key,
                                             MTLComputePipelineDescriptor *shape, NSError **error) {
     id<MTLDevice> device = shape.computeFunction.device;
     NSURL *url = archive_path(device, sourceKey, [@"compute/" stringByAppendingString:key]);
-    id<MTLBinaryArchive> archive = existing(device, url);
-    if (archive) {
+    id<MTLComputePipelineState> state = cached(device, url, key, ^BOOL(id<MTLBinaryArchive> archive, NSError **err) {
+        return [archive addComputePipelineFunctionsWithDescriptor:shape error:err];
+    }, ^id(id<MTLBinaryArchive> archive, NSError **err) {
         shape.binaryArchives = @[archive];
-        id<MTLComputePipelineState> found = [device newComputePipelineStateWithDescriptor:shape
-            options:MTLPipelineOptionFailOnBinaryArchiveMiss reflection:nil error:nil];
+        id found = [device newComputePipelineStateWithDescriptor:shape
+            options:MTLPipelineOptionFailOnBinaryArchiveMiss reflection:nil error:err];
         shape.binaryArchives = @[];
-        if (found) {
-            report(key, true);
-            return found;
-        }
-    }
-    id<MTLComputePipelineState> made = [device newComputePipelineStateWithDescriptor:shape
-        options:0 reflection:nil error:error];
-    if (url && made) {
-        report(key, false);
-        archive = [device newBinaryArchiveWithDescriptor:[MTLBinaryArchiveDescriptor new] error:nil];
-        if ([archive addComputePipelineFunctionsWithDescriptor:shape error:nil]) save(archive, url);
-    }
-    return made;
+        return found;
+    });
+    return state ?: [device newComputePipelineStateWithDescriptor:shape options:0 reflection:nil error:error];
 }
 
 id<MTLRenderPipelineState> mac_sprite_state(NSString *source, MTLRenderPipelineDescriptor *shape, NSError **error) {
@@ -99,22 +138,14 @@ id<MTLRenderPipelineState> mac_sprite_state(NSString *source, MTLRenderPipelineD
     NSString *key = [NSString stringWithFormat:@"sprite/%@/%@/%lu", shape.vertexFunction.name,
         shape.fragmentFunction.name, (unsigned long)shape.colorAttachments[0].pixelFormat];
     NSURL *url = archive_path(device, mac_archive_source(source), key);
-    id<MTLBinaryArchive> archive = existing(device, url);
-    if (archive) {
+    id<MTLRenderPipelineState> state = cached(device, url, key, ^BOOL(id<MTLBinaryArchive> archive, NSError **err) {
+        return [archive addRenderPipelineFunctionsWithDescriptor:shape error:err];
+    }, ^id(id<MTLBinaryArchive> archive, NSError **err) {
         shape.binaryArchives = @[archive];
-        id<MTLRenderPipelineState> found = [device newRenderPipelineStateWithDescriptor:shape
-            options:MTLPipelineOptionFailOnBinaryArchiveMiss reflection:nil error:nil];
+        id found = [device newRenderPipelineStateWithDescriptor:shape
+            options:MTLPipelineOptionFailOnBinaryArchiveMiss reflection:nil error:err];
         shape.binaryArchives = @[];
-        if (found) {
-            report(key, true);
-            return found;
-        }
-    }
-    id<MTLRenderPipelineState> made = [device newRenderPipelineStateWithDescriptor:shape error:error];
-    if (url && made) {
-        report(key, false);
-        archive = [device newBinaryArchiveWithDescriptor:[MTLBinaryArchiveDescriptor new] error:nil];
-        if ([archive addRenderPipelineFunctionsWithDescriptor:shape error:nil]) save(archive, url);
-    }
-    return made;
+        return found;
+    });
+    return state ?: [device newRenderPipelineStateWithDescriptor:shape error:error];
 }

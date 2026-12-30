@@ -71,19 +71,53 @@ assert unpack("queued.png") == (stage / "reference.rgb").read_bytes()
 assert unpack("blank.png") == bytes(803 * 509 * 3)
 
 
-# An archive miss, a warm launch, a damaged entry and disabled/unusable
-# storage must all run the same GPU picture checks.
+# Reproduce a failed first write or lookup even on machines where the
+# driver has never missed on a warm launch.
+home = Path(os.environ.get("VELA") or Path(root).parent / "vela/vela").absolute().parent
+probe = stage.resolve() / "archive-check"
+subprocess.run(["/usr/bin/clang", "-fobjc-arc", "-fmodules", "-std=gnu23", "-Werror",
+                "-I", Path(root) / "native/mac", "-I", home / "packages/vela/src",
+                "-I", home.parent / "packages/vela/src", Path(root) / "tests/gpupaint_archive.m",
+                "-o", probe], check=True)
+with tempfile.TemporaryDirectory(dir=stage) as sandbox:
+    subprocess.run([probe], cwd=sandbox, check=True, timeout=20)
+
+
+def warm_picture(env):
+    warm = run("picture", "--gpu", **env)
+    hits = sorted(line.split()[-1] for line in warm.stderr.splitlines() if line.startswith("Metal archive hit "))
+    assert warm.stdout == "picture ok\n", warm
+    assert hits == ["gather", "hold", "release"] and "Metal archive miss " not in warm.stderr, warm
+
+
+# Each run checks the picture in a new process. Verify that every pipeline
+# persists across launches, including after repair of just one entry.
 with tempfile.TemporaryDirectory(dir=stage) as cache:
     env = dict(VELASHOT_METAL_CACHE=cache, VELASHOT_ARCHIVE_LOG="1")
     if "VELASHOT_NO_CACHE" not in os.environ and "BLOODSHOT_NO_CACHE" not in os.environ:
         cold = run("picture", "--gpu", **env)
         entries = list(Path(cache).rglob("*.metalarc"))
-        assert "Metal archive miss " in cold.stderr and entries, cold
-        warm = run("picture", "--gpu", **env)
-        assert "Metal archive hit " in warm.stderr and "miss " not in warm.stderr, warm
+        assert cold.stderr.count("Metal archive miss ") == 3 and len(entries) == 3, cold
+        warm_picture(env)
+        # A readable Metal archive for a different function is still a miss.
+        entries[0].write_bytes(entries[1].read_bytes())
+        wrong = run("picture", "--gpu", **env)
+        assert wrong.stderr.count("Metal archive miss ") == 1, wrong
+        warm_picture(env)
         entries[0].write_bytes(b"damaged")
         fixed = run("picture", "--gpu", **env)
-        assert "Metal archive miss " in fixed.stderr and entries[0].stat().st_size > 7, fixed
+        assert fixed.stderr.count("Metal archive miss ") == 1 and entries[0].stat().st_size > 7, fixed
+        warm_picture(env)
+        # A failed atomic rename must leave no temporary files and the
+        # original pipeline must still run without the disk cache.
+        entries[0].unlink()
+        entries[0].mkdir()
+        blocked_entry = run("picture", "--gpu", **env)
+        assert "Metal archive publish failed" in blocked_entry.stderr and blocked_entry.stdout == "picture ok\n", blocked_entry
+        assert set(entries[0].parent.iterdir()) == set(entries)
+        entries[0].rmdir()
+        run("picture", "--gpu", **env)
+        warm_picture(env)
         disabled = run("picture", "--gpu", **env, VELASHOT_NO_CACHE="1")
         assert "Metal archive " not in disabled.stderr
     blocked = Path(cache) / "not-a-directory"

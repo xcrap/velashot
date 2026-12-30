@@ -20,7 +20,9 @@ A single pending frame can compress while the next renders. The encoder uses ind
 
 Metal compute and sprite pipelines can reuse binary archives on later launches. The lookup includes the device, OS build, shader source and entry points, including linked intersection functions. Archives live under `~/Library/Caches/velashot/metal-v1` by default. `VELASHOT_METAL_CACHE` sets the parent of `velashot/metal-v1`. Set `VELASHOT_NO_CACHE=1` to bypass disk storage or `VELASHOT_ARCHIVE_LOG=1` to report hits and misses.
 
-A miss compiles the pipeline normally and publishes a complete archive by atomic rename. Invalid entries are rebuilt. A missing or unwritable cache cannot prevent a render. This saves pipeline compilation work where Metal supports it. It still needs the source library and cannot guarantee a faster first render.
+On a miss the renderer asks Metal to populate a new archive, saves it to a temporary file and reopens it. Metal must build the requested pipeline from that file with ordinary compilation disabled before the renderer publishes it by atomic rename. A rejected entry gets one fresh lookup. A failed build, write or verification gets one fresh archive attempt. If the cache remains unavailable, the renderer compiles normally. Only a successful lookup of an existing entry counts as a hit. With logging enabled, failed stages include the pipeline name and Metal or filesystem diagnostic.
+
+`./velashot test gpupaint` checks all three shutter pipelines on a second launch. It also checks a valid archive containing the wrong function, corrupted bytes, a blocked rename, and subsequent reuse after repair.
 
 ## Mac validation
 
